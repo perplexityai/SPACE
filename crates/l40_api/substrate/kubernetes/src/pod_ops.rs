@@ -17,6 +17,7 @@ use pplx_space_events::{
     SandboxEvent, SandboxEventBoolField, SandboxEventDetails, SandboxEventSource, SandboxEventType,
     SandboxRestoreProvenance,
 };
+use pplx_space_host_cpu::HostCpu;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::NodeRole as SpaceNodeRole;
 use pplx_space_policy_authority::PolicyAuthority;
@@ -36,6 +37,7 @@ mod create_request;
 pub(super) use create_request::pinned_node_lacks_environment;
 mod delete;
 mod ensure_pod;
+mod host_cpu;
 mod read;
 mod redrive;
 mod restore;
@@ -164,6 +166,49 @@ pub(super) struct SandboxPodRequestInputs<'a> {
     pub(super) environment: Option<PodEnvironment>,
     /// Rendered as the `space.pplx.net/client-id` label when `Some`.
     pub(super) client_id: Option<&'a ClientId>,
+    /// CPU identities the restore pod must stay off, from
+    /// [`KubernetesSubstrate::host_cpu_exclusions`]. Empty renders no CPU
+    /// constraint; it's ignored for non-restore builds.
+    pub(super) excluded_host_cpus: &'a [HostCpu],
+}
+
+/// The required node-selector terms and tolerations a restore pod renders
+/// besides its CPU term, as far as they decide which nodes could host it. See
+/// [`KubernetesSubstrate::restore_schedulable_node_exists`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct RestorePlacementBounds<'a> {
+    /// The node-group candidate set, when the placement gate resolves one.
+    pub(super) node_group_placement: Option<&'a NodeGroupPlacement>,
+    /// The bound environment required by the pod, when the environment
+    /// placement gate is on.
+    pub(super) environment: Option<&'a PodEnvironment>,
+    /// An evacuation's cohort pin.
+    pub(super) extra_required_label: Option<(&'a str, &'a str)>,
+    /// An evacuation's cohort tolerations.
+    pub(super) extra_tolerations: &'a [PodToleration],
+}
+
+impl<'a> RestorePlacementBounds<'a> {
+    fn for_context(
+        context: &'a PodCreateContext<'a>,
+        node_group_placement: Option<&'a NodeGroupPlacement>,
+        environment: Option<&'a PodEnvironment>,
+    ) -> Self {
+        let (extra_required_label, extra_tolerations) = match context {
+            PodCreateContext::Restore(RestoreContext::Evacuation {
+                extra_required_affinity,
+                extra_tolerations,
+                ..
+            }) => (*extra_required_affinity, *extra_tolerations),
+            _ => (None, &[][..]),
+        };
+        Self {
+            node_group_placement,
+            environment,
+            extra_required_label,
+            extra_tolerations,
+        }
+    }
 }
 
 /// The client id a pod built for `sandbox` is labeled with: the activation's

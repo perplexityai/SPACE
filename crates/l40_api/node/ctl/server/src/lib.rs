@@ -594,14 +594,19 @@ impl NodeObjectReconciles for kubernetes_controller::Controller {
         if let Err(error) = self.reconcile_template_inventory().await {
             tracing::warn!(%error, "local Kubernetes template-inventory facet failed");
         }
+        // Before the network-slot capacity: a sandbox pod requests a network
+        // slot, so a new node takes none until that capacity is published,
+        // and labeling it first keeps a waiting restore's host-CPU `NotIn`
+        // term able to exclude it. A failed label write still publishes
+        // capacity; the node then reads as unlabeled.
+        if let Err(error) = self.reconcile_host_cpu().await {
+            tracing::warn!(%error, "local Kubernetes host-cpu reconcile failed");
+        }
         if let Err(error) = self.reconcile_network_slot_capacity().await {
             tracing::warn!(%error, "local Kubernetes network-slot capacity reconcile failed");
         }
         if let Err(error) = self.reconcile_ssd_headroom_tier().await {
             tracing::warn!(%error, "local Kubernetes ssd-headroom-tier reconcile failed");
-        }
-        if let Err(error) = self.reconcile_host_cpu().await {
-            tracing::warn!(%error, "local Kubernetes host-cpu reconcile failed");
         }
         if let Err(error) = self.reconcile_environment_labels().await {
             tracing::warn!(%error, "local Kubernetes environment-label reconcile failed");
@@ -1599,11 +1604,11 @@ impl NodeCtlWorker {
             }
         };
         // The node-local Kubernetes object reconciles (template-presence node
-        // metadata, network-slot status capacity, the SSD placement labels, and
-        // the host-CPU label) share this cadence: the template-inventory facet
-        // is pushed on every periodic outbound tick, so gating on it runs each
-        // of these reconciles every tick and self-heals drift. A retry's own
-        // template-inventory ref does not run them: they do not go through
+        // metadata, the host-CPU label, network-slot status capacity, and the
+        // SSD placement labels) share this cadence: the template-inventory
+        // facet is pushed on every periodic outbound tick, so gating on it runs
+        // each of these reconciles every tick and self-heals drift. A retry's
+        // own template-inventory ref does not run them: they do not go through
         // the cluster, and the pass it retries already ran them. Dirty
         // template-inventory work the retry pass picks up still does.
         let carries_template_inventory = |batch: &dirty_state::DirtyFacetBatch| {

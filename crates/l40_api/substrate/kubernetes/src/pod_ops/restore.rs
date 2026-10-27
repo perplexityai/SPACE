@@ -248,6 +248,10 @@ impl KubernetesSubstrate {
         // suspended with there, so that refusal is kept for when there's no
         // source node.
         let mut unordered = None;
+        // A plan read back from the restore annotations on the active
+        // execution's pod, in any phase, belongs to a restore already
+        // materialized for that execution; it is never redirected.
+        let from_live_pod = existing.is_some();
         let storage_uri = match existing.as_ref().and_then(|plan| plan.storage_uri.clone()) {
             Some(storage_uri) => Some(storage_uri),
             None => {
@@ -290,6 +294,7 @@ impl KubernetesSubstrate {
         // Refused remotely, the restore has only the source node's local copy:
         // a node that's gone has none, and a node-only pod there would never
         // come up. One that's registered but not ready may come back.
+        let unordered_refusal = unordered.is_some();
         if storage_uri.is_none()
             && let Some(unordered) = unordered
         {
@@ -314,6 +319,15 @@ impl KubernetesSubstrate {
                     .to_string(),
                 phase: None,
             });
+        }
+        if !from_live_pod
+            && !unordered_refusal
+            && let (Some(source_node), None) = (source_node_name.as_deref(), storage_uri.as_ref())
+            && let Some(redirect) = self
+                .cpu_incompatible_local_source_redirect(sandbox, source_node)
+                .await?
+        {
+            return Ok(redirect);
         }
         Ok(SuspendRestorePlan {
             source_node_name,

@@ -1975,6 +1975,15 @@ impl KubernetesSubstrate {
         let environment = self
             .resolve_pod_environment_for_claim(&sandbox, &claim, &pod_create_context)
             .await?;
+        let excluded_host_cpus = self
+            .resolve_restore_excluded_host_cpus_for_claim(
+                &sandbox,
+                &claim,
+                &pod_create_context,
+                node_group_placement.placement(),
+                environment.as_ref(),
+            )
+            .await?;
 
         let auto_lifecycle = match self
             .store
@@ -2088,6 +2097,7 @@ impl KubernetesSubstrate {
                     node_group_placement: node_group_placement.placement(),
                     environment,
                     client_id: pod_client.as_ref(),
+                    excluded_host_cpus: &excluded_host_cpus,
                 },
                 pod_create_context,
             ),
