@@ -1,6 +1,7 @@
 //! `SyncFirewallRules`: node-ctl delivers this node's firewall assignment,
 //! which is durably accepted and then applied to one slot or every eligible
-//! slot; a node-wide binding also gates each runtime launch on it. Only a
+//! slot, or asks a verification round's question, or both. A node-wide
+//! binding also gates each runtime launch on the accepted assignment. Only a
 //! test fixture binds the node, slots and record (`fixture`); without one, as
 //! on every production node, the RPC refuses after authorization and launches
 //! are unchanged.
