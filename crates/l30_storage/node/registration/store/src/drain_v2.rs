@@ -567,6 +567,44 @@ impl LockedV2Node {
     }
 }
 
+/// Whether `node_id`'s row is still the v2 drain a listing read: the v2
+/// engine in `phase` (`None`: a cancel pending) under `generation`, on the
+/// machine registration recorded then, `k8s_node_uid` and `instance_id` as
+/// listed (either may be absent). An undrain or another phase change moves
+/// the phase; a registration that takes the row for another machine changes
+/// the UID or the instance, or clears the drain. Takes no lock: the loop
+/// reads it just before an effect on the node, a Kubernetes patch or a
+/// `DrainNode` call, which no row lock may span.
+pub async fn v2_node_as_listed(
+    executor: impl Executor<'_>,
+    node_id: NodeId,
+    phase: Option<&str>,
+    generation: i64,
+    k8s_node_uid: Option<&str>,
+    instance_id: Option<&str>,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM nodes n
+               LEFT JOIN node_k8s k ON k.node_id = n.id
+              WHERE n.id = $1
+                AND n.drain_engine = 'v2'
+                AND (n.drain_status->>'generation')::BIGINT = $2
+                AND k.k8s_node_uid IS NOT DISTINCT FROM $3::TEXT
+                AND k.instance_id IS NOT DISTINCT FROM $4::TEXT
+                AND n.drain_phase IS NOT DISTINCT FROM $5::TEXT
+         )"
+    ))
+    .bind(node_id)
+    .bind(generation)
+    .bind(k8s_node_uid)
+    .bind(instance_id)
+    .bind(phase)
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
 /// Record what holds the locked node from its terminate transaction's fence
 /// in `drain_last_error`. The caller must pass its open transaction.
 pub async fn record_terminate_held<C>(
@@ -927,22 +965,29 @@ static FINISH_V2_CANCEL_STATEMENT: std::sync::LazyLock<String> = std::sync::Lazy
           WHERE id = $1
             AND drain_engine = 'v2'
             AND drain_phase IS NULL
-            AND {GENERATION} = $2"
+            AND {GENERATION} = $2
+            AND (SELECT k.k8s_node_uid FROM node_k8s k WHERE k.node_id = nodes.id)
+                IS NOT DISTINCT FROM $3::TEXT"
     ))
 });
 
 /// Clear an undrained v2 row's columns once its generation `generation` is
-/// cancelled on the node; false for a row that is no longer that
-/// generation's cancel (a v2 engine with no phase).
+/// cancelled on the node, while registration still records `k8s_node_uid`
+/// for it (absent: no UID, or no `node_k8s` row), the UID whose cordon the
+/// cancel lifted; false for a row that is no longer that generation's
+/// cancel (a v2 engine with no phase), or whose Node registration now
+/// records under another UID.
 pub async fn finish_v2_cancel(
     executor: impl Executor<'_>,
     node_id: NodeId,
     generation: i64,
+    k8s_node_uid: Option<&str>,
 ) -> Result<bool, DbError> {
     Ok(
         sqlx::query(sqlx::AssertSqlSafe(FINISH_V2_CANCEL_STATEMENT.as_str()))
             .bind(node_id)
             .bind(generation)
+            .bind(k8s_node_uid)
             .execute(executor.into_sqlx())
             .await?
             .rows_affected()
