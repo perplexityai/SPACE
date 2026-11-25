@@ -95,7 +95,10 @@ pub mod removal;
 mod resolution;
 mod twin;
 
-pub use objects::{ObjectAccessError, ReleaseObjects, S3ReleaseObjects, TwinMetadataTarget};
+pub use objects::{
+    MAX_RELEASE_OBJECT_BYTES, ObjectAccessError, ReleaseObjects, S3ReleaseObjects,
+    TwinMetadataTarget,
+};
 pub use resolution::{resolved_release, resolved_release_sql};
 pub use twin::{InsertTwin, insert_twin};
 
