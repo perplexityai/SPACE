@@ -17,7 +17,7 @@ PATH = "/tmp/space-smoke-v2-held.txt"
 # Long enough for the idle sandbox to be seen held and answering under the
 # drain (its last command is the file read there), and well under the bench's
 # 120 s eviction floor (`minIdleSecs` in space-sandbox-manager-local's
-# values.yaml), which counts from that same command: the idle suspend lands
+# values-kind.yaml), which counts from that same command: the idle suspend lands
 # at about 45 s, so its upload and the next report have more than a minute
 # before eviction may drop the node's rows, where an idle policy equal to the
 # floor left them one 15 s eviction interval. The drain finds it running: the
