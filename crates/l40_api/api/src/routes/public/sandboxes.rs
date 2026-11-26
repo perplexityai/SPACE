@@ -681,13 +681,12 @@ async fn with_native_create_defaults(
     mut request: CreateSandboxRequest,
 ) -> Result<CreateSandboxRequest, PublicApiError> {
     if request.auto_lifecycle.is_none() {
-        let template_default =
-            crate::controllers::sandbox::template_desired_default_auto_lifecycle(
-                db,
-                request.template.name().as_str(),
-            )
-            .await
-            .map_err(database_error)?;
+        let template_default = pplx_space_template_store::default_auto_lifecycle_policies::desired(
+            db,
+            request.template.name(),
+        )
+        .await
+        .map_err(database_error)?;
         request.auto_lifecycle =
             Some(template_default.unwrap_or_else(native_server_default_auto_lifecycle));
     }
