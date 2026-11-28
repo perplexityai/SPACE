@@ -10,9 +10,9 @@
 //! this cache. A cached Generic value cannot authorize private artifacts after
 //! a visibility transition.
 //!
-//! ## Not the same thing as `visibility_pool`
+//! ## Not the same thing as `visibility_db`
 //!
-//! `ClusterApiService::visibility_pool` sidelines the lookup onto its own small
+//! `ClusterApiService::visibility_db` sidelines the lookup onto its own small
 //! pool so it cannot starve release resolution. That protects *release
 //! resolution from this lookup*. This cache protects *the lookup's consumers
 //! from a failed lookup*. Neither substitutes for the other, and the sideline

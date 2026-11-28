@@ -107,7 +107,7 @@ async fn prefetch_resolution_rechecks_cached_generic_after_privacy_transition(
     ))
     .bind("prefetch-transition")
     .bind(owner.as_uuid())
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     fixture
         .service

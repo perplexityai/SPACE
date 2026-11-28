@@ -147,7 +147,7 @@ async fn row_reverted_reap_cannot_register_a_teardown_snapshot() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 1, "suspended", false).await?;
     insert_execution(pool, sandbox_id, 2, "replaced", false).await?;
@@ -176,7 +176,7 @@ async fn teardown_backup_below_the_active_generation_is_refused() -> TestResult 
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 1, "forgotten", false).await?;
     insert_execution(pool, sandbox_id, 2, "running", true).await?;
@@ -202,7 +202,7 @@ async fn teardown_backup_of_the_active_generation_registers_and_replays() -> Tes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 3, "running", true).await?;
     sqlx::query(sql!(
@@ -238,7 +238,7 @@ async fn teardown_backup_racing_a_retire_sees_the_retired_execution() -> TestRes
     let Some(fixture) = cluster_fixture_with_max_connections(5).await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 4, "creating", true).await?;
 
@@ -292,7 +292,7 @@ async fn teardown_backup_racing_a_newer_execution_sees_it() -> TestResult {
     let Some(fixture) = cluster_fixture_with_max_connections(5).await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 4, "creating", true).await?;
 
@@ -361,7 +361,7 @@ async fn retry_of_an_admitted_capture_registers_after_its_execution_is_supersede
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 4, "running", true).await?;
 
@@ -406,7 +406,7 @@ async fn registration_without_a_generation_is_not_fenced() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 1, "replaced", false).await?;
     insert_execution(pool, sandbox_id, 2, "running", true).await?;
@@ -436,7 +436,7 @@ async fn non_positive_generation_is_invalid() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 1, "running", true).await?;
 
@@ -470,7 +470,7 @@ async fn retired_teardown_off_the_source_node_is_told_it_was_superseded() -> Tes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, _, other_ip) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 1, "forgotten", false).await?;
     insert_execution(pool, sandbox_id, 2, "running", true).await?;
@@ -499,7 +499,7 @@ async fn retired_execution_without_a_successor_still_registers() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 5, "forgotten", false).await?;
 
@@ -527,7 +527,7 @@ async fn only_a_newer_execution_that_ran_supersedes() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 5, "forgotten", false).await?;
     insert_execution(pool, sandbox_id, 6, "replaced", false).await?;
@@ -575,7 +575,7 @@ async fn last_execution_on_no_node_keeps_its_capture() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 1, "running", true).await?;
     let earlier = SnapshotId::new();
@@ -626,7 +626,7 @@ async fn verdict_only_registration_persists_nothing() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 1, "running", true).await?;
     let ready_attempt = SnapshotId::new();
@@ -696,7 +696,7 @@ async fn the_reply_says_whether_the_fence_admitted_the_registration() -> TestRes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 1, "running", true).await?;
     let begin = |request: BeginArtifactBackupRequest| {
@@ -753,7 +753,7 @@ async fn apply_rollback_of_a_restore_with_a_durable_source(
     fixture: &ClusterFixture,
     retirement: AbandonedRestoreRetirement,
 ) -> TestResult<(SandboxId, std::net::IpAddr, String)> {
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     let node_id: NodeId = sqlx::query_scalar(sql!("SELECT id FROM nodes WHERE host(address) = $1"))
         .bind(source_ip.to_string())
@@ -858,7 +858,7 @@ async fn a_rolled_back_restore_cannot_register_a_teardown_snapshot() -> TestResu
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, state) = apply_rollback_of_a_restore_with_a_durable_source(
         &fixture,
         AbandonedRestoreRetirement::Enabled,
@@ -922,7 +922,7 @@ async fn a_rolled_back_restore_keeps_its_capture_with_retirement_disabled() -> T
     )
     .await?;
     assert_eq!(
-        snapshot_state(&fixture.service.pool, relaunched_capture).await?,
+        snapshot_state(&fixture.db.pool, relaunched_capture).await?,
         "creating"
     );
     Ok(())
@@ -941,7 +941,7 @@ async fn captures_order_by_the_generation_that_took_them() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 4, "running", true).await?;
     let (older, newer) = (LocalArtifactId::new(), LocalArtifactId::new());
@@ -1022,7 +1022,7 @@ async fn an_unvouched_generation_fences_but_orders_nothing() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
     insert_execution(pool, sandbox_id, 4, "running", true).await?;
     let (older, newer) = (LocalArtifactId::new(), LocalArtifactId::new());

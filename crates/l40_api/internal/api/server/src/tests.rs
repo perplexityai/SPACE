@@ -82,7 +82,7 @@ fn verify_proto_route_token(
 
 struct ClusterFixture {
     service: ClusterApiService,
-    _db: TestDb,
+    db: TestDb,
 }
 
 /// The static token the reviewed ClusterApi also accepts.
@@ -169,7 +169,7 @@ async fn transfer_registry_covers_kubernetes_sources() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     for (managed_by, role, address, expected_endpoint) in [
         (
             "space",
@@ -315,7 +315,7 @@ async fn runtime_recipe_authenticates_empty_nodes_without_inventing_policy() -> 
         return Ok(());
     };
     let node = NodeId::new();
-    insert_data_plane_worker_node(&fixture.service.pool, node, "192.0.2.20").await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node, "192.0.2.20").await?;
     let message = GetNodeRuntimeDesiredStateRequest {
         node_id: node.to_string(),
         role: Some(ProtoNodeRole::Worker as i32),
@@ -351,9 +351,8 @@ async fn cluster_fixture_with_max_connections(
     let Some(db) = try_pg_test_db_with_max_connections(max_connections).await? else {
         return Ok(None);
     };
-    let pool = db.pool.clone();
     let service = ClusterApiService::with_security_state(
-        pool,
+        Db::from(db.pool.clone()),
         Some(test_route_ed25519_authority()),
         std::sync::Arc::new(test_ecw_credential_keyring()),
     )
@@ -366,7 +365,7 @@ async fn cluster_fixture_with_max_connections(
     // that want a live cache ask for one with `with_visibility_cache`.
     .with_template_visibility_cache(disabled_visibility_cache());
 
-    Ok(Some(ClusterFixture { service, _db: db }))
+    Ok(Some(ClusterFixture { service, db }))
 }
 
 /// Rebuild a fixture around a different visibility cache. Purely so its call
@@ -382,7 +381,7 @@ fn with_visibility_cache(
 ) -> ClusterFixture {
     ClusterFixture {
         service: fixture.service.with_template_visibility_cache(cache),
-        _db: fixture._db,
+        db: fixture.db,
     }
 }
 
@@ -455,13 +454,10 @@ async fn register_template(service: &ClusterApiService, name: &str) -> Result<()
     register_template_with_org(service, name, None).await
 }
 
-async fn template_org_id(
-    service: &ClusterApiService,
-    name: &str,
-) -> Result<Option<Uuid>, sqlx::Error> {
+async fn template_org_id(pool: &sqlx::PgPool, name: &str) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<Uuid>>("SELECT org_id FROM templates WHERE name = $1")
         .bind(name)
-        .fetch_one(&service.pool)
+        .fetch_one(pool)
         .await
 }
 
@@ -547,11 +543,11 @@ async fn private_base_fixture() -> TestResult<PrivateBaseFixture> {
     .await?;
     let release_id = Uuid::now_v7();
     sqlx::query(sql!("INSERT INTO template_releases (id, template_name, type, hash, org_id) VALUES ($1, 'private-base', 'fc', $2, $3)"))
-        .bind(release_id).bind(&hash).bind(owner).execute(&fixture.service.pool).await?;
+        .bind(release_id).bind(&hash).bind(owner).execute(&fixture.db.pool).await?;
     sqlx::query(sql!("INSERT INTO template_release_tags (template_name, template_release_id, tag) VALUES ('private-base', $1, 'stable')"))
-        .bind(release_id).execute(&fixture.service.pool).await?;
+        .bind(release_id).execute(&fixture.db.pool).await?;
     sqlx::query(sql!("INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string, org_id) VALUES ($1, 's3://private/rootfs?region=us-east-2', $2)"))
-        .bind(release_id).bind(owner).execute(&fixture.service.pool).await?;
+        .bind(release_id).bind(owner).execute(&fixture.db.pool).await?;
 
     Ok(PrivateBaseFixture {
         cluster: fixture,
@@ -607,7 +603,7 @@ async fn scoped_release_lookup_hides_private_bases(
         sqlx::query(sql!(
             "UPDATE templates SET visibility = 'generic' WHERE name = 'private-base'"
         ))
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
         let shared = lookup("private-base", Some(stranger.clone()))
             .await?
@@ -617,7 +613,7 @@ async fn scoped_release_lookup_hides_private_bases(
         sqlx::query(sql!(
             "UPDATE templates SET visibility = 'org_specific' WHERE name = 'private-base'"
         ))
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
         let denied = lookup("private-base", Some(stranger.clone()))
             .await
@@ -750,13 +746,13 @@ async fn register_template_without_org_keeps_system_template_unowned() -> TestRe
 
     register_template(&fixture.service, &template_name).await?;
     assert_eq!(
-        template_org_id(&fixture.service, &template_name).await?,
+        template_org_id(&fixture.db.pool, &template_name).await?,
         None
     );
 
     register_template(&fixture.service, &template_name).await?;
     assert_eq!(
-        template_org_id(&fixture.service, &template_name).await?,
+        template_org_id(&fixture.db.pool, &template_name).await?,
         None
     );
 
@@ -785,7 +781,7 @@ async fn concurrent_register_template_is_idempotent() -> TestResult {
         handle.await??;
     }
     assert_eq!(
-        template_org_id(&fixture.service, &template_name).await?,
+        template_org_id(&fixture.db.pool, &template_name).await?,
         Some(org_id)
     );
 
@@ -810,7 +806,7 @@ async fn register_template_with_org_cannot_adopt_unowned_template() -> TestResul
     .expect_err("tenant cannot adopt an unowned template");
     assert_eq!(error.code(), Code::PermissionDenied);
     assert_eq!(
-        template_org_id(&fixture.service, &template_name).await?,
+        template_org_id(&fixture.db.pool, &template_name).await?,
         None
     );
     Ok(())
@@ -835,7 +831,7 @@ async fn register_template_without_org_preserves_existing_owner() -> TestResult 
         .expect_err("omitting the org cannot bypass existing ownership");
     assert_eq!(error.code(), Code::PermissionDenied);
     assert_eq!(
-        template_org_id(&fixture.service, &template_name).await?,
+        template_org_id(&fixture.db.pool, &template_name).await?,
         Some(tenant_org_id)
     );
     Ok(())
@@ -859,7 +855,7 @@ async fn register_template_does_not_reactivate_deleting_or_deleted_template() ->
         )
         .bind(&template_name)
         .bind(desired_state)
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
 
         let error = register_template_with_org(
@@ -878,7 +874,7 @@ async fn register_template_does_not_reactivate_deleting_or_deleted_template() ->
              WHERE name = $1",
         )
         .bind(&template_name)
-        .fetch_one(&fixture.service.pool)
+        .fetch_one(&fixture.db.pool)
         .await?;
         assert_eq!(actual_state, desired_state);
         assert!(delete_requested_at_preserved);
@@ -911,7 +907,7 @@ async fn register_template_with_different_org_rejects_existing_owner() -> TestRe
 
     assert_eq!(error.code(), Code::PermissionDenied);
     assert_eq!(
-        template_org_id(&fixture.service, &template_name).await?,
+        template_org_id(&fixture.db.pool, &template_name).await?,
         Some(original_org_id)
     );
     Ok(())
@@ -953,7 +949,7 @@ async fn build_release_keeps_the_submitting_org_and_rejects_another_owner() -> T
     assert_eq!(rejected.unwrap_err().code(), Code::PermissionDenied);
     let (template_org, release_org): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(sql!(
         "SELECT t.org_id, r.org_id FROM templates t JOIN template_releases r ON r.template_name = t.name WHERE t.name = $1"
-    )).bind(&name).fetch_one(&fixture.service.pool).await?;
+    )).bind(&name).fetch_one(&fixture.db.pool).await?;
     assert_eq!((template_org, release_org), (Some(owner), Some(owner)));
     Ok(())
 }
@@ -968,7 +964,7 @@ async fn register_template_release_reuses_a_bare_hash_release() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     register_template(&fixture.service, "code-runtime").await?;
     let bare = "c".repeat(64);
     let canonical = format!("sha256:{bare}");
@@ -1042,7 +1038,7 @@ async fn register_template_release_prefers_the_duplicate_that_owns_a_location() 
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     register_template(&fixture.service, "code-runtime").await?;
 
     // The older row is always the bare one; the location sits on the older
@@ -1272,7 +1268,7 @@ async fn storage_policy_rejects_registration_without_changing_release_or_tags() 
         let hashes: Vec<String> = sqlx::query_scalar(sql!(
             "SELECT hash FROM template_releases WHERE template_name = 'code-runtime'"
         ))
-        .fetch_all(&fixture.service.pool)
+        .fetch_all(&fixture.db.pool)
         .await?;
         assert_eq!(hashes, std::slice::from_ref(&original_hash));
         let latest = fixture
@@ -1348,7 +1344,7 @@ async fn register_template_release_persists_execution_metadata_write_once() -> T
     };
     // Releases are write-once per `(template_name, hash)` here: the schema in
     // which the old index stands.
-    ensure_old_index(&fixture.service.pool).await?;
+    ensure_old_index(&fixture.db.pool).await?;
     register_template(&fixture.service, "code-runtime").await?;
 
     let digest_a = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1358,7 +1354,7 @@ async fn register_template_release_persists_execution_metadata_write_once() -> T
     let arm = ExecutionMetadata::initial_firecracker(Arch::Aarch64, vec![]);
 
     let stored_execution = |hash: &str| {
-        let pool = fixture.service.pool.clone();
+        let pool = fixture.db.pool.clone();
         let hash = hash.to_string();
         async move {
             sqlx::query_scalar::<_, Option<serde_json::Value>>(sql!(
@@ -1414,7 +1410,7 @@ async fn register_template_release_persists_execution_metadata_write_once() -> T
         assert_eq!(error.code(), Code::AlreadyExists);
         let count: i64 = sqlx::query_scalar(sql!(
             "SELECT count(*) FROM template_release_tags WHERE template_name = 'code-runtime' AND tag = 'conflicting'"
-        )).fetch_one(&fixture.service.pool).await?;
+        )).fetch_one(&fixture.db.pool).await?;
         assert_eq!(count, 0);
     }
 
@@ -1456,7 +1452,7 @@ async fn tags_only_republication_leaves_locations_and_metadata_unchanged() -> Te
     let storage_a = "s3://bucket/templates/code-runtime/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?region=us-east-1";
     let storage_b = "s3://bucket/templates/code-runtime/sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?region=us-east-1";
     let stored = |hash: &str| {
-        let pool = fixture.service.pool.clone();
+        let pool = fixture.db.pool.clone();
         let hash = hash.to_string();
         async move {
             sqlx::query_as::<_, (Option<String>, i64)>(sql!(
@@ -1547,7 +1543,7 @@ async fn find_template_release_by_hash_resolves_bare_hash() -> TestResult {
              RETURNING id",
     )
     .bind(bare)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO template_release_storage_locations
@@ -1556,7 +1552,7 @@ async fn find_template_release_by_hash_resolves_bare_hash() -> TestResult {
     )
     .bind(release_id)
     .bind(&storage)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     // Querying by the bare digest resolves the row (today this
@@ -1751,7 +1747,7 @@ async fn template_release_resolution_characterization() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (generic, private_name) = ("resolver-fixture", "resolver-fixture-private");
     let (untagged, deleting_name) = ("resolver-fixture-untagged", "resolver-fixture-deleting");
     let (owner, other) = (SEEDED_ORG_ID, Uuid::from_u128(0x5e50_1e00));
@@ -2091,7 +2087,7 @@ async fn list_warm_pool_template_releases_excludes_disabled_pool_configs() -> Te
         .bind(release_id)
         .bind(target_ready_slots)
         .bind(enabled)
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
     }
 
@@ -2158,7 +2154,7 @@ async fn list_warm_pool_template_releases_protects_republished_retained_release(
     )
     .bind(republished_id)
     .bind(current_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(
         "UPDATE template_release_tags
@@ -2166,7 +2162,7 @@ async fn list_warm_pool_template_releases_protects_republished_retained_release(
          WHERE template_release_id = $1",
     )
     .bind(current_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(
         "UPDATE template_release_tags
@@ -2176,7 +2172,7 @@ async fn list_warm_pool_template_releases_protects_republished_retained_release(
     )
     .bind(republished_id)
     .bind(republished_hash)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO warm_pool_policies (
@@ -2184,7 +2180,7 @@ async fn list_warm_pool_template_releases_protects_republished_retained_release(
              max_ready_slots, retain_releases
          ) VALUES ('code-runtime', 'fc', 2, 4096, 1, 10, 1)",
     )
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     let releases = fixture
@@ -2228,7 +2224,7 @@ async fn base_snapshot_policy_state_prefers_requesting_node_inventory() -> TestR
     .bind(worker_id)
     .bind(worker_addr.to_string())
     .bind(other_worker_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO template_base_snapshot_policies (
@@ -2236,7 +2232,7 @@ async fn base_snapshot_policy_state_prefers_requesting_node_inventory() -> TestR
              )
              VALUES ('app-runtime', TRUE, 2, 1024)",
     )
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO node_template_inventory (
@@ -2253,7 +2249,7 @@ async fn base_snapshot_policy_state_prefers_requesting_node_inventory() -> TestR
     )
     .bind(worker_id)
     .bind(other_worker_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     let mut request = Request::new(GetNodeTemplateBaseSnapshotPolicyStateRequest {
@@ -2299,7 +2295,7 @@ async fn template_desired_state_projects_snapshot_pool_shape() -> TestResult {
     )
     .bind(worker_id)
     .bind(worker_addr.to_string())
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO template_base_snapshot_policies (
@@ -2307,13 +2303,13 @@ async fn template_desired_state_projects_snapshot_pool_shape() -> TestResult {
              )
              VALUES ('seed', TRUE, 1, 512)",
     )
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO template_pool_policies (template, target_count, boot_mode)
              VALUES ('seed', 3, 'snapshot')",
     )
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     let mut request = Request::new(GetNodeTemplateDesiredStateRequest {
@@ -2366,14 +2362,14 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
     )
     .bind(node_id)
     .bind(node_addr.to_string())
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO nodes (id, address, role, managed_by, state)
              VALUES ($1, '10.0.0.10'::INET, 'worker', 'k8s', 'registered')",
     )
     .bind(other_node_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO sandboxes (
@@ -2393,7 +2389,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
     )
     .bind(other_node_sandbox_id)
     .bind(other_node_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     // An unclaimed warm-pool slot reserves its sandbox id before any
@@ -2402,14 +2398,14 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
     sqlx::query("INSERT INTO templates (id, name) VALUES ($1, $2)")
         .bind(Uuid::now_v7())
         .bind(&template_name)
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
     let template_release_id: Uuid = sqlx::query_scalar(
         "INSERT INTO template_releases (template_name, type, hash)
              VALUES ($1, 'fc', 'testhash') RETURNING id",
     )
     .bind(&template_name)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     let pool_config_id: Uuid = sqlx::query_scalar(
         "INSERT INTO kubernetes_pool_configs
@@ -2418,7 +2414,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
              VALUES ($1, 1, 512, 1, 1, 1, 'sandboxes') RETURNING id",
     )
     .bind(template_release_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO kubernetes_pool_slots
@@ -2431,7 +2427,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
     .bind(pool_reserved_sandbox_id)
     .bind(&template_name)
     .bind(format!("pool-pod-{pool_reserved_sandbox_id}"))
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     sqlx::query(
@@ -2458,7 +2454,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
     .bind(sqlx::types::Json(
         pplx_space_net_common::NetworkPolicyV1::default(),
     ))
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     sqlx::query(
@@ -2471,7 +2467,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
                  ($1, 'tcp', 9013, 'private', 'ecw', 'open', 'pending')",
     )
     .bind(sandbox_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     let mut request = Request::new(GetNodeSandboxDesiredStateRequest {
@@ -2516,7 +2512,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
     )
     .bind(sandbox_id)
     .bind(node_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     let mut request = Request::new(GetNodeSandboxDesiredStateRequest {
@@ -2565,10 +2561,10 @@ async fn data_plane_route_resolve_without_attach_token_requires_the_edge_identit
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let session_id = format!("term_{}", Uuid::now_v7());
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.11").await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_active_execution(&fixture.service.pool, sandbox_id, "10.80.0.42", 42).await?;
-    insert_data_plane_session(&fixture.service.pool, &session_id, sandbox_id).await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.11").await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_active_execution(&fixture.db.pool, sandbox_id, "10.80.0.42", 42).await?;
+    insert_data_plane_session(&fixture.db.pool, &session_id, sandbox_id).await?;
     let tokenless = || ResolveDataPlaneSessionRouteRequest {
         session_id: session_id.clone(),
         protocol_session_id: None,
@@ -2615,11 +2611,11 @@ async fn data_plane_route_resolve_hydrates_backend_and_bumps_generation() -> Tes
     let sandbox_id = SandboxId::new();
     let session_id = format!("term_{}", Uuid::now_v7());
 
-    insert_data_plane_worker_node(&fixture.service.pool, first_node, "10.0.0.11").await?;
-    insert_data_plane_worker_node(&fixture.service.pool, second_node, "10.0.0.12").await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, first_node).await?;
-    insert_active_execution(&fixture.service.pool, sandbox_id, "10.80.0.42", 42).await?;
-    insert_data_plane_session(&fixture.service.pool, &session_id, sandbox_id).await?;
+    insert_data_plane_worker_node(&fixture.db.pool, first_node, "10.0.0.11").await?;
+    insert_data_plane_worker_node(&fixture.db.pool, second_node, "10.0.0.12").await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, first_node).await?;
+    insert_active_execution(&fixture.db.pool, sandbox_id, "10.80.0.42", 42).await?;
+    insert_data_plane_session(&fixture.db.pool, &session_id, sandbox_id).await?;
 
     let response = fixture
         .service
@@ -2657,7 +2653,7 @@ async fn data_plane_route_resolve_hydrates_backend_and_bumps_generation() -> Tes
     sqlx::query("UPDATE sandboxes SET active_node_id = $2 WHERE id = $1")
         .bind(sandbox_id)
         .bind(second_node)
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
 
     let migrated = fixture
@@ -2718,14 +2714,13 @@ async fn data_plane_route_resolve_mints_service_port_route_token_for_port_sessio
     let sandbox_id = SandboxId::new();
     let session_id = format!("port_{}", Uuid::now_v7());
 
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.13").await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.13").await?;
     let node_api = sim_worker_node_api(node_id).await?;
-    insert_data_plane_direct_node_endpoint(&fixture.service.pool, node_id, node_api.endpoint())
-        .await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_active_execution(&fixture.service.pool, sandbox_id, "10.80.0.13", 13).await?;
+    insert_data_plane_direct_node_endpoint(&fixture.db.pool, node_id, node_api.endpoint()).await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_active_execution(&fixture.db.pool, sandbox_id, "10.80.0.13", 13).await?;
     insert_data_plane_session_with_protocol(
-        &fixture.service.pool,
+        &fixture.db.pool,
         &session_id,
         None,
         sandbox_id,
@@ -2739,7 +2734,7 @@ async fn data_plane_route_resolve_mints_service_port_route_token_for_port_sessio
          WHERE session_id = $1"
     ))
     .bind(&session_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     let response = fixture
@@ -2778,7 +2773,7 @@ async fn data_plane_route_resolve_mints_service_port_route_token_for_port_sessio
         "UPDATE sandboxes SET lifecycle = 'suspended', active_node_id = NULL WHERE id = $1"
     ))
     .bind(sandbox_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     let error = fixture
         .service
@@ -2806,13 +2801,13 @@ async fn data_plane_route_resolve_reports_missing_k8s_backend_endpoint() -> Test
     let session_id = format!("term_{}", Uuid::now_v7());
 
     insert_data_plane_k8s_worker_node_without_address(
-        &fixture.service.pool,
+        &fixture.db.pool,
         node_id,
         "ip-192-0-2-178.ec2.internal",
     )
     .await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_data_plane_session(&fixture.service.pool, &session_id, sandbox_id).await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_data_plane_session(&fixture.db.pool, &session_id, sandbox_id).await?;
 
     let err = fixture
         .service
@@ -2844,10 +2839,10 @@ async fn data_plane_revocation_state_reports_persisted_epoch_and_reason() -> Tes
     let session_id = format!("proto_{}", Uuid::now_v7());
     let protocol_session_id = format!("proto_{}", Uuid::now_v7());
 
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.21").await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.21").await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
     insert_data_plane_session_with_protocol(
-        &fixture.service.pool,
+        &fixture.db.pool,
         &session_id,
         Some(&protocol_session_id),
         sandbox_id,
@@ -2867,7 +2862,7 @@ async fn data_plane_revocation_state_reports_persisted_epoch_and_reason() -> Tes
           WHERE session_id = $1"
     ))
     .bind(&session_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     let state = fixture
@@ -2898,10 +2893,10 @@ async fn data_plane_process_binding_is_idempotent_and_conflict_checked() -> Test
     let sandbox_id = SandboxId::new();
     let session_id = format!("term_{}", Uuid::now_v7());
 
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.41").await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_active_execution(&fixture.service.pool, sandbox_id, "10.80.0.41", 41).await?;
-    insert_data_plane_session(&fixture.service.pool, &session_id, sandbox_id).await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.41").await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_active_execution(&fixture.db.pool, sandbox_id, "10.80.0.41", 41).await?;
+    insert_data_plane_session(&fixture.db.pool, &session_id, sandbox_id).await?;
 
     let first = fixture
         .service
@@ -2969,10 +2964,10 @@ async fn data_plane_session_state_follows_its_process() -> TestResult {
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.43").await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.43").await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
     let state = |session_id: String| {
-        let pool = fixture.service.pool.clone();
+        let pool = fixture.db.pool.clone();
         async move {
             sqlx::query_scalar::<_, String>(
                 "SELECT state FROM data_plane_sessions WHERE session_id = $1",
@@ -3007,7 +3002,7 @@ async fn data_plane_session_state_follows_its_process() -> TestResult {
         (&untracked_id, false),
     ] {
         insert_data_plane_session_with_protocol(
-            &fixture.service.pool,
+            &fixture.db.pool,
             session_id,
             None,
             sandbox_id,
@@ -3017,7 +3012,7 @@ async fn data_plane_session_state_follows_its_process() -> TestResult {
         // As the public API creates a session.
         sqlx::query("UPDATE data_plane_sessions SET state = 'pending' WHERE session_id = $1")
             .bind(session_id)
-            .execute(&fixture.service.pool)
+            .execute(&fixture.db.pool)
             .await?;
         fixture
             .service
@@ -3057,7 +3052,7 @@ async fn data_plane_session_state_follows_its_process() -> TestResult {
 
     sqlx::query("UPDATE data_plane_sessions SET state = 'revoked' WHERE session_id = $1")
         .bind(&revoked_id)
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
     let revoked = fixture
         .service
@@ -3083,9 +3078,9 @@ async fn data_plane_reconnect_record_updates_public_diagnostics() -> TestResult 
     let sandbox_id = SandboxId::new();
     let session_id = format!("term_{}", Uuid::now_v7());
 
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.42").await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_data_plane_session(&fixture.service.pool, &session_id, sandbox_id).await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.42").await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_data_plane_session(&fixture.db.pool, &session_id, sandbox_id).await?;
 
     let first = fixture
         .service
@@ -3130,17 +3125,17 @@ async fn data_plane_route_resolve_validates_token_and_scope() -> TestResult {
     let sandbox_id = SandboxId::new();
     let session_id = format!("term_{}", Uuid::now_v7());
 
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.31").await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_active_execution(&fixture.service.pool, sandbox_id, "10.80.0.31", 31).await?;
-    insert_data_plane_session(&fixture.service.pool, &session_id, sandbox_id).await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.31").await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_active_execution(&fixture.db.pool, sandbox_id, "10.80.0.31", 31).await?;
+    insert_data_plane_session(&fixture.db.pool, &session_id, sandbox_id).await?;
     sqlx::query(
         "UPDATE data_plane_sessions
              SET token_hash = 'tokenhash',
                  token_expires_at = NOW() + ('5 minutes')::INTERVAL,
                  scopes = ARRAY['terminal:connect']",
     )
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     // Valid attach credentials work without tokenless refresh authority.
@@ -3215,14 +3210,13 @@ async fn ecw_route_resolve_allows_envd_with_api_key() -> TestResult {
     let api_key = "ecw-api-key";
     let api_key_hash = sha256_hex(api_key);
 
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.41").await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.41").await?;
     let node_api = sim_worker_node_api(node_id).await?;
-    insert_data_plane_direct_node_endpoint(&fixture.service.pool, node_id, node_api.endpoint())
-        .await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_active_execution(&fixture.service.pool, sandbox_id, "10.90.0.41", 1).await?;
-    mark_sandbox_command_ready_pending(&fixture.service.pool, sandbox_id).await?;
-    insert_e2b_api_key(&fixture.service.pool, api_key_hash.as_str()).await?;
+    insert_data_plane_direct_node_endpoint(&fixture.db.pool, node_id, node_api.endpoint()).await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_active_execution(&fixture.db.pool, sandbox_id, "10.90.0.41", 1).await?;
+    mark_sandbox_command_ready_pending(&fixture.db.pool, sandbox_id).await?;
+    insert_e2b_api_key(&fixture.db.pool, api_key_hash.as_str()).await?;
 
     let route = fixture
         .service
@@ -3262,7 +3256,7 @@ async fn ecw_route_resolve_allows_envd_with_api_key() -> TestResult {
     let command_ready_pending: bool =
         sqlx::query_scalar("SELECT command_ready_pending FROM sandboxes WHERE id = $1")
             .bind(sandbox_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
     assert!(!command_ready_pending);
     Ok(())
@@ -3279,13 +3273,13 @@ async fn ecw_route_resolve_reports_missing_k8s_backend_endpoint() -> TestResult 
     let api_key_hash = sha256_hex(api_key);
 
     insert_data_plane_k8s_worker_node_without_address(
-        &fixture.service.pool,
+        &fixture.db.pool,
         node_id,
         "ip-192-0-2-178.ec2.internal",
     )
     .await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_e2b_api_key(&fixture.service.pool, api_key_hash.as_str()).await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_e2b_api_key(&fixture.db.pool, api_key_hash.as_str()).await?;
 
     let err = fixture
         .service
@@ -3335,9 +3329,9 @@ async fn ecw_route_resolve_allows_envd_with_envd_token() -> TestResult {
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
 
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.43").await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_active_execution(&fixture.service.pool, sandbox_id, "10.90.0.43", 43).await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.43").await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_active_execution(&fixture.db.pool, sandbox_id, "10.90.0.43", 43).await?;
     let token = ecw_test_token(sandbox_id, EcwTestTokenKind::Envd);
 
     let route = fixture
@@ -3395,9 +3389,9 @@ async fn ecw_route_resolve_rejects_traffic_token_for_envd() -> TestResult {
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
 
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.44").await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_active_execution(&fixture.service.pool, sandbox_id, "10.90.0.44", 44).await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.44").await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_active_execution(&fixture.db.pool, sandbox_id, "10.90.0.44", 44).await?;
     let traffic_token = ecw_test_token(sandbox_id, EcwTestTokenKind::Traffic);
 
     // The traffic token is handed to consumers of exposed service ports. It
@@ -3448,13 +3442,12 @@ async fn ecw_route_resolve_allows_service_with_traffic_token() -> TestResult {
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
 
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "10.0.0.42").await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.42").await?;
     let node_api = sim_worker_node_api(node_id).await?;
-    insert_data_plane_direct_node_endpoint(&fixture.service.pool, node_id, node_api.endpoint())
-        .await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    mark_sandbox_command_ready_pending(&fixture.service.pool, sandbox_id).await?;
-    insert_active_execution(&fixture.service.pool, sandbox_id, "10.90.0.42", 17).await?;
+    insert_data_plane_direct_node_endpoint(&fixture.db.pool, node_id, node_api.endpoint()).await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    mark_sandbox_command_ready_pending(&fixture.db.pool, sandbox_id).await?;
+    insert_active_execution(&fixture.db.pool, sandbox_id, "10.90.0.42", 17).await?;
     let token = ecw_test_token(sandbox_id, EcwTestTokenKind::Traffic);
 
     let ingress_route = fixture
@@ -3513,7 +3506,7 @@ async fn ecw_route_resolve_allows_service_with_traffic_token() -> TestResult {
     let command_ready_pending: bool =
         sqlx::query_scalar("SELECT command_ready_pending FROM sandboxes WHERE id = $1")
             .bind(sandbox_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
     assert!(!command_ready_pending);
     let exposure_count: i64 = sqlx::query_scalar(
@@ -3524,7 +3517,7 @@ async fn ecw_route_resolve_allows_service_with_traffic_token() -> TestResult {
            AND guest_port = 8080",
     )
     .bind(sandbox_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(exposure_count, 0);
 
@@ -3573,7 +3566,7 @@ async fn ecw_route_resolve_allows_service_with_traffic_token() -> TestResult {
         "UPDATE sandboxes SET lifecycle = 'suspended', active_node_id = NULL WHERE id = $1"
     ))
     .bind(sandbox_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     for (proof, expected, calls) in [
         (
@@ -3846,14 +3839,14 @@ async fn direct_origin_node_id_does_not_reactivate_soft_deleted_node() -> TestRe
              VALUES ($1, '10.0.0.12'::INET, 'worker', 'space', 'deleted')",
     )
     .bind(node_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO node_direct (node_id, name, node_api_endpoint, deleted_at)
              VALUES ($1, 'worker-1', '10.0.0.12:9802', NOW())",
     )
     .bind(node_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     let err = fixture
@@ -3870,7 +3863,7 @@ async fn direct_origin_node_id_does_not_reactivate_soft_deleted_node() -> TestRe
                   WHERE n.id = $1",
     )
     .bind(node_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(state, "deleted");
     assert!(deleted_at_present);
@@ -3952,7 +3945,7 @@ async fn seed_private_release(
     template: &str,
     owner: Uuid,
 ) -> TestResult<(Uuid, String)> {
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let hash = format!("sha256:{}", "b".repeat(64));
     register_template_with_org(&fixture.service, template, Some(OrgId::from_uuid(owner))).await?;
     sqlx::query(sql!(
@@ -4111,7 +4104,7 @@ async fn node_scoped_lookups_hide_unplaced_private_releases() -> TestResult {
     )
     .await?;
     let worker_ip = std::net::Ipv4Addr::new(10, 0, 0, 30);
-    insert_k8s_node(&fixture.service.pool, worker_ip, "worker").await?;
+    insert_k8s_node(&fixture.db.pool, worker_ip, "worker").await?;
     let unregistered_ip = std::net::Ipv4Addr::new(10, 0, 0, 99);
 
     for node_ip in [worker_ip, unregistered_ip] {
@@ -4148,7 +4141,7 @@ async fn placed_sandbox_unlocks_private_release_for_its_node_only() -> TestResul
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let owner = Uuid::parse_str("00000000-0000-0000-0000-000000000003")?;
     let (release_id, hash) = seed_private_release(&fixture, "private-base", owner).await?;
     let worker_a_ip = std::net::Ipv4Addr::new(10, 0, 0, 30);
@@ -4232,7 +4225,7 @@ async fn placed_sandbox_locations_resolve_for_its_node_only() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let worker_a_ip = std::net::Ipv4Addr::new(10, 0, 0, 40);
     let worker_b_ip = std::net::Ipv4Addr::new(10, 0, 0, 41);
     let worker_a = insert_k8s_node(pool, worker_a_ip, "worker").await?;
@@ -4685,7 +4678,7 @@ async fn fresh_build_grant_unlocks_private_base_for_builders_only() -> TestResul
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let owner = Uuid::parse_str("00000000-0000-0000-0000-000000000003")?;
     let stranger = Uuid::parse_str("00000000-0000-0000-0000-000000000002")?;
     let (_, hash) = seed_private_release(&fixture, "private-base", owner).await?;
@@ -4801,7 +4794,7 @@ async fn enabled_warm_pool_unlocks_private_release_for_registered_workers_only()
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let owner = Uuid::parse_str("00000000-0000-0000-0000-000000000003")?;
     let (release_id, hash) = seed_private_release(&fixture, "private-base", owner).await?;
     let worker_ip = std::net::Ipv4Addr::new(10, 0, 0, 30);
@@ -5050,11 +5043,11 @@ async fn seed_suspend_snapshot_with_identity(
     )?
     .with_execution_metadata(execution_metadata);
     let mut tx = service
-        .pool
+        .db
         .begin()
         .await
         .map_err(|e| tonic::Status::internal(format!("begin tx: {e}")))?;
-    snapshot_store::insert(&mut *tx, &snapshot)
+    snapshot_store::insert(&mut tx, &snapshot)
         .await
         .map_err(snapshot_insert_status)?;
     tx.commit()
@@ -5067,7 +5060,7 @@ async fn suspend_snapshot_preserves_federated_sandbox_space_org() -> TestResult 
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let (sandbox_id, org_id) = seed_federated_sandbox(&fixture.service.pool).await?;
+    let (sandbox_id, org_id) = seed_federated_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -5079,7 +5072,7 @@ async fn suspend_snapshot_preserves_federated_sandbox_space_org() -> TestResult 
              WHERE s.id = $1",
     )
     .bind(snapshot_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
 
     assert_eq!(snapshot_org_id, org_id);
@@ -5092,7 +5085,7 @@ async fn suspend_snapshot_rejects_reused_id_with_different_storage_uri() -> Test
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
     let original_storage_uri = test_storage_uri(sandbox_id, snapshot_id);
 
@@ -5120,7 +5113,7 @@ async fn suspend_snapshot_rejects_reused_id_with_different_storage_uri() -> Test
           WHERE snapshot_id = $1",
     )
     .bind(snapshot_id)
-    .fetch_all(&fixture.service.pool)
+    .fetch_all(&fixture.db.pool)
     .await?;
     assert_eq!(storage_uris, vec![original_storage_uri]);
     Ok(())
@@ -5131,8 +5124,8 @@ async fn suspend_snapshot_rejects_reused_id_with_different_identity() -> TestRes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
-    let other_sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
+    let other_sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
     let storage_uri = test_storage_uri(sandbox_id, snapshot_id);
 
@@ -5454,7 +5447,7 @@ async fn begin_artifact_backup_admits_only_the_sandboxes_source_node() -> TestRe
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_source_node(pool).await?;
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = SnapshotId::new();
@@ -5511,7 +5504,7 @@ async fn begin_replay_for_a_registered_attempt_stays_bound_to_its_source_node() 
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_source_node(pool).await?;
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = SnapshotId::new();
@@ -5564,7 +5557,7 @@ async fn begin_replay_racing_retention_cannot_register_a_row_for_another_node() 
     let Some(fixture) = cluster_fixture_with_max_connections(5).await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_source_node(pool).await?;
     let backup_attempt_id = SnapshotId::new();
     begin_artifact_backup_from_node(
@@ -5609,7 +5602,7 @@ async fn finalize_artifact_backup_admits_only_the_attempts_source_node() -> Test
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_source_node(pool).await?;
     let backup_attempt_id = SnapshotId::new();
     begin_artifact_backup_from_node(
@@ -5641,7 +5634,7 @@ async fn begin_artifact_backup_rejects_a_storage_uri_outside_the_attempts_prefix
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let sandbox_id = seed_sandbox(pool).await?;
     let victim_sandbox_id = SandboxId::new();
     let backup_attempt_id = SnapshotId::new();
@@ -5700,10 +5693,10 @@ async fn finalize_suspend_artifact_projects_stale_started_after_early_node_publi
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&fixture.service.pool, node_id).await?;
-    seed_active_k8s_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    seed_active_k8s_execution(&fixture.service.pool, sandbox_id, 2, "100.64.0.2").await?;
-    seed_applied_port_exposure(&fixture.service.pool, sandbox_id, node_id).await?;
+    insert_ready_worker_node(&fixture.db.pool, node_id).await?;
+    seed_active_k8s_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    seed_active_k8s_execution(&fixture.db.pool, sandbox_id, 2, "100.64.0.2").await?;
+    seed_applied_port_exposure(&fixture.db.pool, sandbox_id, node_id).await?;
 
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = Uuid::now_v7();
@@ -5717,7 +5710,7 @@ async fn finalize_suspend_artifact_projects_stale_started_after_early_node_publi
     )
     .await?;
 
-    let mut tx = Db::from(fixture.service.pool.clone()).begin().await?;
+    let mut tx = Db::from(fixture.db.pool.clone()).begin().await?;
     publish_sandbox_states(
         &mut tx,
         node_id,
@@ -5729,7 +5722,7 @@ async fn finalize_suspend_artifact_projects_stale_started_after_early_node_publi
     let before_finalize: String =
         sqlx::query_scalar("SELECT lifecycle FROM sandboxes WHERE id = $1")
             .bind(sandbox_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
     assert_eq!(before_finalize, "started");
 
@@ -5747,7 +5740,7 @@ async fn finalize_suspend_artifact_projects_stale_started_after_early_node_publi
              WHERE id = $1",
     )
     .bind(sandbox_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(lifecycle, "suspended");
     assert_eq!(placement, "unplaced");
@@ -5764,7 +5757,7 @@ async fn finalize_suspend_artifact_projects_stale_started_after_early_node_publi
                  LIMIT 1",
         )
         .bind(sandbox_id)
-        .fetch_one(&fixture.service.pool)
+        .fetch_one(&fixture.db.pool)
         .await?;
     assert!(!execution_active);
     assert_eq!(execution_state, "suspended");
@@ -5795,7 +5788,7 @@ async fn finalize_suspend_artifact_projects_stale_started_after_early_node_publi
              WHERE sandbox_id = $1",
     )
     .bind(sandbox_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(apply_state, "pending");
     assert_eq!(last_applied_node_id, None);
@@ -5814,9 +5807,9 @@ async fn finalize_suspend_artifact_does_not_retire_api_owned_suspend() -> TestRe
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&fixture.service.pool, node_id).await?;
-    seed_active_k8s_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    seed_active_k8s_execution(&fixture.service.pool, sandbox_id, 3, "100.64.0.3").await?;
+    insert_ready_worker_node(&fixture.db.pool, node_id).await?;
+    seed_active_k8s_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    seed_active_k8s_execution(&fixture.db.pool, sandbox_id, 3, "100.64.0.3").await?;
 
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = Uuid::now_v7();
@@ -5833,7 +5826,7 @@ async fn finalize_suspend_artifact_does_not_retire_api_owned_suspend() -> TestRe
         "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
     ))
     .bind(sandbox_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     finalize_artifact_backup(&fixture.service, SnapshotId::from_uuid(backup_attempt_id)).await?;
@@ -5845,7 +5838,7 @@ async fn finalize_suspend_artifact_does_not_retire_api_owned_suspend() -> TestRe
           WHERE s.id = $1"
     ))
     .bind(sandbox_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(lifecycle, "suspending");
     assert!(active);
@@ -5865,7 +5858,7 @@ async fn finalize_suspend_artifact_keeps_a_paused_row_whose_node_reports_it_unco
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let node_id = NodeId::new();
     insert_ready_worker_node(pool, node_id).await?;
 
@@ -5933,14 +5926,14 @@ async fn finalize_suspend_artifact_projects_committed_suspend() -> TestResult {
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&fixture.service.pool, node_id).await?;
-    seed_active_k8s_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    seed_active_k8s_execution(&fixture.service.pool, sandbox_id, 4, "100.64.0.4").await?;
+    insert_ready_worker_node(&fixture.db.pool, node_id).await?;
+    seed_active_k8s_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    seed_active_k8s_execution(&fixture.db.pool, sandbox_id, 4, "100.64.0.4").await?;
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
     ))
     .bind(sandbox_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     let local_artifact_id = LocalArtifactId::new();
@@ -5961,7 +5954,7 @@ async fn finalize_suspend_artifact_projects_committed_suspend() -> TestResult {
             AND active"
     ))
     .bind(sandbox_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     sqlx::query(sql!(
         "UPDATE sandboxes
@@ -5972,7 +5965,7 @@ async fn finalize_suspend_artifact_projects_committed_suspend() -> TestResult {
     ))
     .bind(sandbox_id)
     .bind(local_artifact_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     finalize_artifact_backup(&fixture.service, SnapshotId::from_uuid(backup_attempt_id)).await?;
@@ -5990,7 +5983,7 @@ async fn finalize_suspend_artifact_projects_committed_suspend() -> TestResult {
           WHERE s.id = $1"
     ))
     .bind(sandbox_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(lifecycle, "suspended");
     assert_eq!(placement, "unplaced");
@@ -6007,14 +6000,14 @@ async fn finalize_suspend_artifact_without_committed_marker_preserves_suspend() 
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&fixture.service.pool, node_id).await?;
-    seed_active_k8s_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    seed_active_k8s_execution(&fixture.service.pool, sandbox_id, 5, "100.64.0.5").await?;
+    insert_ready_worker_node(&fixture.db.pool, node_id).await?;
+    seed_active_k8s_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    seed_active_k8s_execution(&fixture.db.pool, sandbox_id, 5, "100.64.0.5").await?;
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
     ))
     .bind(sandbox_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     let local_artifact_id = LocalArtifactId::new();
@@ -6035,7 +6028,7 @@ async fn finalize_suspend_artifact_without_committed_marker_preserves_suspend() 
             AND active"
     ))
     .bind(sandbox_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
 
     finalize_artifact_backup(&fixture.service, SnapshotId::from_uuid(backup_attempt_id)).await?;
@@ -6047,7 +6040,7 @@ async fn finalize_suspend_artifact_without_committed_marker_preserves_suspend() 
           WHERE s.id = $1"
     ))
     .bind(sandbox_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(lifecycle, "suspending");
     assert!(execution_active);
@@ -6061,9 +6054,9 @@ async fn finalize_stop_artifact_does_not_project_started_sandbox_suspended() -> 
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&fixture.service.pool, node_id).await?;
-    seed_active_k8s_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    seed_active_k8s_execution(&fixture.service.pool, sandbox_id, 1, "100.64.0.3").await?;
+    insert_ready_worker_node(&fixture.db.pool, node_id).await?;
+    seed_active_k8s_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    seed_active_k8s_execution(&fixture.db.pool, sandbox_id, 1, "100.64.0.3").await?;
 
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = Uuid::now_v7();
@@ -6082,7 +6075,7 @@ async fn finalize_stop_artifact_does_not_project_started_sandbox_suspended() -> 
     let (lifecycle, placement, active_node_id): (String, String, Option<NodeId>) =
         sqlx::query_as("SELECT lifecycle, placement, active_node_id FROM sandboxes WHERE id = $1")
             .bind(sandbox_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
     assert_eq!(lifecycle, "started");
     assert_eq!(placement, "on_node");
@@ -6099,7 +6092,7 @@ async fn finalize_stop_artifact_does_not_project_started_sandbox_suspended() -> 
              )",
     )
     .bind(sandbox_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert!(active_execution_exists);
     Ok(())
@@ -6130,7 +6123,7 @@ async fn suspend_snapshot_projects_execution_metadata() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -6142,7 +6135,7 @@ async fn suspend_snapshot_projects_execution_metadata() -> TestResult {
                   WHERE id = $1",
     )
     .bind(snapshot_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(projected.0, "1.15.1");
     assert_eq!(projected.1, "linux");
@@ -6173,7 +6166,7 @@ async fn begin_artifact_backup_rejects_missing_execution_metadata() -> TestResul
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = SnapshotId::new();
 
@@ -6199,7 +6192,7 @@ async fn begin_artifact_backup_rejects_missing_execution_metadata() -> TestResul
 
     let inserted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM snapshots WHERE id = $1")
         .bind(backup_attempt_id)
-        .fetch_one(&fixture.service.pool)
+        .fetch_one(&fixture.db.pool)
         .await?;
     assert_eq!(inserted, 0, "rejected begin must not insert a snapshot row");
     Ok(())
@@ -6214,7 +6207,7 @@ async fn begin_artifact_backup_persists_capture_host_cpu() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let begin_kind = |backup_attempt_id: SnapshotId,
                       artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind,
                       artifact_origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin,
@@ -6250,7 +6243,7 @@ async fn begin_artifact_backup_persists_capture_host_cpu() -> TestResult {
             "SELECT execution_metadata->>'host_cpu' FROM snapshots WHERE id = $1"
         ))
         .bind(backup_attempt_id)
-        .fetch_optional(&fixture.service.pool)
+        .fetch_optional(&fixture.db.pool)
     };
 
     let recorded = SnapshotId::new();
@@ -6297,7 +6290,7 @@ async fn generic_artifact_backup_lookup_requires_exact_identity_and_supports_dis
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let older_full_artifact = LocalArtifactId::new();
     let older_full_attempt = Uuid::now_v7();
     begin_artifact_backup(
@@ -6356,7 +6349,7 @@ async fn begin_artifact_backup_rejects_reused_attempt_with_different_identity_or
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let backup_attempt_id = Uuid::now_v7();
     let original_artifact = LocalArtifactId::new();
     let conflicting_artifact = LocalArtifactId::new();
@@ -6411,7 +6404,7 @@ async fn begin_artifact_backup_rejects_reused_attempt_with_different_identity_or
         "SELECT COUNT(*) FROM snapshot_storage_locations WHERE snapshot_id = $1",
     )
     .bind(backup_attempt_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(
         storage_locations, 1,
@@ -6427,7 +6420,7 @@ async fn concurrent_begin_artifact_backup_is_idempotent() -> TestResult {
     let Some(fixture) = cluster_fixture_with_max_connections(CONCURRENT_CALLS as u32).await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = Uuid::now_v7();
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(CONCURRENT_CALLS));
@@ -6455,14 +6448,14 @@ async fn concurrent_begin_artifact_backup_is_idempotent() -> TestResult {
     }
     let snapshot_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM snapshots WHERE id = $1")
         .bind(backup_attempt_id)
-        .fetch_one(&fixture.service.pool)
+        .fetch_one(&fixture.db.pool)
         .await?;
     assert_eq!(snapshot_count, 1);
     let storage_location_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM snapshot_storage_locations WHERE snapshot_id = $1",
     )
     .bind(backup_attempt_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(storage_location_count, 1);
     Ok(())
@@ -6476,7 +6469,7 @@ async fn begin_artifact_backup_completes_on_a_single_pooled_connection() -> Test
     let Some(fixture) = cluster_fixture_with_max_connections(1).await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     begin_artifact_backup(
         &fixture.service,
         sandbox_id,
@@ -6494,7 +6487,7 @@ async fn begin_artifact_backup_rejects_missing_or_invalid_snapshot_name() -> Tes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let backup_attempt_id = SnapshotId::new();
     let local_artifact_id = LocalArtifactId::new();
 
@@ -6538,7 +6531,7 @@ async fn begin_artifact_backup_accepts_unnamed_fork_disk_artifacts() -> TestResu
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let backup_attempt_id = Uuid::now_v7();
     begin_artifact_backup(
         &fixture.service,
@@ -6554,7 +6547,7 @@ async fn begin_artifact_backup_accepts_unnamed_fork_disk_artifacts() -> TestResu
         "SELECT artifact_origin, artifact_snapshot_name FROM snapshots WHERE id = $1",
     )
     .bind(backup_attempt_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(origin, "fork");
     assert_eq!(snapshot_name, None);
@@ -6566,7 +6559,7 @@ async fn legacy_suspend_lookup_ignores_newer_non_suspend_full_artifacts() -> Tes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let suspend_snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, suspend_snapshot_id).await?;
@@ -6606,7 +6599,7 @@ async fn begin_inserts_creating_row_invisible_to_get_location() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -6614,7 +6607,7 @@ async fn begin_inserts_creating_row_invisible_to_get_location() -> TestResult {
     // Row exists in DB ...
     let state: String = sqlx::query_scalar("SELECT state FROM snapshots WHERE id = $1")
         .bind(snapshot_id)
-        .fetch_one(&fixture.service.pool)
+        .fetch_one(&fixture.db.pool)
         .await?;
     assert_eq!(state, "creating");
 
@@ -6631,7 +6624,7 @@ async fn begin_is_idempotent_on_snapshot_id() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -6640,7 +6633,7 @@ async fn begin_is_idempotent_on_snapshot_id() -> TestResult {
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM snapshots WHERE sandbox_id = $1")
         .bind(sandbox_id)
-        .fetch_one(&fixture.service.pool)
+        .fetch_one(&fixture.db.pool)
         .await?;
     assert_eq!(count, 1, "Begin retry must not duplicate the row");
     Ok(())
@@ -6653,7 +6646,7 @@ async fn concurrent_suspend_snapshot_inserts_preserve_one_storage_uri() -> TestR
     let Some(fixture) = cluster_fixture_with_max_connections(CONCURRENT_CALLS as u32).await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
     let storage_uris = [
         test_storage_uri(sandbox_id, snapshot_id),
@@ -6689,7 +6682,7 @@ async fn concurrent_suspend_snapshot_inserts_preserve_one_storage_uri() -> TestR
 
     let snapshot_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM snapshots WHERE id = $1")
         .bind(snapshot_id)
-        .fetch_one(&fixture.service.pool)
+        .fetch_one(&fixture.db.pool)
         .await?;
     assert_eq!(snapshot_count, 1);
 
@@ -6699,7 +6692,7 @@ async fn concurrent_suspend_snapshot_inserts_preserve_one_storage_uri() -> TestR
          WHERE snapshot_id = $1",
     )
     .bind(snapshot_id)
-    .fetch_all(&fixture.service.pool)
+    .fetch_all(&fixture.db.pool)
     .await?;
     assert_eq!(persisted_storage_uris.len(), 1);
     assert!(storage_uris.contains(&persisted_storage_uris[0]));
@@ -6711,7 +6704,7 @@ async fn finalize_to_ready_makes_row_visible_to_get_location() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -6735,7 +6728,7 @@ async fn finalize_to_failed_keeps_row_invisible_to_get_location() -> TestResult 
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -6762,7 +6755,7 @@ async fn finalize_failed_persists_failure_reason() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -6786,7 +6779,7 @@ async fn finalize_failed_persists_failure_reason() -> TestResult {
     let persisted: Option<String> =
         sqlx::query_scalar("SELECT failure_reason FROM snapshots WHERE id = $1")
             .bind(snapshot_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
     assert_eq!(persisted.as_deref(), Some(reason));
     Ok(())
@@ -6801,7 +6794,7 @@ async fn finalize_failed_without_reason_leaves_column_null() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -6816,7 +6809,7 @@ async fn finalize_failed_without_reason_leaves_column_null() -> TestResult {
     let persisted: Option<String> =
         sqlx::query_scalar("SELECT failure_reason FROM snapshots WHERE id = $1")
             .bind(snapshot_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
     assert!(
         persisted.is_none(),
@@ -6834,7 +6827,7 @@ async fn finalize_failed_blank_reason_is_treated_as_absent() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -6856,7 +6849,7 @@ async fn finalize_failed_blank_reason_is_treated_as_absent() -> TestResult {
     let persisted: Option<String> =
         sqlx::query_scalar("SELECT failure_reason FROM snapshots WHERE id = $1")
             .bind(snapshot_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
     assert!(persisted.is_none(), "blank reason must persist as NULL");
     Ok(())
@@ -6870,7 +6863,7 @@ async fn finalize_ready_clears_failure_reason() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -6882,7 +6875,7 @@ async fn finalize_ready_clears_failure_reason() -> TestResult {
     sqlx::query("UPDATE snapshots SET failure_reason = $2 WHERE id = $1")
         .bind(snapshot_id)
         .bind("simulated prior-attempt reason")
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
 
     finalize(
@@ -6896,7 +6889,7 @@ async fn finalize_ready_clears_failure_reason() -> TestResult {
     let persisted: Option<String> =
         sqlx::query_scalar("SELECT failure_reason FROM snapshots WHERE id = $1")
             .bind(snapshot_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
     assert!(
         persisted.is_none(),
@@ -6913,14 +6906,14 @@ async fn finalize_does_not_update_timestamp() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
     let original_timestamp: OffsetDateTime =
         sqlx::query_scalar("SELECT timestamp FROM snapshots WHERE id = $1")
             .bind(snapshot_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
 
     // Force a meaningful clock delta between begin and finalize.
@@ -6937,7 +6930,7 @@ async fn finalize_does_not_update_timestamp() -> TestResult {
     let finalized_timestamp: OffsetDateTime =
         sqlx::query_scalar("SELECT timestamp FROM snapshots WHERE id = $1")
             .bind(snapshot_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
 
     assert_eq!(
@@ -6954,7 +6947,7 @@ async fn two_suspends_produce_distinct_rows_latest_wins() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_a = SnapshotId::new();
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_a).await?;
     finalize(
@@ -6983,7 +6976,7 @@ async fn two_suspends_produce_distinct_rows_latest_wins() -> TestResult {
         "SELECT COUNT(*) FROM snapshots WHERE sandbox_id = $1 AND state = 'ready'",
     )
     .bind(sandbox_id)
-    .fetch_one(&fixture.service.pool)
+    .fetch_one(&fixture.db.pool)
     .await?;
     assert_eq!(count, 2, "both attempts must coexist as distinct rows");
 
@@ -7004,7 +6997,7 @@ async fn mid_flight_attempt_does_not_displace_existing_ready() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
 
     // Older attempt finalized successfully.
     let ready_id = SnapshotId::new();
@@ -7040,7 +7033,7 @@ async fn crossing_terminal_states_rejected_as_failed_precondition() -> TestResul
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -7069,7 +7062,7 @@ async fn finalize_to_same_terminal_state_is_idempotent() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -7095,7 +7088,7 @@ async fn finalize_unknown_snapshot_returns_not_found() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let _ = seed_sandbox(&fixture.service.pool).await?;
+    let _ = seed_sandbox(&fixture.db.pool).await?;
     let unknown_id = SnapshotId::new();
     let err = finalize(
         &fixture.service,
@@ -7140,19 +7133,19 @@ async fn touch_bumps_last_attempt_at_for_creating_row() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let snapshot_id = SnapshotId::new();
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
     assert!(
-        last_attempt_at(&fixture.service.pool, snapshot_id)
+        last_attempt_at(&fixture.db.pool, snapshot_id)
             .await?
             .is_none(),
         "begin must leave last_attempt_at NULL"
     );
 
     touch(&fixture.service, snapshot_id).await?;
-    let after = last_attempt_at(&fixture.service.pool, snapshot_id).await?;
+    let after = last_attempt_at(&fixture.db.pool, snapshot_id).await?;
     assert!(
         after.is_some(),
         "touch must populate last_attempt_at for a creating row"
@@ -7161,7 +7154,7 @@ async fn touch_bumps_last_attempt_at_for_creating_row() -> TestResult {
     // A second heartbeat advances it (monotonic non-decreasing).
     let first = after.unwrap();
     touch(&fixture.service, snapshot_id).await?;
-    let second = last_attempt_at(&fixture.service.pool, snapshot_id)
+    let second = last_attempt_at(&fixture.db.pool, snapshot_id)
         .await?
         .expect("last_attempt_at must remain set after a second touch");
     assert!(
@@ -7185,7 +7178,7 @@ async fn touch_is_noop_on_terminal_rows() -> TestResult {
         (SuspendSnapshotTerminalState::Ready, "ready"),
         (SuspendSnapshotTerminalState::Failed, "failed"),
     ] {
-        let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+        let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
         let snapshot_id = SnapshotId::new();
 
         seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
@@ -7194,7 +7187,7 @@ async fn touch_is_noop_on_terminal_rows() -> TestResult {
         // Terminalizing does not touch the heartbeat column, so it is
         // still NULL going into the touch.
         assert!(
-            last_attempt_at(&fixture.service.pool, snapshot_id)
+            last_attempt_at(&fixture.db.pool, snapshot_id)
                 .await?
                 .is_none(),
             "{target:?} row should have NULL last_attempt_at before touch"
@@ -7203,7 +7196,7 @@ async fn touch_is_noop_on_terminal_rows() -> TestResult {
         // Touch succeeds (no error) but must not write the column.
         touch(&fixture.service, snapshot_id).await?;
         assert!(
-            last_attempt_at(&fixture.service.pool, snapshot_id)
+            last_attempt_at(&fixture.db.pool, snapshot_id)
                 .await?
                 .is_none(),
             "touch must not bump last_attempt_at on a {target:?} row"
@@ -7211,7 +7204,7 @@ async fn touch_is_noop_on_terminal_rows() -> TestResult {
 
         let state: String = sqlx::query_scalar("SELECT state FROM snapshots WHERE id = $1")
             .bind(snapshot_id)
-            .fetch_one(&fixture.service.pool)
+            .fetch_one(&fixture.db.pool)
             .await?;
         assert_eq!(
             state, expected_state,
@@ -7293,7 +7286,7 @@ async fn template_visibility_degrades_to_unspecified_without_column() -> TestRes
     )
     .await?;
     sqlx::query("ALTER TABLE templates DROP COLUMN visibility CASCADE")
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
 
     let by_tag = fixture
@@ -7354,12 +7347,12 @@ async fn template_visibility_degrades_to_unspecified_without_column() -> TestRes
     Ok(())
 }
 
-/// The visibility lookup must read from `visibility_pool`, not `pool`.
+/// The visibility lookup must read from `visibility_db`, not `db`.
 ///
 /// This is the whole point of the separate pool: the release queries never
 /// touch `templates`, so DDL on that table can only reach release resolution
 /// by way of the visibility lookup draining the shared pool. Wiring the lookup
-/// back to `self.pool` would restore that path silently — every other test
+/// back to `self.db` would restore that path silently — every other test
 /// here passes either way, because with one pool the two are the same object.
 ///
 /// Pinned behaviourally rather than by inspecting a field: the injected pool
@@ -7395,13 +7388,13 @@ async fn visibility_lookup_reads_from_the_visibility_pool() -> TestResult {
     // Main pool's database loses the column; the sideline's keeps it.
     // Registration records launch scope and so ran first, above.
     sqlx::query("ALTER TABLE templates DROP COLUMN visibility CASCADE")
-        .execute(&main.service.pool)
+        .execute(&main.db.pool)
         .await?;
 
     let service = main
         .service
         .clone()
-        .with_visibility_pool(sideline.service.pool.clone());
+        .with_visibility_pool(sideline.db.pool.clone());
     let response = service
         .find_template_release(Request::new(FindTemplateReleaseRequest {
             environment: None,
@@ -7480,11 +7473,11 @@ async fn template_visibility_unrecognized_value_is_unspecified() -> TestResult {
     )
     .await?;
     sqlx::query("ALTER TABLE templates DROP CONSTRAINT templates_visibility_check")
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
     sqlx::query("UPDATE templates SET visibility = 'public' WHERE name = $1")
         .bind("code-runtime")
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
 
     let by_tag = fixture
@@ -7569,7 +7562,7 @@ async fn template_visibility_maps_column_values() -> TestResult {
     sqlx::query("UPDATE templates SET visibility = 'org_specific', org_id = $2 WHERE name = $1")
         .bind("code-runtime")
         .bind(tenant_org_id)
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
     assert_eq!(
         find_by_tag("latest".to_string())
@@ -7627,7 +7620,7 @@ async fn list_latest_carries_visibility_with_zero_releases() -> TestResult {
     sqlx::query("UPDATE templates SET visibility = 'org_specific', org_id = $2 WHERE name = $1")
         .bind("code-runtime")
         .bind(tenant_org_id)
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
 
     let latest = fixture
@@ -7673,9 +7666,7 @@ async fn seed_then_break_visibility(
         "the seeding read must have succeeded, or the fallback has nothing to serve"
     );
 
-    sqlx::query(breaking_sql)
-        .execute(&fixture.service.pool)
-        .await?;
+    sqlx::query(breaking_sql).execute(&fixture.db.pool).await?;
     Ok(())
 }
 
@@ -7775,8 +7766,8 @@ async fn seed_then_break_visibility_transiently(
     let fixture = ClusterFixture {
         service: fixture
             .service
-            .with_visibility_pool(sideline.service.pool.clone()),
-        _db: fixture._db,
+            .with_visibility_pool(sideline.db.pool.clone()),
+        db: fixture.db,
     };
     register_template(&fixture.service, "code-runtime").await?;
     register_release(
@@ -7794,7 +7785,7 @@ async fn seed_then_break_visibility_transiently(
         TemplateVisibility::Generic,
         "the seeding read must have succeeded, or the fallback has nothing to serve"
     );
-    sideline.service.pool.close().await;
+    sideline.db.pool.close().await;
     Ok(fixture)
 }
 
@@ -7824,8 +7815,8 @@ async fn a_durable_failure_invalidates_so_a_later_transient_one_cannot_serve_sta
     let fixture = ClusterFixture {
         service: fixture
             .service
-            .with_visibility_pool(sideline.service.pool.clone()),
-        _db: fixture._db,
+            .with_visibility_pool(sideline.db.pool.clone()),
+        db: fixture.db,
     };
     register_template(&fixture.service, "code-runtime").await?;
     register_release(
@@ -7846,7 +7837,7 @@ async fn a_durable_failure_invalidates_so_a_later_transient_one_cannot_serve_sta
 
     // Durable failure: the column is gone from the database the lookup reads.
     sqlx::query(BREAK_VISIBILITY_COLUMN_MISSING)
-        .execute(&sideline.service.pool)
+        .execute(&sideline.db.pool)
         .await?;
     assert_eq!(
         visibility_of_find(&fixture).await?,
@@ -7856,7 +7847,7 @@ async fn a_durable_failure_invalidates_so_a_later_transient_one_cannot_serve_sta
 
     // Now a *transient* failure. If the durable arm had left the entry resident,
     // this is the call that would serve it.
-    sideline.service.pool.close().await;
+    sideline.db.pool.close().await;
     assert_eq!(
         visibility_of_find(&fixture).await?,
         TemplateVisibility::Unspecified,
@@ -7942,13 +7933,12 @@ async fn ecw_route_resolve_enforces_key_surface_and_organization() -> TestResult
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let key_hash = sha256_hex("route-scope-test-native-only-key");
-    insert_data_plane_worker_node(&fixture.service.pool, node_id, "192.0.2.41").await?;
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "192.0.2.41").await?;
     let node_api = sim_worker_node_api(node_id).await?;
-    insert_data_plane_direct_node_endpoint(&fixture.service.pool, node_id, node_api.endpoint())
-        .await?;
-    insert_data_plane_active_sandbox(&fixture.service.pool, sandbox_id, node_id).await?;
-    insert_active_execution(&fixture.service.pool, sandbox_id, "192.0.2.42", 1).await?;
-    insert_e2b_api_key(&fixture.service.pool, &key_hash).await?;
+    insert_data_plane_direct_node_endpoint(&fixture.db.pool, node_id, node_api.endpoint()).await?;
+    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    insert_active_execution(&fixture.db.pool, sandbox_id, "192.0.2.42", 1).await?;
+    insert_e2b_api_key(&fixture.db.pool, &key_hash).await?;
 
     let request = |hash: String| {
         Request::new(UnstableResolveSandboxServiceRouteRequest {
@@ -7976,7 +7966,7 @@ async fn ecw_route_resolve_enforces_key_surface_and_organization() -> TestResult
         ))
         .bind(&surfaces)
         .bind(&key_hash)
-        .execute(&fixture.service.pool)
+        .execute(&fixture.db.pool)
         .await?;
         let result = fixture
             .service
@@ -7998,7 +7988,7 @@ async fn ecw_route_resolve_enforces_key_surface_and_organization() -> TestResult
         "UPDATE api_keys SET org_id = '00000000-0000-0000-0000-000000000002' WHERE key_hash = $1"
     ))
     .bind(&key_hash)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     let other_org = fixture
         .service
@@ -8052,7 +8042,7 @@ async fn finalize_to_ready_publishes_artifact_digests_to_restore_lookups() -> Te
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = SnapshotId::new();
     begin_artifact_backup(
@@ -8090,7 +8080,7 @@ async fn finalize_rejects_malformed_artifact_digests() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
     let backup_attempt_id = SnapshotId::new();
     begin_artifact_backup(
         &fixture.service,
@@ -8118,7 +8108,7 @@ async fn finalize_rejects_malformed_artifact_digests() -> TestResult {
     }
     let state: String = sqlx::query_scalar("SELECT state FROM snapshots WHERE id = $1")
         .bind(backup_attempt_id)
-        .fetch_one(&fixture.service.pool)
+        .fetch_one(&fixture.db.pool)
         .await?;
     assert_eq!(state, "creating");
     Ok(())
@@ -8131,7 +8121,7 @@ async fn restore_locations_keep_digests_during_catalog_deletion() -> TestResult 
     };
     let mut results = Vec::new();
     for use_artifact_lookup in [false, true] {
-        let sandbox_id = seed_sandbox(&fixture.service.pool).await?;
+        let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
         let local_artifact_id = LocalArtifactId::new();
         let attempt = SnapshotId::new();
         begin_artifact_backup(
@@ -8147,7 +8137,7 @@ async fn restore_locations_keep_digests_during_catalog_deletion() -> TestResult 
 
         // Stop the digest read after the location read, then perform real
         // teardown. Object bytes outlive the catalog until the orphan sweep.
-        let mut deletion = fixture.service.pool.begin().await?;
+        let mut deletion = fixture.db.pool.begin().await?;
         sqlx::query(sql!(
             "LOCK TABLE snapshot_artifact_digests IN ACCESS EXCLUSIVE MODE"
         ))
@@ -8181,7 +8171,7 @@ async fn restore_locations_keep_digests_during_catalog_deletion() -> TestResult 
                            AND $1 = ANY(pg_blocking_pids(pid)))"
                 ))
                 .bind(blocker)
-                .fetch_one(&fixture.service.pool)
+                .fetch_one(&fixture.db.pool)
                 .await?;
                 if blocked {
                     break;
@@ -8224,7 +8214,7 @@ async fn node_template_and_policy_reads_follow_placement() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let owner = Uuid::parse_str("00000000-0000-0000-0000-000000000003")?;
     let (release_id, _) = seed_private_release(&fixture, "private-base", owner).await?;
     register_template(&fixture.service, "code-runtime").await?;

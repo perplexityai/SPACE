@@ -1,6 +1,5 @@
 use pplx_space_accounts::OrgId;
 use pplx_space_cluster_trigger_queue::ref_claims;
-use pplx_space_postgres_pool::Db;
 use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
 
 use super::metadata::*;
@@ -192,7 +191,8 @@ impl ClusterApiService {
         };
         let execution_metadata = validated_execution_metadata(request.execution.as_ref())?;
 
-        let mut tx = Db::from(self.pool.clone())
+        let mut tx = self
+            .db
             .begin()
             .await
             .map_err(|err| template_publication::storage_status("begin tx", &err))?;
@@ -307,7 +307,7 @@ impl ClusterApi for ClusterApiService {
     ) -> Result<Response<CreateSystemTemplatePublicationGrantResponse>, Status> {
         pplx_space_rpc_auth::build::authorize_system_publication_grant(&request)?;
         let template = template_publication::parse_template_name(&request.get_ref().template_name)?;
-        let mut tx = Db::from(self.pool.clone()).begin().await.map_err(|error| {
+        let mut tx = self.db.begin().await.map_err(|error| {
             Status::internal(format!("begin system publication grant: {error}"))
         })?;
         let grant = template_system_publication_grants::issue(&mut tx, &template)
@@ -334,7 +334,7 @@ impl ClusterApi for ClusterApiService {
         // Inventory includes both substrates.
         let mut rows = self.fetch_nodes(role, request.include_deleted).await?;
         rows.extend(
-            crate::node_inventory::list_kubernetes(&self.pool, role, request.include_deleted)
+            crate::node_inventory::list_kubernetes(&self.db, role, request.include_deleted)
                 .await
                 .map_err(|error| Status::internal(format!("query Kubernetes nodes: {error}")))?,
         );
@@ -383,7 +383,7 @@ impl ClusterApi for ClusterApiService {
             None => Vec::new(),
         };
 
-        let mut tx = Db::from(self.pool.clone()).begin().await.map_err(|err| {
+        let mut tx = self.db.begin().await.map_err(|err| {
             template_publication::storage_status("begin template registration", &err)
         })?;
 
@@ -535,7 +535,7 @@ impl ClusterApi for ClusterApiService {
             .collect();
 
         let visibility = template_visibility(
-            &Db::from(self.visibility_pool.clone()),
+            &self.visibility_db,
             &self.template_visibility_cache,
             &self.visibility_observations,
             &template_name,
@@ -654,7 +654,7 @@ impl ClusterApi for ClusterApiService {
             .collect();
 
         let visibility = template_visibility(
-            &Db::from(self.visibility_pool.clone()),
+            &self.visibility_db,
             &self.template_visibility_cache,
             &self.visibility_observations,
             &template_name,
@@ -697,7 +697,7 @@ impl ClusterApi for ClusterApiService {
             .await?;
 
         let visibility = template_visibility(
-            &Db::from(self.visibility_pool.clone()),
+            &self.visibility_db,
             &self.template_visibility_cache,
             &self.visibility_observations,
             &template_name,
@@ -756,12 +756,10 @@ impl ClusterApi for ClusterApiService {
         // release accumulates as a permanent GC pin — a frequently
         // republished template piles up hundreds of disabled configs and
         // its on-node builds are never reclaimed, filling `/space/cache`.
-        let rows = pplx_space_cluster_pool::WarmPoolStore::new(pplx_space_postgres_pool::Db::from(
-            self.pool.clone(),
-        ))
-        .protected_template_releases()
-        .await
-        .map_err(|err| Status::internal(format!("query warm pool releases: {err}")))?;
+        let rows = pplx_space_cluster_pool::WarmPoolStore::new(self.db.clone())
+            .protected_template_releases()
+            .await
+            .map_err(|err| Status::internal(format!("query warm pool releases: {err}")))?;
 
         Ok(Response::new(ListWarmPoolTemplateReleasesResponse {
             releases: rows
@@ -790,7 +788,7 @@ impl ClusterApi for ClusterApiService {
             Vec::new()
         } else {
             pplx_space_template_store::templates::node_network_policies(
-                &self.pool,
+                &self.db,
                 &templates,
                 origin.id,
                 origin.role,
@@ -828,7 +826,7 @@ impl ClusterApi for ClusterApiService {
             Vec::new()
         } else {
             let rows = pplx_space_sandbox_store::network_policy_inputs_placed_on(
-                &self.pool,
+                &self.db,
                 origin.id,
                 &sandbox_ids,
             )
@@ -866,7 +864,7 @@ impl ClusterApi for ClusterApiService {
         }
 
         let rows = pplx_space_template_store::templates::node_base_snapshot_policies(
-            &self.pool,
+            &self.db,
             &templates,
             origin.id,
             origin.role,
@@ -948,7 +946,7 @@ impl ClusterApi for ClusterApiService {
         // limited to what the node reports holding, so the list says nothing
         // about templates the node does not already have.
         let rows = pplx_space_template_store::templates::node_desired_states(
-            &self.pool,
+            &self.db,
             &templates,
             origin.id,
             origin.role,
@@ -1067,12 +1065,10 @@ impl ClusterApi for ClusterApiService {
         // baseline in `deleted_sandbox_ids`. Read the reservations BEFORE
         // the sandboxes read — a slot claimed between the two reads is
         // then present in at least one of them, never in neither.
-        let pool_reserved = pplx_space_cluster_pool::WarmPoolStore::new(
-            pplx_space_postgres_pool::Db::from(self.pool.clone()),
-        )
-        .pool_reservations(&sandbox_ids)
-        .await
-        .map_err(|err| Status::internal(format!("query pool slot reservations: {err}")))?;
+        let pool_reserved = pplx_space_cluster_pool::WarmPoolStore::new(self.db.clone())
+            .pool_reservations(&sandbox_ids)
+            .await
+            .map_err(|err| Status::internal(format!("query pool slot reservations: {err}")))?;
         let pool_reserved = pool_reserved
             .into_iter()
             .map(|reservation| reservation.sandbox_id)
@@ -1089,7 +1085,7 @@ impl ClusterApi for ClusterApiService {
         // rows contribute 17 bytes to the partition instead of their
         // jsonb policy.
         let rows = pplx_space_sandbox_store::node_desired_state::partition(
-            &self.pool,
+            &self.db,
             &sandbox_ids,
             origin.id,
         )
@@ -1118,7 +1114,7 @@ impl ClusterApi for ClusterApiService {
         // detects the generation change and recovers. 60 s is a reasonable
         // upper bound on how long a 502 could persist in that scenario.
         let exposure_rows = pplx_space_sandbox_store::port_exposures::to_apply_on_node(
-            &self.pool,
+            &self.db,
             &sandbox_ids,
             origin.id,
         )
@@ -1243,7 +1239,7 @@ impl ClusterApi for ClusterApiService {
             data_plane_sessions::resolve_session_route(
                 budget,
                 self.ingress_activation.as_deref(),
-                &Db::from(self.pool.clone()),
+                &self.db,
                 self.route_ed25519_authority.as_deref(),
                 refresh_authority,
                 request.into_inner(),
@@ -1258,11 +1254,8 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<BindDataPlaneSessionProcessRequest>,
     ) -> Result<Response<BindDataPlaneSessionProcessResponse>, Status> {
-        let response = data_plane_sessions::bind_session_process(
-            &Db::from(self.pool.clone()),
-            request.into_inner(),
-        )
-        .await?;
+        let response =
+            data_plane_sessions::bind_session_process(&self.db, request.into_inner()).await?;
         Ok(Response::new(response))
     }
 
@@ -1270,11 +1263,9 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<RecordDataPlaneSessionProcessExitedRequest>,
     ) -> Result<Response<RecordDataPlaneSessionProcessExitedResponse>, Status> {
-        let response = data_plane_sessions::record_session_process_exited(
-            &Db::from(self.pool.clone()),
-            request.into_inner(),
-        )
-        .await?;
+        let response =
+            data_plane_sessions::record_session_process_exited(&self.db, request.into_inner())
+                .await?;
         Ok(Response::new(response))
     }
 
@@ -1282,11 +1273,8 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<RecordDataPlaneSessionReconnectRequest>,
     ) -> Result<Response<RecordDataPlaneSessionReconnectResponse>, Status> {
-        let response = data_plane_sessions::record_session_reconnect(
-            &Db::from(self.pool.clone()),
-            request.into_inner(),
-        )
-        .await?;
+        let response =
+            data_plane_sessions::record_session_reconnect(&self.db, request.into_inner()).await?;
         Ok(Response::new(response))
     }
 
@@ -1294,11 +1282,9 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<GetDataPlaneSessionRevocationStateRequest>,
     ) -> Result<Response<GetDataPlaneSessionRevocationStateResponse>, Status> {
-        let response = data_plane_sessions::revocation_state_for_session(
-            &Db::from(self.pool.clone()),
-            request.into_inner(),
-        )
-        .await?;
+        let response =
+            data_plane_sessions::revocation_state_for_session(&self.db, request.into_inner())
+                .await?;
         Ok(Response::new(response))
     }
 
@@ -1318,7 +1304,7 @@ impl ClusterApi for ClusterApiService {
             data_plane_sessions::unstable_resolve_sandbox_service_route(
                 budget,
                 self.ingress_activation.as_deref(),
-                &Db::from(self.pool.clone()),
+                &self.db,
                 self.route_ed25519_authority.as_deref(),
                 &self.ecw_credential_keyring,
                 request.into_inner(),
@@ -1333,11 +1319,9 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<UnstableResetSandboxServiceRouteRequest>,
     ) -> Result<Response<UnstableResetSandboxServiceRouteResponse>, Status> {
-        let response = data_plane_sessions::reset_sandbox_service_route(
-            &Db::from(self.pool.clone()),
-            request.into_inner(),
-        )
-        .await?;
+        let response =
+            data_plane_sessions::reset_sandbox_service_route(&self.db, request.into_inner())
+                .await?;
         Ok(Response::new(response))
     }
 
@@ -1345,11 +1329,8 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<GetDataPlaneOrgRevocationEpochRequest>,
     ) -> Result<Response<GetDataPlaneOrgRevocationEpochResponse>, Status> {
-        let response = data_plane_sessions::org_revocation_epoch(
-            &Db::from(self.pool.clone()),
-            request.into_inner(),
-        )
-        .await?;
+        let response =
+            data_plane_sessions::org_revocation_epoch(&self.db, request.into_inner()).await?;
         Ok(Response::new(response))
     }
 
@@ -1357,11 +1338,8 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<GetSandboxRuntimeAccessRequest>,
     ) -> Result<Response<GetSandboxRuntimeAccessResponse>, Status> {
-        let response = data_plane_sessions::sandbox_runtime_access(
-            &Db::from(self.pool.clone()),
-            request.into_inner(),
-        )
-        .await?;
+        let response =
+            data_plane_sessions::sandbox_runtime_access(&self.db, request.into_inner()).await?;
         Ok(Response::new(response))
     }
 
@@ -1382,7 +1360,7 @@ impl ClusterApi for ClusterApiService {
 
         let claim_token = format!("{}-{}", origin.id, Uuid::now_v7());
         let rows = ref_claims::claim_node_refs(
-            &self.pool,
+            &self.db,
             origin.id,
             limit,
             NODE_RECONCILE_CLAIM_STALE_SECS,
@@ -1421,7 +1399,7 @@ impl ClusterApi for ClusterApiService {
         let claim_token = trimmed_required(&request.claim_token, "claim_token")?;
 
         let mut tx = self
-            .pool
+            .db
             .begin()
             .await
             .map_err(|err| Status::internal(format!("begin reconcile completion: {err}")))?;
@@ -1430,7 +1408,7 @@ impl ClusterApi for ClusterApiService {
         for reference in request.succeeded {
             let reference = proto_facet_ref_to_storage(reference)?;
             let completed = ref_claims::complete_claimed_ref(
-                &mut *tx,
+                &mut tx,
                 origin.id,
                 &reference.facet,
                 reference.element.as_deref(),
@@ -1444,7 +1422,7 @@ impl ClusterApi for ClusterApiService {
             }
 
             ref_claims::release_claimed_ref(
-                &mut *tx,
+                &mut tx,
                 origin.id,
                 &reference.facet,
                 reference.element.as_deref(),
@@ -1465,7 +1443,7 @@ impl ClusterApi for ClusterApiService {
             });
             let facet_for_metrics = reference.facet.clone();
             let attempts = pplx_space_cluster_trigger_queue::claimed_ref_attempts(
-                &mut *tx,
+                &mut tx,
                 origin.id,
                 &reference.facet,
                 reference.element.as_deref(),
@@ -1477,7 +1455,7 @@ impl ClusterApi for ClusterApiService {
             let next_attempt = attempts.saturating_add(1);
             let transitioned = if next_attempt >= NODE_RECONCILE_MAX_ATTEMPTS {
                 ref_claims::dead_letter_claimed_ref(
-                    &mut *tx,
+                    &mut tx,
                     origin.id,
                     &reference.facet,
                     reference.element.as_deref(),
@@ -1488,7 +1466,7 @@ impl ClusterApi for ClusterApiService {
             } else {
                 let delay_secs = reconcile_retry_delay_secs(attempts);
                 ref_claims::retry_claimed_ref(
-                    &mut *tx,
+                    &mut tx,
                     origin.id,
                     &reference.facet,
                     reference.element.as_deref(),
@@ -1508,7 +1486,7 @@ impl ClusterApi for ClusterApiService {
             failed = failed.saturating_add(transitioned);
 
             ref_claims::release_claimed_ref(
-                &mut *tx,
+                &mut tx,
                 origin.id,
                 &reference.facet,
                 reference.element.as_deref(),
@@ -1567,7 +1545,7 @@ impl ClusterApi for ClusterApiService {
             .collect::<Vec<_>>();
 
         let missed = pplx_space_sandbox_store::port_exposures::record_apply_states(
-            &self.pool, origin.id, &reports,
+            &self.db, origin.id, &reports,
         )
         .await
         .map_err(|err| Status::internal(format!("update sandbox port exposure states: {err}")))?;

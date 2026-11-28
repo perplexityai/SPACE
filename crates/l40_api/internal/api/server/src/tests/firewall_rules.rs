@@ -208,7 +208,7 @@ async fn fetch_serves_only_node_ctl_on_its_own_enrolled_worker() -> TestResult {
         return Ok(());
     };
     let mut service = fixture.service;
-    let pool = service.pool.clone();
+    let pool = fixture.db.pool.clone();
     let pool = &pool;
     let ordered = insert_revision(pool, ORDERED).await?;
     let ssh = insert_revision(pool, SSH).await?;
@@ -394,7 +394,7 @@ async fn fetch_returns_the_round_its_writer_opened() -> TestResult {
         return Ok(());
     };
     let mut service = fixture.service;
-    let pool = service.pool.clone();
+    let pool = fixture.db.pool.clone();
     let pool = &pool;
     let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
     upsert_snapshot(pool, a, SnapshotSeed::default()).await?;
@@ -451,7 +451,7 @@ async fn fetch_is_closed_while_authority_or_enrollment_is_unapproved() -> TestRe
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = fixture.service.pool.clone();
+    let pool = fixture.db.pool.clone();
     let a = register(&pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
 
     for (grant, expected) in [
@@ -494,7 +494,7 @@ async fn fetch_returns_assignment_and_round_from_one_snapshot() -> TestResult {
         return Ok(());
     };
     let mut service = fixture.service;
-    let pool = service.pool.clone();
+    let pool = fixture.db.pool.clone();
     let pool = &pool;
     let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
     service.firewall_enrollment = Enrollment::Fixture(vec![a]);

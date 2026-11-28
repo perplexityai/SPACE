@@ -306,12 +306,12 @@ pub(super) fn proto_network_policy_target_to_storage(
 }
 
 pub(super) async fn clear_facet_apply_failed_condition(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     node_id: NodeId,
     reference: &QueuedFacetRefRow,
 ) -> Result<(), Status> {
     pplx_space_sandbox_teardown::conditions::clear_apply_failed(
-        &mut **tx,
+        &mut *tx,
         node_id,
         &reference.facet,
         reference.element.as_deref(),
@@ -322,13 +322,13 @@ pub(super) async fn clear_facet_apply_failed_condition(
 }
 
 pub(super) async fn record_facet_apply_failed_condition(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     node_id: NodeId,
     reference: &QueuedFacetRefRow,
     error: &str,
 ) -> Result<(), Status> {
     pplx_space_sandbox_teardown::observed_status::touch(
-        &mut **tx,
+        &mut *tx,
         node_id,
         &reference.facet,
         reference.element.as_deref(),
@@ -337,7 +337,7 @@ pub(super) async fn record_facet_apply_failed_condition(
     .map_err(|err| Status::internal(format!("ensure facet status for condition: {err}")))?;
 
     pplx_space_sandbox_teardown::conditions::record_apply_failed(
-        &mut **tx,
+        &mut *tx,
         node_id,
         &reference.facet,
         reference.element.as_deref(),
@@ -727,7 +727,7 @@ mod visibility_degradation_tests;
 // lookup pins a connection until the role's `statement_timeout` (`space_user`,
 // 10s), and a drained pool fails a later release query's 5s acquire despite
 // that query needing no lock at all. So the lookup runs on its own small pool
-// (`ClusterApiService::visibility_pool`) and the connections it can tie up are
+// (`ClusterApiService::visibility_db`) and the connections it can tie up are
 // its own; exhausting them degrades this field and nothing else.
 //
 // Be precise about what that does *not* buy, because the tempting conclusion is

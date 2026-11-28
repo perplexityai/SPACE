@@ -12,7 +12,7 @@ use std::sync::{
 #[tokio::test]
 async fn pod_template_reads_follow_reviewed_node_identity() -> TestResult {
     let fixture = cluster_fixture().await?.expect("Postgres required");
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let owner = SEEDED_ORG_ID;
     let (_, hash) = seed_private_release(&fixture, "placed-template", owner).await?;
     let (_, peer_hash) = seed_private_release(&fixture, "peer-template", owner).await?;
