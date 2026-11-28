@@ -70,19 +70,18 @@
 //!   locks of foreign-key checks.
 //! * **No tags on twins.** Tags resolve to originals; this store never
 //!   writes `template_release_tags`.
-//! * **Locks end with the verb.** A verb that opens a transaction commits or
-//!   rolls it back before it returns (unless rolling back itself fails, in
-//!   which case [`sqlx`] returns that error and queues cleanup on drop). Run
-//!   inside a caller's transaction, it opens a savepoint instead: when the
-//!   verb succeeds, the locks it took last until the caller's transaction
-//!   ends, and when it fails, rolling back the savepoint releases them once
-//!   that rollback succeeds.
+//! * **Locks end with the caller's transaction.** [`insert_twin`] runs in a
+//!   savepoint it opens inside the caller's transaction. When it succeeds,
+//!   the locks it took last until that transaction ends; when it fails,
+//!   rolling back the savepoint releases them once that rollback succeeds
+//!   (when rolling back itself fails, the verb returns that error, and the
+//!   driver queues the rollback again on drop). If the savepoint's open fails
+//!   or is cancelled, the driver also queues a rollback of the caller's `Tx`.
 
 use pplx_space_content_digest::ContentHash;
 use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
-use sqlx::Postgres;
 use uuid::Uuid;
 
 pub mod catalog;
@@ -502,15 +501,15 @@ pub async fn template_has_owner_encryption(
     .await?)
 }
 
-/// End a verb's transaction: commit it when `result` is `Ok`, roll it back
-/// otherwise.
+/// End a verb's transaction or savepoint: commit (release) it when `result`
+/// is `Ok`, roll it back otherwise.
 ///
 /// When the rollback itself fails, that error is returned instead of
 /// `result`'s, so a caller never reads a failed cleanup as a confirmed one.
 /// The connection is then suspect, and sqlx queues another rollback for it
 /// when the transaction drops. Nothing the verb wrote commits.
-pub(crate) async fn end_transaction<T, E: From<sqlx::Error>>(
-    tx: sqlx::Transaction<'_, Postgres>,
+pub(crate) async fn end_transaction<T, E: From<DbError>>(
+    tx: Tx<'_>,
     result: Result<T, E>,
 ) -> Result<T, E> {
     match result {

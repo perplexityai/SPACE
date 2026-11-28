@@ -1691,7 +1691,9 @@ async fn an_upsert_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
 
     // The campaign's transaction, as the twin insert makes it: the template
     // row lock, then the twin.
-    let mut campaign = db.pool.begin().await?;
+    let mut campaign = pplx_space_postgres_pool::Db::from(db.pool.clone())
+        .begin()
+        .await?;
     // A twin shares its original's storage locations; give it one.
     let location = "s3://templates/seed/newer-untagged?region=us-east-1".to_owned();
     sqlx::query(sql!(
@@ -1723,7 +1725,7 @@ async fn an_upsert_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
     };
 
     let holder: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-        .fetch_one(&mut *campaign)
+        .fetch_one(pplx_space_postgres_pool::Executor::into_sqlx(&mut campaign))
         .await?;
     // The copy runs only once the upsert waits on the template lock, so it
     // reads the original's config as it was before the upsert.
@@ -1750,7 +1752,7 @@ async fn an_upsert_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let copied =
-            WarmPoolStore::copy_manual_configs_from_releases(&mut *campaign, &[original], twin)
+            WarmPoolStore::copy_manual_configs_from_releases(&mut campaign, &[original], twin)
                 .await?;
         campaign.commit().await?;
         TestResult::Ok(copied)

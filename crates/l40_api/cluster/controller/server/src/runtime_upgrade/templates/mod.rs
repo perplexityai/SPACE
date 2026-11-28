@@ -34,6 +34,7 @@ use async_trait::async_trait;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_catalog::catalog::{CompiledEnvironment, template_cache_partition};
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
+use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_runtime_upgrade_campaign_store::{
     Campaign, CampaignKind, ItemError, ItemOutcome, LeasedItem,
 };
@@ -41,7 +42,7 @@ use pplx_space_template_release_store::{
     self as releases, InsertTwin, PartitionSelector, ReleaseObjects, ReleaseSubject,
     TwinMetadataTarget,
 };
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{CampaignDriver, Plan, ScanPlan, SubjectPage, TemplateStorageOrigins};
@@ -538,8 +539,7 @@ impl TemplateDriver {
         };
         // The twin wins resolution as soon as it commits, so its manual pools
         // commit with it.
-        let mut tx = self
-            .pool
+        let mut tx = Db::from(self.pool.clone())
             .begin()
             .await
             .map_err(|error| MoveError::database("inserting the twin", error))?;
@@ -549,7 +549,7 @@ impl TemplateDriver {
         // commits for a target that isn't the default at commit time. Taken
         // first, before the template row: nothing that holds a template row
         // waits on the policy row.
-        let default = pplx_space_runtime_environment_policy_store::share_lock_default(&mut *tx)
+        let default = pplx_space_runtime_environment_policy_store::share_lock_default(&mut tx)
             .await
             .map_err(|error| MoveError::database("reading the cluster default", error))?;
         if default != Some(campaign.to) {
@@ -565,7 +565,7 @@ impl TemplateDriver {
         // sees only what committed before this statement, and takes no lock
         // on the nodes or their status.
         let readers = pplx_space_runtime_upgrade_campaign_store::workers_not_reading_twins(
-            &mut *tx,
+            &mut tx,
             self.managed_by,
         )
         .await
@@ -885,7 +885,7 @@ impl TemplateDriver {
 /// than one configures gets the newest original's settings, whatever the
 /// lease order. `subject` itself is always among them.
 async fn copy_pools(
-    conn: &mut PgConnection,
+    conn: &mut Tx<'_>,
     campaign: &Campaign,
     subject: &ReleaseSubject,
     twin: Uuid,

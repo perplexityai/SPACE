@@ -9,6 +9,7 @@ use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_object_store::{
     ObjectCredentials, ObjectMeta, ObjectStore, ObjectStoreError, ObjectTarget,
 };
+use pplx_space_postgres_pool::Db;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -155,7 +156,7 @@ async fn twin_of(
     original: Uuid,
     environment: EnvironmentReference,
 ) -> TestResult<Uuid> {
-    match insert_twin(
+    match insert_twin_alone(
         pool,
         original,
         bound(environment),
@@ -167,6 +168,20 @@ async fn twin_of(
         InsertTwin::Inserted(twin) => Ok(twin),
         other => panic!("the twin should be inserted, not {other:?}"),
     }
+}
+
+/// [`insert_twin`] in a transaction of its own on `pool`, committed when it
+/// returns `Ok` and rolled back otherwise.
+async fn insert_twin_alone(
+    pool: &PgPool,
+    original: Uuid,
+    target: PartitionSelector,
+    execution_metadata: &serde_json::Value,
+    locations: &[String],
+) -> Result<InsertTwin, DbError> {
+    let mut tx = Db::from(pool.clone()).begin().await?;
+    let inserted = insert_twin(&mut tx, original, target, execution_metadata, locations).await;
+    end_transaction(tx, inserted).await
 }
 
 /// The release a create of the seeded build resolves to.
@@ -229,7 +244,7 @@ async fn a_twin_takes_its_originals_identity_and_locations_and_no_tags() -> Test
     .await?;
 
     let InsertTwin::Inserted(twin) =
-        insert_twin(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?
+        insert_twin_alone(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?
     else {
         panic!("the twin should be inserted");
     };
@@ -260,7 +275,7 @@ async fn a_twin_takes_its_originals_identity_and_locations_and_no_tags() -> Test
 
     // Retried, and with the partition already filled by anyone, it's a no-op.
     assert_eq!(
-        insert_twin(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?,
+        insert_twin_alone(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?,
         InsertTwin::Existing(twin)
     );
     assert_eq!(
@@ -353,7 +368,7 @@ async fn the_old_unique_index_refuses_a_twin() -> TestResult {
         let (e0, e1) = (environment(0), environment(1));
         let original = seeded(&db.pool, Some(metadata(e0))).await?;
         let outcome =
-            insert_twin(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?;
+            insert_twin_alone(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?;
         if matches!(state, OldIndex::Standing | OldIndex::InvalidReady) {
             assert_eq!(outcome, InsertTwin::Refused, "{state:?}");
             assert_eq!(release_count(&db.pool).await?, 1, "{state:?}");
@@ -383,7 +398,7 @@ async fn a_twin_whose_metadata_binds_another_environment_is_refused() -> TestRes
     let original = seeded(&db.pool, Some(metadata(e0))).await?;
 
     for execution_metadata in [metadata(e2), serde_json::json!({})] {
-        let refused = insert_twin(
+        let refused = insert_twin_alone(
             &db.pool,
             original,
             bound(e1),
@@ -413,9 +428,13 @@ async fn a_twin_with_none_of_its_originals_locations_is_rolled_back() -> TestRes
         vec![],
         vec!["s3://other-bucket/x?region=us-east-1".to_owned()],
     ] {
-        let refused = insert_twin(&db.pool, original, bound(e1), &metadata(e1), &locations)
+        // Carry on and commit: only the verb's own savepoint can keep the
+        // location-less twin out.
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        let refused = insert_twin(&mut tx, original, bound(e1), &metadata(e1), &locations)
             .await
             .map_err(sqlx::Error::from);
+        tx.commit().await?;
         assert!(
             matches!(refused, Err(sqlx::Error::InvalidArgument(_))),
             "{locations:?}: {refused:?}"
@@ -429,7 +448,7 @@ async fn a_twin_with_none_of_its_originals_locations_is_rolled_back() -> TestRes
     // A retry with a written location then inserts the twin, rather than
     // hitting a left-behind location-less row and refusing.
     assert!(matches!(
-        insert_twin(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?,
+        insert_twin_alone(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?,
         InsertTwin::Inserted(_)
     ));
     Ok(())
@@ -467,7 +486,7 @@ async fn a_twin_keeps_its_originals_location_order_and_sorts_after_it() -> TestR
     let reversed_locations: Vec<String> = original_locations.iter().rev().cloned().collect();
     assert_ne!(reversed_locations, original_locations);
 
-    let InsertTwin::Inserted(twin) = insert_twin(
+    let InsertTwin::Inserted(twin) = insert_twin_alone(
         &db.pool,
         original,
         bound(e1),
@@ -507,7 +526,7 @@ async fn an_unbound_release_fills_the_legacy_partition() -> TestResult {
     // The initial environment's partition already holds the unbound release,
     // so no initial-bound twin is added beside it.
     assert_eq!(
-        insert_twin(&db.pool, original, legacy, &metadata(e0), &prepared()).await?,
+        insert_twin_alone(&db.pool, original, legacy, &metadata(e0), &prepared()).await?,
         InsertTwin::Existing(original)
     );
     assert_eq!(
@@ -566,7 +585,7 @@ async fn a_deleting_template_gets_no_twin() -> TestResult {
         .await?;
     let pool = db.pool.clone();
     let raced = tokio::spawn(async move {
-        insert_twin(&pool, original, bound(e1), &metadata(e1), &prepared()).await
+        insert_twin_alone(&pool, original, bound(e1), &metadata(e1), &prepared()).await
     });
     wait_until_blocked_by(&mut delete_tx).await?;
     assert!(
@@ -593,11 +612,11 @@ async fn a_deleting_template_gets_no_twin() -> TestResult {
         .await?;
 
     assert_eq!(
-        insert_twin(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?,
+        insert_twin_alone(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?,
         InsertTwin::OriginalGone
     );
     assert_eq!(
-        insert_twin(
+        insert_twin_alone(
             &db.pool,
             Uuid::now_v7(),
             bound(e1),
@@ -1054,7 +1073,7 @@ async fn a_release_under_the_other_hash_spelling_fills_the_partition() -> TestRe
     let original = insert_release(&db.pool, TEMPLATE, bare, Some(metadata(e0))).await?;
     let registered = insert_release(&db.pool, TEMPLATE, HASH, Some(metadata(e1))).await?;
     assert_eq!(
-        insert_twin(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?,
+        insert_twin_alone(&db.pool, original, bound(e1), &metadata(e1), &prepared()).await?,
         InsertTwin::Existing(registered)
     );
     assert_eq!(
@@ -1284,7 +1303,7 @@ async fn an_artifactless_other_spelling_original_neither_blocks_nor_wins() -> Te
     let e3 = environment(3);
     let bare_e3 = insert_release(&db.pool, TEMPLATE, HASH, Some(metadata(e3))).await?;
     assert_eq!(
-        insert_twin(
+        insert_twin_alone(
             &db.pool,
             canonical_e0,
             bound(e3),
@@ -1304,21 +1323,21 @@ async fn a_failed_rollback_replaces_the_error_that_asked_for_it() -> TestResult 
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *tx)
+        .fetch_one((&mut tx).into_sqlx())
         .await?;
     let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
         .bind(pid)
         .fetch_one(&db.pool)
         .await?;
     assert!(terminated);
-    let ended = end_transaction::<(), sqlx::Error>(
+    let ended = end_transaction::<(), DbError>(
         tx,
-        Err(sqlx::Error::InvalidArgument("rejected".to_owned())),
+        Err(sqlx::Error::InvalidArgument("rejected".to_owned()).into()),
     )
     .await;
-    match ended {
+    match ended.map_err(sqlx::Error::from) {
         Err(sqlx::Error::InvalidArgument(message)) => {
             panic!("the failed rollback was hidden behind {message:?}")
         }
