@@ -65,8 +65,7 @@ async fn cloning_preserves_guest_contract_and_requires_current_checkpoint() {
     use crate::node_manager_transport::fake::FakeNodeManager;
     use crate::template_resolver::fake::FakeTemplateResolver;
     use pplx_space_node_mgr_client::proto::{
-        CaptureVmStateRequest, CaptureVmStateResponse, CloneCapabilitiesRequest,
-        CloneCapabilitiesResponse, CloneSandboxRequest, CloneSandboxResponse,
+        CaptureVmStateRequest, CaptureVmStateResponse, CloneSandboxRequest, CloneSandboxResponse,
         ResolveExecutionEnvironmentRequest, ResolveExecutionEnvironmentResponse,
     };
     use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
@@ -153,12 +152,6 @@ async fn cloning_preserves_guest_contract_and_requires_current_checkpoint() {
                 "ResolveExecutionEnvironment",
                 move |_: ResolveExecutionEnvironmentRequest| Ok(acknowledgement.clone()),
             )
-            .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
-                Ok(CloneCapabilitiesResponse {
-                    prepared_clone_disposal: true,
-                    staged_checkpoint_disk: false,
-                })
-            })
             .unary("CaptureVmState", move |_: CaptureVmStateRequest| {
                 if capture_fails {
                     Err(Status::unavailable("capture failed"))
@@ -621,7 +614,6 @@ fn clone_preparation_never_adopts_existing_trees() {
 #[derive(Clone)]
 struct CleanupPeer {
     code: tonic::Code,
-    capability: Option<bool>,
     methods: Arc<Mutex<Vec<String>>>,
 }
 impl tonic::server::NamedService for CleanupPeer {
@@ -642,28 +634,6 @@ impl<B> tower::Service<http::Request<B>> for CleanupPeer {
             .lock()
             .unwrap()
             .push(request.uri().path().to_owned());
-        if let Some(supported) = self.capability {
-            use prost::Message;
-            let response = pplx_space_node_mgr_client::proto::CloneCapabilitiesResponse {
-                prepared_clone_disposal: supported,
-                staged_checkpoint_disk: false,
-            }
-            .encode_to_vec();
-            let mut frame = vec![0];
-            frame.extend_from_slice(&(response.len() as u32).to_be_bytes());
-            frame.extend_from_slice(&response);
-            let mut trailers = http::HeaderMap::new();
-            trailers.insert("grpc-status", "0".parse().unwrap());
-            return std::future::ready(Ok(http::Response::builder()
-                .header("content-type", "application/grpc")
-                .body(tonic::body::Body::new(CapabilityBody(
-                    std::collections::VecDeque::from([
-                        http_body::Frame::data(bytes::Bytes::from(frame)),
-                        http_body::Frame::trailers(trailers),
-                    ]),
-                )))
-                .unwrap()));
-        }
         std::future::ready(Ok(
             Status::new(self.code, "peer-controlled-payload").into_http()
         ))
@@ -733,7 +703,6 @@ async fn pool_clone_cleanup_never_falls_back_and_holds_unsafe_or_exhausted_dispo
             tonic::transport::Server::builder()
                 .add_service(CleanupPeer {
                     code,
-                    capability: None,
                     methods: methods.clone(),
                 })
                 .serve_with_incoming_shutdown(
@@ -820,87 +789,145 @@ async fn pool_clone_cleanup_never_falls_back_and_holds_unsafe_or_exhausted_dispo
     }
 }
 
-struct CapabilityBody(std::collections::VecDeque<http_body::Frame<bytes::Bytes>>);
-impl http_body::Body for CapabilityBody {
-    type Data = bytes::Bytes;
-    type Error = std::convert::Infallible;
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        std::task::Poll::Ready(self.0.pop_front().map(Ok))
-    }
-}
-
+/// A node-manager that accepts the connection but fails its RPCs refuses a
+/// refill at environment admission (a bound donor) or at `CaptureVmState` (an
+/// unbound one). Repeated refills allocate nothing durable: no clone row and
+/// no cleanup episode.
 #[tokio::test]
-async fn pool_clone_admission_precedes_all_durable_allocation() {
-    for (capability, code, expected) in [
-        (None, tonic::Code::Unimplemented, tonic::Code::Unimplemented),
-        (Some(false), tonic::Code::Ok, tonic::Code::Unimplemented),
-        (None, tonic::Code::Unavailable, tonic::Code::Unavailable),
-        (Some(true), tonic::Code::Ok, tonic::Code::NotFound),
+async fn a_failing_node_refuses_pool_clones_before_durable_allocation() {
+    use crate::template_resolver::fake::FakeTemplateResolver;
+    use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
+    use pplx_space_template_mgr_client::proto::{GetTemplateResponse, TemplateRef};
+
+    let native = serde_json::from_value(serde_json::json!({
+        "version": 1, "disk": "opaque_raw_disk", "network": "slot_dhcp_v1",
+        "agent": "spaced", "readiness": {"kind": "agent"}
+    }))
+    .unwrap();
+    let definition = pplx_space_execution_catalog::catalog::CompiledEnvironment::for_architecture(
+        pplx_space_cpu_arch::Arch::X86_64,
+    )
+    .unwrap()
+    .into_iter()
+    .find(|entry| entry.name() == "ch-54.0-windows-uefi")
+    .unwrap()
+    .definition()
+    .clone();
+    for (image, bound, refused_at) in [
+        (Default::default(), false, "CaptureVmState"),
+        (native, true, "ResolveExecutionEnvironment"),
     ] {
-        let service = SandboxManagerService::for_test(crate::db::test_conn());
-        let methods = Arc::new(Mutex::new(Vec::new()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let stop = tokio_util::sync::CancellationToken::new();
-        let shutdown = stop.clone();
-        let server = tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(CleanupPeer {
-                    code,
-                    capability,
-                    methods: methods.clone(),
-                })
-                .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::TcpListenerStream::new(listener),
-                    shutdown.cancelled_owned(),
-                ),
-        );
-        for _ in 0..3 {
-            let connect = async {
-                let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
-                    .unwrap()
-                    .connect()
-                    .await
+        for code in [tonic::Code::Unavailable, tonic::Code::FailedPrecondition] {
+            let context = format!("{refused_at} {code:?}");
+            let (mut service, donor, episode) = armed_clone_with_image(image);
+            let donor = donor.to_string();
+            {
+                let db = service.db.lock().unwrap();
+                assert!(crate::db::complete_pool_clone(&db, &donor, episode).unwrap());
+                if bound {
+                    crate::db::upsert_sandbox_execution_metadata(
+                        &db,
+                        &donor,
+                        &definition.execution_requirements().unwrap(),
+                    )
                     .unwrap();
-                Ok(pplx_space_node_mgr_client::NodeManagerGrpcClient::new(
-                    pplx_space_common_grpc::trace_grpc_client_transport(channel),
-                ))
-            };
-            // A supported peer reaches donor validation; all other cases must
-            // stop earlier. Repeated refill attempts must create no local rows.
-            let error = service
-                .clone_from_donor_with_node(
-                    internal_request(CloneFromDonorRequest {
-                        donor_sandbox_id: SandboxId::new().to_string(),
-                        template: "seed".into(),
-                        owner: "deploy".into(),
-                        pool_template: Some("seed".into()),
+                }
+                crate::db::test_fixtures::state_write_fixtures::force_state(
+                    &db,
+                    &donor,
+                    SandboxState::Paused,
+                );
+            }
+            let cache = tempfile::tempdir().unwrap();
+            service.create_cache_dir = Some(cache.path().to_owned());
+            let template = tempfile::tempdir().unwrap();
+            std::fs::write(template.path().join("metadata.json"), serde_json::json!({
+                "arch": std::env::consts::ARCH,
+                "spaced_version": pplx_space_spaced_protocol::spaced_version(),
+                "spaced_compatibility_family": pplx_space_spaced_guest_protocol::spaced_compatibility_family(),
+            }).to_string()).unwrap();
+            let directory = template.path().to_str().unwrap().to_string();
+            service.template_resolver = Arc::new(FakeTemplateResolver::new(move || {
+                let mut response = Response::new(GetTemplateResponse {
+                    template: Some(TemplateRef {
+                        name: "seed".into(),
+                        content_hash: Some("sha256:test".into()),
+                        tag: None,
+                        environment: None,
                     }),
-                    connect,
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(error.code(), expected);
-            assert!(!error.message().contains("peer-controlled-payload"));
-            let db = service.db.lock().unwrap();
-            assert!(crate::db::list_sandboxes(&db).unwrap().is_empty());
-            assert_eq!(
-                crate::db::test_fixtures::database_rows(&db)["sandbox_cleanup_episodes"].len(),
-                0
+                    template_dir: directory.clone(),
+                    arch: std::env::consts::ARCH.into(),
+                    network_policy_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
+                    auto_lifecycle_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
+                    ..Default::default()
+                });
+                TemplateLookupScope::LocalExecution.receipt(&mut response);
+                Ok(response)
+            }));
+            let episodes = || {
+                crate::db::test_fixtures::database_rows(&service.db.lock().unwrap())
+                    ["sandbox_cleanup_episodes"]
+                    .len()
+            };
+            let donor_episodes = episodes();
+
+            let methods = Arc::new(Mutex::new(Vec::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = tokio_util::sync::CancellationToken::new();
+            let shutdown = stop.clone();
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(CleanupPeer {
+                        code,
+                        methods: methods.clone(),
+                    })
+                    .serve_with_incoming_shutdown(
+                        tokio_stream::wrappers::TcpListenerStream::new(listener),
+                        shutdown.cancelled_owned(),
+                    ),
             );
+            for _ in 0..3 {
+                let connect = async {
+                    let channel =
+                        tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+                            .unwrap()
+                            .connect()
+                            .await
+                            .unwrap();
+                    Ok(pplx_space_node_mgr_client::NodeManagerGrpcClient::new(
+                        pplx_space_common_grpc::trace_grpc_client_transport(channel),
+                    ))
+                };
+                let error = service
+                    .clone_from_donor_with_node(
+                        internal_request(CloneFromDonorRequest {
+                            donor_sandbox_id: donor.clone(),
+                            template: "seed".into(),
+                            owner: "deploy@local".into(),
+                            pool_template: Some("seed".into()),
+                        }),
+                        connect,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), code, "{context}: {error}");
+                assert_eq!(
+                    crate::db::list_sandboxes(&service.db.lock().unwrap())
+                        .unwrap()
+                        .len(),
+                    1,
+                    "{context}: only the donor remains"
+                );
+                assert_eq!(episodes(), donor_episodes, "{context}");
+            }
+            assert_eq!(
+                *methods.lock().unwrap(),
+                vec![format!("/space.node.v1.NodeManager/{refused_at}"); 3],
+                "{context}"
+            );
+            stop.cancel();
+            server.await.unwrap().unwrap();
         }
-        assert_eq!(methods.lock().unwrap().len(), 3);
-        assert!(
-            methods
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|path| path.ends_with("/GetCloneCapabilities"))
-        );
-        stop.cancel();
-        server.await.unwrap().unwrap();
     }
 }

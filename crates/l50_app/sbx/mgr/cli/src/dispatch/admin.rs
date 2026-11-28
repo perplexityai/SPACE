@@ -194,7 +194,6 @@ pub(super) async fn handle(
                     apply_decision:
                         pplx_space_net_common::proto::NetworkPolicyApplyDecision::Unspecified as i32,
                     authority: policy.authority,
-                    ..Default::default()
                 }
             };
 

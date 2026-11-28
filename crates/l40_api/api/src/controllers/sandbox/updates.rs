@@ -1088,26 +1088,6 @@ impl SandboxController {
         touch_auto_lifecycle_response_outcome(response)
     }
 
-    pub async fn list_snapshots(
-        &self,
-        _pool: &PgPool,
-        sandbox: &Sandbox,
-        id: SandboxId,
-    ) -> Result<Vec<serde_json::Value>, ControllerError> {
-        // Listing snapshots is a read — it must never recreate a pod, so use the
-        // non-recovering client instead of `runtime_client`.
-        let mut client = self.reachable_runtime_client_or_unavailable(id).await?;
-        let _ = sandbox;
-        let sandbox_id = id.to_string();
-        let response = client
-            .list_snapshots(ListSnapshotsRequest {
-                sandbox_ids: vec![sandbox_id],
-            })
-            .await?
-            .into_inner();
-        Ok(snapshots_response_json(response))
-    }
-
     pub async fn rollback(
         &self,
         pool: &PgPool,
@@ -1238,31 +1218,6 @@ impl SandboxController {
             }
         }
     }
-}
-
-fn snapshots_response_json(
-    response: pplx_space_sbx_mgr_client::proto::ListSnapshotsResponse,
-) -> Vec<serde_json::Value> {
-    response
-        .snapshots
-        .into_iter()
-        .map(|snapshot| {
-            let type_str = match SnapshotType::try_from(snapshot.r#type) {
-                Ok(SnapshotType::Disk) => "disk",
-                Ok(SnapshotType::Full) => "full",
-                _ => "unknown",
-            };
-            serde_json::json!({
-                "id": snapshot.id,
-                "type": type_str,
-                "state": snapshot.state,
-                "timestamp": snapshot.timestamp,
-                "label": snapshot.label,
-                "retention_tier": snapshot.retention_tier,
-                "size_bytes": snapshot.size_bytes,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]

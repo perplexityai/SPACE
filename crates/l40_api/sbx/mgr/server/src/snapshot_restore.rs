@@ -2109,26 +2109,24 @@ pub enum InstanceRequirement {
     Snapshottable,
 }
 
-/// Whether to make a plain `instance/` directory, given what node-manager left
-/// there. A restore that needs a snapshottable instance refuses anything but a
-/// subvolume, including a plain directory node-manager kept.
-fn plain_instance_fallback(
+/// Whether what node-manager left at `instance/` meets `instance`. A restore
+/// that needs a snapshottable instance refuses anything but a subvolume,
+/// including a plain directory node-manager kept.
+fn require_prepared_instance(
     prepared: crate::btrfs_via_nodemgr::PreparedInstance,
     instance: InstanceRequirement,
-) -> Result<bool, RestoreError> {
+) -> Result<(), RestoreError> {
     use crate::btrfs_via_nodemgr::PreparedInstance;
     match (prepared, instance) {
-        (PreparedInstance::Subvolume, _) => Ok(false),
-        (PreparedInstance::PlainDirectory, InstanceRequirement::Bootable) => Ok(false),
-        (PreparedInstance::Unsupported, InstanceRequirement::Bootable) => Ok(true),
-        (
-            PreparedInstance::PlainDirectory | PreparedInstance::Unsupported,
-            InstanceRequirement::Snapshottable,
-        ) => Err(RestoreError::Other(
-            "the sandbox instance isn't a btrfs subvolume, and a stopped re-placement needs \
-             one its later disk backups can snapshot"
-                .to_string(),
-        )),
+        (PreparedInstance::Subvolume, _)
+        | (PreparedInstance::PlainDirectory, InstanceRequirement::Bootable) => Ok(()),
+        (PreparedInstance::PlainDirectory, InstanceRequirement::Snapshottable) => {
+            Err(RestoreError::Other(
+                "the sandbox instance isn't a btrfs subvolume, and a stopped re-placement needs \
+                 one its later disk backups can snapshot"
+                    .to_string(),
+            ))
+        }
     }
 }
 
@@ -2626,9 +2624,7 @@ async fn stage_full_codec_artifacts(
         .ok_or_else(|| RestoreError::Other("restored rootfs has no instance directory".into()))?;
     // A subvolume, not a plain directory: the sandbox boots from either, but
     // every later disk backup snapshots `instance/`, and a plain directory
-    // can't be snapshotted. A node-manager that predates the RPC gets the plain
-    // directory, as before, unless `instance` asks for a snapshottable one (see
-    // `plain_instance_fallback`).
+    // can't be snapshotted (see `require_prepared_instance`).
     let prepared =
         crate::btrfs_via_nodemgr::create_sandbox_instance(sandbox_id, target, node_manager)
             .await
@@ -2638,11 +2634,7 @@ async fn stage_full_codec_artifacts(
                     instance_dir.display()
                 ))
             })?;
-    if plain_instance_fallback(prepared, instance)? {
-        std::fs::create_dir_all(instance_dir).map_err(|error| {
-            RestoreError::Other(format!("create restored instance directory: {error}"))
-        })?;
-    }
+    require_prepared_instance(prepared, instance)?;
     {
         let span = tracing::info_span!(
             "sbxmgr.start.stage",

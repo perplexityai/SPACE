@@ -729,26 +729,10 @@ impl SandboxManagerService {
     ) -> Result<Response<CloneFromDonorResponse>, Status> {
         let peer =
             self.authorize_peer(&request, "CloneFromDonor", ALLOW_SANDBOX_ADMIN_OR_TMPLMGR)?;
-        // Bound connect and capability lookup together. Reuse this channel for
-        // creation; never cache capability across a node-manager reconnect.
-        let mut node_client = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut client = connect.await?;
-            let capabilities = client
-                .get_clone_capabilities(
-                    pplx_space_node_mgr_client::proto::CloneCapabilitiesRequest {},
-                )
-                .await
-                .map_err(|error| Status::new(error.code(), "node clone capability lookup failed"))?
-                .into_inner();
-            if !capabilities.prepared_clone_disposal {
-                return Err(Status::unimplemented(
-                    "node does not support prepared clone disposal",
-                ));
-            }
-            Ok::<_, Status>(client)
-        })
-        .await
-        .map_err(|_| Status::unavailable("node clone capability lookup timed out"))??;
+        // Bound the connect. Reuse this channel for creation.
+        let mut node_client = tokio::time::timeout(Duration::from_secs(5), connect)
+            .await
+            .map_err(|_| Status::unavailable("node-manager connect timed out"))??;
         let req = request.get_ref();
         let donor_id = &req.donor_sandbox_id;
         let template = &req.template;
@@ -803,7 +787,7 @@ impl SandboxManagerService {
         // activation, retries and upgrades; its first warm start still selects
         // a consumer from the producer record the clone copies.
         // Admission reuses the clone's channel, with its own 5 second budget
-        // like connect and capability lookup, since the donor stays fenced.
+        // like connect, since the donor stays fenced.
         let execution = donor.execution_metadata.as_ref();
         if execution.is_none()
             && donor.runtime.parse::<RuntimeKind>().ok() != Some(RuntimeKind::Firecracker)

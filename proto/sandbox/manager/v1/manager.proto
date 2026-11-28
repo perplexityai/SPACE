@@ -1962,10 +1962,9 @@ message SetNetworkPolicyResponse {
   space.net.policy.v1.NetworkPolicySource applied_source = 6;
   space.net.policy.v1.NetworkPolicyApplyDecision apply_decision = 7;
   space.net.policy.v1.PolicyAuthority authority = 8;
-  // True when sync_to_gateway was requested and the live net-gateway confirmed
-  // the effective policy before this response. Only pre-0.8 API servers read
-  // it; current callers rely on the call failing when sync does not complete.
-  bool applied_synchronously = 9 [deprecated = true];
+  // applied_synchronously was removed in 0.9.0.
+  reserved 9;
+  reserved "applied_synchronously";
 }
 
 message TemplateNetworkPolicyUpdatedRequest {
