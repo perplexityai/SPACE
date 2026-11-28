@@ -9,7 +9,7 @@ use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::lookup as node_lookup;
 use pplx_space_node_registration_store::nodes_for_identity;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 
 use std::net::IpAddr;
 
@@ -18,7 +18,6 @@ use pplx_space_template_release_store::PartitionSelector;
 use pplx_space_template_release_store::catalog::{
     self, CatalogFilter, CatalogReleaseRow, LatestRelease,
 };
-use sqlx::PgPool;
 use tonic::Status;
 
 /// Which part of the catalog a lookup may see. The handler derives it from
@@ -108,12 +107,12 @@ pub(super) enum PublicationNode {
 
 #[derive(Debug, Clone)]
 pub(super) struct TemplateReleasesStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl TemplateReleasesStore {
-    pub(super) fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub(super) fn new(db: Db) -> Self {
+        Self { db }
     }
 
     /// The node scope of a caller that connected from `address`: every live
@@ -123,7 +122,7 @@ impl TemplateReleasesStore {
         &self,
         address: IpAddr,
     ) -> Result<TemplateReadScope, DbError> {
-        let node_ids = node_lookup::live_nodes_at_address(&self.pool, address).await?;
+        let node_ids = node_lookup::live_nodes_at_address(&self.db, address).await?;
         Ok(TemplateReadScope::NodeScoped { node_ids })
     }
 
@@ -134,7 +133,7 @@ impl TemplateReleasesStore {
         node: &pplx_space_rpc_auth::AuthenticatedKubernetesNode,
     ) -> Result<TemplateReadScope, DbError> {
         let node_ids = nodes_for_identity(
-            &self.pool,
+            &self.db,
             node.name(),
             node.uid(),
             &[NodeRole::Worker, NodeRole::Builder],
@@ -153,7 +152,7 @@ impl TemplateReleasesStore {
         node: &pplx_space_rpc_auth::build::AuthenticatedBuildNode,
     ) -> Result<PublicationNode, DbError> {
         let rows =
-            nodes_for_identity(&self.pool, node.name(), node.uid(), &[NodeRole::Builder]).await?;
+            nodes_for_identity(&self.db, node.name(), node.uid(), &[NodeRole::Builder]).await?;
         if let Some((id, _)) = rows.iter().find(|(_, matches)| *matches == Some(true)) {
             Ok(PublicationNode::Registered(*id))
         } else if rows.iter().any(|(_, matches)| matches.is_none()) {
@@ -176,7 +175,7 @@ impl TemplateReleasesStore {
         filter: ReleaseLookupFilter,
     ) -> Result<Vec<CatalogReleaseRow>, DbError> {
         catalog::find_by_tag(
-            &self.pool,
+            &self.db,
             name,
             runtime,
             tag,
@@ -198,7 +197,7 @@ impl TemplateReleasesStore {
         filter: ReleaseLookupFilter,
     ) -> Result<Vec<CatalogReleaseRow>, DbError> {
         catalog::find_by_hash(
-            &self.pool,
+            &self.db,
             name,
             hash,
             bare_hash,
@@ -224,7 +223,7 @@ impl TemplateReleasesStore {
         environment: Option<EnvironmentReference>,
     ) -> Result<Vec<LatestRelease>, Status> {
         catalog::list_latest(
-            &self.pool,
+            &self.db,
             template_name,
             runtime,
             limit,

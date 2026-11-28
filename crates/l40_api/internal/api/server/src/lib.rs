@@ -44,7 +44,6 @@ use pplx_space_net_common::{
 };
 use pplx_space_snapshot_store as snapshot_store;
 use sqlx::FromRow;
-use sqlx::types::Json;
 use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 
@@ -619,8 +618,9 @@ impl ClusterApiService {
         >,
         ecw_credential_keyring: std::sync::Arc<pplx_space_ecw_credential::EcwCredentialKeyring>,
     ) -> Self {
-        let template_releases_store =
-            template_releases_store::TemplateReleasesStore::new(pool.clone());
+        let template_releases_store = template_releases_store::TemplateReleasesStore::new(
+            pplx_space_postgres_pool::Db::from(pool.clone()),
+        );
         Self {
             ingress_activation: None,
             reserved_template_names: template_publication::ReservedTemplateNames::default(),
