@@ -7,13 +7,7 @@ use pplx_space_template_store::publication_grants;
 
 #[derive(Debug, thiserror::Error)]
 #[error("system publication grant storage failed: {0}")]
-pub(super) struct GrantStorageError(#[from] sqlx::Error);
-
-impl From<pplx_space_postgres_pool::DbError> for GrantStorageError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
-}
+pub(super) struct GrantStorageError(#[from] pplx_space_postgres_pool::DbError);
 
 /// Issue a fresh authorization under independently verified operator authority.
 pub(super) async fn issue(

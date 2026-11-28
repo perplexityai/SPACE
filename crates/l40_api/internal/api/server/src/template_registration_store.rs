@@ -1,5 +1,6 @@
 use super::{NetworkPolicyV1, TemplateRow};
 use pplx_space_accounts::OrgId;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
 use pplx_space_template_store::templates::{self, NewTemplate, RegisteredTemplate};
 
@@ -8,7 +9,7 @@ pub(super) async fn insert(
     name: &str,
     description: Option<&str>,
     owner: Option<OrgId>,
-) -> Result<Option<TemplateRow>, sqlx::Error> {
+) -> Result<Option<TemplateRow>, DbError> {
     // Launch scope follows ownership: a tenant's registration is private to
     // that org, while an ownerless system publication is usable everywhere.
     // The build API advertises exactly this (`public: false` for owned
@@ -41,11 +42,10 @@ pub(super) async fn fill_description(
     executor: impl pplx_space_postgres_pool::Executor<'_>,
     name: &str,
     description: Option<&str>,
-) -> Result<TemplateRow, sqlx::Error> {
+) -> Result<TemplateRow, DbError> {
     templates::fill_description(executor, name, description)
         .await
         .map(TemplateRow::from)
-        .map_err(sqlx::Error::from)
 }
 
 impl From<RegisteredTemplate> for TemplateRow {

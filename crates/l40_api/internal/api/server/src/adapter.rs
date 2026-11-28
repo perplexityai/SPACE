@@ -192,11 +192,12 @@ impl ClusterApiService {
         };
         let execution_metadata = validated_execution_metadata(request.execution.as_ref())?;
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|err| template_publication::storage_status("begin tx", &err))?;
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            template_publication::storage_status(
+                "begin tx",
+                &pplx_space_postgres_pool::DbError::from(err),
+            )
+        })?;
 
         // Consumed with the release it authorizes: a rolled-back publication
         // keeps its grant, and a committed one cannot be repeated.
@@ -208,10 +209,7 @@ impl ClusterApiService {
             )
             .await
             .map_err(|err| {
-                template_publication::storage_status(
-                    "consume system publication",
-                    &sqlx::Error::from(err),
-                )
+                template_publication::storage_status("consume system publication", &err)
             })?
         {
             return Err(template_publication::missing_system_publication_grant());
@@ -228,10 +226,7 @@ impl ClusterApiService {
             )
             .await
             .map_err(|err| {
-                template_publication::storage_status(
-                    "consume tenant publication",
-                    &sqlx::Error::from(err),
-                )
+                template_publication::storage_status("consume tenant publication", &err)
             })?
         {
             return Err(template_publication::missing_tenant_publication_grant());
@@ -272,9 +267,12 @@ impl ClusterApiService {
             location_rows.push(row);
         }
 
-        tx.commit()
-            .await
-            .map_err(|err| template_publication::storage_status("commit tx", &err))?;
+        tx.commit().await.map_err(|err| {
+            template_publication::storage_status(
+                "commit tx",
+                &pplx_space_postgres_pool::DbError::from(err),
+            )
+        })?;
         // Logged once committed, so a refused registration's twin isn't.
         // Template campaigns log the twins they insert with a message that
         // contains this one.
@@ -391,7 +389,10 @@ impl ClusterApi for ClusterApiService {
         };
 
         let mut tx = self.pool.begin().await.map_err(|err| {
-            template_publication::storage_status("begin template registration", &err)
+            template_publication::storage_status(
+                "begin template registration",
+                &pplx_space_postgres_pool::DbError::from(err),
+            )
         })?;
 
         // Registration leaves the grant for the release that follows it.
@@ -400,12 +401,7 @@ impl ClusterApi for ClusterApiService {
                 &mut *tx, &name, grant,
             )
             .await
-            .map_err(|err| {
-                template_publication::storage_status(
-                    "check system publication",
-                    &sqlx::Error::from(err),
-                )
-            })?
+            .map_err(|err| template_publication::storage_status("check system publication", &err))?
         {
             return Err(template_publication::missing_system_publication_grant());
         }
@@ -420,12 +416,7 @@ impl ClusterApi for ClusterApiService {
                 },
             )
             .await
-            .map_err(|err| {
-                template_publication::storage_status(
-                    "check tenant publication",
-                    &sqlx::Error::from(err),
-                )
-            })?
+            .map_err(|err| template_publication::storage_status("check tenant publication", &err))?
         {
             return Err(template_publication::missing_tenant_publication_grant());
         }
@@ -456,7 +447,10 @@ impl ClusterApi for ClusterApiService {
         };
 
         tx.commit().await.map_err(|err| {
-            template_publication::storage_status("commit template registration", &err)
+            template_publication::storage_status(
+                "commit template registration",
+                &pplx_space_postgres_pool::DbError::from(err),
+            )
         })?;
 
         Ok(Response::new(RegisterTemplateResponse {

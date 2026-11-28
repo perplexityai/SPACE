@@ -7,6 +7,7 @@
 //! is dropped.
 
 use pplx_space_accounts::OrgId;
+use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use tonic::Status;
 use uuid::Uuid;
 
@@ -121,7 +122,6 @@ pub(super) async fn ensure_template_release(
         execution.map(|execution| &execution.json),
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(|error| {
         crate::template_publication::storage_status("insert template release", &error)
     })? {
@@ -256,7 +256,6 @@ async fn first_registered_release_id(
         hash,
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(|err| crate::template_publication::storage_status("query template_release", &err))
 }
 
@@ -378,7 +377,6 @@ async fn find_original_release_row(
     )
     .await
     .map(|release| release.map(TemplateReleaseRow::from))
-    .map_err(sqlx::Error::from)
     .map_err(|err| crate::template_publication::storage_status("query template_release", &err))
 }
 
@@ -417,7 +415,6 @@ async fn find_partition_release_row(
     )
     .await
     .map(|release| release.map(TemplateReleaseRow::from))
-    .map_err(sqlx::Error::from)
     .map_err(|err| crate::template_publication::storage_status("query template_release", &err))
 }
 
@@ -440,7 +437,6 @@ async fn check_template_release_execution_metadata(
         &mut **tx, release_id,
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(|error| {
         crate::template_publication::storage_status("lock release execution metadata", &error)
     })?;
@@ -458,29 +454,31 @@ async fn fill_release_execution_metadata(
     release_id: Uuid,
     execution: &serde_json::Value,
 ) -> Result<MetadataCheck, Status> {
-    let storage = |error: &sqlx::Error| {
+    let storage = |error: &DbError| {
         crate::template_publication::storage_status("fill release execution metadata", error)
     };
     let mut savepoint = sqlx::Acquire::begin(&mut **tx)
         .await
-        .map_err(|error| storage(&error))?;
+        .map_err(|error| storage(&DbError::from(error)))?;
     match pplx_space_template_release_store::registration::fill_execution_metadata(
         &mut *savepoint,
         release_id,
         execution,
     )
     .await
-    .map_err(sqlx::Error::from)
     {
         Ok(_) => {
-            savepoint.commit().await.map_err(|error| storage(&error))?;
+            savepoint
+                .commit()
+                .await
+                .map_err(|error| storage(&DbError::from(error)))?;
             Ok(MetadataCheck::Accepted)
         }
-        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+        Err(error) if error.kind() == DbErrorKind::UniqueViolation => {
             savepoint
                 .rollback()
                 .await
-                .map_err(|error| storage(&error))?;
+                .map_err(|error| storage(&DbError::from(error)))?;
             Ok(MetadataCheck::BindingTaken)
         }
         Err(error) => Err(storage(&error)),
@@ -542,9 +540,7 @@ pub(super) async fn twin_tags(
         bare_hash,
     )
     .await
-    .map_err(|err| {
-        crate::template_publication::storage_status("check twin tags", &sqlx::Error::from(err))
-    })?;
+    .map_err(|err| crate::template_publication::storage_status("check twin tags", &err))?;
     match tags
         .iter()
         .find(|tag| !rows.iter().any(|row| &row.tag == *tag))
