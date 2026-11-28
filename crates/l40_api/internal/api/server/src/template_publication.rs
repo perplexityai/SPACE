@@ -1,5 +1,6 @@
 use super::{ClusterApiService, adapter::TemplateOrg};
 use pplx_space_accounts::{NodeId, OrgId, SystemPublicationGrantId, TenantPublicationGrantId};
+use pplx_space_postgres_pool::DbError;
 use pplx_space_template_model::{TemplateDesiredState, TemplateName};
 use std::collections::BTreeSet;
 use tonic::Status;
@@ -103,7 +104,7 @@ impl ClusterApiService {
             managing_org_id: managing_org,
         } = pplx_space_template_store::templates::lock_publication_owner(&mut **tx, name)
             .await
-            .map_err(|err| storage_status("lock publication owner", &sqlx::Error::from(err)))?
+            .map_err(|err| storage_status("lock publication owner", &err))?
             .ok_or_else(|| Status::not_found("template does not exist"))?;
         let allowed = match publisher {
             TemplateOrg::Owned { org_id } => owner == Some(org_id),
@@ -178,9 +179,9 @@ pub(super) fn missing_tenant_publication_grant() -> Status {
 }
 
 /// Contention aborts the transaction and permits retrying the publication.
-pub(super) fn storage_status(context: &str, error: &sqlx::Error) -> Status {
+pub(super) fn storage_status(context: &str, error: &DbError) -> Status {
     let message = format!("{context}: {error}");
-    if pplx_space_postgres_pool::contention::is_lock_contention(error) {
+    if error.is_lock_contention() {
         pplx_space_node_api_client::cluster::PublicationNotCommitted.into_status(message)
     } else {
         Status::internal(message)

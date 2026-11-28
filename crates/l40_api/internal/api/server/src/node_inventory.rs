@@ -4,12 +4,13 @@ use super::NodeRow;
 use pplx_space_node_api_client::DEFAULT_PORT;
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::inventory::{self, KubernetesInventoryRow};
+use pplx_space_postgres_pool::DbError;
 
 pub(super) async fn list_kubernetes(
     executor: impl pplx_space_postgres_pool::Executor<'_>,
     role: Option<NodeRole>,
     include_deleted: bool,
-) -> Result<Vec<NodeRow>, sqlx::Error> {
+) -> Result<Vec<NodeRow>, DbError> {
     // Node APIs use the registered IP and platform port. Missing addresses stay
     // visible as inventory but grant no transfer authority. Never derive an
     // endpoint from a caller-supplied host, port, or Kubernetes node name.

@@ -9,6 +9,7 @@ use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::lookup as node_lookup;
 use pplx_space_node_registration_store::nodes_for_identity;
+use pplx_space_postgres_pool::DbError;
 
 use std::net::IpAddr;
 
@@ -121,7 +122,7 @@ impl TemplateReleasesStore {
     pub(super) async fn node_scope_for_address(
         &self,
         address: IpAddr,
-    ) -> Result<TemplateReadScope, sqlx::Error> {
+    ) -> Result<TemplateReadScope, DbError> {
         let node_ids = node_lookup::live_nodes_at_address(&self.pool, address).await?;
         Ok(TemplateReadScope::NodeScoped { node_ids })
     }
@@ -131,7 +132,7 @@ impl TemplateReleasesStore {
     pub(super) async fn node_scope_for_identity(
         &self,
         node: &pplx_space_rpc_auth::AuthenticatedKubernetesNode,
-    ) -> Result<TemplateReadScope, sqlx::Error> {
+    ) -> Result<TemplateReadScope, DbError> {
         let node_ids = nodes_for_identity(
             &self.pool,
             node.name(),
@@ -150,7 +151,7 @@ impl TemplateReleasesStore {
     pub(super) async fn publisher_node_for_identity(
         &self,
         node: &pplx_space_rpc_auth::build::AuthenticatedBuildNode,
-    ) -> Result<PublicationNode, sqlx::Error> {
+    ) -> Result<PublicationNode, DbError> {
         let rows =
             nodes_for_identity(&self.pool, node.name(), node.uid(), &[NodeRole::Builder]).await?;
         if let Some((id, _)) = rows.iter().find(|(_, matches)| *matches == Some(true)) {
@@ -173,7 +174,7 @@ impl TemplateReleasesStore {
         tag: &str,
         scope: &TemplateReadScope,
         filter: ReleaseLookupFilter,
-    ) -> Result<Vec<CatalogReleaseRow>, sqlx::Error> {
+    ) -> Result<Vec<CatalogReleaseRow>, DbError> {
         catalog::find_by_tag(
             &self.pool,
             name,
@@ -183,7 +184,6 @@ impl TemplateReleasesStore {
             filter.catalog_filter(),
         )
         .await
-        .map_err(sqlx::Error::from)
     }
 
     /// The releases a lookup of `name` at `hash` (or its `bare_hash`)
@@ -196,7 +196,7 @@ impl TemplateReleasesStore {
         bare_hash: &str,
         scope: &TemplateReadScope,
         filter: ReleaseLookupFilter,
-    ) -> Result<Vec<CatalogReleaseRow>, sqlx::Error> {
+    ) -> Result<Vec<CatalogReleaseRow>, DbError> {
         catalog::find_by_hash(
             &self.pool,
             name,
@@ -206,7 +206,6 @@ impl TemplateReleasesStore {
             filter.catalog_filter(),
         )
         .await
-        .map_err(sqlx::Error::from)
     }
 
     /// The latest `limit` releases for `(template_name, runtime)`; see

@@ -12,7 +12,7 @@ use pplx_space_auto_lifecycle_receipt::{
     AutoLifecyclePolicyFingerprintParseError,
 };
 use pplx_space_postgres_pool::TxSettings as _;
-use pplx_space_postgres_pool::contention::{self, is_lock_not_available};
+use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use pplx_space_sandbox_metrics::publication::{
     AutoLifecycleDeleteCompletionDisposition, AutoLifecycleDeleteCompletionReason,
 };
@@ -212,7 +212,7 @@ fn defer_completion(
     );
 }
 
-fn is_retryable_finalize_error(error: &sqlx::Error) -> bool {
+fn is_retryable_finalize_error(error: &DbError) -> bool {
     // The shared set, not a local list: its sibling
     // `is_retryable_finalize_sandbox_db_delete_error` asks the same question,
     // and two spellings of one question is how one of them drifts.
@@ -220,7 +220,7 @@ fn is_retryable_finalize_error(error: &sqlx::Error) -> bool {
     // `40001` is rare at READ COMMITTED but not impossible — a row moved to
     // another partition raises it, as does a `MERGE` re-check — and it is
     // retryable wherever it appears.
-    contention::is_lock_contention(error)
+    error.is_lock_contention()
 }
 
 /// Parse the request's receipts, dropping and reporting the ones this build
@@ -435,11 +435,10 @@ async fn apply_receipt(
         completion.sandbox_id,
         AUTO_LIFECYCLE_DELETE_COMPLETION_OWNERSHIP_GRACE.as_secs_f64(),
     )
-    .await
-    .map_err(sqlx::Error::from);
+    .await;
     let row = match row {
         Ok(row) => row,
-        Err(error) if is_lock_not_available(&error) => {
+        Err(error) if error.kind() == DbErrorKind::LockNotAvailable => {
             return Ok(ReceiptOutcome::Deferred(
                 AutoLifecycleDeleteCompletionReason::LockContended,
             ));
@@ -466,11 +465,10 @@ async fn apply_receipt(
         completion.sandbox_id,
         origin_node_id,
     )
-    .await
-    .map_err(sqlx::Error::from);
+    .await;
     let evidence = match evidence {
         Ok(evidence) => evidence,
-        Err(error) if is_lock_not_available(&error) => {
+        Err(error) if error.kind() == DbErrorKind::LockNotAvailable => {
             return Ok(ReceiptOutcome::Deferred(
                 AutoLifecycleDeleteCompletionReason::LockContended,
             ));
@@ -587,11 +585,10 @@ async fn apply_receipt(
                 SandboxQuarantineReasonCode::OrphanedExecutionLegacyDeletingState,
             ],
         )
-        .await
-        .map_err(sqlx::Error::from);
+        .await;
         let matching_orphan_quarantine = match matching_orphan_quarantine {
             Ok(matching) => matching.unwrap_or(false),
-            Err(error) if is_lock_not_available(&error) => {
+            Err(error) if error.kind() == DbErrorKind::LockNotAvailable => {
                 return Ok(ReceiptOutcome::Deferred(
                     AutoLifecycleDeleteCompletionReason::LockContended,
                 ));
@@ -666,10 +663,7 @@ async fn apply_receipt(
         ));
     }
 
-    match delete_with_dependents(&mut **tx, completion.sandbox_id)
-        .await
-        .map_err(sqlx::Error::from)
-    {
+    match delete_with_dependents(&mut **tx, completion.sandbox_id).await {
         Ok(()) => Ok(ReceiptOutcome::Applied { from_lifecycle }),
         Err(error) if is_retryable_finalize_error(&error) => Ok(ReceiptOutcome::Deferred(
             AutoLifecycleDeleteCompletionReason::FinalizeContended,
