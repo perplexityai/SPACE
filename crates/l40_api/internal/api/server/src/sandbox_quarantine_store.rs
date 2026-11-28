@@ -3,6 +3,7 @@
 use pplx_space_accounts::NodeId;
 
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_sandbox_metrics::publication::{
     StatePublicationComponent, StatePublicationDisposition, StatePublicationField,
 };
@@ -19,7 +20,6 @@ use pplx_space_sandbox_store::quarantine_publication::{
 };
 use pplx_space_sandbox_store::quarantine_recovery_authority;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
-use sqlx::PgPool;
 use tonic::Status;
 use uuid::Uuid;
 
@@ -109,12 +109,12 @@ fn no_recovery_authority_message(sandbox_id: SandboxId) -> String {
 }
 
 pub(super) async fn get_quarantine_recovery_plan(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> Result<QuarantineRecoveryPlanRow, Status> {
     let recovery =
-        quarantine_recovery_authority::get(pool, sandbox_id, SandboxQuarantineSource::SbxManager)
+        quarantine_recovery_authority::get(db, sandbox_id, SandboxQuarantineSource::SbxManager)
             .await
             .map_err(|error| Status::internal(format!("quarantine recovery lookup: {error}")))?
             .ok_or_else(|| {
@@ -186,7 +186,7 @@ pub(super) async fn get_quarantine_recovery_plan(
             Some(local_artifact_id),
         ) => {
             pplx_space_snapshot_store::quarantine_recovery::exact_artifact_snapshot(
-                pool,
+                db,
                 sandbox_id,
                 local_artifact_id,
             )
@@ -202,7 +202,7 @@ pub(super) async fn get_quarantine_recovery_plan(
         }
         (SandboxQuarantineRecoveryPolicy::ExactOrPreQuarantineSuspendArtifact, None) => {
             pplx_space_snapshot_store::quarantine_recovery::pre_quarantine_snapshot(
-                pool,
+                db,
                 sandbox_id,
                 recovery.entered_at,
             )
@@ -238,7 +238,7 @@ pub(super) async fn get_quarantine_recovery_plan(
 /// Route-less legacy residents retain ownership until post-ack route publication:
 /// clearing it earlier would make that publication CAS permanently lose its fence.
 pub(super) async fn consume_activation_completion_receipts(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows_json: serde_json::Value,
 ) -> Result<Vec<SandboxId>, Status> {
@@ -254,7 +254,7 @@ pub(super) async fn consume_activation_completion_receipts(
 /// generations are deliberately reused by retries, so generation alone is not
 /// a freshness fence.
 pub(super) async fn select_activation_rollback_candidates(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows_json: serde_json::Value,
 ) -> Result<Vec<ActivationRollbackCandidate>, Status> {
@@ -369,7 +369,7 @@ fn skip_non_canonical_stored_lifecycle(
 /// stages its selected storage URI doesn't, and a later restore may select the
 /// capture.
 pub(super) async fn apply_activation_rollback_candidates(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     candidates: Vec<ActivationRollbackCandidate>,
     retirement: pplx_space_sandbox_model::AbandonedRestoreRetirement,
@@ -444,7 +444,7 @@ pub(super) async fn apply_activation_rollback_candidates(
 /// other miss of the write still fails the publication, since the write may
 /// have applied in part.
 pub(super) async fn recover_pause_failed_from_inventory(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows_json: serde_json::Value,
 ) -> Result<Vec<PauseFailedQuarantineRecovery>, Status> {
@@ -526,7 +526,7 @@ pub(super) async fn recover_pause_failed_from_inventory(
 /// Select node-published suspended projections and generation-fenced
 /// quarantine recovery receipts in the node-publish transaction.
 pub(super) async fn select_suspended_projection_candidates(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows_json: serde_json::Value,
 ) -> Result<Vec<SuspendedProjectionCandidate>, Status> {
@@ -652,7 +652,7 @@ pub(super) async fn select_suspended_projection_candidates(
 /// Record a receipt only after finalization succeeded, then retire the exact
 /// central quarantine episode that authorized the node-local recovery.
 pub(super) async fn record_quarantine_recovery(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     sandbox_id: SandboxId,
     recovery: &QuarantineRecoveryCandidate,

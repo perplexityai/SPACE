@@ -3,7 +3,7 @@ use pplx_space_snapshot_model::SnapshotId;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sqlx::types::Json;
+use pplx_space_postgres_pool::Tx;
 use time::format_description::well_known::Rfc3339;
 use tonic::Status;
 use uuid::Uuid;
@@ -731,7 +731,7 @@ fn template_policy_reconcile_refs_for_new_templates(
 }
 
 async fn queue_policy_reconcile_refs_for_new_inventory(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     refs: Vec<(&'static str, String)>,
     trigger_reason: ReconcileReason,
@@ -758,7 +758,7 @@ async fn queue_policy_reconcile_refs_for_new_inventory(
 }
 
 pub async fn publish_template_states(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     publisher_role: NodeRole,
     states: &[PublishedTemplateState],
@@ -803,26 +803,20 @@ pub async fn publish_template_states(
         return Ok(accepted);
     }
 
-    let rows_json = Json(serde_json::Value::Array(rows));
+    let rows_json = serde_json::Value::Array(rows);
     let accepted_rows = pplx_space_node_template_inventory_store::upsert_published_templates(
-        &mut *conn,
-        node_id,
-        &rows_json.0,
+        &mut *conn, node_id, &rows_json,
     )
     .await
     .map_err(|err| Status::internal(format!("upsert published node template inventory: {err}")))?;
 
     pplx_space_node_template_inventory_store::delete_unpublished_template_components(
-        &mut *conn,
-        node_id,
-        &rows_json.0,
+        &mut *conn, node_id, &rows_json,
     )
     .await
     .map_err(|err| Status::internal(format!("replace node template components: {err}")))?;
     pplx_space_node_template_inventory_store::upsert_published_template_components(
-        &mut *conn,
-        node_id,
-        &rows_json.0,
+        &mut *conn, node_id, &rows_json,
     )
     .await
     .map_err(|err| Status::internal(format!("insert node template components: {err}")))?;
@@ -863,7 +857,7 @@ pub async fn publish_template_states(
     observed_status::upsert_template_network_policies(
         &mut *conn,
         node_id,
-        &rows_json.0,
+        &rows_json,
         FACET_NETWORK_POLICY,
     )
     .await
@@ -873,18 +867,13 @@ pub async fn publish_template_states(
         ))
     })?;
 
-    conditions::clear_template_apply_failed(
-        &mut *conn,
-        node_id,
-        &rows_json.0,
-        FACET_NETWORK_POLICY,
-    )
-    .await
-    .map_err(|err| {
-        Status::internal(format!(
-            "clear template network policy apply condition: {err}"
-        ))
-    })?;
+    conditions::clear_template_apply_failed(&mut *conn, node_id, &rows_json, FACET_NETWORK_POLICY)
+        .await
+        .map_err(|err| {
+            Status::internal(format!(
+                "clear template network policy apply condition: {err}"
+            ))
+        })?;
 
     accepted = accepted.saturating_add(usize_to_u64(accepted_rows.len()));
     Ok(accepted)
@@ -1058,7 +1047,7 @@ fn failure_episode_input(
 /// [`publish_sandbox_states_with_retirement`] with abandoned-restore
 /// retirement disabled, the setting every replica runs until it's turned on.
 pub async fn publish_sandbox_states(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     states: &[PublishedSandboxState],
 ) -> Result<SandboxPublicationOutcome, Status> {
@@ -1073,14 +1062,14 @@ pub async fn publish_sandbox_states(
 
 /// Publishes a node's sandbox observations.
 ///
-/// Callers that need atomic lifecycle convergence should run this inside a
-/// transaction. Node-published suspended projection uses multiple statements
-/// over one locked candidate set and relies on transaction rollback on error.
+/// Runs in the caller's transaction, which lifecycle convergence relies on:
+/// node-published suspended projection uses multiple statements over one
+/// locked candidate set and relies on transaction rollback on error.
 /// `retirement` decides whether a rollback receipt for a restore may retire
 /// its execution as `replaced` (see
 /// `sandbox_quarantine_store::apply_activation_rollback_candidates`).
 pub async fn publish_sandbox_states_with_retirement(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     states: &[PublishedSandboxState],
     retirement: pplx_space_sandbox_model::AbandonedRestoreRetirement,
@@ -1092,7 +1081,7 @@ pub async fn publish_sandbox_states_with_retirement(
 /// prune later in the same transaction. Take one sorted lock batch before
 /// writing either set, including when there are no explicit reports.
 pub(super) async fn publish_sandbox_states_with_census(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     states: &[PublishedSandboxState],
     retirement: pplx_space_sandbox_model::AbandonedRestoreRetirement,
@@ -1635,9 +1624,8 @@ pub(super) async fn publish_sandbox_states_with_census(
         });
     }
 
-    let rows_json = Json(serde_json::to_value(&rows).map_err(|error| {
-        Status::internal(format!("serialize published sandbox state: {error}"))
-    })?);
+    let rows_json = serde_json::to_value(&rows)
+        .map_err(|error| Status::internal(format!("serialize published sandbox state: {error}")))?;
     let accepted_rows = write_observed_states(conn, node_id, &rows).await?;
 
     let accepted_ids = accepted_rows
@@ -1650,7 +1638,7 @@ pub(super) async fn publish_sandbox_states_with_census(
     observed_status::record_local_suspend_handoffs(
         &mut *conn,
         node_id,
-        &rows_json.0,
+        &rows_json,
         FACET_SANDBOX_DESIRED_STATE,
         SANDBOX_LOCAL_SUSPEND_KEY,
     )
@@ -1875,9 +1863,7 @@ pub(super) async fn publish_sandbox_states_with_census(
 
     if publishes_network_policy {
         pplx_space_sandbox_teardown::observed_states::record_network_policy_authority(
-            &mut *conn,
-            node_id,
-            &rows_json.0,
+            &mut *conn, node_id, &rows_json,
         )
         .await
         .map_err(|err| {
@@ -1889,7 +1875,7 @@ pub(super) async fn publish_sandbox_states_with_census(
         observed_status::upsert_sandbox_network_policies(
             &mut *conn,
             node_id,
-            &rows_json.0,
+            &rows_json,
             FACET_NETWORK_POLICY,
         )
         .await
@@ -1898,7 +1884,7 @@ pub(super) async fn publish_sandbox_states_with_census(
         conditions::clear_sandbox_apply_failed(
             &mut *conn,
             node_id,
-            &rows_json.0,
+            &rows_json,
             FACET_NETWORK_POLICY,
         )
         .await
@@ -1927,7 +1913,7 @@ pub(super) async fn publish_sandbox_states_with_census(
 /// is the mode the `UPDATE` itself takes on the same rows, so taking it in the
 /// claim moves the lock earlier in the statement without adding a conflict.
 async fn project_node_published_failed_sandboxes(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows_json: serde_json::Value,
 ) -> Result<Vec<(SandboxId, String)>, Status> {
@@ -1946,7 +1932,7 @@ struct SuspendedProjectionOutcome {
 /// selection, execution retirement, receipt recording, and quarantine removal
 /// all share the same row locks and rollback boundary.
 async fn project_node_published_suspended_sandboxes(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows: &[PublishedSandboxRow],
 ) -> Result<SuspendedProjectionOutcome, Status> {
@@ -2009,7 +1995,7 @@ async fn project_node_published_suspended_sandboxes(
 }
 
 pub(crate) async fn project_ready_suspend_snapshot(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     snapshot_id: SnapshotId,
 ) -> Result<Option<(SandboxId, NodeId, String)>, Status> {
     let candidates =
@@ -2045,7 +2031,7 @@ pub(crate) async fn project_ready_suspend_snapshot(
 }
 
 async fn apply_suspended_k8s_finalization(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     candidates: &[SuspendedFinalizationCandidate],
 ) -> Result<Vec<(SandboxId, bool)>, Status> {
     if candidates.is_empty() {
@@ -2114,7 +2100,7 @@ fn snapshot_json(
 }
 
 async fn publish_sandbox_snapshots_batch(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     sandbox_ids: &[SandboxId],
     snapshot_rows: Vec<serde_json::Value>,
 ) -> Result<(), Status> {
@@ -2183,7 +2169,7 @@ fn snapshot_locations_json(snapshot: &SnapshotDetail) -> serde_json::Value {
 /// Apply the node-owned observed-state batch and report accepted rows.
 /// The caller retains the publication transaction and subsequent receipt ordering.
 async fn write_observed_states(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows: &[PublishedSandboxRow],
 ) -> Result<Vec<AcceptedSandboxPublishRow>, Status> {
@@ -2220,7 +2206,7 @@ async fn write_observed_states(
 /// Consume matching activation receipts within the publication transaction.
 /// Return only the events that become publishable after its caller commits.
 async fn apply_activation_receipts(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows: &[PublishedSandboxRow],
     retirement: pplx_space_sandbox_model::AbandonedRestoreRetirement,
@@ -2288,7 +2274,7 @@ async fn apply_activation_receipts(
 
 /// Recover node-owned pause failures from definitive healthy observations.
 async fn recover_pause_failed_sandboxes(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows: &[PublishedSandboxRow],
 ) -> Result<Vec<PostCommitSandboxEvent>, Status> {
@@ -2328,7 +2314,7 @@ async fn recover_pause_failed_sandboxes(
 
 /// Advance the publishing node's activity clocks without changing structural timestamps.
 async fn update_activity_timestamps(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows: &[PublishedSandboxRow],
 ) -> Result<(), Status> {
@@ -2352,7 +2338,7 @@ async fn update_activity_timestamps(
 /// Record the publishing node's idle deadlines, which `getSandbox` reports as
 /// `expires_at`.
 async fn record_idle_deadlines(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows: &[PublishedSandboxRow],
 ) -> Result<(), Status> {
@@ -2374,7 +2360,7 @@ async fn record_idle_deadlines(
 }
 
 async fn converge_restored_sandboxes(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows: &[PublishedSandboxRow],
 ) -> Result<Vec<SandboxId>, Status> {
@@ -2405,7 +2391,7 @@ async fn converge_restored_sandboxes(
 }
 
 async fn converge_stopped_sandboxes(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows: &[PublishedSandboxRow],
 ) -> Result<Vec<SandboxId>, Status> {
@@ -2432,7 +2418,7 @@ async fn converge_stopped_sandboxes(
 }
 
 async fn converge_failed_sandboxes(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows: &[PublishedSandboxRow],
 ) -> Result<Vec<(SandboxId, String)>, Status> {
@@ -2451,7 +2437,7 @@ async fn converge_failed_sandboxes(
 
 /// Reconcile node-scoped recovery evidence while preserving degraded observations.
 async fn reconcile_recovery_observations(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     rows: &[PublishedSandboxRow],
 ) -> Result<(), Status> {
@@ -2463,13 +2449,13 @@ async fn reconcile_recovery_observations(
         .map(PublishedSandboxRow::recovery_observation_projection)
         .collect::<Vec<_>>();
     if !recovery_rows.is_empty() {
-        let recovery_rows = Json(serde_json::to_value(recovery_rows).map_err(|error| {
+        let recovery_rows = serde_json::to_value(recovery_rows).map_err(|error| {
             Status::internal(format!("serialize recovery observations: {error}"))
-        })?);
+        })?;
         observed_status::upsert_quarantine_recovery(
             &mut *conn,
             node_id,
-            &recovery_rows.0,
+            &recovery_rows,
             FACET_SANDBOX_DESIRED_STATE,
             QUARANTINE_RECOVERY_OBSERVATION_HEARTBEAT_SECS,
         )
@@ -2488,16 +2474,15 @@ async fn reconcile_recovery_observations(
         .map(PublishedSandboxRow::recovery_observation_projection)
         .collect::<Vec<_>>();
     if !clear_recovery_rows.is_empty() {
-        let clear_recovery_rows =
-            Json(serde_json::to_value(clear_recovery_rows).map_err(|error| {
-                Status::internal(format!(
-                    "serialize recovery observation withdrawals: {error}"
-                ))
-            })?);
+        let clear_recovery_rows = serde_json::to_value(clear_recovery_rows).map_err(|error| {
+            Status::internal(format!(
+                "serialize recovery observation withdrawals: {error}"
+            ))
+        })?;
         observed_status::clear_quarantine_recovery(
             &mut *conn,
             node_id,
-            &clear_recovery_rows.0,
+            &clear_recovery_rows,
             FACET_SANDBOX_DESIRED_STATE,
         )
         .await

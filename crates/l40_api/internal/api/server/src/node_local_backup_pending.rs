@@ -158,6 +158,7 @@ use crate::metrics::internal_api::{
     local_backup_queue_unknown_sandbox,
 };
 use pplx_space_accounts::NodeId;
+use pplx_space_postgres_pool::Tx;
 use pplx_space_sandbox_model::{SandboxId, SandboxIdParseError};
 use pplx_space_sandbox_store::node_local_backup_pending::PendingBackupDepth;
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId, LocalArtifactIdParseError};
@@ -343,7 +344,7 @@ pub(super) enum PendingLocalBackupCensus {
 /// The extra read costs a statement only on publications that actually carry
 /// a degraded observation, which is not the steady state.
 pub(super) async fn decide(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     pending_local_backups: Option<&PendingLocalBackupReport>,
     inventory_prune: SandboxInventoryPrune,
     state_only_sandbox_ids: &BTreeSet<SandboxId>,
@@ -440,7 +441,7 @@ pub(super) async fn decide(
 /// [`decide`] avoids by asking about artifact evidence rather than about
 /// degradation, applied one level down to the evidence itself.
 async fn undescribed_artifact_owner(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     state_only_sandbox_ids: &BTreeSet<SandboxId>,
     report: &ParsedPendingLocalBackups,
     node_id: NodeId,
@@ -512,7 +513,7 @@ impl PendingLocalBackupReconcile {
 /// Runs inside the caller's publish transaction, so these rows and the gate
 /// `upsert_node_status_from_publish` stamps commit together or not at all.
 pub(super) async fn reconcile(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     report: &ParsedPendingLocalBackups,
 ) -> Result<PendingLocalBackupReconcile, Status> {
@@ -625,7 +626,7 @@ pub(super) async fn reconcile(
 /// with it", so it is kept and alerted rather than deleted on the node's
 /// silence alone.
 async fn delete_durable_absent(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     reported_sandbox_ids: &[SandboxId],
 ) -> Result<u64, Status> {
@@ -693,7 +694,7 @@ pub(super) struct FinalizedArtifact {
 /// reported through the `backup_completed_at IS NULL` arm and stamped as soon
 /// as a backup of it finalizes.
 pub(super) async fn clear_finalized(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     finalized: FinalizedArtifact,
 ) -> Result<bool, Status> {
     pplx_space_sandbox_store::node_local_backup_pending::delete_finalized(

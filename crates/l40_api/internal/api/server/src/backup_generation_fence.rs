@@ -2,6 +2,7 @@
 //! capture whose runtime the control plane superseded is refused.
 
 use pplx_space_node_api_client::cluster::backup_execution_superseded_status;
+use pplx_space_postgres_pool::Tx;
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
 use pplx_space_sandbox_portability::execution_supersession::{
     ExecutionSupersessionRow, execution_generation_superseded,
@@ -45,12 +46,12 @@ use tonic::Status;
 /// already holds, so it can't appear unseen either; the order is the
 /// sandbox-then-execution order the substrate store uses.
 pub(crate) async fn refuse_superseded_backup_execution(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     sandbox_id: SandboxId,
     generation: ExecutionGeneration,
 ) -> Result<(), Status> {
     let rows =
-        backup_generation_fence::share_lock_from_generation(&mut **tx, sandbox_id, generation)
+        backup_generation_fence::share_lock_from_generation(&mut *tx, sandbox_id, generation)
             .await
             .map_err(|e| Status::internal(format!("backup execution lookup: {e}")))?;
     let executions: Vec<ExecutionSupersessionRow> = rows

@@ -11,6 +11,7 @@ use pplx_space_node_execution_inventory_store::{
     RuntimeStateFormat,
 };
 use pplx_space_node_registration_store::locks;
+use pplx_space_postgres_pool::Tx;
 use tonic::Status;
 
 use crate::proto::{ExecutionInventoryObservation, execution_inventory_observation::Outcome};
@@ -82,7 +83,7 @@ pub(super) struct PreparedObservation<'a> {
 }
 
 pub(super) async fn prepare<'a>(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     node_id: NodeId,
     observation: Option<&'a ExecutionInventoryObservation>,
     legacy: Option<&'a NodeExecutionInventory>,
@@ -97,7 +98,7 @@ pub(super) async fn prepare<'a>(
     // Keep artifact writes before the status upsert, as legacy readers do.
     // Locking the status row first would invert that order during rollout.
     // NO KEY UPDATE permits the foreign-key key-share locks of node reports.
-    let exists = locks::lock_node_for_no_key_update(&mut **tx, node_id)
+    let exists = locks::lock_node_for_no_key_update(&mut *tx, node_id)
         .await
         .map_err(|error| Status::internal(format!("lock node execution publication: {error}")))?;
     if !exists {
@@ -113,7 +114,7 @@ pub(super) struct PublishedExecutionObservation {
 }
 
 pub(super) async fn publish(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     prepared: Option<PreparedObservation<'_>>,
 ) -> Result<Option<PublishedExecutionObservation>, Status> {
     let Some(PreparedObservation { node_id, report }) = prepared else {
@@ -157,7 +158,7 @@ pub(super) async fn publish(
 /// with its collection receipt. Row timestamps advance on changes; collection
 /// freshness is carried by the independent receipt, even for identical samples.
 async fn publish_inventory(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     inventory: &pplx_space_execution_common::proto::NodeExecutionInventory,
 ) -> Result<(), Status> {

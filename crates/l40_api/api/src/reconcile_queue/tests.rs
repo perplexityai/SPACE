@@ -507,7 +507,9 @@ mod postgres_tests {
             present: true,
             ..Default::default()
         };
-        let mut tx = db.pool.begin().await?;
+        let mut tx = pplx_space_postgres_pool::Db::from(db.pool.clone())
+            .begin()
+            .await?;
         publish_sandbox_states(&mut tx, node_id, std::slice::from_ref(&state)).await?;
         tx.commit().await?;
         if present.is_none() {
@@ -576,7 +578,9 @@ mod postgres_tests {
         let publish = tokio::spawn(async move {
             if let Some(present) = present {
                 state.present = present;
-                let mut tx = pool.begin().await?;
+                let mut tx = pplx_space_postgres_pool::Db::from(pool.clone())
+                    .begin()
+                    .await?;
                 publish_sandbox_states(&mut tx, node_id, &[state]).await?;
                 tx.commit().await?;
             } else {

@@ -5,6 +5,7 @@ use crate::auto_lifecycle_delete_completions::consume_auto_lifecycle_delete_comp
 use crate::metrics::internal_api::{LocalBackupQueueOutcome, local_backup_queue_reconcile};
 use crate::node_local_backup_pending::{self, PendingLocalBackupCensus};
 use pplx_space_node_api_client::node_status_freshness::reported_freshness;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 
 impl ClusterApiService {
@@ -99,8 +100,7 @@ impl ClusterApiService {
             .filter_map(|template| optional_trimmed(Some(&template.template)))
             .collect::<Vec<_>>();
 
-        let mut tx = self
-            .pool
+        let mut tx = Db::from(self.pool.clone())
             .begin()
             .await
             .map_err(|err| Status::internal(format!("begin node state publish: {err}")))?;
@@ -116,7 +116,7 @@ impl ClusterApiService {
             publish_template_states(&mut tx, origin.id, origin.role, &request.templates).await?;
         let census_prune_ids = if sandbox_inventory_prunable {
             pplx_space_sandbox_store::ingest::census_prune_candidates(
-                &mut *tx,
+                &mut tx,
                 origin.id,
                 &present_sandbox_ids,
             )
@@ -150,7 +150,7 @@ impl ClusterApiService {
         };
         if template_inventory_complete {
             pplx_space_node_template_inventory_store::prune_absent_templates(
-                &mut *tx,
+                &mut tx,
                 origin.id,
                 &present_template_keys,
                 &policy_template_names,

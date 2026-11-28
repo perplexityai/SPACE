@@ -4,6 +4,7 @@ use crate::proto::cluster_api_server::ClusterApi;
 use crate::sandbox_quarantine_store;
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db, try_pg_test_db};
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_snapshot_model::LocalArtifactId;
@@ -147,15 +148,17 @@ async fn execution_metadata_and_node_capabilities_are_queryable() -> TestResult 
     let mut sandbox = published_sandbox_state(sandbox_id, "started");
     sandbox.execution = Some((&execution).into());
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let observation =
         crate::execution_observation::prepare(&mut tx, node_id, None, Some(&inventory)).await?;
     crate::execution_observation::publish(&mut tx, observation).await?;
     tx.commit().await?;
-    let mut conn = db.pool.acquire().await?;
-    publish_template_states(&mut conn, node_id, NodeRole::Builder, &[template]).await?;
-    publish_sandbox_states(&mut conn, node_id, &[sandbox]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_template_states(&mut tx, node_id, NodeRole::Builder, &[template]).await?;
+    tx.commit().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[sandbox]).await?;
+    tx.commit().await?;
 
     let runtime_version: String = sqlx::query_scalar(
         "SELECT runtime_version FROM node_runtime_installations WHERE node_id = $1",
@@ -205,11 +208,11 @@ async fn repeated_template_publish_does_not_rewrite_node_template_inventory() ->
 
     let mut state = template_state();
     state.execution = Some((&test_execution()).into());
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_template_states(&mut conn, node_id, NodeRole::Builder, &[state.clone()]).await?;
+        publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state.clone()]).await?;
+    tx.commit().await?;
     assert_eq!(accepted, 1);
-    drop(conn);
 
     let component_ctid: String = sqlx::query_scalar(
         "SELECT ctid::TEXT
@@ -232,10 +235,10 @@ async fn repeated_template_publish_does_not_rewrite_node_template_inventory() ->
     .execute(&db.pool)
     .await?;
 
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_template_states(&mut conn, node_id, NodeRole::Builder, &[state]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state]).await?;
+    tx.commit().await?;
     assert_eq!(accepted, 1);
-    drop(conn);
 
     let updated_at: String = sqlx::query_scalar(
         "SELECT updated_at::TEXT
@@ -284,11 +287,11 @@ async fn template_publish_does_not_reactivate_deleted_template() -> TestResult {
     .execute(&db.pool)
     .await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_template_states(&mut conn, node_id, NodeRole::Builder, &[template_state()]).await?;
+        publish_template_states(&mut tx, node_id, NodeRole::Builder, &[template_state()]).await?;
+    tx.commit().await?;
     assert_eq!(accepted, 1);
-    drop(conn);
 
     let desired_state: String =
         sqlx::query_scalar("SELECT desired_state FROM templates WHERE name = 'code-runtime'")
@@ -360,9 +363,9 @@ async fn template_publish_never_writes_template_releases() -> TestResult {
     let mut second = template_state();
     second.content_hash = Some("sha256:def".to_string());
     second.execution = Some((&test_execution()).into());
-    let mut conn = db.pool.acquire().await?;
-    publish_template_states(&mut conn, node_id, NodeRole::Builder, &[state, second]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state, second]).await?;
+    tx.commit().await?;
 
     let after: Vec<(String, Option<serde_json::Value>, String)> = sqlx::query_as(
         "SELECT hash, execution_metadata, ctid::TEXT FROM template_releases
@@ -482,15 +485,15 @@ async fn inventory_cannot_register_unknown_template() -> TestResult {
         ..pplx_space_net_common::proto::NetworkPolicyV1::default()
     });
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_template_states(
-        &mut conn,
+        &mut tx,
         node_id,
         NodeRole::Builder,
         std::slice::from_ref(&state),
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     assert_eq!(accepted, 0);
     let before = sqlx::query_as::<_, (i64, i64, i64, i64)>(sql!(
@@ -510,9 +513,9 @@ async fn inventory_cannot_register_unknown_template() -> TestResult {
 
     register_inventory_template(&db.pool).await?;
 
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_template_states(&mut conn, node_id, NodeRole::Builder, &[state]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state]).await?;
+    tx.commit().await?;
 
     assert_eq!(accepted, 1);
     let after = sqlx::query_as::<_, (Option<Uuid>, i64, i64, i64)>(sql!(
@@ -544,10 +547,10 @@ async fn template_publish_does_not_adopt_unowned_template() -> TestResult {
         .execute(&db.pool)
         .await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_template_states(&mut conn, node_id, NodeRole::Builder, &[template_state()]).await?;
-    drop(conn);
+        publish_template_states(&mut tx, node_id, NodeRole::Builder, &[template_state()]).await?;
+    tx.commit().await?;
 
     assert_eq!(accepted, 1);
     let org_id = sqlx::query_scalar::<_, Option<Uuid>>(
@@ -568,10 +571,11 @@ async fn registered_inventory_does_not_require_cluster_singleton() -> TestResult
     sqlx::query(sql!("DELETE FROM clusters WHERE singleton"))
         .execute(&db.pool)
         .await?;
-    let mut conn = db.pool.acquire().await?;
 
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_template_states(&mut conn, node_id, NodeRole::Builder, &[template_state()]).await?;
+        publish_template_states(&mut tx, node_id, NodeRole::Builder, &[template_state()]).await?;
+    tx.commit().await?;
 
     assert_eq!(accepted, 1);
     Ok(())
@@ -654,7 +658,7 @@ async fn node_publication_converges_only_from_its_source_lifecycles(
             insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.1")).await?;
         }
 
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         let outcome = publish_sandbox_states(
             &mut tx,
             node_id,
@@ -702,9 +706,9 @@ async fn publishing_suspended_node_state_finalizes_driver_crashed_suspend() -> T
         Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
     published.state_changed_at = Some(timestamp(1_234_567));
 
-    let mut conn = db.pool.acquire().await?;
-    let outcome = publish_sandbox_states(&mut conn, node_id, &[published]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let outcome = publish_sandbox_states(&mut tx, node_id, &[published]).await?;
+    tx.commit().await?;
 
     // The driver-crashed suspend must finalize: `suspended`/inactive
     // execution, with the current local artifact pinned to exactly the
@@ -743,10 +747,10 @@ async fn post_selection_execution_identity_change_blocks_exact_finalization() ->
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.32")).await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
         .bind(sandbox_id)
-        .fetch_one(&mut *tx)
+        .fetch_one((&mut tx).into_sqlx())
         .await?;
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions

@@ -15,6 +15,7 @@ use pplx_space_accounts::NodeId;
 use pplx_space_execution_common::environment::{EnvironmentObservation, KnownEnvironment};
 use pplx_space_execution_common::proto::NodeExecutionInventory;
 use pplx_space_execution_spec::ArtifactComponentKind;
+use pplx_space_postgres_pool::Tx;
 use pplx_space_runtime_environment_catalog_store::{
     self as catalog_store, CatalogIdentity, CertifiedEnvironment,
 };
@@ -52,7 +53,7 @@ impl EnvironmentRefs {
 /// Record a complete inventory's environments. Runs in the publication's
 /// transaction, under the node lock `execution_observation::prepare` takes.
 pub(super) async fn publish(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     inventory: &NodeExecutionInventory,
 ) -> Result<EnvironmentRefs, Status> {
@@ -100,16 +101,18 @@ pub(super) async fn publish(
 /// whether or not recipes are served, so the limit alerts before it's reached.
 /// It's the served recipe's own rule, so the two can't drift apart.
 ///
-/// The read runs in a savepoint, so a failure only skips this sample: a
+/// The read runs in a savepoint, so a failed read only skips this sample: a
 /// failed statement would otherwise abort the publication's transaction.
-async fn sample_recipe(
-    conn: &mut sqlx::PgConnection,
-    known: Option<&[String]>,
-) -> Result<(), Status> {
-    let mut savepoint = sqlx::Connection::begin(&mut *conn)
+/// Failing to open, release or roll back the savepoint fails the publication
+/// instead; after a failed open the driver has also queued a rollback of the
+/// publication's transaction (see `Tx::savepoint`), so the publication must
+/// not carry on.
+async fn sample_recipe(conn: &mut Tx<'_>, known: Option<&[String]>) -> Result<(), Status> {
+    let mut savepoint = conn
+        .savepoint()
         .await
         .map_err(|error| Status::internal(format!("open recipe sample savepoint: {error}")))?;
-    match catalog_store::list_unretired_within(&mut *savepoint, known).await {
+    match catalog_store::list_unretired_within(&mut savepoint, known).await {
         Ok(recipe) => {
             savepoint.commit().await.map_err(|error| {
                 Status::internal(format!("release recipe sample savepoint: {error}"))

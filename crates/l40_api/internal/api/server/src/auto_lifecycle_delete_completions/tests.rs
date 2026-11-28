@@ -4,6 +4,7 @@ use pplx_space_auto_lifecycle::{
 };
 use pplx_space_auto_lifecycle_receipt::AutoLifecyclePolicyFingerprint;
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db, try_pg_test_db};
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxQuarantineSource};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_sql_locator::sql;
@@ -179,7 +180,7 @@ async fn matching_generation_and_node_deletes_and_acknowledges() -> TestResult {
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
     let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -219,7 +220,7 @@ async fn dormant_sandbox_uses_exact_execution_node_as_ownership_evidence() -> Te
     .execute(&db.pool)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -258,7 +259,7 @@ async fn policy_without_delete_is_acknowledged_without_deleting() -> TestResult 
     .execute(&db.pool)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -302,7 +303,7 @@ async fn malformed_receipt_does_not_poison_valid_receipts() -> TestResult {
         matching_policy_fingerprint(),
     );
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, NodeId::new(), &[malformed, valid])
             .await?;
@@ -332,7 +333,7 @@ async fn unparseable_receipt_id_is_not_reported_as_acknowledged() -> TestResult 
     );
     malformed.receipt_id = "not-a-receipt-id".to_string();
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, NodeId::new(), &[malformed]).await?;
     tx.commit().await?;
@@ -375,7 +376,7 @@ async fn malformed_receipts_do_not_consume_the_valid_receipt_budget() -> TestRes
         matching_policy_fingerprint(),
     ));
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, NodeId::new(), &completions).await?;
     tx.commit().await?;
@@ -417,7 +418,7 @@ async fn forward_incompatible_policy_defers_without_aborting_publication() -> Te
         matching_policy_fingerprint(),
     );
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, node_id, &[receipt]).await?;
     tx.commit().await?;
@@ -475,7 +476,7 @@ async fn quarantined_matching_generation_and_source_node_is_deleted() -> TestRes
     .execute(&db.pool)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -536,7 +537,7 @@ async fn quarantined_null_source_node_is_held_without_poisoning_publication() ->
     .execute(&db.pool)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -588,7 +589,7 @@ async fn stale_receipt_does_not_acknowledge_current_same_sandbox_receipt() -> Te
         matching_policy_fingerprint(),
     );
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, node_id, &[stale, current.clone()])
             .await?;
@@ -605,7 +606,7 @@ async fn stale_receipt_does_not_acknowledge_current_same_sandbox_receipt() -> Te
     )));
     assert!(sandbox_exists(&db.pool, sandbox_id).await?);
 
-    let mut retry_tx = db.pool.begin().await?;
+    let mut retry_tx = Db::from(db.pool.clone()).begin().await?;
     let retry = consume_auto_lifecycle_delete_completions(
         &mut retry_tx,
         node_id,
@@ -641,7 +642,7 @@ async fn contended_sandbox_lock_defers_without_stalling_publication() -> TestRes
         .fetch_one(&mut *blocker)
         .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         consume_auto_lifecycle_delete_completions(&mut tx, node_id, &[receipt]),
@@ -689,7 +690,7 @@ async fn contended_execution_lock_defers_without_stalling_publication() -> TestR
     .fetch_one(&mut *blocker)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         consume_auto_lifecycle_delete_completions(&mut tx, node_id, &[receipt]),
@@ -738,7 +739,7 @@ async fn contended_quarantine_lock_defers_without_stalling_publication() -> Test
     .fetch_one(&mut *blocker)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         consume_auto_lifecycle_delete_completions(&mut tx, node_id, &[receipt]),
@@ -798,7 +799,7 @@ async fn retryable_finalize_failure_defers_without_aborting_publication() -> Tes
     .execute(&db.pool)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let result = consume_auto_lifecycle_delete_completions(&mut tx, node_id, &[receipt]).await;
 
     assert!(
@@ -836,7 +837,7 @@ async fn stale_generation_is_acknowledged_without_deleting() -> TestResult {
     .await?;
     insert_execution(&db.pool, sandbox_id, 8, true).await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -867,7 +868,7 @@ async fn same_generation_newer_route_incarnation_is_acknowledged_without_deletin
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
     seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -904,7 +905,7 @@ async fn changed_cluster_policy_is_acknowledged_without_deleting() -> TestResult
         ..AutoLifecyclePolicy::disabled()
     };
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -936,7 +937,7 @@ async fn wrong_node_is_acknowledged_without_deleting() -> TestResult {
     let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, owner_node_id, 7).await?;
     insert_node(&db.pool, publishing_node_id).await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         publishing_node_id,
@@ -1046,7 +1047,7 @@ async fn ownership_and_route_absence_dispositions_are_explicit() -> TestResult {
             AutoLifecycleDeleteCompletionReason::OwnershipAbsent,
         ),
     ] {
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         let consumption = consume_auto_lifecycle_delete_completions(
             &mut tx,
             node_id,
@@ -1112,7 +1113,7 @@ async fn quarantine_from_other_source_is_acknowledged_without_deleting() -> Test
     .execute(&db.pool)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -1190,7 +1191,7 @@ async fn delete_completion_applies_only_from_settled_owned_lifecycles() -> TestR
                 .await?;
             }
 
-            let mut tx = db.pool.begin().await?;
+            let mut tx = Db::from(db.pool.clone()).begin().await?;
             consume_auto_lifecycle_delete_completions(
                 &mut tx,
                 node_id,
@@ -1236,7 +1237,7 @@ async fn stored_tombstones_are_acknowledged_without_poisoning_publication() -> T
             .execute(&db.pool)
             .await?;
 
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         let consumption = consume_auto_lifecycle_delete_completions(
             &mut tx,
             node_id,
@@ -1277,7 +1278,7 @@ async fn unknown_lifecycle_is_acknowledged_without_poisoning_publication() -> Te
     .execute(&db.pool)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -1318,7 +1319,7 @@ async fn missing_or_ahead_lineage_is_acknowledged_without_deleting() -> TestResu
         }
 
         let receipt_generation = if delete_execution { 7 } else { 8 };
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         let consumption = consume_auto_lifecycle_delete_completions(
             &mut tx,
             node_id,
@@ -1358,7 +1359,7 @@ async fn central_lifecycle_transition_defers_acknowledgement_and_delete() -> Tes
     .execute(&db.pool)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -1395,7 +1396,7 @@ async fn creating_snapshot_defers_acknowledgement_and_delete() -> TestResult {
     .execute(&db.pool)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -1421,7 +1422,7 @@ async fn already_absent_sandbox_is_acknowledged_idempotently() -> TestResult {
         return Ok(());
     };
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         NodeId::new(),
@@ -1458,7 +1459,7 @@ async fn publication_processes_a_bounded_receipt_batch() -> TestResult {
         })
         .collect::<Vec<_>>();
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, NodeId::new(), &completions).await?;
     tx.commit().await?;
@@ -1515,7 +1516,7 @@ async fn publication_preserves_publisher_fairness_before_lock_ordering() -> Test
             .receipt_id,
     )?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, NodeId::new(), &completions).await?;
     tx.commit().await?;
@@ -1555,7 +1556,7 @@ async fn unsupported_fingerprint_version_defers_instead_of_acknowledging() -> Te
         .auto_lifecycle_policy_fingerprint
         .replace("v1:", "v2:");
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, node_id, &[receipt]).await?;
     tx.commit().await?;
@@ -1601,7 +1602,7 @@ async fn oversized_request_is_truncated_before_the_tail_is_parsed() -> TestResul
         auto_lifecycle_policy_fingerprint: "not-a-fingerprint".to_string(),
     }));
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, NodeId::new(), &completions).await?;
     tx.commit().await?;
@@ -1650,7 +1651,7 @@ async fn ownership_evidence_deferral_expires_into_acknowledgement() -> TestResul
     .execute(&db.pool)
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -1688,7 +1689,7 @@ async fn receipt_consumption_bounds_lock_waits_for_the_publication() -> TestResu
     let node_id = NodeId::new();
     let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     consume_auto_lifecycle_delete_completions(
         &mut tx,
         node_id,
@@ -1707,7 +1708,7 @@ async fn receipt_consumption_bounds_lock_waits_for_the_publication() -> TestResu
     let lock_timeout =
         sqlx::query_scalar::<_, String>(sql!("SELECT setting FROM pg_settings WHERE name = $1"))
             .bind("lock_timeout")
-            .fetch_one(&mut *tx)
+            .fetch_one((&mut tx).into_sqlx())
             .await?;
     tx.commit().await?;
 
@@ -1750,7 +1751,7 @@ async fn duplicate_sandbox_receipts_do_not_consume_batch_budget() -> TestResult 
         })
         .collect::<Vec<_>>();
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, NodeId::new(), &completions).await?;
     tx.commit().await?;
@@ -1787,7 +1788,7 @@ async fn repeated_receipts_for_a_displaced_sandbox_count_against_the_budget() ->
         })
         .collect::<Vec<_>>();
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption =
         consume_auto_lifecycle_delete_completions(&mut tx, NodeId::new(), &completions).await?;
     tx.commit().await?;

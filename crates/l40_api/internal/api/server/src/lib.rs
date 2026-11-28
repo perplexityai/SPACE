@@ -773,8 +773,7 @@ impl ClusterApiService {
             failure_reason.map(str::trim).filter(|s| !s.is_empty())
         };
 
-        let mut tx = self
-            .pool
+        let mut tx = pplx_space_postgres_pool::Db::from(self.pool.clone())
             .begin()
             .await
             .map_err(|e| Status::internal(format!("begin finalize snapshot tx: {e}")))?;
@@ -786,7 +785,7 @@ impl ClusterApiService {
         // statement just flipped is what makes that delete safe: nothing else
         // here knows which artifact the caller finalized.
         let finalized_snapshot = snapshot_store::upload::finalize_attempt(
-            &mut *tx,
+            &mut tx,
             snapshot_id,
             target_state,
             size_bytes,
@@ -800,7 +799,7 @@ impl ClusterApiService {
             // terminal state. Disambiguate so the caller gets the right
             // gRPC code: NOT_FOUND for missing, FAILED_PRECONDITION for
             // crossed terminal states.
-            let current_state = snapshot_store::attempt::state(&mut *tx, snapshot_id)
+            let current_state = snapshot_store::attempt::state(&mut tx, snapshot_id)
                 .await
                 .map_err(|e| Status::internal(format!("snapshot state lookup: {e}")))?;
             return match current_state {
@@ -823,7 +822,7 @@ impl ClusterApiService {
         let sandbox_id = finalized_snapshot.sandbox_id;
 
         if target_state.is_ready() {
-            snapshot_store::record_artifact_digests(&mut *tx, snapshot_id, artifact_digests)
+            snapshot_store::record_artifact_digests(&mut tx, snapshot_id, artifact_digests)
                 .await
                 .map_err(|error| match &error {
                     snapshot_store::RecordArtifactDigestsError::Conflict { .. } => {
@@ -1007,13 +1006,12 @@ impl ClusterApiService {
         // Orders captures only when the node vouches that the generation
         // is the capturing execution's; it fences either way.
         .with_generation(execution_generation.filter(|_| req.execution_generation_names_capture));
-        let mut tx = self
-            .pool
+        let mut tx = pplx_space_postgres_pool::Db::from(self.pool.clone())
             .begin()
             .await
             .map_err(|e| Status::internal(format!("begin tx: {e}")))?;
 
-        let (persisted, outcome) = snapshot_store::insert(&mut *tx, &snapshot)
+        let (persisted, outcome) = snapshot_store::insert(&mut tx, &snapshot)
             .await
             .map_err(snapshot_insert_status)?;
         // Only a capture's first registration is fenced. Refusing a replay
@@ -1031,7 +1029,7 @@ impl ClusterApiService {
         if outcome == snapshot_store::InsertOutcome::Created
             && let Some(execution_generation) = execution_generation
             && !snapshot_store::artifact_registered_by_another_attempt(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 local_artifact_id,
                 persisted.id(),
@@ -1052,7 +1050,7 @@ impl ClusterApiService {
         // and a read before the transaction could see a row retention
         // deletes before the insert. A refusal rolls the insert back.
         self.authorize_backup_source_node(
-            &mut *tx,
+            &mut tx,
             persisted.source_node_id(),
             remote_addr,
             "backup attempt",
@@ -1233,7 +1231,9 @@ impl ClusterApiService {
         let sandbox_id = SandboxId::from_str(request.get_ref().sandbox_id.trim())
             .map_err(|error| Status::invalid_argument(format!("invalid sandbox_id: {error}")))?;
         let plan = sandbox_quarantine_store::get_quarantine_recovery_plan(
-            &self.pool, sandbox_id, origin.id,
+            &pplx_space_postgres_pool::Db::from(self.pool.clone()),
+            sandbox_id,
+            origin.id,
         )
         .await?;
 
