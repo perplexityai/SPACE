@@ -1,4 +1,5 @@
 use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use pplx_space_sandbox_model::SandboxId;
 
 use std::time::Instant;
@@ -613,7 +614,7 @@ const DURABLE_SQLSTATES: &[&str] = &[
 /// transient list *deliberately*, so it does serve stale, and the reasoning is
 /// recorded on the constant. Removing it to "restore" fail-closed reinstates a
 /// documented blast radius.
-fn may_serve_stale(error: &sqlx::Error, code: Option<&str>) -> bool {
+fn may_serve_stale(error: &DbError, code: Option<&str>) -> bool {
     if read_but_unusable(error) {
         return false;
     }
@@ -652,7 +653,7 @@ fn may_serve_stale(error: &sqlx::Error, code: Option<&str>) -> bool {
 /// So an unclassified failure now does neither: it degrades this one request and
 /// leaves the entry alone. Only a positively-identified durable condition, or a
 /// row that was read and could not be used, drops state.
-fn should_invalidate(error: &sqlx::Error, code: Option<&str>) -> bool {
+fn should_invalidate(error: &DbError, code: Option<&str>) -> bool {
     read_but_unusable(error) || code.is_some_and(|code| DURABLE_SQLSTATES.contains(&code))
 }
 
@@ -668,6 +669,12 @@ fn should_invalidate(error: &sqlx::Error, code: Option<&str>) -> bool {
 /// against the current query shape and included for refactor-safety, since the
 /// cost of listing one is nil and the cost of missing one is serving a remembered
 /// value through a read-but-undecodable row.
+///
+/// This function names no variants itself: the five are exactly the ones
+/// `DbError::kind` reports as `DbErrorKind::Decode` (`ColumnDecode`, `Decode`,
+/// `ColumnNotFound`, `ColumnIndexOutOfBounds`) or `DbErrorKind::NotFound`
+/// (`RowNotFound`). `a_read_but_unusable_row_both_refuses_and_erases` fails if
+/// `kind` stops reporting any of them that way.
 ///
 /// `RowNotFound` needs its reason stated carefully, because the obvious gloss
 /// ("read the row, no answer") is wrong and would contradict the `TypeNotFound`
@@ -694,15 +701,8 @@ fn should_invalidate(error: &sqlx::Error, code: Option<&str>) -> bool {
 /// get. Reachable only via a refactor to a named type
 /// (`#[sqlx(type_name = "…")]`), which is the very migration that would also be
 /// producing the lock waits this fallback exists to cover.
-fn read_but_unusable(error: &sqlx::Error) -> bool {
-    matches!(
-        error,
-        sqlx::Error::ColumnDecode { .. }
-            | sqlx::Error::Decode(_)
-            | sqlx::Error::ColumnNotFound(_)
-            | sqlx::Error::ColumnIndexOutOfBounds { .. }
-            | sqlx::Error::RowNotFound
-    )
+fn read_but_unusable(error: &DbError) -> bool {
+    matches!(error.kind(), DbErrorKind::Decode | DbErrorKind::NotFound)
 }
 
 #[cfg(test)]
@@ -934,19 +934,18 @@ pub(super) async fn template_visibility(
             visibility_absent()
         }
         Err(error) => {
-            let error = sqlx::Error::from(error);
-            let code = error.as_database_error().and_then(|error| error.code());
-            let reason = degradation_for_sqlstate(code.as_deref());
+            let code = error.sqlstate();
+            let reason = degradation_for_sqlstate(code);
             // `reason` below drives only the log line and the `degraded` tag; it
             // gates nothing. The fallback and the invalidation are gated by the
             // two predicates further down, asked separately because their
             // fail-safe directions are opposite: an unclassified code must not
             // serve (fail closed on the answer) and must not erase state either
             // (a dropped entry makes the *next* failure fail closed too).
-            if should_invalidate(&error, code.as_deref()) {
+            if should_invalidate(&error, code) {
                 cache.invalidate(template_name);
             }
-            if may_serve_stale(&error, code.as_deref())
+            if may_serve_stale(&error, code)
                 && let Some(stale) = cache.get_stale(template_name, Instant::now())
             {
                 visibility_lookup_cache(VisibilityLookupCacheOutcome::ServedStale);
