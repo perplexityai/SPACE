@@ -9,13 +9,13 @@ pub(super) const POST_WAKE_LISTENER_REBIND_GRACE_SECS: f64 = 150.0;
 pub(super) use pplx_space_sandbox_store::runtime_access::RuntimeAccessRecord as SandboxRuntimeAccessRow;
 
 pub(crate) async fn sandbox_runtime_access(
-    pool: &sqlx::PgPool,
+    db: &Db,
     request: GetSandboxRuntimeAccessRequest,
 ) -> Result<GetSandboxRuntimeAccessResponse, Status> {
     let sandbox_id = required(&request.sandbox_id, "sandbox_id")?
         .parse::<SandboxId>()
         .map_err(|_| Status::invalid_argument("sandbox_id must be a UUID"))?;
-    let row = fetch_sandbox_runtime_access_row(pool, sandbox_id).await?;
+    let row = fetch_sandbox_runtime_access_row(db, sandbox_id).await?;
 
     Ok(GetSandboxRuntimeAccessResponse {
         access: Some(sandbox_runtime_access_from_row(row)),
@@ -23,11 +23,11 @@ pub(crate) async fn sandbox_runtime_access(
 }
 
 pub(super) async fn fetch_sandbox_runtime_access_row(
-    pool: &sqlx::PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
 ) -> Result<SandboxRuntimeAccessRow, Status> {
     pplx_space_sandbox_store::runtime_access::runtime_access(
-        pool,
+        db,
         sandbox_id,
         POST_WAKE_LISTENER_REBIND_GRACE_SECS,
     )

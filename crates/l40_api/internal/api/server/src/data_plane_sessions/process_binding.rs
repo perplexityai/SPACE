@@ -5,14 +5,14 @@ use super::*;
 use pplx_space_data_plane_session_store as data_plane_session_store;
 
 pub(crate) async fn bind_session_process(
-    pool: &sqlx::PgPool,
+    db: &Db,
     request: BindDataPlaneSessionProcessRequest,
 ) -> Result<BindDataPlaneSessionProcessResponse, Status> {
     let session_id = required(&request.session_id, "session_id")?;
     let protocol_session_id = optional(request.protocol_session_id.as_deref());
     let process_id = required(&request.process_id, "process_id")?;
     let row = data_plane_session_store::bind_session_process(
-        pool,
+        db,
         &session_id,
         protocol_session_id.as_deref(),
         &process_id,
@@ -31,7 +31,7 @@ pub(crate) async fn bind_session_process(
     }
 
     let existing = data_plane_session_store::live_process_session_bound_process_id(
-        pool,
+        db,
         &session_id,
         protocol_session_id.as_deref(),
     )
@@ -53,14 +53,14 @@ pub(crate) async fn bind_session_process(
 /// revoked one stays revoked, and a stale report about another process
 /// changes nothing. Repeating it is a no-op that reports `closed: false`.
 pub(crate) async fn record_session_process_exited(
-    pool: &sqlx::PgPool,
+    db: &Db,
     request: RecordDataPlaneSessionProcessExitedRequest,
 ) -> Result<RecordDataPlaneSessionProcessExitedResponse, Status> {
     let session_id = required(&request.session_id, "session_id")?;
     let protocol_session_id = optional(request.protocol_session_id.as_deref());
     let process_id = required(&request.process_id, "process_id")?;
     let closed = data_plane_session_store::close_exited_process_session(
-        pool,
+        db,
         &session_id,
         protocol_session_id.as_deref(),
         &process_id,
@@ -71,14 +71,14 @@ pub(crate) async fn record_session_process_exited(
 }
 
 pub(crate) async fn record_session_reconnect(
-    pool: &sqlx::PgPool,
+    db: &Db,
     request: RecordDataPlaneSessionReconnectRequest,
 ) -> Result<RecordDataPlaneSessionReconnectResponse, Status> {
     let session_id = required(&request.session_id, "session_id")?;
     let protocol_session_id = optional(request.protocol_session_id.as_deref());
     let reason = reconnect_reason(request.reason)?;
     let row = data_plane_session_store::record_reconnect(
-        pool,
+        db,
         &session_id,
         protocol_session_id.as_deref(),
         reason.as_str(),

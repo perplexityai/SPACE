@@ -8,7 +8,7 @@ pub(super) use pplx_space_data_plane_session_store::direct::SessionRoute;
 pub(crate) async fn resolve_session_route(
     budget: Duration,
     activation: Option<&dyn crate::ingress_activation::IngressActivation>,
-    pool: &sqlx::PgPool,
+    db: &Db,
     route_ed25519_authority: Option<&SpaceApiRouteEd25519Authority>,
     refresh_authority: Option<DataPlaneSessionRefreshAuthority>,
     request: ResolveDataPlaneSessionRouteRequest,
@@ -20,7 +20,7 @@ pub(crate) async fn resolve_session_route(
     let deadline = tokio::time::Instant::now() + budget;
     let mut activated = false;
     loop {
-        let mut row = fetch_route_row(pool, &session_id, protocol_session_id.as_deref()).await?;
+        let mut row = fetch_route_row(db, &session_id, protocol_session_id.as_deref()).await?;
         validate_attach_authorization(
             &row,
             refresh_authority,
@@ -62,7 +62,7 @@ pub(crate) async fn resolve_session_route(
                 Status::failed_precondition("data-plane session sandbox is not assigned to a node")
             })?;
             if !ingress {
-                hold_route_for_activation(pool, org_id, sandbox_id, row.sandbox_lifecycle).await?;
+                hold_route_for_activation(db, org_id, sandbox_id, row.sandbox_lifecycle).await?;
             }
             let backend_endpoint = resolve_backend_endpoint(&row).ok_or_else(|| {
                 Status::failed_precondition(missing_backend_endpoint_message(
@@ -84,7 +84,7 @@ pub(crate) async fn resolve_session_route(
                 || row.backend_transport.as_deref() != Some(backend_transport.as_str())
             {
                 row = update_route_row(
-                    pool,
+                    db,
                     &session_id,
                     current_node_id,
                     &backend_endpoint,
@@ -111,7 +111,7 @@ pub(crate) async fn resolve_session_route(
                     activation.is_some() && !activated,
                     async {
                         ensure_sandbox_service_port_ingress_path(
-                            pool,
+                            db,
                             SandboxServicePortRouteIdentity {
                                 sandbox_id: row.sandbox_id,
                                 active_node_id: current_node_id,
@@ -184,7 +184,7 @@ pub(crate) async fn resolve_session_route(
             Err(error) => error,
         };
         let at_rest = if !ingress && error.code() == tonic::Code::FailedPrecondition && unplaced {
-            match route_at_rest(pool, org_id, sandbox_id).await {
+            match route_at_rest(db, org_id, sandbox_id).await {
                 Some(lifecycle)
                     if !implicit_wake_queued(activation, sandbox_id, activity, deadline).await =>
                 {
@@ -230,13 +230,13 @@ pub(crate) async fn resolve_session_route(
 /// A failed read answers `None`, which keeps the attach retryable as it always
 /// was.
 pub(super) async fn route_at_rest(
-    pool: &sqlx::PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: SandboxId,
 ) -> Option<SandboxLifecycle> {
     let target_id = pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string();
     let observed = match pplx_space_sandbox_store::activation_observation(
-        pool, org_id, sandbox_id, &target_id,
+        db, org_id, sandbox_id, &target_id,
     )
     .await
     {
@@ -270,7 +270,7 @@ fn heading_to_running(lifecycle: SandboxLifecycle) -> bool {
 /// run; held, the attach waits for it as for any placement on its way. A
 /// failed read routes as before.
 pub(super) async fn hold_route_for_activation(
-    pool: &sqlx::PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: SandboxId,
     lifecycle: SandboxLifecycle,
@@ -279,8 +279,7 @@ pub(super) async fn hold_route_for_activation(
         return Ok(());
     }
     let target_id = pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string();
-    match pplx_space_sandbox_store::activation_observation(pool, org_id, sandbox_id, &target_id)
-        .await
+    match pplx_space_sandbox_store::activation_observation(db, org_id, sandbox_id, &target_id).await
     {
         Ok(Some(observed))
             if observed.activation_pending

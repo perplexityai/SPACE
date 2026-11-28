@@ -4,13 +4,13 @@ use super::*;
 use pplx_space_data_plane_session_store as data_plane_session_store;
 
 pub(crate) async fn revocation_state_for_session(
-    pool: &sqlx::PgPool,
+    db: &Db,
     request: GetDataPlaneSessionRevocationStateRequest,
 ) -> Result<GetDataPlaneSessionRevocationStateResponse, Status> {
     let session_id = required(&request.session_id, "session_id")?;
     let protocol_session_id = optional(request.protocol_session_id.as_deref());
     let row = data_plane_session_store::live_session_revocation(
-        pool,
+        db,
         &session_id,
         protocol_session_id.as_deref(),
     )
@@ -33,14 +33,14 @@ pub(crate) async fn revocation_state_for_session(
 }
 
 pub(crate) async fn org_revocation_epoch(
-    pool: &sqlx::PgPool,
+    db: &Db,
     request: GetDataPlaneOrgRevocationEpochRequest,
 ) -> Result<GetDataPlaneOrgRevocationEpochResponse, Status> {
     let org_id = required(&request.org_id, "org_id")?
         .parse::<Uuid>()
         .map_err(|_| Status::invalid_argument("org_id must be a UUID"))?;
     let (epoch, updated_at) =
-        data_plane_session_store::org_revocation_epoch(pool, OrgId::from_uuid(org_id))
+        data_plane_session_store::org_revocation_epoch(db, OrgId::from_uuid(org_id))
             .await
             .map_err(|error| {
                 Status::internal(format!("get data-plane org revocation epoch: {error}"))

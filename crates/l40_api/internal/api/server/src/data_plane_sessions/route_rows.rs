@@ -15,18 +15,18 @@ pub(super) const DEFAULT_NODE_API_PORT: u16 = 9800;
 // records its node, and that `creating` row is unplaced on Kubernetes too.
 
 pub(super) async fn fetch_route_row(
-    pool: &sqlx::PgPool,
+    db: &Db,
     session_id: &str,
     protocol_session_id: Option<&str>,
 ) -> Result<SessionRoute, Status> {
-    data_plane_session_store::direct::live_session_route(pool, session_id, protocol_session_id)
+    data_plane_session_store::direct::live_session_route(db, session_id, protocol_session_id)
         .await
         .map_err(|error| Status::internal(format!("resolve data-plane session route: {error}")))?
         .ok_or_else(|| Status::not_found("data-plane session not found"))
 }
 
 pub(super) async fn update_route_row(
-    pool: &sqlx::PgPool,
+    db: &Db,
     session_id: &str,
     current_node_id: NodeId,
     backend_endpoint: &str,
@@ -34,12 +34,12 @@ pub(super) async fn update_route_row(
 ) -> Result<SessionRoute, Status> {
     // The update re-reads the sandbox, and is rolled back if it refuses
     // what it read, so a refused refresh changes no route.
-    let mut tx = pool
+    let mut tx = db
         .begin()
         .await
         .map_err(|error| Status::internal(format!("update data-plane session route: {error}")))?;
     let row = data_plane_session_store::direct::repoint_session_route(
-        &mut *tx,
+        &mut tx,
         session_id,
         current_node_id,
         backend_endpoint,
@@ -104,10 +104,10 @@ pub(super) fn missing_backend_endpoint_message(
 }
 
 pub(super) async fn fetch_sandbox_service_route_row(
-    pool: &sqlx::PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
 ) -> Result<SandboxServiceRouteRow, Status> {
-    sandbox_store::direct::route_reads::service_route_row(pool, sandbox_id)
+    sandbox_store::direct::route_reads::service_route_row(db, sandbox_id)
         .await
         .map_err(|error| Status::internal(format!("resolve sandbox service route: {error}")))?
         .ok_or_else(|| Status::not_found("sandbox not found"))

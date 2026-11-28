@@ -17,7 +17,7 @@ pub(super) const SANDBOX_SERVICE_ROUTE_COMMAND_READY_WAIT_TIMEOUT: prost_types::
 pub(crate) async fn unstable_resolve_sandbox_service_route(
     budget: Duration,
     activation: Option<&dyn crate::ingress_activation::IngressActivation>,
-    pool: &sqlx::PgPool,
+    db: &Db,
     route_ed25519_authority: Option<&SpaceApiRouteEd25519Authority>,
     ecw_credential_keyring: &EcwCredentialKeyring,
     request: UnstableResolveSandboxServiceRouteRequest,
@@ -31,9 +31,9 @@ pub(crate) async fn unstable_resolve_sandbox_service_route(
     let deadline = tokio::time::Instant::now() + budget;
     let mut activated = false;
     loop {
-        let row = fetch_sandbox_service_route_row(pool, sandbox_id).await?;
+        let row = fetch_sandbox_service_route_row(db, sandbox_id).await?;
         validate_unstable_sandbox_service_route_authorization(
-            pool,
+            db,
             &row,
             route_kind,
             ecw_credential_keyring,
@@ -88,7 +88,7 @@ pub(crate) async fn unstable_resolve_sandbox_service_route(
                         route_ed25519_authority,
                     )?;
                     ensure_sandbox_service_route_command_ready(
-                        pool,
+                        db,
                         &row,
                         &backend_endpoint,
                         bridge_route_token.as_ref(),
@@ -118,7 +118,7 @@ pub(crate) async fn unstable_resolve_sandbox_service_route(
                                         route_ed25519_authority,
                                     )?;
                                 ensure_sandbox_service_route_command_ready(
-                                    pool,
+                                    db,
                                     &row,
                                     &backend_endpoint,
                                     readiness_route_token.as_ref(),
@@ -126,7 +126,7 @@ pub(crate) async fn unstable_resolve_sandbox_service_route(
                                 .await?;
                             }
                             ensure_sandbox_service_port_ingress_path(
-                                pool,
+                                db,
                                 SandboxServicePortRouteIdentity {
                                     sandbox_id: row.sandbox_id,
                                     active_node_id: current_node_id,
@@ -240,7 +240,7 @@ pub(super) fn space_api_route_token_for_sandbox_service_route(
 }
 
 pub(super) async fn ensure_sandbox_service_route_command_ready(
-    pool: &sqlx::PgPool,
+    db: &Db,
     row: &SandboxServiceRouteRow,
     backend_endpoint: &str,
     space_api_route_token: Option<&ProtoSpaceApiRouteToken>,
@@ -285,8 +285,8 @@ pub(super) async fn ensure_sandbox_service_route_command_ready(
         .await
         .map_err(sandbox_service_route_command_ready_status)?;
 
-    let claimed = clear_sandbox_command_ready_pending(pool, row.sandbox_id).await?;
-    if !claimed && !sandbox_lifecycle_is_started(pool, row.sandbox_id).await? {
+    let claimed = clear_sandbox_command_ready_pending(db, row.sandbox_id).await?;
+    if !claimed && !sandbox_lifecycle_is_started(db, row.sandbox_id).await? {
         return Err(sandbox_service_route_not_ready_status(
             Code::FailedPrecondition,
             "sandbox service route command readiness lost race with lifecycle transition",
@@ -312,7 +312,7 @@ pub(super) fn sandbox_service_route_command_ready_status(status: Status) -> Stat
 }
 
 pub(super) async fn clear_sandbox_command_ready_pending(
-    pool: &sqlx::PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
 ) -> Result<bool, Status> {
     // Shared with the substrate access-side clear
@@ -320,7 +320,7 @@ pub(super) async fn clear_sandbox_command_ready_pending(
     // guard makes both access paths lose to the command-ready reaper when it
     // has already claimed the sandbox for teardown, instead of clearing a
     // marker on a runtime that is no longer safe to hand back.
-    sandbox_store::wake::clear_command_ready_pending(pool, sandbox_id)
+    sandbox_store::wake::clear_command_ready_pending(db, sandbox_id)
         .await
         .map_err(|error| {
             Status::internal(format!(
@@ -330,10 +330,10 @@ pub(super) async fn clear_sandbox_command_ready_pending(
 }
 
 pub(super) async fn sandbox_lifecycle_is_started(
-    pool: &sqlx::PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
 ) -> Result<bool, Status> {
-    let lifecycle: Option<String> = sandbox_store::get(pool, sandbox_id)
+    let lifecycle: Option<String> = sandbox_store::get(db, sandbox_id)
         .await
         .map_err(|error| {
             Status::internal(format!("fetch sandbox service route lifecycle: {error}"))

@@ -43,14 +43,14 @@ async fn gentle_draining_node_does_not_block_a_service_port_open() -> TestResult
 
     // Gentle + draining: the wake gate is open, so ingress must be too.
     set_drain(&db.pool, node_id, Some("draining"), Some("gentle")).await?;
-    ensure_sandbox_service_route_node_not_draining(&db.pool, sandbox_id, node_id)
+    ensure_sandbox_service_route_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, node_id)
         .await
         .expect("a gentle drain must not block opening a service port");
 
     // An unset mode reads as gentle, so it must behave the same way. This is
     // the case every row predating the column is in.
     set_drain(&db.pool, node_id, Some("draining"), None).await?;
-    ensure_sandbox_service_route_node_not_draining(&db.pool, sandbox_id, node_id)
+    ensure_sandbox_service_route_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, node_id)
         .await
         .expect("an unset drain mode reads as gentle, so it must not block either");
 
@@ -103,8 +103,12 @@ async fn a_v2_drain_blocks_a_service_port_open_only_once_drained_or_terminating(
         .bind(deadline_at)
         .execute(&db.pool)
         .await?;
-        let answer =
-            ensure_sandbox_service_route_node_not_draining(&db.pool, sandbox_id, node_id).await;
+        let answer = ensure_sandbox_service_route_node_not_draining(
+            &Db::from(db.pool.clone()),
+            sandbox_id,
+            node_id,
+        )
+        .await;
         assert_eq!(answer.is_err(), refused, "{case}: {answer:?}");
         if let Err(err) = answer {
             let expected = if engine == "v2" {
@@ -143,9 +147,13 @@ async fn forced_and_post_draining_phases_still_block_a_service_port_open() -> Te
         ("terminating", None),
     ] {
         set_drain(&db.pool, node_id, Some(phase), mode).await?;
-        let err = ensure_sandbox_service_route_node_not_draining(&db.pool, sandbox_id, node_id)
-            .await
-            .expect_err(&format!("phase {phase} mode {mode:?} must block"));
+        let err = ensure_sandbox_service_route_node_not_draining(
+            &Db::from(db.pool.clone()),
+            sandbox_id,
+            node_id,
+        )
+        .await
+        .expect_err(&format!("phase {phase} mode {mode:?} must block"));
         assert_eq!(err.code(), Code::FailedPrecondition);
     }
 
@@ -177,9 +185,13 @@ async fn unrecognized_drain_phase_fails_closed_for_service_port_open() -> TestRe
         Some("gentle"),
     )
     .await?;
-    let err = ensure_sandbox_service_route_node_not_draining(&db.pool, sandbox_id, node_id)
-        .await
-        .expect_err("an unrecognized drain phase must fail closed");
+    let err = ensure_sandbox_service_route_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        node_id,
+    )
+    .await
+    .expect_err("an unrecognized drain phase must fail closed");
 
     assert_eq!(err.code(), Code::Internal);
     Ok(())
@@ -242,7 +254,7 @@ async fn legacy_worker_receives_bridge_preparation_with_protection_enabled() -> 
     let port = GuestPort::try_from_u16(local_service.local_addr()?.port())?;
     let authority = crate::tests::test_route_ed25519_authority();
     ensure_sandbox_service_port_ingress_path(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         SandboxServicePortRouteIdentity {
             sandbox_id: SandboxId::new(),
             active_node_id: node_id,

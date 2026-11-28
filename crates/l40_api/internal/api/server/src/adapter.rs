@@ -1243,7 +1243,7 @@ impl ClusterApi for ClusterApiService {
             data_plane_sessions::resolve_session_route(
                 budget,
                 self.ingress_activation.as_deref(),
-                &self.pool,
+                &Db::from(self.pool.clone()),
                 self.route_ed25519_authority.as_deref(),
                 refresh_authority,
                 request.into_inner(),
@@ -1258,8 +1258,11 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<BindDataPlaneSessionProcessRequest>,
     ) -> Result<Response<BindDataPlaneSessionProcessResponse>, Status> {
-        let response =
-            data_plane_sessions::bind_session_process(&self.pool, request.into_inner()).await?;
+        let response = data_plane_sessions::bind_session_process(
+            &Db::from(self.pool.clone()),
+            request.into_inner(),
+        )
+        .await?;
         Ok(Response::new(response))
     }
 
@@ -1267,9 +1270,11 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<RecordDataPlaneSessionProcessExitedRequest>,
     ) -> Result<Response<RecordDataPlaneSessionProcessExitedResponse>, Status> {
-        let response =
-            data_plane_sessions::record_session_process_exited(&self.pool, request.into_inner())
-                .await?;
+        let response = data_plane_sessions::record_session_process_exited(
+            &Db::from(self.pool.clone()),
+            request.into_inner(),
+        )
+        .await?;
         Ok(Response::new(response))
     }
 
@@ -1277,8 +1282,11 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<RecordDataPlaneSessionReconnectRequest>,
     ) -> Result<Response<RecordDataPlaneSessionReconnectResponse>, Status> {
-        let response =
-            data_plane_sessions::record_session_reconnect(&self.pool, request.into_inner()).await?;
+        let response = data_plane_sessions::record_session_reconnect(
+            &Db::from(self.pool.clone()),
+            request.into_inner(),
+        )
+        .await?;
         Ok(Response::new(response))
     }
 
@@ -1286,9 +1294,11 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<GetDataPlaneSessionRevocationStateRequest>,
     ) -> Result<Response<GetDataPlaneSessionRevocationStateResponse>, Status> {
-        let response =
-            data_plane_sessions::revocation_state_for_session(&self.pool, request.into_inner())
-                .await?;
+        let response = data_plane_sessions::revocation_state_for_session(
+            &Db::from(self.pool.clone()),
+            request.into_inner(),
+        )
+        .await?;
         Ok(Response::new(response))
     }
 
@@ -1308,7 +1318,7 @@ impl ClusterApi for ClusterApiService {
             data_plane_sessions::unstable_resolve_sandbox_service_route(
                 budget,
                 self.ingress_activation.as_deref(),
-                &self.pool,
+                &Db::from(self.pool.clone()),
                 self.route_ed25519_authority.as_deref(),
                 &self.ecw_credential_keyring,
                 request.into_inner(),
@@ -1323,9 +1333,11 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<UnstableResetSandboxServiceRouteRequest>,
     ) -> Result<Response<UnstableResetSandboxServiceRouteResponse>, Status> {
-        let response =
-            data_plane_sessions::reset_sandbox_service_route(&self.pool, request.into_inner())
-                .await?;
+        let response = data_plane_sessions::reset_sandbox_service_route(
+            &Db::from(self.pool.clone()),
+            request.into_inner(),
+        )
+        .await?;
         Ok(Response::new(response))
     }
 
@@ -1333,8 +1345,11 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<GetDataPlaneOrgRevocationEpochRequest>,
     ) -> Result<Response<GetDataPlaneOrgRevocationEpochResponse>, Status> {
-        let response =
-            data_plane_sessions::org_revocation_epoch(&self.pool, request.into_inner()).await?;
+        let response = data_plane_sessions::org_revocation_epoch(
+            &Db::from(self.pool.clone()),
+            request.into_inner(),
+        )
+        .await?;
         Ok(Response::new(response))
     }
 
@@ -1342,8 +1357,11 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<GetSandboxRuntimeAccessRequest>,
     ) -> Result<Response<GetSandboxRuntimeAccessResponse>, Status> {
-        let response =
-            data_plane_sessions::sandbox_runtime_access(&self.pool, request.into_inner()).await?;
+        let response = data_plane_sessions::sandbox_runtime_access(
+            &Db::from(self.pool.clone()),
+            request.into_inner(),
+        )
+        .await?;
         Ok(Response::new(response))
     }
 

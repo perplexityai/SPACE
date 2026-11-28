@@ -14,6 +14,7 @@ use pplx_space_node_api_client::{NodeApiClient, WorkerApiClient};
 use pplx_space_node_mgr_client::proto::{AllowPortRequest, NetworkProtocol};
 use pplx_space_node_model::{NodeDrain, NodeDrainPhase, NodeManagedBy};
 use pplx_space_node_registration_store::drain_reads::{self, NodeDrainColumns};
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{
     ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxId,
 };
@@ -42,14 +43,14 @@ pub(super) struct SandboxServicePortRouteIdentity {
 }
 
 pub(super) async fn ensure_sandbox_service_port_ingress_path(
-    pool: &sqlx::PgPool,
+    db: &Db,
     identity: SandboxServicePortRouteIdentity,
     port: GuestPort,
     backend_endpoint: &str,
     route_ed25519_authority: Option<&SpaceApiRouteEd25519Authority>,
 ) -> Result<(), Status> {
     ensure_sandbox_service_route_node_not_draining(
-        pool,
+        db,
         identity.sandbox_id,
         identity.active_node_id,
     )
@@ -71,7 +72,7 @@ pub(super) async fn ensure_sandbox_service_port_ingress_path(
 mod sandbox_service_ports_tests;
 
 async fn ensure_sandbox_service_route_node_not_draining(
-    pool: &sqlx::PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     active_node_id: NodeId,
 ) -> Result<(), Status> {
@@ -89,7 +90,7 @@ async fn ensure_sandbox_service_route_node_not_draining(
     // running sandboxes running, and a port opened on one that isn't running
     // reaches it through the API's activation, which the user-API gate
     // refuses while the node is sealed.
-    let row = drain_reads::drain_columns(pool, active_node_id)
+    let row = drain_reads::drain_columns(db, active_node_id)
         .await
         .map_err(|error| {
             Status::internal(format!(
