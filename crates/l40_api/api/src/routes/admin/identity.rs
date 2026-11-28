@@ -271,9 +271,10 @@ pub(super) enum OrgDeleteBlocker {
     /// `users.org_id`.
     Users,
     /// `sandboxes.org_id`, which includes deleted sandboxes kept for
-    /// retention. The encrypted-field and volume-encryption rows of the
-    /// organization's sandboxes and snapshots also restrict the delete of the
-    /// master key the organization's delete cascades to.
+    /// retention. The volume-encryption rows of the organization's sandboxes
+    /// also restrict the delete of the master key the organization's delete
+    /// cascades to, as do its encrypted snapshot storage locations while it
+    /// has sandbox rows (see [`Self::OrphanedSnapshotStorage`]).
     Sandboxes,
     /// `sandbox_archives.org_id` (`ON DELETE RESTRICT`).
     ArchivedSandboxes,
@@ -313,9 +314,9 @@ impl OrgDeleteBlocker {
         }
         match error.constraint()? {
             "users_org_id_fkey" => Some(Self::Users),
-            "sandboxes_org_id_fkey"
-            | "sandbox_encrypted_fields_master_key_id_org_id_fkey"
-            | "sandbox_volume_encryption_master_key_id_org_id_fkey" => Some(Self::Sandboxes),
+            "sandboxes_org_id_fkey" | "sandbox_volume_encryption_master_key_id_org_id_fkey" => {
+                Some(Self::Sandboxes)
+            }
             "snapshot_storage_location_encrypted_fields_kek_fkey" => {
                 Some(Self::OrphanedSnapshotStorage)
             }
