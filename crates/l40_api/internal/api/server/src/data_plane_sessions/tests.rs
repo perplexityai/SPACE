@@ -190,7 +190,7 @@ async fn a_route_refresh_refuses_a_sandbox_that_started_restoring()
     crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
     crate::tests::insert_active_execution(pool, sandbox_id, "10.80.0.45", 2).await?;
     crate::tests::insert_data_plane_session(pool, &session_id, sandbox_id).await?;
-    let first = route_rows::fetch_route_row(pool, &session_id, None).await?;
+    let first = route_rows::fetch_route_row(&Db::from(pool.clone()), &session_id, None).await?;
     assert_eq!(first.sandbox_lifecycle, SandboxLifecycle::Started);
     // A same-node suspend and restore commit after that read.
     sqlx::query("UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1")
@@ -198,14 +198,20 @@ async fn a_route_refresh_refuses_a_sandbox_that_started_restoring()
         .execute(pool)
         .await?;
 
-    let refreshed =
-        route_rows::update_route_row(pool, &session_id, node_id, "10.0.0.45:50051", "grpc").await;
+    let refreshed = route_rows::update_route_row(
+        &Db::from(pool.clone()),
+        &session_id,
+        node_id,
+        "10.0.0.45:50051",
+        "grpc",
+    )
+    .await;
 
     let error = refreshed.expect_err("a restoring sandbox must not be routed to");
     assert_eq!(error.code(), tonic::Code::Unavailable, "{error:?}");
     assert!(error.message().contains("restoring"), "{error:?}");
     // The refused refresh changed no route.
-    let after = route_rows::fetch_route_row(pool, &session_id, None).await?;
+    let after = route_rows::fetch_route_row(&Db::from(pool.clone()), &session_id, None).await?;
     assert_eq!(
         (
             after.route_generation,
@@ -272,18 +278,21 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
     crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.46").await?;
     crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
 
-    assert_eq!(route_at_rest(pool, org_id, SandboxId::new()).await, None);
+    assert_eq!(
+        route_at_rest(&Db::from(pool.clone()), org_id, SandboxId::new()).await,
+        None
+    );
     for lifecycle in [Restoring, Started] {
         rest_sandbox(pool, sandbox_id, lifecycle, None).await?;
         assert_eq!(
-            route_at_rest(pool, org_id, sandbox_id).await,
+            route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
             None,
             "{lifecycle:?}"
         );
     }
     rest_sandbox(pool, sandbox_id, Suspended, None).await?;
     assert_eq!(
-        route_at_rest(pool, org_id, sandbox_id).await,
+        route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
         Some(Suspended)
     );
 
@@ -294,7 +303,7 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
     ] {
         rest_sandbox(pool, sandbox_id, Suspended, Some(("wake_sandbox", state))).await?;
         assert_eq!(
-            route_at_rest(pool, org_id, sandbox_id).await,
+            route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
             at_rest,
             "with a {state} wake"
         );
@@ -312,14 +321,17 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
     ] {
         rest_sandbox(pool, sandbox_id, lifecycle, Some((kind, "queued"))).await?;
         assert_eq!(
-            route_at_rest(pool, org_id, sandbox_id).await,
+            route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
             None,
             "{lifecycle:?} with a queued {kind}"
         );
     }
     // An operation that leaves it at rest gives it no node.
     rest_sandbox(pool, sandbox_id, Stopped, Some(("stop_sandbox", "queued"))).await?;
-    assert_eq!(route_at_rest(pool, org_id, sandbox_id).await, Some(Stopped));
+    assert_eq!(
+        route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
+        Some(Stopped)
+    );
     Ok(())
 }
 
@@ -345,7 +357,7 @@ async fn a_wake_finishing_after_the_route_row_was_read_leaves_the_route_retryabl
         Some(("wake_sandbox", "running")),
     )
     .await?;
-    let row = route_rows::fetch_route_row(pool, &session_id, None).await?;
+    let row = route_rows::fetch_route_row(&Db::from(pool.clone()), &session_id, None).await?;
     assert_eq!(row.sandbox_lifecycle, SandboxLifecycle::Suspended);
 
     // The wake places the sandbox and succeeds.
@@ -365,7 +377,10 @@ async fn a_wake_finishing_after_the_route_row_was_read_leaves_the_route_retryabl
     .execute(pool)
     .await?;
 
-    assert_eq!(route_at_rest(pool, row.org_id, row.sandbox_id).await, None);
+    assert_eq!(
+        route_at_rest(&Db::from(pool.clone()), row.org_id, row.sandbox_id).await,
+        None
+    );
     Ok(())
 }
 
@@ -536,7 +551,7 @@ async fn a_service_route_reset_is_fenced_by_the_current_route_generation()
             .await?;
 
             let response = Box::pin(reset_sandbox_service_route(
-                pool,
+                &Db::from(pool.clone()),
                 UnstableResetSandboxServiceRouteRequest {
                     route: Some(crate::proto::SandboxServiceRouteKey {
                         sandbox_id: sandbox_id.to_string(),
@@ -691,7 +706,7 @@ async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
         let resolved = Box::pin(resolve_session_route(
             Duration::from_secs(5),
             Some(&owner),
-            pool,
+            &Db::from(pool.clone()),
             Some(&authority),
             Some(DataPlaneSessionRefreshAuthority::Granted),
             ResolveDataPlaneSessionRouteRequest {
@@ -731,7 +746,7 @@ async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
             }
         }
         // The service route reads the same placement.
-        let service = fetch_sandbox_service_route_row(pool, sandbox_id).await?;
+        let service = fetch_sandbox_service_route_row(&Db::from(pool.clone()), sandbox_id).await?;
         assert_eq!(
             service.active_node_id,
             matches!(case, Row::DirectStarted).then_some(node_id),
@@ -758,7 +773,7 @@ async fn route_reset_enqueue_keeps_a_claimed_refs_progress_and_saves_the_trace()
     let element = sandbox_id.to_string();
     queue_claimed_retrying_ref(&db.pool, node_id, reference.facet_str(), &element).await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     pplx_space_observability::test_trace::in_remote_parent_span(
         CALLER_TRACEPARENT,
         enqueue_sandbox_desired_state_reconcile_tx(&mut tx, sandbox_id, node_id),

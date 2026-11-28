@@ -5,7 +5,7 @@ use super::*;
 pub(super) const RESET_ROUTE_DIAGNOSTIC_MAX_CHARS: usize = 512;
 
 pub(crate) async fn reset_sandbox_service_route(
-    pool: &sqlx::PgPool,
+    db: &Db,
     request: UnstableResetSandboxServiceRouteRequest,
 ) -> Result<UnstableResetSandboxServiceRouteResponse, Status> {
     let route = request
@@ -26,7 +26,7 @@ pub(crate) async fn reset_sandbox_service_route(
     }
 
     let diagnostic = bounded_reset_route_diagnostic(request.diagnostic_message.as_deref());
-    let mut tx = pool
+    let mut tx = db
         .begin()
         .await
         .map_err(|error| Status::internal(format!("begin reset sandbox service route: {error}")))?;
@@ -35,7 +35,7 @@ pub(crate) async fn reset_sandbox_service_route(
     // out, so it is resolved as the shared route readers resolve it: a Direct
     // sandbox has no execution row, and its generation is its route identity's.
     let reset = sandbox_store::direct::service_route_reset::reset_applied_service_port(
-        &mut *tx,
+        &mut tx,
         sandbox_id,
         port_i32,
         route_generation,
@@ -66,13 +66,13 @@ pub(crate) async fn reset_sandbox_service_route(
 }
 
 pub(super) async fn enqueue_sandbox_desired_state_reconcile_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     sandbox_id: SandboxId,
     active_node_id: NodeId,
 ) -> Result<(), Status> {
     let reference = ReconcileRef::sandbox_desired_state(sandbox_id);
     queue_node_reconcile_refs(
-        &mut **tx,
+        &mut *tx,
         &[active_node_id],
         &[(
             reference.facet_str().to_string(),
@@ -84,7 +84,7 @@ pub(super) async fn enqueue_sandbox_desired_state_reconcile_tx(
     .map_err(|error| Status::internal(format!("enqueue sandbox route reconcile: {error}")))?;
 
     enqueue_triggers_tx(
-        &mut **tx,
+        &mut *tx,
         [active_node_id],
         ReconcileReason::SandboxPortExposureUpdated,
     )
