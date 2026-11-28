@@ -378,36 +378,34 @@ impl Default for PlanInputs {
 
 impl PlanInputs {
     /// Why `sandbox_id`'s `action` last failed under this generation, as a
-    /// pending row's reason.
-    fn last_failure(&self, sandbox_id: &str, action: DrainAction) -> Option<String> {
+    /// pending row's reason. An upload's failure is its artifact's alone: it
+    /// is reported for an upload of `artifact`, the artifact the wait is
+    /// for, only when the last upload that failed for the sandbox was of
+    /// that artifact, and never for another of its artifacts.
+    fn last_failure(
+        &self,
+        sandbox_id: &str,
+        action: DrainAction,
+        artifact: Option<&str>,
+    ) -> Option<String> {
         self.failures
             .get(&(sandbox_id.to_owned(), action))
+            .filter(|last| action != DrainAction::Upload || last.artifact.as_deref() == artifact)
             .map(|last| format!("the last {} failed: {}", action.noun(), last.reason))
     }
 
-    /// Why the last upload of `sandbox_id`'s pin, `pin`, failed under this
-    /// generation, as a pending row's reason; none when the last upload that
-    /// failed was another artifact's.
-    fn last_pin_upload_failure(&self, sandbox_id: &str, pin: &str) -> Option<String> {
-        self.failures
-            .get(&(sandbox_id.to_owned(), DrainAction::Upload))
-            .filter(|last| last.artifact.as_deref() == Some(pin))
-            .and(self.last_failure(sandbox_id, DrainAction::Upload))
+    /// Why `action`'s last attempt failed under this generation, as a
+    /// pending row's reason ([`Self::last_failure`]).
+    fn last_failure_of(&self, action: &PlannedAction) -> Option<String> {
+        let (sandbox_id, kind) = action.target();
+        self.last_failure(sandbox_id, kind, action.artifact())
     }
 
     /// Whether `action`'s last attempt failed under this generation: for an
     /// upload, whether the last upload that failed for its sandbox was of
     /// its artifact.
     fn last_attempt_failed(&self, action: &PlannedAction) -> bool {
-        let (sandbox_id, kind) = action.target();
-        self.failures
-            .get(&(sandbox_id.to_owned(), kind))
-            .is_some_and(|last| match action {
-                PlannedAction::Upload { artifact_id, .. } => {
-                    last.artifact.as_deref() == Some(artifact_id.as_str())
-                }
-                PlannedAction::Suspend { .. } | PlannedAction::PublishSnapshot { .. } => true,
-            })
+        self.last_failure_of(action).is_some()
     }
 
     /// The row's pinned artifact, while it is still without a durable copy.
@@ -734,7 +732,12 @@ impl Stage {
     /// What it waits for, unless the window decides that
     /// ([`Self::windowed`]).
     fn wait(&self, inputs: &PlanInputs, sandbox_id: &str) -> Option<(Wait, Option<String>)> {
-        let work = |action| Some((Wait::Work(action), inputs.last_failure(sandbox_id, action)));
+        let work = |action, artifact| {
+            Some((
+                Wait::Work(action),
+                inputs.last_failure(sandbox_id, action, artifact),
+            ))
+        };
         match &self.step {
             Step::Finished | Step::Evacuated(_) | Step::Suspend { .. } | Step::Publish => None,
             Step::Uploading
@@ -742,19 +745,24 @@ impl Stage {
             {
                 None
             }
-            Step::Uploading => work(DrainAction::Upload),
-            Step::Suspending => work(DrainAction::Suspend),
-            Step::Publishing => work(DrainAction::PublishSnapshot),
+            // The upload of the drain's running for it, else its pin's.
+            Step::Uploading => work(
+                DrainAction::Upload,
+                self.running
+                    .as_ref()
+                    .and_then(RunningAction::artifact)
+                    .or_else(|| self.pin.artifact()),
+            ),
+            Step::Suspending => work(DrainAction::Suspend, None),
+            Step::Publishing => work(DrainAction::PublishSnapshot, None),
             // Held, or refused, whatever its pin's upload does, which the
             // reason still says: that it holds a window slot, and for a held
             // sandbox how its last attempt failed.
             Step::Held => Some((
                 Wait::Hold,
-                self.pin_notes(
-                    self.pin
-                        .artifact()
-                        .and_then(|pin| inputs.last_pin_upload_failure(sandbox_id, pin)),
-                ),
+                self.pin_notes(self.pin.artifact().and_then(|pin| {
+                    inputs.last_failure(sandbox_id, DrainAction::Upload, Some(pin))
+                })),
             )),
             Step::Refused(refusal) => Some((
                 Wait::Refused,
@@ -783,8 +791,7 @@ impl Stage {
     /// own reported wait, the others are folded into it, and a finished or
     /// evacuated sandbox waits for that running action once.
     fn other_waits(&self, inputs: &PlanInputs, row: &DrainRow) -> Vec<(Wait, Option<String>)> {
-        let others = self.other_artifacts(inputs, row).count();
-        if others == 0 {
+        if self.other_artifacts(inputs, row).next().is_none() {
             return Vec::new();
         }
         let id = &row.sandbox_id;
@@ -799,15 +806,20 @@ impl Stage {
             }
             Some(running) if matches!(self.step, Step::Finished | Step::Evacuated(_)) => {
                 let kind = running.kind();
-                vec![(Wait::Work(kind), inputs.last_failure(id, kind))]
+                vec![(
+                    Wait::Work(kind),
+                    inputs.last_failure(id, kind, running.artifact()),
+                )]
             }
-            _ => vec![
-                (
-                    Wait::Work(DrainAction::Upload),
-                    inputs.last_failure(id, DrainAction::Upload),
-                );
-                others
-            ],
+            _ => self
+                .other_artifacts(inputs, row)
+                .map(|(artifact, _)| {
+                    (
+                        Wait::Work(DrainAction::Upload),
+                        inputs.last_failure(id, DrainAction::Upload, Some(artifact)),
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -957,7 +969,11 @@ impl DrainPlan {
         let id = id.to_owned();
         if *in_flight >= inputs.window {
             if windowed.reported {
-                self.wait(&id, Wait::Queued(kind), inputs.last_failure(&id, kind));
+                self.wait(
+                    &id,
+                    Wait::Queued(kind),
+                    inputs.last_failure_of(&windowed.action),
+                );
             }
             return None;
         }
@@ -989,7 +1005,8 @@ impl DrainPlan {
             *in_flight += 1;
         }
         if windowed.reported {
-            self.wait(&id, Wait::Work(kind), inputs.last_failure(&id, kind));
+            let failure = inputs.last_failure_of(&windowed.action);
+            self.wait(&id, Wait::Work(kind), failure);
         }
         self.actions.push(windowed.action);
         None
@@ -1002,6 +1019,14 @@ impl PlannedAction {
             Self::Suspend { sandbox_id, .. } => (sandbox_id, DrainAction::Suspend),
             Self::PublishSnapshot { sandbox_id } => (sandbox_id, DrainAction::PublishSnapshot),
             Self::Upload { sandbox_id, .. } => (sandbox_id, DrainAction::Upload),
+        }
+    }
+
+    /// The artifact an upload uploads.
+    pub(super) fn artifact(&self) -> Option<&str> {
+        match self {
+            Self::Upload { artifact_id, .. } => Some(artifact_id),
+            Self::Suspend { .. } | Self::PublishSnapshot { .. } => None,
         }
     }
 

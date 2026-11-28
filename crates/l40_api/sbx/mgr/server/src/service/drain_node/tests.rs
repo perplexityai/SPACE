@@ -2763,7 +2763,7 @@ async fn a_call_that_runs_out_its_timeout_frees_the_node() {
 fn a_failed_upload_is_named_the_last_uploads_failure_once() {
     let actions = DrainActions::default();
     assert!(actions.failures(7).is_empty());
-    assert!(actions.start("a", runs(DrainAction::Upload)));
+    assert!(actions.start("a", runs_upload_of(FULL_ARTIFACT)));
     let answered = upload_gave_up("the store refused it".to_owned());
     actions.finish(7, "a", Some(answered.message().to_owned()));
     let mut suspended = row("a", SandboxState::Suspended);
@@ -2784,6 +2784,126 @@ fn a_failed_upload_is_named_the_last_uploads_failure_once() {
         "{reasons:?}"
     );
     assert!(reasons[0].ends_with("the store refused it"), "{reasons:?}");
+}
+
+/// An upload's last failure is the reason only of a wait for the artifact it
+/// uploaded. A suspended sandbox's pin upload, queued for the window,
+/// admitted or running, names the pin's last upload failure and never
+/// another of the sandbox's artifacts', such as a named snapshot's upload
+/// that failed while the pin's waited; so does each wait for another
+/// artifact's upload, and a running upload's wait on an evacuated sandbox.
+#[test]
+fn an_upload_failure_is_the_reason_only_of_its_own_artifacts_wait() {
+    const SUPERSEDED: &str = "01939e3e-9004-7000-8000-000000000001";
+    const REASON: &str = "the last upload failed: connection reset";
+    let last_upload_failed = |artifact: &str| {
+        BTreeMap::from([(
+            ("a".to_owned(), DrainAction::Upload),
+            DrainFailure {
+                reason: "connection reset".to_owned(),
+                artifact: Some(artifact.to_owned()),
+            },
+        )])
+    };
+    let waits_of_a = |planned: &DrainPlan| -> Vec<(Wait, Option<String>)> {
+        planned
+            .pending
+            .iter()
+            .filter(|wait| wait.sandbox_id == "a")
+            .map(|wait| (wait.wait, wait.reason.clone()))
+            .collect()
+    };
+
+    // The pin's upload: queued behind another sandbox's suspend in a window
+    // of one, admitted, or running.
+    for (case, window, running_now, wait) in [
+        (
+            "queued",
+            1,
+            vec![("b", runs(DrainAction::Suspend))],
+            Wait::Queued(DrainAction::Upload),
+        ),
+        (
+            "admitted",
+            DEFAULT_DRAIN_NODE_WINDOW,
+            vec![],
+            Wait::Work(DrainAction::Upload),
+        ),
+        (
+            "running",
+            DEFAULT_DRAIN_NODE_WINDOW,
+            vec![("a", runs_upload_of(FULL_ARTIFACT))],
+            Wait::Work(DrainAction::Upload),
+        ),
+    ] {
+        for (failed, reason) in [(FULL_ARTIFACT, Some(REASON)), (NAMED_ARTIFACT, None)] {
+            let planned = plan(
+                &[pinned_suspended("a")],
+                &PlanInputs {
+                    pending_backups: pending("a", FULL_ARTIFACT),
+                    running: running_now
+                        .iter()
+                        .map(|(id, action)| ((*id).to_owned(), action.clone()))
+                        .collect(),
+                    failures: last_upload_failed(failed),
+                    window,
+                    ..PlanInputs::default()
+                },
+            );
+            assert_eq!(
+                waits_of_a(&planned),
+                [(wait, reason.map(str::to_owned))],
+                "{case}, the last upload that failed {failed}: {planned:?}"
+            );
+        }
+    }
+
+    // Other artifacts' uploads beside a durable pin: one wait for each,
+    // nothing of the drain's running for the sandbox, or one wait for the
+    // running upload.
+    let others = LocalOnlyArtifacts::from([(
+        "a".to_owned(),
+        vec![
+            (NAMED_ARTIFACT.to_owned(), ArtifactKind::Disk),
+            (SUPERSEDED.to_owned(), ArtifactKind::Full),
+        ],
+    )]);
+    for (failed, reasons) in [
+        (NAMED_ARTIFACT, [Some(REASON), None]),
+        (SUPERSEDED, [None, Some(REASON)]),
+    ] {
+        let planned = plan(
+            &[pinned_suspended("a")],
+            &PlanInputs {
+                local_only: others.clone(),
+                failures: last_upload_failed(failed),
+                ..PlanInputs::default()
+            },
+        );
+        assert_eq!(
+            waits_of_a(&planned),
+            reasons
+                .map(|reason| (Wait::Work(DrainAction::Upload), reason.map(str::to_owned)))
+                .to_vec(),
+            "the last upload that failed {failed}: {planned:?}"
+        );
+    }
+    for (failed, reason) in [(NAMED_ARTIFACT, Some(REASON)), (SUPERSEDED, None)] {
+        let planned = plan(
+            &[pinned_suspended("a")],
+            &PlanInputs {
+                local_only: others.clone(),
+                running: BTreeMap::from([("a".to_owned(), runs_upload_of(NAMED_ARTIFACT))]),
+                failures: last_upload_failed(failed),
+                ..PlanInputs::default()
+            },
+        );
+        assert_eq!(
+            waits_of_a(&planned),
+            [(Wait::Work(DrainAction::Upload), reason.map(str::to_owned))],
+            "running {NAMED_ARTIFACT}, the last upload that failed {failed}: {planned:?}"
+        );
+    }
 }
 
 /// A call without an op is refused before it seals anything or asks
