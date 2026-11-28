@@ -263,7 +263,6 @@ restart_rpcs! {
     SandboxSetNetworkPolicy => ("/space.sandbox.manager.v1.SandboxManager/SetNetworkPolicy", StateWriter),
     SandboxTemplateNetworkPolicyUpdated => ("/space.sandbox.manager.v1.SandboxManager/TemplateNetworkPolicyUpdated", StateWriter),
     SandboxCycleNetGateway => ("/space.sandbox.manager.v1.SandboxManager/CycleNetGateway", StateWriter),
-    SandboxSpacedPingGuest => ("/space.sandbox.manager.v1.SandboxManager/SpacedPingGuest", ReadOnly),
     SandboxSpacedGetStatus => ("/space.sandbox.manager.v1.SandboxManager/SpacedGetStatus", ReadOnly),
     SandboxSpacedWaitReady => ("/space.sandbox.manager.v1.SandboxManager/SpacedWaitReady", ReadOnly),
     SandboxSpacedStat => ("/space.sandbox.manager.v1.SandboxManager/SpacedStat", ReadOnlyWithNarrowStateWrites),

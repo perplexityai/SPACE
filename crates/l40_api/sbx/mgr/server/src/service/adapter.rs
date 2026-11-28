@@ -339,13 +339,6 @@ impl SandboxManager for SandboxManagerService {
         SandboxManagerService::update(self, request).await
     }
 
-    async fn spaced_ping_guest(
-        &self,
-        request: Request<SpacedPingGuestRequest>,
-    ) -> Result<Response<SpacedPingGuestResponse>, Status> {
-        SandboxManagerService::spaced_ping_guest(self, request).await
-    }
-
     async fn spaced_get_status(
         &self,
         request: Request<SpacedGetStatusRequest>,

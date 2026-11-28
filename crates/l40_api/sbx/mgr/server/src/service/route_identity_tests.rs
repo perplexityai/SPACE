@@ -465,11 +465,7 @@ async fn route_verification_bundle_refresh_installs_only_forward_updates() {
     let sandbox_id = identity.sandbox_id().to_string();
     let accepts = |key: &RouteSigningKey| {
         service
-            .prepare_space_api_bridge(
-                &key.bridge_request(&identity),
-                &sandbox_id,
-                SpacedRpc::PingGuest,
-            )
+            .prepare_space_api_bridge(&key.bridge_request(&identity), &sandbox_id, SpacedRpc::Stat)
             .is_ok()
     };
 

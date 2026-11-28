@@ -41,7 +41,6 @@ macro_rules! spaced_rpcs {
 }
 
 spaced_rpcs! {
-    PingGuest => ("SpacedPingGuest", RouteTokenRequired),
     GetStatus => ("SpacedGetStatus", RouteTokenRequired),
     WaitReady => ("SpacedWaitReady", TrustedWaitReadyLifecycle),
     Stat => ("SpacedStat", RouteTokenRequired),

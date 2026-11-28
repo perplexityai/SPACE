@@ -289,7 +289,6 @@ service SandboxManager {
 
   // ── Spaced guest operations ───────────────────────────────────────────────
 
-  rpc SpacedPingGuest(SpacedPingGuestRequest) returns (SpacedPingGuestResponse);
   rpc SpacedGetStatus(SpacedGetStatusRequest) returns (SpacedGetStatusResponse);
   rpc SpacedWaitReady(SpacedWaitReadyRequest) returns (SpacedWaitReadyResponse);
 
@@ -1751,11 +1750,6 @@ message UpdateRequest {
   bool replace_process_env = 8;
 }
 message UpdateResponse {}
-
-message SpacedPingGuestRequest {
-  string sandbox_id = 1;
-}
-message SpacedPingGuestResponse {}
 
 message SpacedGetStatusRequest {
   string sandbox_id = 1;

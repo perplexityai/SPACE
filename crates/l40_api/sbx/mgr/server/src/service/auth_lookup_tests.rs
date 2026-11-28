@@ -96,7 +96,7 @@ async fn ed25519_route_token_authorizes_matching_complete_identity() {
     let (service, sandbox_id, identity, request) = fixture();
 
     let authorization = service
-        .prepare_space_api_bridge(&request, &sandbox_id.to_string(), SpacedRpc::PingGuest)
+        .prepare_space_api_bridge(&request, &sandbox_id.to_string(), SpacedRpc::Stat)
         .expect("signed token verifies");
     authorization
         .authorize_local_identity(&identity.into(), SandboxState::Started)
@@ -111,7 +111,7 @@ async fn ed25519_route_token_rejects_stale_activation_with_refresh_verdict() {
 
     let (service, sandbox_id, identity, request) = fixture();
     let authorization = service
-        .prepare_space_api_bridge(&request, &sandbox_id.to_string(), SpacedRpc::PingGuest)
+        .prepare_space_api_bridge(&request, &sandbox_id.to_string(), SpacedRpc::Stat)
         .unwrap();
     let mut local: SpaceApiRouteIdentity = identity.into();
     local.activation_attempt_id = Some(SandboxActivationAttemptId::new());
@@ -139,7 +139,7 @@ async fn ed25519_route_token_rejects_incomplete_local_identity() {
 
     let (service, sandbox_id, _identity, request) = fixture();
     let authorization = service
-        .prepare_space_api_bridge(&request, &sandbox_id.to_string(), SpacedRpc::PingGuest)
+        .prepare_space_api_bridge(&request, &sandbox_id.to_string(), SpacedRpc::Stat)
         .unwrap();
 
     for (state, expected) in [
@@ -184,7 +184,7 @@ async fn missing_route_token_is_denied() {
         .prepare_space_api_bridge(
             &tonic::Request::new(()),
             &sandbox_id.to_string(),
-            SpacedRpc::PingGuest,
+            SpacedRpc::Stat,
         )
         .expect_err("missing capability rejects");
 

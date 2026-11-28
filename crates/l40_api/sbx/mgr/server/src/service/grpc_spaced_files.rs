@@ -488,25 +488,6 @@ impl SandboxManagerService {
         Ok(Response::new(UpdateResponse {}))
     }
 
-    pub(super) async fn spaced_ping_guest(
-        &self,
-        request: Request<SpacedPingGuestRequest>,
-    ) -> Result<Response<SpacedPingGuestResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::PingGuest.as_str(),
-            ALLOW_SANDBOX_OBSERVER,
-        )?;
-        let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::PingGuest)?;
-        let sandbox = self.lookup_started_sandbox(&req.sandbox_id)?;
-        route_auth.authorize_sandbox(&sandbox)?;
-        let client = self.connect_spaced_host(&sandbox).await?;
-        client.ping_guest().await?;
-        Ok(Response::new(SpacedPingGuestResponse {}))
-    }
-
     pub(super) async fn spaced_get_status(
         &self,
         request: Request<SpacedGetStatusRequest>,

@@ -70,7 +70,6 @@ const (
 	SandboxManager_SetNetworkPolicy_FullMethodName                       = "/space.sandbox.manager.v1.SandboxManager/SetNetworkPolicy"
 	SandboxManager_TemplateNetworkPolicyUpdated_FullMethodName           = "/space.sandbox.manager.v1.SandboxManager/TemplateNetworkPolicyUpdated"
 	SandboxManager_CycleNetGateway_FullMethodName                        = "/space.sandbox.manager.v1.SandboxManager/CycleNetGateway"
-	SandboxManager_SpacedPingGuest_FullMethodName                        = "/space.sandbox.manager.v1.SandboxManager/SpacedPingGuest"
 	SandboxManager_SpacedGetStatus_FullMethodName                        = "/space.sandbox.manager.v1.SandboxManager/SpacedGetStatus"
 	SandboxManager_SpacedWaitReady_FullMethodName                        = "/space.sandbox.manager.v1.SandboxManager/SpacedWaitReady"
 	SandboxManager_SpacedStat_FullMethodName                             = "/space.sandbox.manager.v1.SandboxManager/SpacedStat"
@@ -344,7 +343,6 @@ type SandboxManagerClient interface {
 	// sockets in the persistent sandbox netns and a policy reconcile is
 	// enqueued to re-hydrate it.
 	CycleNetGateway(ctx context.Context, in *CycleNetGatewayRequest, opts ...grpc.CallOption) (*CycleNetGatewayResponse, error)
-	SpacedPingGuest(ctx context.Context, in *SpacedPingGuestRequest, opts ...grpc.CallOption) (*SpacedPingGuestResponse, error)
 	SpacedGetStatus(ctx context.Context, in *SpacedGetStatusRequest, opts ...grpc.CallOption) (*SpacedGetStatusResponse, error)
 	SpacedWaitReady(ctx context.Context, in *SpacedWaitReadyRequest, opts ...grpc.CallOption) (*SpacedWaitReadyResponse, error)
 	SpacedStat(ctx context.Context, in *SpacedStatRequest, opts ...grpc.CallOption) (*v1.StatResponse, error)
@@ -898,16 +896,6 @@ func (c *sandboxManagerClient) CycleNetGateway(ctx context.Context, in *CycleNet
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CycleNetGatewayResponse)
 	err := c.cc.Invoke(ctx, SandboxManager_CycleNetGateway_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *sandboxManagerClient) SpacedPingGuest(ctx context.Context, in *SpacedPingGuestRequest, opts ...grpc.CallOption) (*SpacedPingGuestResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SpacedPingGuestResponse)
-	err := c.cc.Invoke(ctx, SandboxManager_SpacedPingGuest_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1593,7 +1581,6 @@ type SandboxManagerServer interface {
 	// sockets in the persistent sandbox netns and a policy reconcile is
 	// enqueued to re-hydrate it.
 	CycleNetGateway(context.Context, *CycleNetGatewayRequest) (*CycleNetGatewayResponse, error)
-	SpacedPingGuest(context.Context, *SpacedPingGuestRequest) (*SpacedPingGuestResponse, error)
 	SpacedGetStatus(context.Context, *SpacedGetStatusRequest) (*SpacedGetStatusResponse, error)
 	SpacedWaitReady(context.Context, *SpacedWaitReadyRequest) (*SpacedWaitReadyResponse, error)
 	SpacedStat(context.Context, *SpacedStatRequest) (*v1.StatResponse, error)
@@ -1800,9 +1787,6 @@ func (UnimplementedSandboxManagerServer) TemplateNetworkPolicyUpdated(context.Co
 }
 func (UnimplementedSandboxManagerServer) CycleNetGateway(context.Context, *CycleNetGatewayRequest) (*CycleNetGatewayResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CycleNetGateway not implemented")
-}
-func (UnimplementedSandboxManagerServer) SpacedPingGuest(context.Context, *SpacedPingGuestRequest) (*SpacedPingGuestResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method SpacedPingGuest not implemented")
 }
 func (UnimplementedSandboxManagerServer) SpacedGetStatus(context.Context, *SpacedGetStatusRequest) (*SpacedGetStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SpacedGetStatus not implemented")
@@ -2811,24 +2795,6 @@ func _SandboxManager_CycleNetGateway_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
-func _SandboxManager_SpacedPingGuest_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(SpacedPingGuestRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(SandboxManagerServer).SpacedPingGuest(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: SandboxManager_SpacedPingGuest_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(SandboxManagerServer).SpacedPingGuest(ctx, req.(*SpacedPingGuestRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _SandboxManager_SpacedGetStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SpacedGetStatusRequest)
 	if err := dec(in); err != nil {
@@ -3600,10 +3566,6 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CycleNetGateway",
 			Handler:    _SandboxManager_CycleNetGateway_Handler,
-		},
-		{
-			MethodName: "SpacedPingGuest",
-			Handler:    _SandboxManager_SpacedPingGuest_Handler,
 		},
 		{
 			MethodName: "SpacedGetStatus",
