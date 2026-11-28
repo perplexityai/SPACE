@@ -539,6 +539,12 @@ async fn converge_cordon<S: DrainV2Sink>(
 
 /// Ask the node, record what it reports, and advance a node that has
 /// finished. The status is the stall, else a cordon that failed, else none.
+/// A call refused because another is in progress on the node (`Aborted`)
+/// stores nothing and keeps the status, unless the cordon failed this tick,
+/// which the status then says. With no report there is no stall to rank
+/// above that cordon failure, so it replaces whatever the row holds, a stall
+/// or a failed call's status that still holds among them, until a later tick
+/// writes its own status.
 async fn drain<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
@@ -558,7 +564,9 @@ async fn drain<S: DrainV2Sink>(
                 "node_drain v2: another DrainNode call is in progress on the node; skipping it \
                  this tick"
             );
-            return NodeOutcome::kept();
+            // The call changed nothing, but a cordon that failed this tick
+            // still shows: nothing else confirms the node is cordoned.
+            return cordon_error.map_or_else(NodeOutcome::kept, NodeOutcome::says);
         }
         DrainAnswer::Moved => return NodeOutcome::kept(),
         DrainAnswer::Failed(error) => return NodeOutcome::unanswered(error),

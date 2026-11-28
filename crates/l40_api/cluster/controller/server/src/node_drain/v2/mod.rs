@@ -75,9 +75,11 @@
 //!    API server refused the patch naming it) gets no `DrainNode` call this
 //!    tick. Call `DrainNode{generation, Drain{evacuate}}`,
 //!    `evacuate` once the database clock has reached the deadline. An
-//!    `Aborted` call is another call in progress on the node: the tick skips
-//!    the node. An answer that isn't a drain report under the generation
-//!    goes to `drain_last_error` and the loop records nothing from it.
+//!    `Aborted` call is another call in progress on the node: the tick
+//!    stores nothing and keeps the node's status, unless its cordon failed,
+//!    which the status then says. An answer that isn't a drain report under
+//!    the generation goes to `drain_last_error` and the loop records nothing
+//!    from it.
 //!    Otherwise record each evacuation the node reports: a suspended one
 //!    once the row reads `suspended` and the catalog holds its snapshot
 //!    ready, writing nothing (its next call restores it elsewhere). One
@@ -987,7 +989,8 @@ enum Status {
     /// the return to `drained`, the let-go's trace), the node left the
     /// drain, a `drained` node keeps why a terminate returned it there, or
     /// the tick acted on nothing (the row moved on since the listing,
-    /// another call held the node, the dispatch backoff isn't due).
+    /// another call held a draining node whose cordon converged, the
+    /// dispatch backoff isn't due).
     Kept,
 }
 
