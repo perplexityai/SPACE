@@ -8,9 +8,9 @@ fn policy_row(
     SandboxPolicyRow {
         sandbox_id: SandboxId::from_uuid(Uuid::nil()),
         template_id: Some("seed".to_string()),
-        network_policy_json: own.map(Json),
+        network_policy_json: own,
         network_policy_generation: sandbox_generation,
-        template_network_policy_json: Some(Json(NetworkPolicyV1::deny_all())),
+        template_network_policy_json: Some(NetworkPolicyV1::deny_all()),
     }
 }
 

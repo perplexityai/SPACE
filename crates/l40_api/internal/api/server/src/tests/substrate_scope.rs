@@ -86,9 +86,10 @@ async fn node_lookups_select_only_their_substrate() -> TestResult {
             .await?;
         assert_eq!(origin.id, node_id);
     }
-    let TemplateReadScope::NodeScoped { mut node_ids } = TemplateReleasesStore::new(pool.clone())
-        .node_scope_for_address(address.parse()?)
-        .await?
+    let TemplateReadScope::NodeScoped { mut node_ids } =
+        TemplateReleasesStore::new(pplx_space_postgres_pool::Db::from(pool.clone()))
+            .node_scope_for_address(address.parse()?)
+            .await?
     else {
         panic!("an address lookup is node-scoped");
     };

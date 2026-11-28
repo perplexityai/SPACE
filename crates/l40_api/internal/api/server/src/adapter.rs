@@ -1,5 +1,6 @@
 use pplx_space_accounts::OrgId;
 use pplx_space_cluster_trigger_queue::ref_claims;
+use pplx_space_postgres_pool::Db;
 use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
 
 use super::metadata::*;
@@ -48,10 +49,9 @@ fn project_sandbox_network_policy_states(
         // Using the template generation on the inherited path wedged a clear
         // (see `sandbox_effective_policy_generation`).
         let generation = super::metadata::sandbox_effective_policy_generation(&row);
-        let own_policy = row.network_policy_json.map(|policy| policy.0);
+        let own_policy = row.network_policy_json;
         let template_policy = row
             .template_network_policy_json
-            .map(|policy| policy.0)
             .unwrap_or_else(NetworkPolicyV1::deny_all);
         let inherited = own_policy.is_none();
         let effective_policy = own_policy.unwrap_or(template_policy);
@@ -192,18 +192,16 @@ impl ClusterApiService {
         };
         let execution_metadata = validated_execution_metadata(request.execution.as_ref())?;
 
-        let mut tx = self.pool.begin().await.map_err(|err| {
-            template_publication::storage_status(
-                "begin tx",
-                &pplx_space_postgres_pool::DbError::from(err),
-            )
-        })?;
+        let mut tx = Db::from(self.pool.clone())
+            .begin()
+            .await
+            .map_err(|err| template_publication::storage_status("begin tx", &err))?;
 
         // Consumed with the release it authorizes: a rolled-back publication
         // keeps its grant, and a committed one cannot be repeated.
         if let Some(grant) = system_grant
             && !pplx_space_template_store::publication_grants::consume_system(
-                &mut *tx,
+                &mut tx,
                 &template_name,
                 grant,
             )
@@ -216,7 +214,7 @@ impl ClusterApiService {
         }
         if let (Some(grant), TemplateOrg::Owned { org_id }) = (tenant_grant, template_org)
             && !pplx_space_template_store::publication_grants::consume_tenant(
-                &mut *tx,
+                &mut tx,
                 &pplx_space_template_store::publication_grants::TenantPublication {
                     grant,
                     template: &template_name,
@@ -267,12 +265,9 @@ impl ClusterApiService {
             location_rows.push(row);
         }
 
-        tx.commit().await.map_err(|err| {
-            template_publication::storage_status(
-                "commit tx",
-                &pplx_space_postgres_pool::DbError::from(err),
-            )
-        })?;
+        tx.commit()
+            .await
+            .map_err(|err| template_publication::storage_status("commit tx", &err))?;
         // Logged once committed, so a refused registration's twin isn't.
         // Template campaigns log the twins they insert with a message that
         // contains this one.
@@ -312,7 +307,7 @@ impl ClusterApi for ClusterApiService {
     ) -> Result<Response<CreateSystemTemplatePublicationGrantResponse>, Status> {
         pplx_space_rpc_auth::build::authorize_system_publication_grant(&request)?;
         let template = template_publication::parse_template_name(&request.get_ref().template_name)?;
-        let mut tx = self.pool.begin().await.map_err(|error| {
+        let mut tx = Db::from(self.pool.clone()).begin().await.map_err(|error| {
             Status::internal(format!("begin system publication grant: {error}"))
         })?;
         let grant = template_system_publication_grants::issue(&mut tx, &template)
@@ -388,17 +383,14 @@ impl ClusterApi for ClusterApiService {
             None => Vec::new(),
         };
 
-        let mut tx = self.pool.begin().await.map_err(|err| {
-            template_publication::storage_status(
-                "begin template registration",
-                &pplx_space_postgres_pool::DbError::from(err),
-            )
+        let mut tx = Db::from(self.pool.clone()).begin().await.map_err(|err| {
+            template_publication::storage_status("begin template registration", &err)
         })?;
 
         // Registration leaves the grant for the release that follows it.
         if let Some(grant) = system_grant
             && !pplx_space_template_store::publication_grants::system_grant_covers(
-                &mut *tx, &name, grant,
+                &mut tx, &name, grant,
             )
             .await
             .map_err(|err| template_publication::storage_status("check system publication", &err))?
@@ -407,7 +399,7 @@ impl ClusterApi for ClusterApiService {
         }
         if let (Some(grant), TemplateOrg::Owned { org_id }) = (tenant_grant, template_org)
             && !pplx_space_template_store::publication_grants::tenant_grant_covers(
-                &mut *tx,
+                &mut tx,
                 &pplx_space_template_store::publication_grants::TenantPublication {
                     grant,
                     template: &name,
@@ -422,7 +414,7 @@ impl ClusterApi for ClusterApiService {
         }
 
         let inserted = template_registration_store::insert(
-            &mut *tx,
+            &mut tx,
             name.as_str(),
             description.as_deref(),
             template_org.org_id(),
@@ -435,7 +427,7 @@ impl ClusterApi for ClusterApiService {
                 self.lock_template_for_publication(&mut tx, &name, template_org)
                     .await?;
                 template_registration_store::fill_description(
-                    &mut *tx,
+                    &mut tx,
                     name.as_str(),
                     description.as_deref(),
                 )
@@ -447,10 +439,7 @@ impl ClusterApi for ClusterApiService {
         };
 
         tx.commit().await.map_err(|err| {
-            template_publication::storage_status(
-                "commit template registration",
-                &pplx_space_postgres_pool::DbError::from(err),
-            )
+            template_publication::storage_status("commit template registration", &err)
         })?;
 
         Ok(Response::new(RegisterTemplateResponse {
@@ -546,7 +535,7 @@ impl ClusterApi for ClusterApiService {
             .collect();
 
         let visibility = template_visibility(
-            &self.visibility_pool,
+            &Db::from(self.visibility_pool.clone()),
             &self.template_visibility_cache,
             &self.visibility_observations,
             &template_name,
@@ -665,7 +654,7 @@ impl ClusterApi for ClusterApiService {
             .collect();
 
         let visibility = template_visibility(
-            &self.visibility_pool,
+            &Db::from(self.visibility_pool.clone()),
             &self.template_visibility_cache,
             &self.visibility_observations,
             &template_name,
@@ -708,7 +697,7 @@ impl ClusterApi for ClusterApiService {
             .await?;
 
         let visibility = template_visibility(
-            &self.visibility_pool,
+            &Db::from(self.visibility_pool.clone()),
             &self.template_visibility_cache,
             &self.visibility_observations,
             &template_name,

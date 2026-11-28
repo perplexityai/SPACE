@@ -1,5 +1,5 @@
 use pplx_space_accounts::{NodeId, OrgId};
-use pplx_space_postgres_pool::{DbError, DbErrorKind};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Tx};
 use pplx_space_sandbox_model::SandboxId;
 
 use std::time::Instant;
@@ -31,9 +31,9 @@ pub(super) struct TemplateRow {
 pub(super) struct SandboxPolicyRow {
     pub(super) sandbox_id: SandboxId,
     pub(super) template_id: Option<String>,
-    pub(super) network_policy_json: Option<Json<pplx_space_net_common::NetworkPolicy>>,
+    pub(super) network_policy_json: Option<pplx_space_net_common::NetworkPolicy>,
     pub(super) network_policy_generation: i64,
-    pub(super) template_network_policy_json: Option<Json<NetworkPolicyV1>>,
+    pub(super) template_network_policy_json: Option<NetworkPolicyV1>,
 }
 
 /// The store returns the two policy documents untyped; decoding them here
@@ -53,15 +53,13 @@ impl TryFrom<pplx_space_sandbox_store::SandboxNetworkPolicyInputs> for SandboxPo
                 .network_policy_json
                 .map(serde_json::from_value)
                 .transpose()
-                .map_err(|error| invalid("sandbox network policy override", error))?
-                .map(Json),
+                .map_err(|error| invalid("sandbox network policy override", error))?,
             network_policy_generation: row.network_policy_generation,
             template_network_policy_json: row
                 .template_network_policy_json
                 .map(serde_json::from_value)
                 .transpose()
-                .map_err(|error| invalid("template network policy", error))?
-                .map(Json),
+                .map_err(|error| invalid("template network policy", error))?,
         })
     }
 }
@@ -852,7 +850,7 @@ mod visibility_degradation_tests;
 /// invariants — in particular why a row that *was* read but whose answer is
 /// unusable invalidates the entry instead of falling back to it.
 pub(super) async fn template_visibility(
-    pool: &sqlx::PgPool,
+    db: &Db,
     cache: &TemplateVisibilityCache,
     observations: &crate::visibility_observations::Observations,
     template_name: &str,
@@ -872,7 +870,7 @@ pub(super) async fn template_visibility(
     // One read carries both the value and the server-side instant the cache
     // orders writes on; see `observed_visibility`. The no-row arm discards the
     // instant: it invalidates, and a removal needs no ordering.
-    let observed = pplx_space_template_store::templates::observed_visibility(pool, template_name)
+    let observed = pplx_space_template_store::templates::observed_visibility(db, template_name)
         .await
         .map(|row| (row.observed_at, row.visibility));
     match observed {
@@ -1324,12 +1322,12 @@ pub(super) fn validated_storage_connection_strings(
 }
 
 pub(super) async fn ensure_template_release_tag(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     release: &TemplateReleaseRow,
     tag: &str,
 ) -> Result<TemplateReleaseTagRow, Status> {
     pplx_space_template_store::release_tags::upsert(
-        &mut **tx,
+        &mut *tx,
         release.id,
         &release.template_name,
         tag,
@@ -1344,7 +1342,7 @@ pub(super) async fn ensure_template_release_tag(
 }
 
 pub(super) async fn ensure_template_release_storage_location(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     release: &TemplateReleaseRow,
     connection_string: &str,
 ) -> Result<TemplateReleaseStorageLocationRow, Status> {
@@ -1376,12 +1374,12 @@ pub(super) async fn ensure_template_release_storage_location(
 }
 
 async fn find_template_release_storage_location_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     release_id: Uuid,
     connection_string: &str,
 ) -> Result<Option<TemplateReleaseStorageLocationRow>, Status> {
     pplx_space_template_release_store::registration::storage_location(
-        &mut **tx,
+        &mut *tx,
         release_id,
         connection_string,
     )
@@ -1393,13 +1391,13 @@ async fn find_template_release_storage_location_row(
 }
 
 async fn insert_template_release_storage_location_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     release_id: Uuid,
     org_id: Option<OrgId>,
     connection_string: &str,
 ) -> Result<Option<TemplateReleaseStorageLocationRow>, Status> {
     pplx_space_template_release_store::registration::insert_storage_location(
-        &mut **tx,
+        &mut *tx,
         release_id,
         org_id,
         connection_string,
@@ -1412,11 +1410,11 @@ async fn insert_template_release_storage_location_row(
 }
 
 async fn adopt_template_release_storage_location_org_id(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     location_id: Uuid,
 ) -> Result<(), Status> {
     pplx_space_template_release_store::registration::adopt_storage_location_owner(
-        &mut **tx,
+        &mut *tx,
         location_id,
     )
     .await

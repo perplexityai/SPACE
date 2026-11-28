@@ -692,14 +692,16 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
         &(&initial_bound()).into(),
     ))?
     .expect("execution metadata");
-    let mut tx = service.pool.begin().await?;
+    let mut tx = pplx_space_postgres_pool::Db::from(service.pool.clone())
+        .begin()
+        .await?;
     let row: crate::metadata::TemplateReleaseRow = sqlx::query_as(sql!(
         "SELECT id, template_name, type, hash, org_id, created_at,
                 execution_metadata->>'environment' AS environment
          FROM template_releases WHERE id = $1"
     ))
     .bind(unevidenced.id.parse::<Uuid>()?)
-    .fetch_one(&mut *tx)
+    .fetch_one(pplx_space_postgres_pool::Executor::into_sqlx(&mut tx))
     .await?;
     let accepted = crate::release_registration::accept_existing_release(
         &mut tx,
@@ -710,7 +712,9 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
     )
     .await?;
     assert_eq!(accepted.id, twin);
-    let still_usable: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut *tx).await?;
+    let still_usable: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(pplx_space_postgres_pool::Executor::into_sqlx(&mut tx))
+        .await?;
     assert_eq!(
         still_usable, 1,
         "the transaction went on after the savepoint"
