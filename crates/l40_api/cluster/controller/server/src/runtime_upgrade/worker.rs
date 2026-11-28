@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use pplx_space_postgres_pool::Db;
 use pplx_space_runtime_upgrade_campaign_store::{
     self as store, Campaign, ItemError, ItemOutcome, LeasedItem,
 };
@@ -105,7 +106,7 @@ impl Worker {
         let attempt = Instant::now();
         let held_from = match tokio::time::timeout_at(
             first_held_until,
-            store::renew_lease(&self.pool, &item, lease),
+            store::renew_lease(&Db::from(self.pool.clone()), &item, lease),
         )
         .await
         {
@@ -200,8 +201,11 @@ impl Worker {
                 return;
             }
             let attempt = Instant::now();
-            match tokio::time::timeout_at(held_until, store::renew_lease(&self.pool, item, lease))
-                .await
+            match tokio::time::timeout_at(
+                held_until,
+                store::renew_lease(&Db::from(self.pool.clone()), item, lease),
+            )
+            .await
             {
                 Ok(Ok(true)) => held_until = attempt + held_for(lease),
                 Ok(Ok(false)) | Err(_) => return,

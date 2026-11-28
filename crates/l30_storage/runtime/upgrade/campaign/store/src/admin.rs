@@ -47,14 +47,11 @@
 //! on these tables.
 
 use pplx_space_accounts::UserId;
-use pplx_space_postgres_pool::{Db, DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_rollout_queue::{HeaderPhase, Locked, OperatorStore, Refusal};
 use pplx_space_sql_locator::sql;
-use sqlx::{Acquire, Postgres};
 
-use crate::{
-    CampaignId, CampaignPhase, ItemPhase, UnknownValue, end_db_transaction, end_transaction,
-};
+use crate::{CampaignId, CampaignPhase, ItemPhase, UnknownValue, end_transaction};
 
 /// Who asks for a phase change, and the generation they read.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -151,19 +148,13 @@ impl From<UnknownValue> for OperatorError {
 }
 
 /// An operator change's steps.
-///
-/// `C` is the verb's own transaction: a [`pplx_space_postgres_pool::Tx`],
-/// or the connection of the driver's transaction or savepoint.
-struct Operating<'c, C> {
-    tx: &'c mut C,
+struct Operating<'c, 't> {
+    tx: &'c mut Tx<'t>,
     campaign_id: CampaignId,
     actor: Option<UserId>,
 }
 
-impl<C> OperatorStore for Operating<'_, C>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
+impl OperatorStore for Operating<'_, '_> {
     type Error = OperatorError;
 
     async fn lock(&mut self) -> Result<Option<Locked>, OperatorError> {
@@ -283,7 +274,7 @@ pub async fn pause_campaign(
             draining: 0,
         })
         .map_err(|OperatorError(error)| error);
-    end_db_transaction(tx, paused).await
+    end_transaction(tx, paused).await
 }
 
 /// Resume a paused campaign, or move a canary whose item is done on to
@@ -318,24 +309,25 @@ pub async fn resume_campaign(
                 draining: 0,
             })
             .map_err(|OperatorError(error)| error);
-    end_db_transaction(tx, resumed).await
+    end_transaction(tx, resumed).await
 }
 
 /// Abort an unfinished campaign (canary, rolling or paused); see the module
-/// docs. Opens a transaction, or a savepoint inside the caller's.
+/// docs. Opens a transaction on `db`.
 ///
-/// The caller's transaction must run at `READ COMMITTED`, Postgres's
-/// default. Under `REPEATABLE READ` or `SERIALIZABLE` its snapshot can
-/// predate the campaign lock, so `PhaseChanged::draining` could count an item
-/// as in flight after its outcome committed.
+/// The transaction must run at `READ COMMITTED`, Postgres's default;
+/// `db.begin()` sets no isolation level of its own. Under `REPEATABLE READ`
+/// or `SERIALIZABLE` its snapshot can predate the campaign lock, so
+/// `PhaseChanged::draining` could count an item as in flight after its
+/// outcome committed.
 pub async fn abort_campaign(
-    conn: impl Acquire<'_, Database = Postgres>,
+    db: &Db,
     campaign_id: CampaignId,
     change: &PhaseChange,
 ) -> Result<PhaseChanged, ChangePhaseError> {
-    let mut tx = conn.begin().await.map_err(DbError::from)?;
+    let mut tx = db.begin().await?;
     let mut operating = Operating {
-        tx: &mut *tx,
+        tx: &mut tx,
         campaign_id,
         actor: change.actor,
     };

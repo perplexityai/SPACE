@@ -9,12 +9,11 @@
 //! [`pplx_space_rollout_queue::pause_if_over_budget`] and
 //! [`pplx_space_rollout_queue::complete_if_drained`] on these tables.
 
-use pplx_space_postgres_pool::{Db, DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_rollout_queue::{Drain, FailedItems, Leasing, PhaseStore};
 use pplx_space_sql_locator::sql;
-use sqlx::{Acquire, Postgres};
 
-use crate::{CampaignId, CampaignPhase, ItemPhase, end_db_transaction, end_transaction};
+use crate::{CampaignId, CampaignPhase, ItemPhase, end_transaction};
 
 /// Pause `campaign_id` if it's leasing (canary or rolling) and its failed
 /// items have reached its failure budget. `true` when this call paused it.
@@ -32,7 +31,7 @@ pub async fn pause_if_over_budget(db: &Db, campaign_id: CampaignId) -> Result<bo
         campaign_id,
     };
     let paused = pplx_space_rollout_queue::pause_if_over_budget(&mut reconciling).await;
-    end_db_transaction(tx, paused).await
+    end_transaction(tx, paused).await
 }
 
 /// Complete `campaign_id` if it's rolling, no item is pending or in flight,
@@ -59,16 +58,13 @@ pub async fn pause_if_over_budget(db: &Db, campaign_id: CampaignId) -> Result<bo
 /// own: a single `UPDATE` would read the items from a snapshot taken before
 /// it waited for the lock, and could complete a campaign under items that
 /// [`crate::insert_pending`] committed meanwhile. That holds at `READ
-/// COMMITTED`, where each statement takes a new snapshot; a caller's
-/// `REPEATABLE READ` transaction would read the items as they were before
-/// the lock. Opens a transaction, or a savepoint inside the caller's.
-pub async fn complete_if_drained(
-    conn: impl Acquire<'_, Database = Postgres>,
-    campaign_id: CampaignId,
-) -> Result<bool, DbError> {
-    let mut tx = conn.begin().await?;
+/// COMMITTED`, Postgres's default, where each statement takes a new
+/// snapshot; `db.begin()` sets no isolation level of its own. Opens a
+/// transaction on `db`.
+pub async fn complete_if_drained(db: &Db, campaign_id: CampaignId) -> Result<bool, DbError> {
+    let mut tx = db.begin().await?;
     let mut reconciling = Reconciling {
-        tx: &mut *tx,
+        tx: &mut tx,
         campaign_id,
     };
     let completed = pplx_space_rollout_queue::complete_if_drained(&mut reconciling).await;
@@ -76,10 +72,7 @@ pub async fn complete_if_drained(
 }
 
 /// How many of `campaign_id`'s items have failed.
-pub(crate) async fn count_failed<C>(tx: &mut C, campaign_id: CampaignId) -> Result<u64, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
+pub(crate) async fn count_failed(tx: &mut Tx<'_>, campaign_id: CampaignId) -> Result<u64, DbError> {
     let failed = sqlx::query_scalar::<_, i64>(sql!(
         "SELECT count(*)
          FROM runtime_upgrade_items
@@ -95,18 +88,12 @@ where
 }
 
 /// [`pause_if_over_budget`]'s and [`complete_if_drained`]'s steps.
-///
-/// `C` is the verb's own transaction: a [`pplx_space_postgres_pool::Tx`],
-/// or the connection of the driver's transaction or savepoint.
-struct Reconciling<'c, C> {
-    tx: &'c mut C,
+struct Reconciling<'c, 't> {
+    tx: &'c mut Tx<'t>,
     campaign_id: CampaignId,
 }
 
-impl<C> FailedItems for Reconciling<'_, C>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
+impl FailedItems for Reconciling<'_, '_> {
     type Error = DbError;
 
     async fn failed(&mut self) -> Result<u64, DbError> {
@@ -114,10 +101,7 @@ where
     }
 }
 
-impl<C> PhaseStore for Reconciling<'_, C>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
+impl PhaseStore for Reconciling<'_, '_> {
     async fn lock_leasing(&mut self) -> Result<Option<Leasing>, DbError> {
         let leasing: Vec<&str> = CampaignPhase::ALL
             .iter()

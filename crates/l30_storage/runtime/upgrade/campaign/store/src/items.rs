@@ -11,12 +11,11 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 pub(crate) use pplx_space_rollout_queue::LEASE_EXPIRED;
 pub use pplx_space_rollout_queue::RedriveReport;
 use pplx_space_rollout_queue::{Candidates, ClaimStore, FailedItems, Pacing, RenewStore};
 use pplx_space_sql_locator::sql;
-use sqlx::{Acquire, PgConnection, Postgres};
 
 use crate::{
     CampaignId, CampaignKind, CampaignPhase, ItemError, ItemPhase, SubjectKind, end_transaction,
@@ -69,13 +68,9 @@ pub async fn retire_skipped(
 /// unless the campaign is unfinished and of the kind whose subjects these
 /// are, which it locks for the insert so a concurrent completion can't finish
 /// it under new items. Returns how many items were added or made pending
-/// again. Opens a transaction, or a savepoint inside the caller's; inside
-/// the caller's, its share lock on the campaign row lasts until the caller's
-/// transaction ends. So don't lease the campaign later in that transaction:
-/// the lease's row lock would upgrade the share lock, and two callers doing
-/// both would each wait for the other's share lock.
+/// again. Opens a transaction on `db`.
 pub async fn insert_pending(
-    conn: impl Acquire<'_, Database = Postgres>,
+    db: &Db,
     campaign_id: CampaignId,
     subject_kind: SubjectKind,
     subject_ids: &[uuid::Uuid],
@@ -84,7 +79,7 @@ pub async fn insert_pending(
     if subject_ids.is_empty() {
         return Ok(0);
     }
-    let mut tx = conn.begin().await?;
+    let mut tx = db.begin().await?;
     let inserted = insert_pending_in(
         &mut tx,
         campaign_id,
@@ -97,7 +92,7 @@ pub async fn insert_pending(
 }
 
 async fn insert_pending_in(
-    tx: &mut PgConnection,
+    tx: &mut Tx<'_>,
     campaign_id: CampaignId,
     subject_kind: SubjectKind,
     subject_ids: &[uuid::Uuid],
@@ -118,7 +113,7 @@ async fn insert_pending_in(
     ))
     .bind(campaign_id)
     .bind(&kinds)
-    .fetch_optional(&mut *tx)
+    .fetch_optional((&mut *tx).into_sqlx())
     .await?
     .is_some();
     if !open {
@@ -140,7 +135,7 @@ async fn insert_pending_in(
     .bind(ItemPhase::Pending.as_str())
     .bind(ItemPhase::Skipped.as_str())
     .bind(i64::try_from(max_attempts).unwrap_or(i64::MAX))
-    .execute(&mut *tx)
+    .execute(tx.into_sqlx())
     .await?
     .rows_affected())
 }
@@ -198,28 +193,17 @@ pub struct LeasedItem {
 /// Locks the campaign row for the whole lease, so concurrent leasers are
 /// serialized and a pause committed first is seen, and then the lease
 /// handoff lock of the campaign's subject kind, which renewals of that kind
-/// wait on. Opens a transaction, or a savepoint inside the caller's; inside
-/// the caller's, the locks last until the caller's transaction ends. So
-/// don't lease a second campaign of the same kind inside a transaction that
-/// already leased one: it would take that campaign's row lock after the
-/// handoff lock, and could deadlock with a lease of the second campaign
-/// that holds its row and waits for the handoff lock. Nor lease a campaign
-/// inside a transaction that inserted its items: see [`insert_pending`].
-/// Nor lease campaigns of both subject kinds in one transaction: two callers
-/// taking the kinds' handoff locks in opposite orders deadlock. Nor lease a
-/// campaign in a transaction that already finished one of its items: that
-/// transaction holds the item row, which a concurrent renewal waits on while
-/// it holds the campaign's share lock that the lease waits on. Call each verb
-/// in a transaction of its own. Run it at `READ COMMITTED`: a caller's `REPEATABLE READ` snapshot would predate
-/// the handoff lock, so a renewal committed while this lease waited for it
-/// would go unseen.
+/// wait on. Opens a transaction on `db`. It must run at `READ COMMITTED`,
+/// Postgres's default; `db.begin()` sets no isolation level of its own. A
+/// `REPEATABLE READ` snapshot would predate the handoff lock, so a renewal
+/// committed while this lease waited for it would go unseen.
 pub async fn lease_items(
-    conn: impl Acquire<'_, Database = Postgres>,
+    db: &Db,
     campaign_id: CampaignId,
     lease: Duration,
     scan_limit: u32,
 ) -> Result<Vec<LeasedItem>, LeaseError> {
-    let mut tx = conn.begin().await.map_err(DbError::from)?;
+    let mut tx = db.begin().await?;
     let mut claiming = Claiming {
         tx: &mut tx,
         campaign_id,
@@ -239,8 +223,8 @@ pub enum LeaseError {
 
 /// [`lease_items`]'s steps. The shared claim paces by the cluster cap; the
 /// per-node cap is this store's, applied in [`ClaimStore::claim`].
-struct Claiming<'c> {
-    tx: &'c mut PgConnection,
+struct Claiming<'c, 't> {
+    tx: &'c mut Tx<'t>,
     campaign_id: CampaignId,
     /// Items in flight by the node that last published each sandbox,
     /// counting those this lease takes.
@@ -254,7 +238,7 @@ struct LeaseHeader {
     per_node: u64,
 }
 
-impl FailedItems for Claiming<'_> {
+impl FailedItems for Claiming<'_, '_> {
     type Error = LeaseError;
 
     async fn failed(&mut self) -> Result<u64, LeaseError> {
@@ -262,7 +246,7 @@ impl FailedItems for Claiming<'_> {
     }
 }
 
-impl ClaimStore for Claiming<'_> {
+impl ClaimStore for Claiming<'_, '_> {
     type Header = LeaseHeader;
     type Subject = uuid::Uuid;
     /// The node that last published the subject, if it has one.
@@ -287,7 +271,7 @@ impl ClaimStore for Claiming<'_> {
             .bind(self.campaign_id)
             .bind(CampaignPhase::Canary.as_str())
             .bind(&leasing)
-            .fetch_optional(&mut *self.tx)
+            .fetch_optional((&mut *self.tx).into_sqlx())
             .await
             .map_err(DbError::from)?
         else {
@@ -317,7 +301,7 @@ impl ClaimStore for Claiming<'_> {
         .bind(self.campaign_id)
         .bind(ItemPhase::Done.as_str())
         .bind(ItemPhase::InFlight.as_str())
-        .fetch_one(&mut *self.tx)
+        .fetch_one((&mut *self.tx).into_sqlx())
         .await
         .map_err(DbError::from)?;
         Ok((canary_done, u64::try_from(canary_in_flight).unwrap_or(0)))
@@ -395,7 +379,7 @@ impl ClaimStore for Claiming<'_> {
         .bind(lease_token)
         .bind(lease.as_secs_f64())
         .bind(ItemPhase::Pending.as_str())
-        .fetch_optional(&mut *self.tx)
+        .fetch_optional((&mut *self.tx).into_sqlx())
         .await
         .map_err(DbError::from)?;
         let Some(attempts) = attempts else {
@@ -426,7 +410,7 @@ impl ClaimStore for Claiming<'_> {
 /// and is taken after the campaign row lock like every leaser takes it, so
 /// two campaigns' leases can't both read a subject as free and both take it.
 async fn held_by_other_campaigns(
-    tx: &mut PgConnection,
+    tx: &mut Tx<'_>,
     campaign_id: CampaignId,
     subject_kind: SubjectKind,
 ) -> Result<HashSet<uuid::Uuid>, DbError> {
@@ -446,7 +430,7 @@ async fn held_by_other_campaigns(
     .bind(subject_kind.as_str())
     .bind(ItemPhase::InFlight.as_str())
     .bind(CampaignPhase::Completed.as_str())
-    .fetch_all(&mut *tx)
+    .fetch_all(tx.into_sqlx())
     .await?;
     Ok(held.into_iter().collect())
 }
@@ -470,7 +454,7 @@ enum Handoff {
 /// renewal or after the renewal commits, never a renewal that's written but
 /// not yet committed.
 async fn lock_lease_handoff(
-    tx: &mut PgConnection,
+    tx: &mut Tx<'_>,
     subject_kind: SubjectKind,
     handoff: Handoff,
 ) -> Result<(), DbError> {
@@ -482,7 +466,7 @@ async fn lock_lease_handoff(
     };
     sqlx::query(statement)
         .bind(format!("runtime_upgrade_items/lease/{subject_kind}"))
-        .execute(&mut *tx)
+        .execute(tx.into_sqlx())
         .await?;
     Ok(())
 }
@@ -497,7 +481,7 @@ type NodeCandidates = (
 /// For sandbox items: in flight by the node that last published each
 /// sandbox, and pending items whose node qualifies or that have none.
 async fn node_bound_candidates(
-    tx: &mut PgConnection,
+    tx: &mut Tx<'_>,
     campaign_id: CampaignId,
     subject_kind: SubjectKind,
     scan_limit: u32,
@@ -550,7 +534,7 @@ async fn node_bound_candidates(
     .bind(ItemPhase::Pending.as_str())
     .bind(i64::from(scan_limit))
     .bind(ItemPhase::InFlight.as_str())
-    .fetch_all(&mut *tx)
+    .fetch_all(tx.into_sqlx())
     .await?;
     let mut in_flight = Vec::new();
     let mut pending = Vec::new();
@@ -568,7 +552,7 @@ async fn node_bound_candidates(
 
 /// For items with no node: the in-flight count and the first pending items.
 async fn nodeless_candidates(
-    tx: &mut PgConnection,
+    tx: &mut Tx<'_>,
     campaign_id: CampaignId,
     subject_kind: SubjectKind,
     scan_limit: u32,
@@ -595,7 +579,7 @@ async fn nodeless_candidates(
     .bind(ItemPhase::Pending.as_str())
     .bind(i64::from(scan_limit))
     .bind(ItemPhase::InFlight.as_str())
-    .fetch_one(&mut *tx)
+    .fetch_one(tx.into_sqlx())
     .await?;
     Ok((
         vec![(None, in_flight)],
@@ -618,35 +602,26 @@ async fn nodeless_candidates(
 ///
 /// Takes the lease handoff lock [`lease_items`] takes, shared, so a lease of
 /// the same subject for another campaign waits for the renewal to commit,
-/// and then sees the renewed lease. Without it, a renewal inside a caller's
-/// transaction that stays open past the old expiry would be invisible to that
-/// lease, and both campaigns would hold the subject once it committed. It
-/// takes a share lock on the campaign row first, in the lock order every
-/// leaser follows, so it waits out a lease or a phase change of the same
-/// campaign and reads whether the campaign has finished exactly. Opens a
-/// transaction, or a savepoint inside the caller's. Give it a transaction of
-/// its own: inside a caller's, its locks last until the caller's transaction
-/// ends, holding off every lease of the subject kind, and a campaign row
-/// lock or a renewal of another campaign taken after it in the same
-/// transaction can deadlock with a concurrent lease.
-pub async fn renew_lease(
-    conn: impl Acquire<'_, Database = Postgres>,
-    item: &LeasedItem,
-    lease: Duration,
-) -> Result<bool, DbError> {
-    let mut tx = conn.begin().await?;
+/// and then sees the renewed lease. Without it, a renewal whose transaction
+/// is still open past the old expiry would be invisible to that lease, and
+/// both campaigns would hold the subject once it committed. It takes a share
+/// lock on the campaign row first, in the lock order every leaser follows,
+/// so it waits out a lease or a phase change of the same campaign and reads
+/// whether the campaign has finished exactly. Opens a transaction on `db`.
+pub async fn renew_lease(db: &Db, item: &LeasedItem, lease: Duration) -> Result<bool, DbError> {
+    let mut tx = db.begin().await?;
     let mut renewing = Renewing { tx: &mut tx, item };
     let renewed = pplx_space_rollout_queue::renew(&mut renewing, lease).await;
     end_transaction(tx, renewed).await
 }
 
 /// [`renew_lease`]'s steps.
-struct Renewing<'c, 'i> {
-    tx: &'c mut PgConnection,
+struct Renewing<'c, 't, 'i> {
+    tx: &'c mut Tx<'t>,
     item: &'i LeasedItem,
 }
 
-impl RenewStore for Renewing<'_, '_> {
+impl RenewStore for Renewing<'_, '_, '_> {
     type Error = DbError;
 
     async fn lock_unfinished(&mut self) -> Result<bool, DbError> {
@@ -659,7 +634,7 @@ impl RenewStore for Renewing<'_, '_> {
              FOR SHARE"
         ))
         .bind(self.item.campaign_id)
-        .fetch_optional(&mut *self.tx)
+        .fetch_optional((&mut *self.tx).into_sqlx())
         .await?;
         Ok(unfinished.is_some())
     }
@@ -682,7 +657,7 @@ impl RenewStore for Renewing<'_, '_> {
         .bind(self.item.campaign_id)
         .bind(self.item.subject_kind.as_str())
         .bind(self.item.subject_id)
-        .fetch_optional(&mut *self.tx)
+        .fetch_optional((&mut *self.tx).into_sqlx())
         .await?;
         Ok(())
     }
@@ -704,7 +679,7 @@ impl RenewStore for Renewing<'_, '_> {
         .bind(self.item.lease_token)
         .bind(lease.as_secs_f64())
         .bind(ItemPhase::InFlight.as_str())
-        .execute(&mut *self.tx)
+        .execute((&mut *self.tx).into_sqlx())
         .await?
         .rows_affected();
         Ok(renewed == 1)

@@ -20,8 +20,8 @@
 //! is `in_flight`. On top of that:
 //!
 //! * **Database clock.** `finished_at` is written from `clock_timestamp()`,
-//!   so it's never before `created_at` even inside a caller's transaction
-//!   that began before the campaign was created, and `lease_expires_at` from
+//!   so it's never before `created_at` even in a transaction that began
+//!   before the campaign was created, and `lease_expires_at` from
 //!   `clock_timestamp()` when the lease is granted or renewed, never from the
 //!   caller's clock.
 //! * **Bounded leases.** A lease is at most [`MAX_LEASE`] long, since a live
@@ -61,12 +61,10 @@
 //!   handoff lock if it takes one, then item rows.
 //! * **Locks end with the verb.** A verb that opens a transaction commits or
 //!   rolls it back before it returns, on every path; a rollback that itself
-//!   fails is logged and left to the connection's cleanup. A dropped transaction
-//!   rolls back only once its connection is next used or handed back to the
-//!   pool, so on a caller's own connection it could keep the campaign row
-//!   locked until that connection's next statement. Run inside a
-//!   caller's transaction, a verb ends only its savepoint, and its locks last
-//!   until the caller's transaction ends.
+//!   fails is logged and left to the connection's cleanup. A verb whose
+//!   future is dropped before it finishes, as a caller's timeout drops it,
+//!   doesn't end its transaction itself: the transaction rolls back when the
+//!   pool takes the connection back or closes it.
 //! * **One unfinished campaign per kind and source.** [`create_campaign`]
 //!   refuses a second, so two campaigns don't compete for the same subjects
 //!   on that source. Campaigns from different sources can name one subject;
@@ -124,29 +122,6 @@ pub mod test_support;
 /// as a rollback would. A failed rollback is logged and left to the
 /// connection's own cleanup; the verb's error is the one the caller needs.
 pub(crate) async fn end_transaction<T, E: From<DbError>>(
-    tx: sqlx::Transaction<'_, sqlx::Postgres>,
-    result: Result<T, E>,
-) -> Result<T, E> {
-    match result {
-        Ok(value) => {
-            tx.commit().await.map_err(DbError::from)?;
-            Ok(value)
-        }
-        Err(error) => {
-            if let Err(rollback) = tx.rollback().await {
-                tracing::warn!(
-                    error = %rollback,
-                    "couldn't roll back a runtime upgrade campaign verb's transaction"
-                );
-            }
-            Err(error)
-        }
-    }
-}
-
-/// [`end_transaction`] for a verb that began its transaction on a
-/// [`pplx_space_postgres_pool::Db`].
-pub(crate) async fn end_db_transaction<T, E: From<DbError>>(
     tx: Tx<'_>,
     result: Result<T, E>,
 ) -> Result<T, E> {
@@ -581,7 +556,9 @@ pub async fn list_records(
 /// inside a caller's transaction, it holds off any such create until that
 /// transaction ends, so a caller that refuses to act while a campaign is
 /// unfinished (a policy block, say) can't race one into existence. The lock
-/// lasts until the caller's transaction ends.
+/// lasts until the caller's transaction ends. Don't call [`create_campaign`]
+/// for the same kind and source while holding it: the create opens its own
+/// transaction, which waits for this one to end.
 ///
 /// The caller's transaction must run at `READ COMMITTED`, Postgres's
 /// default. Under `REPEATABLE READ` or `SERIALIZABLE` its snapshot can
