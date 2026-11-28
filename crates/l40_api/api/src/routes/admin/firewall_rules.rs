@@ -17,6 +17,7 @@ use pplx_space_firewall_rules_store::{
     self as store, AdoptedRevision, Review, RevisionId, StartError, StartRollout, StartedRollout,
     StoredStateError,
 };
+use pplx_space_postgres_pool::Db;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 
@@ -154,11 +155,7 @@ pub(super) async fn start_rollout(
         revision,
         expected_adopted: request.expected_adopted_revision_id.map(RevisionId).into(),
     };
-    let mut conn = match state.pool.acquire().await {
-        Ok(conn) => conn,
-        Err(err) => return read_db_error(err),
-    };
-    match store::start_rollout(&mut conn, &start).await {
+    match store::start_rollout(&Db::from(state.pool.clone()), &start).await {
         Ok(started) => (StatusCode::CREATED, Json(started_response(started))).into_response(),
         Err(error) => start_error(error),
     }

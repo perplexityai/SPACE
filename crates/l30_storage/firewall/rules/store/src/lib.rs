@@ -27,7 +27,7 @@
 
 use std::fmt;
 
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{DbError, Tx};
 use pplx_space_rollout_queue::HeaderPhase;
 
 mod fetch;
@@ -134,6 +134,25 @@ async fn end_transaction<T, E: From<DbError>>(
         }
         Err(error) => {
             roll_back(tx).await;
+            Err(error)
+        }
+    }
+}
+
+/// [`end_transaction`] for a transaction opened on a [`pplx_space_postgres_pool::Db`].
+async fn end_db_transaction<T, E: From<DbError>>(tx: Tx<'_>, result: Result<T, E>) -> Result<T, E> {
+    match result {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            if let Err(rollback) = tx.rollback().await {
+                tracing::warn!(
+                    error = %rollback,
+                    "couldn't roll back a firewall rules store verb's transaction"
+                );
+            }
             Err(error)
         }
     }
