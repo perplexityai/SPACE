@@ -735,6 +735,11 @@ LEASE_TTL_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE_TTL_SECS"
 # plan is in space_smoke/leader_election.py. The mutation Lease's release uses
 # it for every caller: a release request that outlasts it has stalled.
 CLEANUP_REQUEST_SECONDS = 8.0
+# The bound on the run-scoped ECW key's seed and delete, each one psql
+# statement over `kubectl exec`: the harness's bound for one admin request
+# or one exec read. The suite runner seeds and deletes its key with them, so
+# a stalled exec fails the suite's start or end instead of holding it.
+API_KEY_PSQL_SECONDS = 30.0
 _LIVENESS_BUDGET_VALUE = re.compile(r"[1-9][0-9]{0,3}")
 # A third contender: the controller's own pod template under the API's
 # ServiceAccount, which carries the substrate's pod and node RBAC but no
@@ -1781,9 +1786,18 @@ class KindHarness:
         """Bootstrap the stack; whether its image provenance check ran and passed.
 
         A `SKIP_BOOTSTRAP=1` bootstrap skips that check while Tilt is still
-        updating, and the per-scenario recheck never runs it.
+        updating. A scenario the suite runner launched after its own
+        bootstrap passed that check repeats none of it, as Native scenarios
+        never have: what it checks changes only by provisioning the box,
+        recreating the cluster, a Tilt build or another bring-up, none of
+        which a scenario does. The cluster's own port mapping holds the API
+        port for as long as the cluster runs. Kind's v1 drain scenarios set
+        the `drain-keep` override, so their drains stop at `drained` and write
+        no tombstone; the v2 drain scenarios assert that they write none.
         """
 
+        if self.config.skip_bootstrap and self.config.suite_bootstrapped:
+            return True
         script = REPO_ROOT / "scripts/tests/lib/bootstrap-kind-stack.sh"
         environment = dict(self.environment)
         environment.update(
@@ -1797,9 +1811,6 @@ class KindHarness:
             }
         )
         entry = "bootstrap_kind_stack"
-        if self.config.skip_bootstrap and self.config.suite_bootstrapped:
-            # The library's own split of what can change between scenarios.
-            entry = "kind_stack_recheck_for_scenario"
         with tempfile.TemporaryDirectory(prefix="space-smoke-bootstrap-") as scratch:
             passed = Path(scratch) / "provenance-passed"
             environment["KIND_STACK_PROVENANCE_PASSED_FILE"] = str(passed)
@@ -1843,7 +1854,7 @@ class KindHarness:
             return ""
         return lines[0]
 
-    def _psql(self, sql: str, *, action: str) -> str:
+    def _psql(self, sql: str, *, action: str, timeout: float | None = None) -> str:
         """Run one statement on the stack's Postgres; tuples-only output."""
 
         result = self.kubectl(
@@ -1865,6 +1876,7 @@ class KindHarness:
             "ON_ERROR_STOP=1",
             "-tA",
             input_text=sql,
+            timeout=timeout,
         )
         _require_ok(result, action)
         return result.stdout.strip()
@@ -2475,13 +2487,14 @@ INSERT INTO api_keys (org_id, name, key_hash, created_by)
 VALUES ('{_sql_uuid(org_id)}', 'space-smoke', '{key_hash}', '{_sql_uuid(user_id)}')
 ON CONFLICT (key_hash) DO NOTHING;
 """
-        self._psql(sql, action="seed run-scoped ECW API key")
+        self._psql(sql, action="seed run-scoped ECW API key", timeout=API_KEY_PSQL_SECONDS)
 
     def delete_api_key(self, api_key: str) -> None:
         key_hash = self.api_key_hash(api_key)
         self._psql(
             f"DELETE FROM api_keys WHERE key_hash = '{key_hash}';\n",
             action="delete run-scoped ECW API key",
+            timeout=API_KEY_PSQL_SECONDS,
         )
 
     # ----- NodeFaultControl / RestoreStateRead / RestorePodRead -----------------
@@ -3727,15 +3740,22 @@ ON CONFLICT (key_hash) DO NOTHING;
             )
         return names[0]
 
+    def public_api_replicas(self) -> int:
+        return self._public_api_replicas(self._public_api_deployment())
+
+    def _public_api_replicas(self, name: str) -> int:
+        replicas = _require_ok(
+            self.kubectl("get", "deploy", name, "-o", "jsonpath={.spec.replicas}", timeout=15),
+            f"read replicas of {name}",
+        ).strip()
+        return int(replicas) if replicas.isdigit() else 1
+
     def scale_public_api(self, replicas: int) -> int:
         self._require_isolated_kind("public API scaling")
         if replicas < 1 or replicas > 5:
             raise ValueError(f"refusing to scale the public API to {replicas} replicas")
         name = self._public_api_deployment()
-        previous = _require_ok(
-            self.kubectl("get", "deploy", name, "-o", "jsonpath={.spec.replicas}", timeout=15),
-            f"read replicas of {name}",
-        ).strip()
+        previous = self._public_api_replicas(name)
         autoscaler = self._public_api_autoscaler(name)
         if autoscaler is not None:
             # An autoscaler owns the replica count and reconciles a manual
@@ -3753,7 +3773,7 @@ ON CONFLICT (key_hash) DO NOTHING;
             self.kubectl("scale", f"deploy/{name}", f"--replicas={replicas}", timeout=30),
             f"scale {name} to {replicas}",
         )
-        return int(previous) if previous.isdigit() else 1
+        return previous
 
     def restore_public_api_autoscaler(self) -> None:
         if self._public_api_autoscaler_bounds is None:

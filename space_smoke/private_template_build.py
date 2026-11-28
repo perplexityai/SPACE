@@ -9,6 +9,7 @@ import time
 import uuid
 from dataclasses import replace
 from functools import partial
+from threading import Event
 
 from space_smoke.adapters import (
     EcwConfig,
@@ -17,13 +18,18 @@ from space_smoke.adapters import (
     KindHarness,
     _ecw_control_plane_json,
 )
+from space_smoke.capabilities import EcwSandboxReconcileUnmatched
 from space_smoke.fixtures import retry_sandbox_delete
 from space_smoke.runtime import (
     ResourceScope,
     ScenarioContext,
     SmokeConfigurationError,
+    cancellation_point,
+    cleanup_seconds_left,
+    primary_failure,
     run_concurrently,
 )
+from space_smoke.services import CREATE_LOOKUP_SECONDS, CREATE_RETURN_WAIT_SECONDS
 
 # The template delete route's answers to a lost lock race, by envelope code:
 # `contention_disposition` in `crates/l40_api/api/src/routes/admin/support.rs`,
@@ -113,6 +119,21 @@ class PrivateTemplateBuildAssertions:
         self.context.record("private_base", self.base)
         self.context.record("private_base_digest", self.digest)
 
+    def build_shared_control_and_owner_children(self) -> None:
+        """The foreign tenant's shared-seed control and the owner's children, at once.
+
+        Neither build reads what the other makes: the control derives from the
+        shared seed under the foreign key, the owner's children from the
+        private base under the owner's. Both finish before the denials, so a
+        denial still follows a build the foreign key was seen to make.
+        """
+
+        failure = primary_failure(
+            run_concurrently([self.build_shared_control, self.build_owner_children])
+        )
+        if failure is not None:
+            raise failure
+
     def build_shared_control(self) -> None:
         assert self.foreign is not None
         name = self.prefix + "-shared-control"
@@ -189,6 +210,7 @@ class PrivateTemplateBuildAssertions:
     def _build(self, config: EcwConfig, name: str, base: str, command: str) -> None:
         spec = self._allocate(config, name)
         path = f"/templates/{name}/builds/{spec['buildID']}"
+        cancellation_point()
         self._ecw(
             config,
             "POST",
@@ -218,6 +240,7 @@ class PrivateTemplateBuildAssertions:
             "space_smoke_instance": uuid.uuid4().hex,
         }
         created = []
+        returned = Event()
 
         def delete_sandbox() -> None:
             if created:
@@ -225,13 +248,39 @@ class PrivateTemplateBuildAssertions:
             else:
                 sdk.kill_matching(metadata)
 
+        def delete_created() -> None:
+            # An interrupted concurrent build can still be inside its create.
+            # Wait for it once, here and not in the delete's retries, within
+            # cleanup's time less a lookup, as Native creates do; then kill
+            # what it returned, or what its metadata finds.
+            left = cleanup_seconds_left()
+            returned.wait(
+                CREATE_RETURN_WAIT_SECONDS if left is None else max(0.0, left - CREATE_LOOKUP_SECONDS)
+            )
+            try:
+                retry_sandbox_delete(delete_sandbox)
+            except EcwSandboxReconcileUnmatched:
+                if created:
+                    retry_sandbox_delete(delete_sandbox)
+                    return
+                if not returned.is_set():
+                    raise RuntimeError(
+                        f"create space_smoke_instance={metadata['space_smoke_instance']} still in "
+                        "flight when cleanup ended; left for the leftover check"
+                    ) from None
+                raise
+
+        # Before the compensation is armed: a build cancelled here sends no
+        # create, so its cleanup has nothing to wait for.
+        cancellation_point()
         cleanup = self.resources.defer(
-            "delete derived-template sandbox",
-            lambda: retry_sandbox_delete(delete_sandbox),
-            critical=True,
+            "delete derived-template sandbox", delete_created, critical=True
         )
-        sandbox = sdk.create(template=name, timeout=120, metadata=metadata)
-        created.append(sandbox)
+        try:
+            sandbox = sdk.create(template=name, timeout=120, metadata=metadata)
+            created.append(sandbox)
+        finally:
+            returned.set()
         self.context.record(name + "_sandbox_id", sandbox.sandbox_id)
         result = sandbox.run(command)
         self.context.verify(
@@ -240,6 +289,10 @@ class PrivateTemplateBuildAssertions:
         cleanup.release()
 
     def _own_template(self, name: str) -> None:
+        # An interrupted concurrent build stops here, and before its build POST
+        # and its sandbox create: its cleanup may already be running and would
+        # not see what it created next.
+        cancellation_point()
         # One compensation, armed with the first template, deletes them all.
         if not self.templates:
             self.resources.defer(
