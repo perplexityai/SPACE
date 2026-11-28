@@ -3846,12 +3846,11 @@ mod kubernetes_tests {
         .bind(sandbox_id).bind(pod_name).bind(route.as_uuid()).execute(&pool).await?;
         let published =
             local_suspend_publication(sandbox_id, artifact_id, 1, "local-suspend-pod-uid");
-        publish_sandbox_states(
-            &mut *pool.acquire().await?,
-            node_id,
-            std::slice::from_ref(&published),
-        )
-        .await?;
+        let mut tx = pplx_space_postgres_pool::Db::from(pool.clone())
+            .begin()
+            .await?;
+        publish_sandbox_states(&mut tx, node_id, std::slice::from_ref(&published)).await?;
+        tx.commit().await?;
         let sandbox = fetch_sandbox(&pool, sandbox_id).await?.unwrap();
         assert_eq!(sandbox.lifecycle, "started");
         let marker: Option<Uuid> = sqlx::query_scalar(sql!(
@@ -3935,10 +3934,12 @@ mod kubernetes_tests {
         if finalize {
             // Exercise the real publication/finalization boundary once the
             // backup becomes durable, rather than setting lifecycle by hand.
-            let mut tx = pool.begin().await?;
+            let mut tx = pplx_space_postgres_pool::Db::from(pool.clone())
+                .begin()
+                .await?;
             sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
                 .bind(snapshot_id)
-                .execute(&mut *tx)
+                .execute(pplx_space_postgres_pool::Executor::into_sqlx(&mut tx))
                 .await?;
             publish_sandbox_states(&mut tx, node_id, &[published]).await?;
             tx.commit().await?;
@@ -14459,12 +14460,12 @@ mod kubernetes_tests {
             _ => {}
         }
         if !matches!(case, SuspendEvidenceCase::MissingPublication) {
-            publish_sandbox_states(
-                &mut *db.pool.acquire().await?,
-                publishing_node,
-                std::slice::from_ref(&published),
-            )
-            .await?;
+            let mut tx = pplx_space_postgres_pool::Db::from(db.pool.clone())
+                .begin()
+                .await?;
+            publish_sandbox_states(&mut tx, publishing_node, std::slice::from_ref(&published))
+                .await?;
+            tx.commit().await?;
         }
         match case {
             SuspendEvidenceCase::FailedBackup | SuspendEvidenceCase::CompletedBackup => {
@@ -14500,8 +14501,11 @@ mod kubernetes_tests {
                 if matches!(case, SuspendEvidenceCase::MismatchedPublisherCannotClear) {
                     published.execution_generation = Some(2);
                 }
-                publish_sandbox_states(&mut *db.pool.acquire().await?, node_id, &[published])
+                let mut tx = pplx_space_postgres_pool::Db::from(db.pool.clone())
+                    .begin()
                     .await?;
+                publish_sandbox_states(&mut tx, node_id, &[published]).await?;
+                tx.commit().await?;
             }
             _ => {}
         }

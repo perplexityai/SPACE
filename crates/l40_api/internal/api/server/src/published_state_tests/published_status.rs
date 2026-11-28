@@ -12,6 +12,7 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db};
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineReasonCode};
 use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{
@@ -62,7 +63,7 @@ async fn insert_running(pool: &PgPool, node_id: NodeId, lifecycle: &str) -> Test
 
 /// Publish `state` from `node_id` in one transaction and commit it.
 async fn publish(pool: &PgPool, node_id: NodeId, state: PublishedSandboxState) -> TestResult {
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     Box::pin(publish_sandbox_states(&mut tx, node_id, &[state])).await?;
     tx.commit().await?;
     Ok(())

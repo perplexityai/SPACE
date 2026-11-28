@@ -1,4 +1,5 @@
 use pplx_space_accounts::NodeId;
+use pplx_space_postgres_pool::Tx;
 
 use super::*;
 
@@ -45,7 +46,7 @@ use super::*;
 /// from the two above. Its doc carries the evidence it requires, and the
 /// contract its future producer owes it.
 pub(super) async fn prune_absent_node_sandboxes(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     locked_candidate_ids: &[SandboxId],
 ) -> Result<(), Status> {
@@ -169,7 +170,7 @@ impl LocalBackupInventoryReport {
 /// until a publication reports an interval again: the node reads stale
 /// sooner, never later.
 pub(super) async fn upsert_node_status_from_publish(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut Tx<'_>,
     node_id: NodeId,
     reported_window: Option<std::time::Duration>,
     node_status: Option<PublishedNodeStatusDb>,

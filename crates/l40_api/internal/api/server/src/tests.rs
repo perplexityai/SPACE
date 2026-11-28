@@ -9,6 +9,7 @@ mod substrate_scope;
 #[cfg(feature = "kubernetes")]
 mod template_node_identity;
 use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_postgres_pool::Db;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
 use super::metadata::*;
@@ -5716,14 +5717,14 @@ async fn finalize_suspend_artifact_projects_stale_started_after_early_node_publi
     )
     .await?;
 
-    let mut conn = fixture.service.pool.acquire().await?;
+    let mut tx = Db::from(fixture.service.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "suspended")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     let before_finalize: String =
         sqlx::query_scalar("SELECT lifecycle FROM sandboxes WHERE id = $1")

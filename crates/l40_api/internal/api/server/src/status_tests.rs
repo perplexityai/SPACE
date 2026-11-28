@@ -5,18 +5,17 @@ use pplx_space_db_test_fixtures::{
     pg_test_db_with_max_connections, try_pg_test_db,
 };
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_postgres_pool::{Db, Executor as _, Tx};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, SnapshotState};
-use sqlx::Connection as _;
 
 use pplx_space_test_env::TestResult;
 
-async fn prune_empty_census(conn: &mut sqlx::PgConnection, node_id: NodeId) -> TestResult {
-    let mut tx = conn.begin().await?;
+async fn prune_empty_census(mut tx: Tx<'_>, node_id: NodeId) -> TestResult {
     let ids =
-        pplx_space_sandbox_store::ingest::census_prune_candidates(&mut *tx, node_id, &[]).await?;
-    pplx_space_sandbox_store::orphan::lock_published_sandbox_observations(&mut *tx, &ids).await?;
+        pplx_space_sandbox_store::ingest::census_prune_candidates(&mut tx, node_id, &[]).await?;
+    pplx_space_sandbox_store::orphan::lock_published_sandbox_observations(&mut tx, &ids).await?;
     prune_absent_node_sandboxes(&mut tx, node_id, &ids).await?;
     tx.commit().await?;
     Ok(())
@@ -470,11 +469,11 @@ async fn complete_inventory_prunes_only_captured_missing_space_sandboxes() -> Te
     )
     .await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let ids =
-        pplx_space_sandbox_store::ingest::census_prune_candidates(&mut *tx, node_id, &[]).await?;
+        pplx_space_sandbox_store::ingest::census_prune_candidates(&mut tx, node_id, &[]).await?;
     assert_eq!(ids, vec![sandbox_id]);
-    pplx_space_sandbox_store::orphan::lock_published_sandbox_observations(&mut *tx, &ids).await?;
+    pplx_space_sandbox_store::orphan::lock_published_sandbox_observations(&mut tx, &ids).await?;
 
     // A different connection commits a new placement and observation after
     // capture. It matches the prune predicates but was not captured or locked.
@@ -561,9 +560,7 @@ async fn complete_inventory_tombstones_every_stored_lifecycle_but_the_delete_sta
         rows.push((stored, sandbox_id, tombstoned));
     }
 
-    let mut conn = db.pool.acquire().await?;
-    prune_empty_census(&mut conn, node_id).await?;
-    drop(conn);
+    prune_empty_census(Db::from(db.pool.clone()).begin().await?, node_id).await?;
 
     let mut mismatches = Vec::new();
     for (stored, sandbox_id, tombstoned) in rows {
@@ -734,9 +731,7 @@ async fn complete_inventory_spares_only_a_stopped_sandbox_with_a_durable_pinned_
         seeded.push((case, sandbox_id));
     }
 
-    let mut conn = db.pool.acquire().await?;
-    prune_empty_census(&mut conn, node_id).await?;
-    drop(conn);
+    prune_empty_census(Db::from(db.pool.clone()).begin().await?, node_id).await?;
 
     for &(case, sandbox_id) in &seeded {
         assert_eq!(
@@ -763,9 +758,7 @@ async fn complete_inventory_spares_only_a_stopped_sandbox_with_a_durable_pinned_
     // census after its release: if the arm ever came to read "absent and
     // unobserved" as lost, every exemption above would be revoked one tick
     // later.
-    let mut conn = db.pool.acquire().await?;
-    prune_empty_census(&mut conn, node_id).await?;
-    drop(conn);
+    prune_empty_census(Db::from(db.pool.clone()).begin().await?, node_id).await?;
     for &(case, sandbox_id) in &seeded {
         assert_eq!(
             pruned_sandbox_row(&db.pool, sandbox_id).await?,
@@ -895,12 +888,12 @@ async fn complete_inventory_decides_on_the_row_committed_while_it_waits() -> Tes
         .execute(&mut *holder)
         .await?;
 
-        let mut prune_conn = pool.acquire().await?;
+        let mut prune_tx = Db::from(pool.clone()).begin().await?;
         let waiter_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *prune_conn)
+            .fetch_one((&mut prune_tx).into_sqlx())
             .await?;
         let prune = tokio::spawn(async move {
-            prune_empty_census(&mut prune_conn, node_id).await?;
+            prune_empty_census(prune_tx, node_id).await?;
             TestResult::Ok(())
         });
         tokio::time::timeout(RACE_BUDGET, async {

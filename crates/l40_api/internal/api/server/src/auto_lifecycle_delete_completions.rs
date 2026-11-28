@@ -11,8 +11,7 @@ use pplx_space_auto_lifecycle_receipt::{
     AUTO_LIFECYCLE_DELETE_COMPLETION_REQUEST_LIMIT, AutoLifecyclePolicyFingerprint,
     AutoLifecyclePolicyFingerprintParseError,
 };
-use pplx_space_postgres_pool::TxSettings as _;
-use pplx_space_postgres_pool::{DbError, DbErrorKind};
+use pplx_space_postgres_pool::{DbError, DbErrorKind, Tx};
 use pplx_space_sandbox_metrics::publication::{
     AutoLifecycleDeleteCompletionDisposition, AutoLifecycleDeleteCompletionReason,
 };
@@ -26,7 +25,6 @@ use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::auto_lifecycle_delete_completion;
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 use pplx_space_sandbox_store::k8s_executions::auto_lifecycle_delete;
-use sqlx::{Acquire as _, Postgres, Transaction};
 use tonic::Status;
 
 use crate::proto::AutoLifecycleDeleteCompletion;
@@ -307,7 +305,7 @@ fn select_completions(
 }
 
 pub(super) async fn consume_auto_lifecycle_delete_completions(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     origin_node_id: NodeId,
     completions: &[AutoLifecycleDeleteCompletion],
 ) -> Result<AutoLifecycleDeleteConsumption, Status> {
@@ -361,7 +359,7 @@ pub(super) async fn consume_auto_lifecycle_delete_completions(
         // a savepoint that takes a row lock assigns a subtransaction id, and a
         // backend that exceeds its 64-entry subtransaction cache pushes every
         // other backend onto pg_subtrans SLRU lookups.
-        let mut receipt_tx = tx.begin().await.map_err(|error| {
+        let mut receipt_tx = tx.savepoint().await.map_err(|error| {
             Status::internal(format!(
                 "begin auto-lifecycle delete receipt scope: {error}"
             ))
@@ -411,7 +409,7 @@ pub(super) async fn consume_auto_lifecycle_delete_completions(
 ///
 /// No receipt path other than [`ReceiptOutcome::Applied`] writes, so this only
 /// releases evidence locks the publication no longer needs.
-async fn discard_receipt_scope(receipt_tx: Transaction<'_, Postgres>) -> Result<(), Status> {
+async fn discard_receipt_scope(receipt_tx: Tx<'_>) -> Result<(), Status> {
     receipt_tx.rollback().await.map_err(|error| {
         Status::internal(format!(
             "discard auto-lifecycle delete receipt scope: {error}"
@@ -426,12 +424,12 @@ async fn discard_receipt_scope(receipt_tx: Transaction<'_, Postgres>) -> Result<
 /// than [`ReceiptOutcome::Applied`] the caller discards it, and a returned
 /// `Err` is a failure of the whole publication rather than of one receipt.
 async fn apply_receipt(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     origin_node_id: NodeId,
     completion: &ParsedCompletion,
 ) -> Result<ReceiptOutcome, Status> {
     let row = auto_lifecycle_delete_completion::lock_completion_authority(
-        &mut **tx,
+        &mut *tx,
         completion.sandbox_id,
         AUTO_LIFECYCLE_DELETE_COMPLETION_OWNERSHIP_GRACE.as_secs_f64(),
     )
@@ -461,7 +459,7 @@ async fn apply_receipt(
     // Keep this as a second statement: PostgreSQL need not acquire a row
     // lock before evaluating subqueries in the locking SELECT itself.
     let evidence = auto_lifecycle_delete::lock_latest_execution_evidence(
-        &mut **tx,
+        &mut *tx,
         completion.sandbox_id,
         origin_node_id,
     )
@@ -576,7 +574,7 @@ async fn apply_receipt(
 
     if from_lifecycle == SandboxLifecycle::Quarantined {
         let matching_orphan_quarantine = lock_orphan_quarantine_match(
-            &mut **tx,
+            &mut *tx,
             completion.sandbox_id,
             origin_node_id,
             SandboxQuarantineSource::ClusterController,
@@ -663,7 +661,7 @@ async fn apply_receipt(
         ));
     }
 
-    match delete_with_dependents(&mut **tx, completion.sandbox_id).await {
+    match delete_with_dependents(&mut *tx, completion.sandbox_id).await {
         Ok(()) => Ok(ReceiptOutcome::Applied { from_lifecycle }),
         Err(error) if is_retryable_finalize_error(&error) => Ok(ReceiptOutcome::Deferred(
             AutoLifecycleDeleteCompletionReason::FinalizeContended,

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db_with_max_connections};
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -165,9 +166,9 @@ async fn failed_projection_decides_on_the_row_committed_while_it_waits() -> Test
         let (mut holder, holder_pid) = begin_holder(pool).await?;
         race.write(&mut holder, sandbox_id).await?;
 
-        let mut projection_tx = pool.begin().await?;
+        let mut projection_tx = Db::from(pool.clone()).begin().await?;
         let waiter_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-            .fetch_one(&mut *projection_tx)
+            .fetch_one((&mut projection_tx).into_sqlx())
             .await?;
         let rows_json = serde_json::json!([
             { "sandbox_id": sandbox_id.to_string(), "published_lifecycle": "failed" }
@@ -367,9 +368,9 @@ async fn absent_stopped_delete_decides_on_the_row_committed_while_it_waits() -> 
         let (mut holder, holder_pid) = begin_holder(pool).await?;
         race.write(&mut holder, sandbox_id).await?;
 
-        let mut publish_tx = pool.begin().await?;
+        let mut publish_tx = Db::from(pool.clone()).begin().await?;
         let waiter_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-            .fetch_one(&mut *publish_tx)
+            .fetch_one((&mut publish_tx).into_sqlx())
             .await?;
         let absent = PublishedSandboxState {
             sandbox_id: sandbox_id.to_string(),
@@ -526,7 +527,10 @@ async fn uncommitted_node_publish_and_orphan_revert_serialize() -> TestResult {
         // committed yet; `recover_orphan_to_suspended` waits, then sees the
         // committed observation and refuses to revert.
         let (sandbox_id, pod_name) = insert_recoverable_orphan_k8s_sandbox(pool, node_id).await?;
-        let (mut publish_holder, holder_pid) = begin_holder(pool).await?;
+        let mut publish_holder = Db::from(pool.clone()).begin().await?;
+        let holder_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+            .fetch_one((&mut publish_holder).into_sqlx())
+            .await?;
         publish_sandbox_states(
             &mut publish_holder,
             node_id,
@@ -586,9 +590,9 @@ async fn uncommitted_node_publish_and_orphan_revert_serialize() -> TestResult {
                 .await?;
         assert!(outcome.is_some());
 
-        let mut publish_tx = pool.begin().await?;
+        let mut publish_tx = Db::from(pool.clone()).begin().await?;
         let waiter_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-            .fetch_one(&mut *publish_tx)
+            .fetch_one((&mut publish_tx).into_sqlx())
             .await?;
         let publish = tokio::spawn(async move {
             publish_sandbox_states(

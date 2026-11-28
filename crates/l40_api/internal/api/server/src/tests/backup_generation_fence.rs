@@ -829,10 +829,10 @@ async fn apply_rollback_of_a_restore_with_a_durable_source(
         }),
         ..published_sandbox_state(sandbox_id, "suspended")
     };
-    let mut conn = pool.acquire().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let outcome =
-        publish_sandbox_states_with_retirement(&mut conn, node_id, &[rollback], retirement).await?;
-    drop(conn);
+        publish_sandbox_states_with_retirement(&mut tx, node_id, &[rollback], retirement).await?;
+    tx.commit().await?;
     assert_eq!(outcome.post_commit_events.len(), 1, "the rollback applies");
     let (lifecycle, state): (String, String) = sqlx::query_as(sql!(
         "SELECT s.lifecycle, e.state

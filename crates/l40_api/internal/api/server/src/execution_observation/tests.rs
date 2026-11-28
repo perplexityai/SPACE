@@ -2,6 +2,7 @@ use super::*;
 use crate::proto::ExecutionInventoryUnavailable;
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
 use pplx_space_execution_common::proto::{RuntimeIdentity, RuntimeInstallation, RuntimeKind};
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use prost::Message;
@@ -100,7 +101,7 @@ fn invalid_or_conflicting_reports_never_become_positive_evidence() {
 }
 
 async fn publish_with_status(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     node_id: NodeId,
     observation: Option<&ExecutionInventoryObservation>,
     legacy: Option<&NodeExecutionInventory>,
@@ -140,7 +141,7 @@ async fn observation_and_projection_follow_publication_outcomes_atomically() -> 
     };
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_with_status(&mut tx, node_id, None, None).await?;
     tx.commit().await?;
     assert_eq!(observed(&db.pool, node_id).await?, (None, None, 0));
@@ -160,20 +161,20 @@ async fn observation_and_projection_follow_publication_outcomes_atomically() -> 
         (Some(complete(empty)), None, "complete", 0),
         (None, Some(installed), "legacy", 1),
     ] {
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_with_status(&mut tx, node_id, report.as_ref(), legacy.as_ref()).await?;
         tx.commit().await?;
         let actual = observed(&db.pool, node_id).await?;
         assert_eq!(actual.0.as_deref(), Some(status));
         assert_eq!(actual.2, count);
 
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_with_status(&mut tx, node_id, None, None).await?;
         tx.commit().await?;
         assert_eq!(observed(&db.pool, node_id).await?, actual);
     }
     let before = observed(&db.pool, node_id).await?;
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_with_status(
         &mut tx,
         node_id,
@@ -189,7 +190,7 @@ async fn observation_and_projection_follow_publication_outcomes_atomically() -> 
         components: vec![],
         environments: None,
     });
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let error = publish_with_status(&mut tx, node_id, Some(&malformed), None)
         .await
         .unwrap_err();
@@ -207,13 +208,13 @@ async fn empty_publications_serialize_until_status_receipt_commits() -> TestResu
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
     let empty = complete(NodeExecutionInventory::default());
-    let mut first = db.pool.begin().await?;
+    let mut first = Db::from(db.pool.clone()).begin().await?;
     // No status or artifact rows are needed to serialize a replacement.
     let prepared = prepare(&mut first, node_id, Some(&empty), None).await?;
     let outcome = publish(&mut first, prepared).await?;
-    let mut second = db.pool.begin().await?;
+    let mut second = Db::from(db.pool.clone()).begin().await?;
     sqlx::query(sql!("SET LOCAL lock_timeout = '20ms'"))
-        .execute(&mut *second)
+        .execute((&mut second).into_sqlx())
         .await?;
     let result = prepare(&mut second, node_id, Some(&empty), None).await;
     let error = match result {
@@ -233,7 +234,7 @@ async fn empty_publications_serialize_until_status_receipt_commits() -> TestResu
     )
     .await?;
     first.commit().await?;
-    let mut retry = db.pool.begin().await?;
+    let mut retry = Db::from(db.pool.clone()).begin().await?;
     publish_with_status(&mut retry, node_id, Some(&unavailable()), None).await?;
     retry.commit().await?;
     assert_eq!(
@@ -301,7 +302,7 @@ async fn commit_inventory(
     node_id: NodeId,
     inventory: NodeExecutionInventory,
 ) -> TestResult {
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     publish_with_status(&mut tx, node_id, Some(&complete(inventory)), None).await?;
     tx.commit().await?;
     Ok(())
@@ -497,7 +498,7 @@ async fn policy_receipts_clear_unknown_evidence_and_commit_atomically() -> TestR
                 ..Default::default()
             })
         };
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_with_status(&mut tx, node, Some(&report), None).await?;
         tx.commit().await?;
         let read = || {
@@ -523,11 +524,11 @@ async fn policy_receipts_clear_unknown_evidence_and_commit_atomically() -> TestR
         };
         let received_at = receipt().fetch_one(&db.pool).await?;
         assert_eq!(received_at.is_some(), expected);
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_with_status(&mut tx, node, None, None).await?;
         tx.commit().await?;
         assert_eq!(read().fetch_one(&db.pool).await?, before);
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_with_status(&mut tx, node, Some(&unavailable()), None).await?;
         tx.rollback().await?;
         assert_eq!(read().fetch_one(&db.pool).await?, before);

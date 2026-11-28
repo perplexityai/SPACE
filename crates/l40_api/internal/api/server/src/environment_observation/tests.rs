@@ -11,6 +11,7 @@ use pplx_space_execution_spec::{
     EnvironmentReference, ExecutionCompatibilityProfile, RuntimeBinding, StateFormatIdentity,
     VersionSortKey,
 };
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 
@@ -82,7 +83,7 @@ async fn publish(
     node_id: NodeId,
     observation: Option<ExecutionInventoryObservation>,
 ) -> TestResult {
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let prepared =
         crate::execution_observation::prepare(&mut tx, node_id, observation.as_ref(), None).await?;
     let outcome = crate::execution_observation::publish(&mut tx, prepared).await?;
@@ -395,14 +396,14 @@ async fn a_publication_never_waits_for_the_catalog_lock() -> TestResult {
     };
     let (holder, waiter) = (node(&db.pool).await?, node(&db.pool).await?);
     // One node's certification change holds the aggregate lock, uncommitted.
-    let mut held = db.pool.begin().await?;
+    let mut held = Db::from(db.pool.clone()).begin().await?;
     super::publish(&mut held, holder, &inventory(Some(&observation()))).await?;
     // Another node's publication still succeeds at once, under a lock timeout
     // that a wait would exceed. It records the arrays; its certifications
     // wait for a later publication.
-    let mut other = db.pool.begin().await?;
+    let mut other = Db::from(db.pool.clone()).begin().await?;
     sqlx::query(sql!("SET LOCAL lock_timeout = '100ms'"))
-        .execute(&mut *other)
+        .execute((&mut other).into_sqlx())
         .await?;
     let refs = super::publish(&mut other, waiter, &inventory(Some(&observation()))).await?;
     assert!(

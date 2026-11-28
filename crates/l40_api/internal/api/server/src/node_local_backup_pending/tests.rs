@@ -14,6 +14,7 @@ use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, TestDb, insert_ready_worker_node,
     try_pg_test_db_with_max_connections,
 };
+use pplx_space_postgres_pool::Db;
 use pplx_space_sbx_mgr_client::proto::{ArtifactKind as ProtoArtifactKind, PendingLocalBackup};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -443,15 +444,17 @@ async fn decide_for(
     state_only: BTreeSet<SandboxId>,
 ) -> TestResult<PendingLocalBackupCensus> {
     let reported = pending.map(|pending| PendingLocalBackupReport { pending });
-    let mut conn = mirror.pool().acquire().await?;
-    Ok(decide(
-        &mut conn,
+    let mut tx = Db::from(mirror.pool().clone()).begin().await?;
+    let census = decide(
+        &mut tx,
         reported.as_ref(),
         prune,
         &state_only,
         mirror.node_id,
     )
-    .await?)
+    .await?;
+    tx.commit().await?;
+    Ok(census)
 }
 
 fn declined(census: &PendingLocalBackupCensus) -> Option<LocalBackupQueueOutcome> {
@@ -967,8 +970,9 @@ async fn the_reconcile_counts_agree_with_the_rows_it_leaves() -> TestResult {
         panic!("a well-formed report on an accepted census must mirror");
     };
 
-    let mut conn = mirror.pool().acquire().await?;
-    let counts = reconcile(&mut conn, mirror.node_id, &report).await?;
+    let mut tx = Db::from(mirror.pool().clone()).begin().await?;
+    let counts = reconcile(&mut tx, mirror.node_id, &report).await?;
+    tx.commit().await?;
 
     // Re-derive from the rows rather than restating the expected numbers, so a
     // wrong derivation fails here even if the fixture drifts.
@@ -979,7 +983,7 @@ async fn the_reconcile_counts_agree_with_the_rows_it_leaves() -> TestResult {
     ))
     .bind(mirror.node_id)
     .bind(vec![reported_again, reported_tombstone])
-    .fetch_one(&mut *conn)
+    .fetch_one(mirror.pool())
     .await?;
 
     assert_eq!(

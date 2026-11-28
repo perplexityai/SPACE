@@ -57,9 +57,13 @@ async fn unfenced_teardown_and_activation_completion_do_not_deadlock() -> TestRe
     ))
     .fetch_one(&mut *gate)
     .await?;
-    let mut publisher = pool.begin().await?;
+    let mut publisher = pplx_space_postgres_pool::Db::from(pool.clone())
+        .begin()
+        .await?;
     let publisher_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-        .fetch_one(&mut *publisher)
+        .fetch_one(pplx_space_postgres_pool::Executor::into_sqlx(
+            &mut publisher,
+        ))
         .await?;
     let publish = tokio::spawn(async move {
         let report = PublishedSandboxState {
