@@ -1,12 +1,21 @@
 //! [`DbError`]: a failed database call, classified by what callers branch on.
 
+use std::fmt;
+
 use sqlx::postgres::PgDatabaseError;
 
 /// A database call failed: the driver's error, classified by [`DbError::kind`].
-/// It displays, and chains its sources, exactly as the driver's error does.
-#[derive(Debug, thiserror::Error)]
+/// Its `Debug`, its `Display` and its source chain are the driver error's, so a
+/// caller converted from the driver's error logs the same text.
+#[derive(thiserror::Error)]
 #[error(transparent)]
 pub struct DbError(sqlx::Error);
+
+impl fmt::Debug for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
 
 /// The kinds are the conditions converted callers branch on. `Other` holds
 /// everything else, including conditions some unconverted callers still

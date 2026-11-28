@@ -358,3 +358,58 @@ async fn display_and_the_conversion_back_are_the_drivers() -> TestResult {
     ));
     Ok(())
 }
+
+/// Logs read the same: `{:?}` and `{:#?}` print the driver error's own text,
+/// for a failure the server reported and for ones the driver or pool raised.
+#[tokio::test]
+async fn debug_is_the_drivers() -> TestResult {
+    let Some((test_db, _db)) = test_db().await? else {
+        return Ok(());
+    };
+    let duplicate_key = sqlx::query(sql!("INSERT INTO parents (id) VALUES (1)"))
+        .execute(&test_db.pool)
+        .await
+        .expect_err("duplicate key");
+    assert!(
+        duplicate_key
+            .as_database_error()
+            .is_some_and(|database| database.is_unique_violation()),
+        "{duplicate_key:?}"
+    );
+    let missing_row = sqlx::query_scalar::<_, i64>(sql!("SELECT id FROM parents WHERE id = 0"))
+        .fetch_one(&test_db.pool)
+        .await
+        .expect_err("no row");
+    assert!(
+        matches!(missing_row, sqlx::Error::RowNotFound),
+        "{missing_row:?}"
+    );
+    let row = sqlx::query(sql!("SELECT 'x'::text AS name"))
+        .fetch_one(&test_db.pool)
+        .await?;
+    let missing_column = row
+        .try_get::<i64, _>("missing")
+        .expect_err("no such column");
+    assert!(
+        matches!(missing_column, sqlx::Error::ColumnNotFound(_)),
+        "{missing_column:?}"
+    );
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(100))
+        .connect(&test_db.database_url)
+        .await?;
+    let _held = pool.acquire().await?;
+    let pool_timed_out = pool.acquire().await.expect_err("no connection is free");
+    assert!(
+        matches!(pool_timed_out, sqlx::Error::PoolTimedOut),
+        "{pool_timed_out:?}"
+    );
+
+    for driver_error in [duplicate_key, missing_row, missing_column, pool_timed_out] {
+        let expected = (format!("{driver_error:?}"), format!("{driver_error:#?}"));
+        let error = DbError::from(driver_error);
+        assert_eq!((format!("{error:?}"), format!("{error:#?}")), expected);
+    }
+    Ok(())
+}
