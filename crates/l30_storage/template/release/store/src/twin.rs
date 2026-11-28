@@ -1,8 +1,7 @@
 //! Inserting a release's twin.
 
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
-use sqlx::{Acquire, PgConnection, Postgres};
 use uuid::Uuid;
 
 use crate::{PartitionSelector, end_transaction};
@@ -65,8 +64,8 @@ pub enum InsertTwin {
 /// target's partition, nothing is written and that release is returned.
 ///
 /// Locks the template's row (`FOR NO KEY UPDATE`) first, serializing with
-/// release registration and with the admin release delete. Opens a
-/// transaction, or a savepoint inside the caller's.
+/// release registration and with the admin release delete. Opens a savepoint
+/// inside the caller's transaction.
 ///
 /// A caller's transaction must be `READ COMMITTED`, Postgres's default. Under
 /// `REPEATABLE READ` or `SERIALIZABLE`, the queries after the lock read the
@@ -75,7 +74,7 @@ pub enum InsertTwin {
 /// lock raises no serialization error, and the twin would outlive its
 /// original.
 pub async fn insert_twin(
-    conn: impl Acquire<'_, Database = Postgres>,
+    tx: &mut Tx<'_>,
     original: Uuid,
     target: PartitionSelector,
     execution_metadata: &serde_json::Value,
@@ -91,13 +90,20 @@ pub async fn insert_twin(
         ))
         .into());
     }
-    let mut tx = conn.begin().await?;
-    let inserted = insert_in(&mut tx, original, target, execution_metadata, locations).await;
-    end_transaction(tx, inserted).await
+    let mut savepoint = tx.savepoint().await?;
+    let inserted = insert_in(
+        &mut savepoint,
+        original,
+        target,
+        execution_metadata,
+        locations,
+    )
+    .await;
+    end_transaction(savepoint, inserted).await
 }
 
 async fn insert_in(
-    tx: &mut PgConnection,
+    tx: &mut Tx<'_>,
     original: Uuid,
     target: PartitionSelector,
     execution_metadata: &serde_json::Value,
@@ -112,7 +118,7 @@ async fn insert_in(
          FOR NO KEY UPDATE OF t"
     ))
     .bind(original)
-    .fetch_optional(&mut *tx)
+    .fetch_optional((&mut *tx).into_sqlx())
     .await?
     else {
         return Ok(InsertTwin::OriginalGone);
@@ -137,7 +143,7 @@ async fn insert_in(
     ))
     .bind(original)
     .bind(execution_metadata)
-    .fetch_optional(&mut *tx)
+    .fetch_optional((&mut *tx).into_sqlx())
     .await?
     else {
         // Nothing inserted: the original went away while this waited on the
@@ -158,7 +164,7 @@ async fn insert_in(
             "SELECT EXISTS (SELECT 1 FROM template_releases WHERE id = $1)"
         ))
         .bind(original)
-        .fetch_one(&mut *tx)
+        .fetch_one((&mut *tx).into_sqlx())
         .await?;
         if !original_present {
             return Ok(InsertTwin::OriginalGone);
@@ -175,7 +181,7 @@ async fn insert_in(
         .bind(&template_name)
         .bind(&hash)
         .bind(target.environment.to_string())
-        .fetch_optional(&mut *tx)
+        .fetch_optional((&mut *tx).into_sqlx())
         .await?;
         return Ok(match occupant {
             Some(occupant) => InsertTwin::SlotTaken(occupant),
@@ -195,7 +201,7 @@ async fn insert_in(
     .bind(original)
     .bind(twin)
     .bind(locations)
-    .execute(&mut *tx)
+    .execute((&mut *tx).into_sqlx())
     .await?
     .rows_affected();
     if copied == 0 {
