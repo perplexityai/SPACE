@@ -128,52 +128,6 @@ async fn artifact_work_preserves_ownership_without_starving_cleanup_storage() {
 }
 
 #[tokio::test]
-async fn network_paced_exports_leave_artifact_work_available() {
-    let service = service_for_teardown_test(crate::db::test_conn());
-    let writer = service.state_writer_lease("ExportSnapshot").unwrap();
-    let (started, ready) = tokio::sync::oneshot::channel();
-    let (release, wait) = std::sync::mpsc::channel();
-    let worker = service.clone();
-    let task = tokio::spawn(with_state_writer(writer, async move {
-        worker
-            .blocking_export_io(move |_| {
-                started.send(()).unwrap();
-                wait.recv_timeout(std::time::Duration::from_secs(10))
-                    .unwrap();
-                Ok(())
-            })
-            .await
-    }));
-    ready.await.unwrap();
-    // Saturate the rest of the export lane, then prove actual artifact work runs.
-    let remaining = service
-        .export_io
-        .clone()
-        .try_acquire_many_owned((EXPORT_IO_CONCURRENCY - 1) as u32)
-        .unwrap();
-    service.export_io.try_acquire().unwrap_err();
-    let work = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        service.blocking_artifact_io(|_| Ok(())),
-    )
-    .await;
-    service.begin_draining_for_restart();
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
-    assert_eq!(service.active_state_transition_count(), 1);
-    release.send(()).unwrap();
-    drop(remaining);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        service.wait_for_state_transitions_drained(),
-    )
-    .await
-    .unwrap();
-    work.expect("exports must not occupy artifact-work permits")
-        .unwrap();
-}
-
-#[tokio::test]
 async fn storage_waits_off_runtime_and_preserves_transaction_rollback_and_poison_errors() {
     const ID: &str = "019d84bd-280d-7331-99c6-b63377f3a3a2";
     let mut service = service_for_teardown_test(crate::db::test_conn());

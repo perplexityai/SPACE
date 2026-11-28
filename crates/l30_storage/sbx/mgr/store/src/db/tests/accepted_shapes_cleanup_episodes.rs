@@ -22,7 +22,6 @@ use super::state_write_fixtures::{
     quarantine_history_entered, quarantine_state_entered, receipt_cleared, runtime_cleared,
     seed_receipt, seed_runtime, snapshot_path, suspend_artifact_inserted, text,
 };
-use crate::db::transfer::complete_import;
 use crate::db::{
     ActivationKind, ActivationRouteAdmission, CleanupCompletion, CleanupEpisode,
     CleanupEpisodeRequestOutcome, CompleteRowIntentCleanupDisposition,
@@ -350,30 +349,6 @@ fn activation_completion_publishes_the_target_and_retires_its_episode() {
             )
             .deleted("sandbox_cleanup_episodes", ("sandbox_id", &clone)),
     );
-
-    for suspended in [false, true] {
-        let (import, import_cleanup) = insert_creating(&conn, CleanupCompletion::DeleteRow);
-        seed_receipt(&conn, &import, SandboxState::Started);
-        backdate(&conn, &import);
-        let target = if suspended { "suspended" } else { "stopped" };
-        assert_accepts(
-            &format!("import completed as {target}"),
-            &conn,
-            || assert!(complete_import(&conn, &import, import_cleanup, suspended).unwrap()),
-            ExpectedDiff::new()
-                .sandbox(
-                    &import,
-                    [
-                        ("state", text(target)),
-                        ("cleanup_completion", NULL),
-                        ("cleanup_keep_filesystem", NULL),
-                        ("state_changed_at", Cell::NowText),
-                        ("updated_at", Cell::NowText),
-                    ],
-                )
-                .deleted("sandbox_cleanup_episodes", ("sandbox_id", &import)),
-        );
-    }
 }
 
 #[test]

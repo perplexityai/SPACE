@@ -14,17 +14,8 @@ use tonic::Status;
 use super::SandboxManagerService;
 
 pub(super) const ARTIFACT_IO_CONCURRENCY: usize = 2;
-pub(super) const EXPORT_IO_CONCURRENCY: usize = 2;
 
 impl SandboxManagerService {
-    pub(super) async fn blocking_export_io<T: Send + 'static>(
-        &self,
-        operation: impl FnOnce(&Self) -> Result<T, Status> + Send + 'static,
-    ) -> Result<T, Status> {
-        self.run_blocking_io(Arc::clone(&self.export_io), operation)
-            .await
-    }
-
     pub(super) async fn blocking_artifact_io<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&Self) -> Result<T, Status> + Send + 'static,

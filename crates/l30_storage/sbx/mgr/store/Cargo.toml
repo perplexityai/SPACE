@@ -52,7 +52,6 @@ pplx-space-node-model = { workspace = true }
 pplx-space-snapshot-model = { workspace = true, features = ["serde"] }
 pplx-space-template-model = { workspace = true }
 ref-cast = { workspace = true }
-rustix = { workspace = true, features = ["fs"] }
 rusqlite = { workspace = true, features = ["functions"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

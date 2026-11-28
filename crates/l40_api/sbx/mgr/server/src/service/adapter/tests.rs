@@ -135,48 +135,15 @@ async fn restart_drain_allows_authorized_read_only_rpcs() {
 }
 
 #[tokio::test]
-async fn artifact_transfer_handlers_admit_only_local_operators() {
+async fn guest_update_handlers_admit_only_local_operators() {
     use pplx_space_host_layout::identities::users;
     use pplx_space_uds_peer_auth::UdsPeerAccount;
-    use std::{
-        marker::PhantomData,
-        sync::atomic::{AtomicBool, Ordering},
-    };
-    struct EmptyBody(Arc<AtomicBool>);
-    impl http_body::Body for EmptyBody {
-        type Data = bytes::Bytes;
-        type Error = std::convert::Infallible;
-        fn poll_frame(
-            self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-            self.0.store(true, Ordering::SeqCst);
-            std::task::Poll::Ready(None)
-        }
-    }
-    struct NoMessages<T>(PhantomData<T>);
-    impl<T> tonic::codec::Decoder for NoMessages<T> {
-        type Item = T;
-        type Error = Status;
-        fn decode(&mut self, _: &mut tonic::codec::DecodeBuf<'_>) -> Result<Option<T>, Status> {
-            panic!("empty stream has no message")
-        }
-    }
     fn request<T>(value: T, uid: u32) -> Request<T> {
         let mut request = Request::new(value);
         request
             .extensions_mut()
             .insert(PeerIdentity::new(uid, uid, None));
         request
-    }
-    fn stream<T: Send + 'static>(
-        uid: u32,
-        polled: Arc<AtomicBool>,
-    ) -> Request<tonic::Streaming<T>> {
-        request(
-            tonic::Streaming::new_request(NoMessages(PhantomData), EmptyBody(polled), None, None),
-            uid,
-        )
     }
     let mut service = test_service();
     service.peer_authorizer = UdsPeerAuthorizer::new(
@@ -202,32 +169,29 @@ async fn artifact_transfer_handlers_admit_only_local_operators() {
         (16002, false),
         (16003, false),
     ] {
-        let sandbox_polled = Arc::new(AtomicBool::new(false));
-        let snapshot_polled = Arc::new(AtomicBool::new(false));
         let codes = [
             expect_authorization_error(
-                SandboxManager::export_sandbox(
+                SandboxManager::guest_update_status(
                     &service,
-                    request(ExportSandboxRequest::default(), uid),
+                    request(crate::proto::GuestUpdateStatusRequest::default(), uid),
                 )
                 .await,
             )
             .code(),
             expect_authorization_error(
-                SandboxManager::export_snapshot(
+                SandboxManager::apply_guest_update(
                     &service,
-                    request(ExportSnapshotRequest::default(), uid),
+                    request(crate::proto::ApplyGuestUpdateRequest::default(), uid),
                 )
                 .await,
             )
             .code(),
             expect_authorization_error(
-                SandboxManager::import_sandbox(&service, stream(uid, sandbox_polled.clone())).await,
-            )
-            .code(),
-            expect_authorization_error(
-                SandboxManager::import_snapshot(&service, stream(uid, snapshot_polled.clone()))
-                    .await,
+                SandboxManager::restart_guest(
+                    &service,
+                    request(crate::proto::RestartGuestRequest::default(), uid),
+                )
+                .await,
             )
             .code(),
         ];
@@ -241,18 +205,8 @@ async fn artifact_transfer_handlers_admit_only_local_operators() {
                     "uid {uid}"
                 );
             }
-            assert!(sandbox_polled.load(Ordering::SeqCst));
-            assert!(snapshot_polled.load(Ordering::SeqCst));
         } else {
-            assert_eq!(codes, [tonic::Code::PermissionDenied; 4], "uid {uid}");
-            assert!(
-                !sandbox_polled.load(Ordering::SeqCst),
-                "denied import consumed input"
-            );
-            assert!(
-                !snapshot_polled.load(Ordering::SeqCst),
-                "denied import consumed input"
-            );
+            assert_eq!(codes, [tonic::Code::PermissionDenied; 3], "uid {uid}");
         }
     }
 }

@@ -780,7 +780,7 @@ fn cached_only_lookup() -> Request<crate::proto::GetTemplateRequest> {
     request
 }
 
-/// A delta-transfer base comes from a ready catalog row, never from a build
+/// A `cached_only` answer comes from a ready catalog row, never from a build
 /// dir that merely exists. A rowless partial legacy dir next to a verified
 /// twin resolves to the twin; alone, it's NOT_FOUND, and nothing is pulled.
 #[tokio::test]

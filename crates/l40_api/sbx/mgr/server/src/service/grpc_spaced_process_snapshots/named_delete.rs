@@ -46,7 +46,7 @@ impl SandboxManagerService {
             .await;
         // The deleted rows owned this staging, so nothing does now and its
         // delete waits for no lock. Under the artifact lock it would hold the
-        // sandbox's publication, rollback, export and backup enqueue behind
+        // sandbox's publication, rollback and backup enqueue behind
         // node-manager's deletion lane. A failure is the orphan sweep's.
         if let Some(client) = node_client.as_mut() {
             for (snapshot_name, staging) in &staged {

@@ -252,9 +252,9 @@ pub(in crate::service) fn unrecorded_snapshots(
 /// shows it and backup adopts it, so it's the user's data, and the claim's
 /// backup clause can't see it. Every name a user snapshot can have starts with
 /// `d-` or `f-`: sandbox-manager names manual and scheduled captures itself,
-/// and an import's name must carry the prefix of its type; backup adoption
-/// accepts only those prefixes too. Of those, two kinds aren't the user's to
-/// keep:
+/// and a snapshot an earlier release imported carries the prefix of its type;
+/// backup adoption accepts only those prefixes too. Of those, two kinds
+/// aren't the user's to keep:
 /// - internal names (operation captures and their encoded artifacts, a
 ///   runtime upgrade's preserved disk, stopped-disk artifacts and GC
 ///   staging), which users can neither list nor back up;

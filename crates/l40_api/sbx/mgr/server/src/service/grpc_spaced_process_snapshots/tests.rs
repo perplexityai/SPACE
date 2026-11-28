@@ -788,8 +788,8 @@ fn snapshot_inventory_omits_gc_staging() {
 }
 
 /// GC staging is logically deleted bytes that only the orphan sweep removes, so
-/// no snapshot RPC treats it as a snapshot. Deleting it by name, rolling back to
-/// it and exporting it are refused, and delete-all passes over it. None reaches
+/// no snapshot RPC treats it as a snapshot. Deleting it by name and rolling back
+/// to it are refused, and delete-all passes over it. None reaches
 /// node-manager's delete, and the staging stays for the sweep. A name that
 /// merely contains the marker is an ordinary snapshot, deleted by name and by
 /// delete-all.
@@ -880,22 +880,6 @@ async fn snapshot_rpcs_refuse_gc_staging() {
             "Rollback",
             name,
             "cannot rollback to an internal snapshot artifact",
-        );
-        let exported = service
-            .export_snapshot(crate::service::activation_support::internal_request(
-                crate::proto::ExportSnapshotRequest {
-                    sandbox_id: sandbox.clone(),
-                    snapshot_name: name.clone(),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .map(drop);
-        refused(
-            exported,
-            "ExportSnapshot",
-            name,
-            "cannot export an internal snapshot artifact",
         );
     }
     assert!(deletions.lock().unwrap().is_empty());

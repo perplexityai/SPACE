@@ -1740,7 +1740,7 @@ async fn get_cached_only(
         .map(Response::into_inner)
 }
 
-/// A delta-transfer base comes from a ready catalog row, never from a build
+/// A `cached_only` answer comes from a ready catalog row, never from a build
 /// dir that merely exists. A digest with neither a row nor a dir, and a
 /// rowless partial build dir, are NOT_FOUND, and nothing is resolved or
 /// pulled. A ready row whose build records no rootfs size is
@@ -1819,9 +1819,9 @@ fn sized_ready_build(
     (service, build_dir)
 }
 
-/// A `cached_only` hit is what keeps a delta base out of eviction while a
-/// transfer reads it: it refreshes the build's LRU recency, which the
-/// eviction planner's grace period reads.
+/// A `cached_only` hit is what keeps the build out of eviction while its
+/// caller reads it: it refreshes the build's LRU recency, which the eviction
+/// planner's grace period reads.
 #[tokio::test]
 async fn a_cached_only_hit_refreshes_its_build_s_lru_recency() {
     let root = tempfile::tempdir().unwrap();

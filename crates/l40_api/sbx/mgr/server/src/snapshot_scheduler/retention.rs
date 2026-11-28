@@ -127,9 +127,9 @@ pub(super) fn retention_candidate(
 ///
 /// The staging is deleted with the locks released: the pruned rows are gone,
 /// so nothing owns it, and under the locks a node-manager deletion backlog
-/// would stall the sandbox's publication, rollback, export and backup
-/// enqueue. Besides this prune's own staging, the listing shows unowned
-/// staging that an earlier delete, by any deleter, failed to remove
+/// would stall the sandbox's publication, rollback and backup enqueue.
+/// Besides this prune's own staging, the listing shows unowned staging that an
+/// earlier delete, by any deleter, failed to remove
 /// ([`Staged::delete`] says which of it this tick retries). All of a tick's
 /// deletes share one [`STAGING_DELETE_BUDGET`], so however much staging a
 /// prune leaves, they hold the node's scheduler loop for at most that long;
