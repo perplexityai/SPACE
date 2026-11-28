@@ -158,7 +158,14 @@ class _Probe:
         self.created_with = dict(body.get("metadata", {})) if body else {}
         return self.outcome
 
-    def kill_matching(self, metadata):
+    def kill_matching(
+        self,
+        metadata,
+        *,
+        scan_whole_window: bool = False,
+        deadline: float | None = None,
+    ) -> None:
+        del scan_whole_window, deadline
         self.kills += 1
         self.killed_with = dict(metadata)
 

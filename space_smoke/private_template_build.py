@@ -18,8 +18,7 @@ from space_smoke.adapters import (
     KindHarness,
     _ecw_control_plane_json,
 )
-from space_smoke.capabilities import EcwSandboxReconcileUnmatched
-from space_smoke.capabilities import RateLimitProbe
+from space_smoke.capabilities import EcwSandboxReconcileUnmatched, RateLimitProbe
 from space_smoke.fixtures import retry_sandbox_delete
 from space_smoke.runtime import (
     ResourceScope,
