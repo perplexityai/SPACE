@@ -3065,17 +3065,26 @@ pub(crate) mod service_tests {
             &execution(2, "pod-a"),
             Some("10.1.2.4"),
         );
-        service
-            .db
-            .lock()
-            .unwrap()
-            .execute("UPDATE sandboxes SET state = 'stopped'", [])
-            .unwrap();
-        assert_eq!(
-            reported_ip(started).await,
-            None,
-            "a stopped sandbox released its external network"
-        );
+        let set_state = |state: &str| {
+            service
+                .db
+                .lock()
+                .unwrap()
+                .execute("UPDATE sandboxes SET state = ?1", [state])
+                .unwrap();
+        };
+        // A sandbox at rest released its external network. The address
+        // returns once the row is started again, so the state alone hides it.
+        for state in ["stopped", "suspended", "failed", "quarantined"] {
+            set_state(state);
+            assert_eq!(reported_ip(started).await, None, "{state}");
+            set_state("started");
+            assert_eq!(
+                reported_ip(started).await.as_deref(),
+                Some("10.1.2.4"),
+                "{state}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7317,60 +7326,11 @@ pub(crate) mod service_tests {
         assert!(!dispatched);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn wait_completes_only_for_terminal_statuses_without_a_caller_deadline() {
-        use pplx_space_sbx_mgr_client::lifecycle::{ObservedCleanup, ObservedStatus, Teardown};
-        for state in [
-            SandboxStatus::from(SandboxState::Quarantined),
-            SandboxStatus::from(SandboxState::Stopped),
-            SandboxStatus::from(SandboxState::Suspended),
-            SandboxStatus::from(SandboxState::Failed),
-            SandboxStatus::CLEANUP_FAILED,
-            SandboxStatus::CLEANUP_REQUIRED,
-        ] {
-            let conn = crate::db::test_conn();
-            let id = SandboxId::new().to_string();
-            insert_test_sandbox(&conn, &id, state);
-            let service = service_for_teardown_test(conn);
-            let response = tokio::time::timeout(
-                Duration::from_secs(2),
-                service.wait(internal_request(WaitRequest {
-                    sandbox_id: id,
-                    timeout_secs: None,
-                })),
-            )
-            .await;
-            let expected = match state.cleanup() {
-                Some(CleanupState::Required) => None,
-                Some(CleanupState::Failed) => Some(ObservedStatus::Owned {
-                    teardown: Teardown::Stopping,
-                    cleanup: ObservedCleanup::Failed,
-                }),
-                None => Some(ObservedStatus::Unowned(
-                    crate::proto::SandboxLifecycleState::from(state.lifecycle()),
-                )),
-            };
-            if let Some(expected) = expected {
-                assert_eq!(
-                    response
-                        .expect("Wait must complete without requiring an API timeout")
-                        .unwrap()
-                        .into_inner()
-                        .observed_status()
-                        .unwrap(),
-                    expected,
-                );
-            } else {
-                assert!(response.is_err(), "required cleanup must keep Wait pending");
-            }
-        }
-    }
-
-    /// Wait and List publish the cleanup that owns a row beside the lifecycle
-    /// it is over, from the same read: a failed delete with its completion, an
+    /// List publishes the cleanup that owns a row beside the lifecycle it is
+    /// over, from the same read: a failed delete with its completion, an
     /// intent-less required cleanup with none, and nothing for a plain row.
     #[tokio::test(start_paused = true)]
-    async fn wait_and_list_publish_the_row_s_cleanup_beside_its_lifecycle() {
+    async fn list_publishes_the_row_s_cleanup_beside_its_lifecycle() {
         use crate::proto::{
             SandboxCleanupCompletion as Completion, SandboxCleanupState as Owner,
             SandboxLifecycleState as Lifecycle,
@@ -7393,36 +7353,6 @@ pub(crate) mod service_tests {
         let pair = |cleanup: Option<(Completion, Owner)>| {
             cleanup.map(|(completion, owner)| (completion as i32, owner as i32))
         };
-
-        // Wait completes for a failed cleanup and a stop, never a required one.
-        for (id, lifecycle, cleanup) in [
-            (
-                &failed_delete,
-                Lifecycle::Deleting,
-                Some((Completion::DeleteRow, Owner::Failed)),
-            ),
-            (&stopped, Lifecycle::Stopped, None),
-        ] {
-            let response = tokio::time::timeout(
-                Duration::from_secs(2),
-                service.wait(internal_request(WaitRequest {
-                    sandbox_id: id.clone(),
-                    timeout_secs: None,
-                })),
-            )
-            .await
-            .expect("Wait completes")
-            .unwrap()
-            .into_inner();
-            assert_eq!(response.lifecycle, Some(lifecycle as i32), "{id}");
-            assert_eq!(
-                response
-                    .cleanup
-                    .map(|cleanup| (cleanup.completion, cleanup.state)),
-                pair(cleanup),
-                "{id}"
-            );
-        }
 
         let listed: std::collections::HashMap<_, _> = list_all_pages(&service, false, 128)
             .await
@@ -17048,10 +16978,10 @@ pub(crate) mod service_tests {
         }
     }
 
-    /// Every List-shaped RPC and Wait publish a stop whose cleanup failed as
+    /// Every List-shaped RPC publishes a stop whose cleanup failed as
     /// STOPPING, with cleanup FAILED.
     #[tokio::test(start_paused = true)]
-    async fn wait_list_and_build_references_publish_the_lifecycle_under_a_cleanup() {
+    async fn list_and_build_references_publish_the_lifecycle_under_a_cleanup() {
         use crate::proto::{SandboxCleanupState as Owner, SandboxLifecycleState as Lifecycle};
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
@@ -17060,17 +16990,6 @@ pub(crate) mod service_tests {
             .unwrap();
         let service = service_for_teardown_test(conn);
 
-        let wait = tokio::time::timeout(
-            Duration::from_secs(2),
-            service.wait(internal_request(WaitRequest {
-                sandbox_id: id.clone(),
-                timeout_secs: None,
-            })),
-        )
-        .await
-        .expect("Wait completes for a failed cleanup")
-        .unwrap()
-        .into_inner();
         let listed = list_all_pages(&service, false, 128)
             .await
             .into_iter()
@@ -17089,7 +17008,6 @@ pub(crate) mod service_tests {
             .find(|element| element.sandbox_id == id)
             .expect("a stop's failed cleanup still pins its build");
         for (surface, lifecycle, cleanup) in [
-            ("Wait", wait.lifecycle, wait.cleanup),
             ("List", listed.lifecycle, listed.cleanup),
             (
                 "ListBuildReferencingSandboxes",

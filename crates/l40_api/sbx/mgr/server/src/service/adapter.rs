@@ -594,10 +594,6 @@ impl SandboxManager for SandboxManagerService {
         Ok(response)
     }
 
-    async fn wait(&self, request: Request<WaitRequest>) -> Result<Response<WaitResponse>, Status> {
-        SandboxManagerService::wait(self, request).await
-    }
-
     async fn clone_from_donor(
         &self,
         request: Request<CloneFromDonorRequest>,

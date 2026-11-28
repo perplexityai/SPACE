@@ -293,7 +293,6 @@ restart_rpcs! {
     SandboxSpacedOpenLoopbackBridge => ("/space.sandbox.manager.v1.SandboxManager/SpacedOpenLoopbackBridge", StateWriter),
     SandboxSpacedCloseLoopbackBridge => ("/space.sandbox.manager.v1.SandboxManager/SpacedCloseLoopbackBridge", StateWriter),
     SandboxAdoptPoolSandbox => ("/space.sandbox.manager.v1.SandboxManager/AdoptPoolSandbox", StateWriter),
-    SandboxWait => ("/space.sandbox.manager.v1.SandboxManager/Wait", ReadOnly),
     SandboxCloneFromDonor => ("/space.sandbox.manager.v1.SandboxManager/CloneFromDonor", StateWriter),
     SandboxExportSnapshot => ("/space.sandbox.manager.v1.SandboxManager/ExportSnapshot", ReadOnly),
     SandboxImportSnapshot => ("/space.sandbox.manager.v1.SandboxManager/ImportSnapshot", StateWriter),

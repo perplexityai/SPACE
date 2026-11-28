@@ -712,65 +712,6 @@ impl SandboxManagerService {
         .await
     }
 
-    pub(super) async fn wait(
-        &self,
-        request: Request<WaitRequest>,
-    ) -> Result<Response<WaitResponse>, Status> {
-        self.authorize_peer(&request, "Wait", ALLOW_SANDBOX_OPERATOR)?;
-        let req = request.get_ref();
-        let sandbox = self.lookup_sandbox(&req.sandbox_id)?;
-        let id = sandbox.id.clone();
-        if req.timeout_secs == Some(0) {
-            return Err(Status::invalid_argument(
-                "timeout_secs must be greater than 0 when set",
-            ));
-        }
-        let timeout = req
-            .timeout_secs
-            .map(|secs| std::time::Duration::from_secs(secs as u64));
-
-        let start = tokio::time::Instant::now();
-
-        loop {
-            // Check current state from DB
-            let state = {
-                let db = self.db_conn()?;
-                crate::db::read::sandbox(&db, &id)
-                    .map_err(|e| Status::internal(format!("db error: {e}")))?
-                    .map(|row| (row.state, row.cleanup_completion))
-            };
-
-            if let Some((state, completion)) = state {
-                if state.completes_wait() {
-                    return Ok(Response::new(WaitResponse {
-                        sandbox_id: id,
-                        lifecycle: Some(
-                            crate::proto::SandboxLifecycleState::from(state.lifecycle()) as i32,
-                        ),
-                        cleanup: super::grpc_state_snapshot::cleanup_observation(
-                            super::grpc_state_snapshot::cleanup_owner(state),
-                            completion,
-                        ),
-                    }));
-                }
-
-                // Check timeout
-                if let Some(timeout) = timeout
-                    && start.elapsed() >= timeout
-                {
-                    return Err(Status::deadline_exceeded(format!(
-                        "sandbox {id} did not reach terminal state within {}s (current: {state})",
-                        timeout.as_secs(),
-                    )));
-                }
-            } else {
-                return Err(Status::not_found(format!("sandbox {id} no longer exists")));
-            }
-
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
-    }
-
     pub(super) async fn clone_from_donor(
         &self,
         request: Request<CloneFromDonorRequest>,

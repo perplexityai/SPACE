@@ -330,10 +330,6 @@ service SandboxManager {
   // Internal: find a paused pool sandbox, reassign to user, resume it.
   rpc AdoptPoolSandbox(AdoptPoolSandboxRequest) returns (AdoptPoolSandboxResponse);
 
-  // Wait for stopped, failed, suspended, quarantined, or a failed cleanup, or time out.
-  // Quarantine completes the wait without implying that runtime or files were removed.
-  rpc Wait(WaitRequest) returns (WaitResponse);
-
   // Clone a paused donor sandbox to create a new sandbox (for pool cloning).
   rpc CloneFromDonor(CloneFromDonorRequest) returns (CloneFromDonorResponse);
 
@@ -2024,20 +2020,6 @@ message AdoptPoolSandboxResponse {
   string sandbox_id = 1;
   // Authoritative identity installed while claiming the donor.
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 2;
-}
-
-message WaitRequest {
-  string sandbox_id = 1;
-  optional uint32 timeout_secs = 2;
-}
-message WaitResponse {
-  string sandbox_id = 1;
-  optional SandboxLifecycleState lifecycle = 3;
-  // The row's recorded cleanup, from the same read as `lifecycle`, as on
-  // SandboxInfo. Absent when none is recorded, or from a node that doesn't
-  // publish it. Wait answers only once the wait completes, so a cleanup it
-  // reports as owning the row has FAILED, never REQUIRED.
-  optional SandboxCleanup cleanup = 4;
 }
 
 message CloneFromDonorRequest {
