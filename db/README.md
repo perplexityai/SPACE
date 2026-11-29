@@ -703,6 +703,12 @@ inside the multiline `CREDENTIAL_TABLES` declaration in
 `crates/l30_storage/db/migrate/src/bootstrap_roles.rs`; formatting-only changes and
 changes outside that list remain blocked. Removing an entry also requires a
 matching standalone `DROP TABLE` statement in a changed Postgres up migration.
+Before that PR, a code PR adds the table to `RETIRED_CREDENTIAL_TABLES` in the
+same file. Every bootstrap run then fences it while it exists, without
+requiring it to exist: the provisioning Job's first bootstrap runs before the
+drop applies, and a rollback's down migration re-creates it. No bootstrap runs
+right after a down, so that down migration revokes the default-privilege
+grants `space_user` and `space_ro` get on the re-created table itself.
 
 The same PR may also change entries inside `RO_COLUMN_DENYLIST`, because the
 bootstrap-role test requires every hash/bearer column to be fenced from

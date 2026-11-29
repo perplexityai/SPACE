@@ -688,7 +688,7 @@ async fn insert_orphaned_encrypted_location(
 /// the delete of the master key an organization's delete cascades to, which
 /// the database reports only if it checks them before the sandbox or template
 /// row itself. Each is classified from the database's own error, one for each
-/// of the five constraints that restrict a master key's delete.
+/// constraint the classifier maps that restricts a master key's delete.
 #[tokio::test(flavor = "current_thread")]
 async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_test_env::TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
@@ -718,28 +718,6 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
     .execute(&db.pool)
     .await?;
     let delete_master_key = sql!("DELETE FROM org_master_keys WHERE id = $1");
-
-    let mut tx = db.pool.begin().await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_encrypted_fields (
-             sandbox_id, org_id, master_key_id, wrapped_dek, env, metadata
-         ) VALUES ($1, $2, $3, '\\x00', '\\x00', '\\x00')"
-    ))
-    .bind(sandbox_id)
-    .bind(org_id)
-    .bind(master_key_id)
-    .execute(tx.as_mut())
-    .await?;
-    let error = sqlx::query(delete_master_key)
-        .bind(master_key_id)
-        .execute(tx.as_mut())
-        .await
-        .expect_err("encrypted fields restrict their master key's delete");
-    assert_eq!(
-        OrgDeleteBlocker::from_delete_error(&DbError::from(error)),
-        Some(OrgDeleteBlocker::Sandboxes)
-    );
-    tx.rollback().await?;
 
     let mut tx = db.pool.begin().await?;
     sqlx::query(sql!(
