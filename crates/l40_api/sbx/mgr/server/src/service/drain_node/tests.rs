@@ -1272,7 +1272,10 @@ fn a_sandboxs_admitted_suspend_or_publication_starts_before_its_other_uploads() 
         local_only: LocalOnlyArtifacts::from([named("p", NAMED_ARTIFACT), named("d", NAMED_TOO)]),
         failures: BTreeMap::from([(
             ("p".to_owned(), DrainAction::Upload),
-            failed("the control plane refused it"),
+            DrainFailure {
+                artifact: Some(NAMED_ARTIFACT.to_owned()),
+                ..failed("the control plane refused it")
+            },
         )]),
         running: running(&[("r", DrainAction::Suspend)]),
         ..PlanInputs::default()
@@ -1299,6 +1302,19 @@ fn a_sandboxs_admitted_suspend_or_publication_starts_before_its_other_uploads() 
             ("p", "upload"),
             ("r", "suspend"),
         ])
+    );
+    // The recorded failure is the named upload's own, so its wait names it.
+    let named_upload = roomy
+        .pending
+        .iter()
+        .find(|wait| wait.sandbox_id == "p" && wait.wait.label() == "upload")
+        .expect("p's named upload waits");
+    assert!(
+        named_upload
+            .reason()
+            .ends_with("the last upload failed: the control plane refused it"),
+        "{}",
+        named_upload.reason()
     );
 
     let full = plan(&rows, &inputs(1));

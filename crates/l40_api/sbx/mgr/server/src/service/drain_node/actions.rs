@@ -191,21 +191,26 @@ impl DrainActions {
 
     /// End `sandbox_id`'s running action, started under `generation`, keeping
     /// `failure` as its last one, with the artifact an upload uploaded, if it
-    /// failed and the failures are still that generation's.
+    /// failed and the failures are still that generation's. The failure is
+    /// recorded before the action leaves `running`: a pass reads `running`
+    /// before `failures`, so the next pass under that generation that no
+    /// longer sees the action running sees its failure.
     pub(super) fn finish(&self, generation: u64, sandbox_id: &str, failure: Option<String>) {
-        let action = lock(&self.running).remove(sandbox_id);
-        if let (Some(reason), Some(action)) = (failure, action) {
-            let mut failures = lock(&self.failures);
-            if failures.0 == Some(generation) {
-                failures.1.insert(
-                    (sandbox_id.to_owned(), action.kind()),
-                    DrainFailure {
-                        reason,
-                        artifact: action.artifact().map(str::to_owned),
-                    },
-                );
+        if let Some(reason) = failure {
+            let target = lock(&self.running)
+                .get(sandbox_id)
+                .map(|action| (action.kind(), action.artifact().map(str::to_owned)));
+            if let Some((kind, artifact)) = target {
+                let mut failures = lock(&self.failures);
+                if failures.0 == Some(generation) {
+                    failures.1.insert(
+                        (sandbox_id.to_owned(), kind),
+                        DrainFailure { reason, artifact },
+                    );
+                }
             }
         }
+        lock(&self.running).remove(sandbox_id);
     }
 
     /// The failures under `generation`; another generation's are forgotten first.

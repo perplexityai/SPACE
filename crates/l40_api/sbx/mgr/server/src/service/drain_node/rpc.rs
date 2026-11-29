@@ -335,6 +335,9 @@ impl SandboxManagerService {
         } = self.read_plan_reads()?.with_work(work);
         inputs.hold_running = !(sealed && self.drain_actions.evacuating(generation));
         if sealed {
+            // Read after the work's running actions: `DrainActions::finish`
+            // records a failure before its action leaves `running`, and
+            // relies on that order.
             inputs.failures = self.drain_actions.failures(generation);
         }
         let mut plan = plan(&rows, &inputs);
