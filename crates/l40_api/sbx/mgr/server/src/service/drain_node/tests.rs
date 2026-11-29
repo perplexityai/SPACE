@@ -418,14 +418,20 @@ fn an_unpinned_suspended_sandbox_is_published_before_the_drain_is_done() {
     assert!(publishing.actions.is_empty(), "{publishing:?}");
     assert_eq!(waits(&publishing), expect(&[("a", "publish_snapshot")]));
     let rows = [unpinned.clone()];
-    let inputs = PlanInputs {
-        running: running(&[("a", DrainAction::PublishSnapshot)]),
-        ..PlanInputs::default()
-    };
-    assert!(
-        inputs.stage(&rows[0]).holds_slot(),
-        "a publication takes a slot"
+    // A running publication takes the one slot: a VM waits for it.
+    let behind_publication = plan(
+        &[row("b", SandboxState::Started), unpinned.clone()],
+        &PlanInputs {
+            window: 1,
+            running: running(&[("a", DrainAction::PublishSnapshot)]),
+            ..PlanInputs::default()
+        },
     );
+    assert!(
+        behind_publication.actions.is_empty(),
+        "a publication takes a slot: {behind_publication:?}"
+    );
+    assert!(waits(&behind_publication).contains(&("b".into(), "queued".into())));
 
     let queued = plan(
         &[row("b", SandboxState::Started), unpinned.clone()],

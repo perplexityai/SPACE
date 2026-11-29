@@ -70,7 +70,10 @@
 //! another of its artifacts, which takes no slot. An upload whose job is
 //! still queued or running is left to it. The call reads the drain's own
 //! work first, then the cache disk, then the rows, so work that ends
-//! between those reads is counted twice, never not at all.
+//! between those reads is never missed: the cache disk may count a
+//! suspend's snapshot twice, by its reservation and on the disk, while a
+//! sandbox holds one window slot whether the pass finds its action running
+//! or the pin upload it left.
 //! [`planner::DrainPlan`] is the pass's decision. Beside it, the report blocks unless every scan that can reveal
 //! a resident or an artifact succeeded and the seal held, under the call's
 //! generation, from before the walk to its end, and lists the activations

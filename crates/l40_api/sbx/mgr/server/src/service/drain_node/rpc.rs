@@ -200,9 +200,10 @@ impl SandboxManagerService {
 
     /// The drain's own work in flight, with what each action reserves, then
     /// the cache disk's headroom, in that order and before the pass reads
-    /// the rows: work that ends between the reads is counted twice, by its
-    /// action and by the snapshot it left on the disk or the upload it left
-    /// in the rows, and never not at all. The only builder of a
+    /// the rows: work that ends between the reads is never missed. The disk
+    /// may count it twice, by the action's reservation and by the snapshot
+    /// it left on the disk; the window counts its sandbox once, by the
+    /// action or by the upload it left in the rows. The only builder of a
     /// [`DrainWork`] outside tests, so no pass plans without it.
     pub(super) async fn read_drain_work(&self) -> DrainWork {
         let running = self.drain_actions.running();
