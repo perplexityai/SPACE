@@ -100,9 +100,10 @@ async fn fixture(pool: &PgPool) -> TestResult<[NodeId; 3]> {
     ))
     .execute(pool)
     .await?;
-    // Without statistics the planner takes these tables for empty and plans
-    // the legacy oracle as nested loops over every sandbox and snapshot, many
-    // times slower. The tests compare rows, which do not depend on the plan.
+    // Without statistics the planner guesses these tables' sizes from their
+    // page counts with default selectivities, and plans the legacy oracle as
+    // nested loops over every sandbox and snapshot, many times slower. The
+    // tests compare rows, which do not depend on the plan.
     sqlx::query(sql!(
         "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
     ))
@@ -128,10 +129,10 @@ async fn single(
 /// The legacy batched rows for every ranking and residency combination,
 /// sorted by node.
 ///
-/// This is the differential tests' oracle and by far their most expensive
-/// statement. A statement's rows do not depend on the plan Postgres picks for
-/// it, so the oracle runs once per combination, under the session's default
-/// plan mode, rather than once per mode. What the tests vary by plan mode is
+/// This is the differential tests' oracle. A statement's rows do not depend
+/// on the plan Postgres picks for it, so the oracle runs once per
+/// combination, under the session's default plan mode, rather than once per
+/// mode. What the tests vary by plan mode is
 /// the statement under test, which still runs, and is compared, under every
 /// mode.
 async fn legacy_oracle(
@@ -257,7 +258,7 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
     let [node, _, _] = nodes;
     // Keep a sizable unrelated catalog to make an accidental global hash build
     // observable in actual rows, without a wall-clock assertion in CI. Its
-    // inserts skip their foreign-key checks, most of their cost: each row
+    // inserts skip their foreign-key checks, about half their cost: each row
     // references a row that exists, and none of the three tables has an insert
     // trigger that `replica` would also skip.
     let mut bulk = pool.begin().await?;
