@@ -359,6 +359,35 @@ def primary_failure(outcomes: Sequence[object]) -> BaseException | None:
     )
 
 
+@contextmanager
+def failure_path(path: str) -> Iterator[None]:
+    """Name `path` in the message of any failure its body raises.
+
+    For a scenario that covers several paths, so that its verdict, which is
+    the failure's message, says which one failed. The failure keeps its type,
+    and so its verdict class, and its traceback. One whose message cannot
+    carry the name is raised as an infrastructure error naming it, which is
+    how the runner classifies an unrecognised exception anyway. An interrupt
+    (`BaseException`) passes through unchanged.
+    """
+
+    try:
+        yield
+    except Exception as error:
+        prefix = f"{path}: "
+        if str(error).startswith(prefix):
+            raise
+        original = error.args
+        if error.args and isinstance(error.args[0], str):
+            error.args = (prefix + error.args[0], *error.args[1:])
+        elif not error.args:
+            error.args = (prefix + type(error).__name__,)
+        if str(error).startswith(prefix):
+            raise
+        error.args = original
+        raise RuntimeError(f"{prefix}{type(error).__name__}: {error}") from error
+
+
 def _merge_evidence(
     parent: dict[str, object],
     evidence: Sequence[dict[str, object]],

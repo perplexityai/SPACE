@@ -3182,6 +3182,30 @@ class KindEcw(Ecw, KindAdmin):
         fixture._cold_eviction_control = self._cold_eviction_control
         return fixture
 
+    def create_codec_sandbox(self, *, template: str | None = None) -> KindEcw:
+        """Bind the suspend codec's assertions to another run-owned sandbox.
+
+        For a scenario that drives two codec failures side by side, each on a
+        sandbox of its own, created from `template` when given, else the
+        scenario's. The child receives only its template selector and the
+        cross-node restore and suspend codec controls, with assertion objects
+        of its own; it is not a general clone of the parent's privileged
+        fixture. Cordon through one fixture only: each holds the exclusive
+        worker cordon mutation while it cordons. Collection creation arms
+        cleanup before the request.
+        """
+
+        fixture = KindEcw(
+            self._context,
+            self.sandboxes.create(template=template),
+            self._sandboxes,
+            _sandbox_timeout=self._sandbox_timeout,
+        )
+        fixture._template_selector = template or self._template_selector
+        fixture._cross_node_control = self._cross_node_control
+        fixture._suspend_codec_control = self._suspend_codec_control
+        return fixture
+
     @property
     def template_cache(self) -> TemplateCacheAssertions:
         """Privileged assertions about template-manager's on-node LRU eviction."""

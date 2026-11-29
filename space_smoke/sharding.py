@@ -28,6 +28,12 @@ from space_smoke.registry import Scenario, ScenarioRegistry
 # The warm-pool policy's follow of a new release uses the median of three
 # local Kind runs on a 32-CPU host with OTel telemetry (2026-11-28), to be
 # replaced by the CI median once CI has run it.
+# Each scenario merged from several (the native idle-suspend wakes, the
+# btrfs-send restore failures, the inline recovery pair and the encrypted
+# forks) uses the sum of its sources' medians less the time the merge saves,
+# and the orphaned-restore-pod GC its median less its dropped phase, each
+# saving the planned estimate; replace them with CI medians once CI has run
+# them.
 _DURATION_SECONDS = {
     "ecw": {
         "ecw.access_idle_reconnect_preserves_workspace": 21,
@@ -62,9 +68,8 @@ _DURATION_SECONDS = {
         "ecw.warm_pool_environment": 14,
         "ecw.warm_pool_shaped_claim": 14,
         "ecw.watcher_identity": 4,
-        "local.btrfs_send_restore_fails_closed_without_parent_source": 55,
+        "local.btrfs_send_restore_failures_fail_closed": 60,
         "local.btrfs_send_restore_pulls_parent_template": 42,
-        "local.btrfs_send_restore_rejects_corrupted_stream": 55,
         "local.concurrent_restore_converges_to_one_execution": 58,
         # Three local Kind runs each, with Playwright's Chromium on the host,
         # until CI runs them: CI withholds them unless a console path changes.
@@ -79,8 +84,7 @@ _DURATION_SECONDS = {
         "local.console_turns_away_non_operators": 15,
         "local.deferred_btrfs_send_capture_restores_cross_node": 11,
         "local.ecw_template_build_from_oci_boots": 35,
-        "local.encrypted_disk_fork": 39,
-        "local.encrypted_live_disk_fork": 34,
+        "local.encrypted_disk_forks": 58,
         "local.encrypted_resuspend_preserves_cow": 33,
         "local.forced_drain_evacuates_sandbox": 18,
         "local.garbage_collectors_reclaim_independent_resources": 138,
@@ -91,7 +95,7 @@ _DURATION_SECONDS = {
         "local.node_ctl_fence_refuses_and_reconciles": 10,
         "local.node_group_boundary_schedules": 34,
         "local.node_selector_extras_render_and_enforce": 63,
-        "local.orphaned_restore_pod_gc_reaps_only_superseded": 118,
+        "local.orphaned_restore_pod_gc_reaps_only_superseded": 84,
         "local.pending_backup_census_reports_blocked_upload": 22,
         "local.private_template_build_isolation": 50,
         "local.rate_limiters_enforce_and_fail_open": 49,
@@ -170,27 +174,22 @@ _DURATION_SECONDS = {
         "native_concurrency.slow_reader": 5,
         "native_contract.command_attach_after_pause": 5,
         "native_contract.command_on_sandbox_not_running": 6,
+        "native_contract.access_wakes_idle_suspended_sandboxes": 50,
         "native_contract.command_validation": 3,
-        "native_contract.command_wakes_idle_suspended_sandbox": 25,
         "native_contract.completed_delete_replay": 3,
         "native_contract.file_idempotency_across_origins": 3,
         "native_contract.file_idempotency_conflict": 4,
-        "native_contract.file_op_wakes_idle_suspended_sandbox": 26,
         "native_contract.file_operations_match_on_the_data_plane": 4,
         # Local Kind runs (about 9 s); replace with the Main CI median once
         # one exists.
         "native_contract.file_upload_admission_429": 10,
         "native_contract.file_write_size_boundary_on_the_data_plane": 5,
         "native_contract.permanent_command_error": 4,
-        "native_contract.process_session_wakes_idle_suspended_sandbox": 25,
-        "native_contract.session_reattach_wakes_idle_suspended_sandbox": 46,
-        "native_contract.session_reconnect_after_idle_suspend": 28,
         "native_contract.tenant_isolation": 4,
         "native_contract.token_scope": 3,
         "native_recovery.attached_stream_drains_through_data_plane_restart": 17,
         "native_recovery.command_survives_data_plane_restart": 16,
-        "native_recovery.inline_load_survives_leader_failover": 62,
-        "native_recovery.inline_wake_survives_api_pod_kill": 98,
+        "native_recovery.inline_work_survives_api_pod_kill_and_leader_failover": 134,
         "native_recovery.slow_operation_does_not_block_later_work": 21,
     },
 }
