@@ -7248,6 +7248,7 @@ dependencies = [
  "pplx-space-node-ctl-client",
  "pplx-space-node-disk-admission",
  "pplx-space-node-mgr-client",
+ "pplx-space-node-mgr-metrics",
  "pplx-space-node-mgr-store",
  "pplx-space-node-runtime-core",
  "pplx-space-observability",
@@ -7317,6 +7318,15 @@ dependencies = [
  "prost",
  "thiserror 2.0.20",
  "tonic",
+]
+
+[[package]]
+name = "pplx-space-node-mgr-metrics"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-execution-spec",
+ "pplx-space-metrics-emit",
+ "pplx-space-node-runtime-core",
 ]
 
 [[package]]

@@ -14,7 +14,7 @@ metric_vocabulary!(
 );
 
 #[cfg(target_os = "linux")]
-pub(crate) fn cgroup_oom_events(cgroup: OomCgroup, kills: u64, group_kills: u64) {
+pub fn cgroup_oom_events(cgroup: OomCgroup, kills: u64, group_kills: u64) {
     let tags = [tag("cgroup", cgroup)];
     if kills > 0 {
         counter("node_memory.cgroup.oom_kills", kills, &tags);

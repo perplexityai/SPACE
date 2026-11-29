@@ -4162,8 +4162,8 @@ class SuspendCodecAssertions:
     def stream_rejections(self, node_name: str) -> dict[str, float]:
         """node-manager's cumulative rejected send streams on `node_name`, by reason.
 
-        `node_mgr.btrfs_send.stream_rejected` (`crates/l40_api/node/mgr/server/
-        src/metrics/node_manager.rs`), read from the bench's Prometheus. A series appears
+        `node_mgr.btrfs_send.stream_rejected` (`crates/l40_api/node/mgr/metrics/
+        src/node_manager.rs`), read from the bench's Prometheus. A series appears
         with its first rejection, so a reason absent here has counted none.
         """
 
