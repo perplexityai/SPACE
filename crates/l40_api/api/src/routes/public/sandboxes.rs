@@ -1193,10 +1193,8 @@ async fn fetch_public_sandbox(
     pool: &PgPool,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
-) -> Result<Option<PublicSandboxRow>, sqlx::Error> {
-    sandbox_listing::public::by_id(pool, SandboxId::from(sandbox_id), org_id)
-        .await
-        .map_err(sqlx::Error::from)
+) -> Result<Option<PublicSandboxRow>, pplx_space_postgres_pool::DbError> {
+    sandbox_listing::public::by_id(pool, SandboxId::from(sandbox_id), org_id).await
 }
 
 async fn fetch_sandboxes_page(
@@ -1206,7 +1204,7 @@ async fn fetch_sandboxes_page(
     cursor: Option<(OffsetDateTime, SandboxId)>,
     limit: u16,
     max_bytes: i64,
-) -> Result<Vec<PublicSandboxRow>, sqlx::Error> {
+) -> Result<Vec<PublicSandboxRow>, pplx_space_postgres_pool::DbError> {
     sandbox_listing::public::page(
         pool,
         org_id,
@@ -1219,7 +1217,6 @@ async fn fetch_sandboxes_page(
         },
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 async fn sandbox_operation_response(

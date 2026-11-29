@@ -1,5 +1,6 @@
 use pplx_space_sandbox_model::SandboxId;
 
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_store::debug_reads::{self, SnapshotInventoryRow};
 use sqlx::PgPool;
 
@@ -11,7 +12,7 @@ use crate::routes::debug::{
 pub(in crate::routes::debug) async fn fetch(
     pool: &PgPool,
     sandbox_id: SandboxId,
-) -> Result<SnapshotsSection, sqlx::Error> {
+) -> Result<SnapshotsSection, DbError> {
     let mut tx = begin_read_only(pool).await?;
     let mut snapshots: Vec<Snapshot> =
         pplx_space_snapshot_store::listing::stored_for_sandbox(&mut *tx, sandbox_id)

@@ -1,3 +1,4 @@
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxId;
 
 use axum::{
@@ -39,7 +40,7 @@ fn api_error(status: StatusCode, error: &'static str) -> Response {
 /// scope is always [`ContentionScope::ReadOnly`]: every contention SQLSTATE
 /// answers a retryable 503, and none of them takes the write-specific 409,
 /// which would report a read as the caller's write losing a race.
-fn contention_response(error: &sqlx::Error) -> Option<Response> {
+fn contention_response(error: &DbError) -> Option<Response> {
     let (status, message) = support::contention_disposition(ContentionScope::ReadOnly, error)?;
     Some((status, Json(serde_json::json!({ "error": message }))).into_response())
 }
@@ -58,10 +59,14 @@ async fn require_managing_org_admin(state: &AppState, actor: &User) -> Result<()
         // Classified here or the handler's own 503 is unreachable: this
         // preflight `SELECT` on `clusters` runs before every debug request and
         // blocks behind DDL exactly like any other read.
-        Err(error) => Err(Box::new(contention_response(&error).unwrap_or_else(|| {
-            tracing::error!(%error, actor_id = %actor.id, "failed to authorize sandbox debug read");
-            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
-        }))),
+        Err(error) => {
+            // `is_managing_org_admin` still returns the driver's error.
+            let error = DbError::from(error);
+            Err(Box::new(contention_response(&error).unwrap_or_else(|| {
+                tracing::error!(%error, actor_id = %actor.id, "failed to authorize sandbox debug read");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+            })))
+        }
     }
 }
 
@@ -93,7 +98,7 @@ pub async fn get_sandbox_debug(
 async fn fetch_postgres_debug_sections(
     state: &AppState,
     sandbox_id: SandboxId,
-) -> Result<Option<SandboxDebugResponse>, sqlx::Error> {
+) -> Result<Option<SandboxDebugResponse>, DbError> {
     let Some(sandbox) = sources::lifecycle::fetch(&state.pool, sandbox_id).await? else {
         return Ok(None);
     };

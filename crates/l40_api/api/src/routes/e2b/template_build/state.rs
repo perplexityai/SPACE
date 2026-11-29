@@ -21,6 +21,7 @@ use pplx_space_accounts::OrgId;
 use pplx_space_template_model::TemplateName;
 use std::sync::Arc;
 
+use pplx_space_postgres_pool::DbError;
 use sqlx::PgPool;
 
 pub(super) use crate::template_build_jobs_store::{BuildJob, BuildSpec};
@@ -29,15 +30,9 @@ use crate::template_build_jobs_store::{TemplateBuildJobsStore, TemplateBuildJobs
 #[derive(Debug, thiserror::Error)]
 pub(super) enum RecordBlobError {
     #[error("template build blob storage failed: {0}")]
-    Storage(#[from] sqlx::Error),
+    Storage(#[from] DbError),
     #[error("template build upload conflicts with existing ownership or content")]
     Conflict,
-}
-
-impl From<pplx_space_postgres_pool::DbError> for RecordBlobError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
 }
 
 pub struct TemplateBuildState {
@@ -99,7 +94,7 @@ impl TemplateBuildState {
         org_id: OrgId,
         template_name: &TemplateName,
         files_hash: &str,
-    ) -> Result<Option<String>, sqlx::Error> {
+    ) -> Result<Option<String>, DbError> {
         if !pplx_space_template_store::templates::not_owned_by_another_org(
             &self.pool,
             template_name,
@@ -116,7 +111,6 @@ impl TemplateBuildState {
             org_id,
         )
         .await
-        .map_err(sqlx::Error::from)
     }
 
     pub(super) async fn record_build_spec(

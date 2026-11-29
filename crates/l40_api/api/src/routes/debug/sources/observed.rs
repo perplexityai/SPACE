@@ -1,5 +1,6 @@
 use pplx_space_sandbox_model::SandboxId;
 
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_teardown::observed_states::{self, ObservedStateWithNode};
 use sqlx::PgPool;
 
@@ -8,7 +9,7 @@ use crate::routes::debug::{response::ObservedResources, sources::begin_read_only
 pub(in crate::routes::debug) async fn fetch(
     pool: &PgPool,
     sandbox_id: SandboxId,
-) -> Result<Option<ObservedResources>, sqlx::Error> {
+) -> Result<Option<ObservedResources>, DbError> {
     let mut tx = begin_read_only(pool).await?;
     let observed = observed_states::get_with_node(&mut *tx, sandbox_id).await?;
     tx.commit().await?;

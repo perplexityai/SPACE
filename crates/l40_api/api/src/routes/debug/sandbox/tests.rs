@@ -25,14 +25,18 @@ async fn a_sandbox_debug_read_pins_the_scope_to_read_only()
 -> pplx_space_db_test_fixtures::TestDbResult<()> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
 
-    let lock_wait = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await;
+    let lock_wait = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+    );
     assert_eq!(
         contention_response(&lock_wait).map(|response| response.status()),
         Some(StatusCode::SERVICE_UNAVAILABLE),
         "a lock wait on the debug read is retryable, not internal"
     );
 
-    let deadlock = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "40P01").await;
+    let deadlock = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "40P01").await,
+    );
     assert_eq!(
         contention_response(&deadlock).map(|response| response.status()),
         Some(StatusCode::SERVICE_UNAVAILABLE),
@@ -40,7 +44,9 @@ async fn a_sandbox_debug_read_pins_the_scope_to_read_only()
     );
 
     // Outside the contention set: this one really is a 500.
-    let violation = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await;
+    let violation = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+    );
     assert!(contention_response(&violation).is_none());
 
     // Closed like the sibling `raise_sqlstate` tests: each injection fails a

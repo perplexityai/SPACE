@@ -361,7 +361,10 @@ pub(super) fn fork_store_error_for_test(
 /// Test-only handle on [`fork_sql_error`], which the replay-owner and deadline
 /// reads take.
 #[cfg(test)]
-pub(super) fn fork_sql_error_for_test(context: &'static str, error: &sqlx::Error) -> E2bApiError {
+pub(super) fn fork_sql_error_for_test(
+    context: &'static str,
+    error: &pplx_space_postgres_pool::DbError,
+) -> E2bApiError {
     fork_sql_error(context, error)
 }
 
@@ -374,14 +377,14 @@ pub(super) fn fork_admission_error_for_test(
     fork_admission_error(context, error)
 }
 
-/// [`fork_internal_error`] for a bare `sqlx` error on the fork path.
+/// [`fork_internal_error`] for a bare database error on the fork path.
 ///
 /// The statements here take no lock of their own, which is why they were left
 /// on the 500 — nothing in the SQL says they can block. They still can: a plain
 /// `SELECT` waits on `ACCESS EXCLUSIVE` from DDL on the table it reads, and
 /// under the role-level bound that wait aborts with `55P03`.
-fn fork_sql_error(context: &'static str, error: &sqlx::Error) -> E2bApiError {
-    if pplx_space_postgres_pool::contention::is_lock_contention(error) {
+fn fork_sql_error(context: &'static str, error: &pplx_space_postgres_pool::DbError) -> E2bApiError {
+    if error.is_lock_contention() {
         tracing::warn!(context, error = %error, "fork statement lost a lock race; retryable");
         return E2bApiError::lock_contention();
     }
@@ -392,7 +395,7 @@ fn fork_sql_error(context: &'static str, error: &sqlx::Error) -> E2bApiError {
 /// error directly.
 fn fork_store_error(context: &'static str, error: PublicOperationStoreError) -> E2bApiError {
     if let PublicOperationStoreError::Sql(sql) = &error
-        && pplx_space_postgres_pool::contention::is_lock_contention(sql)
+        && crate::controllers::DbErrorLike::is_lock_contention(sql)
     {
         tracing::warn!(context, error = %error, "fork admission lost a lock race; retryable");
         return E2bApiError::lock_contention();
@@ -625,7 +628,7 @@ async fn resolve_fork_replay_org_id(
         owner.org_id.as_str(),
     )
     .await
-    .map_err(|error| fork_sql_error("resolve fork replay owner", &sqlx::Error::from(error)))
+    .map_err(|error| fork_sql_error("resolve fork replay owner", &error))
 }
 
 async fn persisted_fork_wait_timeout(
