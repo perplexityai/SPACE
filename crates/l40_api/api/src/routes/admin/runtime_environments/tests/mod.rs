@@ -488,7 +488,11 @@ async fn a_failed_read_is_retryable_only_when_it_lost_a_race() -> TestResult {
         ("23505", StatusCode::INTERNAL_SERVER_ERROR),
     ] {
         let error = raise_sqlstate(&db.pool, sqlstate).await;
-        assert_eq!(read_db_error(error).status(), expected, "{sqlstate}");
+        assert_eq!(
+            read_db_error(DbError::from(error)).status(),
+            expected,
+            "{sqlstate}"
+        );
     }
     // Each `raise_sqlstate` fails a statement on the connection it borrows;
     // close the pool so nextest doesn't report them as leaked.

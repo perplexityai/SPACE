@@ -8,6 +8,7 @@ use pplx_space_accounts::{ApiKeyId, OrgId, UserId};
 use pplx_space_accounts_store::{
     ApiKeyRevocation, ApiKeyRow, CreateApiKey, api_keys, organizations, users,
 };
+use pplx_space_postgres_pool::DbError;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -106,7 +107,7 @@ pub(super) async fn list_api_keys(
             return api_error(StatusCode::NOT_FOUND, "Organization not found").into_response();
         }
         Ok(true) => {}
-        Err(error) => return read_error(sqlx::Error::from(error)),
+        Err(error) => return read_error(error),
     }
     match api_keys::list_organization_api_keys(&state.pool, org_id, query.include_revoked).await {
         Ok(keys) => Json(
@@ -115,7 +116,7 @@ pub(super) async fn list_api_keys(
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Err(error) => read_error(sqlx::Error::from(error)),
+        Err(error) => read_error(error),
     }
 }
 
@@ -144,7 +145,7 @@ pub(super) async fn create_api_key(
         Ok(false) => {
             return api_error(StatusCode::NOT_FOUND, "Organization not found").into_response();
         }
-        Err(error) => return read_error(sqlx::Error::from(error)),
+        Err(error) => return read_error(error),
     }
     let org_target = Extension(AdminAuditTarget::api_key(org_id, None, None));
     let name = match api_key_name(&request.name) {
@@ -191,7 +192,7 @@ pub(super) async fn create_api_key(
             .into_response(),
         Err(error) => (
             Extension(AdminAuditTarget::api_key(org_id, None, Some(user_id))),
-            create_error(sqlx::Error::from(error)),
+            create_error(error),
         )
             .into_response(),
     }
@@ -201,11 +202,8 @@ pub(super) async fn create_api_key(
 /// [`key_user`] checked it fails the `created_by` foreign key, which the
 /// operator resolves by retrying or choosing another user, so it is a 409, not
 /// an internal error.
-fn create_error(error: sqlx::Error) -> Response {
-    let deleted_user = error
-        .as_database_error()
-        .and_then(|error| error.constraint())
-        == Some(API_KEY_CREATED_BY_FKEY);
+fn create_error(error: DbError) -> Response {
+    let deleted_user = error.constraint() == Some(API_KEY_CREATED_BY_FKEY);
     if deleted_user {
         return api_error(
             StatusCode::CONFLICT,
@@ -222,7 +220,7 @@ const API_KEY_CREATED_BY_FKEY: &str = "api_keys_created_by_fkey";
 enum KeyUserRefusal {
     Required,
     NotInOrganization,
-    Read(sqlx::Error),
+    Read(DbError),
 }
 
 impl KeyUserRefusal {
@@ -255,7 +253,7 @@ async fn key_user(
         Some(user_id) => match users::user_in_organization(&state.pool, org_id, user_id).await {
             Ok(true) => Ok(user_id),
             Ok(false) => Err(KeyUserRefusal::NotInOrganization),
-            Err(error) => Err(KeyUserRefusal::Read(sqlx::Error::from(error))),
+            Err(error) => Err(KeyUserRefusal::Read(error)),
         },
         None => Err(KeyUserRefusal::Required),
     }
@@ -280,7 +278,7 @@ pub(super) async fn delete_api_key(
         Ok(ApiKeyRevocation::NotFound) => {
             api_error(StatusCode::NOT_FOUND, "API key not found").into_response()
         }
-        Err(error) => support::db_error(sqlx::Error::from(error)).into_response(),
+        Err(error) => support::db_error(error).into_response(),
     }
 }
 
@@ -325,7 +323,7 @@ fn generate_api_key() -> String {
     hex::encode(bytes)
 }
 
-fn read_error(error: sqlx::Error) -> Response {
+fn read_error(error: DbError) -> Response {
     if let Some((status, message)) =
         support::contention_disposition(ContentionScope::ReadOnly, &error)
     {

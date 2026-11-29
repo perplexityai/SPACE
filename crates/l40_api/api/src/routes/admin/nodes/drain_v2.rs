@@ -348,7 +348,7 @@ pub(super) async fn v2_start_stopped_refusal(
         match pplx_space_sandbox_store::drain_admission::stopped_among(&state.pool, &pending).await
         {
             Ok(stopped) => stopped,
-            Err(error) => return StoppedCheck::ReadFailed(sqlx::Error::from(error)),
+            Err(error) => return StoppedCheck::ReadFailed(error),
         };
     if stopped.is_empty() {
         return StoppedCheck::Ran;
@@ -386,7 +386,7 @@ pub(super) enum StoppedCheck {
     /// The node holds stopped sandboxes: the 409 to answer.
     Refused(axum::response::Response),
     /// Postgres couldn't say which of the preview's sandboxes are stopped.
-    ReadFailed(sqlx::Error),
+    ReadFailed(DbError),
 }
 
 /// Whether a v2 drain's start under the lock must be retried, since the

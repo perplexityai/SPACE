@@ -18,7 +18,7 @@ use pplx_space_node_api_client::proto::{
 use pplx_space_node_api_client::{BuilderApiClient, NodeApiClient, WorkerApiClient};
 use pplx_space_node_model::{NodeManagedBy, NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry as direct_registry;
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
 use pplx_space_state_reconciliation::{FACET_NETWORK_POLICY, ReconcileFacet, ReconcileReason};
 use pplx_space_template_mgr_client::proto::{
     DeleteTemplateBuildRequest, DeleteTemplateRequest, TemplateRef,
@@ -156,36 +156,34 @@ fn api_error(
 /// constraint names the field the operator got wrong — so they stay ahead of
 /// it. Everything else, contention included, is the same question the rest of
 /// `/admin/v1` answers, and answering it twice is how the two answers diverge.
-pub(super) fn db_error(err: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
-    if let Some(db) = err.as_database_error() {
-        if db.is_unique_violation() {
-            return api_error(StatusCode::CONFLICT, "Node already exists");
-        }
-        if db.code().as_deref() == Some("23514") {
-            return match db.constraint() {
-                Some("nodes_role_check") => api_error(
-                    StatusCode::BAD_REQUEST,
-                    "role must be one of: worker, builder, cluster",
-                ),
-                Some("node_direct_metadata_is_object") => {
-                    api_error(StatusCode::BAD_REQUEST, "metadata must be an object")
-                }
-                _ => {
-                    tracing::warn!(
-                        error = %err,
-                        constraint = db.constraint().unwrap_or("unknown"),
-                        "admin node maintenance check constraint failed"
-                    );
-                    api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
-                }
-            };
-        }
-        if db.code().as_deref() == Some("22P02") {
-            return api_error(
+pub(super) fn db_error(err: DbError) -> (StatusCode, Json<serde_json::Value>) {
+    if err.kind() == DbErrorKind::UniqueViolation {
+        return api_error(StatusCode::CONFLICT, "Node already exists");
+    }
+    if err.kind() == DbErrorKind::CheckViolation {
+        return match err.constraint() {
+            Some("nodes_role_check") => api_error(
                 StatusCode::BAD_REQUEST,
-                "address must be a valid IP address",
-            );
-        }
+                "role must be one of: worker, builder, cluster",
+            ),
+            Some("node_direct_metadata_is_object") => {
+                api_error(StatusCode::BAD_REQUEST, "metadata must be an object")
+            }
+            _ => {
+                tracing::warn!(
+                    error = %err,
+                    constraint = err.constraint().unwrap_or("unknown"),
+                    "admin node maintenance check constraint failed"
+                );
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+            }
+        };
+    }
+    if err.sqlstate() == Some("22P02") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "address must be a valid IP address",
+        );
     }
     crate::routes::admin::support::db_error(err)
 }
@@ -271,7 +269,7 @@ fn inventory_entry_to_row(
     })
 }
 
-async fn fetch_node(pool: &sqlx::PgPool, id: NodeId) -> Result<Option<NodeRow>, sqlx::Error> {
+async fn fetch_node(pool: &sqlx::PgPool, id: NodeId) -> Result<Option<NodeRow>, DbError> {
     Ok(direct_registry::registry_node(pool, id)
         .await?
         .map(NodeRow::from))
@@ -281,7 +279,7 @@ async fn fetch_nodes(
     pool: &sqlx::PgPool,
     role: Option<NodeRole>,
     include_deleted: bool,
-) -> Result<Vec<NodeRow>, sqlx::Error> {
+) -> Result<Vec<NodeRow>, DbError> {
     Ok(direct_registry::registry_nodes(pool, role, include_deleted)
         .await?
         .into_iter()
@@ -399,7 +397,7 @@ pub async fn create_node(
             return (StatusCode::CREATED, Json(node_response(row))).into_response();
         }
         Ok(None) => {}
-        Err(err) => return db_error(err.into()).into_response(),
+        Err(err) => return db_error(err).into_response(),
     }
 
     let result = pplx_space_direct_coordinator::create_node(&db, &registration)
@@ -411,7 +409,7 @@ pub async fn create_node(
             enqueue_default_node_publish(&state.pool, &row, ReconcileReason::NodeRegistered).await;
             (StatusCode::CREATED, Json(node_response(row))).into_response()
         }
-        Err(err) => db_error(err.into()).into_response(),
+        Err(err) => db_error(err).into_response(),
     }
 }
 
@@ -501,7 +499,7 @@ pub async fn update_node(
             Json(node_response(row)).into_response()
         }
         Ok(None) => api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
-        Err(err) => db_error(err.into()).into_response(),
+        Err(err) => db_error(err).into_response(),
     }
 }
 
@@ -527,7 +525,7 @@ pub async fn delete_node(
     match result {
         Ok(count) if count > 0 => StatusCode::NO_CONTENT.into_response(),
         Ok(_) => api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
-        Err(err) => db_error(sqlx::Error::from(err)).into_response(),
+        Err(err) => db_error(err).into_response(),
     }
 }
 

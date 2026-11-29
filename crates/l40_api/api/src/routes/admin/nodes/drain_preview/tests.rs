@@ -609,7 +609,7 @@ async fn each_failed_read_answers_as_a_read_and_a_timed_out_one_names_the_read()
             "the node's drain columns",
             far,
             |step: &str| step.to_owned(),
-            std::future::ready(Err(error)),
+            std::future::ready(Err(DbError::from(error))),
         )
         .await
         .expect_err("the read failed");

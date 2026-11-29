@@ -6,6 +6,7 @@ use axum::{
 };
 use pplx_space_cluster_pool::WarmPoolPolicyRecord;
 use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_postgres_pool::DbError;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -176,7 +177,7 @@ fn api_error(
 async fn store_policy(
     pool: &sqlx::PgPool,
     request: &WarmPoolPolicyRequest,
-) -> Result<WarmPoolPolicyRecord, sqlx::Error> {
+) -> Result<WarmPoolPolicyRecord, DbError> {
     pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
         pool,
         &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
@@ -199,7 +200,6 @@ async fn store_policy(
         },
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 fn validate_policy_request(

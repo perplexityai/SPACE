@@ -3,6 +3,7 @@
 //! keeps the deleted ones.
 
 use pplx_space_accounts::OrgId;
+use pplx_space_postgres_pool::DbError;
 use time::OffsetDateTime;
 
 /// What an organization's `templates` rows are, as far as deleting the
@@ -30,7 +31,7 @@ pub(super) enum OrgTemplateRows {
 pub(super) async fn org_template_rows(
     executor: impl pplx_space_postgres_pool::Executor<'_>,
     org_id: OrgId,
-) -> Result<OrgTemplateRows, sqlx::Error> {
+) -> Result<OrgTemplateRows, DbError> {
     let pplx_space_template_store::templates::OrgTemplates {
         any_live: live,
         any_held: held,

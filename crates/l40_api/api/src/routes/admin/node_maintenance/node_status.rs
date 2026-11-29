@@ -150,19 +150,17 @@ pub(super) async fn fetch_inventory_node(
 pub(super) async fn fetch_node_status_map(
     pool: &sqlx::PgPool,
     node_ids: &[NodeId],
-) -> Result<Vec<NodeStatusRow>, sqlx::Error> {
+) -> Result<Vec<NodeStatusRow>, DbError> {
     if node_ids.is_empty() {
         return Ok(Vec::new());
     }
-    pplx_space_node_status_store::status_summaries(pool, node_ids)
-        .await
-        .map_err(sqlx::Error::from)
+    pplx_space_node_status_store::status_summaries(pool, node_ids).await
 }
 
 pub(super) async fn node_status_refresh_needed(
     pool: &sqlx::PgPool,
     nodes: &[NodeRow],
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     let node_ids = nodes
         .iter()
         .filter(|node| node_supports_state_reconciliation(node.role))
@@ -483,6 +481,6 @@ pub async fn reconcile_node_network_policy(
     .await
     {
         Ok(_) => Json(ReconcileNodeNetworkPolicyResponse { queued: true }).into_response(),
-        Err(err) => db_error(err).into_response(),
+        Err(err) => db_error(DbError::from(err)).into_response(),
     }
 }

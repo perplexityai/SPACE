@@ -58,7 +58,7 @@ pub(super) enum IdentityAdminError {
         message: &'static str,
     },
     #[error("internal server error")]
-    Internal(#[source] sqlx::Error),
+    Internal(#[source] DbError),
     #[error("internal server error")]
     Password(#[from] bcrypt::BcryptError),
     /// A statement lost a race for a lock. `status` and `message` come from
@@ -79,8 +79,8 @@ pub(super) enum IdentityAdminError {
 
 /// Classify rather than derive `#[from]`: the derive would send every SQLSTATE
 /// to `Internal`, and a lost lock race is not an internal failure.
-impl From<sqlx::Error> for IdentityAdminError {
-    fn from(error: sqlx::Error) -> Self {
+impl From<DbError> for IdentityAdminError {
+    fn from(error: DbError) -> Self {
         // `ReadOnly` even though most of this surface writes. This is a blanket
         // conversion covering both the master-key write (which takes a
         // `SELECT ... FOR UPDATE` on `organizations`) and plain admin reads, so
@@ -94,12 +94,6 @@ impl From<sqlx::Error> for IdentityAdminError {
             Some((status, message)) => Self::Contended { status, message },
             None => Self::Internal(error),
         }
-    }
-}
-
-impl From<pplx_space_postgres_pool::DbError> for IdentityAdminError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
     }
 }
 
@@ -140,10 +134,9 @@ impl IdentityAdminError {
     /// A failed `users` insert or update: a unique violation on
     /// `users_email_key` is [`Self::EmailInUse`], anything else converts as
     /// usual.
-    fn from_user_write(error: sqlx::Error) -> Self {
-        if let sqlx::Error::Database(db) = &error
-            && db.is_unique_violation()
-            && db.constraint() == Some("users_email_key")
+    fn from_user_write(error: DbError) -> Self {
+        if error.kind() == DbErrorKind::UniqueViolation
+            && error.constraint() == Some("users_email_key")
         {
             return Self::EmailInUse;
         }
@@ -516,7 +509,7 @@ pub(super) async fn update_org(
             platform_default_kek_provider(),
         )?;
     }
-    let mut tx = state.pool.begin().await?;
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
     // Branding is validated only where the patch changes it: the console
     // re-sends every branding field on save, and a value stored before
     // validation existed must not block an edit to another field. Locked so
@@ -557,7 +550,7 @@ pub(super) async fn update_org(
     )
     .await?
     .ok_or(IdentityAdminError::NotFound)?;
-    tx.commit().await?;
+    tx.commit().await.map_err(DbError::from)?;
     Ok(Json(org))
 }
 
@@ -672,7 +665,10 @@ pub(super) async fn create_user_for_org(
     Path(org_id): Path<OrgId>,
     Json(request): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<AdminUserResponse>), IdentityAdminError> {
-    if !authz::can_create_user_with_role(&state.pool, &actor, org_id, request.role).await? {
+    if !authz::can_create_user_with_role(&state.pool, &actor, org_id, request.role)
+        .await
+        .map_err(DbError::from)?
+    {
         return Err(IdentityAdminError::Forbidden);
     }
     let user = users::create_user(
@@ -687,7 +683,6 @@ pub(super) async fn create_user_for_org(
         },
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(IdentityAdminError::from_user_write)?;
 
     Ok((StatusCode::CREATED, Json(user.into())))
@@ -710,7 +705,10 @@ pub(super) async fn update_user(
     Json(request): Json<UpdateUserRequest>,
 ) -> Result<Json<AdminUserResponse>, IdentityAdminError> {
     let target = fetch_user(&state, user_id).await?;
-    if !authz::can_update_user_profile(&state.pool, &actor, &target).await? {
+    if !authz::can_update_user_profile(&state.pool, &actor, &target)
+        .await
+        .map_err(DbError::from)?
+    {
         return Err(IdentityAdminError::Forbidden);
     }
     if request.password.is_some() && target.owner_source == SandboxOwnerSource::FederatedIdentity {
@@ -723,7 +721,7 @@ pub(super) async fn update_user(
         Some(password) => Some(hash_password(&password)?),
         None => None,
     };
-    let mut tx = state.pool.begin().await?;
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
     let user = users::update_user_profile(
         tx.as_mut(),
         user_id,
@@ -734,13 +732,12 @@ pub(super) async fn update_user(
         },
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(IdentityAdminError::from_user_write)?
     .ok_or(IdentityAdminError::NotFound)?;
     if password_changed {
         sessions::delete_user_sessions(tx.as_mut(), user_id).await?;
     }
-    tx.commit().await?;
+    tx.commit().await.map_err(DbError::from)?;
     Ok(Json(user.into()))
 }
 
@@ -754,7 +751,10 @@ pub(super) async fn update_user_role(
         return Err(IdentityAdminError::SelfMutation);
     }
     let target = fetch_user(&state, user_id).await?;
-    if !authz::can_update_user_role(&state.pool, &actor, &target, request.role).await? {
+    if !authz::can_update_user_role(&state.pool, &actor, &target, request.role)
+        .await
+        .map_err(DbError::from)?
+    {
         return Err(IdentityAdminError::Forbidden);
     }
     let user = users::set_user_role(&state.pool, user_id, request.role)
@@ -862,7 +862,9 @@ async fn require_managing_org_admin(
 }
 
 async fn is_managing_org_admin(state: &AppState, actor: &User) -> Result<bool, IdentityAdminError> {
-    Ok(authz::is_managing_org_admin(&state.pool, actor).await?)
+    Ok(authz::is_managing_org_admin(&state.pool, actor)
+        .await
+        .map_err(DbError::from)?)
 }
 
 /// Check an organization's branding before it is stored: the console renders

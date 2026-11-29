@@ -1,6 +1,7 @@
 use crate::routes::public::error::database_error;
 use pplx_space_accounts::{ApiKeyId, NodeId, OrgId, UserId};
 use pplx_space_node_model::NodeGroupId;
+use pplx_space_postgres_pool::DbError;
 
 use axum::{
     Json,
@@ -204,7 +205,7 @@ pub(super) async fn list_audit_events(
 pub(super) async fn record_request(
     pool: &PgPool,
     entry: AdminAuditRequestEntry<'_>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     pplx_space_admin_audit_store::insert(
         pool,
         NewAdminAuditEvent {

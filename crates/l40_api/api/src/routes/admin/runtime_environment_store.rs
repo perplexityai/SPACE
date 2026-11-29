@@ -7,6 +7,7 @@
 //! Every read here is observational. Nothing takes a lock, and a count can be
 //! stale by the time the caller acts on it.
 
+use pplx_space_postgres_pool::DbError;
 use sqlx::FromRow;
 
 /// Sandboxes grouped by their environment binding and lifecycle.
@@ -40,7 +41,7 @@ pub(super) struct SandboxPopulationRow {
 /// reads them.
 pub(super) async fn sandbox_population(
     executor: impl pplx_space_postgres_pool::Executor<'_>,
-) -> Result<Vec<SandboxPopulationRow>, sqlx::Error> {
+) -> Result<Vec<SandboxPopulationRow>, DbError> {
     Ok(
         pplx_space_sandbox_store::runtime_population::sandbox_population(executor)
             .await?
@@ -108,7 +109,7 @@ pub(super) struct TemplateReleasePopulationRow {
 pub(super) async fn template_release_population(
     executor: impl pplx_space_postgres_pool::Executor<'_>,
     boots_template_twins: bool,
-) -> Result<Vec<TemplateReleasePopulationRow>, sqlx::Error> {
+) -> Result<Vec<TemplateReleasePopulationRow>, DbError> {
     Ok(
         pplx_space_template_release_store::lookup::release_population(
             executor,

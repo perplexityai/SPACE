@@ -7,6 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
+use pplx_space_postgres_pool::DbError;
 use time::OffsetDateTime;
 
 use crate::models::User;
@@ -235,7 +236,7 @@ pub(in crate::routes) fn store_contention_disposition(
 /// callers, which is its own audit. Until then, a claim that the `/admin`
 /// surface never blames a read for a write holds for the handlers that call
 /// [`contention_disposition`] directly, not for `db_error`'s.
-pub(super) fn db_error(err: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
+pub(super) fn db_error(err: DbError) -> (StatusCode, Json<serde_json::Value>) {
     if let Some((status, message)) = contention_disposition(ContentionScope::Writing, &err) {
         return api_error(status, message);
     }
@@ -246,7 +247,7 @@ pub(super) fn db_error(err: sqlx::Error) -> (StatusCode, Json<serde_json::Value>
 /// The response for a database failure on a statement that wrote nothing,
 /// with a lost lock race classified as [`ContentionScope::ReadOnly`]: unlike
 /// [`db_error`], it never blames a read for a write the caller didn't make.
-pub(super) fn read_db_error(err: sqlx::Error) -> axum::response::Response {
+pub(super) fn read_db_error(err: DbError) -> axum::response::Response {
     if let Some((status, message)) = contention_disposition(ContentionScope::ReadOnly, &err) {
         return api_error(status, message).into_response();
     }
@@ -325,7 +326,10 @@ pub(super) async fn require_managing_org_admin(
     pool: &sqlx::PgPool,
     actor: &User,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    match is_managing_org_admin(pool, actor).await {
+    match is_managing_org_admin(pool, actor)
+        .await
+        .map_err(DbError::from)
+    {
         Ok(true) => Ok(()),
         Ok(false) => Err(api_error(StatusCode::FORBIDDEN, "Insufficient permissions")),
         // The rationale for this arm. Two of the three remaining private

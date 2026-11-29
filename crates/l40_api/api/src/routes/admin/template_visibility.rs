@@ -17,6 +17,7 @@ use axum::{
 };
 use pplx_space_accounts::OrgId;
 use pplx_space_admin_protocol::{AdminTemplateVisibilityResponse, SetTemplateVisibilityRequest};
+use pplx_space_postgres_pool::DbError;
 use pplx_space_template_model::TemplateName;
 use pplx_space_template_model::TemplateVisibility;
 
@@ -106,7 +107,7 @@ pub async fn set_template_visibility(
 
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
-        Err(err) => return db_error(err).into_response(),
+        Err(err) => return db_error(DbError::from(err)).into_response(),
     };
     // `FOR UPDATE`: the visibility write and its guards share one lock window
     // on the template row, so two operators cannot race the in-use guards.
@@ -120,7 +121,7 @@ pub async fn set_template_visibility(
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Template not found").into_response();
         }
-        Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
     let from_state = visibility_state_summary(template.visibility, template.org_id);
     let audit_failure = |error: &str| {
@@ -170,7 +171,7 @@ pub async fn set_template_visibility(
                 audit_failure("unknown org");
                 return api_error(StatusCode::BAD_REQUEST, "unknown org").into_response();
             }
-            Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+            Err(err) => return db_error(err).into_response(),
         }
     }
 
@@ -214,7 +215,7 @@ pub async fn set_template_visibility(
     .await
     {
         Ok(count) => count,
-        Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
     if in_use > 0 {
         audit_failure("conflict: template is in use");
@@ -250,7 +251,7 @@ pub async fn set_template_visibility(
             .await
             {
                 Ok(has) => has,
-                Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+                Err(err) => return db_error(err).into_response(),
             };
         if owner_encrypted {
             audit_failure("conflict: owner-encrypted template cannot widen");
@@ -279,7 +280,7 @@ pub async fn set_template_visibility(
         .await
         {
             Ok(count) => count,
-            Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+            Err(err) => return db_error(err).into_response(),
         };
         if cached > 0 {
             audit_failure("conflict: rootfs still cached on nodes");
@@ -304,7 +305,7 @@ pub async fn set_template_visibility(
     )
     .await
     {
-        return db_error(sqlx::Error::from(err)).into_response();
+        return db_error(err).into_response();
     }
     let pruned_compat_rows = if narrowing {
         // `effective_org` is Some here: org-specific without an owner was
@@ -323,13 +324,13 @@ pub async fn set_template_visibility(
         .await
         {
             Ok(count) => count,
-            Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+            Err(err) => return db_error(err).into_response(),
         }
     } else {
         0
     };
     if let Err(err) = tx.commit().await {
-        return db_error(err).into_response();
+        return db_error(DbError::from(err)).into_response();
     }
 
     let response = AdminTemplateVisibilityResponse {

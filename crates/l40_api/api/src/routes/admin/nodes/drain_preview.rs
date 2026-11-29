@@ -17,7 +17,7 @@ use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::drain_v2::{
     StoredV2ArtifactKind, StoredV2Blocked, StoredV2Evacuated, StoredV2Pending, StoredV2Wait,
 };
-use pplx_space_postgres_pool::contention;
+use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use pplx_space_sbx_mgr_client::proto::{ArtifactKind, DrainReport, DrainWait};
 
 use crate::middleware::auth::AuthUser;
@@ -317,7 +317,6 @@ async fn preview_within(
         async {
             pplx_space_node_registration_store::drain_v2::drain_v2_columns(&state.pool, node_id)
                 .await
-                .map_err(sqlx::Error::from)
         },
     )
     .await
@@ -359,7 +358,6 @@ async fn preview_within(
                         node_id,
                     )
                     .await
-                    .map_err(sqlx::Error::from)
                 },
             )
             .await
@@ -415,7 +413,7 @@ async fn read_node_rows<T>(
     read: &str,
     until: tokio::time::Instant,
     ran_out: impl Fn(&str) -> String,
-    query: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+    query: impl std::future::Future<Output = Result<T, DbError>>,
 ) -> Result<T, Box<axum::response::Response>> {
     let error = match tokio::time::timeout_at(until, query).await {
         Ok(Ok(rows)) => return Ok(rows),
@@ -437,18 +435,17 @@ async fn read_node_rows<T>(
 /// another failure: the pool handed out no connection within its acquire
 /// timeout, the statement was canceled (`57014`, its `statement_timeout` or a
 /// cancel), or it waited past `lock_timeout` for a lock (`55P03`).
-fn read_timed_out(err: &sqlx::Error) -> Option<&'static str> {
-    if matches!(err, sqlx::Error::PoolTimedOut) {
-        Some(
+fn read_timed_out(err: &DbError) -> Option<&'static str> {
+    match err.kind() {
+        DbErrorKind::PoolTimedOut => Some(
             "the pool handed out no connection within its acquire timeout (all in use, or a new \
              one couldn't be opened)",
-        )
-    } else if contention::is_query_canceled(err) {
-        Some("the statement was canceled, by its statement timeout or a cancel")
-    } else if contention::is_lock_not_available(err) {
-        Some("the statement waited past its lock timeout")
-    } else {
-        None
+        ),
+        DbErrorKind::QueryCanceled => {
+            Some("the statement was canceled, by its statement timeout or a cancel")
+        }
+        DbErrorKind::LockNotAvailable => Some("the statement waited past its lock timeout"),
+        _ => None,
     }
 }
 
