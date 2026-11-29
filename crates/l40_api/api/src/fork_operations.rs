@@ -374,7 +374,9 @@ pub enum ForkCaptureProgress {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForkFederatedCreateContext {
-    /// Names selected at admission; execution resolves current definitions.
+    /// Names chosen at admission; execution resolves current definitions. For a
+    /// native create, the full selection. For a fork, only the names the request
+    /// added to the source's selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) egress_profiles: Option<crate::egress_profiles::EgressProfileSelection>,
     issuer: UpstreamIssuer,
@@ -532,6 +534,13 @@ pub struct ForkTargetConfig {
         skip_serializing_if = "crate::egress_profiles::EgressProfileSelection::is_empty"
     )]
     pub(crate) egress_profiles: crate::egress_profiles::EgressProfileSelection,
+    /// Profiles the fork request added beyond the source's selection. Restore
+    /// composes only these onto the source's saved effective policy.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::egress_profiles::EgressProfileSelection::is_empty"
+    )]
+    pub(crate) added_egress_profiles: crate::egress_profiles::EgressProfileSelection,
     pub template: TemplateReference,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_template_id: Option<String>,
@@ -645,11 +654,21 @@ impl ForkSandboxPayloadV1 {
         &mut self,
         owner: &crate::federated_identity::FederatedOwner,
         service_grant: &crate::federated_identity::FederatedServiceGrant,
+        egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
     ) {
-        self.federated_create = Some(ForkFederatedCreateContext::from_request(
-            owner,
-            service_grant,
-        ));
+        let mut context = ForkFederatedCreateContext::from_request(owner, service_grant);
+        context.egress_profiles =
+            (!egress_profile_additions.is_empty()).then(|| egress_profile_additions.clone());
+        self.federated_create = Some(context);
+    }
+
+    /// Profiles the fork request asked to add to the source's selection.
+    pub(crate) fn egress_profile_additions(
+        &self,
+    ) -> Option<&crate::egress_profiles::EgressProfileSelection> {
+        self.federated_create
+            .as_ref()
+            .and_then(|context| context.egress_profiles.as_ref())
     }
 
     pub fn scrub_federated_service_grant(&mut self) -> bool {
@@ -938,6 +957,8 @@ pub struct AdmitForkOperation<'a> {
     pub idempotency_key: &'a IdempotencyKey,
     /// The forking ECW client's id.
     pub client_id: &'a ClientId,
+    /// Federated forks only: profiles added to the source's selection.
+    pub(crate) egress_profile_additions: &'a crate::egress_profiles::EgressProfileSelection,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1001,15 +1022,16 @@ fn prepare_fork_operation(
     payload.client_id = Some(input.client_id.clone());
     match (input.federated_owner, input.federated_service_grant) {
         (Some(owner), Some(service_grant)) => {
-            payload.set_federated_create(owner, service_grant);
+            payload.set_federated_create(owner, service_grant, input.egress_profile_additions);
         }
-        (None, None) => {}
+        (None, None) if input.egress_profile_additions.is_empty() => {}
         _ => return Err(AdmitForkOperationError::IncompleteFederatedContext),
     }
     let fingerprint = fork_request_fingerprint(
         input.source_sandbox_id,
         input.request,
         input.federated_owner.map(|owner| &owner.subject_id),
+        input.egress_profile_additions,
     )?;
     let source_id = fork_operation_target_id(
         input.source_sandbox_id,
@@ -1045,15 +1067,21 @@ fn fork_operation_input<'a>(
     }
 }
 
-pub async fn begin_fork_operation_admission(
+pub(crate) async fn begin_fork_operation_admission(
     store: &PublicOperationStore,
     org_id: OrgId,
     source_sandbox_id: SandboxId,
     request: ForkRequest,
     federated_subject_id: Option<&UpstreamSubjectId>,
     idempotency_key: &IdempotencyKey,
+    egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
 ) -> Result<PublicOperationAdmission, AdmitForkOperationError> {
-    let fingerprint = fork_request_fingerprint(source_sandbox_id, request, federated_subject_id)?;
+    let fingerprint = fork_request_fingerprint(
+        source_sandbox_id,
+        request,
+        federated_subject_id,
+        egress_profile_additions,
+    )?;
     store
         .begin_operation_admission(
             org_id,
@@ -1069,15 +1097,21 @@ pub async fn begin_fork_operation_admission(
         .map_err(Into::into)
 }
 
-pub async fn observe_fork_operation_idempotency(
+pub(crate) async fn observe_fork_operation_idempotency(
     store: &PublicOperationStore,
     org_id: OrgId,
     source_sandbox_id: SandboxId,
     request: ForkRequest,
     federated_subject_id: Option<&UpstreamSubjectId>,
     idempotency_key: &IdempotencyKey,
+    egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
 ) -> Result<crate::public_operations::ObservePublicOperationIdempotency, AdmitForkOperationError> {
-    let fingerprint = fork_request_fingerprint(source_sandbox_id, request, federated_subject_id)?;
+    let fingerprint = fork_request_fingerprint(
+        source_sandbox_id,
+        request,
+        federated_subject_id,
+        egress_profile_additions,
+    )?;
     store
         .observe_operation_idempotency(
             org_id,
@@ -1100,18 +1134,23 @@ struct ForkRequestFingerprint {
     requested_count: ForkCount,
     #[serde(skip_serializing_if = "Option::is_none")]
     federated_subject_id: Option<UpstreamSubjectId>,
+    // Omitted when empty so forks without additions keep their fingerprints.
+    #[serde(skip_serializing_if = "crate::egress_profiles::EgressProfileSelection::is_empty")]
+    egress_profile_additions: crate::egress_profiles::EgressProfileSelection,
 }
 
 fn fork_request_fingerprint(
     source_sandbox_id: SandboxId,
     request: ForkRequest,
     federated_subject_id: Option<&UpstreamSubjectId>,
+    egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
 ) -> Result<RequestFingerprint, AdmitForkOperationError> {
     let bytes = serde_json::to_vec(&ForkRequestFingerprint {
         source_sandbox_id,
         requested_timeout_seconds: request.timeout(),
         requested_count: request.count(),
         federated_subject_id: federated_subject_id.cloned(),
+        egress_profile_additions: egress_profile_additions.clone(),
     })?;
     RequestFingerprint::parse(hex::encode(Sha256::digest(bytes))).map_err(Into::into)
 }

@@ -761,11 +761,13 @@ async fn persisted_delete_intent_denies_later_fork_admission() -> TestResult {
         request,
         None,
         &key,
+        &Default::default(),
     )
     .await?;
     let outcome = crate::fork_operations::admit_locked_fork_operation(
         admission,
         crate::fork_operations::AdmitForkOperation {
+            egress_profile_additions: &Default::default(),
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: None,
             source_sandbox_id,

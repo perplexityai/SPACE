@@ -51,7 +51,15 @@ matching; empty selections retain the pre-profile fingerprint.
 
 Running sandboxes and lifecycle operations (stop/start, pause/resume,
 suspend/restore, rollback, and forks) retain the saved effective policy. Forks
-also carry the selected names. The original tenant base is not stored. To refresh
+also carry the selected names. A federated ECW fork (`POST /sandboxes/{id}/fork`)
+may add profiles with `X-Space-Egress-Profiles: +sensor`. The target selects the
+source's names plus the added ones, and only the added definitions are composed
+onto the source's saved policy; defaults are not re-applied. A fork cannot
+remove a profile from the saved policy, so `-name` returns HTTP 400, as do
+malformed, repeated, and unknown tokens and additions to a non-federated source.
+A non-federated fork ignores the header. Added names participate in fork
+idempotency matching; a fork without additions keeps its previous fingerprint.
+The original tenant base is not stored. To refresh
 destinations, recreate with the intended policy or inherit the template default
 (which discards tenant overrides). Replacement resolves current definitions only
 against the supplied policy: supply a fresh, uncomposed tenant base. Resubmitting
