@@ -641,6 +641,34 @@ opt-level = 3
 [profile.test.package.sha2]
 opt-level = 3
 
+# archcheck's repository test runs every rule over the whole tree: each
+# `pattern_ratchet` instance matches its regexes and globs against every
+# production file. That matching and archcheck's own loops around it are the
+# test's cost, so archcheck is optimized together with the regex and glob
+# crates it spends it in. Unoptimized, the test took 5.9 s alone and up to
+# 18 s in CI; optimized, it takes 0.9 s. Optimizing only the regex crates left
+# it at 2.9 s, and only archcheck at 3.6 s. This adds about 4 s to a test build
+# without a cached copy and 10 s to one after an archcheck change. `syn`, which
+# archcheck parses Rust sources with, is left out: optimizing it saved 0.03 s
+# here, and because every procedural macro compiles it, it cost about 5 s more.
+[profile.test.package.pplx-space-archcheck]
+opt-level = 3
+
+[profile.test.package.regex-automata]
+opt-level = 3
+
+[profile.test.package.regex-syntax]
+opt-level = 3
+
+[profile.test.package.aho-corasick]
+opt-level = 3
+
+[profile.test.package.memchr]
+opt-level = 3
+
+[profile.test.package.globset]
+opt-level = 3
+
 [profile.dev-release]
 inherits = "release"
 lto = false
