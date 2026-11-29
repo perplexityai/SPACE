@@ -25,6 +25,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, put},
 };
+use pplx_space_postgres_pool::DbError;
 
 use super::{AppState, authz, debug};
 use crate::{
@@ -363,7 +364,7 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
 /// handlers about what counts as contention; the *response* is
 /// `PublicApiError` because that is what the rest of this middleware speaks,
 /// and it carries the `Retry-After` the admin envelope has no field for.
-fn read_contention_response(error: &sqlx::Error) -> Option<Response> {
+fn read_contention_response(error: &DbError) -> Option<Response> {
     // Every status the disposition can return is answered as the retryable
     // 503, which is the only one `ReadOnly` produces today — an invariant
     // asserted in `tests::a_read_only_statement_is_never_blamed_for_a_write_interleave`
@@ -417,7 +418,7 @@ async fn require_admin_auth(
                 .into_response();
         };
 
-        match state.session_user(token).await {
+        match state.session_user(token).await.map_err(DbError::from) {
             Ok(Some(context)) => context,
             Ok(None) => {
                 return PublicApiError::unauthorized("Invalid or expired session").into_response();
@@ -432,7 +433,10 @@ async fn require_admin_auth(
         }
     };
 
-    match authz::is_managing_org_admin(&state.pool, &user).await {
+    match authz::is_managing_org_admin(&state.pool, &user)
+        .await
+        .map_err(DbError::from)
+    {
         Ok(true) => {}
         Ok(false) => {
             return PublicApiError::forbidden("Caller is not a managing organization admin")

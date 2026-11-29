@@ -266,7 +266,7 @@ async fn identity_handlers_take_the_admin_surface_contention_disposition()
     ];
     for (sqlstate, status) in expected {
         let error = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await;
-        let via_enum = IdentityAdminError::from(error).status();
+        let via_enum = IdentityAdminError::from(DbError::from(error)).status();
         assert_eq!(via_enum, status, "{sqlstate} disposition");
 
         // The same input through the shared helper: this enum must not invent
@@ -285,9 +285,9 @@ async fn identity_handlers_take_the_admin_surface_contention_disposition()
     // And the divergence from `db_error` is real, not incidental: a `40P01`
     // earns the 409 there because that path hardcodes `Writing`. If this ever
     // stops holding, the two have converged and the doc above is stale.
-    let (via_db_error, _) = super::super::support::db_error(
+    let (via_db_error, _) = super::super::support::db_error(DbError::from(
         pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "40P01").await,
-    );
+    ));
     assert_eq!(via_db_error, StatusCode::CONFLICT);
     Ok(())
 }

@@ -11,10 +11,11 @@ use pplx_space_admin_protocol::{
     AdminNodeCtlStatus, AdminNodeServiceHealth, ListAdminNodesFilters,
 };
 use pplx_space_node_execution_inventory_store::InstallationGuestRow;
-use pplx_space_node_model::{NodeDrain, NodeDrainMode, NodeDrainPhase};
+use pplx_space_node_model::{NodeDrain, NodeDrainMode, NodeDrainPhase, NodeDrainPhaseParseError};
 use pplx_space_node_registration_store::direct;
 use pplx_space_node_registration_store::drain_reads::{self, NodeDrainColumns};
 use pplx_space_node_registration_store::drain_write::{self, DrainColumnsUpdate};
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_residency::ResidencyEvidence;
 use pplx_space_sandbox_store::{admin_occupancy, node_placements};
@@ -211,7 +212,7 @@ impl AdminNodeStore {
         node_id: NodeId,
         after: Option<SandboxId>,
         limit: i64,
-    ) -> Result<Vec<NodeSandboxRow>, sqlx::Error> {
+    ) -> Result<Vec<NodeSandboxRow>, DbError> {
         let rows = node_placements::list_by_id(
             &self.pool,
             node_id,
@@ -224,17 +225,15 @@ impl AdminNodeStore {
     }
 
     /// The node's admin row: [`direct::admin_node`].
-    pub(super) async fn fetch(&self, node_id: NodeId) -> Result<Option<AdminNodeRow>, sqlx::Error> {
-        direct::admin_node(&self.pool, node_id)
-            .await
-            .map_err(sqlx::Error::from)
+    pub(super) async fn fetch(&self, node_id: NodeId) -> Result<Option<AdminNodeRow>, DbError> {
+        direct::admin_node(&self.pool, node_id).await
     }
 
     /// The admin rows matching `filters`: [`direct::list_admin_nodes`].
     pub(super) async fn list(
         &self,
         filters: &ListAdminNodesFilters,
-    ) -> Result<Vec<AdminNodeRow>, sqlx::Error> {
+    ) -> Result<Vec<AdminNodeRow>, DbError> {
         // Three filterable axes, each bound as a nullable sentinel rather
         // than concatenated, to keep the prepared-statement cache useful.
         let phase_param: Option<&str> = match filters.drain_phase.as_deref() {
@@ -248,7 +247,6 @@ impl AdminNodeStore {
             phase_param,
         )
         .await
-        .map_err(sqlx::Error::from)
     }
 
     /// The runtime installations each of `node_ids` last reported, one row
@@ -257,12 +255,11 @@ impl AdminNodeStore {
     pub(super) async fn runtime_installations_for_nodes(
         &self,
         node_ids: &[NodeId],
-    ) -> Result<Vec<InstallationGuestRow>, sqlx::Error> {
+    ) -> Result<Vec<InstallationGuestRow>, DbError> {
         pplx_space_node_execution_inventory_store::list_installations_with_guests(
             &self.pool, node_ids,
         )
         .await
-        .map_err(sqlx::Error::from)
     }
 
     /// Occupancy lookup keyed on `node_id`. Returns the count of
@@ -307,7 +304,7 @@ impl AdminNodeStore {
         node_ids: &[NodeId],
         long_runner_age: Option<Duration>,
         residency: ResidencyEvidence,
-    ) -> Result<HashMap<NodeId, NodeOccupancy>, sqlx::Error> {
+    ) -> Result<HashMap<NodeId, NodeOccupancy>, DbError> {
         if node_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -371,7 +368,7 @@ impl AdminNodeStore {
         node_ids: &[NodeId],
         long_runner_age: Option<Duration>,
         residency: ResidencyEvidence,
-    ) -> Result<Vec<OccupancyRow>, sqlx::Error> {
+    ) -> Result<Vec<OccupancyRow>, DbError> {
         let rows = pplx_space_sandbox_store::test_support::admin_occupancy::batched_occupancy(
             &self.pool,
             node_ids,
@@ -415,7 +412,7 @@ impl AdminNodeStore {
 pub(super) async fn is_node_wake_gate_closed(
     pool: &PgPool,
     node_id: NodeId,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, WakeGateError> {
     let Some(NodeDrainColumns {
         drain_phase,
         drain_mode,
@@ -431,10 +428,7 @@ pub(super) async fn is_node_wake_gate_closed(
         .as_deref()
         .map(NodeDrainPhase::parse)
         .transpose()
-        .map_err(|source| sqlx::Error::ColumnDecode {
-            index: "0".to_owned(),
-            source: source.into(),
-        })?;
+        .map_err(WakeGateError::UnknownPhase)?;
     // So does an engine this build doesn't know, on column 2, the engine's
     // position: this build is the old replica relative to any newer engine.
     match NodeDrain::from_columns(
@@ -442,13 +436,34 @@ pub(super) async fn is_node_wake_gate_closed(
         phase.map(NodeDrainPhase::as_str),
         drain_mode.as_deref(),
     ) {
-        Some(NodeDrain::Unknown) => Err(sqlx::Error::ColumnDecode {
-            index: "2".to_owned(),
-            source: format!("unrecognized drain engine {drain_engine:?}").into(),
-        }),
+        Some(NodeDrain::Unknown) => Err(WakeGateError::UnknownEngine(UnrecognizedDrainEngine(
+            drain_engine,
+        ))),
         drain => Ok(drain.is_some_and(NodeDrain::refuses_activations)),
     }
 }
+
+/// Why [`is_node_wake_gate_closed`] couldn't answer. The `:force-upload-local-snapshots`
+/// fan-out renders it into each aborted sandbox's `failed[]` entry, so the two
+/// drain-column variants display, and chain their sources, as the driver's
+/// `ColumnDecode` error they used to be reported as.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum WakeGateError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// `drain_phase`, column 0 of `drain_columns`, holds a phase this build
+    /// doesn't know.
+    #[error("error occurred while decoding column 0: {0}")]
+    UnknownPhase(#[source] NodeDrainPhaseParseError),
+    /// `drain_engine`, column 2, names an engine this build doesn't know.
+    #[error("error occurred while decoding column 2: {0}")]
+    UnknownEngine(#[source] UnrecognizedDrainEngine),
+}
+
+/// A `drain_engine` this build doesn't know, which no constraint limits.
+#[derive(Debug, thiserror::Error)]
+#[error("unrecognized drain engine {0:?}")]
+pub(super) struct UnrecognizedDrainEngine(Option<String>);
 
 /// The in-place update for a node that is already `draining`: rewrite
 /// `drain_mode` and clear `drain_last_error`, and touch nothing else that
@@ -524,7 +539,7 @@ pub(super) async fn update_in_flight_drain(
     tx: &mut Transaction<'_, Postgres>,
     node_id: NodeId,
     mode: Option<NodeDrainMode>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     update_drain_phase(
         tx,
         node_id,
@@ -545,7 +560,7 @@ pub(super) async fn update_drain_phase(
     clear_started_at: bool,
     terminate_decrement_capacity: Option<bool>,
     drain_mode: Option<NodeDrainMode>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     // Two callers: the phase-moving edges in `apply_drain_action`, and
     // [`update_in_flight_drain`] for a `:drain` against a node already
     // `draining`. Which columns move is a property of the arguments rather than

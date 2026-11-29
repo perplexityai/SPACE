@@ -14,6 +14,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_template_model::TemplateName;
@@ -363,6 +364,7 @@ pub async fn list_sandboxes(
         // answers a retryable 503 and none takes the write-specific 409 — see
         // `support::contention_disposition`.
         Err(error) => {
+            let error = DbError::from(error);
             if let Some((status, message)) =
                 support::contention_disposition(ContentionScope::ReadOnly, &error)
             {

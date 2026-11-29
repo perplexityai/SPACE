@@ -17,7 +17,7 @@ use pplx_space_firewall_rules_store::{
     self as store, AdoptedRevision, Review, RevisionId, StartError, StartRollout, StartedRollout,
     StoredStateError,
 };
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, DbError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 
@@ -189,12 +189,9 @@ fn start_error(error: StartError) -> Response {
 }
 
 /// A database error through `db`; any other fault without detail.
-fn stored_state_error(
-    error: StoredStateError,
-    db: impl FnOnce(sqlx::Error) -> Response,
-) -> Response {
+fn stored_state_error(error: StoredStateError, db: impl FnOnce(DbError) -> Response) -> Response {
     match error {
-        StoredStateError::Database(err) => db(sqlx::Error::from(err)),
+        StoredStateError::Database(err) => db(err),
         error => internal(&error),
     }
 }

@@ -7,7 +7,7 @@ use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use super::is_node_wake_gate_closed;
+use super::{WakeGateError, is_node_wake_gate_closed};
 
 async fn set_drain(
     pool: &PgPool,
@@ -83,9 +83,13 @@ async fn unrecognized_drain_phase_fails_the_wake_gate_check() -> TestResult {
     let err = is_node_wake_gate_closed(&db.pool, node_id)
         .await
         .expect_err("an unrecognized drain phase must fail the check");
-    assert!(
-        matches!(&err, sqlx::Error::ColumnDecode { index, .. } if index == "0"),
-        "{err:?}"
+    assert!(matches!(&err, WakeGateError::UnknownPhase(_)), "{err:?}");
+    // The fan-out renders this into `failed[]`, as it rendered the driver's
+    // `ColumnDecode` error this used to be.
+    assert_eq!(
+        err.to_string(),
+        "error occurred while decoding column 0: unsupported node drain phase \
+         'unrecognized-phase'; expected 'draining', 'drained' or 'terminating'"
     );
     Ok(())
 }
@@ -106,7 +110,21 @@ async fn an_unrecognized_engine_or_v2_phase_fails_the_wake_gate_check() -> TestR
         .execute(&db.pool)
         .await?;
 
-    for (engine, phase, column) in [("v2", "unrecognized-phase", "0"), ("v9", "drained", "2")] {
+    for (engine, phase, column, expected) in [
+        (
+            "v2",
+            "unrecognized-phase",
+            "0",
+            "error occurred while decoding column 0: unsupported node drain phase \
+             'unrecognized-phase'; expected 'draining', 'drained' or 'terminating'",
+        ),
+        (
+            "v9",
+            "drained",
+            "2",
+            "error occurred while decoding column 2: unrecognized drain engine Some(\"v9\")",
+        ),
+    ] {
         set_drain(&db.pool, node_id, Some(phase), None).await?;
         sqlx::query("UPDATE nodes SET drain_engine = $2 WHERE id = $1")
             .bind(node_id)
@@ -117,9 +135,13 @@ async fn an_unrecognized_engine_or_v2_phase_fails_the_wake_gate_check() -> TestR
             .await
             .expect_err("an unrecognized drain must fail the check");
         assert!(
-            matches!(&err, sqlx::Error::ColumnDecode { index, .. } if index == column),
+            matches!(
+                (&err, column),
+                (WakeGateError::UnknownPhase(_), "0") | (WakeGateError::UnknownEngine(_), "2")
+            ),
             "engine {engine} phase {phase}: {err:?}"
         );
+        assert_eq!(err.to_string(), expected, "engine {engine} phase {phase}");
     }
     Ok(())
 }

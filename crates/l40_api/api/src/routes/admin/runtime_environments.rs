@@ -44,6 +44,7 @@ use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_admin_protocol::ListAdminNodesFilters;
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionPolicyObservation};
 use pplx_space_node_model::NodeRole;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_runtime_environment_policy_store::{
     self as policy_store, GetPolicyError, PolicyChange, PolicyChangeReason, RecordedChange,
     RuntimeEnvironmentPolicy, RuntimeEnvironmentPolicyRecord, RuntimeEnvironmentState,
@@ -140,7 +141,7 @@ fn policy_response(record: &RuntimeEnvironmentPolicyRecord) -> PolicyResponse {
 
 fn policy_read_error(error: GetPolicyError) -> Response {
     match error {
-        GetPolicyError::Database(err) => read_db_error(sqlx::Error::from(err)),
+        GetPolicyError::Database(err) => read_db_error(err),
         // A stored value this build can't read. The message names it; an
         // unknown state is repaired with `PUT .../{ref}/state`, the rest need
         // a cluster administrator.
@@ -398,7 +399,7 @@ impl AuditContext<'_> {
 /// node reconciles.
 async fn enqueue_policy_reconcile(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     requeue_reconcile_targets_tx(
         tx,
         &[ReconcileRef::full(ReconcileFacet::RuntimeProvisioning)],
@@ -434,7 +435,7 @@ async fn block_check(
     let mut conn = pool
         .acquire()
         .await
-        .map_err(|err| Box::new(read_db_error(err)))?;
+        .map_err(|err| Box::new(read_db_error(DbError::from(err))))?;
     let mut generation = None;
     match policy_store::get(&mut *conn).await {
         Ok(policy) => {
@@ -450,7 +451,7 @@ async fn block_check(
             }
         }
         Err(GetPolicyError::Database(err)) => {
-            return Err(Box::new(read_db_error(sqlx::Error::from(err))));
+            return Err(Box::new(read_db_error(err)));
         }
         // A stored value this build can't read, possibly this environment's
         // own, which this write repairs. Whether it executes can't be told,
@@ -480,7 +481,7 @@ async fn first_default_at_risk(
     let mut conn = pool
         .acquire()
         .await
-        .map_err(|err| Box::new(read_db_error(err)))?;
+        .map_err(|err| Box::new(read_db_error(DbError::from(err))))?;
     // Only the default: a state row this build can't read mustn't refuse a
     // later default, which stops nothing.
     let existing = policy_store::get_default(&mut *conn)
@@ -540,7 +541,7 @@ async fn first_default_template_campaign(
             pplx_space_execution_catalog::catalog::initial_environment_reference(),
         )
         .await
-        .map_err(|err| Box::new(read_db_error(sqlx::Error::from(err))))?
+        .map_err(|err| Box::new(read_db_error(err)))?
         .iter()
         .filter_map(|environment| environment.parse().ok())
         .collect();
@@ -564,7 +565,7 @@ async fn first_default_template_campaign(
         if let Some(campaign_id) =
             campaign_store::unfinished_from_locked(&mut *tx, CampaignKind::Templates, source)
                 .await
-                .map_err(|err| Box::new(read_db_error(sqlx::Error::from(err))))?
+                .map_err(|err| Box::new(read_db_error(err)))?
         {
             return Ok(Some((campaign_id, source)));
         }
@@ -627,7 +628,12 @@ pub(super) async fn set_default_runtime_environment(
 
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
-        Err(err) => return audit.fail("the write failed", db_error(err).into_response()),
+        Err(err) => {
+            return audit.fail(
+                "the write failed",
+                db_error(DbError::from(err)).into_response(),
+            );
+        }
     };
     // Whether this is the first default, read before the store's write takes
     // the policy row lock: a default set concurrently only makes the
@@ -666,10 +672,7 @@ pub(super) async fn set_default_runtime_environment(
             return audit.refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
         Err(SetDefaultError::Database(err)) => {
-            return audit.fail(
-                "the write failed",
-                db_error(sqlx::Error::from(err)).into_response(),
-            );
+            return audit.fail("the write failed", db_error(err).into_response());
         }
     };
     // After the store's own refusals, which describe the policy as it is
@@ -729,7 +732,7 @@ pub(super) async fn set_default_runtime_environment(
     if let Err(err) = tx.commit().await {
         return audit.fail(
             "the commit failed; the write may have landed",
-            db_error(err).into_response(),
+            db_error(DbError::from(err)).into_response(),
         );
     }
     audit.record(Some(generation), None);
@@ -808,7 +811,12 @@ pub(super) async fn set_runtime_environment_state(
 
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
-        Err(err) => return audit.fail("the write failed", db_error(err).into_response()),
+        Err(err) => {
+            return audit.fail(
+                "the write failed",
+                db_error(DbError::from(err)).into_response(),
+            );
+        }
     };
     // A block rechecks if another write landed since its check: one that
     // read its environment as already stopped, since the write may have let
@@ -888,10 +896,7 @@ pub(super) async fn set_runtime_environment_state(
             return audit.refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
         Err(SetEnvironmentStateError::Database(err)) => {
-            return audit.fail(
-                "the write failed",
-                db_error(sqlx::Error::from(err)).into_response(),
-            );
+            return audit.fail("the write failed", db_error(err).into_response());
         }
     };
 
@@ -955,7 +960,7 @@ pub(super) async fn set_runtime_environment_state(
             drop(tx);
             return audit.fail(
                 "couldn't check for an unfinished template campaign",
-                db_error(sqlx::Error::from(err)).into_response(),
+                db_error(err).into_response(),
             );
         }
     }
@@ -970,7 +975,7 @@ pub(super) async fn set_runtime_environment_state(
     if let Err(err) = tx.commit().await {
         return audit.fail(
             "the commit failed; the write may have landed",
-            db_error(err).into_response(),
+            db_error(DbError::from(err)).into_response(),
         );
     }
     audit.record(Some(generation), None);
@@ -1394,7 +1399,7 @@ fn block_at_risk(
 async fn read_population(
     conn: &mut sqlx::PgConnection,
     boots_template_twins: bool,
-) -> Result<Population, sqlx::Error> {
+) -> Result<Population, DbError> {
     let sandboxes = store::sandbox_population(&mut *conn).await?;
     let template_releases =
         store::template_release_population(&mut *conn, boots_template_twins).await?;
@@ -1567,7 +1572,7 @@ pub(super) async fn get_runtime_environment_population(
     };
     let mut conn = match state.pool.acquire().await {
         Ok(conn) => conn,
-        Err(err) => return read_db_error(err),
+        Err(err) => return read_db_error(DbError::from(err)),
     };
     match read_population(&mut conn, state.sandbox_controller.boots_template_twins()).await {
         Ok(population) => Json(population_response(&policy, population)).into_response(),

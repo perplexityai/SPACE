@@ -11,6 +11,7 @@ use pplx_space_admin_protocol::{
 use pplx_space_cluster_trigger_queue::QueuedTrigger;
 
 use pplx_space_node_execution_inventory_store::InstallationGuestRow;
+use pplx_space_postgres_pool::DbError;
 
 use super::super::node_store::AdminNodeStore;
 use super::super::support::{format_optional_time, format_time};
@@ -69,7 +70,7 @@ async fn read_page_state(
     state: &AppState,
     store: &AdminNodeStore,
     node_ids: &[NodeId],
-) -> Result<PageState, sqlx::Error> {
+) -> Result<PageState, DbError> {
     let triggers = pplx_space_cluster_trigger_queue::queued_triggers(&state.pool, node_ids)
         .await?
         .into_iter()

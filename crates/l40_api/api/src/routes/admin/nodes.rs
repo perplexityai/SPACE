@@ -18,6 +18,7 @@ use pplx_space_admin_protocol::{
 };
 use pplx_space_node_model::{NodeDrain, NodeDrainMode, NodeDrainPhase, NodeManagedBy};
 use pplx_space_node_registration_store::direct;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_residency::{NODE_CENSUS_RESIDENCY_ENV, ResidencyEvidence};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
@@ -1043,7 +1044,7 @@ pub(super) async fn list_node_sandboxes(
                         .into_iter()
                         .map(node_store::NodeSandboxRow::from)
                         .collect(),
-                    Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+                    Err(err) => return db_error(err).into_response(),
                 };
             let next_after = if sandboxes.len() > NODE_SANDBOX_PAGE {
                 sandboxes.truncate(NODE_SANDBOX_PAGE);
@@ -1065,7 +1066,7 @@ pub(super) async fn list_node_sandboxes(
             .await
             {
                 Ok(rows) => rows,
-                Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+                Err(err) => return db_error(err).into_response(),
             };
             let next_cursor = if rows.len() > NODE_SANDBOX_PAGE {
                 rows.truncate(NODE_SANDBOX_PAGE);
@@ -1715,7 +1716,7 @@ async fn apply_drain_action(
     // for the operator.
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
-        Err(err) => return db_error(err).into_response(),
+        Err(err) => return db_error(DbError::from(err)).into_response(),
     };
 
     let current: AdminNodeRow = match direct::lock_admin_node(&mut *tx, node_id).await {
@@ -1723,7 +1724,7 @@ async fn apply_drain_action(
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node not found").into_response();
         }
-        Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
 
     let current_mode = NodeDrainMode::from_column_str(current.drain_mode.as_deref());
@@ -1765,7 +1766,7 @@ async fn apply_drain_action(
         Ok(Some(columns)) => columns,
         // The row is locked above, so it can't be gone here.
         Ok(None) => return api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
-        Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
     // With drain v2 on, v1 and v2 drains never run together: refuse every
     // v1 `:drain`, before any check of a v1 drain's terms, so its answer
@@ -2050,7 +2051,7 @@ async fn apply_drain_action(
     if matches!(v2_write, DrainV2Write::Start { .. }) {
         let admission = match node_drain_v2::admit_v2_start(&mut *tx, node_id).await {
             Ok(admission) => admission,
-            Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+            Err(err) => return db_error(err).into_response(),
         };
         if let Some(refusal) = v2_start_refusal(admission, state.drain_v2_max_evacuating) {
             audit::record(AdminAuditEntry {
@@ -2118,7 +2119,7 @@ async fn apply_drain_action(
         .await
         {
             Ok(value) => value,
-            Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+            Err(err) => return db_error(err).into_response(),
         };
         crate::metrics::admin::node_terminate_guard(
             &node_id.to_string(),
@@ -2245,12 +2246,12 @@ async fn apply_drain_action(
                 .into_response();
         }
         Ok(_) => {}
-        Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     }
     let new_phase = phase_after(&transition, current.drain_phase.as_deref());
 
     if let Err(err) = tx.commit().await {
-        return db_error(err).into_response();
+        return db_error(DbError::from(err)).into_response();
     }
     let RecoveryHints {
         drain_columns_written,
@@ -2608,7 +2609,7 @@ async fn apply_force_upload_local_snapshots(
     // filled the cap exactly, which is what flips `truncated` below.
     let pinned = match admin_occupancy::pinned_local_only_sandboxes(&state.pool, node_id).await {
         Ok(rows) => rows,
-        Err(err) => return db_error(sqlx::Error::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
 
     let mut response = ForceUploadLocalSnapshotsResponse {

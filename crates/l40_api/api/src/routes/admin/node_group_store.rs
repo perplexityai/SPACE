@@ -28,6 +28,7 @@ use std::collections::HashMap;
 
 use pplx_space_node_model::NodeGroupId;
 use pplx_space_node_model::{NodeGroupName, NodeGroupTemplatePolicy};
+use pplx_space_postgres_pool::DbError;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::node_store::SandboxOccupancy;
@@ -50,16 +51,12 @@ impl AdminNodeGroupStore {
     pub(super) async fn fetch(
         &self,
         node_group_id: NodeGroupId,
-    ) -> Result<Option<NodeGroupRow>, sqlx::Error> {
-        pplx_space_node_group_store::groups::node_group(&self.pool, node_group_id)
-            .await
-            .map_err(sqlx::Error::from)
+    ) -> Result<Option<NodeGroupRow>, DbError> {
+        pplx_space_node_group_store::groups::node_group(&self.pool, node_group_id).await
     }
 
-    pub(super) async fn list(&self) -> Result<Vec<NodeGroupRow>, sqlx::Error> {
-        pplx_space_node_group_store::groups::node_groups(&self.pool)
-            .await
-            .map_err(sqlx::Error::from)
+    pub(super) async fn list(&self) -> Result<Vec<NodeGroupRow>, DbError> {
+        pplx_space_node_group_store::groups::node_groups(&self.pool).await
     }
 
     /// Allowlist template names per group in one round trip. Groups with no
@@ -67,7 +64,7 @@ impl AdminNodeGroupStore {
     pub(super) async fn compat_templates_for(
         &self,
         node_group_ids: &[NodeGroupId],
-    ) -> Result<HashMap<NodeGroupId, Vec<String>>, sqlx::Error> {
+    ) -> Result<HashMap<NodeGroupId, Vec<String>>, DbError> {
         if node_group_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -86,11 +83,8 @@ impl AdminNodeGroupStore {
 /// Returns the violated constraint name for a database error, so handlers
 /// can map known unique/check violations onto friendly conflict responses
 /// instead of a blanket 500.
-pub(super) fn violated_constraint(err: &sqlx::Error) -> Option<String> {
-    match err {
-        sqlx::Error::Database(db) => db.constraint().map(str::to_string),
-        _ => None,
-    }
+pub(super) fn violated_constraint(err: &DbError) -> Option<String> {
+    err.constraint().map(str::to_string)
 }
 
 /// Insert a new group. The id is an application-generated UUIDv7; all
@@ -104,7 +98,7 @@ pub(super) async fn insert_node_group(
     org_id: Option<OrgId>,
     template_policy: NodeGroupTemplatePolicy,
     is_default: bool,
-) -> Result<NodeGroupId, sqlx::Error> {
+) -> Result<NodeGroupId, DbError> {
     let id = NodeGroupId::new();
     pplx_space_node_group_store::insert_node_group(
         pool,
@@ -139,7 +133,7 @@ pub(super) async fn insert_node_group(
 pub(super) async fn group_occupancy_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     node_group_id: NodeGroupId,
-) -> Result<SandboxOccupancy, sqlx::Error> {
+) -> Result<SandboxOccupancy, DbError> {
     // Shares the lifecycle scope but deliberately *not* the census discount its
     // node-level sibling now applies: nothing drives group teardown
     // automatically the way `space-rollout-mng.py` drives `:terminate`, so the
@@ -165,7 +159,7 @@ pub(super) async fn update_group_org_in_tx(
     node_group_id: NodeGroupId,
     new_org_id: Option<OrgId>,
     reset_policy: bool,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     if reset_policy {
         pplx_space_node_group_store::clear_template_compat(&mut **tx, node_group_id).await?;
     }
@@ -176,7 +170,6 @@ pub(super) async fn update_group_org_in_tx(
         reset_policy,
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 /// Move the singleton default flag onto `node_group_id`. The caller has
@@ -186,11 +179,9 @@ pub(super) async fn update_group_org_in_tx(
 pub(super) async fn move_default_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     node_group_id: NodeGroupId,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     pplx_space_node_group_store::clear_default_node_group(&mut **tx).await?;
-    pplx_space_node_group_store::set_default_node_group(&mut **tx, node_group_id)
-        .await
-        .map_err(sqlx::Error::from)
+    pplx_space_node_group_store::set_default_node_group(&mut **tx, node_group_id).await
 }
 
 /// Set the template policy. Moving to `default` clears the allowlist in the
@@ -200,13 +191,12 @@ pub(super) async fn set_template_policy_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     node_group_id: NodeGroupId,
     policy: NodeGroupTemplatePolicy,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     if matches!(policy, NodeGroupTemplatePolicy::Default) {
         pplx_space_node_group_store::clear_template_compat(&mut **tx, node_group_id).await?;
     }
     pplx_space_node_group_store::set_node_group_template_policy(&mut **tx, node_group_id, policy)
         .await
-        .map_err(sqlx::Error::from)
 }
 
 /// Replace the group's allowlist with `names` (full-set PUT semantics).
@@ -214,14 +204,12 @@ pub(super) async fn replace_compat_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     node_group_id: NodeGroupId,
     names: &[String],
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     pplx_space_node_group_store::clear_template_compat(&mut **tx, node_group_id).await?;
     if names.is_empty() {
         return Ok(());
     }
-    pplx_space_node_group_store::insert_template_compat(&mut **tx, node_group_id, names)
-        .await
-        .map_err(sqlx::Error::from)
+    pplx_space_node_group_store::insert_template_compat(&mut **tx, node_group_id, names).await
 }
 
 /// Postgres-backed regression tests for the node-group store: the schema

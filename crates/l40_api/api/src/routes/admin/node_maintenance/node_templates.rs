@@ -111,7 +111,7 @@ pub(super) async fn delete_cached_node_template_inventory(
     node_id: NodeId,
     template: &str,
     content_hash: Option<&str>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     if let Some(content_hash) = content_hash {
         pplx_space_node_template_inventory_store::delete_node_template_build(
             pool,

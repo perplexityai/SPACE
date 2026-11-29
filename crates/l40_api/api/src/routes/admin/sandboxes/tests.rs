@@ -482,7 +482,7 @@ async fn the_create_prechecks_answer_a_lost_lock_race_as_retryable()
     let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
 
     let lock_wait = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await;
-    let contended = create_precheck_failure(org_id, &lock_wait);
+    let contended = create_precheck_failure(org_id, &DbError::from(lock_wait));
     assert_eq!(contended.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(contended.retryable);
 
@@ -490,14 +490,14 @@ async fn the_create_prechecks_answer_a_lost_lock_race_as_retryable()
     // abort is still retryable.
     let deadlock = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "40P01").await;
     assert_eq!(
-        create_precheck_failure(org_id, &deadlock).status,
+        create_precheck_failure(org_id, &DbError::from(deadlock)).status,
         StatusCode::SERVICE_UNAVAILABLE
     );
 
     // Outside the contention set: a real failure, and the caller's 500.
     let violation = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await;
     assert_eq!(
-        create_precheck_failure(org_id, &violation).status,
+        create_precheck_failure(org_id, &DbError::from(violation)).status,
         StatusCode::INTERNAL_SERVER_ERROR
     );
 

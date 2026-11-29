@@ -334,7 +334,7 @@ async fn concurrent_set_default_loser_hits_identifiable_conflict() -> TestResult
 
     let err = loser.await?.expect_err("the concurrent move must lose");
     assert_eq!(
-        violated_constraint(&err).as_deref(),
+        violated_constraint(&DbError::from(err)).as_deref(),
         Some("idx_node_groups_single_default"),
         "the loser's error must be mappable to a retryable conflict"
     );
@@ -624,7 +624,6 @@ async fn delete_blocked_by_node_fk() -> TestResult {
     let mut tx = pool.begin().await?;
     let err = pplx_space_node_group_store::delete_node_group(&mut *tx, group)
         .await
-        .map_err(sqlx::Error::from)
         .unwrap_err();
     assert_eq!(
         violated_constraint(&err).as_deref(),
