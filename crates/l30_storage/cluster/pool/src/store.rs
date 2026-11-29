@@ -686,7 +686,47 @@ impl WarmPoolStore {
     where
         for<'a> &'a mut C: Executor<'a>,
     {
-        let enabled_configs = sqlx::query_as::<_, WarmPoolConfigRef>(sql!(
+        let enabled_configs = Self::template_enabled_configs(&mut *conn, template).await?;
+        let (open_slots, sandbox_held_slots, sandbox_ids) =
+            Self::template_slot_usage(&mut *conn, template).await?;
+        let enabled_policies = Self::template_enabled_policies(&mut *conn, template).await?;
+
+        Ok(TemplateWarmPoolUsage {
+            enabled_configs,
+            open_slots,
+            sandbox_held_slots,
+            sandbox_ids,
+            enabled_policies,
+        })
+    }
+
+    /// [`Self::template_usage`] outside a transaction: the same statements
+    /// in the same order, each on whichever pooled connection `db` hands it.
+    /// For a check of committed state, such as the template delete's
+    /// pre-check and its re-read after the delete transaction rolls back.
+    pub async fn template_usage_on(
+        db: &Db,
+        template: &TemplateName,
+    ) -> std::result::Result<TemplateWarmPoolUsage, DbError> {
+        let enabled_configs = Self::template_enabled_configs(db, template).await?;
+        let (open_slots, sandbox_held_slots, sandbox_ids) =
+            Self::template_slot_usage(db, template).await?;
+        let enabled_policies = Self::template_enabled_policies(db, template).await?;
+
+        Ok(TemplateWarmPoolUsage {
+            enabled_configs,
+            open_slots,
+            sandbox_held_slots,
+            sandbox_ids,
+            enabled_policies,
+        })
+    }
+
+    async fn template_enabled_configs(
+        executor: impl Executor<'_>,
+        template: &TemplateName,
+    ) -> std::result::Result<Vec<WarmPoolConfigRef>, DbError> {
+        Ok(sqlx::query_as::<_, WarmPoolConfigRef>(sql!(
             "SELECT c.id, c.managed_by
              FROM kubernetes_pool_configs c
              JOIN template_releases r ON r.id = c.template_release_id
@@ -695,12 +735,19 @@ impl WarmPoolStore {
              ORDER BY c.created_at, c.id"
         ))
         .bind(template.as_str())
-        .fetch_all((&mut *conn).into_sqlx())
-        .await?;
+        .fetch_all(executor.into_sqlx())
+        .await?)
+    }
+
+    /// Open slots, sandbox-held slots, and the first held slots' sandbox ids.
+    async fn template_slot_usage(
+        executor: impl Executor<'_>,
+        template: &TemplateName,
+    ) -> std::result::Result<(i64, i64, Vec<SandboxId>), DbError> {
         // Only `bound` slots belong to a sandbox; a `claimed` one has no
         // sandbox row until its bind commits. Any other state counts as open,
         // so a state added later is still reported rather than skipped.
-        let (open_slots, sandbox_held_slots, sandbox_ids) =
+        Ok(
             sqlx::query_as::<_, (i64, i64, Vec<SandboxId>)>(sql!(
                 "SELECT COUNT(*) FILTER (WHERE s.state <> $2),
                         COUNT(*) FILTER (WHERE s.state = $2),
@@ -716,9 +763,16 @@ impl WarmPoolStore {
             .bind(template.as_str())
             .bind(PoolSlotState::Bound.as_str())
             .bind(i32::try_from(TEMPLATE_USAGE_SANDBOX_ID_LIMIT).unwrap_or(i32::MAX))
-            .fetch_one((&mut *conn).into_sqlx())
-            .await?;
-        let enabled_policies = sqlx::query_as::<_, WarmPoolPolicyShape>(sql!(
+            .fetch_one(executor.into_sqlx())
+            .await?,
+        )
+    }
+
+    async fn template_enabled_policies(
+        executor: impl Executor<'_>,
+        template: &TemplateName,
+    ) -> std::result::Result<Vec<WarmPoolPolicyShape>, DbError> {
+        Ok(sqlx::query_as::<_, WarmPoolPolicyShape>(sql!(
             "SELECT vcpu, memory_mib
              FROM warm_pool_policies
              WHERE template_name = $1
@@ -726,16 +780,8 @@ impl WarmPoolStore {
              ORDER BY vcpu, memory_mib"
         ))
         .bind(template.as_str())
-        .fetch_all((&mut *conn).into_sqlx())
-        .await?;
-
-        Ok(TemplateWarmPoolUsage {
-            enabled_configs,
-            open_slots,
-            sandbox_held_slots,
-            sandbox_ids,
-            enabled_policies,
-        })
+        .fetch_all(executor.into_sqlx())
+        .await?)
     }
 
     /// Delete `template`'s disabled configs that have no slots, manual or

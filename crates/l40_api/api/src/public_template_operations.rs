@@ -5,6 +5,7 @@ use std::time::Duration;
 use pplx_space_cluster_pool::{TemplateWarmPoolUsage, WarmPoolStore};
 use pplx_space_cluster_trigger_queue::enqueue_triggers;
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     OperationState, PublicErrorCode, PublicErrorDetail, PublicOperationResult,
     PublicTemplateOperationResult,
@@ -208,12 +209,20 @@ pub struct TemplateInUse {
 }
 
 impl TemplateInUse {
-    /// `None` when nothing uses the template.
+    /// `None` when nothing uses the template. Reads on `conn`, so a caller
+    /// that passes its transaction reads inside it and sees its own writes.
     pub async fn check(
         conn: &mut PgConnection,
         template: &TemplateName,
     ) -> Result<Option<Self>, sqlx::Error> {
         let pools = WarmPoolStore::template_usage(conn, template).await?;
+        Ok((!pools.is_empty()).then_some(Self { pools }))
+    }
+
+    /// [`Self::check`] outside a transaction, each read on whichever pooled
+    /// connection `db` hands it.
+    pub async fn check_on(db: &Db, template: &TemplateName) -> Result<Option<Self>, sqlx::Error> {
+        let pools = WarmPoolStore::template_usage_on(db, template).await?;
         Ok((!pools.is_empty()).then_some(Self { pools }))
     }
 
@@ -356,13 +365,12 @@ fn count_noun(count: i64, noun: &str) -> String {
     }
 }
 
-/// [`TemplateInUse::check`] on a pooled connection.
+/// [`TemplateInUse::check_on`] outside a transaction.
 pub async fn template_in_use(
     pool: &PgPool,
     template: &TemplateName,
 ) -> Result<Option<TemplateInUse>, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    TemplateInUse::check(&mut conn, template).await
+    TemplateInUse::check_on(&Db::from(pool.clone()), template).await
 }
 
 async fn fetch_template_desired_state(
