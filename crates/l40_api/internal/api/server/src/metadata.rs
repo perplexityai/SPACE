@@ -17,12 +17,11 @@ use super::*;
 
 // ── Template metadata: row types and helpers ──────────────────────────────
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub(super) struct TemplateRow {
     pub(super) name: String,
     pub(super) description: Option<String>,
     pub(super) created_at: OffsetDateTime,
-    #[sqlx(json)]
     pub(super) network_policy_json: NetworkPolicyV1,
     pub(super) network_policy_generation: i64,
 }
@@ -140,7 +139,7 @@ pub(super) fn deleted_partition_suppress_threshold(requested_count: usize) -> us
 #[cfg(test)]
 mod suppress_threshold_tests;
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub(super) struct QueuedFacetRefRow {
     pub(super) facet: String,
     pub(super) element: Option<String>,
@@ -348,11 +347,10 @@ pub(super) async fn record_facet_apply_failed_condition(
     Ok(())
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub(super) struct TemplateReleaseRow {
     pub(super) id: Uuid,
     pub(super) template_name: String,
-    #[sqlx(rename = "type")]
     pub(super) release_type: String,
     pub(super) hash: String,
     pub(super) org_id: Option<OrgId>,
@@ -378,7 +376,7 @@ impl From<pplx_space_template_release_store::registration::RegisteredRelease>
     }
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub(super) struct TemplateReleaseTagRow {
     pub(super) id: Uuid,
     pub(super) tag: String,

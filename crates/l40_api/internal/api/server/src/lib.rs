@@ -43,7 +43,6 @@ use pplx_space_net_common::{
 };
 use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_snapshot_store as snapshot_store;
-use sqlx::FromRow;
 use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 
