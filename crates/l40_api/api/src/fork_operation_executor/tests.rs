@@ -59,7 +59,7 @@ async fn unfrozen_source_selects_capture_before_yielding() -> pplx_space_test_en
             kind: OperationKind::ForkSandbox,
             target_type: Some(OperationTargetType::Sandbox),
             target_id: Some(&source_id),
-            payload_json: serde_json::to_value(ForkSandboxPayload::v1(payload))?,
+            payload_json: serde_json::to_value(ForkSandboxPayload::wrap(payload))?,
             idempotency: None,
             traceparent: None,
         })
@@ -190,7 +190,7 @@ async fn ready_capture_completes_in_one_claim_but_pending_upload_still_yields()
                 kind: OperationKind::ForkSandbox,
                 target_type: Some(OperationTargetType::Sandbox),
                 target_id: Some(&source_id),
-                payload_json: serde_json::to_value(ForkSandboxPayload::v1(payload.clone()))?,
+                payload_json: serde_json::to_value(ForkSandboxPayload::wrap(payload.clone()))?,
                 idempotency: None,
                 traceparent: None,
             })
@@ -202,7 +202,7 @@ async fn ready_capture_completes_in_one_claim_but_pending_upload_still_yields()
         ForkOperationStore::new(db.pool.clone())
             .persist_payload(&claim_token, &operation, &payload)
             .await?;
-        operation.payload = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
+        operation.payload = serde_json::to_value(ForkSandboxPayload::wrap(payload))?;
         let substrate = Substrate::from_kubernetes(
             crate::controllers::substrate::kubernetes::tests::substrate_with_store(db.pool.clone()),
         );
@@ -354,7 +354,7 @@ fn fork_metrics_follow_the_persisted_workflow_phase() {
     );
     let dimensions = |payload: &ForkSandboxPayloadV1| {
         fork_metric_dimensions(
-            &serde_json::to_value(crate::fork_operations::ForkSandboxPayload::v1(
+            &serde_json::to_value(crate::fork_operations::ForkSandboxPayload::wrap(
                 payload.clone(),
             ))
             .unwrap(),

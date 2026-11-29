@@ -68,7 +68,7 @@ pub(super) async fn fork_sandbox(
     super::lifecycle::request_federated_service_grant(&headers, federated_owner)?;
     let egress_profile_additions = state
         .sandbox_controller
-        .select_fork_egress_profile_additions(&headers, federated_owner.is_some())
+        .parse_fork_egress_profile_additions(&headers, federated_owner.is_some())
         .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
 
     // Replay before reading the source row. A completed fork remains valid for
@@ -121,6 +121,13 @@ pub(super) async fn fork_sandbox(
         }
         ReplayProbe::Conflicts(namespaces) => namespaces,
     };
+    // Not a replay: the added names must be configured here before admission.
+    // Checked after the replay probe so an exact retry still returns its
+    // recorded outcome after an operator removes a profile.
+    state
+        .sandbox_controller
+        .ensure_egress_profiles_configured(&egress_profile_additions)
+        .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
 
     let scope = super::ecw_access_scope(&org, &federated);
     let source =

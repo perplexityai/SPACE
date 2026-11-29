@@ -10,7 +10,7 @@ use super::*;
 use pplx_space_test_env::TestResult;
 
 fn workflow_phase(payload: &ForkSandboxPayloadV1) -> TestResult<String> {
-    let value = serde_json::to_value(ForkSandboxPayload::v1(payload.clone()))?;
+    let value = serde_json::to_value(ForkSandboxPayload::wrap(payload.clone()))?;
     value
         .pointer("/payload/workflow/phase")
         .and_then(serde_json::Value::as_str)
@@ -51,7 +51,7 @@ fn payload_preallocates_one_target_id() -> TestResult {
 #[test]
 fn payload_wire_version_and_validated_newtypes_round_trip() -> TestResult {
     let source_sandbox_id = SandboxId::new();
-    let payload = ForkSandboxPayload::v1(ForkSandboxPayloadV1::new(
+    let payload = ForkSandboxPayload::wrap(ForkSandboxPayloadV1::new(
         source_sandbox_id,
         ForkRequest::from_wire(Some(60), Some(1))?,
         "e2b.example.test".to_string(),
@@ -123,7 +123,7 @@ fn payload_persists_one_explicit_workflow_phase() -> TestResult {
     );
     assert_eq!(workflow_phase(&payload)?, "target_completed");
 
-    let encoded = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
+    let encoded = serde_json::to_value(ForkSandboxPayload::wrap(payload))?;
     assert_eq!(
         encoded.pointer("/payload/workflow/phase"),
         Some(&serde_json::json!("target_completed"))
@@ -153,7 +153,7 @@ fn egress_profile_additions_are_part_of_the_idempotency_fingerprint() -> TestRes
     let profiles = crate::egress_profiles::EgressProfiles::from_config(
         r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#,
     )?;
-    let additions = profiles.select_fork_additions(Some("+sensor"))?;
+    let additions = profiles.parse_fork_additions(Some("+sensor"))?;
     let without = fork_request_fingerprint(source, request, Some(&subject), &Default::default())?;
 
     assert_ne!(
@@ -183,7 +183,14 @@ fn egress_profile_additions_are_part_of_the_idempotency_fingerprint() -> TestRes
 }
 
 #[test]
-fn federated_fork_payload_persists_egress_profile_additions() -> TestResult {
+fn forks_that_add_egress_profiles_use_a_payload_older_executors_reject() -> TestResult {
+    // How an executor from before additions decodes the payload's version tag.
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "version", content = "payload")]
+    enum PreAdditionsPayload {
+        #[serde(rename = "1")]
+        V1(#[allow(dead_code)] serde_json::Value),
+    }
     let owner = crate::federated_identity::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
         org_id: UpstreamOrgId::parse("upstream-org")?,
@@ -196,20 +203,25 @@ fn federated_fork_payload_persists_egress_profile_additions() -> TestResult {
     let additions = crate::egress_profiles::EgressProfiles::from_config(
         r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#,
     )?
-    .select_fork_additions(Some("+sensor"))?;
-    for expected in [Default::default(), additions] {
+    .parse_fork_additions(Some("+sensor"))?;
+    for (added, version) in [(Default::default(), "1"), (additions, "2")] {
         let mut payload = ForkSandboxPayloadV1::new_with_deadline(
             SandboxId::new(),
             ForkRequest::from_wire(Some(60), Some(1))?,
             "e2b.example.test".to_string(),
             Duration::from_secs(240),
         );
-        payload.set_federated_create(&owner, &service_grant, &expected);
-        let restored = decode_fork_payload(serde_json::to_value(ForkSandboxPayload::v1(payload))?)?;
-        // An executor reads no additions as "keep the source's selection".
+        payload.set_federated_create(&owner, &service_grant, &added);
+        let encoded = serde_json::to_value(ForkSandboxPayload::wrap(payload))?;
+        assert_eq!(encoded["version"], version);
         assert_eq!(
-            restored.egress_profile_additions(),
-            (!expected.is_empty()).then_some(&expected)
+            serde_json::from_value::<PreAdditionsPayload>(encoded.clone()).is_ok(),
+            added.is_empty(),
+            "an older executor must decode only forks without additions"
+        );
+        assert_eq!(
+            decode_fork_payload(encoded)?.egress_profile_additions(),
+            (!added.is_empty()).then_some(&added)
         );
     }
     Ok(())
@@ -237,7 +249,7 @@ fn payload_round_trips_and_scrubs_federated_create_credentials() -> TestResult {
     );
     payload.set_federated_create(&owner, &service_grant, &Default::default());
 
-    let value = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
+    let value = serde_json::to_value(ForkSandboxPayload::wrap(payload))?;
     let mut restored = decode_fork_payload(value)?;
     let (restored_owner, restored_grant) = restored
         .federated_create()
@@ -247,7 +259,7 @@ fn payload_round_trips_and_scrubs_federated_create_credentials() -> TestResult {
     assert_eq!(restored_grant, service_grant);
 
     assert!(restored.scrub_federated_service_grant());
-    let scrubbed = serde_json::to_value(ForkSandboxPayload::v1(restored))?;
+    let scrubbed = serde_json::to_value(ForkSandboxPayload::wrap(restored))?;
     assert_eq!(
         scrubbed.pointer("/payload/federated_create/service_grant_base64"),
         None
@@ -278,7 +290,7 @@ fn old_fork_payloads_without_issued_at_still_restore() -> TestResult {
     );
     payload.set_federated_create(&owner, &service_grant, &Default::default());
 
-    let mut value = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
+    let mut value = serde_json::to_value(ForkSandboxPayload::wrap(payload))?;
     value
         .pointer_mut("/payload/federated_create")
         .and_then(serde_json::Value::as_object_mut)
@@ -315,7 +327,7 @@ fn payload_records_terminal_target_results_for_replay() -> TestResult {
     payload.freeze_source(7, ForkSourceLifecycle::Started, test_target_config(), None);
     payload.resolve_fork_snapshot(SnapshotId::new(), Uuid::now_v7());
     payload.record_target_result(target_id, result.clone());
-    let encoded = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
+    let encoded = serde_json::to_value(ForkSandboxPayload::wrap(payload))?;
     let decoded = decode_fork_payload(encoded)?;
 
     assert_eq!(decoded.target_result(target_id), Some(&result));
@@ -372,7 +384,7 @@ fn payload_capture_progress_prevents_duplicate_side_effects() -> TestResult {
                 attempt_id,
             }
         );
-        let encoded = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
+        let encoded = serde_json::to_value(ForkSandboxPayload::wrap(payload))?;
         let restored = decode_fork_payload(encoded)?;
         assert_eq!(
             restored.target_config().unwrap().volume_encryption,
@@ -515,7 +527,7 @@ fn payload_preserves_the_admitted_hard_deadline() -> TestResult {
         "e2b.example.test".to_string(),
         std::time::Duration::from_secs(777),
     );
-    let encoded = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
+    let encoded = serde_json::to_value(ForkSandboxPayload::wrap(payload))?;
     let decoded = decode_fork_payload(encoded)?;
 
     assert_eq!(decoded.hard_deadline(), std::time::Duration::from_secs(777));

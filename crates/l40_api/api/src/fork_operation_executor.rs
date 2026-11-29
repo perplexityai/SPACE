@@ -416,7 +416,7 @@ impl ForkSandboxOperationExecutor {
         if payload.target_config().is_none() {
             self.freeze_source(claim_token, operation, &mut payload)
                 .await?;
-            return serde_json::to_value(ForkSandboxPayload::v1(payload))
+            return serde_json::to_value(ForkSandboxPayload::wrap(payload))
                 .map(ControlFlow::Continue)
                 .map_err(ForkExecutionError::retry_error);
         }
@@ -429,7 +429,7 @@ impl ForkSandboxOperationExecutor {
                     "fork artifact materialization is in progress".to_string(),
                 ));
             }
-            return serde_json::to_value(ForkSandboxPayload::v1(payload))
+            return serde_json::to_value(ForkSandboxPayload::wrap(payload))
                 .map(ControlFlow::Continue)
                 .map_err(ForkExecutionError::retry_error);
         }

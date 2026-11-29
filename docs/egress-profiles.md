@@ -59,6 +59,8 @@ remove a profile from the saved policy, so `-name` returns HTTP 400, as do
 malformed, repeated, and unknown tokens and additions to a non-federated source.
 A non-federated fork ignores the header. Added names participate in fork
 idempotency matching; a fork without additions keeps its previous fingerprint.
+Only a new fork checks added names against the configuration, so an exact retry
+still replays its recorded outcome after an added profile is removed.
 The original tenant base is not stored. To refresh
 destinations, recreate with the intended policy or inherit the template default
 (which discards tenant overrides). Replacement resolves current definitions only
@@ -73,6 +75,8 @@ use `profile:unknown`; missing saved definitions use the previously admitted nam
 Alert on `failed/unconfigured` for configuration drift.
 
 Upgrade database schemas and queued operation executors before API producers.
+A fork that adds profiles is stored in a payload version that older executors
+cannot read: they fail that fork rather than complete it without the profiles.
 Configure every API and cluster-controller replica before callers send selections
 or rely on changed definitions. Different definitions may compose different
 policies; a worker missing a selected name returns 503 and may exhaust retries.

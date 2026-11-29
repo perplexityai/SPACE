@@ -3382,7 +3382,7 @@ async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestR
     )?;
     let source_selection = current.select(Some("+sensor"), true)?;
     let (selection, added) =
-        source_selection.extend_with(&current.select_fork_additions(Some("+audit"))?);
+        source_selection.extend_with(&current.parse_fork_additions(Some("+audit"))?);
     let controller = direct_sandbox_controller(&db.pool).with_egress_profiles(current);
     let mut req = pooled_create_request("fork-added-profile-sandbox", None);
     req.boot_mode = Some("cold".to_string());

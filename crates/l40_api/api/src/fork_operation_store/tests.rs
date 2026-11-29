@@ -454,7 +454,7 @@ async fn capture_leader_election_spans_both_target_id_forms() {
         let earlier = OperationId::new();
         let claimed = OperationId::new();
         let claim_token = format!("capture-election-{claimed}");
-        let payload_json = serde_json::to_value(ForkSandboxPayload::v1(frozen(source))).unwrap();
+        let payload_json = serde_json::to_value(ForkSandboxPayload::wrap(frozen(source))).unwrap();
         sqlx::query(sql!(
             "INSERT INTO public_operations (
                  operation_id, org_id, kind, target_type, target_id, state,

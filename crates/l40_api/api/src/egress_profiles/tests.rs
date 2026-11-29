@@ -202,7 +202,7 @@ fn selection_preserves_defaults_and_rejects_invalid_requests() {
 }
 
 #[test]
-fn fork_selection_only_adds_configured_profiles_to_the_source() {
+fn fork_selection_only_adds_profiles_to_the_source() {
     let configured = EgressProfiles::from_config(
         r#"{
         "baseline":{"default":true,"allow":[{"ip":"192.0.2.1"}]},
@@ -219,11 +219,12 @@ fn fork_selection_only_adds_configured_profiles_to_the_source() {
             .collect::<Vec<_>>()
     };
     // A fork without the header changes nothing, and current defaults are not re-added.
-    assert!(configured.select_fork_additions(None).unwrap().is_empty());
+    assert!(configured.parse_fork_additions(None).unwrap().is_empty());
     let additions = configured
-        .select_fork_additions(Some("+audit +sensor"))
+        .parse_fork_additions(Some("+audit +sensor"))
         .unwrap();
     assert_eq!(names(&additions), ["audit", "sensor"]);
+    configured.ensure_configured(&additions).unwrap();
 
     let source = configured.select(Some("+sensor"), true).unwrap();
     let (target, added) = source.extend_with(&additions);
@@ -232,15 +233,25 @@ fn fork_selection_only_adds_configured_profiles_to_the_source() {
     assert_eq!(names(&added), ["audit"]);
 
     assert!(matches!(
-        configured.select_fork_additions(Some("-baseline")),
+        configured.parse_fork_additions(Some("-baseline")),
         Err(EgressProfileSelectionError::ForkRemoval)
     ));
-    for header in ["", "audit", "+missing", "+audit +audit", "+audit\t+sensor"] {
+    for header in ["", "audit", "+Audit", "+audit +audit", "+audit\t+sensor"] {
         assert!(
-            configured.select_fork_additions(Some(header)).is_err(),
+            matches!(
+                configured.parse_fork_additions(Some(header)),
+                Err(EgressProfileSelectionError::InvalidRequest)
+            ),
             "{header}"
         );
     }
+    // Configuration is checked separately, at admission, so a replay can parse
+    // a name the operator has since removed.
+    let missing = configured.parse_fork_additions(Some("+missing")).unwrap();
+    assert!(matches!(
+        configured.ensure_configured(&missing),
+        Err(EgressProfileSelectionError::Unconfigured(name)) if name == "missing"
+    ));
 }
 
 #[test]

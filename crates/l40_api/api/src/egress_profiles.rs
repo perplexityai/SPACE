@@ -164,7 +164,7 @@ impl EgressProfiles {
             .map(|(name, _)| name.clone())
             .collect();
         if let Some(header) = header {
-            for (add, name) in self.parse_tokens(header)? {
+            for (add, name) in self.parse_tokens(header, true)? {
                 if add {
                     selected.insert(name);
                 } else {
@@ -180,8 +180,10 @@ impl EgressProfiles {
 
     /// Profiles a fork adds to its source's saved selection. A fork reuses the
     /// source's effective policy and the uncomposed base is not stored, so a fork
-    /// can add profiles but cannot remove one.
-    pub(crate) fn select_fork_additions(
+    /// can add profiles but cannot remove one. Only the syntax is checked here:
+    /// an exact retry must still replay after an operator removes a profile, so
+    /// [`Self::ensure_configured`] runs only when a fork is admitted.
+    pub(crate) fn parse_fork_additions(
         &self,
         header: Option<&str>,
     ) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
@@ -189,7 +191,7 @@ impl EgressProfiles {
             return Ok(EgressProfileSelection::default());
         };
         let mut names = BTreeSet::new();
-        for (add, name) in self.parse_tokens(header)? {
+        for (add, name) in self.parse_tokens(header, false)? {
             if !add {
                 tracing::warn!("fork requested an egress profile removal");
                 egress_profile("unknown", EgressProfileOutcome::InvalidRequest);
@@ -197,15 +199,37 @@ impl EgressProfiles {
             }
             names.insert(name);
         }
-        for name in &names {
+        Ok(EgressProfileSelection { names })
+    }
+
+    /// Rejects names this process has no definition for.
+    pub(crate) fn ensure_configured(
+        &self,
+        selection: &EgressProfileSelection,
+    ) -> Result<(), EgressProfileSelectionError> {
+        for name in &selection.names {
+            self.require_configured(name)?;
+        }
+        for name in &selection.names {
             egress_profile(&name.0, EgressProfileOutcome::Ready);
         }
-        Ok(EgressProfileSelection { names })
+        Ok(())
+    }
+
+    fn require_configured(&self, name: &ProfileName) -> Result<(), EgressProfileSelectionError> {
+        if self.0.contains_key(name) {
+            return Ok(());
+        }
+        // Unknown names are untrusted and unbounded; do not use them as metric tags.
+        tracing::warn!("unconfigured egress profile requested");
+        egress_profile("unknown", EgressProfileOutcome::Unconfigured);
+        Err(EgressProfileSelectionError::Unconfigured(name.0.clone()))
     }
 
     fn parse_tokens(
         &self,
         header: &str,
+        check_configured: bool,
     ) -> Result<Vec<(bool, ProfileName)>, EgressProfileSelectionError> {
         let mut seen = BTreeSet::new();
         let mut tokens = Vec::new();
@@ -221,12 +245,9 @@ impl EgressProfiles {
             if !seen.insert(name.clone()) {
                 return Err(invalid_request());
             }
-            self.0.get(&name).ok_or_else(|| {
-                // Unknown names are untrusted and unbounded; do not use them as metric tags.
-                tracing::warn!("unconfigured egress profile requested");
-                egress_profile("unknown", EgressProfileOutcome::Unconfigured);
-                EgressProfileSelectionError::Unconfigured(raw_name.to_owned())
-            })?;
+            if check_configured {
+                self.require_configured(&name)?;
+            }
             tokens.push((add, name));
         }
         Ok(tokens)
@@ -365,15 +386,23 @@ impl crate::controllers::sandbox::SandboxController {
     }
 
     /// Like [`Self::select_egress_profiles`] for a fork: only federated forks may
-    /// add profiles, and only additions are accepted.
-    pub(crate) fn select_fork_egress_profile_additions(
+    /// add profiles, and only additions are accepted. Configuration is checked
+    /// separately, by [`Self::ensure_egress_profiles_configured`].
+    pub(crate) fn parse_fork_egress_profile_additions(
         &self,
         headers: &axum::http::HeaderMap,
         federated: bool,
     ) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
         match federated_selection_header(headers, federated)? {
-            Some(header) => self.egress_profiles.select_fork_additions(header),
+            Some(header) => self.egress_profiles.parse_fork_additions(header),
             None => Ok(EgressProfileSelection::default()),
         }
+    }
+
+    pub(crate) fn ensure_egress_profiles_configured(
+        &self,
+        selection: &EgressProfileSelection,
+    ) -> Result<(), EgressProfileSelectionError> {
+        self.egress_profiles.ensure_configured(selection)
     }
 }

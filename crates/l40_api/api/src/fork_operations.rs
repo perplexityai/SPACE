@@ -559,16 +559,27 @@ pub struct ForkTargetConfig {
 pub(crate) enum ForkSandboxPayload {
     #[serde(rename = "1")]
     V1(ForkSandboxPayloadV1),
+    /// The V1 body for a fork that adds egress profiles. Executors that predate
+    /// additions cannot decode it, so they fail the fork instead of completing
+    /// it without the added profiles.
+    #[serde(rename = "2")]
+    V2(ForkSandboxPayloadV1),
 }
 
 impl ForkSandboxPayload {
     pub fn into_v1(self) -> ForkSandboxPayloadV1 {
-        let Self::V1(payload) = self;
-        payload
+        match self {
+            Self::V1(payload) | Self::V2(payload) => payload,
+        }
     }
 
-    pub fn v1(payload: ForkSandboxPayloadV1) -> Self {
-        Self::V1(payload)
+    /// Wraps `payload` in the oldest version that can carry it.
+    pub fn wrap(payload: ForkSandboxPayloadV1) -> Self {
+        if payload.egress_profile_additions().is_some() {
+            Self::V2(payload)
+        } else {
+            Self::V1(payload)
+        }
     }
 }
 
@@ -1037,7 +1048,7 @@ fn prepare_fork_operation(
         input.source_sandbox_id,
         pplx_space_env_vars::env_flag_var(FORK_PUBLIC_TARGET_ID_ENV, false),
     );
-    let payload_json = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
+    let payload_json = serde_json::to_value(ForkSandboxPayload::wrap(payload))?;
     Ok(PreparedForkOperation {
         source_id,
         payload_json,
