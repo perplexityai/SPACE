@@ -48,15 +48,17 @@ impl K8sStore {
         conn: &mut PgConnection,
         sandbox_id: SandboxId,
     ) -> Result<Option<SandboxExecutionRow>, SubstrateError> {
+        let what = "failed to query active Kubernetes execution row";
         pplx_space_sandbox_store::k8s_executions::active_execution(
             &mut *conn,
             sandbox_id,
             super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
         )
         .await
-        .map_err(sqlx::Error::from)
-        .and_then(|record| record.map(SandboxExecutionRow::try_from).transpose())
-        .db_context("failed to query active Kubernetes execution row")
+        .db_context(what)?
+        .map(SandboxExecutionRow::try_from)
+        .transpose()
+        .map_err(|error| error.failed(what))
     }
 
     pub(super) async fn insert_active_execution_claim_in(
@@ -76,6 +78,7 @@ impl K8sStore {
         .db_context("failed to allocate Kubernetes execution generation")?;
         let pod_name = Self::execution_pod_name(sandbox_uuid, generation);
 
+        let what = "failed to insert Kubernetes execution row";
         let row = pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
             &mut *conn,
             sandbox_uuid,
@@ -84,9 +87,10 @@ impl K8sStore {
             &self.namespace,
         )
         .await
-        .map_err(sqlx::Error::from)
-        .and_then(|record| record.map(SandboxExecutionRow::try_from).transpose())
-        .db_context("failed to insert Kubernetes execution row")?;
+        .db_context(what)?
+        .map(SandboxExecutionRow::try_from)
+        .transpose()
+        .map_err(|error| error.failed(what))?;
 
         let created = row.is_some();
         let row = match row {
@@ -967,15 +971,17 @@ impl K8sStore {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<ActiveExecutionStatusRow>, SubstrateError> {
+        let what = "failed to query pod metadata";
         pplx_space_sandbox_store::k8s_executions::active_execution_status(
             &self.pool,
             sandbox_id,
             super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
         )
         .await
-        .map_err(sqlx::Error::from)
-        .and_then(|status| status.map(ActiveExecutionStatusRow::try_from).transpose())
-        .db_context("failed to query pod metadata")
+        .db_context(what)?
+        .map(ActiveExecutionStatusRow::try_from)
+        .transpose()
+        .map_err(|error| error.failed(what))
     }
 }
 
