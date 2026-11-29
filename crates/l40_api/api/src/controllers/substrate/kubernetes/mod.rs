@@ -145,11 +145,11 @@ const CREATE_READY_BUDGET: Duration = crate::controllers::substrate::NODE_RPC_BL
 /// inner readiness wait — which knows which phase stalled and records the
 /// timeout metrics — fires strictly before the outer budget cancels it with
 /// a generic phase-less `Timeout`. Without the margin, an inner deadline at
-/// or above the budget (the default `create_data_plane_ready_timeout` of
-/// 120s, or the ~600s evacuation command-ready wait) never fires, and every
-/// budget-bounded readiness timeout loses its phase attribution. One slow
-/// probe round costs ~1.5s (500ms TCP connect + 1s command probe), so 5s
-/// covers a full round plus the poll sleep.
+/// or above the budget (an operator-raised `create_data_plane_ready_timeout`
+/// at or above [`CREATE_READY_BUDGET`], or the ~600s evacuation command-ready
+/// wait) never fires, and every budget-bounded readiness timeout loses its
+/// phase attribution. One slow probe round costs ~1.5s (500ms TCP connect +
+/// 1s command probe), so 5s covers a full round plus the poll sleep.
 const READY_WAIT_PHASE_MARGIN: Duration = Duration::from_secs(5);
 const _: () = assert!(
     READY_WAIT_PHASE_MARGIN.as_secs() < CREATE_READY_BUDGET.as_secs(),
@@ -161,21 +161,37 @@ const _: () = assert!(
 );
 const _: () = assert!(
     PRESERVE_DECISION_BUDGET.as_secs()
+        + FAILED_CREATE_CLEANUP_BUDGET.as_secs()
+        + POST_CLEANUP_STORE_WRITE_BUDGET.as_secs()
         < crate::controllers::substrate::NODE_RPC_TIMEOUT
             .as_secs()
             .saturating_sub(CREATE_READY_BUDGET.as_secs()),
-    "preserve decision budget must fit inside the post-budget response margin"
+    "preserve decision, failed-create cleanup DELETE, and post-cleanup store writes must fit inside the post-budget response margin"
 );
-/// Bound on the slow-create *preserve decision* (`preservable_create_node`),
-/// which runs only after `CREATE_READY_BUDGET` has elapsed — i.e. inside the
-/// ~15s margin reserved for flushing the structured response before the
-/// node-RPC channel timeout fires. The decision reads the execution row, may
-/// fall through to an unbounded apiserver `GET /pods/{name}` on a cache miss,
-/// and runs a 500ms proxy TCP probe; left unbounded, a slow GET could itself
-/// consume the margin and re-trip the very latency cliff this path exists to
-/// avoid. Capping it well below the margin means a slow decision degrades to
-/// teardown (the pre-preserve behavior) rather than overrunning the response.
+/// Shared wall-clock bound on post-`CREATE_READY_BUDGET` pre-cleanup checks on
+/// the readiness-failure path (`preservable_create_node` plus the pre-`DELETE`
+/// absence check in `create_execution`), which run inside the ~15s margin
+/// reserved for flushing a structured response before the node-RPC channel
+/// timeout fires. `preservable_create_node` reads the execution row, may fall
+/// through to a cold apiserver `GET /pods/{name}` on a cache miss, and runs a
+/// 500ms proxy TCP probe; bounding both pre-`DELETE` steps under one
+/// `PRESERVE_DECISION_BUDGET` deadline, the pod `DELETE` under
+/// `FAILED_CREATE_CLEANUP_BUDGET`, and post-cleanup Postgres bookkeeping under
+/// `POST_CLEANUP_STORE_WRITE_BUDGET` keeps total post-readiness work strictly
+/// inside `NODE_RPC_TIMEOUT − CREATE_READY_BUDGET` (`12s < 15s`), leaving ~3s
+/// for response flush and degrading to teardown when pre-cleanup checks run slow.
 const PRESERVE_DECISION_BUDGET: Duration = Duration::from_secs(5);
+/// Wall-clock bound on the best-effort `DELETE /pods/{name}` step inside
+/// `cleanup_failed_create_pod`. Runs on the teardown fallback after
+/// `CREATE_READY_BUDGET` and up to `PRESERVE_DECISION_BUDGET` have elapsed, and
+/// precedes `POST_CLEANUP_STORE_WRITE_BUDGET` (`5s + 5s + 2s = 12s < 15s`).
+const FAILED_CREATE_CLEANUP_BUDGET: Duration = Duration::from_secs(5);
+/// Wall-clock bound on the post-`DELETE` (or post-preserve) Postgres bookkeeping
+/// writes (`forget_pod_tracking_if_generation_attempt_and_pod_uid`,
+/// `execution_generation_retired`, and attempt-lease release) so database lock
+/// contention after pod cleanup cannot push `create_execution` past
+/// `NODE_RPC_TIMEOUT`.
+const POST_CLEANUP_STORE_WRITE_BUDGET: Duration = Duration::from_secs(2);
 // The preserve decision must finish well within the response margin
 // (`NODE_RPC_TIMEOUT − CREATE_READY_BUDGET`) so it can never push the create
 // past the node-RPC channel timeout. Leave room for the response flush too,
@@ -390,6 +406,7 @@ impl PodIp {
 struct ResolvedPodInstance {
     ip: PodIp,
     source: support::PodIpSource,
+    pod_name: String,
     pod_uid: Option<PodUid>,
     generation: i64,
     /// The sandbox row read with the execution was `restoring`. A path that
@@ -462,7 +479,41 @@ pub struct KubernetesState {
     /// an expired fence (`SPACE_RESTORE_DISPATCH_FENCE_ENABLED`, default off).
     pub restore_dispatch_fence: RestoreDispatchFence,
     pub caches: Arc<K8sCaches>,
+    pub(in crate::controllers::substrate::kubernetes) node_get_coalescer: NodeGetCoalescer,
 }
+
+pub(in crate::controllers::substrate::kubernetes) struct NodeLookupCoalescer {
+    next_flight_seq: std::sync::atomic::AtomicU64,
+    pub(in crate::controllers::substrate::kubernetes) primary:
+        pplx_space_work_coalescer::WorkCoalescer<
+            String,
+            (u64, Arc<Node>),
+            (u64, self::support::PodNodePlacementError),
+        >,
+    pub(in crate::controllers::substrate::kubernetes) confirm:
+        pplx_space_work_coalescer::WorkCoalescer<
+            (String, u64),
+            Arc<Node>,
+            self::support::PodNodePlacementError,
+        >,
+}
+
+impl NodeLookupCoalescer {
+    pub(in crate::controllers::substrate::kubernetes) fn new() -> Self {
+        Self {
+            next_flight_seq: std::sync::atomic::AtomicU64::new(1),
+            primary: pplx_space_work_coalescer::WorkCoalescer::new(),
+            confirm: pplx_space_work_coalescer::WorkCoalescer::new(),
+        }
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) fn next_flight_seq(&self) -> u64 {
+        self.next_flight_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+type NodeGetCoalescer = Arc<NodeLookupCoalescer>;
 
 /// Failure initializing [`KubernetesState`] from the environment.
 #[derive(Debug, thiserror::Error)]
@@ -523,6 +574,7 @@ impl KubernetesState {
             client,
             sandbox_namespace,
             caches,
+            node_get_coalescer: Arc::new(NodeLookupCoalescer::new()),
             create_command_ready_timeout,
             create_data_plane_ready_timeout,
             k8s_blocking_delete_timeout: DEFAULT_K8S_BLOCKING_DELETE_TIMEOUT,
@@ -1039,6 +1091,7 @@ impl KubernetesSubstrate {
     #[cfg(test)]
     pub(crate) fn mark_pod_watch_error_for_test(&self) {
         self.pod_client_index.mark_watch_error();
+        self.pod_events.notify_state_change_for_test();
     }
 
     /// Count `ids`'s live sandboxes from the sandbox-pod reflector. See

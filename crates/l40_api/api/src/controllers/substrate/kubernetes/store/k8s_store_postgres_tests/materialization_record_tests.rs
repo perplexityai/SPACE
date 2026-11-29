@@ -244,6 +244,7 @@ async fn every_clearing_writer_stamps_the_pod_it_clears() -> TestResult {
                 rematerialized,
                 generation,
                 SandboxLifecycle::Started,
+                None,
             )
             .await?
     );
@@ -479,6 +480,7 @@ async fn confirmed_node_addresses_follow_the_recorded_pod() -> TestResult {
                 sandbox_id,
                 generation,
                 SandboxLifecycle::Started,
+                None,
             )
             .await?
     );

@@ -1177,6 +1177,9 @@ impl KubernetesSubstrate {
                 sandbox.id,
                 claim.row.generation,
                 claim_lifecycle,
+                activation_attempt
+                    .as_ref()
+                    .and(claim.row.activation_attempt_id),
             )
             .await?
         {

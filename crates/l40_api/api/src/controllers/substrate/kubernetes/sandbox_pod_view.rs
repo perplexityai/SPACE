@@ -587,13 +587,46 @@ pub(super) struct SandboxPodWriter {
 
 impl SandboxPodWriter {
     pub(super) fn apply_watcher_event(&mut self, event: &watcher::Event<SandboxPodView>) {
-        // Indexes first. It matters at `InitDone`: the store's swap releases
-        // the readiness waiters, and nothing ready should read an index that
-        // hasn't caught up. No reader joins them, so the brief lead on other
-        // events is harmless.
+        // `network_slots` always leads `store` so readiness waiters woken at
+        // `InitDone` never read a slot index that hasn't caught up. For
+        // `client_pods`, `Init` and `InitApply` run before `store` so
+        // `healthy_watch_generation()` clears before a re-list begins, while
+        // events that restore health run *after* `store` updates: `InitDone`
+        // publishes only after the rebuilt store swaps in so re-lists never
+        // expose pre-disconnect entries under a healthy generation, and
+        // `reflect_sandbox_pods` uses `apply_watcher_event_deferring_recovery`
+        // + `finish_watch_recovery` to drain buffered incremental replay
+        // batches into `store` before clearing `watch_failing`.
         self.network_slots.apply(event);
-        self.client_pods.apply(event);
-        self.store.apply_watcher_event(event);
+        if matches!(event, watcher::Event::Init | watcher::Event::InitApply(_)) {
+            self.client_pods.apply(event);
+            self.store.apply_watcher_event(event);
+        } else {
+            self.store.apply_watcher_event(event);
+            self.client_pods.apply(event);
+        }
+    }
+
+    pub(super) fn apply_watcher_event_deferring_recovery(
+        &mut self,
+        event: &watcher::Event<SandboxPodView>,
+    ) {
+        self.network_slots.apply(event);
+        if matches!(event, watcher::Event::Init | watcher::Event::InitApply(_)) {
+            self.client_pods.apply_deferring_recovery(event);
+            self.store.apply_watcher_event(event);
+        } else {
+            self.store.apply_watcher_event(event);
+            self.client_pods.apply_deferring_recovery(event);
+        }
+    }
+
+    pub(super) fn finish_watch_recovery(&self) {
+        self.client_pods.finish_watch_recovery();
+    }
+
+    pub(super) fn is_watch_failing(&self) -> bool {
+        self.client_pods.is_watch_failing()
     }
 
     /// The watch returned an error; see [`ClientLivePods::mark_watch_error`].

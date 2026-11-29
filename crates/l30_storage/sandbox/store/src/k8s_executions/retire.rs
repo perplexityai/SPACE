@@ -150,6 +150,146 @@ pub async fn finish_generation_attempt(
         > 0)
 }
 
+/// [`finish_generation_attempt`], additionally requiring a non-blank
+/// `expected_pod_uid` and refusing when the row either records a different
+/// `pod_uid` or has already cleared a previously materialized pod back to
+/// `NULL` (`pod_materialized_at IS NOT NULL`). Retires both a failed create
+/// whose `pod_uid` was never persisted (`pod_uid IS NULL` and
+/// `pod_materialized_at IS NULL`) and one that persisted `expected_pod_uid`,
+/// while sparing any same-generation successor pod (whether its UID has been
+/// recorded or the row was reset/re-claimed after a materialized pod).
+pub async fn finish_generation_attempt_and_pod_uid(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+    activation_attempt_id: SandboxActivationAttemptId,
+    expected_pod_uid: &str,
+    state: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+             SET active = FALSE,
+                 state = $1,
+                 pod_ip = NULL,
+                 terminated_at = COALESCE(terminated_at, NOW()),
+                 updated_at = NOW()
+             WHERE sandbox_id = $2
+               AND active
+               AND generation = $3
+               AND activation_attempt_id = $4
+               AND NULLIF(BTRIM($5::TEXT), '') IS NOT NULL
+               AND (
+                   NULLIF(BTRIM(pod_uid), '') = BTRIM($5::TEXT)
+                   OR (
+                       NULLIF(BTRIM(pod_uid), '') IS NULL
+                       AND pod_materialized_at IS NULL
+                   )
+               )"
+    ))
+    .bind(state)
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(activation_attempt_id)
+    .bind(expected_pod_uid)
+    .execute(executor.into_sqlx())
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// [`finish_generation`] for explicit teardown (`Delete` / `Retire`), only
+/// while that execution's pod UID still matches `expected_pod_uid` (with blanks
+/// read as `NULL`, matching [`finish_fenced`]) and — when `expected_updated_at`
+/// is supplied — `updated_at` has not moved since the caller verified the
+/// unmaterialized execution's pod was absent on Kubernetes. Does not gate on
+/// `'recovering'` or `'creating'` age so explicit teardown can retire a
+/// verified-absent claim immediately while sparing a newly materialized or
+/// refreshed replacement.
+pub async fn finish_generation_pod_uid(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+    expected_pod_uid: Option<&str>,
+    expected_updated_at: Option<time::OffsetDateTime>,
+    state: &str,
+) -> Result<bool, DbError> {
+    let expected_pod_uid = expected_pod_uid
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty());
+    Ok(sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+             SET active = FALSE,
+                 state = $1,
+                 pod_ip = NULL,
+                 terminated_at = COALESCE(terminated_at, NOW()),
+                 updated_at = NOW()
+             WHERE sandbox_id = $2
+               AND active
+               AND generation = $3
+               AND NULLIF(BTRIM(pod_uid), '') IS NOT DISTINCT FROM $4::TEXT
+               AND ($5::TIMESTAMPTZ IS NULL OR updated_at = $5)"
+    ))
+    .bind(state)
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(expected_pod_uid)
+    .bind(expected_updated_at)
+    .execute(executor.into_sqlx())
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// [`finish_generation`] for passive missing-pod observations during
+/// resolution, only while that execution's pod UID still matches
+/// `expected_pod_uid` (with blanks read as `NULL`, matching [`finish_fenced`]).
+/// When `expected_pod_uid` is `None` (or blank), an unmaterialized `'recovering'`
+/// execution is never retired (an in-flight start/wake claim has not created its
+/// pod yet), and an unmaterialized `'creating'` execution is retired only after
+/// its `updated_at` has aged past `creating_claim_ttl`, sparing an active
+/// restore or create claim whose lease was refreshed concurrently while its pod
+/// UID is still `NULL`.
+/// `false` when a same-generation successor recorded a different pod UID, an
+/// unmaterialized `'recovering'` or fresh `'creating'` claim is active, or no
+/// active execution matches.
+pub async fn finish_missing_pod_generation_pod_uid(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+    expected_pod_uid: Option<&str>,
+    creating_claim_ttl: std::time::Duration,
+    state: &str,
+) -> Result<bool, DbError> {
+    let expected_pod_uid = expected_pod_uid
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty());
+    Ok(sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+             SET active = FALSE,
+                 state = $1,
+                 pod_ip = NULL,
+                 terminated_at = COALESCE(terminated_at, NOW()),
+                 updated_at = NOW()
+             WHERE sandbox_id = $2
+               AND active
+               AND generation = $3
+               AND NULLIF(BTRIM(pod_uid), '') IS NOT DISTINCT FROM $4::TEXT
+               AND ($4::TEXT IS NOT NULL
+                    OR (state <> 'recovering'
+                        AND (state <> 'creating'
+                             OR updated_at <= NOW() - make_interval(secs => $5))))"
+    ))
+    .bind(state)
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(expected_pod_uid)
+    .bind(creating_claim_ttl.as_secs_f64())
+    .execute(executor.into_sqlx())
+    .await?
+    .rows_affected()
+        > 0)
+}
+
 /// Retire `sandbox_id`'s active execution at `generation` as `replaced`
 /// while it is still an unmaterialized `creating` claim (no pod UID or IP)
 /// held by `activation_attempt_id` (`None` matches an execution holding

@@ -4,6 +4,10 @@
 use super::*;
 use pplx_space_accounts::NodeId;
 
+#[path = "teardown/unfenced.rs"]
+mod unfenced;
+use unfenced::{NoRuntimePodStep, UnfencedPostCleanupOutcome, UnfencedTeardownTarget};
+
 /// The address a fenced teardown may send its in-VM stop to, derived from the
 /// execution row and the pod the fence check already verified.
 ///
@@ -32,13 +36,26 @@ fn fenced_runtime_pod_ip(
     let live_pod = live_pod?;
     if live_pod.is_deleting()
         || terminal_pod_phase(live_pod).is_some()
-        || live_pod.unschedulable_message().is_some()
+        || unbound_unschedulable_message(live_pod).is_some()
     {
         return None;
     }
     current_pod_ip_with_source(live_pod, active.pod_uid.as_ref(), active.pod_ip.as_deref())
         .ok()
         .flatten()
+}
+
+/// Error returned when unfenced teardown loses its pod or execution-row fence
+/// after skipping worker cleanup: `Delete` returns `NodeDeleteNotAdmitted` so
+/// `cluster_delete_must_defer_control_plane` preserves the `sandboxes` row and
+/// retries instead of deleting the control-plane record with a live pod still
+/// running; `Retire` returns retryable `Unavailable`.
+fn unfenced_teardown_fence_lost_error(mode: ExecutionTeardown, message: String) -> SubstrateError {
+    if mode.sends_sandbox_delete() {
+        SubstrateError::NodeDeleteNotAdmitted { message }
+    } else {
+        SubstrateError::Unavailable { message }
+    }
 }
 
 /// Whether the node reports an ambiguously acknowledged delete as admitted:
@@ -415,42 +432,6 @@ impl KubernetesSubstrate {
         .await
     }
 
-    /// The address an unfenced teardown stops and deletes the active
-    /// execution's runtime at (see [`Self::confirmed_runtime`]).
-    async fn confirmed_unfenced_runtime(
-        &self,
-        sandbox_id: SandboxId,
-        mode: ExecutionTeardown,
-        stop_route: RetireStopRoute,
-    ) -> Result<Option<PodIp>, SubstrateError> {
-        let Some(pod) = self.resolve_pod_instance(sandbox_id).await? else {
-            return Ok(None);
-        };
-        let node_name = match pod.source {
-            PodIpSource::Published => None,
-            PodIpSource::NodeReported => self
-                .store
-                .active_execution_status(sandbox_id)
-                .await?
-                .and_then(|active| active.k8s_node_name),
-        };
-        let pod_name = K8sStore::execution_pod_name(sandbox_id, pod.generation);
-        let target = PodProxyWaitTarget {
-            pod_name: &pod_name,
-            pod_uid: pod.pod_uid.as_ref().map(PodUid::as_str),
-            generation: pod.generation,
-        };
-        self.confirmed_runtime(
-            sandbox_id,
-            (pod.ip, pod.source),
-            &target,
-            node_name.as_deref(),
-            mode,
-            stop_route,
-        )
-        .await
-    }
-
     /// `pod_ip` when the teardown may stop and delete `target`'s runtime
     /// there: a published address as it is, a node-reported one only once the
     /// worker the teardown will use confirms the execution (see
@@ -478,13 +459,25 @@ impl KubernetesSubstrate {
                 .teardown_worker(pod_ip, RetireStopRoute::Node, node_name)
                 .await;
         }
-        let (_, mut client) = worker.map_err(|cause| SubstrateError::Failed {
-            message: format!(
+        let (_, mut client) = worker.map_err(|cause| {
+            let message = format!(
                 "{cause} confirming the node-reported address {pod_ip} of sandbox {sandbox_id}; \
                  keeping execution tracked for retry"
-            ),
+            );
+            if mode.sends_sandbox_delete() {
+                SubstrateError::NodeDeleteNotAdmitted { message }
+            } else {
+                SubstrateError::Failed { message }
+            }
         })?;
-        Self::runtime_at(&mut client, sandbox_id, pod_ip, target).await
+        Self::runtime_at(&mut client, sandbox_id, pod_ip, target)
+            .await
+            .map_err(|err| match err {
+                SubstrateError::Failed { message } if mode.sends_sandbox_delete() => {
+                    SubstrateError::NodeDeleteNotAdmitted { message }
+                }
+                other => other,
+            })
     }
 
     /// The pod object the fence decision is made against.
@@ -625,314 +618,475 @@ impl KubernetesSubstrate {
         };
         // A fenced teardown already has its address, derived from the pod the
         // fence verified. The unfenced path resolves one now: best-effort, and
-        // never letting a missing runtime block the teardown. When the tracked
-        // pod has nothing to talk to — no IP yet, or `Pending+Unschedulable` —
-        // `confirmed_unfenced_runtime` returns `Unavailable`; treat that as "no live
+        // never letting a missing runtime block the teardown. A pod with no IP
+        // yet returns `Ok(None)`, while `Pending+Unschedulable` or a missing /
+        // `InternalIP`-less Kubernetes `Node` surfaces
+        // `ResolvePodInstanceError::NoReachableRuntime`; treat both as "no live
         // runtime" and fall through to the pod-delete loop instead of
-        // short-circuiting. Genuine infra faults still propagate.
-        let pod_ip = match &fenced {
-            Some(fenced) => {
-                self.confirmed_fenced_runtime(sandbox_id, fenced, mode, stop_route)
-                    .await?
-            }
-            None => match self
-                .confirmed_unfenced_runtime(sandbox_uuid, mode, stop_route)
-                .await
-            {
-                Ok(pod_ip) => pod_ip,
-                Err(err) if delete_can_skip_runtime_cleanup(&err) => {
-                    tracing::info!(
-                        sandbox_id = %sandbox_id,
-                        reason = %err,
-                        "tracked sandbox pod has no reachable runtime; skipping in-VM cleanup and deleting pod object"
-                    );
-                    None
-                }
-                Err(err) => return Err(err),
-            },
-        };
-        // Tracks whether anything has actually been done yet, so a refusal
-        // arriving later can tell a compensating caller whether undoing its
-        // own transition is still honest.
-        let mut progress = TeardownProgress::NothingMutated;
-        if let Some(pod_ip) = pod_ip {
-            // Retire preserves the stopped local disk by stopping the runtime
-            // and enqueueing an explicit current-instance backup before pod
-            // tracking is forgotten. Once tracking is inactive, the
-            // failed-cleanup retry scan no longer has a source execution to
-            // address; abort on stop/backup failure so the retry loop keeps the
-            // pod and execution row visible. Delete goes straight to sbx-mgr's
-            // guarded delete: a pre-delete Stop would turn an in-flight
-            // `Suspending` row into `Stopping` and erase the publication fence.
-            let node_name = fenced
-                .as_ref()
-                .and_then(|fenced| fenced.node_name.as_deref());
-            let mut worker = self.teardown_worker(pod_ip, stop_route, node_name).await;
-            // A delete must reach sbx-mgr to be admitted. The pod's IP reaches
-            // it only through the pod's own network namespace, which a dead VM
-            // can take with it while the node itself answers (a runtime crash,
-            // or a quarantined sandbox an operator then discarded). The node's
-            // node-api, found by the execution's node name, still reaches the
-            // same sbx-mgr, which admits the delete or refuses it as before.
-            if worker.is_err()
-                && mode.sends_sandbox_delete()
-                && stop_route == RetireStopRoute::Execution
-            {
-                // A fenced teardown stays pinned to the node its fence read:
-                // asking what is active now could name a successor. Only an
-                // unfenced delete, which targets whatever execution backs the
-                // sandbox, reads the execution's node here.
-                let execution_node = match (&fenced, node_name) {
-                    (Some(_), node) => node.map(str::to_owned),
-                    (None, _) => self
-                        .store
-                        .active_execution_status(sandbox_id)
+        // short-circuiting. Genuine infra faults (`ResolvePodInstanceError::Substrate`)
+        // still propagate.
+        for allow_precondition_retry in [true, false] {
+            let unfenced_freshness = if allow_precondition_retry {
+                FenceReadFreshness::CacheIsEnough
+            } else {
+                FenceReadFreshness::MustBeAuthoritative
+            };
+            let mut no_runtime_pod_fence = None;
+            let mut unfenced_live_target = None;
+            let mut unfenced_absent = None;
+            let mut preconnected_worker: Option<(String, RuntimeClient)> = None;
+            let mut pod_ip = match &fenced {
+                Some(fenced) => {
+                    self.confirmed_fenced_runtime(sandbox_id, fenced, mode, stop_route)
                         .await?
-                        .and_then(|active| active.k8s_node_name),
-                };
-                if let Some(node) = execution_node.as_deref() {
-                    let unreachable = worker.as_ref().err().cloned().unwrap_or_default();
-                    worker = self
-                        .teardown_worker(pod_ip, RetireStopRoute::Node, Some(node))
-                        .await
-                        .map_err(|node_cause| format!("{unreachable}; {node_cause}"));
                 }
-            }
-            if let Ok((endpoint_addr, mut client)) = worker {
-                if mode.sends_sandbox_stop() {
-                    let stop_result = client
-                        .stop_sandbox(pplx_space_sbx_mgr_client::proto::StopRequest {
-                            sandbox_id: sandbox_id.to_string(),
-                            template_filter: None,
-                            blocking: true,
-                            immediate_kill: false,
-                        })
-                        .await;
-                    if let Err(err) = stop_result {
-                        return Err(SubstrateError::Failed {
-                            message: format!(
-                                "in-VM stop failed during execution retire; keeping execution tracked for retry: {err}"
-                            ),
+                None => match self
+                    .confirmed_unfenced_runtime(sandbox_uuid, mode, stop_route, unfenced_freshness)
+                    .await
+                {
+                    Ok(UnfencedTeardownTarget::LiveRuntime { pod_ip, target }) => {
+                        unfenced_live_target = Some(target);
+                        pod_ip
+                    }
+                    Ok(UnfencedTeardownTarget::Absent(absent)) => {
+                        unfenced_absent = Some(absent);
+                        None
+                    }
+                    Err(err) if delete_can_skip_runtime_cleanup(&err) => {
+                        tracing::info!(
+                            sandbox_id = %sandbox_id,
+                            reason = %err,
+                            "tracked sandbox pod has no reachable runtime; skipping in-VM cleanup and deleting pod object"
+                        );
+                        let ResolvePodInstanceError::NoReachableRuntime { pod_fence, err } = err
+                        else {
+                            unreachable!(
+                                "delete_can_skip_runtime_cleanup matches NoReachableRuntime"
+                            );
+                        };
+                        let Some(pod_fence) = pod_fence else {
+                            return Err(unfenced_teardown_fence_lost_error(
+                                mode,
+                                format!(
+                                    "{err}; refusing unfenced pod teardown without UID precondition"
+                                ),
+                            ));
+                        };
+                        no_runtime_pod_fence = Some(pod_fence);
+                        None
+                    }
+                    Err(err) => {
+                        let err = err.into_substrate_error();
+                        return Err(match err {
+                            SubstrateError::Unavailable { message }
+                            | SubstrateError::Timeout { message, .. }
+                                if mode.sends_sandbox_delete() =>
+                            {
+                                SubstrateError::NodeDeleteNotAdmitted { message }
+                            }
+                            other => other,
                         });
                     }
-                    // Past this point the sandbox is stopped whatever any
-                    // later fence check says, so a refusal from here on must
-                    // not read as "nothing happened".
-                    progress = TeardownProgress::RuntimeStopped;
-                    match enqueue_artifact_backup_with_client(
-                        &mut client,
-                        &endpoint_addr,
-                        sandbox_id,
-                        ArtifactKind::Disk,
-                        BackupSource::CurrentInstance,
-                    )
-                    .await
-                    {
-                        Ok(_) => {}
-                        Err(err) if retire_can_skip_backup_enqueue_error(&err) => {
-                            tracing::info!(
-                                sandbox_id = %sandbox_id,
-                                error = %err,
-                                "stopped-disk backup skipped during execution retire because \
-                                 sbx-mgr has no sandbox row or terminally refused the backup"
-                            );
+                },
+            };
+            let mut no_runtime_deleted_pod = None;
+            if let Some(target_pod) = no_runtime_pod_fence.take() {
+                match self
+                    .delete_or_reroute_no_runtime_pod(sandbox_uuid, mode, &target_pod)
+                    .await?
+                {
+                    NoRuntimePodStep::Deleted(outcome) => {
+                        no_runtime_deleted_pod = Some((target_pod, outcome));
+                    }
+                    NoRuntimePodStep::RouteLiveIp { pod_ip: ip, target } => {
+                        pod_ip = Some(ip);
+                        unfenced_live_target = Some(target);
+                    }
+                    NoRuntimePodStep::RoutePreconnectedWorker { worker, target } => {
+                        preconnected_worker = Some(*worker);
+                        unfenced_live_target = Some(target);
+                    }
+                }
+            }
+            // Tracks whether anything has actually been done yet, so a refusal
+            // arriving later can tell a compensating caller whether undoing its
+            // own transition is still honest.
+            let mut progress = TeardownProgress::NothingMutated;
+            if pod_ip.is_some() || preconnected_worker.is_some() {
+                // Retire preserves the stopped local disk by stopping the runtime
+                // and enqueueing an explicit current-instance backup before pod
+                // tracking is forgotten. Once tracking is inactive, the
+                // failed-cleanup retry scan no longer has a source execution to
+                // address; abort on stop/backup failure so the retry loop keeps the
+                // pod and execution row visible. Delete goes straight to sbx-mgr's
+                // guarded delete: a pre-delete Stop would turn an in-flight
+                // `Suspending` row into `Stopping` and erase the publication fence.
+                let node_name = fenced
+                    .as_ref()
+                    .and_then(|fenced| fenced.node_name.as_deref());
+                let worker = match preconnected_worker.take() {
+                    Some(worker) => Ok(worker),
+                    None => {
+                        let pod_ip = pod_ip.expect("checked pod_ip or preconnected_worker");
+                        let mut worker = self.teardown_worker(pod_ip, stop_route, node_name).await;
+                        // A delete must reach sbx-mgr to be admitted. The pod's IP reaches
+                        // it only through the pod's own network namespace, which a dead VM
+                        // can take with it while the node itself answers (a runtime crash,
+                        // or a quarantined sandbox an operator then discarded). The node's
+                        // node-api, found by the execution's node name, still reaches the
+                        // same sbx-mgr, which admits the delete or refuses it as before.
+                        if worker.is_err()
+                            && mode.sends_sandbox_delete()
+                            && stop_route == RetireStopRoute::Execution
+                        {
+                            // A fenced teardown stays pinned to the node its fence read:
+                            // asking what is active now could name a successor. Only an
+                            // unfenced delete, which targets whatever execution backs the
+                            // sandbox, reads the execution's node here.
+                            let execution_node = match (&fenced, node_name) {
+                                (Some(_), node) => node.map(str::to_owned),
+                                (None, _) => self
+                                    .store
+                                    .active_execution_status(sandbox_id)
+                                    .await?
+                                    .and_then(|active| active.k8s_node_name),
+                            };
+                            if let Some(node) = execution_node.as_deref() {
+                                let unreachable =
+                                    worker.as_ref().err().cloned().unwrap_or_default();
+                                worker = self
+                                    .teardown_worker(pod_ip, RetireStopRoute::Node, Some(node))
+                                    .await
+                                    .map_err(|node_cause| format!("{unreachable}; {node_cause}"));
+                            }
                         }
-                        Err(err) => {
+                        worker
+                    }
+                };
+                if let Ok((endpoint_addr, mut client)) = worker {
+                    if mode.sends_sandbox_stop() {
+                        let stop_result = client
+                            .stop_sandbox(pplx_space_sbx_mgr_client::proto::StopRequest {
+                                sandbox_id: sandbox_id.to_string(),
+                                template_filter: None,
+                                blocking: true,
+                                immediate_kill: false,
+                            })
+                            .await;
+                        if let Err(err) = stop_result {
                             return Err(SubstrateError::Failed {
                                 message: format!(
-                                    "stopped-disk backup enqueue failed during execution retire; keeping execution tracked for retry: {err}"
+                                    "in-VM stop failed during execution retire; keeping execution tracked for retry: {err}"
                                 ),
                             });
                         }
+                        // Past this point the sandbox is stopped whatever any
+                        // later fence check says, so a refusal from here on must
+                        // not read as "nothing happened".
+                        progress = TeardownProgress::RuntimeStopped;
+                        match enqueue_artifact_backup_with_client(
+                            &mut client,
+                            &endpoint_addr,
+                            sandbox_id,
+                            ArtifactKind::Disk,
+                            BackupSource::CurrentInstance,
+                        )
+                        .await
+                        {
+                            Ok(_) => {}
+                            Err(err) if retire_can_skip_backup_enqueue_error(&err) => {
+                                tracing::info!(
+                                    sandbox_id = %sandbox_id,
+                                    error = %err,
+                                    "stopped-disk backup skipped during execution retire because \
+                                     sbx-mgr has no sandbox row or terminally refused the backup"
+                                );
+                            }
+                            Err(err) => {
+                                return Err(SubstrateError::Failed {
+                                    message: format!(
+                                        "stopped-disk backup enqueue failed during execution retire; keeping execution tracked for retry: {err}"
+                                    ),
+                                });
+                            }
+                        }
                     }
-                }
-                if mode.sends_sandbox_delete() {
-                    let node_delete_wait = self.budgets.teardown_node_delete_wait;
-                    let node_delete = tokio::time::timeout(
-                        node_delete_wait,
-                        client.delete_sandbox(pplx_space_sbx_mgr_client::proto::DeleteRequest {
-                            sandbox_id: sandbox_id.to_string(),
-                            template_filter: None,
-                            blocking: false,
-                            discard_retained_filesystem_reason: None,
-                        }),
-                    )
-                    .await;
-                    let error = match node_delete {
-                        Ok(Ok(_)) => None,
-                        Ok(Err(error)) => Some(error),
-                        Err(_elapsed) => Some(tonic::Status::deadline_exceeded(
-                            "node-local delete admission did not answer within its wait budget",
-                        )),
-                    };
-                    if let Some(error) = error {
-                        match classify_sandbox_delete_rpc_error(&error) {
-                            SandboxDeleteRpcErrorDisposition::DeferTeardown => {
-                                return Err(SubstrateError::SuspendInFlight {
-                                    message: format!(
-                                        "sandbox {sandbox_id} node-local delete deferred while suspend publication is pending: {error}"
-                                    ),
-                                });
-                            }
-                            SandboxDeleteRpcErrorDisposition::RetainedFilesystemOnlyCopy => {
-                                return Err(SubstrateError::RetainedFilesystemOnlyCopy {
-                                    message: format!(
-                                        "sandbox {sandbox_id} node-local delete refused because the retained filesystem may be the only copy: {error}"
-                                    ),
-                                });
-                            }
-                            SandboxDeleteRpcErrorDisposition::ProbeAdmission => {
-                                // A lost reply does not cancel durable cleanup.
-                                // Conversely, a transport or storage error is
-                                // not evidence that admission ever happened.
-                                if !node_delete_admitted(&mut client, sandbox_id).await {
-                                    return Err(SubstrateError::NodeDeleteNotAdmitted {
+                    if mode.sends_sandbox_delete() {
+                        let node_delete_wait = self.budgets.teardown_node_delete_wait;
+                        let node_delete = tokio::time::timeout(
+                            node_delete_wait,
+                            client.delete_sandbox(
+                                pplx_space_sbx_mgr_client::proto::DeleteRequest {
+                                    sandbox_id: sandbox_id.to_string(),
+                                    template_filter: None,
+                                    blocking: false,
+                                    discard_retained_filesystem_reason: None,
+                                },
+                            ),
+                        )
+                        .await;
+                        let error = match node_delete {
+                            Ok(Ok(_)) => None,
+                            Ok(Err(error)) => Some(error),
+                            Err(_elapsed) => Some(tonic::Status::deadline_exceeded(
+                                "node-local delete admission did not answer within its wait budget",
+                            )),
+                        };
+                        if let Some(error) = error {
+                            match classify_sandbox_delete_rpc_error(&error) {
+                                SandboxDeleteRpcErrorDisposition::DeferTeardown => {
+                                    return Err(SubstrateError::SuspendInFlight {
                                         message: format!(
-                                            "sandbox {sandbox_id} node-local delete admission is unconfirmed; keeping execution tracked for retry: {error}"
+                                            "sandbox {sandbox_id} node-local delete deferred while suspend publication is pending: {error}"
                                         ),
                                     });
                                 }
-                                tracing::debug!(
-                                    sandbox_id = %sandbox_id,
-                                    error = %error,
-                                    "confirmed node-local delete admission after an ambiguous reply"
-                                );
+                                SandboxDeleteRpcErrorDisposition::RetainedFilesystemOnlyCopy => {
+                                    return Err(SubstrateError::RetainedFilesystemOnlyCopy {
+                                        message: format!(
+                                            "sandbox {sandbox_id} node-local delete refused because the retained filesystem may be the only copy: {error}"
+                                        ),
+                                    });
+                                }
+                                SandboxDeleteRpcErrorDisposition::ProbeAdmission => {
+                                    // A lost reply does not cancel durable cleanup.
+                                    // Conversely, a transport or storage error is
+                                    // not evidence that admission ever happened.
+                                    if !node_delete_admitted(&mut client, sandbox_id).await {
+                                        return Err(SubstrateError::NodeDeleteNotAdmitted {
+                                            message: format!(
+                                                "sandbox {sandbox_id} node-local delete admission is unconfirmed; keeping execution tracked for retry: {error}"
+                                            ),
+                                        });
+                                    }
+                                    tracing::debug!(
+                                        sandbox_id = %sandbox_id,
+                                        error = %error,
+                                        "confirmed node-local delete admission after an ambiguous reply"
+                                    );
+                                }
                             }
                         }
                     }
-                }
-            } else if let Err(cause) = worker {
-                if mode.sends_sandbox_delete() {
-                    return Err(SubstrateError::NodeDeleteNotAdmitted {
-                        message: format!(
-                            "{cause} for node-local delete admission; keeping execution tracked for retry"
-                        ),
-                    });
-                }
-                if mode.requires_stop_success() {
-                    return Err(SubstrateError::Failed {
-                        message: format!(
-                            "{cause} for in-VM stop during execution retire; \
+                } else if let Err(cause) = worker {
+                    if mode.sends_sandbox_delete() {
+                        return Err(SubstrateError::NodeDeleteNotAdmitted {
+                            message: format!(
+                                "{cause} for node-local delete admission; keeping execution tracked for retry"
+                            ),
+                        });
+                    }
+                    if mode.requires_stop_success() {
+                        return Err(SubstrateError::Failed {
+                            message: format!(
+                                "{cause} for in-VM stop during execution retire; \
                              keeping execution tracked for retry"
-                        ),
-                    });
+                            ),
+                        });
+                    }
                 }
             }
-        }
 
-        let placement_clock = if mode.preserves_placement_freshness() {
-            PlacementClock::Preserve
-        } else {
-            PlacementClock::Bump
-        };
+            let placement_clock = if mode.preserves_placement_freshness() {
+                PlacementClock::Preserve
+            } else {
+                PlacementClock::Bump
+            };
 
-        // A fenced teardown deletes exactly the pod the caller observed, under
-        // its precondition, and nothing else. The unfenced loop below sweeps
-        // every *tracked* name, which on a race includes a successor
-        // generation's pod — a name the caller never saw and no precondition
-        // attached to the observed pod could protect.
-        if let Some((fence, fenced)) = pod_fence.zip(fenced.as_ref()) {
-            // The check proved no pod, which means it held because the pod was
-            // *absent* — and between that check and here it can materialize.
-            // There is nothing to precondition on, so there is nothing safe to
-            // delete: an unconditional delete would remove a live pod nobody
-            // identified. Releasing tracking would be no
-            // better — a materialized pod with no active execution row is an
-            // orphan the failed-cleanup pass can no longer collect — so absence
-            // is re-proven authoritatively first, as late as possible.
-            if fenced.verified_pod_uid.is_none()
-                && let Some(materialized) =
-                    fetch_sandbox_pod_uncached(&self.k8s, fence.pod_name.as_str())
-                        .await
-                        .map_err(|err| SubstrateError::Failed {
-                            message: format!("failed to re-read an unfenceable sandbox pod: {err}"),
-                        })?
-            {
-                if let Some(observed_uid) = materialized.uid() {
-                    self.hydrate_materialized_pod_uid(
+            // A fenced teardown deletes exactly the pod the caller observed, under
+            // its precondition, and nothing else. The unfenced loop below sweeps
+            // every *tracked* name, which on a race includes a successor
+            // generation's pod — a name the caller never saw and no precondition
+            // attached to the observed pod could protect.
+            if let Some((fence, fenced)) = pod_fence.zip(fenced.as_ref()) {
+                // The check proved no pod, which means it held because the pod was
+                // *absent* — and between that check and here it can materialize.
+                // There is nothing to precondition on, so there is nothing safe to
+                // delete: an unconditional delete would remove a live pod nobody
+                // identified. Releasing tracking would be no
+                // better — a materialized pod with no active execution row is an
+                // orphan the failed-cleanup pass can no longer collect — so absence
+                // is re-proven authoritatively first, as late as possible.
+                if fenced.verified_pod_uid.is_none()
+                    && let Some(materialized) =
+                        fetch_sandbox_pod_uncached(&self.k8s, fence.pod_name.as_str())
+                            .await
+                            .map_err(|err| SubstrateError::Failed {
+                                message: format!(
+                                    "failed to re-read an unfenceable sandbox pod: {err}"
+                                ),
+                            })?
+                {
+                    if let Some(observed_uid) = materialized.uid() {
+                        self.hydrate_materialized_pod_uid(
+                            sandbox_id,
+                            &fenced.identity,
+                            observed_uid,
+                            materialized.client_id().as_ref(),
+                        )
+                        .await;
+                    }
+                    return Ok(self.refuse_fenced_teardown(
                         sandbox_id,
-                        &fenced.identity,
-                        observed_uid,
-                        materialized.client_id().as_ref(),
-                    )
-                    .await;
+                        fence,
+                        PodFenceMismatch::PodIdentityUnverified,
+                        progress,
+                    ));
                 }
-                return Ok(self.refuse_fenced_teardown(
-                    sandbox_id,
-                    fence,
-                    PodFenceMismatch::PodIdentityUnverified,
-                    progress,
-                ));
-            }
-            if let Some(pod_uid) = fenced.verified_pod_uid.as_ref() {
-                match delete_sandbox_pod_fenced(
-                    &self.k8s,
-                    &fence.pod_name,
-                    pod_uid,
-                    fence.resource_version.as_ref(),
-                )
-                .await
-                .map_err(|err| SubstrateError::Failed {
-                    message: format!("failed to delete fenced sandbox pod: {err}"),
-                })? {
-                    // A delete that removed the object is destructive too, so
-                    // a refusal from here on must not report otherwise. Never
-                    // downgrades a stop that already ran.
-                    FencedPodDeleteOutcome::Deleted => {
-                        if progress == TeardownProgress::NothingMutated {
-                            progress = TeardownProgress::PodDeleted;
+                if let Some(pod_uid) = fenced.verified_pod_uid.as_ref() {
+                    match delete_sandbox_pod_fenced(
+                        &self.k8s,
+                        &fence.pod_name,
+                        pod_uid,
+                        fence.resource_version.as_ref(),
+                    )
+                    .await
+                    .map_err(|err| SubstrateError::Failed {
+                        message: format!("failed to delete fenced sandbox pod: {err}"),
+                    })? {
+                        // A delete that removed the object is destructive too, so
+                        // a refusal from here on must not report otherwise. Never
+                        // downgrades a stop that already ran.
+                        FencedPodDeleteOutcome::Deleted => {
+                            if progress == TeardownProgress::NothingMutated {
+                                progress = TeardownProgress::PodDeleted;
+                            }
+                        }
+                        FencedPodDeleteOutcome::NotFound => {}
+                        FencedPodDeleteOutcome::PreconditionFailed => {
+                            return Ok(self.refuse_fenced_teardown(
+                                sandbox_id,
+                                fence,
+                                self.classify_delete_precondition_rejection(
+                                    pod_uid,
+                                    &fence.pod_name,
+                                )
+                                .await,
+                                progress,
+                            ));
                         }
                     }
-                    FencedPodDeleteOutcome::NotFound => {}
-                    FencedPodDeleteOutcome::PreconditionFailed => {
-                        return Ok(self.refuse_fenced_teardown(
+                }
+                // Strictly-older generations are provably not the successor, and
+                // nothing else reliably collects them once this sandbox leaves the
+                // failed-cleanup scan. The successor's own generation is excluded
+                // by the bound, not by a name comparison.
+                self.delete_tracked_pods(
+                    self.store
+                        .tracked_execution_pod_names_before_generation(
                             sandbox_id,
-                            fence,
-                            self.classify_delete_precondition_rejection(pod_uid, &fence.pod_name)
-                                .await,
-                            progress,
+                            fenced.identity.generation.unwrap_or(i64::MIN),
+                        )
+                        .await?,
+                )
+                .await?;
+
+                // Generation-guarded, so a successor installed while this teardown
+                // ran keeps its execution row instead of being retired out from
+                // under itself. The guard is a CAS, which makes this the one step
+                // that closes its own window rather than narrowing it.
+                if !self
+                    .store
+                    .forget_fenced_pod_tracking(sandbox_uuid, &fenced.identity, placement_clock)
+                    .await?
+                {
+                    return self
+                        .classify_lost_tracking_release(sandbox_id, fence, progress)
+                        .await;
+                }
+                return Ok(RetireExecutionOutcome::Retired);
+            }
+
+            if let Some((target_pod, delete_outcome)) = no_runtime_deleted_pod {
+                match delete_outcome {
+                    FencedPodDeleteOutcome::Deleted | FencedPodDeleteOutcome::NotFound => {
+                        self.delete_tracked_pods(
+                            self.store
+                                .tracked_execution_pod_names_before_generation(
+                                    sandbox_id,
+                                    target_pod.generation,
+                                )
+                                .await?,
+                        )
+                        .await?;
+                        if !self
+                            .store
+                            .forget_pod_tracking_if_generation_and_pod_uid(
+                                sandbox_uuid,
+                                target_pod.generation,
+                                target_pod.tracked_pod_uid.as_ref().map(PodUid::as_str),
+                                target_pod.tracked_updated_at,
+                                placement_clock,
+                            )
+                            .await?
+                        {
+                            if self
+                                .store
+                                .active_execution_status(sandbox_uuid)
+                                .await?
+                                .is_none_or(|row| is_suspended_lifecycle(&row.lifecycle))
+                            {
+                                return Ok(RetireExecutionOutcome::Retired);
+                            }
+                            return Err(unfenced_teardown_fence_lost_error(
+                                mode,
+                                format!(
+                                    "sandbox pod {} teardown lost its execution fence to a concurrent successor for sandbox {sandbox_id}; keeping execution tracking",
+                                    target_pod.pod_name
+                                ),
+                            ));
+                        }
+                        return Ok(RetireExecutionOutcome::Retired);
+                    }
+                    FencedPodDeleteOutcome::PreconditionFailed if allow_precondition_retry => {
+                        tracing::info!(
+                            sandbox_id = %sandbox_id,
+                            pod_name = %target_pod.pod_name,
+                            pod_uid = %target_pod.pod_uid,
+                            resource_version = ?target_pod.resource_version,
+                            "sandbox pod without reachable runtime changed before teardown delete; re-resolving runtime"
+                        );
+                        continue;
+                    }
+                    FencedPodDeleteOutcome::PreconditionFailed => {
+                        return Err(unfenced_teardown_fence_lost_error(
+                            mode,
+                            format!(
+                                "Kubernetes sandbox pod {} changed concurrently while tearing down unaddressed execution; retry teardown",
+                                target_pod.pod_name
+                            ),
                         ));
                     }
                 }
             }
-            // Strictly-older generations are provably not the successor, and
-            // nothing else reliably collects them once this sandbox leaves the
-            // failed-cleanup scan. The successor's own generation is excluded
-            // by the bound, not by a name comparison.
-            self.delete_tracked_pods(
-                self.store
-                    .tracked_execution_pod_names_before_generation(
-                        sandbox_id,
-                        fenced.identity.generation.unwrap_or(i64::MIN),
-                    )
-                    .await?,
-            )
-            .await?;
 
-            // Generation-guarded, so a successor installed while this teardown
-            // ran keeps its execution row instead of being retired out from
-            // under itself. The guard is a CAS, which makes this the one step
-            // that closes its own window rather than narrowing it.
-            if !self
-                .store
-                .forget_fenced_pod_tracking(sandbox_uuid, &fenced.identity, placement_clock)
-                .await?
-            {
-                return self
-                    .classify_lost_tracking_release(sandbox_id, fence, progress)
-                    .await;
+            if let Some(live) = unfenced_live_target {
+                match self
+                    .finish_unfenced_live_teardown(
+                        sandbox_uuid,
+                        mode,
+                        placement_clock,
+                        allow_precondition_retry,
+                        live,
+                    )
+                    .await?
+                {
+                    UnfencedPostCleanupOutcome::RetryPrecondition => continue,
+                    UnfencedPostCleanupOutcome::Finished(outcome) => return Ok(outcome),
+                }
             }
-            return Ok(RetireExecutionOutcome::Retired);
+
+            return self
+                .finish_unfenced_absent_teardown(
+                    sandbox_uuid,
+                    mode,
+                    placement_clock,
+                    unfenced_absent.unwrap_or_default(),
+                )
+                .await;
         }
 
-        self.delete_tracked_pods(self.store.tracked_execution_pod_names(sandbox_id).await?)
-            .await?;
-
-        self.store
-            .forget_pod_tracking(sandbox_uuid, placement_clock)
-            .await?;
-
-        Ok(RetireExecutionOutcome::Retired)
+        unreachable!("two-pass unfenced teardown loop returns on second pass")
     }
 
     /// The worker a teardown sends its in-VM requests to, with the address it
@@ -962,21 +1116,28 @@ impl KubernetesSubstrate {
             RetireStopRoute::Node => {
                 let node_name =
                     node_name.ok_or_else(|| "the execution names no node".to_string())?;
-                let target = NodeApiTarget {
-                    managed_by: SpaceNodeManagedBy::Kubernetes,
-                    role: SpaceNodeRole::Worker,
-                    direct_endpoint: None,
-                    substrate_node_id: Some(node_name),
-                };
-                let endpoint_addr = self
-                    .try_resolve_node_api_endpoint(&target)
-                    .map_err(|error| format!("no node-api on node {node_name} ({error})"))?;
-                let client = Self::worker_client_at(&endpoint_addr, connect_timeout)
-                    .await
-                    .ok_or_else(|| format!("node-api at {endpoint_addr} unreachable"))?;
-                Ok((endpoint_addr, client))
+                self.teardown_node_worker(node_name).await
             }
         }
+    }
+
+    pub(super) async fn teardown_node_worker(
+        &self,
+        node_name: &str,
+    ) -> Result<(String, RuntimeClient), String> {
+        let target = NodeApiTarget {
+            managed_by: SpaceNodeManagedBy::Kubernetes,
+            role: SpaceNodeRole::Worker,
+            direct_endpoint: None,
+            substrate_node_id: Some(node_name),
+        };
+        let endpoint_addr = self
+            .try_resolve_node_api_endpoint(&target)
+            .map_err(|error| format!("no node-api on node {node_name} ({error})"))?;
+        let client = Self::worker_client_at(&endpoint_addr, self.budgets.teardown_worker_connect)
+            .await
+            .ok_or_else(|| format!("node-api at {endpoint_addr} unreachable"))?;
+        Ok((endpoint_addr, client))
     }
 
     /// Idempotent best-effort delete of each tracked pod name. An already-gone

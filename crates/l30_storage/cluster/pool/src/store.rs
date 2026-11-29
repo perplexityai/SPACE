@@ -1938,6 +1938,37 @@ impl WarmPoolStore {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Return a claimed warm-pool slot to `ready` while rotating `ready_at` to
+    /// `NOW()` so a slot whose pod has not yet settled to `Running` in the API
+    /// pod reflector moves behind older already-settled `ready` slots on
+    /// `ORDER BY ready_at ASC`.
+    pub async fn release_lagging_claimed_slot(
+        &self,
+        claim_id: Uuid,
+        reserved_sandbox_id: SandboxId,
+    ) -> Result<bool> {
+        let released_state = PoolSlotState::Claimed.release()?;
+        let result = sqlx::query(sql!(
+            "UPDATE kubernetes_pool_slots
+             SET state = $1,
+                 claim_id = NULL,
+                 claimed_at = NULL,
+                 ready_at = NOW(),
+                 updated_at = NOW()
+             WHERE claim_id = $2
+               AND reserved_sandbox_id = $3
+               AND state = $4"
+        ))
+        .bind(released_state.as_str())
+        .bind(claim_id)
+        .bind(reserved_sandbox_id)
+        .bind(PoolSlotState::Claimed.as_str())
+        .execute((&self.pool).into_sqlx())
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Strip the claim id from a claimed slot without changing its state, so
     /// the slot can never satisfy another claim and the stale-claimed sweep
     /// collects its pod after the claim timeout. Used when the claimed pod
@@ -2096,6 +2127,44 @@ impl WarmPoolStore {
             .await?;
 
         Ok(row.is_some())
+    }
+
+    /// Reserve a stale, unbound `claimed` slot for pod teardown by stripping
+    /// `claim_id` while keeping `state = 'claimed'` and `claimed_at` intact.
+    ///
+    /// Committing this single-statement `UPDATE` before the external Kubernetes
+    /// pod `DELETE` avoids holding a row lock across network I/O while closing
+    /// the ownership race with [`Self::release_claimed_slot`],
+    /// [`Self::release_lagging_claimed_slot`], and [`Self::bind_claimed_slot`]
+    /// (all of which CAS on `WHERE claim_id = $n`). If pod `DELETE` fails
+    /// transiently afterward, the row remains `state = 'claimed'` past
+    /// `older_than` so the next sweep re-fences and retries it.
+    pub async fn fence_stale_unbound_claimed_slot_for_delete(
+        &self,
+        slot_id: Uuid,
+        older_than: Duration,
+    ) -> Result<bool> {
+        let older_than_secs = i64::try_from(older_than.as_secs()).unwrap_or(i64::MAX);
+        let result = sqlx::query(sql!(
+            "UPDATE kubernetes_pool_slots s
+             SET claim_id = NULL,
+                 updated_at = NOW()
+             WHERE s.id = $1
+               AND s.state = 'claimed'
+               AND s.claimed_at IS NOT NULL
+               AND s.claimed_at <= NOW() - ($2 * INTERVAL '1 second')
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM sandboxes sb
+                   WHERE sb.id = s.reserved_sandbox_id
+               )"
+        ))
+        .bind(slot_id)
+        .bind(older_than_secs)
+        .execute((&self.pool).into_sqlx())
+        .await?;
+
+        Ok(result.rows_affected() > 0)
     }
 
     /// Return the subset of `slot_ids` that still have a `kubernetes_pool_slots`

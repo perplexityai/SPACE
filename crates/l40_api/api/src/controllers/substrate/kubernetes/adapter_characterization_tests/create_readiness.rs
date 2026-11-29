@@ -35,13 +35,14 @@ const TEST_PRESERVE_DECISION: Duration = Duration::from_millis(500);
 
 /// Shortened create budgets over the test substrate's `base`: the inner
 /// readiness phases get 300 ms and the outer budget fires 300 ms later. A
-/// readiness wait parked on node discovery reaches it after the test
+/// readiness wait parked on its placement write reaches it after the test
 /// substrate's short reflector wait, well inside the outer budget.
 fn test_create_budgets(base: SubstrateBudgets) -> SubstrateBudgets {
     SubstrateBudgets {
         create_ready: Duration::from_millis(600),
         create_ready_phase_margin: Duration::from_millis(300),
         preserve_decision: TEST_PRESERVE_DECISION,
+        failed_create_cleanup: Duration::from_millis(350),
         ..base
     }
 }
@@ -53,6 +54,7 @@ fn phase_ending_budgets(base: SubstrateBudgets) -> SubstrateBudgets {
         create_ready: SubstrateBudgets::DEFAULT.create_ready,
         create_ready_phase_margin: SubstrateBudgets::DEFAULT.create_ready_phase_margin,
         preserve_decision: TEST_PRESERVE_DECISION,
+        failed_create_cleanup: Duration::from_millis(350),
         ..base
     }
 }
@@ -126,20 +128,63 @@ async fn active_attempt(pool: &PgPool, sandbox_id: SandboxId) -> Result<Option<U
     .await?)
 }
 
+/// Verifies create IP-readiness pod `GET` bounds alongside positive watch/poll
+/// readiness:
+/// - `ReadyOnWatch` and `ReadyOnPoll` cover non-failing `Pending` initial `GET`s
+///   that settle via the pod watch or follow-up poll without deleting the pod.
+/// - `GetTimeoutBeforePhaseDeadline` (stalled `readiness_pod_get` timeouts),
+///   `Throttled429`, and `Server503` verify that stalled or transiently failing
+///   readiness `GET`s fail fast with retryable `SubstrateError::Unavailable`
+///   and delete the carrier pod rather than stacking unbounded client `GET`s.
+/// - `Server503DeleteRejected` verifies that when the cleanup pod `DELETE` also
+///   fails (`503`), the error is demoted to non-retryable `SubstrateError::Failed`
+///   so callers don't retry `create` and leave behind a second orphaned pod.
+/// - `PhaseElapsed` verifies an outer readiness phase deadline preempting the
+///   in-flight `GET` surfaces `WaitReadyTimeoutPhase::PodNeverReady`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StalledGetOutcome {
+enum ReadinessGetOutcome {
     ReadyOnWatch,
     ReadyOnPoll,
+    StalledWatchRecoversViaBoundedPoll,
+    ReplacedAfterReadiness,
+    DisappearedAfterReadiness,
+    MissingNodeAfterReadiness,
+    PlacementDeadlineAfterReadiness,
+    LostFenceAfterReadiness,
+    GetTimeoutBeforePhaseDeadline,
+    Throttled429,
+    Server503,
+    Server503DeleteRejected,
     PhaseElapsed,
+    PhaseElapsedHangingCleanup,
 }
 
 #[rstest::rstest]
-#[case::watch_observes_the_running_pod(StalledGetOutcome::ReadyOnWatch)]
-#[case::polling_recovers_when_the_watch_ends(StalledGetOutcome::ReadyOnPoll)]
-#[case::the_phase_deadline_preempts_the_get(StalledGetOutcome::PhaseElapsed)]
+#[case::watch_observes_the_running_pod(ReadinessGetOutcome::ReadyOnWatch)]
+#[case::polling_recovers_when_the_watch_ends(ReadinessGetOutcome::ReadyOnPoll)]
+#[case::stalled_watch_recovers_via_bounded_poll(
+    ReadinessGetOutcome::StalledWatchRecoversViaBoundedPoll
+)]
+#[case::replaced_after_readiness_fails_closed(ReadinessGetOutcome::ReplacedAfterReadiness)]
+#[case::disappeared_after_readiness_cleans_up(ReadinessGetOutcome::DisappearedAfterReadiness)]
+#[case::missing_node_after_readiness_cleans_up(ReadinessGetOutcome::MissingNodeAfterReadiness)]
+#[case::placement_deadline_after_readiness_cleans_up(
+    ReadinessGetOutcome::PlacementDeadlineAfterReadiness
+)]
+#[case::lost_fence_after_readiness_preserves_successor(
+    ReadinessGetOutcome::LostFenceAfterReadiness
+)]
+#[case::get_timeout_fails_fast(ReadinessGetOutcome::GetTimeoutBeforePhaseDeadline)]
+#[case::throttled_429_fails_fast(ReadinessGetOutcome::Throttled429)]
+#[case::server_503_fails_fast(ReadinessGetOutcome::Server503)]
+#[case::server_503_with_rejected_cleanup_is_demoted(ReadinessGetOutcome::Server503DeleteRejected)]
+#[case::the_phase_deadline_preempts_the_get(ReadinessGetOutcome::PhaseElapsed)]
+#[case::the_phase_deadline_bounds_hanging_cleanup_get(
+    ReadinessGetOutcome::PhaseElapsedHangingCleanup
+)]
 #[tokio::test(flavor = "current_thread")]
 async fn create_bounds_stalled_readiness_pod_gets(
-    #[case] expected: StalledGetOutcome,
+    #[case] expected: ReadinessGetOutcome,
 ) -> TestResult {
     if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
@@ -150,87 +195,739 @@ async fn create_bounds_stalled_readiness_pod_gets(
     let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
     let pod_name = Arc::new(Mutex::new(String::new()));
     let reply_pod_name = Arc::clone(&pod_name);
-    let pod_gets = AtomicUsize::new(0);
-    let stalled_gets = if expected == StalledGetOutcome::ReadyOnPoll {
-        2
-    } else {
-        1
-    };
-    let (client, log) = scripted_kube_client(move |request| {
-        let mut pod_name = reply_pod_name.lock().unwrap();
-        match request.method {
-            Method::POST if request.path == PODS_PATH => {
-                *pod_name = requested_pod_name(request);
-                pod_reply(&running_pod(&pod_name, sandbox_id, None))
-            }
-            Method::GET if request.path == pod_path(&pod_name) => {
-                if pod_gets.fetch_add(1, Ordering::Relaxed) < stalled_gets {
-                    KubeReply::Hang
-                } else if expected == StalledGetOutcome::PhaseElapsed {
-                    kube_status(StatusCode::NOT_FOUND, "NotFound")
-                } else {
-                    pod_reply(&running_pod(&pod_name, sandbox_id, Some(WORKER_NODE)))
+    let reply_pool = db.pool.clone();
+    let pod_gets = Arc::new(AtomicUsize::new(0));
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let stalled_watch_senders: Arc<
+        Mutex<Vec<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>>,
+    > = Arc::default();
+    let reply_stalled_watch_senders = Arc::clone(&stalled_watch_senders);
+    let placement_nodes_lock: Arc<tokio::sync::Mutex<Option<Transaction<'static, Postgres>>>> =
+        Arc::default();
+    let reply_placement_nodes_lock = Arc::clone(&placement_nodes_lock);
+    let (hang_get_tx, mut hang_get_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (client, log) = scripted_kube_client_async(move |request| {
+        let reply_pod_name = Arc::clone(&reply_pod_name);
+        let reply_pool = reply_pool.clone();
+        let pod_gets = Arc::clone(&pod_gets);
+        let delete_calls = Arc::clone(&delete_calls);
+        let stalled_watch_senders = Arc::clone(&reply_stalled_watch_senders);
+        let placement_nodes_lock = Arc::clone(&reply_placement_nodes_lock);
+        let hang_get_tx = hang_get_tx.clone();
+        async move {
+            let pending = |name: &str| {
+                let mut pod =
+                    sandbox_pod(name, &format!("{name}-uid"), sandbox_id, 1, "Pending", None);
+                // Leave the POST reply and initial Pending GET unassigned so
+                // `create_execution` must learn `WORKER_NODE` after readiness.
+                pod.spec.as_mut().expect("sandbox pod has a spec").node_name = None;
+                pod
+            };
+            let current_pod_name = if request.method == Method::POST && request.path == PODS_PATH {
+                let created_name = requested_pod_name(&request);
+                *reply_pod_name.lock().unwrap() = created_name.clone();
+                let mut created = pending(&created_name);
+                if matches!(
+                    expected,
+                    ReadinessGetOutcome::DisappearedAfterReadiness
+                        | ReadinessGetOutcome::PlacementDeadlineAfterReadiness
+                ) {
+                    // Pre-bind `node_name` on POST so `active_node_id` is already
+                    // `Some(worker_node_id())` before readiness runs; post-readiness
+                    // `Ok(None)` or `DeadlineElapsed` must still clean up the created pod.
+                    created
+                        .spec
+                        .as_mut()
+                        .expect("sandbox pod has a spec")
+                        .node_name = Some(WORKER_NODE.to_string());
                 }
+                return pod_reply(&created);
+            } else {
+                reply_pod_name.lock().unwrap().clone()
+            };
+            match request.method {
+                Method::GET if request.path == pod_path(&current_pod_name) => match expected {
+                    ReadinessGetOutcome::ReadyOnWatch | ReadinessGetOutcome::ReadyOnPoll => {
+                        if pod_gets.fetch_add(1, Ordering::Relaxed) == 0 {
+                            pod_reply(&pending(&current_pod_name))
+                        } else {
+                            pod_reply(&running_pod(
+                                &current_pod_name,
+                                sandbox_id,
+                                Some(WORKER_NODE),
+                            ))
+                        }
+                    }
+                    ReadinessGetOutcome::StalledWatchRecoversViaBoundedPoll => {
+                        pod_gets.fetch_add(1, Ordering::Relaxed);
+                        pod_reply(&running_pod(
+                            &current_pod_name,
+                            sandbox_id,
+                            Some(WORKER_NODE),
+                        ))
+                    }
+                    ReadinessGetOutcome::ReplacedAfterReadiness => {
+                        if pod_gets.fetch_add(1, Ordering::Relaxed) == 0 {
+                            pod_reply(&pending(&current_pod_name))
+                        } else {
+                            let mut replacement =
+                                running_pod(&current_pod_name, sandbox_id, Some(WORKER_NODE));
+                            replacement.metadata.uid =
+                                Some(format!("{current_pod_name}-replacement-uid"));
+                            pod_reply(&replacement)
+                        }
+                    }
+                    ReadinessGetOutcome::DisappearedAfterReadiness => {
+                        if pod_gets.fetch_add(1, Ordering::Relaxed) == 0 {
+                            let mut scheduled_pending = pending(&current_pod_name);
+                            scheduled_pending
+                                .spec
+                                .as_mut()
+                                .expect("sandbox pod has a spec")
+                                .node_name = Some(WORKER_NODE.to_string());
+                            pod_reply(&scheduled_pending)
+                        } else {
+                            kube_status(StatusCode::NOT_FOUND, "NotFound")
+                        }
+                    }
+                    ReadinessGetOutcome::MissingNodeAfterReadiness => {
+                        if pod_gets.fetch_add(1, Ordering::Relaxed) == 0 {
+                            pod_reply(&pending(&current_pod_name))
+                        } else {
+                            pod_reply(&running_pod(
+                                &current_pod_name,
+                                sandbox_id,
+                                Some("missing-worker"),
+                            ))
+                        }
+                    }
+                    ReadinessGetOutcome::PlacementDeadlineAfterReadiness => {
+                        if pod_gets.fetch_add(1, Ordering::Relaxed) == 0 {
+                            let mut scheduled_pending = pending(&current_pod_name);
+                            scheduled_pending
+                                .spec
+                                .as_mut()
+                                .expect("sandbox pod has a spec")
+                                .node_name = Some(WORKER_NODE.to_string());
+                            pod_reply(&scheduled_pending)
+                        } else {
+                            // Keep `spec.nodeName` immutable (`WORKER_NODE`) and
+                            // block the post-readiness placement write on `nodes`
+                            // so `remember_pod_node_placement_..._until_deadline`
+                            // hits `outer_deadline` (`DeadlineElapsed`).
+                            let mut lock = reply_pool
+                                .begin()
+                                .await
+                                .expect("begin placement nodes table lock");
+                            sqlx::query(sql!("LOCK TABLE nodes IN ACCESS EXCLUSIVE MODE"))
+                                .execute(&mut *lock)
+                                .await
+                                .expect("lock nodes table across post-readiness placement");
+                            *placement_nodes_lock.lock().await = Some(lock);
+                            pod_reply(&running_pod(
+                                &current_pod_name,
+                                sandbox_id,
+                                Some(WORKER_NODE),
+                            ))
+                        }
+                    }
+                    ReadinessGetOutcome::LostFenceAfterReadiness => {
+                        if pod_gets.fetch_add(1, Ordering::Relaxed) == 0 {
+                            pod_reply(&pending(&current_pod_name))
+                        } else {
+                            let successor_uid = format!("{current_pod_name}-successor-uid");
+                            pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+                                &reply_pool,
+                                sandbox_id,
+                                1,
+                                Some(&successor_uid),
+                                None,
+                            )
+                            .await
+                            .expect("advance row pod_uid to successor before placement write");
+                            pod_reply(&running_pod(
+                                &current_pod_name,
+                                sandbox_id,
+                                Some(WORKER_NODE),
+                            ))
+                        }
+                    }
+                    ReadinessGetOutcome::GetTimeoutBeforePhaseDeadline => {
+                        let _ = hang_get_tx.send(());
+                        KubeReply::Hang
+                    }
+                    ReadinessGetOutcome::PhaseElapsed => {
+                        if pod_gets.fetch_add(1, Ordering::Relaxed) == 0 {
+                            KubeReply::Hang
+                        } else {
+                            kube_status(StatusCode::NOT_FOUND, "NotFound")
+                        }
+                    }
+                    ReadinessGetOutcome::PhaseElapsedHangingCleanup => {
+                        let _ = hang_get_tx.send(());
+                        KubeReply::Hang
+                    }
+                    ReadinessGetOutcome::Throttled429 => {
+                        kube_status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests")
+                    }
+                    ReadinessGetOutcome::Server503 => {
+                        kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+                    }
+                    ReadinessGetOutcome::Server503DeleteRejected => {
+                        kube_status(StatusCode::SERVICE_UNAVAILABLE, "ReadinessGet503")
+                    }
+                },
+                Method::DELETE if request.path == pod_path(&current_pod_name) => {
+                    if let Some(lock) = placement_nodes_lock.lock().await.take() {
+                        // Roll back on the connection `lock` already owns before
+                        // touching `reply_pool`: `pg_test_db` caps the pool at 2
+                        // connections, and the timed-out placement transaction
+                        // holds the second connection until `LOCK TABLE nodes`
+                        // releases.
+                        lock.rollback()
+                            .await
+                            .expect("rollback placement nodes table lock");
+                    }
+                    match expected {
+                        ReadinessGetOutcome::Server503DeleteRejected => {
+                            kube_status(StatusCode::SERVICE_UNAVAILABLE, "CleanupDelete503")
+                        }
+                        ReadinessGetOutcome::LostFenceAfterReadiness => {
+                            kube_status(StatusCode::CONFLICT, "Conflict")
+                        }
+                        ReadinessGetOutcome::Throttled429
+                            if delete_calls.fetch_add(1, Ordering::Relaxed) == 0 =>
+                        {
+                            kube_status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests")
+                        }
+                        _ => kube_status(StatusCode::OK, "Success"),
+                    }
+                }
+                Method::GET
+                    if request.path == PODS_PATH
+                        && expected == ReadinessGetOutcome::StalledWatchRecoversViaBoundedPoll =>
+                {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    stalled_watch_senders.lock().unwrap().push(tx);
+                    KubeReply::WatchStream(rx)
+                }
+                Method::GET
+                    if request.path == "/api/v1/nodes/missing-worker"
+                        && expected == ReadinessGetOutcome::MissingNodeAfterReadiness =>
+                {
+                    kube_status(StatusCode::NOT_FOUND, "NotFound")
+                }
+                Method::GET
+                    if request.path == PODS_PATH
+                        && matches!(
+                            expected,
+                            ReadinessGetOutcome::ReadyOnWatch
+                                | ReadinessGetOutcome::ReplacedAfterReadiness
+                                | ReadinessGetOutcome::DisappearedAfterReadiness
+                                | ReadinessGetOutcome::MissingNodeAfterReadiness
+                                | ReadinessGetOutcome::PlacementDeadlineAfterReadiness
+                                | ReadinessGetOutcome::LostFenceAfterReadiness
+                        ) =>
+                {
+                    let watch_node =
+                        (expected == ReadinessGetOutcome::ReadyOnWatch).then_some(WORKER_NODE);
+                    KubeReply::WatchEvents(vec![serde_json::json!({
+                        "type": "MODIFIED",
+                        "object": running_pod(&current_pod_name, sandbox_id, watch_node),
+                    })])
+                }
+                Method::GET if request.path == PODS_PATH => KubeReply::WatchEvents(vec![]),
+                _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
             }
-            Method::GET
-                if request.path == PODS_PATH && expected == StalledGetOutcome::ReadyOnPoll =>
-            {
-                KubeReply::WatchEvents(vec![])
-            }
-            Method::GET if request.path == PODS_PATH => {
-                KubeReply::WatchEvents(vec![serde_json::json!({
-                    "type": "MODIFIED",
-                    "object": running_pod(&pod_name, sandbox_id, Some(WORKER_NODE)),
-                })])
-            }
-            _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
         }
     });
-    let mut substrate = substrate_on(db.pool.clone(), client, &worker);
-    if expected == StalledGetOutcome::PhaseElapsed {
-        substrate.budgets.readiness_pod_get = Duration::from_secs(1);
+    let cached_pods = if expected == ReadinessGetOutcome::StalledWatchRecoversViaBoundedPoll {
+        let expected_pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
+        let mut stale_pending = sandbox_pod(
+            &expected_pod_name,
+            &format!("{expected_pod_name}-uid"),
+            sandbox_id,
+            1,
+            "Pending",
+            None,
+        );
+        stale_pending
+            .spec
+            .as_mut()
+            .expect("sandbox pod has a spec")
+            .node_name = None;
+        vec![stale_pending]
     } else {
-        substrate.budgets.create_ready = Duration::from_millis(1_300);
-        substrate.budgets.readiness_pod_get = Duration::from_millis(40);
+        Vec::new()
+    };
+    let mut substrate =
+        substrate_with_inventory_caches_and_pool(cached_pods, vec![worker_node()], db.pool.clone());
+    substrate.k8s.client = client;
+    substrate.k8s.sandbox_proxy_port = worker.port;
+    substrate.budgets = test_create_budgets(substrate.budgets);
+    match expected {
+        ReadinessGetOutcome::PhaseElapsed => {
+            substrate.budgets.readiness_pod_get = Duration::from_secs(1);
+        }
+        ReadinessGetOutcome::PhaseElapsedHangingCleanup => {
+            substrate.budgets.create_ready = Duration::from_millis(400);
+            substrate.budgets.reflector_wait = Duration::ZERO;
+            substrate.budgets.readiness_pod_get = Duration::from_millis(200);
+        }
+        ReadinessGetOutcome::StalledWatchRecoversViaBoundedPoll => {
+            substrate.budgets.create_ready = Duration::from_millis(1_300);
+            substrate.budgets.reflector_wait = Duration::ZERO;
+            substrate.budgets.readiness_pod_get = Duration::from_millis(40);
+        }
+        ReadinessGetOutcome::ReadyOnWatch
+        | ReadinessGetOutcome::ReadyOnPoll
+        | ReadinessGetOutcome::ReplacedAfterReadiness
+        | ReadinessGetOutcome::DisappearedAfterReadiness
+        | ReadinessGetOutcome::MissingNodeAfterReadiness
+        | ReadinessGetOutcome::LostFenceAfterReadiness => {
+            // Non-hanging `GET` arms don't exercise `readiness_pod_get` expiry:
+            // give synchronous test-double replies normal headroom (`250ms`) so
+            // slow CI runners don't trip the fail-fast `503` budget on a fast
+            // `Pending` response, while keeping `create_ready` at `1_300ms` so
+            // `ReadyOnPoll` still exercises its `1s` post-watch poll cadence.
+            substrate.budgets.create_ready = Duration::from_millis(1_300);
+            substrate.budgets.readiness_pod_get = Duration::from_millis(250);
+        }
+        ReadinessGetOutcome::Throttled429
+        | ReadinessGetOutcome::Server503
+        | ReadinessGetOutcome::Server503DeleteRejected => {
+            // Give synchronous HTTP-error replies generous GET headroom so the
+            // resolver consumes the `429`/`503` response rather than racing the
+            // stalled-GET deadline.
+            substrate.budgets.create_ready = Duration::from_millis(1_300);
+            substrate.budgets.readiness_pod_get = Duration::from_secs(1);
+        }
+        ReadinessGetOutcome::GetTimeoutBeforePhaseDeadline => {
+            substrate.budgets.create_ready = Duration::from_millis(1_300);
+            substrate.budgets.reflector_wait = Duration::ZERO;
+            substrate.budgets.readiness_pod_get = Duration::from_millis(40);
+        }
+        ReadinessGetOutcome::PlacementDeadlineAfterReadiness => {
+            substrate.budgets.create_ready = Duration::from_millis(400);
+            substrate.budgets.reflector_wait = Duration::ZERO;
+            substrate.budgets.readiness_pod_get = Duration::from_secs(1);
+        }
     }
     let inputs = CreateInputs::new();
     let template_ref = inputs.template_ref();
     let mut request = inputs.create_request(sandbox_id, &template_ref);
     request.wait_until_ready = false;
 
-    let outcome = tokio::time::timeout(Duration::from_secs(2), substrate.create_execution(request))
-        .await
-        .map_err(|_| "create exceeded its readiness and cleanup budgets")?;
+    let outcome = if expected == ReadinessGetOutcome::PhaseElapsedHangingCleanup {
+        // Hold a blocking task before pausing Tokio time so Postgres TCP I/O
+        // doesn't auto-advance SQLx pool timers; verify both the readiness
+        // phase preemption and the `readiness_pod_get` (`200ms`) bound on the
+        // hanging post-timeout `err_defers_cleanup` pod `GET`.
+        let (release_clock, clock_released) = std::sync::mpsc::channel::<()>();
+        let clock_hold =
+            tokio::task::spawn_blocking(move || while clock_released.recv().is_ok() {});
+        tokio::time::pause();
+        let cleanup_budget = substrate.budgets.readiness_pod_get;
+        let phase_budget = substrate
+            .budgets
+            .create_ready
+            .saturating_sub(substrate.budgets.create_ready_phase_margin);
+        let mut create_fut = std::pin::pin!(substrate.create_execution(request));
+
+        let run_result: Result<Result<_, SubstrateError>, BoxError> = async {
+            let (cancel_wd1, wd_rx1) = std::sync::mpsc::channel::<()>();
+            tokio::select! {
+                biased;
+                observed = hang_get_rx.recv() => {
+                    observed.ok_or("readiness GET never reached apiserver")?;
+                }
+                early = &mut create_fut => {
+                    return Err(
+                        format!(
+                            "create_execution settled before readiness GET: {:?}",
+                            early.as_ref().err()
+                        )
+                        .into(),
+                    );
+                }
+                _ = tokio::task::spawn_blocking(move || {
+                    let _ = wd_rx1.recv_timeout(std::time::Duration::from_secs(2));
+                }) => {
+                    return Err("create_execution did not reach readiness GET within 2s".into());
+                }
+            }
+            drop(cancel_wd1);
+            tokio::task::yield_now().await;
+            tokio::time::advance(phase_budget + Duration::from_millis(5)).await;
+
+            let (cancel_wd2, wd_rx2) = std::sync::mpsc::channel::<()>();
+            tokio::select! {
+                biased;
+                observed = hang_get_rx.recv() => {
+                    observed.ok_or("cleanup read_sandbox_pod GET never reached apiserver")?;
+                }
+                early = &mut create_fut => {
+                    return Err(format!(
+                        "create_execution settled before cleanup read_sandbox_pod GET: {:?}",
+                        early.as_ref().err()
+                    )
+                    .into());
+                }
+                _ = tokio::task::spawn_blocking(move || {
+                    let _ = wd_rx2.recv_timeout(std::time::Duration::from_secs(2));
+                }) => {
+                    return Err(
+                        "create_execution did not reach cleanup read_sandbox_pod GET within 2s"
+                            .into(),
+                    );
+                }
+            }
+            drop(cancel_wd2);
+            tokio::task::yield_now().await;
+
+            let margin = Duration::from_millis(10);
+            tokio::time::advance(cleanup_budget - margin).await;
+            if futures_util::poll!(&mut create_fut).is_ready() {
+                return Err(
+                    "hanging cleanup GET must remain pending before readiness_pod_get expires"
+                        .into(),
+                );
+            }
+
+            tokio::time::advance(margin + Duration::from_millis(5)).await;
+            let (cancel_done_wd, done_wd_rx) = std::sync::mpsc::channel::<()>();
+            let outcome = tokio::select! {
+                done = &mut create_fut => Ok(done),
+                _ = tokio::task::spawn_blocking(move || {
+                    let _ = done_wd_rx.recv_timeout(std::time::Duration::from_secs(2));
+                }) => Err("hanging cleanup GET did not settle once readiness_pod_get expired".into()),
+            };
+            drop(cancel_done_wd);
+            outcome
+        }
+        .await;
+        tokio::time::resume();
+        drop(release_clock);
+        clock_hold.await?;
+        run_result?
+    } else {
+        // Exact sub-millisecond paused-clock boundary coverage for
+        // `fetch_sandbox_pod_until_deadline` lives in
+        // `pod_ops/read/tests/deadlines_and_teardown.rs` without Postgres TCP I/O.
+        let _ = &mut hang_get_rx;
+        let res = tokio::time::timeout(Duration::from_secs(2), substrate.create_execution(request))
+            .await
+            .map_err(|_| "create exceeded its readiness and cleanup budgets");
+        if let Some(lock) = placement_nodes_lock.lock().await.take() {
+            let _ = lock.rollback().await;
+        }
+        res?
+    };
     let gets = requests_matching(&log, &Method::GET);
     let watched = gets.iter().any(|r| r.path == PODS_PATH);
-    if expected == StalledGetOutcome::PhaseElapsed {
-        let Err(error) = outcome else {
-            panic!("expected the IP readiness phase to expire, but create succeeded");
-        };
-        assert!(
-            matches!(
-                error,
-                SubstrateError::Timeout {
-                    phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
-                    ..
+    let named_pod_path = pod_path(&pod_name.lock().unwrap());
+    let named_pod_gets = gets.iter().filter(|r| r.path == named_pod_path).count();
+    match expected {
+        ReadinessGetOutcome::ReadyOnWatch
+        | ReadinessGetOutcome::ReadyOnPoll
+        | ReadinessGetOutcome::StalledWatchRecoversViaBoundedPoll => {
+            let outcome = outcome?;
+            assert_eq!(outcome.active_node_id, Some(worker_node_id()));
+            assert!(
+                outcome.binding.is_some(),
+                "create must observe a reachable pod"
+            );
+            assert!(watched, "start the pod watch after the Pending initial GET");
+            assert!(requests_matching(&log, &Method::DELETE).is_empty());
+            match expected {
+                ReadinessGetOutcome::ReadyOnWatch => {
+                    // 1 initial readiness fallback GET (`Pending`) + 1 post-watch
+                    // node-placement / metadata verification GET after the watch
+                    // delivers the `Running` pod.
+                    assert_eq!(named_pod_gets, 2);
                 }
-            ),
-            "expected the IP readiness phase to expire: {error:?}"
-        );
-        assert!(!watched, "the elapsed phase has no time left to watch");
-    } else {
-        let outcome = outcome?;
-        assert_eq!(outcome.active_node_id, Some(worker_node_id()));
-        assert!(
-            outcome.binding.is_some(),
-            "create must observe a reachable pod"
-        );
-        assert!(watched, "start the pod watch after the stalled GET");
+                ReadinessGetOutcome::StalledWatchRecoversViaBoundedPoll => {
+                    // 0 initial GETs (healthy reflector shows unsettled `Pending`) +
+                    // 1 prompt `SettledOnly` poll GET after the watch stalls before
+                    // its first target event + 1 post-readiness placement GET while
+                    // `pod_store` still shows the pod unscheduled.
+                    assert_eq!(named_pod_gets, 2);
+                }
+                ReadinessGetOutcome::ReadyOnPoll => {
+                    assert!(named_pod_gets >= 2);
+                }
+                _ => unreachable!(),
+            }
+        }
+        ReadinessGetOutcome::ReplacedAfterReadiness => {
+            let Err(error) = outcome else {
+                panic!("expected create to fail when a replacement pod occupies pod_name");
+            };
+            assert!(
+                matches!(
+                    error,
+                    SubstrateError::Failed { ref message }
+                        if message.contains("replaced before recording node placement")
+                ),
+                "expected Failed replacement error, got {error:?}"
+            );
+            assert!(
+                requests_matching(&log, &Method::DELETE).is_empty(),
+                "create must not delete the live replacement pod occupying pod_name"
+            );
+            assert_eq!(
+                active_execution_count(&db.pool, sandbox_id).await?,
+                1,
+                "create must leave the active execution row intact for the replacement pod"
+            );
+        }
+        ReadinessGetOutcome::DisappearedAfterReadiness => {
+            let Err(error) = outcome else {
+                panic!("expected create to fail when the pod disappears before placement");
+            };
+            assert!(
+                matches!(
+                    error,
+                    SubstrateError::Failed { ref message }
+                        if message.contains("disappeared before recording node placement")
+                ),
+                "expected Failed disappeared error, got {error:?}"
+            );
+            assert_eq!(
+                requests_matching(&log, &Method::DELETE).len(),
+                1,
+                "disappearing pod without recorded placement must run create cleanup"
+            );
+            assert_eq!(
+                active_execution_count(&db.pool, sandbox_id).await?,
+                0,
+                "cleanup must retire the active execution row when the pod disappeared"
+            );
+        }
+        ReadinessGetOutcome::MissingNodeAfterReadiness => {
+            let Err(error) = outcome else {
+                panic!("expected create to fail when ready pod's node disappears before placement");
+            };
+            assert!(
+                matches!(
+                    error,
+                    SubstrateError::Unavailable { ref message }
+                        if message.contains("missing-worker") && message.contains("no longer exists")
+                ),
+                "expected retryable Unavailable missing-node error after cleanup, got {error:?}"
+            );
+            assert_eq!(
+                requests_matching(&log, &Method::DELETE).len(),
+                1,
+                "ready pod whose node vanished must run create cleanup"
+            );
+            assert_eq!(
+                active_execution_count(&db.pool, sandbox_id).await?,
+                0,
+                "cleanup must retire the active execution row when node placement fails"
+            );
+        }
+        ReadinessGetOutcome::PlacementDeadlineAfterReadiness => {
+            let Err(error) = outcome else {
+                panic!(
+                    "expected create to time out and clean up when post-readiness placement hits outer_deadline"
+                );
+            };
+            assert!(
+                matches!(error, SubstrateError::Timeout { .. }),
+                "expected create_ready Timeout after post-readiness placement deadline expiry, got {error:?}"
+            );
+            assert_eq!(
+                requests_matching(&log, &Method::DELETE).len(),
+                1,
+                "post-readiness placement deadline expiry must clean up the created pod even when active_node_id was pre-bound"
+            );
+            assert_eq!(
+                active_execution_count(&db.pool, sandbox_id).await?,
+                0,
+                "cleanup must retire the active execution row when post-readiness placement times out"
+            );
+        }
+        ReadinessGetOutcome::LostFenceAfterReadiness => {
+            let Err(error) = outcome else {
+                panic!("expected create to fail when the execution fence advances to a successor");
+            };
+            assert!(
+                matches!(
+                    error,
+                    SubstrateError::Failed { ref message }
+                        if message.contains("lost its execution fence before recording node placement")
+                ),
+                "expected Failed lost-fence error, got {error:?}"
+            );
+            let current_pod_name = pod_name.lock().unwrap().clone();
+            let deletes = requests_matching(&log, &Method::DELETE);
+            assert_eq!(
+                deletes.len(),
+                1,
+                "lost post-readiness placement fence must issue one UID-preconditioned cleanup DELETE"
+            );
+            assert_eq!(
+                deletes[0]
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.pointer("/preconditions/uid"))
+                    .and_then(serde_json::Value::as_str),
+                Some(format!("{current_pod_name}-uid").as_str()),
+                "cleanup DELETE must fence on created_pod_uid so a successor pod is never deleted"
+            );
+            assert_eq!(
+                active_execution_count(&db.pool, sandbox_id).await?,
+                1,
+                "losing the execution fence must leave the successor's active execution row intact"
+            );
+            let (stored_uid, stored_node): (Option<String>, Option<String>) = sqlx::query_as(sql!(
+                "SELECT NULLIF(BTRIM(pod_uid), ''), k8s_node_name
+                   FROM sandbox_k8s_executions
+                  WHERE sandbox_id = $1 AND active"
+            ))
+            .bind(sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(
+                stored_uid,
+                Some(format!("{current_pod_name}-successor-uid")),
+                "successor pod_uid must stay untouched after lost fence"
+            );
+            assert_eq!(
+                stored_node, None,
+                "stale create must not write k8s_node_name onto successor execution"
+            );
+            let sandbox_node_id: Option<uuid::Uuid> =
+                sqlx::query_scalar(sql!("SELECT active_node_id FROM sandboxes WHERE id = $1"))
+                    .bind(sandbox_id)
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!(
+                sandbox_node_id, None,
+                "stale create must not stamp sandboxes.active_node_id after losing the fence"
+            );
+        }
+        ReadinessGetOutcome::PhaseElapsed | ReadinessGetOutcome::PhaseElapsedHangingCleanup => {
+            assert!(
+                !watched,
+                "an elapsed readiness GET must not open a pod watch"
+            );
+            assert_eq!(
+                named_pod_gets,
+                // 1 readiness GET (preempted by the phase deadline) + 1 post-timeout
+                // `err_defers_cleanup` check (bounded by `readiness_pod_get`).
+                2,
+                "readiness fallback must not stack a second readiness GET on the named pod"
+            );
+            let Err(error) = outcome else {
+                panic!("expected the IP readiness phase to expire, but create succeeded");
+            };
+            assert!(
+                matches!(
+                    error,
+                    SubstrateError::Timeout {
+                        phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
+                        ..
+                    }
+                ),
+                "expected the IP readiness phase to expire: {error:?}"
+            );
+            let expected_deletes =
+                usize::from(expected == ReadinessGetOutcome::PhaseElapsedHangingCleanup);
+            assert_eq!(
+                requests_matching(&log, &Method::DELETE).len(),
+                expected_deletes
+            );
+        }
+        ReadinessGetOutcome::GetTimeoutBeforePhaseDeadline
+        | ReadinessGetOutcome::Throttled429
+        | ReadinessGetOutcome::Server503 => {
+            assert!(
+                !watched,
+                "a failed readiness fallback GET must not open a pod watch"
+            );
+            assert_eq!(
+                named_pod_gets, 1,
+                "readiness fallback must not stack a second readiness GET on the named pod"
+            );
+            let Err(error) = outcome else {
+                panic!("expected the readiness fallback GET to fail fast with Unavailable");
+            };
+            let SubstrateError::Unavailable { message } = &error else {
+                panic!(
+                    "expected retryable Unavailable on readiness fallback GET failure: {error:?}"
+                );
+            };
+            match expected {
+                ReadinessGetOutcome::GetTimeoutBeforePhaseDeadline => {
+                    let expected_timeout = format!(
+                        "pod read timed out after {:?}",
+                        substrate.budgets.readiness_pod_get
+                    );
+                    assert!(
+                        message.contains(&expected_timeout),
+                        "stalled readiness GET must report its timeout cause ({expected_timeout}): {message}"
+                    );
+                }
+                ReadinessGetOutcome::Throttled429 => {
+                    assert!(
+                        message.contains("TooManyRequests") && !message.contains("timed out"),
+                        "429 readiness GET must report the HTTP throttle response rather than a read timeout: {message}"
+                    );
+                }
+                ReadinessGetOutcome::Server503 => {
+                    assert!(
+                        message.contains("ServiceUnavailable") && !message.contains("timed out"),
+                        "503 readiness GET must report the HTTP 503 response rather than a read timeout: {message}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let expected_deletes = if expected == ReadinessGetOutcome::Throttled429 {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                requests_matching(&log, &Method::DELETE).len(),
+                expected_deletes,
+                "apiserver Unavailable on readiness GET cleans up the carrier pod (retrying 429)"
+            );
+        }
+        ReadinessGetOutcome::Server503DeleteRejected => {
+            assert!(!watched);
+            assert_eq!(named_pod_gets, 1);
+            let Err(error) = outcome else {
+                panic!("expected rejected cleanup DELETE to fail create");
+            };
+            let SubstrateError::Failed { message } = &error else {
+                panic!(
+                    "unaccepted pod DELETE must demote Unavailable to non-retryable Failed: {error:?}"
+                );
+            };
+            assert!(
+                message.contains("ReadinessGet503")
+                    && !message.contains("CleanupDelete503")
+                    && !message.contains("timed out"),
+                "demoted readiness error must preserve the scripted 503 GET cause rather than the cleanup DELETE cause or a read timeout: {message}"
+            );
+            assert_eq!(requests_matching(&log, &Method::DELETE).len(), 1);
+            let (active, pending_attempt): (i64, i64) = sqlx::query_as(sql!(
+                "SELECT COUNT(*), COUNT(activation_attempt_id)
+                   FROM sandbox_k8s_executions
+                  WHERE sandbox_id = $1 AND active"
+            ))
+            .bind(sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(
+                (active, pending_attempt),
+                (1, 0),
+                "unaccepted cleanup DELETE must keep the execution tracked for orphan reconciliation while releasing its attempt lease"
+            );
+        }
     }
-    assert!(requests_matching(&log, &Method::DELETE).is_empty());
-    let pod_name = pod_name.lock().unwrap();
-    let named_pod_path = pod_path(&pod_name);
-    assert!(gets.iter().filter(|r| r.path == named_pod_path).count() > stalled_gets);
     Ok(())
 }
 
@@ -239,8 +936,10 @@ async fn create_bounds_stalled_readiness_pod_gets(
 /// How the readiness wait of a create whose pod was accepted fails.
 #[derive(Debug, Clone, Copy)]
 enum ReadinessFailure {
-    /// Discovering the assigned node on a cache miss never answers. Only
-    /// the outer create budget ends that wait, with no timeout phase.
+    /// Persisting node placement during readiness blocks on an uncontended-timeout
+    /// table lock past the phase deadline. All Kubernetes and worker waits are
+    /// phase-bounded, so only the outer create budget ends this database stretch,
+    /// with no timeout phase.
     OuterBudget,
     /// Every guest probe answers gRPC `Unavailable` until the command-ready
     /// phase times out.
@@ -263,6 +962,10 @@ enum PodAfterFailure {
     ScheduledOnUncachedNode,
     /// Marked for deletion.
     Terminating,
+    /// Marked for deletion during `preservable_create_node`, then hangs on the
+    /// pre-`DELETE` absence re-read so only the shared `preserve_deadline`
+    /// prevents waiting a full `POD_READ_TIMEOUT` before cleanup `DELETE`.
+    TerminatingThenHungOnAbsenceCheck,
     /// Gone.
     Absent,
 }
@@ -271,6 +974,7 @@ enum PodAfterFailure {
 enum CleanupDelete {
     Accepted,
     Rejected,
+    Hung,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -280,6 +984,10 @@ enum ExpectedEnd {
     PreservedOnNode,
     /// The pod is deleted, its execution retired, and the error returned.
     TornDown(ExpectedError),
+    /// A cleanup DELETE was attempted under `failed_create_cleanup`, failed or
+    /// timed out, kept the execution tracked (`active = TRUE`, attempt lease
+    /// released) for reconciliation, and demoted the error.
+    CleanupUnconfirmed(ExpectedError),
     /// Nothing is deleted or retired: cleanup is left to reconciliation, and
     /// the error returned.
     Deferred(ExpectedError),
@@ -322,16 +1030,21 @@ impl ExpectedError {
 struct ApiserverState {
     pod_name: Mutex<Option<String>>,
     readiness_failed: AtomicBool,
-    /// Held from the pod create to the cleanup delete in the contention case.
+    post_failure_pod_gets: AtomicUsize,
+    preserve_get_entered: tokio::sync::Notify,
+    release_preserve_get: tokio::sync::Notify,
+    absence_get_entered: tokio::sync::Notify,
+    delete_entered: tokio::sync::Notify,
+    /// Held from the pod create to the cleanup delete in the contention case,
+    /// or across the readiness placement write until post-budget preservation
+    /// re-reads the pod in `OuterBudget`.
     table_lock: tokio::sync::Mutex<Option<Transaction<'static, Postgres>>>,
 }
 
 impl ApiserverState {
     async fn release_table_lock(&self) {
         if let Some(lock) = self.table_lock.lock().await.take() {
-            lock.rollback()
-                .await
-                .expect("release the execution table lock");
+            lock.rollback().await.expect("release the held table lock");
         }
     }
 }
@@ -357,9 +1070,27 @@ impl ApiserverState {
     CleanupDelete::Accepted,
     ExpectedEnd::TornDown(ExpectedError::TimeoutWithoutPhase)
 )]
+#[case::outer_budget_with_rejected_cleanup_is_demoted(
+    ReadinessFailure::OuterBudget,
+    PodAfterFailure::Terminating,
+    CleanupDelete::Rejected,
+    ExpectedEnd::CleanupUnconfirmed(ExpectedError::Failed)
+)]
+#[case::outer_budget_with_hanging_cleanup_is_bounded_and_demoted(
+    ReadinessFailure::OuterBudget,
+    PodAfterFailure::Terminating,
+    CleanupDelete::Hung,
+    ExpectedEnd::CleanupUnconfirmed(ExpectedError::Failed)
+)]
 #[case::slow_preserve_decision_tears_down(
     ReadinessFailure::OuterBudget,
     PodAfterFailure::ScheduledOnUncachedNode,
+    CleanupDelete::Accepted,
+    ExpectedEnd::TornDown(ExpectedError::TimeoutWithoutPhase)
+)]
+#[case::hung_pre_delete_absence_read_stays_within_preserve_budget(
+    ReadinessFailure::OuterBudget,
+    PodAfterFailure::TerminatingThenHungOnAbsenceCheck,
     CleanupDelete::Accepted,
     ExpectedEnd::TornDown(ExpectedError::TimeoutWithoutPhase)
 )]
@@ -391,7 +1122,7 @@ impl ApiserverState {
     ReadinessFailure::LockContention,
     PodAfterFailure::ScheduledReachable,
     CleanupDelete::Rejected,
-    ExpectedEnd::TornDown(ExpectedError::Failed)
+    ExpectedEnd::CleanupUnconfirmed(ExpectedError::Failed)
 )]
 #[tokio::test(flavor = "current_thread")]
 async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
@@ -403,7 +1134,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
     if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
     let sandbox_id = SandboxId::new();
     insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
 
@@ -464,15 +1195,87 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     match failure {
                         ReadinessFailure::OuterBudget if first_read => {
                             state.readiness_failed.store(true, Ordering::SeqCst);
+                            // Hold `nodes` across the non-phase-clamped placement
+                            // write so only the outer `create_ready` budget ends
+                            // readiness (cold Node GETs are clamped to
+                            // `phase_deadline`). `preservable_create_node` reads
+                            // `sandbox_k8s_executions` first and then re-GETs this
+                            // pod, releasing the lock below once the outer budget
+                            // has cancelled the readiness future.
+                            let mut lock = lock_pool.begin().await.expect("begin the table lock");
+                            sqlx::query(sql!("LOCK TABLE nodes IN ACCESS EXCLUSIVE MODE"))
+                                .execute(&mut *lock)
+                                .await
+                                .expect("lock the nodes table");
+                            *state.table_lock.lock().await = Some(lock);
                             return pod_reply(&running_pod(
                                 &pod_name,
                                 sandbox_id,
-                                Some(UNCACHED_NODE),
+                                Some(WORKER_NODE),
                             ));
+                        }
+                        ReadinessFailure::OuterBudget
+                            if state.table_lock.lock().await.is_some() =>
+                        {
+                            let waiters: Vec<i32> = sqlx::query_scalar(sql!(
+                                "SELECT pid FROM pg_locks
+                                  WHERE database = (
+                                            SELECT oid FROM pg_database
+                                             WHERE datname = current_database()
+                                        )
+                                    AND relation = 'nodes'::regclass
+                                    AND NOT granted"
+                            ))
+                            .fetch_all(&lock_pool)
+                            .await
+                            .expect("list waiting placement backends");
+                            for pid in waiters {
+                                let cancelled = sqlx::query_scalar::<_, bool>(sql!(
+                                    "SELECT pg_cancel_backend($1)"
+                                ))
+                                .bind(pid)
+                                .fetch_one(&lock_pool)
+                                .await
+                                .expect("cancel waiting placement backend");
+                                let cancel_deadline =
+                                    std::time::Instant::now() + Duration::from_millis(500);
+                                let still_waiting = loop {
+                                    let waiting = sqlx::query_scalar::<_, bool>(sql!(
+                                        "SELECT EXISTS(
+                                            SELECT 1 FROM pg_locks
+                                             WHERE database = (
+                                                       SELECT oid FROM pg_database
+                                                        WHERE datname = current_database()
+                                                   )
+                                               AND relation = 'nodes'::regclass
+                                               AND pid = $1
+                                               AND NOT granted
+                                        )"
+                                    ))
+                                    .bind(pid)
+                                    .fetch_one(&lock_pool)
+                                    .await
+                                    .expect("confirm cancelled placement waiter");
+                                    if !waiting || std::time::Instant::now() >= cancel_deadline {
+                                        break waiting;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                };
+                                assert!(
+                                    cancelled && !still_waiting,
+                                    "pg_cancel_backend({pid}) must release ungranted nodes lock within 500ms (cancelled={cancelled}, still_waiting={still_waiting})"
+                                );
+                            }
+                            state.release_table_lock().await;
                         }
                         _ => {}
                     }
                     let after_failure = state.readiness_failed.load(Ordering::SeqCst);
+                    let post_failure_get_idx = if after_failure {
+                        state.post_failure_pod_gets.fetch_add(1, Ordering::AcqRel)
+                    } else {
+                        0
+                    };
                     match (after_failure, pod_after_failure) {
                         (true, PodAfterFailure::Absent) => {
                             kube_status(StatusCode::NOT_FOUND, "NotFound")
@@ -485,6 +1288,24 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                                 ));
                             pod_reply(&pod)
                         }
+                        (true, PodAfterFailure::TerminatingThenHungOnAbsenceCheck) => {
+                            if post_failure_get_idx == 0 {
+                                let release_notified = state.release_preserve_get.notified();
+                                tokio::pin!(release_notified);
+                                release_notified.as_mut().enable();
+                                state.preserve_get_entered.notify_waiters();
+                                release_notified.await;
+                                let mut pod = running_pod(&pod_name, sandbox_id, Some(WORKER_NODE));
+                                pod.metadata.deletion_timestamp =
+                                    Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                                        jiff::Timestamp::now(),
+                                    ));
+                                pod_reply(&pod)
+                            } else {
+                                state.absence_get_entered.notify_waiters();
+                                KubeReply::Hang
+                            }
+                        }
                         (true, PodAfterFailure::ScheduledOnUncachedNode) => {
                             pod_reply(&running_pod(&pod_name, sandbox_id, Some(UNCACHED_NODE)))
                         }
@@ -496,11 +1317,13 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 }
                 Method::DELETE if Some(&request.path) == at_pod.as_ref() => {
                     state.release_table_lock().await;
+                    state.delete_entered.notify_waiters();
                     match cleanup_delete {
                         CleanupDelete::Accepted => kube_status(StatusCode::OK, "Success"),
                         CleanupDelete::Rejected => {
                             kube_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
                         }
+                        CleanupDelete::Hung => KubeReply::Hang,
                     }
                 }
                 _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
@@ -534,6 +1357,12 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
         // can end the wait.
         ReadinessFailure::OuterBudget => {
             substrate.k8s.create_data_plane_ready_timeout = Duration::from_secs(60);
+            if matches!(
+                pod_after_failure,
+                PodAfterFailure::TerminatingThenHungOnAbsenceCheck
+            ) {
+                substrate.budgets.reflector_wait = Duration::ZERO;
+            }
         }
         // These end on their own phase; the create budget stays out of reach.
         ReadinessFailure::NodeMgrUnavailable => {
@@ -559,10 +1388,161 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
     }
 
     let started = Instant::now();
-    let outcome =
+    let outcome = if matches!(cleanup_delete, CleanupDelete::Hung) {
+        struct ResumeTimeOnDrop;
+        impl Drop for ResumeTimeOnDrop {
+            fn drop(&mut self) {
+                tokio::time::resume();
+            }
+        }
+
+        let delete_notified = state.delete_entered.notified();
+        tokio::pin!(delete_notified);
+        delete_notified.as_mut().enable();
+        let mut create_fut = std::pin::pin!(substrate.create_execution(request));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                () = &mut delete_notified => {}
+                early = &mut create_fut => {
+                    panic!(
+                        "create_execution settled before hung DELETE entered: {:?}",
+                        early.err()
+                    )
+                }
+            }
+        })
+        .await
+        .map_err(|_| "hung cleanup DELETE never entered client")?;
+
+        let _resume_guard = {
+            tokio::time::pause();
+            ResumeTimeOnDrop
+        };
+        let delete_started = Instant::now();
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_millis(340)).await;
+        assert!(
+            futures_util::poll!(&mut create_fut).is_pending(),
+            "hung cleanup DELETE must stay pending before its 350ms failed_create_cleanup deadline"
+        );
+
+        // Advance across the 350ms `failed_create_cleanup` deadline (to 360ms,
+        // well below 1s) and poll once while paused so the 350ms timer cancels
+        // `delete_pod_by_uid`; if `cleanup_failed_create_pod` waited 1s instead
+        // of 350ms, 640ms would still remain when resumed and the 250ms
+        // post-deadline DB-release completion bound below would fail.
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert_eq!(delete_started.elapsed(), Duration::from_millis(360));
+        let _ = futures_util::poll!(&mut create_fut);
+        drop(_resume_guard);
+
+        tokio::time::timeout(Duration::from_millis(250), &mut create_fut)
+            .await
+            .map_err(|_| "hung cleanup DELETE exceeded its 350ms failed_create_cleanup deadline")?
+    } else if matches!(
+        pod_after_failure,
+        PodAfterFailure::TerminatingThenHungOnAbsenceCheck
+    ) {
+        struct ResumeTimeOnDrop;
+        impl Drop for ResumeTimeOnDrop {
+            fn drop(&mut self) {
+                tokio::time::resume();
+            }
+        }
+
+        let preserve_get_notified = state.preserve_get_entered.notified();
+        let absence_get_notified = state.absence_get_entered.notified();
+        let delete_notified = state.delete_entered.notified();
+        tokio::pin!(preserve_get_notified);
+        tokio::pin!(absence_get_notified);
+        tokio::pin!(delete_notified);
+        preserve_get_notified.as_mut().enable();
+        absence_get_notified.as_mut().enable();
+        delete_notified.as_mut().enable();
+        let mut create_fut = std::pin::pin!(substrate.create_execution(request));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                () = &mut preserve_get_notified => {}
+                early = &mut create_fut => {
+                    panic!(
+                        "create_execution settled before preservable_create_node GET entered: {:?}",
+                        early.err()
+                    )
+                }
+            }
+        })
+        .await
+        .map_err(|_| "preservable_create_node GET never entered client")?;
+
+        let (release_clock, clock_released) = std::sync::mpsc::channel::<()>();
+        let clock_hold = tokio::task::spawn_blocking(move || {
+            let _ = clock_released.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        let _resume_guard = {
+            tokio::time::pause();
+            ResumeTimeOnDrop
+        };
+
+        // Consume 350ms of the 500ms `TEST_PRESERVE_DECISION` deadline inside
+        // `preservable_create_node` before releasing its terminating-pod reply,
+        // so only ~150ms of the shared `preserve_deadline` remains for the
+        // subsequent `read_sandbox_pod` absence check.
+        tokio::time::advance(Duration::from_millis(350)).await;
+        state.release_preserve_get.notify_waiters();
+        tokio::select! {
+            biased;
+            () = &mut absence_get_notified => {}
+            early = &mut create_fut => {
+                panic!(
+                    "create_execution settled before hung absence GET entered: {:?}",
+                    early.err()
+                );
+            }
+        }
+
+        // At 350ms + 100ms = 450ms (< 500ms), the shared `preserve_deadline`
+        // has not yet expired so cleanup `DELETE` must not have started.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(
+            futures_util::poll!(&mut create_fut).is_pending(),
+            "hung absence GET must stay pending before shared 500ms preserve_deadline expires"
+        );
+        assert!(
+            futures_util::poll!(&mut delete_notified).is_pending(),
+            "cleanup DELETE must not start before shared 500ms preserve_deadline expires"
+        );
+
+        // Advancing another 70ms reaches 520ms (> 500ms shared `preserve_deadline`,
+        // well below the 850ms a fresh 500ms timer would take): `read_sandbox_pod`
+        // must cancel immediately and dispatch the cleanup `DELETE` while paused.
+        tokio::time::advance(Duration::from_millis(70)).await;
+        tokio::select! {
+            biased;
+            () = &mut delete_notified => {}
+            early = &mut create_fut => {
+                panic!(
+                    "create_execution settled without entering cleanup DELETE: {:?}",
+                    early.err()
+                );
+            }
+        }
+        drop(_resume_guard);
+        drop(release_clock);
+        clock_hold.await?;
+
+        tokio::time::timeout(Duration::from_millis(500), &mut create_fut)
+            .await
+            .map_err(|_| "create_execution did not finish cleanup after shared preserve_deadline")?
+    } else {
         tokio::time::timeout(Duration::from_secs(10), substrate.create_execution(request))
             .await
-            .map_err(|_| format!("{failure:?}/{pod_after_failure:?}: the create must end"))?;
+            .map_err(|_| format!("{failure:?}/{pod_after_failure:?}: the create must end"))?
+    };
     let elapsed = started.elapsed();
     state.release_table_lock().await;
 
@@ -631,6 +1611,38 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 substrate.cancel_tracker.current_count(),
                 0,
                 "a synchronous cleanup is not a cancellation"
+            );
+        }
+        ExpectedEnd::CleanupUnconfirmed(error) => {
+            let outcome = outcome.err().ok_or("expected the create to fail")?;
+            assert!(
+                error.matches(&outcome),
+                "expected {error:?}, got {outcome:?}"
+            );
+            let [delete] = deletes.as_slice() else {
+                panic!("expected one pod delete attempt, got {deletes:?}");
+            };
+            assert_eq!(delete.path, pod_path(&pod_name));
+            assert_eq!(
+                active, 1,
+                "an unconfirmed cleanup DELETE must keep the execution tracked for reconciliation"
+            );
+            let pending_attempts: i64 = sqlx::query_scalar(sql!(
+                "SELECT COUNT(activation_attempt_id)
+                   FROM sandbox_k8s_executions
+                  WHERE sandbox_id = $1 AND active"
+            ))
+            .bind(sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(
+                pending_attempts, 0,
+                "unconfirmed cleanup must release its activation_attempt_id lease"
+            );
+            assert_eq!(
+                substrate.cancel_tracker.current_count(),
+                0,
+                "a synchronous cleanup attempt is not a client cancellation"
             );
         }
         ExpectedEnd::Deferred(error) => {
@@ -774,6 +1786,8 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
     let pod_name: Arc<Mutex<Option<String>>> = Arc::default();
     let post_returned_at: Arc<Mutex<Option<Instant>>> = Arc::default();
     let pod_gets = Arc::new(AtomicUsize::new(0));
+    let release_pod_get = Arc::new(tokio::sync::Notify::new());
+    let pod_get_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release_refusal = Arc::new(tokio::sync::Notify::new());
     let refusal_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rejections: Arc<OnceLock<super::super::pod_sandbox_rejections::PodSandboxRejections>> =
@@ -784,10 +1798,14 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
     let sentinel_notify = Arc::new(tokio::sync::Notify::new());
     let pod_watch_opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pod_watch_notify = Arc::new(tokio::sync::Notify::new());
+    let pod_watch_senders: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>>> =
+        Arc::default();
     let event_watches = Arc::new(AtomicUsize::new(0));
     let reply_pod_name = Arc::clone(&pod_name);
     let reply_post_returned_at = Arc::clone(&post_returned_at);
     let reply_pod_gets = Arc::clone(&pod_gets);
+    let reply_release_pod_get = Arc::clone(&release_pod_get);
+    let reply_pod_get_released = Arc::clone(&pod_get_released);
     let reply_release_refusal = Arc::clone(&release_refusal);
     let reply_refusal_released = Arc::clone(&refusal_released);
     let reply_rejections = Arc::clone(&rejections);
@@ -796,11 +1814,14 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
     let reply_sentinel_notify = Arc::clone(&sentinel_notify);
     let reply_pod_watch_opened = Arc::clone(&pod_watch_opened);
     let reply_pod_watch_notify = Arc::clone(&pod_watch_notify);
+    let reply_pod_watch_senders = Arc::clone(&pod_watch_senders);
     let reply_event_watches = Arc::clone(&event_watches);
     let (client, log) = scripted_kube_client_async(move |request| {
         let pod_name = Arc::clone(&reply_pod_name);
         let post_returned_at = Arc::clone(&reply_post_returned_at);
         let pod_gets = Arc::clone(&reply_pod_gets);
+        let release_pod_get = Arc::clone(&reply_release_pod_get);
+        let pod_get_released = Arc::clone(&reply_pod_get_released);
         let release_refusal = Arc::clone(&reply_release_refusal);
         let refusal_released = Arc::clone(&reply_refusal_released);
         let rejections = Arc::clone(&reply_rejections);
@@ -809,19 +1830,14 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
         let sentinel_notify = Arc::clone(&reply_sentinel_notify);
         let pod_watch_opened = Arc::clone(&reply_pod_watch_opened);
         let pod_watch_notify = Arc::clone(&reply_pod_watch_notify);
+        let pod_watch_senders = Arc::clone(&reply_pod_watch_senders);
         let event_watches = Arc::clone(&reply_event_watches);
         async move {
             let name = pod_name.lock().unwrap().clone();
-            let pending_pod = |name: &str| {
-                pod_reply(&sandbox_pod(
-                    name,
-                    &format!("{name}-uid"),
-                    sandbox_id,
-                    1,
-                    "Pending",
-                    None,
-                ))
+            let pending_pod_obj = |name: &str| {
+                sandbox_pod(name, &format!("{name}-uid"), sandbox_id, 1, "Pending", None)
             };
+            let pending_pod = |name: &str| pod_reply(&pending_pod_obj(name));
             let pod_state = |name: &str| {
                 if pod_has_ip {
                     pod_reply(&running_pod(name, sandbox_id, Some(WORKER_NODE)))
@@ -879,11 +1895,19 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
                     *post_returned_at.lock().unwrap() = Some(Instant::now());
                     pending_pod(&name)
                 }
-                // The per-pod watch never reports an IP.
+                // The per-pod watch delivers the initial `Pending` snapshot at
+                // `resourceVersion="0"`, then stays open without reporting an IP.
                 Method::GET if request.path == PODS_PATH => {
+                    let name = name.as_deref().expect("the pod was created");
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    let _ = tx.send(serde_json::json!({
+                        "type": "ADDED",
+                        "object": pending_pod_obj(name),
+                    }));
+                    pod_watch_senders.lock().unwrap().push(tx);
                     pod_watch_opened.store(true, Ordering::SeqCst);
                     pod_watch_notify.notify_waiters();
-                    KubeReply::Hang
+                    KubeReply::WatchStream(rx)
                 }
                 Method::GET if name.as_deref().map(pod_path).as_ref() == Some(&request.path) => {
                     let name = name.as_deref().expect("the pod was created");
@@ -891,7 +1915,19 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
                         if let Err(reply) = observe_released_refusal(name).await {
                             return reply;
                         }
-                        KubeReply::Hang
+                        if fails_fast {
+                            KubeReply::Hang
+                        } else {
+                            loop {
+                                let notified = release_pod_get.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if pod_get_released.load(Ordering::SeqCst) {
+                                    break pod_state(name);
+                                }
+                                notified.await;
+                            }
+                        }
                     } else {
                         pod_state(name)
                     }
@@ -1077,9 +2113,8 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
                 )
                 .into());
             }
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(11)).await;
-            tokio::time::resume();
+            pod_get_released.store(true, Ordering::SeqCst);
+            release_pod_get.notify_waiters();
         }
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1436,7 +2471,7 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
             sandbox_id,
             &target,
             deadline,
-            "create",
+            super::super::wait_ready::PodProxyWaitPhase::Create,
             Some(&refusal),
         );
         tokio::pin!(wait_fut);
@@ -1630,11 +2665,23 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
 enum OwnerPod {
     /// The owner's pod is running and its proxy reachable.
     Reachable,
+    /// Readiness completes via the per-pod watch while `pod_store` still holds
+    /// the initial unscheduled `Pending` pod (`spec.nodeName == None`).
+    ReachableStaleUnscheduledCache,
     /// The owner's pod is reachable, but its guest never answers a create
     /// that waits for it.
     ReachableGuestSilent,
     /// The owner's pod never gets an IP.
     NeverAssigned,
+    /// Readiness pod GET hits apiserver `429` while the owner's pod stays live.
+    ApiserverThrottled,
+    /// Post-readiness fallback pod GET observes a replacement UID rather than
+    /// the owner's pod, so `create_join` must refuse to record its placement.
+    ReplacedUidOnFallbackGet,
+    /// Reflector watch is unhealthy while `pod_store` holds a stale scheduled
+    /// `Running` pod on another cached node; `create_join` must bypass
+    /// `lookup_sandbox_pod` and resolve `WORKER_NODE` via bounded pod `GET`.
+    DegradedReflectorStaleNodeCache,
 }
 
 /// A create that finds another create's activation in flight joins it rather
@@ -1647,8 +2694,16 @@ enum OwnerPod {
 /// caller would delete the sandbox the owner is starting on a failure.
 #[rstest::rstest]
 #[case::returns_the_owners_reachable_pod(OwnerPod::Reachable)]
+#[case::bypasses_stale_unscheduled_cache_for_owner_placement(
+    OwnerPod::ReachableStaleUnscheduledCache
+)]
 #[case::keeps_the_owners_pod_when_its_guest_is_slow(OwnerPod::ReachableGuestSilent)]
 #[case::times_out_without_disturbing_the_owner(OwnerPod::NeverAssigned)]
+#[case::demotes_throttled_pod_get_without_disturbing_the_owner(OwnerPod::ApiserverThrottled)]
+#[case::rejects_foreign_uid_on_fallback_pod_get(OwnerPod::ReplacedUidOnFallbackGet)]
+#[case::bypasses_degraded_reflector_scheduled_cache_for_owner_placement(
+    OwnerPod::DegradedReflectorStaleNodeCache
+)]
 #[tokio::test(flavor = "current_thread")]
 async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> TestResult {
     if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
@@ -1665,7 +2720,12 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
             )]))
             .await?
         }
-        OwnerPod::Reachable | OwnerPod::NeverAssigned => {
+        OwnerPod::Reachable
+        | OwnerPod::ReachableStaleUnscheduledCache
+        | OwnerPod::ReplacedUidOnFallbackGet
+        | OwnerPod::DegradedReflectorStaleNodeCache
+        | OwnerPod::NeverAssigned
+        | OwnerPod::ApiserverThrottled => {
             start_scripted_worker(ScriptedWorkerConfig::new([])).await?
         }
     };
@@ -1677,8 +2737,17 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
             match (request.method, pod_name) {
                 (Method::GET, Some(pod_name)) if request.path == pod_path(&pod_name) => {
                     match owner_pod {
-                        OwnerPod::Reachable | OwnerPod::ReachableGuestSilent => {
+                        OwnerPod::Reachable
+                        | OwnerPod::ReachableStaleUnscheduledCache
+                        | OwnerPod::DegradedReflectorStaleNodeCache
+                        | OwnerPod::ReachableGuestSilent => {
                             pod_reply(&running_pod(&pod_name, sandbox_id, Some(WORKER_NODE)))
+                        }
+                        OwnerPod::ReplacedUidOnFallbackGet => {
+                            let mut foreign =
+                                running_pod(&pod_name, sandbox_id, Some("foreign-node"));
+                            foreign.metadata.uid = Some("foreign-uid".to_string());
+                            pod_reply(&foreign)
                         }
                         OwnerPod::NeverAssigned => pod_reply(&sandbox_pod(
                             &pod_name,
@@ -1688,18 +2757,97 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
                             "Pending",
                             None,
                         )),
+                        OwnerPod::ApiserverThrottled => {
+                            kube_status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests")
+                        }
                     }
                 }
-                // The per-pod watch never reports an IP.
-                (Method::GET, _) if request.path == PODS_PATH => KubeReply::Hang,
+                (Method::GET, Some(pod_name))
+                    if request.path == PODS_PATH
+                        && matches!(
+                            owner_pod,
+                            OwnerPod::ReachableStaleUnscheduledCache
+                                | OwnerPod::ReplacedUidOnFallbackGet
+                        ) =>
+                {
+                    KubeReply::WatchEvents(vec![serde_json::json!({
+                        "type": "MODIFIED",
+                        "object": running_pod(&pod_name, sandbox_id, Some(WORKER_NODE)),
+                    })])
+                }
+                // The per-pod watch never reports an IP; for `ApiserverThrottled`
+                // it ends cleanly so the fallback readiness `GET` hits `429`.
+                (Method::GET, _) if request.path == PODS_PATH => match owner_pod {
+                    OwnerPod::ApiserverThrottled | OwnerPod::DegradedReflectorStaleNodeCache => {
+                        KubeReply::WatchEvents(vec![])
+                    }
+                    OwnerPod::Reachable
+                    | OwnerPod::ReachableStaleUnscheduledCache
+                    | OwnerPod::ReplacedUidOnFallbackGet
+                    | OwnerPod::ReachableGuestSilent
+                    | OwnerPod::NeverAssigned => KubeReply::Hang,
+                },
                 _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
             }
         }
     });
-    let mut substrate = substrate_on(db.pool.clone(), client, &worker);
+    let expected_pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
+    let cached_pods = match owner_pod {
+        OwnerPod::ReachableStaleUnscheduledCache | OwnerPod::ReplacedUidOnFallbackGet => {
+            let mut unscheduled = sandbox_pod(
+                &expected_pod_name,
+                &format!("{expected_pod_name}-uid"),
+                sandbox_id,
+                1,
+                "Pending",
+                None,
+            );
+            unscheduled
+                .spec
+                .as_mut()
+                .expect("sandbox pod has a spec")
+                .node_name = None;
+            vec![unscheduled]
+        }
+        OwnerPod::DegradedReflectorStaleNodeCache => {
+            vec![running_pod(
+                &expected_pod_name,
+                sandbox_id,
+                Some("stale-cached-node"),
+            )]
+        }
+        OwnerPod::Reachable
+        | OwnerPod::ReachableGuestSilent
+        | OwnerPod::NeverAssigned
+        | OwnerPod::ApiserverThrottled => Vec::new(),
+    };
+    let mut cached_nodes = vec![worker_node()];
+    if matches!(owner_pod, OwnerPod::DegradedReflectorStaleNodeCache) {
+        let mut stale_node = worker_node();
+        stale_node.metadata.name = Some("stale-cached-node".to_string());
+        stale_node.metadata.uid = Some("stale-cached-node-uid".to_string());
+        cached_nodes.push(stale_node);
+    }
+    let mut substrate =
+        substrate_with_inventory_caches_and_pool(cached_pods, cached_nodes, db.pool.clone());
+    substrate.k8s.client = client;
+    substrate.k8s.sandbox_proxy_port = worker.port;
+    substrate.budgets = test_create_budgets(substrate.budgets);
     // A phase timeout far past the budget, so only the create budget can end
     // the joined wait.
     substrate.k8s.create_data_plane_ready_timeout = Duration::from_secs(60);
+    if matches!(
+        owner_pod,
+        OwnerPod::ApiserverThrottled
+            | OwnerPod::ReachableStaleUnscheduledCache
+            | OwnerPod::ReplacedUidOnFallbackGet
+            | OwnerPod::DegradedReflectorStaleNodeCache
+    ) {
+        substrate.budgets = phase_ending_budgets(substrate.budgets);
+    }
+    if matches!(owner_pod, OwnerPod::DegradedReflectorStaleNodeCache) {
+        substrate.pod_client_index.mark_watch_error();
+    }
 
     // Another create owns the activation.
     let owner_attempt = SandboxActivationAttemptId::new();
@@ -1712,17 +2860,35 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
         )
         .await?;
     *pod_name.lock().unwrap() = Some(owner.pod_name.clone());
-    if let OwnerPod::Reachable | OwnerPod::ReachableGuestSilent = owner_pod {
-        substrate
-            .store
-            .persist_pod_metadata(
-                sandbox_id,
-                owner.generation,
-                Some(&format!("{}-uid", owner.pod_name)),
-                Some("127.0.0.1"),
-                None,
-            )
-            .await?;
+    match owner_pod {
+        OwnerPod::Reachable | OwnerPod::ReachableGuestSilent => {
+            substrate
+                .store
+                .persist_pod_metadata(
+                    sandbox_id,
+                    owner.generation,
+                    Some(&format!("{}-uid", owner.pod_name)),
+                    Some("127.0.0.1"),
+                    None,
+                )
+                .await?;
+        }
+        OwnerPod::ApiserverThrottled
+        | OwnerPod::ReachableStaleUnscheduledCache
+        | OwnerPod::ReplacedUidOnFallbackGet
+        | OwnerPod::DegradedReflectorStaleNodeCache => {
+            substrate
+                .store
+                .persist_pod_metadata(
+                    sandbox_id,
+                    owner.generation,
+                    Some(&format!("{}-uid", owner.pod_name)),
+                    None,
+                    None,
+                )
+                .await?;
+        }
+        OwnerPod::NeverAssigned => {}
     }
     let inputs = CreateInputs::new();
     let template_ref = inputs.template_ref();
@@ -1753,7 +2919,9 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
         "{owner_pod:?}: a joined create leaves nothing running in the background"
     );
     match owner_pod {
-        OwnerPod::Reachable => {
+        OwnerPod::Reachable
+        | OwnerPod::ReachableStaleUnscheduledCache
+        | OwnerPod::DegradedReflectorStaleNodeCache => {
             let outcome =
                 outcome.map_err(|error| format!("expected a joined create: {error:?}"))?;
             assert!(
@@ -1771,6 +2939,24 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
                 format!("{}-uid", owner.pod_name)
             );
             assert_eq!(binding.execution_generation, 1);
+            if matches!(owner_pod, OwnerPod::ReachableStaleUnscheduledCache) {
+                assert!(
+                    requests_matching(&log, &Method::GET)
+                        .iter()
+                        .any(|r| r.path == pod_path(&owner.pod_name)),
+                    "joined create must bypass stale unscheduled cache entry with bounded pod GET"
+                );
+            }
+            if matches!(owner_pod, OwnerPod::DegradedReflectorStaleNodeCache) {
+                let named_gets = requests_matching(&log, &Method::GET)
+                    .into_iter()
+                    .filter(|r| r.path == pod_path(&owner.pod_name))
+                    .count();
+                assert!(
+                    named_gets >= 2,
+                    "degraded reflector must bypass post-readiness lookup_sandbox_pod and issue a fresh pod GET, got {named_gets}"
+                );
+            }
         }
         OwnerPod::ReachableGuestSilent => {
             let outcome = outcome
@@ -1812,6 +2998,58 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
                 "the create budget, not the data-plane timeout, must end the wait: {elapsed:?}"
             );
             assert_eq!(active_execution_count(&db.pool, sandbox_id).await?, 1);
+        }
+        OwnerPod::ApiserverThrottled => {
+            let outcome = outcome
+                .err()
+                .ok_or("expected the joined create to fail fast on 429")?;
+            let SubstrateError::Failed { message } = &outcome else {
+                panic!(
+                    "joined create must demote Unavailable to Failed without pod cleanup: {outcome:?}"
+                );
+            };
+            assert!(
+                message.contains("TooManyRequests"),
+                "joined create must surface the throttled pod GET cause: {message}"
+            );
+            let named_gets = requests_matching(&log, &Method::GET)
+                .into_iter()
+                .filter(|r| r.path == pod_path(&owner.pod_name))
+                .count();
+            assert_eq!(named_gets, 1, "expected 1 named pod GET before fail-fast");
+            let mut tx = db.pool.begin().await?;
+            assert!(
+                !pplx_space_sandbox_store::create::delete_failed_create_if_unclaimed(
+                    &mut *tx, sandbox_id,
+                )
+                .await?,
+                "failed joined create must not delete the owner's claimed sandbox row"
+            );
+            tx.commit().await?;
+            assert_eq!(active_execution_count(&db.pool, sandbox_id).await?, 1);
+        }
+        OwnerPod::ReplacedUidOnFallbackGet => {
+            let outcome = outcome
+                .err()
+                .ok_or("expected the joined create to reject a foreign UID on fallback GET")?;
+            let SubstrateError::Failed { message } = &outcome else {
+                panic!("joined create must fail when fallback pod UID mismatches: {outcome:?}");
+            };
+            assert!(
+                message.contains("disappeared or was replaced"),
+                "unexpected joined create failure message: {message}"
+            );
+            let k8s_node: Option<String> = sqlx::query_scalar(sql!(
+                "SELECT k8s_node_name FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+            ))
+            .bind(sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(
+                k8s_node.as_deref(),
+                Some(WORKER_NODE),
+                "joined create must not overwrite owner node placement with foreign-node from a mismatched pod UID"
+            );
         }
     }
     Ok(())

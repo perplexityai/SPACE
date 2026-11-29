@@ -132,3 +132,73 @@ fn a_pooled_create_answers_retryable_only_when_its_claim_was_released() {
         "demotion must only strip a retryable disposition, not rewrite a status"
     );
 }
+
+#[test]
+fn on_demand_create_demotes_retryable_substrate_errors_when_row_survives() {
+    let make_retryable = || {
+        [
+            SubstrateError::Unavailable {
+                message: "apiserver GET timed out".to_string(),
+            },
+            SubstrateError::Unschedulable {
+                message: "Insufficient cpu".to_string(),
+            },
+            SubstrateError::Timeout {
+                message: "create readiness timed out".to_string(),
+                phase: None,
+            },
+            SubstrateError::NodeSealed {
+                message: "worker draining".to_string(),
+            },
+            SubstrateError::ActivationInFlight {
+                message: "joined create still running".to_string(),
+                lease_remaining: Duration::from_secs(1),
+                same_target: false,
+                owner_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+            },
+            SubstrateError::LockContention {
+                message: "55P03".to_string(),
+            },
+        ]
+    };
+
+    for err in make_retryable() {
+        let label = format!("{err:?}");
+        let removed = on_demand_create_terminal_error(err, true);
+        assert_eq!(
+            removed.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "confirmed row removal keeps {label} retryable as 503"
+        );
+        assert!(
+            removed.retry_after().is_none() && removed.retry_after_header().is_none(),
+            "confirmed row removal strips per-resource Retry-After hints on {label}"
+        );
+    }
+
+    for err in make_retryable() {
+        let label = format!("{err:?}");
+        let retained = on_demand_create_terminal_error(err, false);
+        assert_eq!(
+            retained.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "surviving sandbox row must demote {label} to 500 so clients don't mint a duplicate"
+        );
+        assert!(
+            !retained.is_lock_contention(),
+            "surviving sandbox row must clear LockContention kind on {label}"
+        );
+        assert!(
+            retained.retry_after().is_none() && retained.retry_after_header().is_none(),
+            "surviving sandbox row must clear all Retry-After hints on {label}"
+        );
+    }
+
+    let not_found = on_demand_create_terminal_error(
+        SubstrateError::NotFound {
+            message: "template missing".to_string(),
+        },
+        false,
+    );
+    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+}

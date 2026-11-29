@@ -167,8 +167,7 @@ impl K8sCaches {
 
     /// Look up a cluster Node by name from the watcher-backed store.
     pub fn node_by_name(&self, name: &str) -> Option<std::sync::Arc<Node>> {
-        self.nodes
-            .find(|n| n.metadata.name.as_deref() == Some(name))
+        self.nodes.get(&reflector::ObjectRef::<Node>::new(name))
     }
 }
 

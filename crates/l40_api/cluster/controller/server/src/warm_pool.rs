@@ -2045,19 +2045,19 @@ impl Reconciler {
         Ok(true)
     }
 
-    /// Reap one stale unbound claimed slot: recheck the reap predicate,
-    /// delete the backing Kubernetes pod, then remove the slot row — in that
-    /// order, with the pod delete outside any Postgres transaction. A slow
-    /// Kubernetes API call must not pin a row lock and a pooled connection.
+    /// Reap one stale unbound claimed slot: fence the slot row against late
+    /// release/bind by stripping `claim_id`, delete the backing Kubernetes pod,
+    /// then remove the slot row — in that order, with the pod delete outside
+    /// any Postgres transaction so a slow Kubernetes API call never pins a row
+    /// lock or pooled connection.
     ///
     /// Crash-safety comes from retry plus idempotence rather than atomicity:
-    /// if anything fails after the pod delete, the slot row survives, the
-    /// next sweep re-finds it, and the repeated pod delete lands on NotFound
-    /// (tolerated). The row is only removed after the locked re-verification
-    /// inside `finalize_slot_delete` confirms the slot is still stale and
-    /// unbound. A bind that is still uncommitted during the lock-free recheck
-    /// can commit after this function deletes the pod; repair loops own that
-    /// residual failure mode.
+    /// if anything fails after the fence or pod delete, `state = 'claimed'` and
+    /// `claimed_at` survive (`claim_id = NULL`), the next sweep re-finds the
+    /// row, and the repeated UID-preconditioned pod delete lands on `NotFound`
+    /// or `Conflict` (tolerated). The row is only removed after the locked
+    /// re-verification inside `finalize_slot_delete` confirms the slot is still
+    /// stale and unbound.
     async fn reap_stale_claimed_slot<RFut, PFut, FFut>(
         recheck_stale_unbound: impl FnOnce() -> RFut,
         delete_pod: impl FnOnce() -> PFut,
@@ -2069,8 +2069,9 @@ impl Reconciler {
         FFut: Future<Output = Result<bool, WarmPoolError>>,
     {
         // The batch scan that produced this candidate may be many seconds
-        // stale by the time the slot is processed; re-verify right before the
-        // irreversible pod delete.
+        // stale by the time the slot is processed; fence `claim_id = NULL`
+        // right before the irreversible pod delete so a late release or bind
+        // cannot put the slot back into `ready` or `bound` mid-DELETE.
         if !recheck_stale_unbound().await? {
             return Ok(false);
         }
@@ -2083,22 +2084,40 @@ impl Reconciler {
             || async {
                 self.timed_postgres(
                     "delete-claimed-slot-recheck",
-                    self.store
-                        .stale_unbound_claimed_slot_exists(slot.id, self.claimed_slot_timeout),
+                    self.store.fence_stale_unbound_claimed_slot_for_delete(
+                        slot.id,
+                        self.claimed_slot_timeout,
+                    ),
                 )
                 .await
             },
             || async {
                 let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &slot.pod_namespace);
+                let expected_uid = slot.pod_uid.as_deref().filter(|uid| !uid.is_empty());
+                let delete_params = match expected_uid {
+                    Some(uid) => DeleteParams {
+                        preconditions: Some(kube::api::Preconditions {
+                            uid: Some(uid.to_string()),
+                            resource_version: None,
+                        }),
+                        ..DeleteParams::default()
+                    },
+                    None => DeleteParams::default(),
+                };
                 match self
                     .timed_k8s(
                         "delete-claimed-slot-pod",
-                        pods.delete(&slot.pod_name, &DeleteParams::default()),
+                        pods.delete(&slot.pod_name, &delete_params),
                     )
                     .await
                 {
                     Ok(_) => Ok(()),
-                    Err(err) if is_not_found_error(&err) => Ok(()),
+                    Err(err)
+                        if is_not_found_error(&err)
+                            || (expected_uid.is_some() && is_conflict_error(&err)) =>
+                    {
+                        Ok(())
+                    }
                     Err(err) => Err(err.into()),
                 }
             },
@@ -3057,6 +3076,13 @@ fn is_not_found(err: &KubeError) -> bool {
 
 fn is_not_found_error(err: &TimedIoError<KubeError>) -> bool {
     matches!(err, TimedIoError::Operation(error) if is_not_found(error))
+}
+
+fn is_conflict_error(err: &TimedIoError<KubeError>) -> bool {
+    matches!(
+        err,
+        TimedIoError::Operation(KubeError::Api(response)) if response.code == 409
+    )
 }
 
 fn should_cleanup_warming_slot_after_create_error(err: &TimedIoError<KubeError>) -> bool {

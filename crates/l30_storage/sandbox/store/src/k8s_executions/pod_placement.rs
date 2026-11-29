@@ -62,7 +62,13 @@ pub async fn refresh_selected_route_pod_ip(
 /// pod's materialization: forget its pod UID and IP, and move it to
 /// `creating` unless it is `recovering`, which keeps its state. Clearing the
 /// UID stamps `pod_materialized_at` first if the row held one, so the record
-/// that a pod ran outlives the UID.
+/// that a pod ran outlives the UID, and `updated_at` advances monotonically so
+/// pre-claim observations of `pod_uid IS NULL` cannot adopt a stale pod over
+/// the new materialization. Any `activation_attempt_id` other than
+/// `retain_activation_attempt_id` is cleared once its lease has expired (or
+/// whenever `retain_activation_attempt_id` names a different owner), so an
+/// expired attempt's delayed failed-create cleanup cannot retire the row under
+/// an un-attempted replacement while a live unexpired attempt is preserved.
 ///
 /// Runs in the caller's transaction, under the `sandboxes` row lock it took
 /// for the lifecycle it expects. It refuses a pool because the write is
@@ -73,10 +79,28 @@ pub async fn claim_pod_materialization<C>(
     conn: &mut C,
     sandbox_id: SandboxId,
     generation: i64,
+    retain_activation_attempt_id: Option<SandboxActivationAttemptId>,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    let locked = sqlx::query_scalar::<_, i32>(sql!(
+        "SELECT 1
+           FROM sandbox_k8s_executions
+          WHERE sandbox_id = $1 AND generation = $2 AND active
+          FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .fetch_optional((&mut *conn).into_sqlx())
+    .await?;
+    if locked.is_none() {
+        return Ok(false);
+    }
+
+    // Evaluate attempt expiry after acquiring the row lock against one post-lock
+    // `clock_timestamp()` sample so a transaction whose `NOW()` predates lock
+    // wait cannot preserve a lease that expired while waiting on `FOR UPDATE`.
     Ok(sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
              SET state = CASE WHEN state = 'recovering' THEN state ELSE 'creating' END,
@@ -84,15 +108,32 @@ where
                  pod_ip = NULL,
                  pod_materialized_at = COALESCE(
                      pod_materialized_at,
-                     CASE WHEN NULLIF(BTRIM(pod_uid), '') IS NOT NULL THEN NOW() END
+                     CASE WHEN NULLIF(BTRIM(pod_uid), '') IS NOT NULL THEN clock.sample_now END
                  ),
-                 updated_at = NOW()
-             WHERE sandbox_id = $1 AND generation = $2 AND active
-             RETURNING 1"
+                 activation_attempt_id = CASE
+                     WHEN activation_attempt_id IS NOT DISTINCT FROM $3 THEN activation_attempt_id
+                     WHEN $3 IS NULL AND COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) THEN activation_attempt_id
+                     ELSE NULL
+                 END,
+                 activation_attempt_expires_at = CASE
+                     WHEN activation_attempt_id IS NOT DISTINCT FROM $3 THEN activation_attempt_expires_at
+                     WHEN $3 IS NULL AND COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) THEN activation_attempt_expires_at
+                     ELSE LEAST(activation_attempt_expires_at, clock.sample_now)
+                 END,
+                 activation_attempt_target_state = CASE
+                     WHEN activation_attempt_id IS NOT DISTINCT FROM $3 THEN activation_attempt_target_state
+                     WHEN $3 IS NULL AND COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) THEN activation_attempt_target_state
+                     ELSE NULL
+                 END,
+                 updated_at = GREATEST(NOW(), clock.sample_now, updated_at + INTERVAL '1 microsecond')
+            FROM (SELECT clock_timestamp() AS sample_now) AS clock
+           WHERE sandbox_id = $1 AND generation = $2 AND active
+           RETURNING 1"
     ))
     .bind(sandbox_id)
     .bind(generation)
-    .fetch_optional(conn.into_sqlx())
+    .bind(retain_activation_attempt_id)
+    .fetch_optional((&mut *conn).into_sqlx())
     .await?
     .is_some())
 }

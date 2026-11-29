@@ -15,6 +15,12 @@ pub(super) enum CommandReadyPod<'a> {
     },
 }
 
+enum PodIpWatchOutcome {
+    Assigned((PodIp, PodIpSource), &'static str),
+    Ended,
+    WatchFailed(SubstrateError),
+}
+
 impl KubernetesSubstrate {
     pub(super) async fn worker_client_for_pod_ip(
         &self,
@@ -193,40 +199,101 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
+        deadline: Instant,
         observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
-    ) -> Result<Option<PodIp>, SubstrateError> {
+    ) -> Result<PodIpWatchOutcome, SubstrateError> {
         let PodProxyWaitTarget {
             pod_name,
             generation,
             ..
         } = *target;
         let sandbox_uuid = sandbox_id;
+        // Always inspect `sandbox_k8s_executions.pod_uid` even when the caller
+        // passed `target.pod_uid = Some(...)`: create-time `persist_pod_metadata`
+        // is best-effort (`let _ =`), so a transient DB error leaves `pod_uid`
+        // `NULL` in Postgres despite `target.pod_uid` being populated in memory.
+        // Capturing `updated_at` whenever the DB row's `pod_uid` is `NULL` lets
+        // both `persist_watched_pod_metadata` and `remember_pod_node` fence
+        // against a concurrent `reset_to_creating` reuse without rejecting
+        // first-UID adoption after a transient create-time persist failure.
+        let mut unrecorded_updated_at = self
+            .store
+            .active_execution_status(sandbox_uuid)
+            .await?
+            .filter(|r| r.generation == generation && r.pod_uid.is_none())
+            .map(|r| r.updated_at);
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(PodIpWatchOutcome::Ended);
+        }
         let pods: Api<Pod> = Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
         let watch_params = WatchParams::default()
             .fields(&format!("metadata.name={pod_name}"))
             .timeout(POD_IP_WATCH_TIMEOUT_SECS);
-        let stream =
-            pods.watch(&watch_params, "0")
-                .await
-                .map_err(|err| SubstrateError::Failed {
+        let first_event_deadline = deadline.min(now + self.budgets.readiness_pod_get);
+        let stream = match timeout_at(first_event_deadline, pods.watch(&watch_params, "0")).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                return Ok(PodIpWatchOutcome::WatchFailed(SubstrateError::Failed {
                     message: format!("failed to watch K8s pod: {err}"),
-                })?;
+                }));
+            }
+            Err(_) if Instant::now() >= deadline => return Ok(PodIpWatchOutcome::Ended),
+            Err(_) => {
+                return Ok(PodIpWatchOutcome::WatchFailed(SubstrateError::Failed {
+                    message: format!(
+                        "timed out opening K8s pod watch after {:?}",
+                        self.budgets.readiness_pod_get
+                    ),
+                }));
+            }
+        };
         pin_mut!(stream);
+        let mut saw_target_pod = false;
 
         loop {
-            let event = match stream.try_next().await {
-                Ok(Some(event)) => event,
-                Ok(None) => return Ok(None),
-                Err(err) => {
-                    return Err(SubstrateError::Failed {
-                        message: format!("failed to watch K8s pod event: {err}"),
-                    });
+            if Instant::now() >= deadline {
+                return Ok(PodIpWatchOutcome::Ended);
+            }
+            // A healthy watch at `resourceVersion="0"` delivers the existing
+            // target pod's initial `ADDED` snapshot immediately. Bound only
+            // the wait until that first target pod event arrives so a stalled
+            // watch falls back to `SettledOnly` polling without cutting off a
+            // healthy watch while a `Pending` pod waits for scheduling or boot.
+            let event = if saw_target_pod {
+                match stream.try_next().await {
+                    Ok(Some(event)) => event,
+                    Ok(None) => return Ok(PodIpWatchOutcome::Ended),
+                    Err(err) => {
+                        return Ok(PodIpWatchOutcome::WatchFailed(SubstrateError::Failed {
+                            message: format!("failed to watch K8s pod event: {err}"),
+                        }));
+                    }
+                }
+            } else {
+                match timeout_at(first_event_deadline, stream.try_next()).await {
+                    Ok(Ok(Some(event))) => event,
+                    Ok(Ok(None)) => return Ok(PodIpWatchOutcome::Ended),
+                    Ok(Err(err)) => {
+                        return Ok(PodIpWatchOutcome::WatchFailed(SubstrateError::Failed {
+                            message: format!("failed to watch K8s pod event: {err}"),
+                        }));
+                    }
+                    Err(_) if Instant::now() >= deadline => return Ok(PodIpWatchOutcome::Ended),
+                    Err(_) => {
+                        return Ok(PodIpWatchOutcome::WatchFailed(SubstrateError::Failed {
+                            message: format!(
+                                "timed out waiting for initial K8s pod watch event after {:?}",
+                                self.budgets.readiness_pod_get
+                            ),
+                        }));
+                    }
                 }
             };
 
             let pod = match event {
                 WatchEvent::Added(pod) | WatchEvent::Modified(pod) => SandboxPodView::from(pod),
-                WatchEvent::Deleted(_) => return Ok(None),
+                WatchEvent::Deleted(_) => return Ok(PodIpWatchOutcome::Ended),
                 WatchEvent::Bookmark(_) => continue,
                 WatchEvent::Error(status) => {
                     let message = if status.message.is_empty() {
@@ -234,63 +301,173 @@ impl KubernetesSubstrate {
                     } else {
                         status.message
                     };
-                    return Err(SubstrateError::Failed {
+                    return Ok(PodIpWatchOutcome::WatchFailed(SubstrateError::Failed {
                         message: format!("K8s pod watch error: {message}"),
-                    });
+                    }));
                 }
             };
 
             if !target.names(&pod) {
                 continue;
             }
-            if let Some(message) = pod.unschedulable_message() {
-                return Err(SubstrateError::Unschedulable {
-                    message: format!("sandbox pod is unschedulable: {message}"),
-                });
+            saw_target_pod = true;
+            if let Some(message) = unbound_unschedulable_message(&pod) {
+                return Ok(PodIpWatchOutcome::WatchFailed(
+                    SubstrateError::Unschedulable {
+                        message: format!("sandbox pod is unschedulable: {message}"),
+                    },
+                ));
             }
 
             let pod_uid = pod.uid().map(str::to_owned);
+            let expected_placement_pod_uid = target.pod_uid.or(pod_uid.as_deref());
             let pod_ip = assigned_pod_ip(&pod)?;
-            let _ = self
-                .remember_pod_node_placement(
-                    sandbox_uuid,
-                    &pod,
-                    PlacementRetryDisposition::RetryDuplicatesExecution,
-                )
-                .await?;
-            observed.send_replace(Some(pod.clone()));
-            if pod_ip.is_none() {
+            let Some(pod_ip) = pod_ip else {
+                match self
+                    .remember_pod_node_placement_if_generation_compatible_pod_uid_with_node_lookup_deadline(
+                        sandbox_uuid,
+                        generation,
+                        expected_placement_pod_uid,
+                        unrecorded_updated_at,
+                        &pod,
+                        Some(deadline),
+                        PlacementRetryDisposition::RetryDuplicatesExecution,
+                    )
+                    .await
+                {
+                    Ok(pod_ops::CompatibleNodePlacementObservation::Observed(Some((
+                        _,
+                        None,
+                    )))) => {
+                        return Err(SubstrateError::Failed {
+                            message:
+                                "sandbox execution was retired or replaced while watching for pod IP"
+                                    .to_string(),
+                        });
+                    }
+                    Ok(pod_ops::CompatibleNodePlacementObservation::Observed(Some((
+                        _,
+                        Some(new_ts),
+                    )))) => {
+                        if unrecorded_updated_at.is_some() {
+                            unrecorded_updated_at = Some(new_ts);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(
+                        support::PodNodePlacementError::NodeUnreachable(err)
+                        | support::PodNodePlacementError::Substrate(
+                            err @ (SubstrateError::Unavailable { .. }
+                            | SubstrateError::Timeout { .. }),
+                        ),
+                    ) => {
+                        observed.send_replace(Some(pod.clone()));
+                        return Ok(PodIpWatchOutcome::WatchFailed(err));
+                    }
+                    Err(err) => return Err(err.into_substrate_error()),
+                }
+                observed.send_replace(Some(pod.clone()));
                 continue;
-            }
+            };
 
-            let pod_ip_string = pod_ip.map(|ip| ip.to_string());
-            match self
+            let pod_ip_string = pod_ip.to_string();
+            let metadata_fenced = match self
                 .store
-                .persist_pod_metadata(
+                .persist_watched_pod_metadata(
                     sandbox_uuid,
                     generation,
+                    target.pod_uid,
+                    Some(unrecorded_updated_at),
                     pod_uid.as_deref(),
-                    pod_ip_string.as_deref(),
+                    Some(pod_ip_string.as_str()),
                     pod.client_id().as_ref(),
                 )
                 .await
             {
-                Ok(Some(_)) => {}
-                Ok(None) => tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    generation,
-                    "pod metadata write no-oped after pod IP assignment: the execution \
-                     was retired or replaced mid-flight"
-                ),
-                Err(err) => tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    generation,
-                    error = %err,
-                    "failed to persist Kubernetes pod metadata after pod IP assignment"
-                ),
+                Ok(
+                    store::ConditionalPodMetadataWrite::NoActiveGeneration
+                    | store::ConditionalPodMetadataWrite::ObservedMetadataChanged
+                    | store::ConditionalPodMetadataWrite::Suspended,
+                ) => {
+                    tracing::warn!(
+                        sandbox_id = %sandbox_id,
+                        generation,
+                        "pod metadata write rejected after pod IP assignment: the execution \
+                         was retired or replaced mid-flight"
+                    );
+                    return Err(SubstrateError::Failed {
+                        message:
+                            "sandbox execution was retired or replaced while watching for pod IP"
+                                .to_string(),
+                    });
+                }
+                Ok(
+                    store::ConditionalPodMetadataWrite::Written(_)
+                    | store::ConditionalPodMetadataWrite::Unchanged(_),
+                ) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        sandbox_id = %sandbox_id,
+                        generation,
+                        error = %err,
+                        "failed to persist Kubernetes pod metadata after pod IP assignment"
+                    );
+                    false
+                }
+            };
+            if metadata_fenced {
+                let post_ip_unrecorded_ts = self
+                    .store
+                    .active_execution_status(sandbox_uuid)
+                    .await?
+                    .filter(|r| r.generation == generation && r.pod_uid.is_none())
+                    .map(|r| r.updated_at);
+                match self
+                    .remember_pod_node_placement_if_generation_compatible_pod_uid_with_node_lookup_deadline(
+                        sandbox_uuid,
+                        generation,
+                        expected_placement_pod_uid,
+                        post_ip_unrecorded_ts,
+                        &pod,
+                        Some(deadline),
+                        PlacementRetryDisposition::RetryDuplicatesExecution,
+                    )
+                    .await
+                {
+                    Ok(pod_ops::CompatibleNodePlacementObservation::Observed(Some((
+                        _,
+                        None,
+                    )))) => {
+                        return Err(SubstrateError::Failed {
+                            message:
+                                "sandbox execution was retired or replaced while watching for pod IP"
+                                    .to_string(),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(
+                        support::PodNodePlacementError::NodeUnreachable(err)
+                        | support::PodNodePlacementError::Substrate(
+                            err @ (SubstrateError::Unavailable { .. }
+                            | SubstrateError::Timeout { .. }),
+                        ),
+                    ) => {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            generation,
+                            error = %err,
+                            "deferring node placement recording after pod IP assignment on transient error"
+                        );
+                    }
+                    Err(err) => return Err(err.into_substrate_error()),
+                }
             }
+            observed.send_replace(Some(pod));
 
-            return Ok(pod_ip);
+            return Ok(PodIpWatchOutcome::Assigned(
+                (pod_ip, PodIpSource::Published),
+                "watch",
+            ));
         }
     }
 
@@ -369,7 +546,7 @@ impl KubernetesSubstrate {
         let started_at = Instant::now();
         while Instant::now() < deadline {
             if let Some(resolved) = self
-                .resolve_pod_ip_for_readiness(sandbox_id, target, deadline)
+                .resolve_pod_ip_for_readiness_poll(sandbox_id, target, deadline)
                 .await?
             {
                 return Ok(Some(resolved));
@@ -388,7 +565,7 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
-        phase: &'static str,
+        phase: PodProxyWaitPhase,
         refusal: Option<&(super::pod_sandbox_rejections::RejectionWait, bool)>,
     ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
         let PodProxyWaitTarget {
@@ -479,7 +656,7 @@ impl KubernetesSubstrate {
             let (observed, observed_by_node) = tokio::sync::watch::channel(None);
             // Both waits are large futures; keep them off the caller's stack.
             let watched = Box::pin(
-                self.watch_until_pod_ip_assigned(sandbox_id, target, &observed)
+                self.watch_until_pod_ip_assigned(sandbox_id, target, deadline, &observed)
                     .instrument(tracing::info_span!(
                         "substrate.k8s.watch_pod_ip",
                         sandbox_id = %sandbox_id,
@@ -497,8 +674,8 @@ impl KubernetesSubstrate {
             // Kubernetes' answer: the watch, then polling if the watch ends or fails.
             let kubernetes = Box::pin(async {
                 match watched.await {
-                    Ok(Some(pod_ip)) => Ok(Some(((pod_ip, PodIpSource::Published), "watch"))),
-                    Ok(None) => {
+                    Ok(PodIpWatchOutcome::Assigned(pod_ip, source)) => Ok(Some((pod_ip, source))),
+                    Ok(PodIpWatchOutcome::Ended) => {
                         let pod_ip = self
                             .poll_until_pod_ip_assigned(sandbox_id, target, deadline)
                             .instrument(tracing::info_span!(
@@ -510,7 +687,7 @@ impl KubernetesSubstrate {
                             .await?;
                         Ok(pod_ip.map(|pod_ip| (pod_ip, "poll")))
                     }
-                    Err(err) => {
+                    Ok(PodIpWatchOutcome::WatchFailed(err)) => {
                         crate::metrics::sandbox::api::create_step_error(
                             sandbox_id,
                             metric_identity,
@@ -518,7 +695,7 @@ impl KubernetesSubstrate {
                             None,
                             "execution_watch",
                             "watch_error",
-                            Some(phase),
+                            Some(phase.as_str()),
                         );
                         tracing::warn!(
                             sandbox_id = %sandbox_id,
@@ -537,6 +714,7 @@ impl KubernetesSubstrate {
                             .await?;
                         Ok(pod_ip.map(|pod_ip| (pod_ip, "poll_after_watch_error")))
                     }
+                    Err(err) => Err(err),
                 }
             });
             tokio::select! {
@@ -575,7 +753,7 @@ impl KubernetesSubstrate {
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
         sandbox_id: SandboxId,
         target: PodProxyWaitTarget<'_>,
-        phase: &'static str,
+        phase: PodProxyWaitPhase,
         // Phase deadline of the enclosing budget-bounded wait (see
         // `ready_phase_deadline`). The configured data-plane timeout is
         // clamped to it so this wait's phase-tagged timeout fires before
@@ -592,14 +770,21 @@ impl KubernetesSubstrate {
         // retries it until the wait's deadline. Register before checking the
         // pod's IP so a cached IP (or an uncached IP resolved before a memory
         // refusal fails the wait) wins over a refusal without missing one
-        // recorded concurrently.
-        let refusal = target.pod_uid.map(|pod_uid| {
-            let fail_fast = pplx_space_env_vars::env_flag_var(
-                "SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION",
-                false,
-            );
-            (self.pod_sandbox_rejections.register(pod_uid), fail_fast)
-        });
+        // recorded concurrently. Only cold-create callers subscribe; wake
+        // keeps `target.pod_uid` as its identity fence without letting a
+        // retained create refusal abort IP resolution for an existing pod.
+        let refusal = phase
+            .subscribes_create_refusal()
+            .then(|| {
+                target.pod_uid.map(|pod_uid| {
+                    let fail_fast = pplx_space_env_vars::env_flag_var(
+                        "SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION",
+                        false,
+                    );
+                    (self.pod_sandbox_rejections.register(pod_uid), fail_fast)
+                })
+            })
+            .flatten();
         let pod_ip = self
             .wait_for_pod_ip_assignment(
                 metric_identity,
@@ -1272,10 +1457,10 @@ impl KubernetesSubstrate {
             sandbox_id,
             PodProxyWaitTarget {
                 pod_name: &execution.pod_name,
-                pod_uid: None,
+                pod_uid: execution.pod_uid.as_ref().map(PodUid::as_str),
                 generation: execution.generation,
             },
-            "wake",
+            PodProxyWaitPhase::Wake,
             phase_deadline,
         )
         .instrument(tracing::info_span!(
@@ -1314,266 +1499,11 @@ pub(super) struct SwallowedCommandProbes {
     pub(super) last_status: Option<tonic::Status>,
 }
 
-/// Identity of the execution pod a proxy-reachability wait targets. Groups
-/// the execution-row fields so `wait_for_pod_proxy_reachable`'s signature
-/// stays under clippy's `too_many_arguments` ceiling as knobs are added.
-#[derive(Clone, Copy)]
-pub(super) struct PodProxyWaitTarget<'a> {
-    pub pod_name: &'a str,
-    /// Becomes the binding's `execution_object_id` when present; the wake
-    /// path passes `None` (the binding it produces is discarded).
-    pub pod_uid: Option<&'a str>,
-    pub generation: i64,
-}
-
-/// Whether `sandboxes` show `target`'s execution served at `pod_ip`. For a
-/// kubelet-published address, a field the node does not report (an older
-/// node, or a sandbox manager that has restarted since the allocation) is not
-/// compared. A node-reported address is confirmed only by a node that reports
-/// the target's generation, Pod UID and that address.
-fn serves_target(
-    sandboxes: Vec<pplx_space_sbx_mgr_client::proto::SandboxInfo>,
-    sandbox_id: SandboxId,
-    target: &PodProxyWaitTarget<'_>,
-    pod_ip: PodIp,
-    source: PodIpSource,
-) -> bool {
-    let strict = source == PodIpSource::NodeReported;
-    let matches = |compared: Option<bool>| compared.unwrap_or(!strict);
-    let sandbox_id = sandbox_id.to_string();
-    sandboxes.iter().any(|info| {
-        info.sandbox_id == sandbox_id
-            && matches(
-                info.execution_generation
-                    .map(|generation| generation == target.generation),
-            )
-            && match (target.pod_uid, info.pod_uid.as_deref()) {
-                (Some(expected), Some(reported)) => expected == reported,
-                _ => !strict,
-            }
-            && matches(
-                info.external_address
-                    .as_deref()
-                    .map(|reported| PodIp::parse(reported).ok() == Some(pod_ip)),
-            )
-    })
-}
-
-/// `sandbox_id`'s entries as the worker behind `client` reports them, or
-/// `None` when it does not answer within `wait`.
-async fn node_sandboxes(
-    client: &mut crate::controllers::substrate::RuntimeClient,
-    sandbox_id: SandboxId,
-    wait: Duration,
-) -> Option<Vec<pplx_space_sbx_mgr_client::proto::SandboxInfo>> {
-    let state = timeout(
-        wait,
-        client.sandbox_state(pplx_space_sbx_mgr_client::proto::StateRequest {
-            sandbox_ids: vec![sandbox_id.to_string()],
-        }),
-    )
-    .await;
-    match state {
-        Ok(Ok(response)) => Some(response.into_inner().sandboxes),
-        _ => None,
-    }
-}
-
-/// What a worker's report says about `target`'s runtime there.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum RuntimeAnswer {
-    /// The worker reports the target's generation and Pod UID, and `pod_ip`
-    /// whenever it reports an address.
-    Serves,
-    /// The worker does not report the sandbox, or reports a different
-    /// generation or Pod UID.
-    Elsewhere,
-    /// The worker reports the sandbox without its generation or Pod UID (an
-    /// older node, or a sandbox manager that has restarted), or reports the
-    /// target's execution at another address.
-    Unconfirmed,
-}
-
-/// [`RuntimeAnswer`] for `sandboxes`. Unlike readiness ([`serves_target`]),
-/// acting on a runtime that is there does not need its address reported: the
-/// identity fields name the execution.
-pub(super) fn runtime_answer(
-    sandboxes: Vec<pplx_space_sbx_mgr_client::proto::SandboxInfo>,
-    sandbox_id: SandboxId,
-    target: &PodProxyWaitTarget<'_>,
-    pod_ip: PodIp,
-) -> RuntimeAnswer {
-    let sandbox_id = sandbox_id.to_string();
-    let Some(info) = sandboxes.iter().find(|info| info.sandbox_id == sandbox_id) else {
-        return RuntimeAnswer::Elsewhere;
-    };
-    let identity_differs = info
-        .execution_generation
-        .is_some_and(|generation| generation != target.generation)
-        || info
-            .pod_uid
-            .as_deref()
-            .zip(target.pod_uid)
-            .is_some_and(|(reported, expected)| reported != expected);
-    let address_differs = info
-        .external_address
-        .as_deref()
-        .is_some_and(|reported| PodIp::parse(reported).ok() != Some(pod_ip));
-    let identified =
-        info.execution_generation.is_some() && info.pod_uid.is_some() && target.pod_uid.is_some();
-    if identity_differs {
-        RuntimeAnswer::Elsewhere
-    } else if identified && !address_differs {
-        RuntimeAnswer::Serves
-    } else {
-        RuntimeAnswer::Unconfirmed
-    }
-}
-
-impl PodProxyWaitTarget<'_> {
-    /// Whether `pod` is the pod this wait binds: with a target UID, only the
-    /// pod that has it.
-    pub(super) fn names(&self, pod: &SandboxPodView) -> bool {
-        self.pod_uid.is_none_or(|uid| pod.uid() == Some(uid))
-    }
-}
-
-/// The address `sandboxes` report for `sandbox_id` while its pod is `pod_uid`.
-fn node_reported_address(
-    sandboxes: Vec<pplx_space_sbx_mgr_client::proto::SandboxInfo>,
-    sandbox_id: SandboxId,
-    generation: i64,
-    pod_uid: &str,
-) -> Option<PodIp> {
-    let sandbox_id = sandbox_id.to_string();
-    sandboxes
-        .into_iter()
-        .find(|info| {
-            info.sandbox_id == sandbox_id
-                && info.execution_generation == Some(generation)
-                && info.pod_uid.as_deref() == Some(pod_uid)
-        })
-        .and_then(|info| PodIp::parse(info.external_address.as_deref()?).ok())
-}
+mod runtime_probe;
+pub(super) use runtime_probe::{
+    PodProxyWaitPhase, PodProxyWaitTarget, RuntimeAnswer, node_sandboxes, runtime_answer,
+};
+use runtime_probe::{node_reported_address, serves_target};
 
 #[cfg(test)]
-mod node_reported_address_tests {
-    use super::*;
-    use pplx_space_sbx_mgr_client::proto::SandboxInfo;
-
-    fn info(sandbox_id: SandboxId, generation: i64, pod_uid: &str, pod_ip: &str) -> SandboxInfo {
-        SandboxInfo {
-            sandbox_id: sandbox_id.to_string(),
-            execution_generation: Some(generation),
-            pod_uid: Some(pod_uid.to_owned()),
-            external_address: Some(pod_ip.to_owned()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn only_the_observed_executions_address_is_taken() {
-        let sandbox_id = SandboxId::new();
-        let other_sandbox = SandboxId::new();
-        let reported = vec![
-            info(other_sandbox, 1, "pod-a", "10.0.0.1"),
-            info(sandbox_id, 1, "pod-old", "10.0.0.2"),
-            info(sandbox_id, 1, "pod-a", "10.0.0.3"),
-        ];
-        let taken = |reported, generation, pod_uid| {
-            node_reported_address(reported, sandbox_id, generation, pod_uid)
-        };
-
-        assert_eq!(
-            taken(reported.clone(), 1, "pod-a"),
-            Some(PodIp::parse("10.0.0.3").unwrap())
-        );
-        assert_eq!(taken(reported.clone(), 1, "pod-new"), None);
-        assert_eq!(taken(reported, 2, "pod-a"), None);
-        assert_eq!(
-            taken(vec![info(sandbox_id, 1, "pod-a", "not-an-ip")], 1, "pod-a"),
-            None
-        );
-    }
-    /// The readiness probe accepts only a node serving the target execution
-    /// at the probed address. For a kubelet-published address, fields an older
-    /// node omits are not compared; a node-reported one needs them all.
-    #[test]
-    fn a_probe_accepts_only_the_target_served_at_its_address() {
-        let sandbox_id = SandboxId::new();
-        let probed = PodIp::parse("10.0.0.3").unwrap();
-        let target = PodProxyWaitTarget {
-            pod_name: "pod",
-            pod_uid: Some("pod-a"),
-            generation: 1,
-        };
-        let degraded = SandboxInfo {
-            sandbox_id: sandbox_id.to_string(),
-            ..Default::default()
-        };
-        for source in [PodIpSource::Published, PodIpSource::NodeReported] {
-            let serves =
-                |info: SandboxInfo| serves_target(vec![info], sandbox_id, &target, probed, source);
-            assert!(serves(info(sandbox_id, 1, "pod-a", "10.0.0.3")));
-            // A recreated runtime sandbox's node reports its new allocation.
-            assert!(!serves(info(sandbox_id, 1, "pod-a", "10.0.0.4")));
-            assert!(!serves(info(sandbox_id, 1, "pod-b", "10.0.0.3")));
-            assert!(!serves(info(sandbox_id, 2, "pod-a", "10.0.0.3")));
-            assert!(!serves(info(SandboxId::new(), 1, "pod-a", "10.0.0.3")));
-            assert!(!serves_target(
-                Vec::new(),
-                sandbox_id,
-                &target,
-                probed,
-                source
-            ));
-            assert_eq!(serves(degraded.clone()), source == PodIpSource::Published);
-        }
-    }
-
-    /// A teardown acts on a runtime its worker names by identity, skips it
-    /// only when the worker reports another execution, and does not read
-    /// missing fields or a moved address as either.
-    #[test]
-    fn a_runtime_answer_skips_only_a_worker_that_reports_another_runtime() {
-        let sandbox_id = SandboxId::new();
-        let probed = PodIp::parse("10.0.0.3").unwrap();
-        let target = PodProxyWaitTarget {
-            pod_name: "pod",
-            pod_uid: Some("pod-a"),
-            generation: 1,
-        };
-        let answer = |info: SandboxInfo| runtime_answer(vec![info], sandbox_id, &target, probed);
-        assert_eq!(
-            answer(info(sandbox_id, 1, "pod-a", "10.0.0.3")),
-            RuntimeAnswer::Serves
-        );
-        // A restarted sandbox manager no longer reports the address.
-        let restarted = SandboxInfo {
-            external_address: None,
-            ..info(sandbox_id, 1, "pod-a", "10.0.0.3")
-        };
-        assert_eq!(answer(restarted), RuntimeAnswer::Serves);
-        for elsewhere in [
-            info(sandbox_id, 1, "pod-b", "10.0.0.3"),
-            info(sandbox_id, 2, "pod-a", "10.0.0.3"),
-            info(SandboxId::new(), 1, "pod-a", "10.0.0.3"),
-        ] {
-            assert_eq!(answer(elsewhere), RuntimeAnswer::Elsewhere);
-        }
-        // The target's execution at another address is still a runtime to
-        // clean up, so the teardown waits for an address it can confirm.
-        let moved = info(sandbox_id, 1, "pod-a", "10.0.0.4");
-        let unidentified_moved = SandboxInfo {
-            pod_uid: None,
-            ..info(sandbox_id, 1, "pod-a", "10.0.0.4")
-        };
-        let degraded = SandboxInfo {
-            sandbox_id: sandbox_id.to_string(),
-            ..Default::default()
-        };
-        for unconfirmed in [moved, unidentified_moved, degraded] {
-            assert_eq!(answer(unconfirmed), RuntimeAnswer::Unconfirmed);
-        }
-    }
-}
+mod node_reported_address_tests;

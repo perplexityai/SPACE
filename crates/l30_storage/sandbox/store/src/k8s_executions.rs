@@ -670,8 +670,12 @@ pub struct ActiveExecutionStatus {
     /// ago by the database clock.
     pub create_age_expired: bool,
     pub activation_attempt_id: Option<SandboxActivationAttemptId>,
+    /// Whether `activation_attempt_id` is set and its lease has not yet expired
+    /// by the database clock.
+    pub activation_attempt_live: bool,
     pub route_activation_id: Option<SandboxActivationAttemptId>,
     pub activating_client_id: Option<ClientId>,
+    pub updated_at: time::OffsetDateTime,
 }
 
 /// [`ActiveExecutionStatus`] of `sandbox_id`'s active execution; `None` when
@@ -687,7 +691,10 @@ pub async fn active_execution_status(
                     e.k8s_node_name, e.state, s.lifecycle,
                     e.updated_at <= NOW() - make_interval(secs => $2) AS create_age_expired,
                     e.activation_attempt_id,
-                    e.route_activation_id, s.activating_client_id
+                    (e.activation_attempt_id IS NOT NULL
+                        AND COALESCE(e.activation_attempt_expires_at > NOW(), TRUE))
+                        AS activation_attempt_live,
+                    e.route_activation_id, s.activating_client_id, e.updated_at
              FROM sandbox_k8s_executions e
              JOIN sandboxes s ON s.id = e.sandbox_id
              WHERE e.sandbox_id = $1 AND e.active"

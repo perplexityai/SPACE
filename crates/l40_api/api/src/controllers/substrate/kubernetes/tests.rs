@@ -8652,7 +8652,7 @@ mod kubernetes_tests {
                 Arc::new(AtomicUsize::new(0)),
             ),
             worker.port(),
-            Some(pod),
+            Some(pod.clone()),
             Vec::new(),
         );
         async fn wait(
@@ -8669,7 +8669,7 @@ mod kubernetes_tests {
                         pod_uid: Some(pod_uid),
                         generation: 1,
                     },
-                    "create",
+                    super::wait_ready::PodProxyWaitPhase::Create,
                     Instant::now() + Duration::from_millis(500),
                 )
                 .await
@@ -8685,6 +8685,116 @@ mod kubernetes_tests {
                 ..
             })
         ));
+
+        // If the execution row advances to a successor `pod_uid` (and `pod_ip`)
+        // *while* a cold waiter's uncached `GET` for `replacement-uid` is in
+        // flight, `persist_watched_pod_metadata`'s expected-UID guard must keep
+        // the successor's `pod_uid` and `pod_ip` intact, and readiness must not
+        // bind the stale pod's IP.
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET pod_uid = 'replacement-uid',
+                    pod_ip = NULL
+              WHERE sandbox_id = $1 AND generation = 1 AND active"
+        ))
+        .bind(sandbox_id)
+        .execute(&substrate.store.pool().clone())
+        .await?;
+        let stale_get_completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stale_get_completed_for_client = std::sync::Arc::clone(&stale_get_completed);
+        let mid_flight_pool = substrate.store.pool().clone();
+        let mid_flight_pod = pod.clone();
+        let expected_pod_path =
+            crate::controllers::substrate::kubernetes::scripted_test_doubles::pod_path(pod_name);
+        let (mid_flight_client, _mid_flight_log) =
+            crate::controllers::substrate::kubernetes::scripted_test_doubles::scripted_kube_client_async(
+                move |req| {
+                    let mid_flight_pool = mid_flight_pool.clone();
+                    let mid_flight_pod = mid_flight_pod.clone();
+                    let expected_pod_path = expected_pod_path.clone();
+                    let stale_get_completed = std::sync::Arc::clone(&stale_get_completed_for_client);
+                    async move {
+                        if req.method == axum::http::Method::GET && req.path == expected_pod_path {
+                            sqlx::query(sql!(
+                                "UPDATE sandbox_k8s_executions
+                                    SET pod_uid = 'concurrent-successor-uid',
+                                        pod_ip = '10.88.0.99'::INET
+                                  WHERE sandbox_id = $1 AND generation = 1 AND active"
+                            ))
+                            .bind(sandbox_id)
+                            .execute(&mid_flight_pool)
+                            .await
+                            .expect("advance row to concurrent successor during cold GET");
+                            stale_get_completed.store(true, std::sync::atomic::Ordering::Release);
+                            return crate::controllers::substrate::kubernetes::scripted_test_doubles::pod_reply(
+                                &mid_flight_pod,
+                            );
+                        }
+                        crate::controllers::substrate::kubernetes::scripted_test_doubles::kube_status(
+                            axum::http::StatusCode::BAD_REQUEST,
+                            "BadRequest",
+                        )
+                    }
+                },
+            );
+        let mut uncached_substrate = substrate_with_store_client_proxy_port_pod_and_nodes(
+            substrate.store.pool().clone(),
+            mid_flight_client,
+            worker.port(),
+            None,
+            Vec::new(),
+        );
+        uncached_substrate.budgets.reflector_wait = Duration::ZERO;
+        let stale_target =
+            crate::controllers::substrate::kubernetes::wait_ready::PodProxyWaitTarget {
+                pod_name,
+                pod_uid: Some("replacement-uid"),
+                generation: 1,
+            };
+        let cold_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let resolved = uncached_substrate
+            .resolve_pod_ip_for_readiness(sandbox_id, &stale_target, cold_deadline)
+            .await
+            .expect("stale target CAS loss re-resolves cleanly without infrastructure error");
+        assert_eq!(
+            resolved, None,
+            "stale target must lose persist_pod_metadata_if_observed_pod_uid CAS and re-resolve to None"
+        );
+        assert!(
+            tokio::time::Instant::now() < cold_deadline,
+            "cold readiness resolution must settle via CAS rejection before the phase deadline expires"
+        );
+        assert!(
+            stale_get_completed.load(std::sync::atomic::Ordering::Acquire),
+            "scripted cold GET must complete before resolve_pod_ip_for_readiness settles"
+        );
+        let preserved_row: (Option<String>, Option<String>) = sqlx::query_as(sql!(
+            "SELECT pod_uid, host(pod_ip)
+               FROM sandbox_k8s_executions
+              WHERE sandbox_id = $1 AND generation = 1 AND active"
+        ))
+        .bind(sandbox_id)
+        .fetch_one(&substrate.store.pool().clone())
+        .await?;
+        assert_eq!(
+            preserved_row,
+            (
+                Some("concurrent-successor-uid".to_string()),
+                Some("10.88.0.99".to_string()),
+            ),
+            "persist_pod_metadata_if_observed_pod_uid for a stale target must not overwrite successor pod_uid or pod_ip"
+        );
+
+        // Restore row UID and IP before checking the wrong-node proxy case below.
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET pod_uid = 'replacement-uid',
+                    pod_ip = '127.0.0.1'::INET
+              WHERE sandbox_id = $1 AND generation = 1 AND active"
+        ))
+        .bind(sandbox_id)
+        .execute(&substrate.store.pool().clone())
+        .await?;
 
         // A node that does not run the sandbox at that address is not bound.
         let other_node = SimWorkerHarness::builder("node-b").start().await?;
@@ -8756,7 +8866,7 @@ mod kubernetes_tests {
                         pod_uid: Some("unconfirmed-uid"),
                         generation: 1,
                     },
-                    "create",
+                    super::wait_ready::PodProxyWaitPhase::Create,
                     Instant::now() + Duration::from_millis(500),
                 )
                 .await;
@@ -10138,6 +10248,7 @@ mod kubernetes_tests {
                 sandbox_id,
                 claim.row.generation,
                 pplx_space_sandbox_model::SandboxLifecycle::Restoring,
+                None,
             )
             .await;
 
@@ -12040,65 +12151,452 @@ mod kubernetes_tests {
         );
     }
 
-    /// Regression for the orphan-reconciler jam: `delete_execution` must not
-    /// short-circuit when the tracked pod is `Pending+Unschedulable`. That pod
-    /// shape makes `resolve_pod_ip` return `SubstrateError::Unavailable`; the
-    /// delete path has to treat it as "no live runtime", skip the in-VM
-    /// stop/delete gRPC calls, and proceed to delete the pod object.
-    ///
-    /// A full `delete_execution` test would need a Postgres-backed `K8sStore`
-    /// and a kube client fixture, neither of which exists in these unit tests,
-    /// so we assert the decision predicate against the exact error
-    /// `resolve_pod_ip` builds for an unschedulable pod.
-    #[test]
-    fn delete_skips_runtime_cleanup_for_unschedulable_pod() {
-        let status = PodStatus {
-            phase: Some("Pending".to_string()),
-            conditions: Some(vec![k8s_openapi::api::core::v1::PodCondition {
-                type_: "PodScheduled".to_string(),
-                status: "False".to_string(),
-                reason: Some("Unschedulable".to_string()),
-                message: Some(
-                    "0/109 nodes are available: 109 node(s) didn't match Pod's node affinity/selector. [NodeAffinity]"
-                        .to_string(),
-                ),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
-        let pod = SandboxPodView::from(Pod {
-            status: Some(status),
-            ..Default::default()
-        });
-        let message = pod
-            .unschedulable_message()
-            .expect("pod should be unschedulable");
-        let err = SubstrateError::Unschedulable {
-            message: format!("sandbox pod is unschedulable: {message}"),
-        };
-
-        assert!(delete_can_skip_runtime_cleanup(&err));
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UnfencedDeleteResolverCase {
+        UnschedulablePodDeletesPod,
+        Node404DeletesPod,
+        Node500PropagatesWithoutDelete,
+        PodGet503PropagatesWithoutDelete,
     }
 
-    /// Genuine infra faults surfaced by `resolve_pod_ip` (DB error, kube-API
-    /// query failure, malformed pod IP) must still propagate out of the delete
-    /// path — the pod-delete loop would hit the same fault.
+    /// Regression for the orphan-reconciler jam: drive unfenced `delete_execution`
+    /// through a scripted Kubernetes client so the real resolver + node-placement
+    /// classification runs end-to-end.
+    ///
+    /// - `Pending+Unschedulable` and a `Running` pod bound to an unrecorded node
+    ///   whose `Node` GET returns `404` surface
+    ///   `ResolvePodInstanceError::NoReachableRuntime`, skip in-VM runtime
+    ///   cleanup, delete the pod object, and deactivate execution tracking.
+    /// - A `Node` GET `500` and a pod GET `503` surface
+    ///   `ResolvePodInstanceError::Substrate`, propagate without issuing a pod
+    ///   `DELETE`, and keep execution tracking active for retry.
+    #[rstest::rstest]
+    #[case::unschedulable_pod_deletes_pod(UnfencedDeleteResolverCase::UnschedulablePodDeletesPod)]
+    #[case::node_404_deletes_pod(UnfencedDeleteResolverCase::Node404DeletesPod)]
+    #[case::node_500_propagates_without_delete(
+        UnfencedDeleteResolverCase::Node500PropagatesWithoutDelete
+    )]
+    #[case::pod_get_503_propagates_without_delete(
+        UnfencedDeleteResolverCase::PodGet503PropagatesWithoutDelete
+    )]
+    #[tokio::test(flavor = "current_thread")]
+    async fn unfenced_delete_execution_classifies_resolver_outcomes(
+        #[case] case: UnfencedDeleteResolverCase,
+    ) -> Result<(), BoxError> {
+        use super::scripted_test_doubles::{
+            kube_status, pod_path, pod_reply, requests_matching, scripted_kube_client,
+        };
+
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let sandbox_id = SandboxId::new();
+        let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
+        let pod_name_str = pod_name.as_str().to_string();
+        insert_test_sandbox_row(&db.pool, sandbox_id, "deleting").await?;
+        insert_k8s_execution(&db.pool, sandbox_id, 1, &pod_name_str, "uid-1", None, true).await?;
+
+        let reply_pod_name = pod_name_str.clone();
+        let pod_gets = Arc::new(AtomicUsize::new(0));
+        let pod_gets_cl = Arc::clone(&pod_gets);
+        let apiserver_recovered = Arc::new(AtomicBool::new(false));
+        let apiserver_recovered_cl = Arc::clone(&apiserver_recovered);
+        let (client, log) = scripted_kube_client(move |request| {
+            let recovered = apiserver_recovered_cl.load(Ordering::Acquire);
+            let pod_meta = kube::api::ObjectMeta {
+                name: Some(reply_pod_name.clone()),
+                namespace: Some("space".to_string()),
+                uid: Some("uid-1".to_string()),
+                resource_version: Some("rv-unsched-1".to_string()),
+                annotations: Some(BTreeMap::from([
+                    (
+                        pplx_space_sandbox_pod::SANDBOX_ID_ANNOTATION.to_string(),
+                        sandbox_id.to_string(),
+                    ),
+                    (
+                        SANDBOX_EXECUTION_GENERATION_ANNOTATION.to_string(),
+                        "1".to_string(),
+                    ),
+                ])),
+                ..Default::default()
+            };
+            match (&request.method, request.path.as_str()) {
+                (&Method::GET, path) if path == pod_path(&reply_pod_name) => {
+                    let get_idx = pod_gets_cl.fetch_add(1, Ordering::AcqRel);
+                    match case {
+                        UnfencedDeleteResolverCase::UnschedulablePodDeletesPod => {
+                            pod_reply(&Pod {
+                                metadata: pod_meta,
+                                spec: Some(K8sPodSpec::default()),
+                                status: Some(PodStatus {
+                                    phase: Some("Pending".to_string()),
+                                    conditions: Some(vec![PodCondition {
+                                        type_: "PodScheduled".to_string(),
+                                        status: "False".to_string(),
+                                        reason: Some("Unschedulable".to_string()),
+                                        message: Some(
+                                            "0/6 nodes are available: 6 node(s) didn't match Pod's node affinity/selector."
+                                                .to_string(),
+                                        ),
+                                        ..Default::default()
+                                    }]),
+                                    ..Default::default()
+                                }),
+                            })
+                        }
+                        UnfencedDeleteResolverCase::Node404DeletesPod
+                        | UnfencedDeleteResolverCase::Node500PropagatesWithoutDelete => {
+                            let node_name = match case {
+                                UnfencedDeleteResolverCase::Node404DeletesPod => "node-gone",
+                                UnfencedDeleteResolverCase::Node500PropagatesWithoutDelete => {
+                                    "node-err"
+                                }
+                                _ => unreachable!(),
+                            };
+                            let mut meta = pod_meta;
+                            if case == UnfencedDeleteResolverCase::Node404DeletesPod || recovered {
+                                meta.resource_version = Some("rv-node-gone-2".to_string());
+                                if case == UnfencedDeleteResolverCase::Node404DeletesPod
+                                    && get_idx == 0
+                                {
+                                    meta.resource_version = Some("rv-node-gone-1".to_string());
+                                }
+                            }
+                            pod_reply(&Pod {
+                                metadata: meta,
+                                spec: Some(K8sPodSpec {
+                                    node_name: Some(node_name.to_string()),
+                                    ..Default::default()
+                                }),
+                                status: Some(PodStatus {
+                                    phase: Some("Running".to_string()),
+                                    pod_ip: Some("127.0.0.1".to_string()),
+                                    ..Default::default()
+                                }),
+                            })
+                        }
+                        UnfencedDeleteResolverCase::PodGet503PropagatesWithoutDelete => {
+                            if recovered {
+                                pod_reply(&Pod {
+                                    metadata: pod_meta,
+                                    spec: Some(K8sPodSpec::default()),
+                                    status: Some(PodStatus {
+                                        phase: Some("Pending".to_string()),
+                                        conditions: Some(vec![PodCondition {
+                                            type_: "PodScheduled".to_string(),
+                                            status: "False".to_string(),
+                                            reason: Some("Unschedulable".to_string()),
+                                            message: Some(
+                                                "0/6 nodes are available: 6 node(s) didn't match Pod's node affinity/selector."
+                                                    .to_string(),
+                                            ),
+                                            ..Default::default()
+                                        }]),
+                                        ..Default::default()
+                                    }),
+                                })
+                            } else {
+                                kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+                            }
+                        }
+                    }
+                }
+                (&Method::GET, "/api/v1/nodes/node-gone") => {
+                    kube_status(StatusCode::NOT_FOUND, "NotFound")
+                }
+                (&Method::GET, "/api/v1/nodes/node-err") => {
+                    if recovered {
+                        kube_status(StatusCode::NOT_FOUND, "NotFound")
+                    } else {
+                        kube_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+                    }
+                }
+                (&Method::DELETE, path) if path == pod_path(&reply_pod_name) => {
+                    let uid = request
+                        .body
+                        .as_ref()
+                        .and_then(|b| b.pointer("/preconditions/uid"))
+                        .and_then(serde_json::Value::as_str);
+                    if uid != Some("uid-1") {
+                        return kube_status(StatusCode::CONFLICT, "Conflict");
+                    }
+                    let expected_rv = match case {
+                        UnfencedDeleteResolverCase::UnschedulablePodDeletesPod
+                        | UnfencedDeleteResolverCase::PodGet503PropagatesWithoutDelete => {
+                            Some("rv-unsched-1")
+                        }
+                        UnfencedDeleteResolverCase::Node404DeletesPod
+                        | UnfencedDeleteResolverCase::Node500PropagatesWithoutDelete => {
+                            Some("rv-node-gone-2")
+                        }
+                    };
+                    if let Some(expected_rv) = expected_rv {
+                        let rv = request
+                            .body
+                            .as_ref()
+                            .and_then(|b| b.pointer("/preconditions/resourceVersion"))
+                            .and_then(serde_json::Value::as_str);
+                        if rv != Some(expected_rv) {
+                            return kube_status(StatusCode::CONFLICT, "Conflict");
+                        }
+                    }
+                    kube_status(StatusCode::OK, "Success")
+                }
+                _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+            }
+        });
+
+        let closed_proxy_port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let mut substrate =
+            substrate_with_store_client_and_proxy_port(db.pool.clone(), client, closed_proxy_port);
+        substrate.budgets.teardown_worker_connect = Duration::from_millis(50);
+        if case == UnfencedDeleteResolverCase::UnschedulablePodDeletesPod {
+            let resolved = substrate.resolve_pod_instance_classified(sandbox_id).await;
+            assert!(
+                matches!(
+                    resolved,
+                    Err(ResolvePodInstanceError::NoReachableRuntime {
+                        err: SubstrateError::Unschedulable { .. },
+                        ..
+                    })
+                ),
+                "unschedulable pod must resolve to NoReachableRuntime(Unschedulable) before teardown, got {resolved:?}"
+            );
+        }
+        let outcome = substrate.delete_execution(sandbox_id).await;
+        let gets = requests_matching(&log, &Method::GET);
+        let deletes = requests_matching(&log, &Method::DELETE);
+        let active: i64 = sqlx::query_scalar(sql!(
+            "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(sandbox_id)
+        .fetch_one(&db.pool)
+        .await?;
+
+        match case {
+            UnfencedDeleteResolverCase::UnschedulablePodDeletesPod
+            | UnfencedDeleteResolverCase::Node404DeletesPod => {
+                outcome?;
+                if case == UnfencedDeleteResolverCase::Node404DeletesPod {
+                    assert!(
+                        gets.iter().any(|r| r.path == "/api/v1/nodes/node-gone"),
+                        "Node404DeletesPod must issue GET /api/v1/nodes/node-gone"
+                    );
+                }
+                assert_eq!(
+                    deletes.len(),
+                    1,
+                    "{case:?} must skip unreachable runtime cleanup and delete the pod object"
+                );
+                assert_eq!(active, 0, "{case:?} must deactivate execution tracking");
+            }
+            UnfencedDeleteResolverCase::Node500PropagatesWithoutDelete => {
+                let err = outcome.expect_err("node GET 500 must propagate out of delete_execution");
+                assert!(
+                    gets.iter().any(|r| r.path == "/api/v1/nodes/node-err"),
+                    "Node500PropagatesWithoutDelete must issue GET /api/v1/nodes/node-err"
+                );
+                assert!(
+                    matches!(
+                        err,
+                        SubstrateError::NodeDeleteNotAdmitted { ref message }
+                            if message.contains("node-err") && message.contains("InternalError")
+                    ),
+                    "expected node GET 500 InternalError to defer cluster delete via NodeDeleteNotAdmitted, got {err:?}"
+                );
+                let retire_err = substrate
+                    .retire_execution(RetireExecutionRequest {
+                        sandbox_id,
+                        fence: RetireFence::Unobserved,
+                        stop_route: RetireStopRoute::Execution,
+                    })
+                    .await
+                    .expect_err("node GET 500 must stay retryable Unavailable on retire_execution");
+                assert!(matches!(retire_err, SubstrateError::Unavailable { .. }));
+                assert!(
+                    deletes.is_empty(),
+                    "node GET 500 must not delete the pod during delete_execution"
+                );
+                assert!(
+                    requests_matching(&log, &Method::DELETE).is_empty(),
+                    "node GET 500 must not delete the pod during retire_execution either"
+                );
+                assert_eq!(
+                    active, 1,
+                    "node GET 500 must keep execution tracking active"
+                );
+
+                let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
+                    .await?
+                    .expect("seeded sandbox row");
+                let controller = SandboxController::new(Substrate::from_kubernetes(substrate));
+                let ctrl_err = controller
+                    .delete_control_plane(&db.pool, sandbox_id, Some(&sandbox))
+                    .await
+                    .expect_err(
+                        "SandboxController::delete_control_plane must defer on Node GET 500",
+                    );
+                assert_eq!(ctrl_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(
+                    requests_matching(&log, &Method::DELETE).is_empty(),
+                    "deferred delete_control_plane on Node GET 500 must not delete the pod"
+                );
+                let active_after_defer: i64 = sqlx::query_scalar(sql!(
+                    "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+                ))
+                .bind(sandbox_id)
+                .fetch_one(&db.pool)
+                .await?;
+                assert_eq!(
+                    active_after_defer, 1,
+                    "deferred delete_control_plane on Node GET 500 must retain active execution tracking"
+                );
+                let sandbox_rows: i64 =
+                    sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
+                        .bind(sandbox_id)
+                        .fetch_one(&db.pool)
+                        .await?;
+                assert_eq!(
+                    sandbox_rows, 1,
+                    "transient Node GET 500 must preserve the sandboxes row instead of hard-deleting it"
+                );
+
+                apiserver_recovered.store(true, Ordering::Release);
+                controller
+                    .delete_control_plane(&db.pool, sandbox_id, Some(&sandbox))
+                    .await
+                    .expect("retry after Node GET recovery must complete delete_control_plane");
+                assert_eq!(
+                    requests_matching(&log, &Method::DELETE).len(),
+                    1,
+                    "retry after Node GET recovery must delete the carrier pod"
+                );
+                let active_after_retry: i64 = sqlx::query_scalar(sql!(
+                    "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+                ))
+                .bind(sandbox_id)
+                .fetch_one(&db.pool)
+                .await?;
+                assert_eq!(active_after_retry, 0);
+                let sandbox_rows_after_retry: i64 =
+                    sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
+                        .bind(sandbox_id)
+                        .fetch_one(&db.pool)
+                        .await?;
+                assert_eq!(sandbox_rows_after_retry, 0);
+            }
+            UnfencedDeleteResolverCase::PodGet503PropagatesWithoutDelete => {
+                let err = outcome.expect_err("pod GET 503 must propagate out of delete_execution");
+                assert!(
+                    matches!(
+                        err,
+                        SubstrateError::NodeDeleteNotAdmitted { ref message }
+                            if message.contains("ServiceUnavailable")
+                    ),
+                    "expected pod GET 503 to defer cluster delete via NodeDeleteNotAdmitted, got {err:?}"
+                );
+                let retire_err = substrate
+                    .retire_execution(RetireExecutionRequest {
+                        sandbox_id,
+                        fence: RetireFence::Unobserved,
+                        stop_route: RetireStopRoute::Execution,
+                    })
+                    .await
+                    .expect_err("pod GET 503 must stay retryable Unavailable on retire_execution");
+                assert!(matches!(retire_err, SubstrateError::Unavailable { .. }));
+                assert!(
+                    deletes.is_empty(),
+                    "pod GET 503 must not delete the pod during delete_execution"
+                );
+                assert!(
+                    requests_matching(&log, &Method::DELETE).is_empty(),
+                    "pod GET 503 must not delete the pod during retire_execution either"
+                );
+                assert_eq!(active, 1, "pod GET 503 must keep execution tracking active");
+
+                let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
+                    .await?
+                    .expect("seeded sandbox row");
+                let controller = SandboxController::new(Substrate::from_kubernetes(substrate));
+                let ctrl_err = controller
+                    .delete_control_plane(&db.pool, sandbox_id, Some(&sandbox))
+                    .await
+                    .expect_err(
+                        "SandboxController::delete_control_plane must defer on Pod GET 503",
+                    );
+                assert_eq!(ctrl_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(
+                    requests_matching(&log, &Method::DELETE).is_empty(),
+                    "deferred delete_control_plane on Pod GET 503 must not delete the pod"
+                );
+                let active_after_defer: i64 = sqlx::query_scalar(sql!(
+                    "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+                ))
+                .bind(sandbox_id)
+                .fetch_one(&db.pool)
+                .await?;
+                assert_eq!(
+                    active_after_defer, 1,
+                    "deferred delete_control_plane on Pod GET 503 must retain active execution tracking"
+                );
+                let sandbox_rows: i64 =
+                    sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
+                        .bind(sandbox_id)
+                        .fetch_one(&db.pool)
+                        .await?;
+                assert_eq!(
+                    sandbox_rows, 1,
+                    "transient Pod GET 503 must preserve the sandboxes row instead of hard-deleting it"
+                );
+
+                apiserver_recovered.store(true, Ordering::Release);
+                controller
+                    .delete_control_plane(&db.pool, sandbox_id, Some(&sandbox))
+                    .await
+                    .expect("retry after Pod GET recovery must complete delete_control_plane");
+                assert_eq!(
+                    requests_matching(&log, &Method::DELETE).len(),
+                    1,
+                    "retry after Pod GET recovery must delete the carrier pod"
+                );
+                let active_after_retry: i64 = sqlx::query_scalar(sql!(
+                    "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+                ))
+                .bind(sandbox_id)
+                .fetch_one(&db.pool)
+                .await?;
+                assert_eq!(active_after_retry, 0);
+                let sandbox_rows_after_retry: i64 =
+                    sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
+                        .bind(sandbox_id)
+                        .fetch_one(&db.pool)
+                        .await?;
+                assert_eq!(sandbox_rows_after_retry, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remaining `SubstrateError` shapes wrapped as `ResolvePodInstanceError::Substrate`
+    /// (`NotFound`, `Timeout`, `Conflict`, terminal-delete `Unavailable`) must
+    /// also propagate out of `delete_can_skip_runtime_cleanup`.
     #[test]
     fn delete_propagates_genuine_infra_errors() {
         let propagating = [
-            SubstrateError::Failed {
-                message: "failed to query K8s pod: connection refused".to_string(),
-            },
-            SubstrateError::NotFound {
+            ResolvePodInstanceError::from(kube_api_unavailable(
+                "failed to confirm terminal Kubernetes sandbox pod deletion",
+                "pod space-sbx-test; keeping execution tracking",
+            )),
+            ResolvePodInstanceError::from(SubstrateError::NotFound {
                 message: "pod not found".to_string(),
-            },
-            SubstrateError::Timeout {
+            }),
+            ResolvePodInstanceError::from(SubstrateError::Timeout {
                 message: "kube-API timeout".to_string(),
                 phase: None,
-            },
-            SubstrateError::Conflict {
+            }),
+            ResolvePodInstanceError::from(SubstrateError::Conflict {
                 message: "conflict".to_string(),
-            },
+            }),
         ];
         for err in &propagating {
             assert!(
@@ -14917,7 +15415,9 @@ mod kubernetes_tests {
                 state,
                 lifecycle: lifecycle.to_string(),
                 create_age_expired: false,
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
                 activation_attempt_id: Some(operation),
+                activation_attempt_live: true,
                 route_activation_id: selected,
                 activating_client_id: None,
             };
@@ -14954,7 +15454,9 @@ mod kubernetes_tests {
             state: ActiveExecutionState::Running,
             lifecycle: "started".to_string(),
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
+            activation_attempt_live: false,
             route_activation_id,
             activating_client_id: None,
         };

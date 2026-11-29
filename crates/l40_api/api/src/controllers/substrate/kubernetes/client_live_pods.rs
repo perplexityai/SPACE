@@ -63,6 +63,11 @@ struct ClientLivePodsState {
     /// Set by a watch error or a re-list's start; cleared by the next live
     /// event or the re-list's swap.
     watch_failing: bool,
+    /// Monotonic generation bumped on every watch fault, re-list start,
+    /// re-list swap, and recovery from a faulted watch, so readers bracketing
+    /// `pod_store` detect a fault or re-list that started and finished between
+    /// their two samples.
+    watch_generation: u64,
 }
 
 #[derive(Default)]
@@ -163,19 +168,33 @@ impl ClientLivePods {
     /// it replaces may be missing pods created during the watch gap. A live
     /// `Apply` or `Delete`, or the swap, shows the watch is delivering again.
     pub(super) fn apply(&self, event: &watcher::Event<SandboxPodView>) {
+        self.apply_inner(event, true);
+    }
+
+    /// Apply one watch event while keeping `watch_failing = true` on
+    /// incremental `Apply`/`Delete` events until the caller drains any
+    /// immediately-buffered replay batch via [`Self::finish_watch_recovery`].
+    /// `InitDone` still swaps the rebuilt index and clears `watch_failing`
+    /// atomically.
+    pub(super) fn apply_deferring_recovery(&self, event: &watcher::Event<SandboxPodView>) {
+        self.apply_inner(event, false);
+    }
+
+    fn apply_inner(&self, event: &watcher::Event<SandboxPodView>, clear_on_incremental: bool) {
         let mut state = self.index.write().unwrap_or_else(PoisonError::into_inner);
-        let delivering = match event {
+        let clear_failing = match event {
             watcher::Event::Apply(pod) => {
                 state.live.upsert(pod);
-                true
+                clear_on_incremental
             }
             watcher::Event::Delete(pod) => {
                 state.live.remove(pod.name());
-                true
+                clear_on_incremental
             }
             watcher::Event::Init => {
                 state.rebuilding = Some(ClientLivePodIndex::default());
                 state.watch_failing = true;
+                state.watch_generation = state.watch_generation.wrapping_add(1);
                 false
             }
             watcher::Event::InitApply(pod) => {
@@ -184,21 +203,53 @@ impl ClientLivePods {
             }
             watcher::Event::InitDone => {
                 state.live = state.rebuilding.take().unwrap_or_default();
+                state.watch_generation = state.watch_generation.wrapping_add(1);
                 true
             }
         };
-        if delivering {
+        if clear_failing && state.watch_failing {
             state.watch_failing = false;
+            if !matches!(event, watcher::Event::InitDone) {
+                state.watch_generation = state.watch_generation.wrapping_add(1);
+            }
         }
+    }
+
+    /// Complete incremental watch recovery once all immediately-buffered replay
+    /// events have been applied to both the reflector store and this index.
+    pub(super) fn finish_watch_recovery(&self) {
+        let mut state = self.index.write().unwrap_or_else(PoisonError::into_inner);
+        if state.watch_failing && state.rebuilding.is_none() {
+            state.watch_failing = false;
+            state.watch_generation = state.watch_generation.wrapping_add(1);
+        }
+    }
+
+    /// Whether the watch is currently marked faulted or mid-re-list.
+    pub(super) fn is_watch_failing(&self) -> bool {
+        self.index
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watch_failing
     }
 
     /// The watch returned an error, or its stream ended: stop trusting the
     /// index until the next live event or completed re-list.
     pub(super) fn mark_watch_error(&self) {
-        self.index
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .watch_failing = true;
+        let mut state = self.index.write().unwrap_or_else(PoisonError::into_inner);
+        state.watch_failing = true;
+        state.watch_generation = state.watch_generation.wrapping_add(1);
+    }
+
+    /// The current watch generation when `ready` (initial list completed) and
+    /// the watch is healthy (`!watch_failing`), or `None` while cold, faulted,
+    /// ended, or mid-re-list.
+    pub(super) fn healthy_watch_generation(&self, ready: bool) -> Option<u64> {
+        if !ready {
+            return None;
+        }
+        let state = self.index.read().unwrap_or_else(PoisonError::into_inner);
+        (!state.watch_failing).then_some(state.watch_generation)
     }
 
     /// Count the distinct sandboxes, other than `activating` and those in

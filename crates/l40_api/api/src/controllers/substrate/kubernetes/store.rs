@@ -43,6 +43,7 @@ mod environment_placement;
 mod execution_rows;
 mod node_inventory;
 mod pod_placement;
+pub(super) use pod_placement::ConditionalPodMetadataWrite;
 mod pod_tracking;
 mod pool_template_lock;
 mod restore_lease;
@@ -318,9 +319,11 @@ pub(super) struct ActiveExecutionStatusRow {
     pub(super) lifecycle: String,
     pub(super) create_age_expired: bool,
     pub(super) activation_attempt_id: Option<SandboxActivationAttemptId>,
+    pub(super) activation_attempt_live: bool,
     pub(super) route_activation_id: Option<SandboxActivationAttemptId>,
     /// The sandbox's record of whose activation created its runtime.
     pub(super) activating_client_id: Option<pplx_space_accounts::ClientId>,
+    pub(super) updated_at: time::OffsetDateTime,
 }
 
 impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
@@ -350,8 +353,10 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
             lifecycle: status.lifecycle,
             create_age_expired: status.create_age_expired,
             activation_attempt_id: status.activation_attempt_id,
+            activation_attempt_live: status.activation_attempt_live,
             route_activation_id: status.route_activation_id,
             activating_client_id: status.activating_client_id,
+            updated_at: status.updated_at,
         })
     }
 }
@@ -573,8 +578,22 @@ pub(super) enum ActiveExecutionState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FailedRecoveryPodAbsenceOutcome {
     NotMatched,
-    ClaimPreserved,
+    ClaimPreserved { updated_at: time::OffsetDateTime },
     ConvergedSuspended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MissingPodTrackingCleanupOutcome {
+    Forgotten,
+    DeferredToSuspend,
+    NotMatched,
+    SandboxAbsent,
+}
+
+impl MissingPodTrackingCleanupOutcome {
+    pub(super) const fn is_forgotten(self) -> bool {
+        matches!(self, Self::Forgotten)
+    }
 }
 
 impl ActiveExecutionState {

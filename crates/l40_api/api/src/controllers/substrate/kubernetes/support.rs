@@ -1,6 +1,9 @@
+mod error_classifiers;
+
 use super::store::{ActivationFenceOwnership, ActiveExecutionStatusRow};
 use super::*;
 use crate::controllers::substrate::PooledExecutionClaim;
+pub(super) use error_classifiers::*;
 use pplx_space_accounts::NodeId;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxLifecycle};
@@ -650,16 +653,35 @@ pub(super) fn terminal_pod_phase(pod: &SandboxPodView) -> Option<TerminalPodPhas
     }
 }
 
-/// True if the pod is in a status that callers of `read_sandbox_pod` branch
-/// on: it has been assigned an IP, or it has reached a terminal phase, or
-/// the scheduler has flagged it unschedulable. Anything else (notably
-/// pre-binding `Pending` with no IP) is treated as cache-stale so the
-/// reflector watch lag cannot stall callers that are already past the
-/// per-pod watch.
+/// If `pod` is unbound (`spec.nodeName` unset) and marked
+/// `PodScheduled=False, reason=Unschedulable`, returns its scheduler message.
+///
+/// Mirrors [`scheduling_outcome_of`]: `spec.nodeName` is immutable once bound,
+/// whereas a previously-unschedulable pod that later binds can briefly keep its
+/// stale `PodScheduled=False/Unschedulable` condition until status updates.
+pub(super) fn unbound_unschedulable_message(pod: &SandboxPodView) -> Option<&str> {
+    if assigned_pod_node_name(pod).is_some() {
+        return None;
+    }
+    pod.unschedulable_message()
+}
+
+/// True if the pod has reached a terminal phase (`Succeeded`/`Failed`) that
+/// cannot revert under the same UID. Callers that re-verify terminal phases
+/// via uncached `GET` before retiring tracking can accept these entries across
+/// a reflector watch fault without risking stale `Running`+IP reads.
+pub(super) fn pod_status_is_monotonic(pod: &SandboxPodView) -> bool {
+    terminal_pod_phase(pod).is_some()
+}
+
+/// True if the pod is in a status that readiness fallback polling
+/// (`CacheTrustPolicy::SettledOnly`) can act on while the reflector watch is
+/// healthy: terminal (`Succeeded`/`Failed`), `status.podIP` published, or
+/// unbound `Pending`+`Unschedulable`.
 pub(super) fn pod_status_is_settled(pod: &SandboxPodView) -> bool {
-    assigned_pod_ip(pod).ok().flatten().is_some()
-        || terminal_pod_phase(pod).is_some()
-        || pod.unschedulable_message().is_some()
+    pod_status_is_monotonic(pod)
+        || assigned_pod_ip(pod).ok().flatten().is_some()
+        || unbound_unschedulable_message(pod).is_some()
 }
 
 pub(super) fn execution_pod_create_in_flight(state: ActiveExecutionState) -> bool {
@@ -864,66 +886,6 @@ pub(super) fn stale_existing_pod_reason(
     terminal_pod_phase(pod).map(StalePodReason::TerminalPhase)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WakeRpcErrorDisposition {
-    ReadinessPoll(&'static str),
-    /// node-api did not accept this process's own credential. That is no
-    /// verdict on the sandbox: a Pod-bound token stops validating the moment
-    /// its Pod is deleted, while the process still runs out its termination.
-    /// The wake is retried as an operation, by whichever executor claims it.
-    CallerUnauthenticated,
-    /// A node drain sealed the node, which refused the wake before any VM
-    /// work: the caller retries, and the wake lands elsewhere once the drain
-    /// has made the sandbox durable, or goes through once the node is
-    /// undrained.
-    NodeSealed,
-    Fail,
-}
-
-pub(super) fn classify_wake_rpc_error(error: &tonic::Status) -> WakeRpcErrorDisposition {
-    if error.code() == Code::Unauthenticated {
-        return WakeRpcErrorDisposition::CallerUnauthenticated;
-    }
-    if error.code() == Code::FailedPrecondition
-        && error
-            .message()
-            .contains(pplx_space_rpc_contracts::wake_signals::MISSING_RUNTIME_CONTEXT_MARKER)
-    {
-        return WakeRpcErrorDisposition::ReadinessPoll("missing_runtime_context");
-    }
-    if crate::controllers::is_activation_sealed(error) {
-        return WakeRpcErrorDisposition::NodeSealed;
-    }
-    if error.code() == Code::FailedPrecondition
-        && (error.message().contains("cannot wake") || error.message().contains("wait for"))
-    {
-        return WakeRpcErrorDisposition::ReadinessPoll("failed_precondition");
-    }
-    if error.code() == Code::Unavailable {
-        return WakeRpcErrorDisposition::ReadinessPoll("unavailable");
-    }
-    WakeRpcErrorDisposition::Fail
-}
-
-/// Decide whether `delete_execution` should skip best-effort in-VM cleanup
-/// (the stop/delete gRPC calls) for a given `resolve_pod_ip` error and proceed
-/// straight to deleting the pod object.
-///
-/// `resolve_pod_ip` surfaces `Unavailable` when the tracked pod has no
-/// reachable runtime to talk to — most importantly a `Pending+Unschedulable`
-/// pod that never got an IP (e.g. a restore pinned to a now-unsuitable source
-/// node via NodeAffinity). The delete path has nothing to say to such a pod,
-/// so it swallows the error and falls through to the unconditional pod-delete
-/// loop. Every other `resolve_pod_ip` error — DB failure, kube-API query
-/// failure, malformed pod IP — is a genuine infra fault that the pod-delete
-/// loop would hit too, so it must propagate.
-pub(super) fn delete_can_skip_runtime_cleanup(err: &SubstrateError) -> bool {
-    matches!(
-        err,
-        SubstrateError::Unavailable { .. } | SubstrateError::Unschedulable { .. }
-    )
-}
-
 /// Whether an execution teardown destroys node-local sandbox state or
 /// preserves it.
 ///
@@ -1049,7 +1011,7 @@ pub(super) fn scheduling_outcome_of(pod: &SandboxPodView) -> Option<SchedulingOu
             node_name: node_name.to_string(),
         });
     }
-    if pod.unschedulable_message().is_some() {
+    if unbound_unschedulable_message(pod).is_some() {
         return Some(SchedulingOutcome::Unschedulable);
     }
     None
@@ -1295,10 +1257,11 @@ impl Drop for CancelGuard {
                     return;
                 };
                 let retired = match store
-                    .forget_pod_tracking_if_generation_and_attempt(
+                    .forget_pod_tracking_if_generation_attempt_and_pod_uid(
                         sandbox_id,
                         generation,
                         activation_attempt_id,
+                        pod_uid.as_str(),
                     )
                     .await
                 {
@@ -1409,99 +1372,6 @@ async fn release_claimed_execution(
              its pod; leaving it to sandbox cleanup"
         );
     }
-}
-
-/// Split a requested readiness timeout into the outer backstop budget and
-/// the phase-aware inner deadline.
-///
-/// The inner deadline — which the readiness waits clamp to so their
-/// phase-tagged `Timeout` (and their timeout metrics) fire first — keeps the
-/// caller's full requested wait whenever it fits inside the channel-safe
-/// window (`CREATE_READY_BUDGET − READY_WAIT_PHASE_MARGIN`). The
-/// `READY_WAIT_PHASE_MARGIN` is reserved *above* the caller's budget by
-/// pushing the outer backstop one margin later, never carved out of the
-/// caller's effective wait — a wake with `ready_timeout_secs=30` still gets
-/// 30s of readiness waiting. The outer backstop is provably
-/// `≤ CREATE_READY_BUDGET`, so the wait always returns a structured response
-/// before the node-RPC channel timeout severs the connection.
-pub(super) fn ready_wait_bounds(requested: Duration) -> (Duration, Instant) {
-    // `READY_WAIT_PHASE_MARGIN < CREATE_READY_BUDGET` is statically
-    // asserted next to the constants, so neither bound can underflow or
-    // exceed the channel-safe budget.
-    SubstrateBudgets::DEFAULT.ready_wait_bounds(requested)
-}
-
-/// Time remaining until `phase_deadline`, zero once it has passed. Used to
-/// clamp the `ready_timeout` handed to `poll_until_command_ready` when it
-/// runs inside a budget-bounded wait.
-pub(super) fn remaining_ready_window(phase_deadline: Instant) -> Duration {
-    phase_deadline.saturating_duration_since(Instant::now())
-}
-
-/// How long a create waits for its guest to answer: the substrate's
-/// `create_command_ready_timeout`, or the caller's shorter `requested` cap.
-pub(super) fn command_ready_bound(substrate: Duration, requested: Option<Duration>) -> Duration {
-    requested.map_or(substrate, |requested| requested.min(substrate))
-}
-
-/// Build the [`SubstrateError::Timeout`] for a command-readiness wait that
-/// exhausted its deadline. `phase` attributes the timeout to the step that
-/// actually stalled: `PodNeverReady` when no pod IP ever resolved,
-/// `ProxyUnreachable` when the sandbox proxy never accepted a TCP
-/// connection, `GuestNotReady` when it did but the guest never reported
-/// ready. Node-mgr is named only when a readiness probe actually returned
-/// gRPC `Unavailable` (`saw_unavailable_probe`) — that suffix is what
-/// [`is_nodemgr_unreachable`] keys the brownout classification off.
-pub(super) fn command_ready_timeout_error(
-    phase: WaitReadyTimeoutPhase,
-    saw_unavailable_probe: bool,
-) -> SubstrateError {
-    let message = if saw_unavailable_probe {
-        format!(
-            "timed out waiting for sandbox command readiness (phase: {phase}; \
-             node-mgr probe returned gRPC Unavailable)"
-        )
-    } else {
-        format!("timed out waiting for sandbox command readiness (phase: {phase})")
-    };
-    SubstrateError::Timeout {
-        message,
-        phase: Some(phase),
-    }
-}
-
-/// Heuristic: does this error look like "node-mgr is unreachable / down"?
-/// Used to gate the cascade-amplifier defer-cleanup path. The
-/// inner gRPC errors that surface from `wait_for_pod_proxy_reachable` and
-/// the pod-proxy worker client get wrapped into `SubstrateError` with the
-/// underlying tonic error rendered into `message`, so we string-match on
-/// those signatures rather than threading a typed cause through every
-/// helper. False negatives here just degrade us to today's behavior
-/// (spawn cleanup); false positives leak a pod for the reconciler to GC.
-pub(super) fn is_nodemgr_unreachable(err: &SubstrateError) -> bool {
-    // The command-ready wait helpers swallow `Code::Unavailable` probe
-    // results and exit with `SubstrateError::Timeout` after the deadline.
-    // When a probe really returned `Unavailable` the timeout message names
-    // node-mgr (see `command_ready_timeout_error`), so we also match
-    // Timeout to activate the defer path during the brownout symptoms this
-    // code targets. Timeouts whose messages carry only a readiness phase
-    // (`pod_never_ready` / `proxy_unreachable` / `guest_not_ready`) do NOT
-    // match here — the create path's defer decision treats every `Timeout`
-    // as defer-eligible on its own (see `create_execution`'s cleanup arm).
-    let message = match err {
-        SubstrateError::Unavailable { message } | SubstrateError::Timeout { message, .. } => {
-            message
-        }
-        _ => return false,
-    };
-    let m = message.to_ascii_lowercase();
-    // Specific tonic transport phrases — avoids spurious matches on
-    // unrelated words containing the "connect" substring ("reconnect",
-    // "interconnect", arbitrary uses of "connection").
-    m.contains("unavailable")
-        || m.contains("transport")
-        || m.contains("connect error")
-        || m.contains("connection refused")
 }
 
 pub(super) fn assigned_pod_ip(pod: &SandboxPodView) -> Result<Option<PodIp>, SubstrateError> {

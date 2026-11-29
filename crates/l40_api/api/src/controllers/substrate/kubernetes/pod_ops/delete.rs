@@ -3,6 +3,38 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::controllers::substrate::kubernetes) enum TerminalPodCleanupOutcome {
+    Tracking(MissingPodTrackingCleanupOutcome),
+    /// Either a UID-preconditioned delete returned `409 Conflict` or a
+    /// post-delete confirmation `GET` observed a different UID at `pod_name`,
+    /// proving the terminal pod UID is gone and a replacement pod now occupies
+    /// `pod_name` on the apiserver.
+    ReplacedOnApiserver,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailedBlockingDeleteOutcome {
+    Public(K8sBlockingDeleteOutcome),
+    /// The `DELETE` for `expected_uid` succeeded, and the confirmation `GET`
+    /// observed a newer pod with a different UID already occupying `pod_name`.
+    ReplacedAfterDelete,
+}
+
+impl DetailedBlockingDeleteOutcome {
+    fn into_public(self) -> K8sBlockingDeleteOutcome {
+        match self {
+            Self::Public(outcome) => outcome,
+            // Public callers (`suspend`, materialization cleanup, redrive)
+            // require `pod_name` itself to be free before finalizing teardown or
+            // recreating at the same name; a same-name replacement pod observed
+            // on the confirmation `GET` must surface as `PreconditionFailed`
+            // rather than `Deleted`.
+            Self::ReplacedAfterDelete => K8sBlockingDeleteOutcome::PreconditionFailed,
+        }
+    }
+}
+
 pub(super) const K8S_THROTTLE_RETRY_ATTEMPTS: usize = 3;
 
 const K8S_THROTTLE_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
@@ -51,7 +83,7 @@ where
     }
 }
 
-pub(super) async fn delete_sandbox_pod_with_throttle_retry(
+pub(in crate::controllers::substrate::kubernetes) async fn delete_sandbox_pod_with_throttle_retry(
     k8s: &KubernetesState,
     pod_name: &str,
     operation: &'static str,
@@ -224,6 +256,17 @@ impl KubernetesSubstrate {
         metric_operation: &'static str,
         preconditions: Option<(&str, Option<&str>)>,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
+        self.k8s_blocking_delete_sandbox_pod_detailed(pod_name, metric_operation, preconditions)
+            .await
+            .map(DetailedBlockingDeleteOutcome::into_public)
+    }
+
+    async fn k8s_blocking_delete_sandbox_pod_detailed(
+        &self,
+        pod_name: &str,
+        metric_operation: &'static str,
+        preconditions: Option<(&str, Option<&str>)>,
+    ) -> Result<DetailedBlockingDeleteOutcome, K8sBlockingDeleteError> {
         let pods: Api<Pod> = Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
         let metric_started_at = std::time::Instant::now();
         let timeout_budget = self.k8s.k8s_blocking_delete_timeout;
@@ -252,7 +295,9 @@ impl KubernetesSubstrate {
             match timeout_at(deadline, pods.delete(pod_name, &delete_params)).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) if is_not_found_error(&err) => {
-                    return Ok(K8sBlockingDeleteOutcome::NotFound);
+                    return Ok(DetailedBlockingDeleteOutcome::Public(
+                        K8sBlockingDeleteOutcome::NotFound,
+                    ));
                 }
                 // A precondition rejection (409 Conflict) means the pod at this
                 // name is no longer in the state the caller inspected —
@@ -260,7 +305,9 @@ impl KubernetesSubstrate {
                 Ok(Err(kube::Error::Api(response)))
                     if preconditions.is_some() && response.code == 409 =>
                 {
-                    return Ok(K8sBlockingDeleteOutcome::PreconditionFailed);
+                    return Ok(DetailedBlockingDeleteOutcome::Public(
+                        K8sBlockingDeleteOutcome::PreconditionFailed,
+                    ));
                 }
                 Ok(Err(err)) => {
                     return Err(K8sBlockingDeleteError::Delete {
@@ -301,7 +348,32 @@ impl KubernetesSubstrate {
                 )
                 .await
                 {
-                    Ok(Ok(None)) => return Ok(K8sBlockingDeleteOutcome::Deleted),
+                    Ok(Ok(None)) => {
+                        return Ok(DetailedBlockingDeleteOutcome::Public(
+                            K8sBlockingDeleteOutcome::Deleted,
+                        ));
+                    }
+                    Ok(Ok(Some(pod)))
+                        if preconditions
+                            .is_some_and(|(expected_uid, _)| pod.uid() != Some(expected_uid)) =>
+                    {
+                        return Ok(DetailedBlockingDeleteOutcome::ReplacedAfterDelete);
+                    }
+                    Ok(Ok(Some(_))) | Err(_) if Instant::now() >= deadline => {
+                        return Ok(DetailedBlockingDeleteOutcome::Public(
+                            K8sBlockingDeleteOutcome::TimedOut,
+                        ));
+                    }
+                    Ok(Err(err)) if Instant::now() >= deadline => {
+                        tracing::warn!(
+                            pod_name,
+                            error = %err,
+                            "failed to observe Kubernetes pod deletion after accepted delete"
+                        );
+                        return Ok(DetailedBlockingDeleteOutcome::Public(
+                            K8sBlockingDeleteOutcome::ObserveError,
+                        ));
+                    }
                     Ok(Ok(Some(_))) | Ok(Err(_)) | Err(_) => {
                         // A terminal pod disappears from the filtered reflector
                         // before the Kubernetes object is necessarily deleted.
@@ -325,24 +397,38 @@ impl KubernetesSubstrate {
             )
             .await
             {
-                Ok(Ok(None)) => Ok(K8sBlockingDeleteOutcome::Deleted),
-                Ok(Ok(Some(_))) => Ok(K8sBlockingDeleteOutcome::TimedOut),
+                Ok(Ok(None)) => Ok(DetailedBlockingDeleteOutcome::Public(
+                    K8sBlockingDeleteOutcome::Deleted,
+                )),
+                Ok(Ok(Some(pod)))
+                    if preconditions
+                        .is_some_and(|(expected_uid, _)| pod.uid() != Some(expected_uid)) =>
+                {
+                    Ok(DetailedBlockingDeleteOutcome::ReplacedAfterDelete)
+                }
+                Ok(Ok(Some(_))) => Ok(DetailedBlockingDeleteOutcome::Public(
+                    K8sBlockingDeleteOutcome::TimedOut,
+                )),
                 Ok(Err(err)) => {
                     tracing::warn!(
                         pod_name,
                         error = %err,
                         "failed to observe Kubernetes pod deletion after accepted delete"
                     );
-                    Ok(K8sBlockingDeleteOutcome::ObserveError)
+                    Ok(DetailedBlockingDeleteOutcome::Public(
+                        K8sBlockingDeleteOutcome::ObserveError,
+                    ))
                 }
-                Err(_) => Ok(K8sBlockingDeleteOutcome::TimedOut),
+                Err(_) => Ok(DetailedBlockingDeleteOutcome::Public(
+                    K8sBlockingDeleteOutcome::TimedOut,
+                )),
             }
         }
         .await;
 
         let result_tag = result
             .as_ref()
-            .map(|outcome| outcome.as_str())
+            .map(|outcome| outcome.into_public().as_str())
             .unwrap_or_else(K8sBlockingDeleteError::result_tag);
         crate::metrics::sandbox::api::k8s_blocking_delete_latency(
             "pod",
@@ -380,12 +466,10 @@ impl KubernetesSubstrate {
                 K8sBlockingDeleteOutcome::ObserveError
                 | K8sBlockingDeleteOutcome::PreconditionFailed,
             ) => {
-                return Err(SubstrateError::Unavailable {
-                    message: format!(
-                        "could not confirm terminal Kubernetes pod {pod_name} deletion; \
-                         keeping execution tracking"
-                    ),
-                });
+                return Err(kube_api_unavailable(
+                    "failed to confirm terminal Kubernetes sandbox pod deletion",
+                    format_args!("pod {pod_name}; keeping execution tracking"),
+                ));
             }
             Err(err) => {
                 return Err(SubstrateError::Failed {
@@ -397,5 +481,253 @@ impl KubernetesSubstrate {
             .forget_pod_tracking_if_generation(sandbox_id, generation, cause)
             .await?;
         Ok(())
+    }
+
+    /// Delete a terminal pod observed during execution resolution, fencing the
+    /// Kubernetes `DELETE` on `delete_pod_uid` and retiring the execution row
+    /// only if its persisted `pod_uid` still matches `tracked_pod_uid` (which
+    /// may be `None` when the pod terminated before `persist_pod_metadata`
+    /// recorded its UID).
+    pub(in crate::controllers::substrate::kubernetes) async fn delete_terminal_pod_and_forget_missing_tracking(
+        &self,
+        sandbox_id: SandboxId,
+        pod_name: &str,
+        generation: i64,
+        delete_pod_uid: Option<&str>,
+        tracked_pod_uid: Option<&str>,
+    ) -> Result<TerminalPodCleanupOutcome, SubstrateError> {
+        match self
+            .k8s_blocking_delete_sandbox_pod_detailed(
+                pod_name,
+                "projection_cleanup",
+                delete_pod_uid.map(|uid| (uid, None)),
+            )
+            .await
+        {
+            Ok(DetailedBlockingDeleteOutcome::Public(
+                K8sBlockingDeleteOutcome::Deleted | K8sBlockingDeleteOutcome::NotFound,
+            )) => {}
+            Ok(
+                DetailedBlockingDeleteOutcome::Public(K8sBlockingDeleteOutcome::PreconditionFailed)
+                | DetailedBlockingDeleteOutcome::ReplacedAfterDelete,
+            ) => {
+                return Ok(TerminalPodCleanupOutcome::ReplacedOnApiserver);
+            }
+            Ok(DetailedBlockingDeleteOutcome::Public(K8sBlockingDeleteOutcome::TimedOut)) => {
+                return Err(SubstrateError::Timeout {
+                    message: format!(
+                        "timed out waiting for terminal Kubernetes pod {pod_name} deletion; \
+                         keeping execution tracking"
+                    ),
+                    phase: None,
+                });
+            }
+            Ok(DetailedBlockingDeleteOutcome::Public(K8sBlockingDeleteOutcome::ObserveError)) => {
+                return Err(kube_api_unavailable(
+                    "failed to confirm terminal Kubernetes sandbox pod deletion",
+                    format_args!("pod {pod_name}; keeping execution tracking"),
+                ));
+            }
+            Err(err) => {
+                return Err(SubstrateError::Failed {
+                    message: format!("failed to delete terminal Kubernetes pod {pod_name}: {err}"),
+                });
+            }
+        }
+        self.store
+            .forget_missing_pod_tracking_if_generation_and_pod_uid(
+                sandbox_id,
+                generation,
+                tracked_pod_uid,
+            )
+            .await
+            .map(TerminalPodCleanupOutcome::Tracking)
+    }
+
+    /// Synchronously delete a carrier pod created by `create_execution` after a
+    /// post-`POST /pods` failure, preconditioned on the created pod's UID so a
+    /// same-name successor pod recreated by reconciler/recovery cannot be
+    /// torn down, forget its generation/attempt tracking, defuse `cancel_guard`,
+    /// and demote retryable errors to `Failed` when pod removal wasn't accepted.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sandbox, pod name/UID, generation/attempt fences, guard, and error are distinct"
+    )]
+    pub(in crate::controllers::substrate::kubernetes) async fn cleanup_failed_create_pod(
+        &self,
+        sandbox_id: SandboxId,
+        pod_name: &str,
+        pod_uid: Option<&PodUid>,
+        generation: i64,
+        activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
+        cancel_guard: CancelGuard,
+        err: SubstrateError,
+    ) -> SubstrateError {
+        // `Deleted` means the apiserver accepted a graceful UID-preconditioned
+        // delete (`DeleteParams` with `preconditions.uid`), and `NotFound`
+        // (`404`) confirms the pod is already gone. Only then may we retire the
+        // execution row, fenced on `(generation, activation_attempt_id, pod_uid)`.
+        // On `PreconditionFailed` (`409`), apiserver `5xx`, cleanup timeout, or a
+        // missing `pod_uid`, keep `active = TRUE` (releasing only
+        // `activation_attempt_id`) and demote retryable errors so `create_sandbox`
+        // neither deletes the `sandboxes` row under a live/orphaned pod nor
+        // retries over it.
+        let accepted_for_pod_uid = match (PodName::parse(pod_name).ok(), pod_uid) {
+            (Some(parsed_pod_name), Some(pod_uid)) => match tokio::time::timeout(
+                self.budgets.failed_create_cleanup,
+                retry_kube_throttling("delete_pod_after_failed_create", || {
+                    delete_sandbox_pod_fenced(&self.k8s, &parsed_pod_name, pod_uid, None)
+                }),
+            )
+            .await
+            {
+                Ok(Ok(FencedPodDeleteOutcome::Deleted | FencedPodDeleteOutcome::NotFound)) => {
+                    Some(pod_uid)
+                }
+                Ok(Ok(FencedPodDeleteOutcome::PreconditionFailed)) => {
+                    tracing::warn!(
+                        sandbox_id = %sandbox_id,
+                        pod_name = %pod_name,
+                        pod_uid = %pod_uid,
+                        "sandbox pod UID changed before failed-create cleanup delete; preserving execution tracking for replacement pod"
+                    );
+                    None
+                }
+                Ok(Err(delete_err)) => {
+                    tracing::error!(
+                        sandbox_id = %sandbox_id,
+                        pod_name = %pod_name,
+                        pod_uid = %pod_uid,
+                        error = %delete_err,
+                        "failed to delete sandbox pod during creation cleanup — pod may be orphaned; preserving execution tracking"
+                    );
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        sandbox_id = %sandbox_id,
+                        pod_name = %pod_name,
+                        pod_uid = %pod_uid,
+                        budget_ms = self.budgets.failed_create_cleanup.as_millis(),
+                        "timed out deleting sandbox pod during creation cleanup — pod may still be running; preserving execution tracking"
+                    );
+                    None
+                }
+            },
+            (_, None) => {
+                tracing::error!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %pod_name,
+                    "created sandbox pod has no metadata.uid; skipping unfenced cleanup delete"
+                );
+                None
+            }
+            (None, Some(pod_uid)) => {
+                tracing::error!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %pod_name,
+                    pod_uid = %pod_uid,
+                    "created sandbox pod name is invalid; skipping cleanup delete"
+                );
+                None
+            }
+        };
+        let tracking_retired = match tokio::time::timeout(
+            self.budgets.post_cleanup_store_write,
+            async {
+                if let Some(pod_uid) = accepted_for_pod_uid {
+                    match self
+                        .store
+                        .forget_pod_tracking_if_generation_attempt_and_pod_uid(
+                            sandbox_id,
+                            generation,
+                            activation_attempt_id,
+                            pod_uid.as_str(),
+                        )
+                        .await
+                    {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            let already_retired = self
+                                .store
+                                .execution_generation_retired(sandbox_id, generation, pod_name)
+                                .await
+                                .unwrap_or(false);
+                            if !already_retired {
+                                tracing::warn!(
+                                    sandbox_id = %sandbox_id,
+                                    pod_name = %pod_name,
+                                    pod_uid = %pod_uid,
+                                    generation,
+                                    "sandbox pod UID changed in execution row during creation cleanup; preserving execution tracking for replacement pod"
+                                );
+                                self.store
+                                    .give_up_activation_attempt_best_effort(
+                                        sandbox_id,
+                                        generation,
+                                        activation_attempt_id,
+                                    )
+                                    .await;
+                            }
+                            already_retired
+                        }
+                        Err(forget_err) => {
+                            tracing::warn!(
+                                sandbox_id = %sandbox_id,
+                                generation,
+                                error = %forget_err,
+                                "failed to forget Kubernetes pod tracking after creation cleanup"
+                            );
+                            self.store
+                                .give_up_activation_attempt_best_effort(
+                                    sandbox_id,
+                                    generation,
+                                    activation_attempt_id,
+                                )
+                                .await;
+                            false
+                        }
+                    }
+                } else {
+                    self.store
+                        .give_up_activation_attempt_best_effort(
+                            sandbox_id,
+                            generation,
+                            activation_attempt_id,
+                        )
+                        .await;
+                    false
+                }
+            },
+        )
+        .await
+        {
+            Ok(retired) => retired,
+            Err(_) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %pod_name,
+                    generation,
+                    %activation_attempt_id,
+                    budget_ms = self.budgets.post_cleanup_store_write.as_millis(),
+                    "timed out persisting post-cleanup execution bookkeeping; preserving execution tracking and deferring attempt release to lease expiry"
+                );
+                false
+            }
+        };
+        cancel_guard.defuse();
+        if tracking_retired {
+            return err;
+        }
+        match err {
+            SubstrateError::Unavailable { message }
+            | SubstrateError::Unschedulable { message }
+            | SubstrateError::Timeout { message, .. }
+            | SubstrateError::NodeSealed { message }
+            | SubstrateError::ActivationInFlight { message, .. } => {
+                SubstrateError::Failed { message }
+            }
+            other => other.demoted_after_side_effect(),
+        }
     }
 }

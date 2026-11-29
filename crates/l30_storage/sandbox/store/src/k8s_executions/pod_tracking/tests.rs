@@ -274,12 +274,38 @@ async fn clear_absent_recovery_pod_clears_only_the_pod_the_caller_found_absent()
         ),
     ] {
         assert!(
-            !clear_absent_recovery_pod(&mut *tx, sandbox, generation, state, uid, ip, node).await?
+            clear_absent_recovery_pod(&mut *tx, sandbox, generation, state, uid, ip, node)
+                .await?
+                .is_none()
         );
     }
     tx.commit().await?;
     assert_eq!(read_execution(pool, sandbox).await?, before);
 
+    let mut tx = pool.begin().await?;
+    let returned_ts = clear_absent_recovery_pod(
+        &mut *tx,
+        sandbox,
+        generation,
+        "recovery_failed",
+        Some("uid-a"),
+        Some("10.1.0.7"),
+        Some("node-a"),
+    )
+    .await?
+    .expect("matching recovery_failed row must return updated_at");
+    tx.commit().await?;
+    let (pod_uid, pod_ip, node, materialized, updated_at) = read_execution(pool, sandbox).await?;
+    assert_eq!((pod_uid, pod_ip, node), (None, None, None));
+    assert!(materialized, "the cleared UID leaves its stamp");
+    assert_eq!(returned_ts, updated_at);
+    assert!(updated_at > before.4);
+
+    // Once cleared, the same non-null pod no longer matches, while a duplicate
+    // absence check for `(None, None, None)` matches idempotently without
+    // advancing `updated_at` (keeping an in-flight teardown's `updated_at`
+    // retirement fence valid).
+    let cleared = read_execution(pool, sandbox).await?;
     let mut tx = pool.begin().await?;
     assert!(
         clear_absent_recovery_pod(
@@ -292,27 +318,21 @@ async fn clear_absent_recovery_pod_clears_only_the_pod_the_caller_found_absent()
             Some("node-a"),
         )
         .await?
+        .is_none()
     );
-    tx.commit().await?;
-    let (pod_uid, pod_ip, node, materialized, updated_at) = read_execution(pool, sandbox).await?;
-    assert_eq!((pod_uid, pod_ip, node), (None, None, None));
-    assert!(materialized, "the cleared UID leaves its stamp");
-    assert!(updated_at > before.4);
-
-    // Once cleared, the same pod no longer matches.
-    let cleared = read_execution(pool, sandbox).await?;
-    let mut tx = pool.begin().await?;
-    assert!(
-        !clear_absent_recovery_pod(
+    assert_eq!(
+        clear_absent_recovery_pod(
             &mut *tx,
             sandbox,
             generation,
             "recovery_failed",
-            Some("uid-a"),
-            Some("10.1.0.7"),
-            Some("node-a"),
+            None,
+            None,
+            None,
         )
-        .await?
+        .await?,
+        Some(cleared.4),
+        "already-clear recovery_failed row must match without advancing updated_at"
     );
     tx.commit().await?;
     assert_eq!(read_execution(pool, sandbox).await?, cleared);
@@ -324,7 +344,7 @@ async fn clear_absent_recovery_pod_clears_only_the_pod_the_caller_found_absent()
     let retired_before = read_execution(pool, retired).await?;
     let mut tx = pool.begin().await?;
     assert!(
-        !clear_absent_recovery_pod(
+        clear_absent_recovery_pod(
             &mut *tx,
             retired,
             generation,
@@ -334,6 +354,7 @@ async fn clear_absent_recovery_pod_clears_only_the_pod_the_caller_found_absent()
             Some("node-a"),
         )
         .await?
+        .is_none()
     );
     tx.commit().await?;
     assert_eq!(read_execution(pool, retired).await?, retired_before);

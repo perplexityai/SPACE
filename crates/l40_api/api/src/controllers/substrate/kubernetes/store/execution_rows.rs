@@ -124,13 +124,41 @@ impl K8sStore {
         generation: i64,
         pod_uid: Option<&str>,
         pod_ip: Option<&str>,
-    ) -> Result<(), SubstrateError> {
+    ) -> Result<bool, SubstrateError> {
         pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
             conn, sandbox_id, generation, pod_uid, pod_ip,
         )
         .await
-        .db_context("failed to persist pod metadata")?;
-        Ok(())
+        .db_context("failed to persist pod metadata")
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the connection, row key, expected pod identity/IP/timestamp, and observed metadata are distinct"
+    )]
+    pub(super) async fn update_active_execution_pod_metadata_if_pod_uid(
+        &self,
+        conn: &mut PgConnection,
+        sandbox_id: SandboxId,
+        generation: i64,
+        expected_pod_uid: Option<&str>,
+        expected_pod_ip: Option<&str>,
+        expected_updated_at: Option<time::OffsetDateTime>,
+        pod_uid: Option<&str>,
+        pod_ip: Option<&str>,
+    ) -> Result<bool, SubstrateError> {
+        pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata_if_pod_uid(
+            conn,
+            sandbox_id,
+            generation,
+            expected_pod_uid,
+            expected_pod_ip,
+            expected_updated_at,
+            pod_uid,
+            pod_ip,
+        )
+        .await
+        .db_context("failed to persist pod metadata")
     }
 
     /// Lock the active execution row of `generation` and return its current
@@ -168,6 +196,46 @@ impl K8sStore {
     ) -> Result<bool, SubstrateError> {
         pplx_space_sandbox_store::k8s_executions::materialize::record_node_name(
             conn, sandbox_id, node_name,
+        )
+        .await
+        .db_context("failed to persist sandbox pod node name")
+    }
+
+    pub(super) async fn update_active_execution_node_name_if_generation_pod_uid(
+        &self,
+        conn: &mut PgConnection,
+        sandbox_id: SandboxId,
+        generation: i64,
+        expected_pod_uid: Option<&str>,
+        node_name: &str,
+    ) -> Result<bool, SubstrateError> {
+        pplx_space_sandbox_store::k8s_executions::materialize::record_node_name_if_generation_pod_uid(
+            conn,
+            sandbox_id,
+            generation,
+            expected_pod_uid,
+            node_name,
+        )
+        .await
+        .db_context("failed to persist sandbox pod node name")
+    }
+
+    pub(super) async fn update_active_execution_node_name_if_generation_compatible_pod_uid(
+        &self,
+        conn: &mut PgConnection,
+        sandbox_id: SandboxId,
+        generation: i64,
+        expected_pod_uid: Option<&str>,
+        expected_unrecorded_updated_at: Option<time::OffsetDateTime>,
+        node_name: &str,
+    ) -> Result<Option<time::OffsetDateTime>, SubstrateError> {
+        pplx_space_sandbox_store::k8s_executions::materialize::record_node_name_if_generation_compatible_pod_uid(
+            conn,
+            sandbox_id,
+            generation,
+            expected_pod_uid,
+            expected_unrecorded_updated_at,
+            node_name,
         )
         .await
         .db_context("failed to persist sandbox pod node name")
@@ -301,6 +369,85 @@ impl K8sStore {
         Ok(finished)
     }
 
+    pub(super) async fn finish_active_execution_generation_attempt_and_pod_uid_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        sandbox_id: SandboxId,
+        generation: i64,
+        activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
+        expected_pod_uid: &str,
+        state: &str,
+    ) -> Result<bool, SubstrateError> {
+        let finished =
+            pplx_space_sandbox_store::k8s_executions::retire::finish_generation_attempt_and_pod_uid(
+                &mut **tx,
+                sandbox_id,
+                generation,
+                activation_attempt_id,
+                expected_pod_uid,
+                state,
+            )
+            .await
+            .db_context("failed to finish attempt-and-pod-UID-fenced Kubernetes execution")?;
+        if finished {
+            self.invalidate_open_port_exposure_observations_in(tx, sandbox_id)
+                .await?;
+        }
+        Ok(finished)
+    }
+
+    pub(super) async fn finish_active_execution_generation_pod_uid_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        sandbox_id: SandboxId,
+        generation: i64,
+        expected_pod_uid: Option<&str>,
+        expected_updated_at: Option<time::OffsetDateTime>,
+        state: &str,
+    ) -> Result<bool, SubstrateError> {
+        let finished = pplx_space_sandbox_store::k8s_executions::retire::finish_generation_pod_uid(
+            &mut **tx,
+            sandbox_id,
+            generation,
+            expected_pod_uid,
+            expected_updated_at,
+            state,
+        )
+        .await
+        .db_context("failed to finish pod-UID-fenced Kubernetes execution")?;
+        if finished {
+            self.invalidate_open_port_exposure_observations_in(tx, sandbox_id)
+                .await?;
+        }
+        Ok(finished)
+    }
+
+    pub(super) async fn finish_missing_pod_active_execution_generation_pod_uid_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        sandbox_id: SandboxId,
+        generation: i64,
+        expected_pod_uid: Option<&str>,
+        state: &str,
+    ) -> Result<bool, SubstrateError> {
+        let finished =
+            pplx_space_sandbox_store::k8s_executions::retire::finish_missing_pod_generation_pod_uid(
+                &mut **tx,
+                sandbox_id,
+                generation,
+                expected_pod_uid,
+                pplx_space_rpc_contracts::restore_ownership::RESTORE_EXECUTION_OWNERSHIP_TTL,
+                state,
+            )
+            .await
+            .db_context("failed to finish missing-pod Kubernetes execution")?;
+        if finished {
+            self.invalidate_open_port_exposure_observations_in(tx, sandbox_id)
+                .await?;
+        }
+        Ok(finished)
+    }
+
     async fn invalidate_open_port_exposure_observations_in(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -385,17 +532,6 @@ impl K8sStore {
         pplx_space_sandbox_store::k8s_executions::inactive_pod_names(&self.pool, sandbox_id)
             .await
             .db_context("failed to query inactive Kubernetes execution pods")
-    }
-
-    /// Return every pod name recorded for the sandbox so sandbox deletion can
-    /// issue idempotent deletes for stale generations as well as the active one.
-    pub(in crate::controllers::substrate::kubernetes) async fn tracked_execution_pod_names(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<Vec<String>, SubstrateError> {
-        pplx_space_sandbox_store::k8s_executions::pod_names(&self.pool, sandbox_id)
-            .await
-            .db_context("failed to query Kubernetes execution pods")
     }
 
     pub(super) async fn lock_sandbox_for_execution_mutation_in(

@@ -9,6 +9,7 @@
 //! write lands in a per-test Postgres database. A pod no test intends to dial
 //! carries a TEST-NET address that nothing answers on.
 
+mod absent_and_wake_fences;
 mod create_and_teardown;
 mod create_readiness;
 mod drain_recovery_gate;
@@ -16,6 +17,7 @@ mod durable_snapshot;
 mod hydration_and_suspend;
 mod pooled_adoption;
 mod restoring_access;
+mod teardown_and_create_fences;
 
 use std::collections::BTreeMap;
 

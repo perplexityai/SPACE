@@ -181,20 +181,40 @@ impl KubernetesSubstrate {
         }
     }
 
-    async fn existing_suspend_restore_annotations(
+    pub(in crate::controllers::substrate::kubernetes) async fn existing_suspend_restore_annotations(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<SuspendRestorePlan>, SubstrateError> {
         let Some(execution) = self.store.active_execution_status(sandbox_id).await? else {
             return Ok(None);
         };
-        let Some(pod) = self
-            .read_sandbox_pod(&execution.pod_name)
+        let expected_pod_uid = execution.pod_uid.as_ref().map(PodUid::as_str);
+        let matches_execution = |pod: &SandboxPodView| {
+            expected_pod_uid.is_none_or(|uid| pod.uid() == Some(uid))
+                && pod
+                    .annotation(SandboxPodKey::ExecutionGeneration)
+                    .is_none_or(|raw| raw.parse::<i64>().ok() == Some(execution.generation))
+        };
+        let pod = match self
+            .read_cached_sandbox_pod_for_uid(
+                &execution.pod_name,
+                expected_pod_uid,
+                self.budgets.reflector_wait,
+                super::read::CacheTrustPolicy::SettledOrHealthyWatch,
+            )
             .await
-            .map_err(|err| SubstrateError::Failed {
-                message: format!("failed to query Kubernetes restore pod: {err}"),
-            })?
-        else {
+            .filter(|pod| matches_execution(pod))
+        {
+            Some(pod) => Some(pod),
+            None => self
+                .fetch_sandbox_pod_bounded(
+                    &execution.pod_name,
+                    "failed to query Kubernetes restore pod",
+                )
+                .await?
+                .filter(|pod| matches_execution(pod)),
+        };
+        let Some(pod) = pod else {
             return Ok(None);
         };
         let storage_uri = pod

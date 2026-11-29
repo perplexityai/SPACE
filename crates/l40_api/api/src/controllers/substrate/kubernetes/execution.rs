@@ -1,6 +1,7 @@
 use super::pod_ops::{ActivationWakeFailure, WakeDispatchStatus};
 use super::support::{
-    activation_wake_action, ready_wait_bounds, remaining_ready_window, wake_request_route_identity,
+    activation_wake_action, ready_wait_bounds, remaining_ready_window,
+    unbound_unschedulable_message, wake_request_route_identity,
 };
 use super::wait_ready::CommandReadyPod;
 use super::*;
@@ -392,7 +393,8 @@ impl KubernetesSubstrate {
         self.pod_store
             .find(|pod| {
                 (pod.is_ready()
-                    || (pod.phase() == Some("Pending") && pod.unschedulable_message().is_none()))
+                    || (pod.phase() == Some("Pending")
+                        && unbound_unschedulable_message(pod).is_none()))
                     && !pod.is_deleting()
                     && !pod.is_terminal()
                     && pod.annotation_or_label(super::sandbox_pod_view::SandboxPodKey::SandboxId)

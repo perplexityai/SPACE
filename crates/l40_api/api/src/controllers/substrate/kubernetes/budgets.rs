@@ -27,6 +27,13 @@ pub(super) struct SubstrateBudgets {
     pub(super) create_ready_phase_margin: Duration,
     /// [`super::PRESERVE_DECISION_BUDGET`].
     pub(super) preserve_decision: Duration,
+    /// [`super::FAILED_CREATE_CLEANUP_BUDGET`]: wall-clock cap on the pod
+    /// `DELETE` (including throttling retries) during failed-create cleanup.
+    pub(super) failed_create_cleanup: Duration,
+    /// [`super::POST_CLEANUP_STORE_WRITE_BUDGET`]: wall-clock cap on Postgres
+    /// execution-tracking and attempt-lease updates after post-readiness
+    /// preserve or failed-create pod `DELETE`.
+    pub(super) post_cleanup_store_write: Duration,
     /// [`super::adapter::TEARDOWN_SUSPEND_DURABILITY_BUDGET`].
     pub(super) suspend_durability: Duration,
     /// [`super::adapter::WARM_POOL_SETUP_RPC_TIMEOUT`], as the deadline for a
@@ -49,8 +56,9 @@ pub(super) struct SubstrateBudgets {
     /// reflector event before it falls back to an apiserver GET, and the
     /// re-check interval of a scheduling-outcome wait.
     pub(super) reflector_wait: Duration,
-    /// Maximum duration of a direct pod GET during IP readiness, further
-    /// clamped to the time left in that phase.
+    /// Maximum duration of a bounded fallback pod `GET` (during IP readiness,
+    /// warm-pool claim verification, or reachability probes), further clamped
+    /// to any enclosing readiness phase deadline.
     pub(super) readiness_pod_get: Duration,
     /// [`super::execution::RETRY_DEFERRAL_GRACE`]: how long a caller under
     /// the dispatcher's retry deferral keeps retrying a fenced restore claim
@@ -63,6 +71,8 @@ impl SubstrateBudgets {
         create_ready: super::CREATE_READY_BUDGET,
         create_ready_phase_margin: super::READY_WAIT_PHASE_MARGIN,
         preserve_decision: super::PRESERVE_DECISION_BUDGET,
+        failed_create_cleanup: super::FAILED_CREATE_CLEANUP_BUDGET,
+        post_cleanup_store_write: super::POST_CLEANUP_STORE_WRITE_BUDGET,
         suspend_durability: super::adapter::TEARDOWN_SUSPEND_DURABILITY_BUDGET,
         pooled_split_receipt_wait: super::adapter::WARM_POOL_SETUP_RPC_TIMEOUT,
         pooled_command_ready: super::adapter::POOLED_COMMAND_READY_BUDGET,
@@ -70,8 +80,9 @@ impl SubstrateBudgets {
         teardown_worker_connect: super::POD_WORKER_CONNECT_TIMEOUT,
         teardown_node_delete_wait: super::adapter::TEARDOWN_NODE_DELETE_WAIT_BUDGET,
         reflector_wait: super::REFLECTOR_WAIT_BUDGET,
-        // Leave headroom for a slow single-object read without letting it
-        // displace the watch that can observe readiness independently.
+        // Bound fallback single-object pod reads so apiserver slowness fails
+        // fast with retryable 503 instead of stacking unbounded client GETs
+        // (`kube_client::Config` disables `read_timeout`).
         readiness_pod_get: Duration::from_secs(5),
         retry_deferral_grace: super::execution::RETRY_DEFERRAL_GRACE,
     };

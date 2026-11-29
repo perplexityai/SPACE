@@ -201,11 +201,20 @@ impl KubernetesSubstrate {
             {
                 pod
             }
-            _ => fetch_sandbox_pod_uncached(&self.k8s, pod_name)
+            _ => self
+                .fetch_sandbox_pod_bounded(
+                    pod_name,
+                    "failed to query Kubernetes sandbox pod for node eligibility",
+                )
                 .await
                 .ok()
                 .flatten()?,
         };
+        if let Some(expected_uid) = row.pod_uid.as_ref().map(PodUid::as_str)
+            && pod.uid() != Some(expected_uid)
+        {
+            return None;
+        }
         assigned_pod_node_name(&pod)?;
         if pod.is_deleting() || terminal_pod_phase(&pod).is_some() {
             return None;
@@ -234,14 +243,24 @@ impl KubernetesSubstrate {
         if !reachable {
             return None;
         }
-        self.remember_pod_node_placement(
+        let expected_pod_uid = row
+            .pod_uid
+            .as_ref()
+            .map(PodUid::as_str)
+            .or_else(|| pod.uid());
+        let expected_unrecorded_updated_at = row.pod_uid.is_none().then_some(row.updated_at);
+        self.remember_pod_node_placement_if_generation_compatible_pod_uid_classified(
             sandbox_uuid,
+            row.generation,
+            expected_pod_uid,
+            expected_unrecorded_updated_at,
             &pod,
             PlacementRetryDisposition::RetryDuplicatesExecution,
         )
         .await
         .ok()
         .flatten()
+        .and_then(|(node_id, matched)| matched.then_some(node_id))
     }
 
     pub(in crate::controllers::substrate) fn try_resolve_node_api_endpoint(

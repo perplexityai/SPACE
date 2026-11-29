@@ -451,6 +451,32 @@ fn pooled_create_terminal_error(error: ControllerError, claim_released: bool) ->
     }
 }
 
+/// Terminal disposition for an on-demand `create_execution` failure after
+/// `delete_failed_create_if_unclaimed` attempted to remove the `sandboxes` row.
+///
+/// Only `row_removal_confirmed` proves no side effect survives under
+/// `sandbox_id`. When an execution claim or rollback failure keeps the row
+/// alive, every `503` `SubstrateError` variant and `LockContention` must
+/// collapse to a non-retryable `500` so surface translators don't emit a
+/// retryable response that makes a `create` retry mint a duplicate sandbox.
+fn on_demand_create_terminal_error(
+    err: SubstrateError,
+    row_removal_confirmed: bool,
+) -> ControllerError {
+    if row_removal_confirmed {
+        return ControllerError::from(err).without_retry_after();
+    }
+    let demoted = match err {
+        SubstrateError::Unavailable { message }
+        | SubstrateError::Unschedulable { message }
+        | SubstrateError::Timeout { message, .. }
+        | SubstrateError::NodeSealed { message }
+        | SubstrateError::ActivationInFlight { message, .. } => SubstrateError::Failed { message },
+        other => other.demoted_after_side_effect(),
+    };
+    ControllerError::from(demoted).demoted_after_side_effect()
+}
+
 pub(crate) fn pooled_prepare_error_is_reclaimable(error: &ControllerError) -> bool {
     // Ahead of the fragment match, because a lost lock race is the most
     // retryable outcome on this path and would never match it. The fragment
@@ -1641,33 +1667,43 @@ impl SandboxController {
                     SandboxEventType::CreateFailed,
                     create_event_details().error(err.to_string()),
                 );
-                let row_removal_confirmed =
-                    match sandbox_store::create::delete_failed_create(pool, sandbox_uuid).await {
-                        Ok(_) => true,
-                        Err(delete_err) => {
-                            tracing::warn!(
-                                sandbox_id = %sandbox_id,
-                                error = %delete_err,
-                                "failed to delete sandbox row after substrate create failure"
-                            );
-                            false
-                        }
-                    };
+                let row_removal_confirmed = match async {
+                    let mut tx = pool.begin().await?;
+                    let deleted = sandbox_store::create::delete_failed_create_if_unclaimed(
+                        &mut *tx,
+                        sandbox_uuid,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    Ok::<bool, pplx_space_postgres_pool::DbError>(deleted)
+                }
+                .await
+                {
+                    Ok(deleted) => deleted,
+                    Err(delete_err) => {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            error = %delete_err,
+                            "failed to delete sandbox row after substrate create failure"
+                        );
+                        false
+                    }
+                };
                 // With the row gone, this create did NOT leave node work
                 // converging (a timeout here failed the substrate's preserve
                 // check, e.g. the pod never scheduled), so strip any retry
                 // marker — ECW/native clients must not retry/resume a deleted
-                // sandbox. When the delete itself failed the row survives in
-                // `creating`, and stripping the marker is not enough: it leaves
-                // `kind` set, which the surface translators rebuild a retryable
-                // answer from. Demote instead, so a `create` retry cannot add a
-                // second row alongside the one still awaiting the sweeper.
-                let surfaced = ControllerError::from(err);
-                return Err(if row_removal_confirmed {
-                    surfaced.without_retry_after()
-                } else {
-                    surfaced.demoted_after_side_effect()
-                });
+                // sandbox. When the row survives — either because the delete
+                // failed, because an active execution claim still owns it (a
+                // joined create's owner), or because this create intentionally
+                // retained its own claim for deferred `orphaned_sandboxes`
+                // cleanup — any `503` substrate outcome (`Unavailable`,
+                // `Unschedulable`, `Timeout`, `NodeSealed`,
+                // `ActivationInFlight`) and `LockContention` must be demoted to
+                // `500` so surface translators don't emit a retryable
+                // capacity-unavailable response that makes a `create` retry
+                // mint a second row alongside the surviving one.
+                return Err(on_demand_create_terminal_error(err, row_removal_confirmed));
             }
         };
 
@@ -2603,6 +2639,9 @@ impl SandboxController {
             AdmittedPoolClaimLookup::ReleasePending => {
                 return Err(admitted_pool_slot_release_pending());
             }
+            AdmittedPoolClaimLookup::Transient => {
+                return Err(admitted_pool_lookup_transient());
+            }
             AdmittedPoolClaimLookup::Adoptable { claim, pool_shape } => (*claim, pool_shape),
         };
 
@@ -3193,6 +3232,19 @@ fn adoption_label_transient() -> ControllerError {
 fn admitted_adoption_label_transient() -> ControllerError {
     ControllerError::service_unavailable(
         "the Kubernetes apiserver failed transiently; the retry adopts the same warm-pool slot",
+    )
+    .with_retry_after_header(ADOPTION_LABEL_TRANSIENT_RETRY)
+    .with_retry_after_cause(ControllerRetryAfterCause::PoolSlotRelease)
+}
+
+/// An admitted create whose warm-pool pod couldn't be verified yet (the
+/// reflector cache still shows the pod pre-`Running` or the fallback apiserver
+/// read failed transiently). Its claim is kept, so the retry adopts the same
+/// slot; like a pending release, that's workflow progress rather than a failed
+/// attempt.
+fn admitted_pool_lookup_transient() -> ControllerError {
+    ControllerError::service_unavailable(
+        "the admitted warm-pool pod could not be verified yet; the retry adopts the same warm-pool slot",
     )
     .with_retry_after_header(ADOPTION_LABEL_TRANSIENT_RETRY)
     .with_retry_after_cause(ControllerRetryAfterCause::PoolSlotRelease)

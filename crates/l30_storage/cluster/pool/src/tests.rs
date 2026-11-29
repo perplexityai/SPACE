@@ -1,3 +1,4 @@
+mod lagging_release;
 mod plan;
 
 use pplx_space_accounts::{OrgId, UserId};

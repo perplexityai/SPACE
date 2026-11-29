@@ -349,7 +349,7 @@ fn teardown_kube_client() -> (Client, KubeLog) {
     })
 }
 
-async fn retire(
+pub(super) async fn retire(
     substrate: &KubernetesSubstrate,
     sandbox_id: SandboxId,
 ) -> Result<RetireExecutionOutcome, SubstrateError> {
@@ -1015,4 +1015,384 @@ async fn sweeper_revert_cleanup_deletes_a_restore_pod_that_bound_after_its_check
         "the next wake must restore from the durable pre-restore snapshot"
     );
     Ok(())
+}
+
+/// Regression: `cleanup_failed_create_pod` sends a UID-preconditioned `DELETE`
+/// for the pod `create_execution` just created. Accepted (`200`) and already
+/// absent (`404`) deletes retire execution tracking and preserve retryable
+/// `Unavailable`; `409 Conflict` (`PreconditionFailed`) means a replacement pod
+/// with another UID now occupies `pod_name`, so cleanup keeps the execution row
+/// `active = TRUE` (releasing `activation_attempt_id`), demotes `Unavailable`
+/// to `Failed`, and prevents `delete_failed_create_if_unclaimed` from deleting
+/// the `sandboxes` row under the live replacement pod.
+#[rstest::rstest]
+#[case::deleted_200(StatusCode::OK, "OK", true)]
+#[case::not_found_404(StatusCode::NOT_FOUND, "NotFound", true)]
+#[case::precondition_failed_409(StatusCode::CONFLICT, "Conflict", false)]
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_failed_create_pod_fences_delete_by_created_pod_uid(
+    #[case] delete_status: StatusCode,
+    #[case] delete_reason: &'static str,
+    #[case] cleanup_accepted: bool,
+) -> TestResult {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
+    let expected_delete_path = pod_path(&pod_name);
+    let (client, log) = scripted_kube_client(move |request| match request.method {
+        Method::POST => {
+            let mut created =
+                sandbox_pod(&pod_name, "created-uid-1", sandbox_id, 1, "Pending", None);
+            created.spec.as_mut().unwrap().node_name = Some("uncached-worker".to_string());
+            pod_reply(&created)
+        }
+        Method::GET if request.path == "/api/v1/nodes/uncached-worker" => {
+            kube_status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests")
+        }
+        Method::DELETE if request.path == expected_delete_path => {
+            if delete_status == StatusCode::OK {
+                let deleting =
+                    sandbox_pod(&pod_name, "created-uid-1", sandbox_id, 1, "Pending", None);
+                pod_reply(&deleting)
+            } else {
+                kube_status(delete_status, delete_reason)
+            }
+        }
+        _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+    });
+    let substrate = substrate_with_store_and_client(db.pool.clone(), client);
+    let inputs = CreateInputs::new();
+    let template_ref = inputs.template_ref();
+
+    let Err(err) = substrate
+        .create_execution(inputs.create_request(sandbox_id, &template_ref))
+        .await
+    else {
+        panic!("throttled cold Node GET must trigger cleanup_failed_create_pod");
+    };
+    if cleanup_accepted {
+        assert!(
+            matches!(err, SubstrateError::Unavailable { .. }),
+            "accepted/404 UID-fenced DELETE must preserve retryable Unavailable: {err:?}"
+        );
+    } else {
+        assert!(
+            matches!(err, SubstrateError::Failed { .. }),
+            "409 PreconditionFailed on UID-fenced DELETE must demote Unavailable to Failed: {err:?}"
+        );
+    }
+
+    let deletes = requests_matching(&log, &Method::DELETE);
+    let [delete_req] = deletes.as_slice() else {
+        panic!("expected one UID-preconditioned DELETE, got {deletes:?}");
+    };
+    assert_eq!(
+        delete_req
+            .body
+            .as_ref()
+            .and_then(|b| b.pointer("/preconditions/uid"))
+            .and_then(serde_json::Value::as_str),
+        Some("created-uid-1"),
+        "cleanup DELETE must carry preconditions.uid for the created pod: {delete_req:?}"
+    );
+    let row: Option<(bool, Option<uuid::Uuid>)> = sqlx::query_as(sql!(
+        "SELECT active, activation_attempt_id
+           FROM sandbox_k8s_executions
+          WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(&db.pool)
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    let deleted_sandbox =
+        pplx_space_sandbox_store::create::delete_failed_create_if_unclaimed(&mut *tx, sandbox_id)
+            .await?;
+    tx.commit().await?;
+    if cleanup_accepted {
+        assert_eq!(active_execution_count(&db.pool, sandbox_id).await?, 0);
+        assert!(
+            deleted_sandbox,
+            "retired failed-create execution must allow sandbox row cleanup"
+        );
+    } else {
+        assert_eq!(
+            row,
+            Some((true, None)),
+            "409 cleanup conflict must keep execution row active while releasing activation_attempt_id"
+        );
+        assert!(
+            !deleted_sandbox,
+            "active replacement execution must block delete_failed_create_if_unclaimed"
+        );
+    }
+    Ok(())
+}
+
+/// Regression: `existing_suspend_restore_annotations` verifies `execution.pod_uid`
+/// and `execution-generation`, refusing restore annotations on a stale
+/// predecessor pod while accepting the matching execution's pod on fallback GET.
+#[rstest::rstest]
+#[case::rejects_mismatched_uid_across_cache_and_get(false)]
+#[case::bypasses_stale_cached_uid_for_matching_apiserver_pod(true)]
+#[tokio::test(flavor = "current_thread")]
+async fn existing_suspend_restore_annotations_verifies_execution_pod_uid(
+    #[case] apiserver_matches: bool,
+) -> TestResult {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_test_sandbox_row(&db.pool, sandbox_id, "restoring").await?;
+    let pod_name = K8sStore::execution_pod_name(sandbox_id, 2);
+    insert_execution(
+        &db.pool,
+        sandbox_id,
+        ExecutionSeed {
+            generation: 2,
+            pod_name: &pod_name,
+            pod_uid: Some("restore-uid-2"),
+            pod_ip: None,
+            k8s_node_name: None,
+            state: "creating",
+        },
+    )
+    .await?;
+
+    let annotated_pod = |uid: &str, uri: &str| {
+        let mut pod = sandbox_pod(&pod_name, uid, sandbox_id, 2, "Pending", None);
+        pod.metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(
+                pplx_space_sandbox_pod::SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION.to_string(),
+                uri.to_string(),
+            );
+        pod
+    };
+    let stale_cached = annotated_pod("stale-uid-1", "s3://restore-bucket/stale?region=us-east-1");
+    let get_pod = if apiserver_matches {
+        annotated_pod(
+            "restore-uid-2",
+            "s3://restore-bucket/fresh?region=us-east-1",
+        )
+    } else {
+        annotated_pod("stale-uid-1", "s3://restore-bucket/stale?region=us-east-1")
+    };
+    let expected_get_path = pod_path(&pod_name);
+    let (client, _log) = scripted_kube_client(move |request| match request.method {
+        Method::GET if request.path == expected_get_path => pod_reply(&get_pod),
+        _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+    });
+    let mut substrate = substrate_with_inventory_caches_and_pool(
+        vec![stale_cached],
+        vec![cached_worker_node()],
+        db.pool.clone(),
+    );
+    substrate.k8s.client = client;
+    substrate.budgets.reflector_wait = std::time::Duration::from_millis(10);
+
+    let plan = substrate
+        .existing_suspend_restore_annotations(sandbox_id)
+        .await?;
+    if apiserver_matches {
+        assert_eq!(
+            plan.and_then(|p| p.storage_uri).as_deref(),
+            Some("s3://restore-bucket/fresh?region=us-east-1")
+        );
+    } else {
+        assert!(
+            plan.is_none(),
+            "mismatched pod UID must not supply suspend-restore annotations"
+        );
+    }
+    Ok(())
+}
+
+/// Regression: `completed_execution_binding` rejects an `PodIp` resolved from a
+/// newer generation when the active execution moved after `execution` was read.
+#[tokio::test(flavor = "current_thread")]
+async fn completed_execution_binding_rejects_generation_mismatch_after_resolution() -> TestResult {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_test_sandbox_row(&db.pool, sandbox_id, "started").await?;
+    let gen1_pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
+    let gen2_pod_name = K8sStore::execution_pod_name(sandbox_id, 2);
+    insert_execution(
+        &db.pool,
+        sandbox_id,
+        ExecutionSeed {
+            generation: 1,
+            pod_name: &gen1_pod_name,
+            pod_uid: Some("gen1-uid"),
+            pod_ip: None,
+            k8s_node_name: Some(WORKER_NODE),
+            state: "created",
+        },
+    )
+    .await?;
+    let mut substrate = substrate_with_inventory_caches_and_pool(
+        vec![sandbox_pod(
+            &gen2_pod_name,
+            "gen2-uid",
+            sandbox_id,
+            2,
+            "Running",
+            Some(UNDIALED_POD_IP),
+        )],
+        vec![cached_worker_node()],
+        db.pool.clone(),
+    );
+    substrate.k8s.client =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest")).0;
+    let stale_execution = substrate
+        .store
+        .active_execution_status(sandbox_id)
+        .await?
+        .expect("generation 1 active row");
+
+    // Advance active execution to generation 2 before `completed_execution_binding` resolves.
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(sandbox_id)
+    .execute(&db.pool)
+    .await?;
+    insert_execution(
+        &db.pool,
+        sandbox_id,
+        ExecutionSeed {
+            generation: 2,
+            pod_name: &gen2_pod_name,
+            pod_uid: Some("gen2-uid"),
+            pod_ip: Some(UNDIALED_POD_IP),
+            k8s_node_name: Some(WORKER_NODE),
+            state: "running",
+        },
+    )
+    .await?;
+
+    let err = substrate
+        .completed_execution_binding(sandbox_id, &stale_execution, None)
+        .await
+        .expect_err("generation mismatch during IP resolution must fail closed");
+    assert!(
+        matches!(err, SubstrateError::Unavailable { ref message } if message.contains("changed while resolving")),
+        "expected Unavailable on generation mismatch, got {err:?}"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettledOnlyProductionCaller {
+    UnfencedDelete,
+    CompletedWakeBinding,
+}
+
+/// Unfenced destructive teardown (`delete_execution`) and completed legacy wake
+/// binding (`completed_execution_binding`) must wait out `reflector_wait` and
+/// verify via a bounded `GET` when a healthy reflector still holds a lagging
+/// `Pending` snapshot, rather than treating the cached `Pending` pod as proof
+/// that no runtime is reachable.
+#[rstest::rstest]
+#[case::unfenced_delete(SettledOnlyProductionCaller::UnfencedDelete)]
+#[case::completed_wake_binding(SettledOnlyProductionCaller::CompletedWakeBinding)]
+#[tokio::test(flavor = "current_thread")]
+async fn settled_only_callers_bypass_cached_pending_pod_in_production_wiring(
+    #[case] caller: SettledOnlyProductionCaller,
+) -> TestResult {
+    if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let lifecycle = match caller {
+        SettledOnlyProductionCaller::UnfencedDelete => "deleting",
+        SettledOnlyProductionCaller::CompletedWakeBinding => "started",
+    };
+    insert_test_sandbox_row(&db.pool, sandbox_id, lifecycle).await?;
+    let pod_name = format!("space-sbx-{sandbox_id}-g1");
+    let pod_uid = "settled-caller-uid";
+    insert_execution(
+        &db.pool,
+        sandbox_id,
+        ExecutionSeed {
+            generation: 1,
+            pod_name: &pod_name,
+            pod_uid: Some(pod_uid),
+            pod_ip: None,
+            k8s_node_name: Some(WORKER_NODE),
+            state: "running",
+        },
+    )
+    .await?;
+
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    worker
+        .sim
+        .ensure_default_running(&sandbox_id.to_string())
+        .await?;
+    let expected_pod_path = pod_path(&pod_name);
+    let running_pod = sandbox_pod(
+        &pod_name,
+        pod_uid,
+        sandbox_id,
+        1,
+        "Running",
+        Some("127.0.0.1"),
+    );
+    let (client, log) = scripted_kube_client(move |req| match req.method {
+        Method::GET if req.path == expected_pod_path => pod_reply(&running_pod),
+        Method::DELETE if req.path == expected_pod_path => kube_status(StatusCode::OK, "Success"),
+        _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+    });
+    let cached_pending = sandbox_pod(&pod_name, pod_uid, sandbox_id, 1, "Pending", None);
+    let mut substrate = substrate_with_store_client_proxy_port_and_pod(
+        db.pool.clone(),
+        client,
+        worker.port,
+        Some(cached_pending),
+    );
+    substrate.budgets.reflector_wait = Duration::from_millis(20);
+
+    match caller {
+        SettledOnlyProductionCaller::UnfencedDelete => {
+            substrate.delete_execution(sandbox_id).await?;
+            assert!(
+                !worker.received("WorkerApi/DeleteSandbox").is_empty(),
+                "unfenced delete must bypass lagging cached Pending pod and dial WorkerApi/DeleteSandbox"
+            );
+            assert_eq!(requests_matching(&log, &Method::DELETE).len(), 1);
+        }
+        SettledOnlyProductionCaller::CompletedWakeBinding => {
+            let execution = substrate
+                .store
+                .active_execution_status(sandbox_id)
+                .await?
+                .expect("active execution row");
+            let binding = substrate
+                .completed_execution_binding(sandbox_id, &execution, None)
+                .await
+                .expect("completed_execution_binding must bypass lagging cached Pending pod via uncached GET");
+            assert_eq!(binding.execution_generation, 1);
+        }
+    }
+    assert_eq!(requests_matching(&log, &Method::GET).len(), 1);
+    Ok(())
+}
+
+pub(super) fn cached_worker_node() -> k8s_openapi::api::core::v1::Node {
+    k8s_openapi::api::core::v1::Node {
+        metadata: kube::api::ObjectMeta {
+            name: Some(WORKER_NODE.to_string()),
+            uid: Some(format!("{WORKER_NODE}-uid")),
+            ..Default::default()
+        },
+        status: Some(k8s_openapi::api::core::v1::NodeStatus {
+            addresses: Some(vec![k8s_openapi::api::core::v1::NodeAddress {
+                type_: "InternalIP".to_string(),
+                address: "127.0.0.1".to_string(),
+            }]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }

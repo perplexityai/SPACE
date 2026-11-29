@@ -148,7 +148,9 @@ where
 
 /// Finish a create (or a create that restores from a snapshot) by moving the
 /// row to the `lifecycle`, `placement` and `active_node_id` the substrate
-/// reported. An **operation step**: it ends the create's in-flight work.
+/// reported (preserving an existing non-null `active_node_id` when a plain
+/// create reports `on_node` after a fenced readiness write already recorded
+/// placement). An **operation step**: it ends the create's in-flight work.
 /// Returns whether the row matched; `false` is a lost compare-and-set, not an
 /// error.
 ///
@@ -203,6 +205,10 @@ pub async fn finalize_created(
                       AND placement = 'on_node'
                       AND active_node_id IS NOT NULL
                  THEN active_node_id
+                 WHEN $6::uuid IS NULL
+                      AND $2 = 'on_node'
+                      AND active_node_id IS NOT NULL
+                 THEN active_node_id
                  ELSE $3
              END,
              placement_changed_at = CASE
@@ -254,12 +260,17 @@ pub async fn finalize_created(
 }
 
 /// Record the node a just-created sandbox landed on and stamp
-/// `placement_changed_at`. An **observed projection** of the substrate's
-/// create outcome.
+/// `placement_changed_at` when the substrate has not already persisted node
+/// placement in-band. An **observed projection** of the substrate's create
+/// outcome.
 ///
-/// No lifecycle predicate of its own: the `WHERE` checks only the id. It
-/// relies on running between a create's substrate call and
-/// [`finalize_created`], on the row that create inserted.
+/// Guarded by `lifecycle = 'creating' AND active_node_id IS NULL`: Direct
+/// creates start with `active_node_id IS NULL` and publish here, whereas
+/// Kubernetes creates persist placement under the `(generation, pod_uid)`
+/// execution fence before returning. Requiring `active_node_id IS NULL` and
+/// `lifecycle = 'creating'` prevents this post-create publish from overwriting
+/// a newer fenced placement recorded for a successor pod or mutating a row
+/// already transitioned out of `creating`.
 pub async fn record_created_placement(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -269,7 +280,9 @@ pub async fn record_created_placement(
         "UPDATE sandboxes
                  SET active_node_id = $1,
                      placement_changed_at = NOW()
-                 WHERE id = $2"
+                 WHERE id = $2
+                   AND lifecycle = 'creating'
+                   AND active_node_id IS NULL"
     ))
     .bind(active_node_id)
     .bind(sandbox_id)
@@ -296,4 +309,54 @@ pub async fn delete_failed_create(
         .execute(executor.into_sqlx())
         .await?;
     Ok(())
+}
+
+/// Delete the `sandboxes` row of a failed `create` only when no active
+/// `sandbox_k8s_executions` claim remains for `sandbox_id`. The caller must
+/// pass its open transaction so the `FOR UPDATE` lock on `sandboxes` spans the
+/// `sandbox_k8s_executions` check.
+///
+/// Locks `sandboxes` (`FOR UPDATE`) before checking `sandbox_k8s_executions`
+/// (preserving the `sandboxes` -> `sandbox_k8s_executions` lock order) so:
+/// - a create that joined an already-in-flight activation (`ActivationInFlight`)
+///   or timed out while another activation still owns an active execution row
+///   cannot cascade-delete the owner's `sandbox_k8s_executions` row underneath
+///   its live carrier pod, and
+/// - a create that intentionally kept its own active claim for deferred
+///   `orphaned_sandboxes` reconciliation (`CancelCause::NodeMgrUnreachable` or
+///   an uncertain in-flight `POST /pods`) preserves both rows for the sweeper.
+///
+/// Returns `true` when the row is absent or was deleted, and `false` when an
+/// active execution claim prevented deletion.
+pub async fn delete_failed_create_if_unclaimed<C>(
+    conn: &mut C,
+    sandbox_id: SandboxId,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let exists =
+        sqlx::query_scalar::<_, i32>(sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"))
+            .bind(sandbox_id.as_uuid())
+            .fetch_optional(conn.into_sqlx())
+            .await?;
+    if exists.is_none() {
+        return Ok(true);
+    }
+    let deleted = sqlx::query(sql!(
+        "DELETE FROM sandboxes s
+          WHERE s.id = $1
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_k8s_executions e
+                 WHERE e.sandbox_id = s.id
+                   AND e.active
+            )"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .execute(conn.into_sqlx())
+    .await?
+    .rows_affected()
+        > 0;
+    Ok(deleted)
 }
