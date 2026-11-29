@@ -29,7 +29,7 @@ async fn claim_returns_saved_origins_in_claim_order() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let node_id = NodeId::new();
     insert_ready_worker_node(pool, node_id).await?;
 

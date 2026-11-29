@@ -5,7 +5,6 @@ use crate::auto_lifecycle_delete_completions::consume_auto_lifecycle_delete_comp
 use crate::metrics::internal_api::{LocalBackupQueueOutcome, local_backup_queue_reconcile};
 use crate::node_local_backup_pending::{self, PendingLocalBackupCensus};
 use pplx_space_node_api_client::node_status_freshness::reported_freshness;
-use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 
 impl ClusterApiService {
@@ -100,7 +99,8 @@ impl ClusterApiService {
             .filter_map(|template| optional_trimmed(Some(&template.template)))
             .collect::<Vec<_>>();
 
-        let mut tx = Db::from(self.pool.clone())
+        let mut tx = self
+            .db
             .begin()
             .await
             .map_err(|err| Status::internal(format!("begin node state publish: {err}")))?;

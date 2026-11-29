@@ -37,7 +37,7 @@ async fn node_lookups_select_only_their_substrate() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let address = "192.0.2.40";
     let direct =
         insert_node_with_both_registrations(pool, "space", address, "substrate-scope-direct")

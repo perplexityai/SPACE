@@ -17,22 +17,22 @@ const TEMPLATE: &str = "spelling-pairs";
 
 /// Seed the fixture's four digests of `TEMPLATE`, with a twin of each
 /// spelling original when `twins` (after dropping the old index).
-async fn seed(service: &ClusterApiService, twins: bool) -> TestResult<Vec<SpellingPair>> {
-    register_template(service, TEMPLATE).await?;
+async fn seed(fixture: &ClusterFixture, twins: bool) -> TestResult<Vec<SpellingPair>> {
+    register_template(&fixture.service, TEMPLATE).await?;
     let twin_metadata = if twins {
         sqlx::query(sqlx::AssertSqlSafe(sql!(format!(
             "DROP INDEX IF EXISTS {OLD_INDEX}"
         ))))
-        .execute(&service.pool)
+        .execute(&fixture.db.pool)
         .await?;
         let twin = ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![])
             .with_environment(EnvironmentReference::new(Digest::sha256([7; 32])));
         Some(serde_json::to_string(&twin)?)
     } else {
-        ensure_old_index(&service.pool).await?;
+        ensure_old_index(&fixture.db.pool).await?;
         None
     };
-    Ok(seed_spelling_pairs(&service.pool, TEMPLATE, twin_metadata.as_deref()).await?)
+    Ok(seed_spelling_pairs(&fixture.db.pool, TEMPLATE, twin_metadata.as_deref()).await?)
 }
 
 fn release_id(release: Option<TemplateRelease>) -> TestResult<Uuid> {
@@ -50,7 +50,7 @@ async fn a_hash_lookup_answers_the_digest_original(#[case] twins: bool) -> TestR
         return Ok(());
     };
     let service = &fixture.service;
-    for pair in seed(service, twins).await? {
+    for pair in seed(&fixture, twins).await? {
         for hash in [&pair.canonical_hash, &pair.bare_hash] {
             let found = service
                 .find_template_release_by_hash(Request::new(FindTemplateReleaseByHashRequest {
@@ -80,7 +80,7 @@ async fn the_latest_listing_lists_each_digest_original_once(#[case] twins: bool)
         return Ok(());
     };
     let service = &fixture.service;
-    let pairs = seed(service, twins).await?;
+    let pairs = seed(&fixture, twins).await?;
     let listed = service
         .list_latest_template_releases(Request::new(ListLatestTemplateReleasesRequest {
             template_name: TEMPLATE.into(),
@@ -118,8 +118,9 @@ async fn the_warm_pool_set_names_each_release_under_its_cached_spelling() -> Tes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    let pairs = seed(service, false).await?;
+    let pairs = seed(&fixture, false).await?;
     for pair in &pairs {
         sqlx::query(sql!(
             "INSERT INTO kubernetes_pool_configs (
@@ -129,7 +130,7 @@ async fn the_warm_pool_set_names_each_release_under_its_cached_spelling() -> Tes
              VALUES ($1, 2, 4096, 1, 1, 1, 'space', TRUE, 'autoscaler')"
         ))
         .bind(pair.original)
-        .execute(&service.pool)
+        .execute(pool)
         .await?;
     }
     let protected = service
@@ -162,11 +163,12 @@ async fn a_registration_and_its_tag_land_on_the_digest_original(#[case] twins: b
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    let pairs = seed(service, twins).await?;
-    let before = release_count(&service.pool).await?;
+    let pairs = seed(&fixture, twins).await?;
+    let before = release_count(pool).await?;
     for pair in &pairs {
-        tag_release(&service.pool, TEMPLATE, pair.other(), "legacy").await?;
+        tag_release(pool, TEMPLATE, pair.other(), "legacy").await?;
         for generic_only in [false, true] {
             let legacy = service
                 .find_template_release(Request::new(FindTemplateReleaseRequest {
@@ -220,14 +222,14 @@ async fn a_registration_and_its_tag_land_on_the_digest_original(#[case] twins: b
                  WHERE template_name = $1 AND tag = 'latest'"
             ))
             .bind(TEMPLATE)
-            .fetch_one(&service.pool)
+            .fetch_one(pool)
             .await?;
             assert_eq!(stored, pair.original, "{hash}");
         }
     }
     // Attaching a location to the original never changes which one it is,
     // and no registration added a release.
-    assert_eq!(release_count(&service.pool).await?, before);
+    assert_eq!(release_count(pool).await?, before);
     Ok(())
 }
 

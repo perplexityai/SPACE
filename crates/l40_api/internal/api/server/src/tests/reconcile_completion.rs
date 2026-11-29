@@ -71,7 +71,7 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let node_id = NodeId::new();
     insert_ready_worker_node(pool, node_id).await?;
 

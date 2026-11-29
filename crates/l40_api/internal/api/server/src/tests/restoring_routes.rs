@@ -71,7 +71,7 @@ async fn direct_route_to_a_restoring_sandbox_waits_for_its_restore() -> TestResu
         let Some(mut fixture) = cluster_fixture().await? else {
             return Ok(());
         };
-        let pool = fixture.service.pool.clone();
+        let pool = fixture.db.pool.clone();
         let completing = std::sync::Arc::new(CompletingActivation {
             pool: pool.clone(),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -146,7 +146,7 @@ async fn session_route_to_a_restoring_sandbox_waits_for_its_restore() -> TestRes
         let Some(mut fixture) = cluster_fixture().await? else {
             return Ok(());
         };
-        let pool = fixture.service.pool.clone();
+        let pool = fixture.db.pool.clone();
         let completing = std::sync::Arc::new(CompletingActivation {
             pool: pool.clone(),
             calls: std::sync::atomic::AtomicUsize::new(0),

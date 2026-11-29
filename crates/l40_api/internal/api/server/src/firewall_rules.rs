@@ -12,7 +12,6 @@ use std::time::SystemTime;
 use pplx_space_accounts::NodeId;
 use pplx_space_firewall_rules_protocol::encode_revision;
 use pplx_space_node_registration_store::nodes_for_identity;
-use pplx_space_postgres_pool::Db;
 use pplx_space_rpc_auth::{
     AuthenticatedNodeIdentity, FirewallRulesFetchAuthority, NodeApiAuthenticatedCaller, NodeRole,
 };
@@ -88,10 +87,10 @@ impl ClusterApiService {
             }
         };
         // The binding and the instructions come from one snapshot.
-        let mut tx = Db::from(self.pool.clone())
-            .begin_snapshot()
-            .await
-            .map_err(|error| Status::internal(format!("begin firewall rules fetch: {error}")))?;
+        let mut tx =
+            self.db.begin_snapshot().await.map_err(|error| {
+                Status::internal(format!("begin firewall rules fetch: {error}"))
+            })?;
         let node = match nodes_for_identity(
             &mut tx,
             identity.name(),

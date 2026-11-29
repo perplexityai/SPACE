@@ -161,12 +161,12 @@ async fn both_settings_off_serve_neither_and_never_read_the_policy() -> TestResu
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let node_id = insert_worker(&fixture.service.pool).await?;
-    write_policy(&fixture.service.pool).await?;
-    write_catalog(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
+    write_policy(&fixture.db.pool).await?;
+    write_catalog(&fixture.db.pool).await?;
     // A policy row the store can't read would fail an enabled call; disabled
     // must not touch the policy at all.
-    insert_unreadable_state(&fixture.service.pool).await?;
+    insert_unreadable_state(&fixture.db.pool).await?;
 
     let response = fixture
         .service
@@ -184,8 +184,8 @@ async fn enabled_serves_the_stored_policy() -> TestResult {
         return Ok(());
     };
     fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
-    let node_id = insert_worker(&fixture.service.pool).await?;
-    write_policy(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
+    write_policy(&fixture.db.pool).await?;
 
     let response = fixture
         .service
@@ -213,7 +213,7 @@ async fn enabled_bootstrap_policy_leaves_every_setting_to_the_node() -> TestResu
         return Ok(());
     };
     fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
-    let node_id = insert_worker(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
 
     let response = fixture
         .service
@@ -254,8 +254,8 @@ async fn an_unreadable_policy_fails_the_call() -> TestResult {
         return Ok(());
     };
     fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
-    let node_id = insert_worker(&fixture.service.pool).await?;
-    insert_unreadable_state(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
+    insert_unreadable_state(&fixture.db.pool).await?;
 
     let status = fixture
         .service
@@ -273,7 +273,7 @@ async fn an_admitted_node_with_an_empty_catalog_gets_an_empty_recipe() -> TestRe
     };
     fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
     fixture.service.runtime_provisioning_cohort = admit_every_node();
-    let node_id = insert_worker(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
 
     let response = fixture
         .service
@@ -297,9 +297,9 @@ async fn the_recipe_lists_every_unretired_environment_whatever_its_policy() -> T
     };
     fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
     fixture.service.runtime_provisioning_cohort = admit_every_node();
-    let node_id = insert_worker(&fixture.service.pool).await?;
-    write_policy(&fixture.service.pool).await?;
-    write_catalog(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
+    write_policy(&fixture.db.pool).await?;
+    write_catalog(&fixture.db.pool).await?;
 
     let response = fixture
         .service
@@ -324,8 +324,8 @@ async fn builders_get_the_worker_recipe() -> TestResult {
     };
     fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
     fixture.service.runtime_provisioning_cohort = admit_every_node();
-    let node_id = insert_node(&fixture.service.pool, "builder").await?;
-    write_catalog(&fixture.service.pool).await?;
+    let node_id = insert_node(&fixture.db.pool, "builder").await?;
+    write_catalog(&fixture.db.pool).await?;
 
     let response = fixture
         .service
@@ -343,8 +343,8 @@ async fn cluster_nodes_get_no_recipe_but_the_policy() -> TestResult {
     };
     fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
     fixture.service.runtime_provisioning_cohort = admit_every_node();
-    let node_id = insert_node(&fixture.service.pool, "cluster").await?;
-    write_catalog(&fixture.service.pool).await?;
+    let node_id = insert_node(&fixture.db.pool, "cluster").await?;
+    write_catalog(&fixture.db.pool).await?;
     // No hint: the registered role decides.
     let response = fixture
         .service
@@ -363,10 +363,10 @@ async fn an_unreadable_catalog_omits_the_recipe_but_serves_the_policy() -> TestR
     };
     fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
     fixture.service.runtime_provisioning_cohort = admit_every_node();
-    let node_id = insert_worker(&fixture.service.pool).await?;
-    write_policy(&fixture.service.pool).await?;
-    write_catalog(&fixture.service.pool).await?;
-    insert_unreadable_catalog(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
+    write_policy(&fixture.db.pool).await?;
+    write_catalog(&fixture.db.pool).await?;
+    insert_unreadable_catalog(&fixture.db.pool).await?;
 
     let response = fixture
         .service
@@ -389,8 +389,8 @@ async fn the_policy_setting_alone_serves_no_recipe() -> TestResult {
         return Ok(());
     };
     fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
-    let node_id = insert_worker(&fixture.service.pool).await?;
-    write_catalog(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
+    write_catalog(&fixture.db.pool).await?;
 
     let response = fixture
         .service
@@ -408,9 +408,9 @@ async fn the_recipe_setting_alone_serves_no_policy_and_never_reads_it() -> TestR
         return Ok(());
     };
     fixture.service.runtime_provisioning_cohort = admit_every_node();
-    let node_id = insert_worker(&fixture.service.pool).await?;
-    write_catalog(&fixture.service.pool).await?;
-    insert_unreadable_state(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
+    write_catalog(&fixture.db.pool).await?;
+    insert_unreadable_state(&fixture.db.pool).await?;
 
     let response = fixture
         .service
@@ -427,9 +427,9 @@ async fn a_node_outside_the_cohort_gets_no_recipe() -> TestResult {
     let Some(mut fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let node_id = insert_worker(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
     fixture.service.runtime_provisioning_cohort = cohort(&["another-node"], 0);
-    write_catalog(&fixture.service.pool).await?;
+    write_catalog(&fixture.db.pool).await?;
 
     let response = fixture
         .service
@@ -445,7 +445,7 @@ async fn a_percentage_admits_nodes_by_their_hash() -> TestResult {
     let Some(mut fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    write_catalog(&fixture.service.pool).await?;
+    write_catalog(&fixture.db.pool).await?;
     // One node in the lower half of the buckets and one in the upper half.
     // Bounded, so a hash that ignores the node ID fails here instead of
     // spinning: 1,000 draws all on one side has odds of 2^-999.
@@ -463,7 +463,7 @@ async fn a_percentage_admits_nodes_by_their_hash() -> TestResult {
         (high, Ipv4Addr::new(10, 0, 0, 42)),
     ];
     for (id, address) in nodes {
-        insert_data_plane_worker_node(&fixture.service.pool, id, &address.to_string()).await?;
+        insert_data_plane_worker_node(&fixture.db.pool, id, &address.to_string()).await?;
     }
     let call = |service: &ClusterApiService, (id, address): (NodeId, Ipv4Addr)| {
         let request = request_from_node(
@@ -499,15 +499,15 @@ async fn a_canary_matches_by_kubernetes_node_name_or_node_id() -> TestResult {
     let Some(mut fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let node_id = insert_worker(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
     sqlx::query(sql!(
         "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
          VALUES ($1, 'canary-worker-a', 'canary-worker-a-uid')"
     ))
     .bind(node_id)
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
-    write_catalog(&fixture.service.pool).await?;
+    write_catalog(&fixture.db.pool).await?;
     fixture.service.runtime_provisioning_cohort = cohort(&["canary-worker-a"], 0);
 
     let by_name = |name: &str| {
@@ -544,10 +544,10 @@ async fn a_catalog_over_the_recipe_limit_omits_the_recipe_but_serves_the_policy(
     };
     fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
     fixture.service.runtime_provisioning_cohort = admit_every_node();
-    let node_id = insert_worker(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
     let count = u8::try_from(MAX_RECIPE_ENVIRONMENTS + 1)?;
     for byte in 0..count {
-        insert_catalog(&fixture.service.pool, &environment(byte).to_string(), false).await?;
+        insert_catalog(&fixture.db.pool, &environment(byte).to_string(), false).await?;
     }
 
     let response = fixture
@@ -563,7 +563,7 @@ async fn a_catalog_over_the_recipe_limit_omits_the_recipe_but_serves_the_policy(
         "UPDATE runtime_environments SET retired_at = now() WHERE environment_ref = $1"
     ))
     .bind(environment(0).to_string())
-    .execute(&fixture.service.pool)
+    .execute(&fixture.db.pool)
     .await?;
     let response = fixture
         .service
@@ -575,7 +575,7 @@ async fn a_catalog_over_the_recipe_limit_omits_the_recipe_but_serves_the_policy(
     Ok(())
 }
 
-/// The catalog read must use `runtime_catalog_pool`, not `pool`. Pinned
+/// The catalog read must use `runtime_catalog_db`, not `db`. Pinned
 /// behaviourally: the injected pool points at a database whose catalog has
 /// rows while the service's own pool points at one whose catalog is empty, so
 /// only a read on the injected pool lists them.
@@ -587,12 +587,12 @@ async fn the_catalog_read_uses_the_runtime_catalog_pool() -> TestResult {
     let Some(sideline) = cluster_fixture().await? else {
         return Ok(());
     };
-    write_catalog(&sideline.service.pool).await?;
-    let node_id = insert_worker(&main.service.pool).await?;
+    write_catalog(&sideline.db.pool).await?;
+    let node_id = insert_worker(&main.db.pool).await?;
     let mut service = main
         .service
         .clone()
-        .with_runtime_catalog_pool(sideline.service.pool.clone());
+        .with_runtime_catalog_pool(sideline.db.pool.clone());
     service.runtime_provisioning_cohort = admit_every_node();
 
     let response = service
@@ -633,11 +633,11 @@ async fn a_node_that_reports_its_known_environments_installs_only_those() -> Tes
         return Ok(());
     };
     fixture.service.runtime_provisioning_cohort = admit_every_node();
-    let node_id = insert_worker(&fixture.service.pool).await?;
-    write_catalog(&fixture.service.pool).await?;
+    let node_id = insert_worker(&fixture.db.pool).await?;
+    write_catalog(&fixture.db.pool).await?;
     // e6 is retired and e9 isn't in the catalog: neither is installed.
     report_known(
-        &fixture.service.pool,
+        &fixture.db.pool,
         node_id,
         &[environment(5), environment(6), environment(9)],
     )
@@ -666,14 +666,14 @@ async fn a_cluster_catalog_over_the_limit_still_serves_nodes_that_know_fewer() -
     // Two node builds, say two architectures, each certifying its own half.
     let count = u8::try_from(MAX_RECIPE_ENVIRONMENTS + 8)?;
     for byte in 0..count {
-        insert_catalog(&fixture.service.pool, &environment(byte).to_string(), false).await?;
+        insert_catalog(&fixture.db.pool, &environment(byte).to_string(), false).await?;
     }
     let half: Vec<_> = (0..count)
         .filter(|byte| byte % 2 == 0)
         .map(environment)
         .collect();
-    let reporting = insert_worker(&fixture.service.pool).await?;
-    report_known(&fixture.service.pool, reporting, &half).await?;
+    let reporting = insert_worker(&fixture.db.pool).await?;
+    report_known(&fixture.db.pool, reporting, &half).await?;
 
     let recipe = fixture
         .service

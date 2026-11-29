@@ -210,8 +210,9 @@ async fn twin_registration_is_refused_while_the_old_index_stands() -> TestResult
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    ensure_old_index(&service.pool).await?;
+    ensure_old_index(pool).await?;
     register_template(service, TEMPLATE).await?;
     let original = register(service, Some(&bound(1)), &["latest"]).await?;
     let original = original.release.expect("release");
@@ -226,13 +227,13 @@ async fn twin_registration_is_refused_while_the_old_index_stands() -> TestResult
         "template release already has different execution metadata"
     );
     assert_eq!(
-        release_rows(&service.pool).await?,
+        release_rows(pool).await?,
         vec![(original.id.parse()?, Some(environment(1).to_string()))]
     );
     let twin_tags: i64 = sqlx::query_scalar(sql!(
         "SELECT count(*) FROM template_release_tags WHERE tag = 'twin'"
     ))
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     assert_eq!(twin_tags, 0);
     Ok(())
@@ -253,10 +254,11 @@ async fn writer_without_twins_is_unchanged_on_every_schema(
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    ensure_old_index(&service.pool).await?;
+    ensure_old_index(pool).await?;
     if let Some(index) = dropped {
-        drop_index(&service.pool, index).await?;
+        drop_index(pool, index).await?;
     }
     register_template(service, TEMPLATE).await?;
 
@@ -290,7 +292,7 @@ async fn writer_without_twins_is_unchanged_on_every_schema(
         .unwrap_err();
     assert_eq!(error.code(), Code::AlreadyExists);
 
-    let rows = release_rows(&service.pool).await?;
+    let rows = release_rows(pool).await?;
     assert_eq!(rows, vec![(first.id.parse()?, Some(initial().to_string()))]);
     Ok(())
 }
@@ -306,8 +308,9 @@ async fn twins_resolve_only_by_environment_once_the_old_index_drops() -> TestRes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
 
     let original = register(service, Some(&bound(1)), &["latest"])
@@ -343,7 +346,7 @@ async fn twins_resolve_only_by_environment_once_the_old_index_drops() -> TestRes
         unbound.id, original.id,
         "a registration without evidence is the original's"
     );
-    assert_eq!(release_rows(&service.pool).await?.len(), 2);
+    assert_eq!(release_rows(pool).await?.len(), 2);
 
     for scope in SCOPES {
         for found in [
@@ -430,8 +433,9 @@ async fn latest_ranks_an_older_versions_twin_below_a_newer_version() -> TestResu
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     let older = register_hash(service, HASH, Some(&bound(1)), &["v1"])
         .await?
@@ -446,7 +450,7 @@ async fn latest_ranks_an_older_versions_twin_below_a_newer_version() -> TestResu
         .release
         .expect("release");
     assert_eq!(older_twin.hash, older.hash);
-    let ids: Vec<String> = release_rows(&service.pool)
+    let ids: Vec<String> = release_rows(pool)
         .await?
         .into_iter()
         .map(|(id, _)| id.to_string())
@@ -529,7 +533,7 @@ async fn previous_writer_needs_the_old_index() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     ensure_old_index(pool).await?;
     register_template(&fixture.service, TEMPLATE).await?;
     let insert = || {
@@ -585,8 +589,9 @@ async fn unbound_and_initial_bound_releases_share_a_partition(
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     let original = register(service, Some(&first), &["latest"])
         .await?
@@ -597,7 +602,7 @@ async fn unbound_and_initial_bound_releases_share_a_partition(
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::AlreadyExists);
-    assert_eq!(release_rows(&service.pool).await?.len(), 1);
+    assert_eq!(release_rows(pool).await?.len(), 1);
     assert_eq!(
         register(service, Some(&first), &["again"])
             .await?
@@ -613,7 +618,7 @@ async fn unbound_and_initial_bound_releases_share_a_partition(
         .release
         .expect("release");
     assert_ne!(twin.id, original.id);
-    assert_eq!(release_rows(&service.pool).await?.len(), 2);
+    assert_eq!(release_rows(pool).await?.len(), 2);
     Ok(())
 }
 
@@ -629,8 +634,9 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     // The evidence-less release owns the storage location, so a legacy
     // registration's lookup picks it first. Beside it sits a release already
@@ -648,7 +654,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
     ))
     .bind(HASH)
     .bind(serde_json::to_value(initial_bound())?)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
 
     let attached = service
@@ -672,7 +678,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
         "the transaction went on after the savepoint"
     );
 
-    let rows = release_rows(&service.pool).await?;
+    let rows = release_rows(pool).await?;
     assert_eq!(
         rows,
         vec![
@@ -684,7 +690,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
         "SELECT execution_metadata FROM template_releases WHERE id = $1"
     ))
     .bind(unevidenced.id.parse::<Uuid>()?)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     assert_eq!(unevidenced_metadata, None);
 
@@ -692,7 +698,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
         &(&initial_bound()).into(),
     ))?
     .expect("execution metadata");
-    let mut tx = pplx_space_postgres_pool::Db::from(service.pool.clone())
+    let mut tx = pplx_space_postgres_pool::Db::from(pool.clone())
         .begin()
         .await?;
     let row: crate::metadata::TemplateReleaseRow = sqlx::query_as(sql!(
@@ -720,7 +726,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
         "the transaction went on after the savepoint"
     );
     tx.commit().await?;
-    assert_eq!(release_rows(&service.pool).await?, rows);
+    assert_eq!(release_rows(pool).await?, rows);
     Ok(())
 }
 
@@ -744,8 +750,9 @@ async fn tags_and_unbound_registrations_stay_on_the_original() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     let original = register(service, Some(&bound(1)), &["latest"])
         .await?
@@ -758,7 +765,7 @@ async fn tags_and_unbound_registrations_stay_on_the_original() -> TestResult {
         .release
         .expect("release");
     assert_ne!(twin.id, original.id);
-    assert_eq!(tag_target(&service.pool, "latest").await?, original_id);
+    assert_eq!(tag_target(pool, "latest").await?, original_id);
     assert_eq!(by_tag(service, None).await?.release, Some(original.clone()));
     assert_eq!(
         by_tag(service, Some(environment(2))).await?.release,
@@ -769,7 +776,7 @@ async fn tags_and_unbound_registrations_stay_on_the_original() -> TestResult {
         "DELETE FROM template_release_storage_locations WHERE template_release_id = $1"
     ))
     .bind(original_id)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
     let unbound = service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
@@ -786,7 +793,7 @@ async fn tags_and_unbound_registrations_stay_on_the_original() -> TestResult {
         .await?
         .into_inner();
     assert_eq!(unbound.release.expect("release").id, original.id);
-    assert_eq!(tag_target(&service.pool, "stable").await?, original_id);
+    assert_eq!(tag_target(pool, "stable").await?, original_id);
     Ok(())
 }
 
@@ -835,8 +842,9 @@ async fn the_other_spelling_of_a_digest_is_no_way_around_the_old_index() -> Test
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    ensure_old_index(&service.pool).await?;
+    ensure_old_index(pool).await?;
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
     sqlx::query(sql!(
@@ -845,14 +853,14 @@ async fn the_other_spelling_of_a_digest_is_no_way_around_the_old_index() -> Test
     ))
     .bind(bare)
     .bind(serde_json::to_value(bound(1))?)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
 
     let error = register(service, Some(&bound(2)), &["other"])
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::AlreadyExists);
-    assert_eq!(release_rows(&service.pool).await?.len(), 1);
+    assert_eq!(release_rows(pool).await?.len(), 1);
     Ok(())
 }
 
@@ -865,12 +873,13 @@ async fn the_original_is_the_first_inserted_not_the_first_begun() -> TestResult 
     let Some(fixture) = cluster_fixture_with_max_connections(3).await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
 
     // Begins first; its transaction start is before the original's insert.
-    let mut early = service.pool.begin().await?;
+    let mut early = pool.begin().await?;
     sqlx::query("SELECT 1").execute(&mut *early).await?;
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
@@ -915,10 +924,11 @@ async fn an_evidence_less_alias_never_takes_another_binding(
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    ensure_old_index(&service.pool).await?;
+    ensure_old_index(pool).await?;
     if let Some(index) = dropped {
-        drop_index(&service.pool, index).await?;
+        drop_index(pool, index).await?;
     }
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
@@ -929,7 +939,7 @@ async fn an_evidence_less_alias_never_takes_another_binding(
     ))
     .bind(bare)
     .bind(serde_json::to_value(bound(1))?)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
@@ -937,14 +947,14 @@ async fn an_evidence_less_alias_never_takes_another_binding(
     ))
     .bind(owner)
     .bind(STORAGE)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO template_release_tags (template_release_id, template_name, tag)
          VALUES ($1, 'code-runtime', 'stable')"
     ))
     .bind(owner)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
     let alias: Uuid = sqlx::query_scalar(sql!(
         "INSERT INTO template_releases (template_name, type, hash)
@@ -952,7 +962,7 @@ async fn an_evidence_less_alias_never_takes_another_binding(
          RETURNING id"
     ))
     .bind(HASH)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
 
     let registered = register(service, Some(&bound(2)), &["stable"]).await;
@@ -960,7 +970,7 @@ async fn an_evidence_less_alias_never_takes_another_binding(
         "SELECT execution_metadata FROM template_releases WHERE id = $1"
     ))
     .bind(alias)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     assert_eq!(alias_metadata, None, "the alias is never filled");
     match dropped {
@@ -1065,8 +1075,9 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    old_index.apply(&service.pool).await?;
+    old_index.apply(pool).await?;
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
     let mut originals = Vec::new();
@@ -1079,7 +1090,7 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
             ))
             .bind(hash)
             .bind(serde_json::to_value(metadata)?)
-            .fetch_one(&service.pool)
+            .fetch_one(pool)
             .await?,
         );
     }
@@ -1090,7 +1101,7 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
         ))
         .bind(id)
         .bind(storage)
-        .execute(&service.pool)
+        .execute(pool)
     };
     add_location(originals[1], "s3://bucket/prefixed?region=us-east-1").await?;
     sqlx::query(sql!(
@@ -1098,7 +1109,7 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
          VALUES ($1, 'code-runtime', 'stable')"
     ))
     .bind(originals[1])
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
 
     let tag_moved_at = || {
@@ -1106,7 +1117,7 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
             "SELECT modified_at::TEXT FROM template_release_tags
              WHERE template_name = 'code-runtime' AND tag = 'stable'"
         ))
-        .fetch_one(&service.pool)
+        .fetch_one(pool)
     };
     let moved_at = tag_moved_at().await?;
     let first = register(service, Some(&bound(2)), &["stable"]).await;
@@ -1116,11 +1127,11 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
              WHERE template_release_id = $1"
         ))
         .bind(originals[0])
-        .fetch_one(&service.pool)
+        .fetch_one(pool)
     };
     let tag_unmoved = || async {
         assert_eq!(
-            tag_target(&service.pool, "stable").await?,
+            tag_target(pool, "stable").await?,
             originals[1],
             "the tag stays on the preferred original"
         );
@@ -1151,7 +1162,7 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
         .release
         .expect("release");
     assert_eq!(retry.id, twin.id);
-    assert_eq!(release_rows(&service.pool).await?.len(), 3);
+    assert_eq!(release_rows(pool).await?.len(), 3);
     tag_unmoved().await?;
     assert_eq!(bare_locations().await?, 0);
 
@@ -1163,7 +1174,7 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
         .release
         .expect("release");
     assert_eq!(republished.id, originals[1].to_string());
-    assert_eq!(tag_target(&service.pool, "stable").await?, originals[1]);
+    assert_eq!(tag_target(pool, "stable").await?, originals[1]);
     Ok(())
 }
 
@@ -1193,8 +1204,9 @@ async fn a_tag_moves_to_the_preferred_original_from_the_other_spelling(
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    old_index.apply(&service.pool).await?;
+    old_index.apply(pool).await?;
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
     let mut originals = Vec::new();
@@ -1212,7 +1224,7 @@ async fn a_tag_moves_to_the_preferred_original_from_the_other_spelling(
         ))
         .bind(hash)
         .bind(metadata)
-        .fetch_one(&service.pool)
+        .fetch_one(pool)
         .await?;
         sqlx::query(sql!(
             "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
@@ -1220,7 +1232,7 @@ async fn a_tag_moves_to_the_preferred_original_from_the_other_spelling(
         ))
         .bind(id)
         .bind(storage)
-        .execute(&service.pool)
+        .execute(pool)
         .await?;
         originals.push(id);
     }
@@ -1229,7 +1241,7 @@ async fn a_tag_moves_to_the_preferred_original_from_the_other_spelling(
          VALUES ($1, 'code-runtime', 'stable')"
     ))
     .bind(originals[1])
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
 
     let execution = preferred.filter(|_| with_metadata).map(bound);
@@ -1238,7 +1250,7 @@ async fn a_tag_moves_to_the_preferred_original_from_the_other_spelling(
         .release
         .expect("release");
     assert_eq!(release.id, originals[0].to_string());
-    assert_eq!(tag_target(&service.pool, "stable").await?, originals[0]);
+    assert_eq!(tag_target(pool, "stable").await?, originals[0]);
     Ok(())
 }
 
@@ -1256,10 +1268,11 @@ async fn an_evidence_less_preferred_original_is_filled_before_the_other_spelling
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    ensure_old_index(&service.pool).await?;
+    ensure_old_index(pool).await?;
     if let Some(index) = dropped {
-        drop_index(&service.pool, index).await?;
+        drop_index(pool, index).await?;
     }
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
@@ -1269,14 +1282,14 @@ async fn an_evidence_less_preferred_original_is_filled_before_the_other_spelling
          RETURNING id"
     ))
     .bind(bare)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
          VALUES ($1, 's3://bucket/bare?region=us-east-1')"
     ))
     .bind(preferred)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
@@ -1284,7 +1297,7 @@ async fn an_evidence_less_preferred_original_is_filled_before_the_other_spelling
     ))
     .bind(HASH)
     .bind(serde_json::to_value(unbound())?)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
 
     let registered = register(service, Some(&unbound()), &["latest"])
@@ -1293,7 +1306,7 @@ async fn an_evidence_less_preferred_original_is_filled_before_the_other_spelling
         .expect("release");
 
     assert_eq!(registered.id, preferred.to_string());
-    assert_eq!(tag_target(&service.pool, "latest").await?, preferred);
+    assert_eq!(tag_target(pool, "latest").await?, preferred);
     Ok(())
 }
 
@@ -1314,10 +1327,11 @@ async fn the_old_index_keeps_filling_an_evidence_less_preferred_original(
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    ensure_old_index(&service.pool).await?;
+    ensure_old_index(pool).await?;
     if let Some(index) = dropped {
-        drop_index(&service.pool, index).await?;
+        drop_index(pool, index).await?;
     }
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
@@ -1327,21 +1341,21 @@ async fn the_old_index_keeps_filling_an_evidence_less_preferred_original(
          RETURNING id"
     ))
     .bind(bare)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
          VALUES ($1, 's3://bucket/bare?region=us-east-1')"
     ))
     .bind(preferred)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO template_release_tags (template_release_id, template_name, tag)
          VALUES ($1, 'code-runtime', 'stable')"
     ))
     .bind(preferred)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
     let other: Uuid = sqlx::query_scalar(sql!(
         "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
@@ -1350,7 +1364,7 @@ async fn the_old_index_keeps_filling_an_evidence_less_preferred_original(
     ))
     .bind(HASH)
     .bind(serde_json::to_value(bound(2))?)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
 
     let registered = register(service, Some(&bound(2)), &["stable"])
@@ -1361,13 +1375,13 @@ async fn the_old_index_keeps_filling_an_evidence_less_preferred_original(
         "SELECT execution_metadata FROM template_releases WHERE id = $1"
     ))
     .bind(preferred)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     match dropped {
         None => {
             assert_eq!(registered.id, preferred.to_string(), "filled, as before");
             assert_eq!(preferred_metadata, Some(serde_json::to_value(bound(2))?));
-            assert_eq!(tag_target(&service.pool, "stable").await?, preferred);
+            assert_eq!(tag_target(pool, "stable").await?, preferred);
         }
         Some(_) => {
             assert_ne!(registered.id, other.to_string(), "not the other original");
@@ -1378,8 +1392,8 @@ async fn the_old_index_keeps_filling_an_evidence_less_preferred_original(
                 preferred_metadata, None,
                 "the legacy original stays unfilled"
             );
-            assert_eq!(release_rows(&service.pool).await?.len(), 3);
-            assert_eq!(tag_target(&service.pool, "stable").await?, preferred);
+            assert_eq!(release_rows(pool).await?.len(), 3);
+            assert_eq!(tag_target(pool, "stable").await?, preferred);
         }
     }
     Ok(())
@@ -1404,8 +1418,9 @@ async fn a_retry_finds_its_twin_under_the_other_spelling(
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
     let mut originals = Vec::new();
@@ -1418,7 +1433,7 @@ async fn a_retry_finds_its_twin_under_the_other_spelling(
             ))
             .bind(hash)
             .bind(metadata.map(serde_json::to_value).transpose()?)
-            .fetch_one(&service.pool)
+            .fetch_one(pool)
             .await?,
         );
     }
@@ -1429,7 +1444,7 @@ async fn a_retry_finds_its_twin_under_the_other_spelling(
         ))
         .bind(id)
         .bind(storage)
-        .execute(&service.pool)
+        .execute(pool)
     };
     add_location(originals[1], "s3://bucket/prefixed?region=us-east-1").await?;
     sqlx::query(sql!(
@@ -1437,7 +1452,7 @@ async fn a_retry_finds_its_twin_under_the_other_spelling(
          VALUES ($1, 'code-runtime', 'stable')"
     ))
     .bind(originals[1])
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
 
     let first = register(service, Some(&twin), &["stable"])
@@ -1459,14 +1474,14 @@ async fn a_retry_finds_its_twin_under_the_other_spelling(
         "SELECT execution_metadata FROM template_releases WHERE id = $1"
     ))
     .bind(originals[0])
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     assert_eq!(
         bare_metadata,
         bare_original.map(serde_json::to_value).transpose()?,
         "the bare original is never filled"
     );
-    assert_eq!(release_rows(&service.pool).await?.len(), 3);
+    assert_eq!(release_rows(pool).await?.len(), 3);
     Ok(())
 }
 
@@ -1485,10 +1500,11 @@ async fn an_evidence_less_original_is_filled_only_while_the_old_index_stands(
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    ensure_old_index(&service.pool).await?;
+    ensure_old_index(pool).await?;
     if let Some(index) = dropped {
-        drop_index(&service.pool, index).await?;
+        drop_index(pool, index).await?;
     }
     register_template(service, TEMPLATE).await?;
     let original = register(service, None, &["latest"])
@@ -1531,8 +1547,9 @@ async fn a_twin_registration_never_moves_a_tag_off_another_hash() -> TestResult 
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     let older = register(service, Some(&bound(1)), &["stable"])
         .await?
@@ -1557,38 +1574,32 @@ async fn a_twin_registration_never_moves_a_tag_off_another_hash() -> TestResult 
         .release
         .expect("release");
 
-    let before = release_rows(&service.pool).await?;
+    let before = release_rows(pool).await?;
     let error = register(service, Some(&bound(2)), &["latest"])
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::FailedPrecondition);
     assert_eq!(
-        release_rows(&service.pool).await?,
+        release_rows(pool).await?,
         before,
         "the refused registration leaves no twin behind"
     );
-    assert_eq!(
-        tag_target(&service.pool, "latest").await?,
-        newer.id.parse::<Uuid>()?
-    );
+    assert_eq!(tag_target(pool, "latest").await?, newer.id.parse::<Uuid>()?);
 
     // A tag already on its hash is confirmed; a new one is refused, since a
     // twin's registration writes no tag.
     register(service, Some(&bound(2)), &["stable"]).await?;
-    assert_eq!(
-        tag_target(&service.pool, "stable").await?,
-        older.id.parse::<Uuid>()?
-    );
-    let before = release_rows(&service.pool).await?;
+    assert_eq!(tag_target(pool, "stable").await?, older.id.parse::<Uuid>()?);
+    let before = release_rows(pool).await?;
     let error = register(service, Some(&bound(2)), &["stable", "twin-new"])
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::FailedPrecondition);
-    assert_eq!(release_rows(&service.pool).await?, before);
+    assert_eq!(release_rows(pool).await?, before);
     let created: i64 = sqlx::query_scalar(sql!(
         "SELECT count(*) FROM template_release_tags WHERE tag = 'twin-new'"
     ))
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     assert_eq!(created, 0);
     Ok(())
@@ -1602,15 +1613,16 @@ async fn a_twin_registration_leaves_an_existing_tag_untouched() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     register(service, Some(&bound(1)), &["stable"]).await?;
     sqlx::query(sql!(
         "UPDATE template_release_tags SET modified_at = '2026-01-01 00:00:00+00'
          WHERE template_name = 'code-runtime' AND tag = 'stable'"
     ))
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
 
     register(service, Some(&bound(2)), &["stable"]).await?;
@@ -1619,7 +1631,7 @@ async fn a_twin_registration_leaves_an_existing_tag_untouched() -> TestResult {
          FROM template_release_tags
          WHERE template_name = 'code-runtime' AND tag = 'stable'"
     ))
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     assert!(untouched, "the tag's modified_at moved");
     Ok(())
@@ -1634,13 +1646,14 @@ async fn a_twin_registration_never_returns_a_tag_deleted_under_it() -> TestResul
     let Some(fixture) = cluster_fixture_with_max_connections(5).await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     register(service, Some(&bound(1)), &["stable"]).await?;
 
     let twin = bound(2);
-    let mut delete = service.pool.begin().await?;
+    let mut delete = pool.begin().await?;
     sqlx::query(sql!(
         "DELETE FROM template_release_tags
          WHERE template_name = 'code-runtime' AND tag = 'stable'"
@@ -1649,7 +1662,7 @@ async fn a_twin_registration_never_returns_a_tag_deleted_under_it() -> TestResul
     .await?;
     let (registration, committed) =
         tokio::join!(register(service, Some(&twin), &["stable"]), async {
-            wait_until_a_session_waits_on_a_lock(&service.pool).await?;
+            wait_until_a_session_waits_on_a_lock(pool).await?;
             delete.commit().await?;
             TestResult::Ok(())
         },);
@@ -1698,8 +1711,9 @@ async fn a_selected_lookup_carries_only_its_bindings_locations(
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
     const BARE: &str = "s3://bucket/bare?region=us-east-1";
@@ -1716,7 +1730,7 @@ async fn a_selected_lookup_carries_only_its_bindings_locations(
         ))
         .bind(hash)
         .bind(metadata.map(serde_json::to_value).transpose()?)
-        .fetch_one(&service.pool)
+        .fetch_one(pool)
         .await?;
         sqlx::query(sql!(
             "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
@@ -1724,7 +1738,7 @@ async fn a_selected_lookup_carries_only_its_bindings_locations(
         ))
         .bind(id)
         .bind(storage)
-        .execute(&service.pool)
+        .execute(pool)
         .await?;
     }
 
@@ -1754,8 +1768,9 @@ async fn a_selected_listing_counts_each_digest_once() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     const OLDER: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
@@ -1772,7 +1787,7 @@ async fn a_selected_listing_counts_each_digest_once() -> TestResult {
         ))
         .bind(hash)
         .bind(serde_json::to_value(bound(2))?)
-        .fetch_one(&service.pool)
+        .fetch_one(pool)
         .await?;
         if let Some(storage) = storage {
             sqlx::query(sql!(
@@ -1781,7 +1796,7 @@ async fn a_selected_listing_counts_each_digest_once() -> TestResult {
             ))
             .bind(id)
             .bind(storage)
-            .execute(&service.pool)
+            .execute(pool)
             .await?;
         }
         ids.push(id.to_string());
@@ -1825,8 +1840,9 @@ async fn a_selected_listing_orders_a_digest_by_its_first_spelling() -> TestResul
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     const LATER: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
@@ -1852,7 +1868,7 @@ async fn a_selected_listing_orders_a_digest_by_its_first_spelling() -> TestResul
         .bind(hash)
         .bind(serde_json::to_value(bound(2))?)
         .bind(created_at)
-        .fetch_one(&service.pool)
+        .fetch_one(pool)
         .await?;
         if let Some(storage) = storage {
             sqlx::query(sql!(
@@ -1861,7 +1877,7 @@ async fn a_selected_listing_orders_a_digest_by_its_first_spelling() -> TestResul
             ))
             .bind(id)
             .bind(storage)
-            .execute(&service.pool)
+            .execute(pool)
             .await?;
         }
         ids.push(id.to_string());
@@ -1900,6 +1916,7 @@ async fn an_unselected_lookup_merges_locations_only_within_a_partition() -> Test
         let Some(fixture) = cluster_fixture().await? else {
             return Ok(());
         };
+        let pool = &fixture.db.pool;
         let service = &fixture.service;
         register_template(service, TEMPLATE).await?;
         let bare_metadata = bare_bound
@@ -1913,7 +1930,7 @@ async fn an_unselected_lookup_merges_locations_only_within_a_partition() -> Test
             ))
             .bind(hash)
             .bind(metadata)
-            .fetch_one(&service.pool)
+            .fetch_one(pool)
             .await?;
             sqlx::query(sql!(
                 "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
@@ -1921,7 +1938,7 @@ async fn an_unselected_lookup_merges_locations_only_within_a_partition() -> Test
             ))
             .bind(id)
             .bind(storage)
-            .execute(&service.pool)
+            .execute(pool)
             .await?;
             if hash == bare {
                 sqlx::query(sql!(
@@ -1929,7 +1946,7 @@ async fn an_unselected_lookup_merges_locations_only_within_a_partition() -> Test
                      VALUES ($1, 'code-runtime', 'latest')"
                 ))
                 .bind(id)
-                .execute(&service.pool)
+                .execute(pool)
                 .await?;
             }
         }
@@ -2013,8 +2030,9 @@ async fn a_twin_takes_its_original_s_owner() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     let name = format!("owned-twin-{}", Uuid::now_v7());
     register_template(service, &name).await?;
     let request =
@@ -2036,7 +2054,7 @@ async fn a_twin_takes_its_original_s_owner() -> TestResult {
     sqlx::query(sql!("UPDATE templates SET org_id = $2 WHERE name = $1"))
         .bind(&name)
         .bind(owner)
-        .execute(&service.pool)
+        .execute(pool)
         .await?;
 
     let error = service
@@ -2052,7 +2070,7 @@ async fn a_twin_takes_its_original_s_owner() -> TestResult {
         "SELECT count(*) FROM template_releases WHERE template_name = $1"
     ))
     .bind(&name)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     assert_eq!(rows, 1);
     Ok(())
@@ -2066,8 +2084,9 @@ async fn a_selected_tag_lookup_reaches_a_twin_under_the_other_spelling() -> Test
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
     // The older, artifact-less bare release holds `latest`.
@@ -2078,14 +2097,14 @@ async fn a_selected_tag_lookup_reaches_a_twin_under_the_other_spelling() -> Test
     ))
     .bind(bare)
     .bind(serde_json::to_value(bound(1))?)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO template_release_tags (template_release_id, template_name, tag)
          VALUES ($1, 'code-runtime', 'latest')"
     ))
     .bind(tagged)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
     // The `sha256:` release owns the storage location, so it's the original.
     let original: Uuid = sqlx::query_scalar(sql!(
@@ -2095,7 +2114,7 @@ async fn a_selected_tag_lookup_reaches_a_twin_under_the_other_spelling() -> Test
     ))
     .bind(HASH)
     .bind(serde_json::to_value(bound(1))?)
-    .fetch_one(&service.pool)
+    .fetch_one(pool)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
@@ -2103,7 +2122,7 @@ async fn a_selected_tag_lookup_reaches_a_twin_under_the_other_spelling() -> Test
     ))
     .bind(original)
     .bind(STORAGE)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
 
     let twin = register(service, Some(&bound(2)), &["latest"])
@@ -2141,6 +2160,7 @@ async fn a_selected_tag_lookup_prefers_the_tagged_release() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
@@ -2157,7 +2177,7 @@ async fn a_selected_tag_lookup_prefers_the_tagged_release() -> TestResult {
         .bind(hash)
         .bind(serde_json::to_value(bound(1))?)
         .bind(age)
-        .fetch_one(&service.pool)
+        .fetch_one(pool)
         .await?;
         sqlx::query(sql!(
             "INSERT INTO template_release_storage_locations
@@ -2167,7 +2187,7 @@ async fn a_selected_tag_lookup_prefers_the_tagged_release() -> TestResult {
         .bind(id)
         .bind(storage)
         .bind(age)
-        .execute(&service.pool)
+        .execute(pool)
         .await?;
         ids.push(id);
     }
@@ -2176,7 +2196,7 @@ async fn a_selected_tag_lookup_prefers_the_tagged_release() -> TestResult {
          VALUES ($1, 'code-runtime', 'latest')"
     ))
     .bind(ids[1])
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
 
     for scope in SCOPES {
@@ -2215,8 +2235,9 @@ async fn an_unselected_lookup_never_answers_with_a_twin() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
-    drop_index(&service.pool, OLD_INDEX).await?;
+    drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     let mut ids = Vec::new();
     for (seed, age) in [(1, "2 hours"), (2, "1 hour")] {
@@ -2229,7 +2250,7 @@ async fn an_unselected_lookup_never_answers_with_a_twin() -> TestResult {
             .bind(HASH)
             .bind(serde_json::to_value(bound(seed))?)
             .bind(age)
-            .fetch_one(&service.pool)
+            .fetch_one(pool)
             .await?,
         );
     }
@@ -2239,7 +2260,7 @@ async fn an_unselected_lookup_never_answers_with_a_twin() -> TestResult {
     ))
     .bind(ids[1])
     .bind(STORAGE)
-    .execute(&service.pool)
+    .execute(pool)
     .await?;
 
     for scope in SCOPES {
@@ -2273,7 +2294,7 @@ async fn a_private_twin_resolves_only_on_its_placed_node() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let service = &fixture.service;
     let owner = Uuid::parse_str("00000000-0000-0000-0000-000000000003")?;
     drop_index(pool, OLD_INDEX).await?;

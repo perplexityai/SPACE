@@ -24,7 +24,7 @@ impl ClusterApiService {
         // scoped to sandboxes placed on the caller: only the node that may run
         // the runtime learns whether it may.
         let active = pplx_space_sandbox_store::k8s_executions::generation_active_on_nodes(
-            &self.pool, sandbox_id, generation, &node_ids,
+            &self.db, sandbox_id, generation, &node_ids,
         )
         .await
         .map_err(|e| Status::internal(format!("execution currency lookup: {e}")))?;
