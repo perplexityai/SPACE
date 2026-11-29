@@ -15,6 +15,7 @@
 
 use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_cluster_pool::WarmPoolStore;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_public_api::PUBLIC_SANDBOX_ID_PREFIX;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
@@ -271,7 +272,7 @@ impl SandboxController {
         cursor: Option<SandboxPageCursor>,
         limit: u32,
         budget: PageBudget,
-    ) -> Result<ListPage<Sandbox>, sqlx::Error> {
+    ) -> Result<ListPage<Sandbox>, DbError> {
         let store_filter = filter.store_filter();
         let walk = PageWalk {
             after: cursor.map(|cursor| (cursor.created_at, cursor.id)),

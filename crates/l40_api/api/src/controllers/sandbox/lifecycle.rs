@@ -13,7 +13,7 @@ use pplx_space_events::{
 use pplx_space_node_drain::{NODE_DRAIN_ENGINE_V2, V2DrainPhase};
 use pplx_space_node_model::{NodeDrain, NodeDrainPhase, NodeManagedBy, NodeRole};
 use pplx_space_node_registration_store::drain_reads;
-use pplx_space_postgres_pool::contention;
+use pplx_space_postgres_pool::DbErrorKind;
 use pplx_space_sandbox_store as sandbox_store;
 use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
 use pplx_space_sandbox_store::fork_source_lifecycle::{
@@ -124,11 +124,8 @@ fn emit_api_sandbox_event(
 /// where it previously blocked until the peer transaction committed. Those
 /// aborts are exactly what the retry loop is for: the wait was bounded, not
 /// refused.
-fn is_retryable_finalize_sandbox_db_delete_error(err: &sqlx::Error) -> bool {
-    match err {
-        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
-        _ => contention::is_lock_contention(err),
-    }
+fn is_retryable_finalize_sandbox_db_delete_error(err: &DbError) -> bool {
+    matches!(err.kind(), DbErrorKind::Io | DbErrorKind::PoolTimedOut) || err.is_lock_contention()
 }
 
 /// Single source of truth for the 409 response body when the
@@ -161,7 +158,7 @@ async fn begin_delete_against_active_fork(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> Result<Option<pplx_space_sandbox_model::SandboxLifecycle>, ControllerError> {
-    let mut guard = pool.begin().await.map_err(|error| {
+    let mut guard = pool.begin().await.map_err(DbError::from).map_err(|error| {
         // Classified like the advisory-lock acquisition on the next line,
         // which would otherwise be unreachable on a contended `begin`. A
         // `BEGIN` takes no locks, so in practice this fails on pool
@@ -208,6 +205,7 @@ async fn begin_delete_against_active_fork(
     guard
         .commit()
         .await
+        .map_err(DbError::from)
         .map_err(|error| db_contention_error("failed to release sandbox delete guard", &error))?;
     Ok(previous_lifecycle)
 }
@@ -271,11 +269,11 @@ async fn restore_lifecycle_after_failed_finalize_delete(
             // Reached only when the compensating UPDATE above matched no rows,
             // so it decides that path's outcome and can block on the same row
             // the UPDATE just contended for. `SandboxStoreError` wraps one
-            // transparent `DbError`, which `sqlx::Error::from` turns back into
-            // the driver's error, so the classification survives the store
-            // boundary — without this the statement one line above
-            // returns 503 and this one returns 500 for the same race.
-            let error = sqlx::Error::from(error);
+            // transparent `DbError`, and classifying that keeps the
+            // classification across the store boundary — without this the
+            // statement one line above returns 503 and this one returns 500
+            // for the same race.
+            let error = sandbox_store_db_error(error);
             db_contention_error(
                 "failed to inspect sandbox after deletion finalization",
                 &error,
@@ -307,9 +305,12 @@ async fn finalize_sandbox_db_delete_user_initiated_resilient(
         match finalize_sandbox_db_delete_user_initiated(pool, sandbox_id).await {
             Ok(()) => return Ok(()),
             Err(FinalizeSandboxDbDeleteError::Db(err))
-                if attempt < FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS
-                    && is_retryable_finalize_sandbox_db_delete_error(&err) =>
+                if attempt < FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS =>
             {
+                let err = DbError::from(err);
+                if !is_retryable_finalize_sandbox_db_delete_error(&err) {
+                    return Err(FinalizeSandboxDbDeleteError::from(err));
+                }
                 tracing::warn!(
                     sandbox_id = %sandbox_id,
                     attempt,
@@ -391,7 +392,7 @@ async fn complete_wake_lifecycle(
     pool: &PgPool,
     sandbox_id: SandboxId,
     published_suspend_fence: PublishedSuspendFence,
-) -> Result<WakeLifecycleCompletion, sqlx::Error> {
+) -> Result<WakeLifecycleCompletion, DbError> {
     let completed = sandbox_store::wake::complete_wake(
         pool,
         sandbox_id,
@@ -403,7 +404,8 @@ async fn complete_wake_lifecycle(
     }
 
     let lifecycle = sandbox_store::get(pool, sandbox_id)
-        .await?
+        .await
+        .map_err(sandbox_store_db_error)?
         .map(|record| record.lifecycle);
     if lifecycle.as_deref().is_some_and(|lifecycle| {
         matches!(
@@ -880,7 +882,10 @@ impl SandboxController {
         let policy = pplx_space_sandbox_store::auto_lifecycle_policy(pool, id)
             .await
             .map_err(|error| {
-                db_contention_error("failed to reload resume policy", &sqlx::Error::from(error))
+                db_contention_error(
+                    "failed to reload resume policy",
+                    &sandbox_store_db_error(error),
+                )
             })?
             .ok_or_else(|| ControllerError::not_found("sandbox"))?;
         Ok(ResumeRequest {
@@ -1111,7 +1116,7 @@ pub(super) struct NodeDrainGate {
 pub(super) async fn fetch_active_node_drain_state(
     pool: &PgPool,
     sandbox_id: SandboxId,
-) -> Result<Option<NodeDrain>, sqlx::Error> {
+) -> Result<Option<NodeDrain>, DbError> {
     Ok(fetch_node_drain_gate(pool, sandbox_id).await?.state)
 }
 
@@ -1168,7 +1173,7 @@ pub(super) async fn fetch_active_node_drain_state(
 pub(super) async fn fetch_node_drain_gate(
     pool: &PgPool,
     sandbox_id: SandboxId,
-) -> Result<NodeDrainGate, sqlx::Error> {
+) -> Result<NodeDrainGate, DbError> {
     // Suspended-or-restoring sandboxes with a fresh ready S3 snapshot are
     // portable — restore can land them on any healthy node, so a drain phase
     // on their historical placement is no longer a reason to block
@@ -1222,7 +1227,7 @@ async fn resolve_drain_state(
     pool: &PgPool,
     sandbox_id: SandboxId,
     gate: Option<sandbox_store::placement_gate::PlacementGateRow>,
-) -> Result<ResolvedDrain, sqlx::Error> {
+) -> Result<ResolvedDrain, DbError> {
     let primary_only = |state| ResolvedDrain {
         state,
         fallback_engines: Vec::new(),
@@ -1558,10 +1563,8 @@ const fn activates_no_vm(action: SandboxAction) -> bool {
 }
 
 /// Whether the sandbox row is `started`.
-async fn sandbox_started(pool: &PgPool, sandbox_id: SandboxId) -> Result<bool, sqlx::Error> {
-    sandbox_store::row_reads::is_started(pool, sandbox_id)
-        .await
-        .map_err(sqlx::Error::from)
+async fn sandbox_started(pool: &PgPool, sandbox_id: SandboxId) -> Result<bool, DbError> {
+    sandbox_store::row_reads::is_started(pool, sandbox_id).await
 }
 
 /// Access-path drain gate. Returns 409 when the sandbox's resolved node
@@ -1824,6 +1827,7 @@ impl SandboxController {
                 }
                 FinalizeSandboxDbDeleteError::ForkInProgress => fork_in_progress_conflict(),
                 FinalizeSandboxDbDeleteError::Db(err) => {
+                    let err = DbError::from(err);
                     SandboxEvent::new(
                         event_sandbox_id,
                         SandboxEventType::DeleteFailed,

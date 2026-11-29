@@ -14,6 +14,7 @@ use pplx_space_net_common::{NetworkPolicy, NetworkPolicyV1, proto::NetworkPolicy
 use pplx_space_node_mgr_client::proto::{AllowPortRequest, ExposePortRequest, NetworkProtocol};
 use pplx_space_node_model::NodePoolName;
 use pplx_space_policy_authority::PolicyAuthority;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_teardown::observed_states::ObservedSpacedVersion;
 use pplx_space_sandbox_teardown::{
@@ -370,6 +371,7 @@ async fn resolve_original_release(
                 caller_org,
             )
             .await
+            .map_err(DbError::from)
             .map_err(|err| {
                 db_contention_error("failed to resolve template release by hash prefix", &err)
             })?;
@@ -1215,6 +1217,13 @@ impl SandboxController {
     }
 }
 
+/// The [`DbError`] a sandbox-store verb failed with: the store's error wraps
+/// exactly one, so its classification reaches the caller unchanged.
+fn sandbox_store_db_error(error: pplx_space_sandbox_store::SandboxStoreError) -> DbError {
+    let pplx_space_sandbox_store::SandboxStoreError::Database(error) = error;
+    error
+}
+
 /// Fetch a [`SandboxWakeSignal`] with a single primary-key point read.
 ///
 /// The signal is the lifecycle plus the recency of the last lifecycle flip
@@ -1229,7 +1238,7 @@ impl SandboxController {
 pub(crate) async fn fetch_sandbox_wake_signal(
     pool: &PgPool,
     sandbox_id: SandboxId,
-) -> Result<Option<SandboxWakeSignal>, sqlx::Error> {
+) -> Result<Option<SandboxWakeSignal>, DbError> {
     let row = pplx_space_sandbox_store::runtime_access::runtime_access(
         pool,
         sandbox_id,

@@ -44,7 +44,7 @@ impl SandboxController {
             SandboxEventSource::Api,
         )
         .emit_with(event_details());
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
             let error = "failed to begin sandbox port exposure update";
             let mapped = db_contention_error(error, &err);
             // Same rule as the upsert and commit arms below: a lost race
@@ -136,6 +136,7 @@ impl SandboxController {
             ReconcileReason::SandboxPortExposureUpdated,
         )
         .await
+        .map_err(DbError::from)
         .map_err(|error| {
             tracing::warn!(
                 sandbox_id = %sandbox.id,
@@ -161,7 +162,7 @@ impl SandboxController {
             }
             mapped
         })?;
-        tx.commit().await.map_err(|error| {
+        tx.commit().await.map_err(DbError::from).map_err(|error| {
             // Unlike the upsert above, this arm *does* record a failure event,
             // and the difference is not an oversight. `COMMIT` acquires no
             // locks and runs no deferred checks — there is no `DEFERRABLE`
@@ -348,7 +349,7 @@ impl SandboxController {
         reason: &str,
     ) -> Result<(), ControllerError> {
         let port = validate_sandbox_port(port)?;
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
             db_contention_error("failed to begin port exposure invalidation", &err)
         })?;
         let invalidated =
@@ -366,7 +367,7 @@ impl SandboxController {
                 )
             })?;
 
-        tx.commit().await.map_err(|error| {
+        tx.commit().await.map_err(DbError::from).map_err(|error| {
             db_contention_error("failed to commit port exposure invalidation", &error)
         })?;
 
@@ -684,7 +685,7 @@ impl SandboxController {
             SandboxEventSource::Api,
         )
         .emit_with(event_details());
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
             let error = "failed to begin sandbox port exposure update";
             let mapped = db_contention_error(error, &err);
             // Same rule as the upsert and commit arms below: a lost race
@@ -746,6 +747,7 @@ impl SandboxController {
             ReconcileReason::SandboxPortExposureUpdated,
         )
         .await
+        .map_err(DbError::from)
         .map_err(|error| {
             tracing::warn!(
                 sandbox_id = %sandbox.id,
@@ -771,7 +773,7 @@ impl SandboxController {
             }
             mapped
         })?;
-        tx.commit().await.map_err(|error| {
+        tx.commit().await.map_err(DbError::from).map_err(|error| {
             // Unlike the upsert above, this arm *does* record a failure event,
             // and the difference is not an oversight. `COMMIT` acquires no
             // locks and runs no deferred checks — there is no `DEFERRABLE`
@@ -810,6 +812,7 @@ impl SandboxController {
             ReconcileReason::SandboxPortExposureUpdated,
         )
         .await
+        .map_err(DbError::from)
         .map_err(|error| {
             tracing::warn!(
                 sandbox_id = %exposure.sandbox_id,
