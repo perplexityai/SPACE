@@ -681,7 +681,7 @@ impl Reconciler {
             return PassProgress::Continues;
         }
         match store::insert_pending(
-            &self.pool,
+            &Db::from(self.pool.clone()),
             campaign.id,
             subject_kind,
             &page.on_source,
@@ -765,7 +765,8 @@ impl Reconciler {
     }
 
     async fn lease(&self, campaign: &Campaign) -> Vec<LeasedItem> {
-        store::lease_items(&self.pool, campaign.id, self.config.lease, LEASE_SCAN)
+        let db = Db::from(self.pool.clone());
+        store::lease_items(&db, campaign.id, self.config.lease, LEASE_SCAN)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(campaign_id = %campaign.id, %error, "runtime_upgrade: leasing items failed");
@@ -778,7 +779,7 @@ impl Reconciler {
     /// source when its page was read been examined with nothing changing
     /// underneath. `true` when this call completed it.
     async fn complete_if_done(&self, campaign: &Campaign, report: &mut TickReport) -> bool {
-        match store::complete_if_drained(&self.pool, campaign.id).await {
+        match store::complete_if_drained(&Db::from(self.pool.clone()), campaign.id).await {
             Ok(true) => {
                 tracing::info!(campaign_id = %campaign.id, "runtime_upgrade: the campaign completed");
                 report.completed.push(campaign.id);

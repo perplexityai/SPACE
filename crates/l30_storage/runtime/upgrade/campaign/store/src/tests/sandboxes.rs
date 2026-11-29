@@ -76,7 +76,7 @@ async fn candidates_are_published_sandboxes_of_the_substrate_and_lifecycles_with
 
     // A sandbox the campaign already has is no longer a candidate.
     insert_pending(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         campaign,
         SubjectKind::Sandbox,
         &stopped[..1],

@@ -588,7 +588,7 @@ pub(super) async fn start_campaign(
             ),
         );
     }
-    match store::create_campaign(&state.pool, &campaign).await {
+    match store::create_campaign(&Db::from(state.pool.clone()), &campaign).await {
         Ok(campaign_id) => {
             let phase = campaign.initial_phase();
             audit.campaign_id = Some(campaign_id);
@@ -796,7 +796,9 @@ pub(super) async fn dispatch_campaign_action(
             )
             .await
         }
-        Action::Abort => store::abort_campaign(&state.pool, campaign_id, &change).await,
+        Action::Abort => {
+            store::abort_campaign(&Db::from(state.pool.clone()), campaign_id, &change).await
+        }
     };
     match changed {
         Ok(changed) => {

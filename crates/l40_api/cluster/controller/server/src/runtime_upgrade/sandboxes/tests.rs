@@ -249,7 +249,7 @@ async fn node(pool: &PgPool) -> TestResult<NodeId> {
 /// Record `sandboxes` as pending items of `campaign`, as a scan would.
 async fn record(pool: &PgPool, campaign: CampaignId, sandboxes: &[Uuid]) -> TestResult {
     store::insert_pending(
-        pool,
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
         campaign,
         SubjectKind::Sandbox,
         sandboxes,
