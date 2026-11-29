@@ -109,7 +109,7 @@ async fn fetch_snapshot_rows(
     sandbox_id: PublicSandboxId,
     cursor: Option<(OffsetDateTime, SnapshotId)>,
     limit: u16,
-) -> Result<Vec<SnapshotRow>, sqlx::Error> {
+) -> Result<Vec<SnapshotRow>, pplx_space_postgres_pool::DbError> {
     pplx_space_snapshot_store::public::page(
         pool,
         org_id,
@@ -118,7 +118,6 @@ async fn fetch_snapshot_rows(
         i64::from(limit) + 1,
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 async fn fetch_snapshot_row(
@@ -126,10 +125,8 @@ async fn fetch_snapshot_row(
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
     snapshot_id: SnapshotId,
-) -> Result<Option<SnapshotRow>, sqlx::Error> {
-    pplx_space_snapshot_store::public::get(pool, org_id, sandbox_id.into(), snapshot_id)
-        .await
-        .map_err(sqlx::Error::from)
+) -> Result<Option<SnapshotRow>, pplx_space_postgres_pool::DbError> {
+    pplx_space_snapshot_store::public::get(pool, org_id, sandbox_id.into(), snapshot_id).await
 }
 
 fn public_snapshot_from_row(row: SnapshotRow) -> Result<PublicSnapshot, PublicApiError> {

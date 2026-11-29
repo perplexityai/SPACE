@@ -97,9 +97,15 @@ fn template_build_store_error(
 }
 
 /// [`template_build_store_error`] for the statements whose helper returns a
-/// bare `sqlx::Error`.
-fn template_build_sql_error(what: &'static str, error: &sqlx::Error) -> E2bApiError {
-    if pplx_space_postgres_pool::contention::is_lock_contention(error) {
+/// bare database error. It takes the store's `DbError` from those helpers,
+/// and the `sqlx::Error` [`TemplateBuildJobsStoreError::as_sql`] still lends
+/// it ([`crate::controllers::DbErrorLike`]); both classify and log
+/// identically.
+fn template_build_sql_error(
+    what: &'static str,
+    error: &impl crate::controllers::DbErrorLike,
+) -> E2bApiError {
+    if error.is_lock_contention() {
         tracing::warn!(
             what,
             error = %error,

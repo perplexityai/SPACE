@@ -5,7 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pplx_space_bearer_token::SPACE_INTERNAL_TOKEN_ENV;
-use pplx_space_postgres_pool::contention;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxId;
 use subtle::ConstantTimeEq;
 
@@ -37,12 +37,12 @@ pub async fn advance_sandbox_ecw_credential_epoch(
             Json(serde_json::json!({"error": "Sandbox not found"})),
         )
             .into_response(),
-        Err(error) => db_error(&sqlx::Error::from(error), sandbox_id),
+        Err(error) => db_error(&error, sandbox_id),
     }
 }
 
-fn db_error(error: &sqlx::Error, sandbox_id: SandboxId) -> Response {
-    if contention::is_lock_contention(error) {
+fn db_error(error: &DbError, sandbox_id: SandboxId) -> Response {
+    if error.is_lock_contention() {
         tracing::warn!(%error, %sandbox_id, "ECW credential epoch statement lost a lock race");
         return crate::controllers::ControllerError::lock_contention().into_response();
     }

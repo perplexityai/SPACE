@@ -5611,13 +5611,17 @@ async fn ecw_contention_keeps_its_own_attribution() -> pplx_space_test_env::Test
     // the persisted deadline. They are ordinary reads with no locking clause,
     // which is exactly why they were left on the 500: nothing in the SQL says
     // they can block, and under the role bound they can.
-    let contended = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await;
+    let contended = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+    );
     assert_eq!(
         super::fork::fork_sql_error_for_test("resolve fork replay owner", &contended)
             .status_for_test(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
-    let real = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await;
+    let real = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+    );
     assert_eq!(
         super::fork::fork_sql_error_for_test("resolve fork replay owner", &real).status_for_test(),
         axum::http::StatusCode::INTERNAL_SERVER_ERROR

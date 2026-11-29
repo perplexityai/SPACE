@@ -8,6 +8,7 @@ use axum::{
 };
 use pplx_space_accounts_store::{NewSession, clusters, organizations, sessions, users};
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_postgres_pool::DbError;
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -57,7 +58,13 @@ enum AuthRouteError {
     #[error("Password sign-in is disabled; sign in through the console's identity provider")]
     PasswordLoginDisabled,
     #[error("Internal server error")]
-    Internal(#[source] sqlx::Error),
+    Internal(#[source] DbError),
+    /// The signed-in user's organization row is missing at login.
+    #[error("Internal server error")]
+    MissingOrganization(#[source] MissingRow),
+    /// The `clusters` row is missing.
+    #[error("Internal server error")]
+    MissingCluster(#[source] MissingRow),
     #[error("Internal server error")]
     Password(#[from] bcrypt::BcryptError),
     #[error("Internal server error")]
@@ -75,21 +82,22 @@ enum AuthRouteError {
     Contended,
 }
 
+/// A row these routes read unconditionally is missing: the organization of
+/// the user signing in, or the `clusters` row. It displays as the driver's
+/// missing-row error.
+#[derive(Debug, thiserror::Error)]
+#[error("no rows returned by a query that expected to return at least one row")]
+struct MissingRow;
+
 /// Classify rather than derive `#[from]`: the derive would send every SQLSTATE
 /// to `Internal`, and a lost lock race is not an internal failure.
-impl From<sqlx::Error> for AuthRouteError {
-    fn from(error: sqlx::Error) -> Self {
-        if pplx_space_postgres_pool::contention::is_lock_contention(&error) {
+impl From<DbError> for AuthRouteError {
+    fn from(error: DbError) -> Self {
+        if error.is_lock_contention() {
             tracing::warn!(%error, "session auth statement lost a lock race; retryable");
             return Self::Contended;
         }
         Self::Internal(error)
-    }
-}
-
-impl From<pplx_space_postgres_pool::DbError> for AuthRouteError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
     }
 }
 
@@ -98,9 +106,11 @@ impl AuthRouteError {
         match self {
             Self::InvalidCredentials | Self::MissingBearerToken => StatusCode::UNAUTHORIZED,
             Self::PasswordLoginDisabled => StatusCode::FORBIDDEN,
-            Self::Internal(_) | Self::Password(_) | Self::Verifier(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::Internal(_)
+            | Self::MissingOrganization(_)
+            | Self::MissingCluster(_)
+            | Self::Password(_)
+            | Self::Verifier(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Contended => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -232,7 +242,7 @@ async fn create_session_for_password(
     // Taken before the transaction, so a login waiting for a slot holds no
     // connection or lock; released when the password check ends.
     let slot = crate::auth::password_verification_slot().await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
     // Hold the password read through session insertion so resets revoke every
     // session authenticated with the old password.
     let Some(user) = users::share_lock_user_by_email(&mut *tx, &request.email).await? else {
@@ -252,7 +262,7 @@ async fn create_session_for_password(
 
     let org = organizations::get_organization(&mut *tx, user.org_id)
         .await?
-        .ok_or(sqlx::Error::RowNotFound)?;
+        .ok_or(AuthRouteError::MissingOrganization(MissingRow))?;
 
     let (token, token_hash) = generate_session_token();
     sessions::create_session(
@@ -265,7 +275,7 @@ async fn create_session_for_password(
         },
     )
     .await?;
-    tx.commit().await?;
+    tx.commit().await.map_err(DbError::from)?;
 
     Ok(LoginResponse { token, user, org })
 }
@@ -277,9 +287,9 @@ async fn delete_session(pool: &PgPool, raw_token: &str) -> Result<(), AuthRouteE
 }
 
 async fn fetch_cluster(pool: &PgPool) -> Result<Cluster, AuthRouteError> {
-    Ok(clusters::get_cluster(pool)
+    clusters::get_cluster(pool)
         .await?
-        .ok_or(sqlx::Error::RowNotFound)?)
+        .ok_or(AuthRouteError::MissingCluster(MissingRow))
 }
 
 #[cfg(test)]

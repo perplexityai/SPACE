@@ -102,23 +102,20 @@ async fn fetch_template_rows(
     org_id: OrgId,
     cursor: Option<&str>,
     limit: u16,
-) -> Result<Vec<TemplateRow>, sqlx::Error> {
+) -> Result<Vec<TemplateRow>, pplx_space_postgres_pool::DbError> {
     pplx_space_template_store::templates::list_visible(pool, org_id, cursor, i64::from(limit) + 1)
         .await
-        .map_err(sqlx::Error::from)
 }
 
 async fn fetch_template_variants(
     pool: &PgPool,
     template_names: &[String],
-) -> Result<Vec<TemplateVariantRow>, sqlx::Error> {
+) -> Result<Vec<TemplateVariantRow>, pplx_space_postgres_pool::DbError> {
     if template_names.is_empty() {
         return Ok(Vec::new());
     }
 
-    pplx_space_node_template_inventory_store::template_variants(pool, template_names)
-        .await
-        .map_err(sqlx::Error::from)
+    pplx_space_node_template_inventory_store::template_variants(pool, template_names).await
 }
 
 fn public_templates(
