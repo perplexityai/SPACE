@@ -15,6 +15,7 @@ use super::*;
 use pplx_space_content_digest::Digest;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
+use pplx_space_template_release_store::registration::RegisteredRelease;
 
 const TEMPLATE: &str = "code-runtime";
 const HASH: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -701,7 +702,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
     let mut tx = pplx_space_postgres_pool::Db::from(pool.clone())
         .begin()
         .await?;
-    let row: crate::metadata::TemplateReleaseRow = sqlx::query_as(sql!(
+    let row: RegisteredRelease = sqlx::query_as(sql!(
         "SELECT id, template_name, type, hash, org_id, created_at,
                 execution_metadata->>'environment' AS environment
          FROM template_releases WHERE id = $1"
@@ -711,7 +712,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
     .await?;
     let accepted = crate::release_registration::accept_existing_release(
         &mut tx,
-        row,
+        row.into(),
         "fc",
         None,
         Some(&execution),
