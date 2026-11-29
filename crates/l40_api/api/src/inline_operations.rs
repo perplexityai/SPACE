@@ -491,9 +491,7 @@ impl InlineStart {
     pub async fn committed(&mut self) -> Result<(), PublicOperationStoreError> {
         (&mut self.committed)
             .await
-            .unwrap_or(Err(PublicOperationStoreError::Sql(
-                sqlx::Error::WorkerCrashed,
-            )))
+            .unwrap_or(Err(PublicOperationStoreError::InlineCommitUnanswered))
     }
 
     pub fn operation_id(&self) -> OperationId {

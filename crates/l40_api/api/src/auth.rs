@@ -7,6 +7,7 @@ use sqlx::types::time::OffsetDateTime;
 
 use crate::models::{ApiKey, ConsoleSignIn, Organization, User};
 use pplx_space_accounts_store::{api_keys, organizations, users};
+use pplx_space_postgres_pool::DbError;
 
 pub struct ApiKeyAuthContext {
     pub api_key: ApiKey,
@@ -106,10 +107,40 @@ pub fn hash_token(raw_token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// A user lookup failed: the database failed, or the user's organization row
+/// is missing.
+#[derive(Debug, thiserror::Error)]
+pub enum AuthLookupError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// Displays as the driver's missing-row error it replaced, so the log
+    /// lines that print it are unchanged.
+    #[error("no rows returned by a query that expected to return at least one row")]
+    MissingOrganization,
+}
+
+/// Classified as the database error it wraps; a missing organization is
+/// never contention.
+impl crate::controllers::DbErrorLike for AuthLookupError {
+    fn is_lock_contention(&self) -> bool {
+        match self {
+            Self::Db(error) => crate::controllers::DbErrorLike::is_lock_contention(error),
+            Self::MissingOrganization => false,
+        }
+    }
+
+    fn is_lock_not_available(&self) -> bool {
+        match self {
+            Self::Db(error) => crate::controllers::DbErrorLike::is_lock_not_available(error),
+            Self::MissingOrganization => false,
+        }
+    }
+}
+
 pub async fn get_session_user(
     pool: &PgPool,
     raw_token: &str,
-) -> Result<Option<(User, Organization)>, sqlx::Error> {
+) -> Result<Option<(User, Organization)>, AuthLookupError> {
     let token_hash = hash_token(raw_token);
 
     let row = users::user_by_session_token_hash(pool, &token_hash).await?;
@@ -123,7 +154,7 @@ pub async fn get_session_user(
 
     let org = organizations::get_organization(pool, user.org_id)
         .await?
-        .ok_or(sqlx::Error::RowNotFound)?;
+        .ok_or(AuthLookupError::MissingOrganization)?;
 
     Ok(Some((user, org)))
 }
@@ -138,7 +169,7 @@ pub async fn get_session_user(
 pub async fn get_external_console_user(
     pool: &PgPool,
     email: &str,
-) -> Result<Option<(User, Organization)>, sqlx::Error> {
+) -> Result<Option<(User, Organization)>, AuthLookupError> {
     let row = users::user_by_email(pool, email).await?;
 
     let Some(user) = row else {
@@ -150,7 +181,7 @@ pub async fn get_external_console_user(
 
     let org = organizations::get_organization(pool, user.org_id)
         .await?
-        .ok_or(sqlx::Error::RowNotFound)?;
+        .ok_or(AuthLookupError::MissingOrganization)?;
 
     Ok(Some((user, org)))
 }
@@ -175,7 +206,7 @@ pub async fn get_api_key_org(
     pool: &PgPool,
     raw_api_key: &str,
     surface: ApiSurface,
-) -> Result<Option<ApiKeyAuthContext>, sqlx::Error> {
+) -> Result<Option<ApiKeyAuthContext>, DbError> {
     let key_hash = hash_token(raw_api_key);
 
     let Some(auth) = api_keys::api_key_auth_by_hash(pool, &key_hash, surface).await? else {

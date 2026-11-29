@@ -155,7 +155,10 @@ impl AppState {
     pub(crate) async fn session_user(
         &self,
         raw_token: &str,
-    ) -> Result<Option<(crate::models::User, crate::models::Organization)>, sqlx::Error> {
+    ) -> Result<
+        Option<(crate::models::User, crate::models::Organization)>,
+        crate::auth::AuthLookupError,
+    > {
         let Some((user, organization)) =
             crate::auth::get_session_user(&self.pool, raw_token).await?
         else {

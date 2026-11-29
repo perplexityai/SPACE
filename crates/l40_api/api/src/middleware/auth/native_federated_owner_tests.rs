@@ -242,10 +242,10 @@ async fn identity_failures_preserve_retry_responses() -> TestResult {
     let stages: [WrapError; 6] = [
         ResolvePrincipalError::Lookup,
         ResolvePrincipalError::Reload,
-        |error| MaterializeOwnerError::Begin(error).into(),
-        |error| MaterializeOwnerError::Organization(error).into(),
-        |error| MaterializeOwnerError::User(error).into(),
-        |error| MaterializeOwnerError::Commit(error).into(),
+        |error| MaterializeOwnerError::Begin(error.into()).into(),
+        |error| MaterializeOwnerError::Organization(error.into()).into(),
+        |error| MaterializeOwnerError::User(error.into()).into(),
+        |error| MaterializeOwnerError::Commit(error.into()).into(),
     ];
     for wrap in stages {
         for (code, contention) in [

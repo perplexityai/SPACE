@@ -194,8 +194,10 @@ pub(in crate::routes) fn contention_disposition(
 /// Every admin surface that opens or replays a public operation reaches its
 /// database error through this enum, so the "which variants can carry a
 /// SQLSTATE" judgment lives here rather than being re-made in each module that
-/// touches the store. The non-`Sql` variants are decode failures on rows this
-/// service wrote; no retry re-reads them into something valid.
+/// touches the store. The non-`Sql` variants carry no SQLSTATE: decode
+/// failures on rows this service wrote, which no retry re-reads into
+/// something valid, and `InlineCommitUnanswered`, which only an inline
+/// execution's commit wait returns.
 ///
 /// [`PublicOperationStore`]: crate::public_operations::PublicOperationStore
 pub(in crate::routes) fn store_contention_disposition(
@@ -213,7 +215,8 @@ pub(in crate::routes) fn store_contention_disposition(
         | StoreError::InvalidStoredResult(_)
         | StoreError::InvalidStoredForkResult
         | StoreError::InvalidStoredForkPayload(_)
-        | StoreError::InvalidStoredFingerprint(_) => None,
+        | StoreError::InvalidStoredFingerprint(_)
+        | StoreError::InlineCommitUnanswered => None,
     }
 }
 

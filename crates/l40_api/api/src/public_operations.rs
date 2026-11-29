@@ -126,6 +126,11 @@ pub enum PublicOperationStoreError {
     InvalidStoredForkPayload(#[source] crate::fork_operations::ForkPayloadDecodeError),
     #[error("stored idempotency fingerprint is invalid: {0}")]
     InvalidStoredFingerprint(String),
+    /// An inline execution's task ended before its claim's commit answered.
+    /// Displays as the driver's crashed-worker error it replaced, wrapped as
+    /// [`Self::Sql`] displayed it.
+    #[error("database error: attempted to communicate with a crashed background worker")]
+    InlineCommitUnanswered,
     #[error("database error: {0}")]
     Sql(#[from] sqlx::Error),
 }

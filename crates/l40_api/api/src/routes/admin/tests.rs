@@ -444,6 +444,31 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
         "a unique violation in the gate is a real failure"
     );
 
+    // The gate classifies `session_user`'s `AuthLookupError` as it comes, so
+    // a lock wait it wraps is still the retryable 503, and a missing
+    // organization, which no retry creates, is a real failure.
+    let wrapped_lock_wait = crate::auth::AuthLookupError::Db(
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "55P03").await),
+    );
+    let response = super::read_contention_response(&wrapped_lock_wait)
+        .expect("a lock timeout in the session lookup is contention");
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a lock wait in the session lookup is retryable, not internal"
+    );
+    assert!(
+        response
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER),
+        "the session lookup's 503 tells the caller when to come back"
+    );
+    assert!(
+        super::read_contention_response(&crate::auth::AuthLookupError::MissingOrganization)
+            .is_none(),
+        "a user without an organization is a real failure"
+    );
+
     // Closed for the reason on the disposition table above: each
     // `raise_sqlstate` fails a statement on the connection it borrows, and
     // nextest reports the pool's outstanding ones at drop as a leak.

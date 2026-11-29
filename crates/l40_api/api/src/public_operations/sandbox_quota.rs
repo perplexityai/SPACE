@@ -64,7 +64,7 @@ use std::time::Duration;
 
 use crate::metrics::operations as metrics;
 use pplx_space_accounts::{OrgId, UserId};
-use pplx_space_postgres_pool::{TxSettings as _, contention};
+use pplx_space_postgres_pool::{DbError, DbErrorKind, TxSettings as _};
 use pplx_space_public_operation_store::quota::{self, SandboxesHeld};
 use sqlx::{Postgres, Transaction};
 
@@ -276,8 +276,7 @@ impl PublicOperationAdmission {
             match lock_tx(&mut self.tx, id, seed, mode).await {
                 Ok(()) => {}
                 Err(error)
-                    if contention::is_lock_contention(&error)
-                        || contention::is_query_canceled(&error) =>
+                    if error.is_lock_contention() || error.kind() == DbErrorKind::QueryCanceled =>
                 {
                     tracing::warn!(
                         error = %error,
@@ -325,14 +324,10 @@ async fn lock_tx(
     id: uuid::Uuid,
     seed: i64,
     mode: LockMode,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     match mode {
-        LockMode::Shared => quota::lock_quota_shared(&mut **tx, id, seed)
-            .await
-            .map_err(sqlx::Error::from),
-        LockMode::Exclusive => quota::lock_quota_exclusive(&mut **tx, id, seed)
-            .await
-            .map_err(sqlx::Error::from),
+        LockMode::Shared => quota::lock_quota_shared(&mut **tx, id, seed).await,
+        LockMode::Exclusive => quota::lock_quota_exclusive(&mut **tx, id, seed).await,
     }
 }
 
