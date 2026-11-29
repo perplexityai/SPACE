@@ -1253,7 +1253,6 @@ impl DirectSubstrate {
             .await?;
         let persisted = route_identities::accept_receipt(&mut *transaction, &identity)
             .await
-            .map_err(sqlx::Error::from)
             .db_context("failed to persist direct route identity")?;
         if !persisted {
             return Err(SubstrateError::Failed {
@@ -1269,7 +1268,6 @@ impl DirectSubstrate {
             identity.execution_generation(),
         )
         .await
-        .map_err(sqlx::Error::from)
         .db_context("failed to retain direct route provenance")?;
         transaction
             .commit()
@@ -1387,7 +1385,6 @@ impl DirectSubstrate {
     ) -> Result<Option<SandboxRouteIdentity>, SubstrateError> {
         let row = route_identities::get(&self.pool, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
             .db_context_with(|| {
                 format!("failed to load current Direct route identity for sandbox {sandbox_id}")
             })?;
@@ -1606,7 +1603,6 @@ impl DirectSubstrate {
                 execution_generation,
             )
             .await
-            .map_err(sqlx::Error::from)
             .db_context_with(|| {
                 format!("failed to recover direct route provenance for sandbox {sandbox_id}")
             })?;
@@ -1798,7 +1794,6 @@ impl DirectSubstrate {
     ) -> Result<bool, SubstrateError> {
         route_provenance::retain_route_identity_generations(&mut **transaction, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
             .db_context_with(|| {
                 format!("failed to retain active direct route provenance for sandbox {sandbox_id}")
             })
@@ -1817,7 +1812,6 @@ impl DirectSubstrate {
             .await?;
         route_identities::delete(&mut *transaction, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
             .db_context("failed to clear direct route identity")?;
         transaction
             .commit()
@@ -2085,12 +2079,7 @@ impl DirectSubstrate {
             },
         )
         .await
-        .map_err(|err| {
-            db_contention_error(
-                "failed to select direct pool candidates",
-                &sqlx::Error::from(err),
-            )
-        })?
+        .map_err(|err| db_contention_error("failed to select direct pool candidates", &err))?
         .into_iter()
         .map(DirectPoolCandidate::from)
         .collect();
@@ -4648,10 +4637,7 @@ impl SubstrateAdapter for DirectSubstrate {
         let node = direct_endpoints::live_builder(&self.pool, node_id, SubstrateKind::Space)
             .await
             .map_err(|error| {
-                db_contention_error(
-                    &format!("failed to load builder node {node_id}"),
-                    &sqlx::Error::from(error),
-                )
+                db_contention_error(&format!("failed to load builder node {node_id}"), &error)
             })?
             .ok_or_else(|| {
                 ControllerError::service_unavailable(format!(

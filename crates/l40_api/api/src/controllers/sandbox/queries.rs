@@ -383,9 +383,7 @@ pub(crate) async fn org_byok_enabled(
 ) -> Result<bool, ControllerError> {
     let enabled = pplx_space_accounts_store::organizations::organization_byok_enabled(pool, org_id)
         .await
-        .map_err(|err| {
-            db_contention_error("failed to read org BYOK flag", &sqlx::Error::from(err))
-        })?;
+        .map_err(|err| db_contention_error("failed to read org BYOK flag", &err))?;
     Ok(enabled.unwrap_or(false))
 }
 
@@ -711,7 +709,6 @@ async fn original_pool_assignment(
         pplx_space_execution_catalog::catalog::initial_environment_reference(),
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(|err| db_contention_error("failed to read the release's original", &err))?;
     match original {
         Some(original) => enabled_pool_assignment(pool, original).await,
@@ -849,10 +846,9 @@ fn federated_service_grant_store_error(
                 "grant renewal is older than the stored, already-expired grant; re-mint and retry",
             )
         }
-        crate::federated_identity::FederatedGrantStoreError::Upsert(err) => db_contention_error(
-            "failed to upsert sandbox federated service grant",
-            &sqlx::Error::from(err),
-        ),
+        crate::federated_identity::FederatedGrantStoreError::Upsert(err) => {
+            db_contention_error("failed to upsert sandbox federated service grant", &err)
+        }
     }
 }
 
@@ -2824,7 +2820,7 @@ impl SandboxController {
                         .map_err(|error| {
                             db_contention_error(
                                 "failed to reload pooled lifecycle policy",
-                                &error.into(),
+                                &sqlx::Error::from(error),
                             )
                         })?
                         .ok_or_else(|| ControllerError::not_found("sandbox"))?;
@@ -3140,7 +3136,9 @@ async fn insert_pooled_sandbox(
     // Classified like its five siblings in this transaction. The
     // post-side-effect hazard is handled once by the caller, which applies
     // `demoted_after_side_effect` — see `try_create_from_pool`.
-    .map_err(|err| db_contention_error("failed to insert pooled sandbox", &err.into()))?;
+    .map_err(|err| {
+        db_contention_error("failed to insert pooled sandbox", &sqlx::Error::from(err))
+    })?;
 
     Ok(claim.sandbox_id)
 }

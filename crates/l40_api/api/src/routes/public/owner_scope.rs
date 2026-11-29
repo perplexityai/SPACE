@@ -119,7 +119,6 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
             org_id,
         )
         .await
-        .map_err(sqlx::Error::from)
         .map_err(database_error)?
     {
         return Err(PublicApiError::forbidden(

@@ -263,12 +263,7 @@ pub(crate) async fn gate_template_access(
         desired_state,
     }) = pplx_space_template_store::templates::access(pool, template_name)
         .await
-        .map_err(|err| {
-            db_contention_error(
-                "failed to load template for authorization",
-                &sqlx::Error::from(err),
-            )
-        })?
+        .map_err(|err| db_contention_error("failed to load template for authorization", &err))?
     else {
         return Ok(TemplateAccess::Absent);
     };
@@ -410,7 +405,6 @@ async fn resolve_original_release(
             caller_org,
         )
         .await
-        .map_err(sqlx::Error::from)
         .map_err(|err| db_contention_error("failed to resolve template release by hash", &err))?;
 
         return match resolved {
@@ -475,7 +469,6 @@ async fn classify_release_miss(
         caller_org,
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(|err| db_contention_error("failed to check template releases", &err))?;
     Ok(not_found.with_template_release_miss(if has_release {
         TemplateReleaseMiss::NoMatchingRelease
@@ -499,7 +492,6 @@ pub(crate) async fn resolve_template_release_by_tag(
         caller_org,
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(|err| db_contention_error("failed to resolve template release by tag", &err))
 }
 
@@ -512,12 +504,7 @@ async fn load_create_template_defaults(
     let (network_policy, network_policy_generation) =
         pplx_space_template_store::templates::present_network_policy(pool, template_name)
             .await
-            .map_err(|err| {
-                db_contention_error(
-                    "failed to load template network policy",
-                    &sqlx::Error::from(err),
-                )
-            })?
+            .map_err(|err| db_contention_error("failed to load template network policy", &err))?
             .map(|row| (row.network_policy_json, row.network_policy_generation))
             .unwrap_or_else(|| (NetworkPolicyV1::deny_all(), 0));
 
@@ -529,12 +516,7 @@ async fn load_create_template_defaults(
             runtime,
         )
         .await
-        .map_err(|err| {
-            db_contention_error(
-                "failed to load template auto lifecycle",
-                &sqlx::Error::from(err),
-            )
-        })?;
+        .map_err(|err| db_contention_error("failed to load template auto lifecycle", &err))?;
 
     Ok(CreateTemplateDefaults {
         network_policy,
@@ -890,12 +872,7 @@ async fn load_tcp_sandbox_port_exposure(
     pplx_space_sandbox_store::port_exposures::get_tcp(pool, sandbox_id, port as i32)
         .await
         .map(|exposure| exposure.map(SandboxPortExposure::from))
-        .map_err(|err| {
-            db_contention_error(
-                "failed to load sandbox port exposure",
-                &sqlx::Error::from(err),
-            )
-        })
+        .map_err(|err| db_contention_error("failed to load sandbox port exposure", &err))
 }
 
 async fn mark_sandbox_port_exposure_applied(
@@ -913,12 +890,7 @@ async fn mark_sandbox_port_exposure_applied(
         observation.as_bridge_observation(),
     )
     .await
-    .map_err(|err| {
-        db_contention_error(
-            "failed to mark sandbox port exposure applied",
-            &sqlx::Error::from(err),
-        )
-    })?
+    .map_err(|err| db_contention_error("failed to mark sandbox port exposure applied", &err))?
     .map(SandboxPortExposure::from)
     .ok_or_else(|| ControllerError::conflict("sandbox port exposure is no longer open"))
 }

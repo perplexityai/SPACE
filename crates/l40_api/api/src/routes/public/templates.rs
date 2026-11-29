@@ -59,7 +59,6 @@ pub async fn get_template(
     let Some(row) =
         pplx_space_template_store::templates::get_visible(&state.pool, org.id, &template_name)
             .await
-            .map_err(sqlx::Error::from)
             .map_err(database_error)?
     else {
         return Err(PublicApiError::not_found("template not found"));

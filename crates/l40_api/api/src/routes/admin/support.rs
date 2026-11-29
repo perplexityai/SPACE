@@ -7,7 +7,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
-use pplx_space_postgres_pool::contention;
 use time::OffsetDateTime;
 
 use crate::models::User;
@@ -165,14 +164,17 @@ impl ContentionScope {
 /// including a plain read on a `GET` handler that blocked behind DDL or behind
 /// the drained-node terminator's cascade, so it never carries the 409's
 /// meaning.
+///
+/// `err` is the driver's `sqlx::Error` or a converted store's `DbError`
+/// ([`crate::controllers::DbErrorLike`]); the two classify and log identically.
 pub(in crate::routes) fn contention_disposition(
     scope: ContentionScope,
-    err: &sqlx::Error,
+    err: &impl crate::controllers::DbErrorLike,
 ) -> Option<(StatusCode, &'static str)> {
-    if !contention::is_lock_contention(err) {
+    if !err.is_lock_contention() {
         return None;
     }
-    if scope.races_a_caller_write() && !contention::is_lock_not_available(err) {
+    if scope.races_a_caller_write() && !err.is_lock_not_available() {
         tracing::warn!(error = %err, "admin query aborted by serialization/deadlock; retryable");
         return Some((
             StatusCode::CONFLICT,

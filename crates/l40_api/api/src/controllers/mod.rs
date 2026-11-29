@@ -469,6 +469,52 @@ pub(crate) fn internal_error(message: &'static str, error: impl fmt::Display) ->
     ControllerError::internal(format!("{message}: {error}"))
 }
 
+/// A database error the crate's shared classification helpers accept:
+/// [`db_contention_error`], [`substrate::substrate_db_error`] and
+/// [`substrate::DbContext`], `routes::public::error`'s `lock_contention_error`
+/// and `database_error`, and `routes::admin::support`'s
+/// `contention_disposition`.
+///
+/// Transitional, for the store conversions: callers holding postgres-pool's
+/// [`DbError`] pass it as is, and callers still holding the driver's
+/// `sqlx::Error` keep passing that. The two impls answer every question
+/// identically for the same failure, and `DbError` displays as the driver's
+/// error does, so which one a caller holds changes no status, message or log
+/// line. The `sqlx::Error` impl is removed in this crate's final conversion
+/// slice, once no caller holds a driver error; the helpers then take
+/// [`DbError`] alone.
+///
+/// [`DbError`]: pplx_space_postgres_pool::DbError
+pub(crate) trait DbErrorLike: fmt::Display {
+    /// `40001`, `40P01` or `55P03`: the statement lost a race and can succeed
+    /// on retry.
+    fn is_lock_contention(&self) -> bool;
+
+    /// `55P03`: a lock wait exceeded `lock_timeout`, or a `NOWAIT` acquisition
+    /// found the lock held.
+    fn is_lock_not_available(&self) -> bool;
+}
+
+impl DbErrorLike for sqlx::Error {
+    fn is_lock_contention(&self) -> bool {
+        pplx_space_postgres_pool::contention::is_lock_contention(self)
+    }
+
+    fn is_lock_not_available(&self) -> bool {
+        pplx_space_postgres_pool::contention::is_lock_not_available(self)
+    }
+}
+
+impl DbErrorLike for pplx_space_postgres_pool::DbError {
+    fn is_lock_contention(&self) -> bool {
+        pplx_space_postgres_pool::DbError::is_lock_contention(self)
+    }
+
+    fn is_lock_not_available(&self) -> bool {
+        self.kind() == pplx_space_postgres_pool::DbErrorKind::LockNotAvailable
+    }
+}
+
 /// [`internal_error`]'s contention-aware sibling, for statements that acquire a
 /// lock.
 ///
@@ -559,7 +605,7 @@ pub(crate) fn internal_error(message: &'static str, error: impl fmt::Display) ->
 /// wait is an expected outcome of enabling the bound, not something to page on.
 /// The client-facing message deliberately carries no database detail — the log
 /// has it.
-pub(crate) fn db_contention_error(message: &str, error: &sqlx::Error) -> ControllerError {
+pub(crate) fn db_contention_error(message: &str, error: &impl DbErrorLike) -> ControllerError {
     // SQLSTATEs only — deliberately *not* `Io`/`PoolTimedOut`, even though the
     // sibling predicates in `direct.rs` and `lifecycle.rs` accept them. Those
     // two gate bounded in-process retry loops, where a transport failure is
@@ -570,7 +616,7 @@ pub(crate) fn db_contention_error(message: &str, error: &sqlx::Error) -> Control
     // unjittered one-second tick, re-arriving as a synchronised wave against a
     // pool that is still exhausted. That is the failure this bound exists to
     // prevent, made self-amplifying. A pool timeout stays a 500.
-    if pplx_space_postgres_pool::contention::is_lock_contention(error) {
+    if error.is_lock_contention() {
         tracing::warn!(%error, message, "database statement lost a lock race; retryable");
         return ControllerError::lock_contention();
     }
@@ -604,7 +650,6 @@ pub(crate) async fn resolved_create_release(
         pplx_space_execution_catalog::catalog::initial_environment_reference(),
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(|err| db_contention_error("failed to resolve the release a create runs", &err))?;
     Ok(resolved.map(|(release, _)| release))
 }

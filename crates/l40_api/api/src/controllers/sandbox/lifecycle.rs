@@ -176,19 +176,11 @@ async fn begin_delete_against_active_fork(
     })?;
     lock_fork_source_lifecycle(&mut *guard, sandbox_id)
         .await
-        .map_err(|error| {
-            db_contention_error(
-                "failed to lock sandbox delete lifecycle",
-                &sqlx::Error::from(error),
-            )
-        })?;
+        .map_err(|error| db_contention_error("failed to lock sandbox delete lifecycle", &error))?;
     let active_fork = active_fork_source_operation_exists(&mut *guard, sandbox_id)
         .await
         .map_err(|error| {
-            db_contention_error(
-                "fork precheck failed before sandbox DELETE",
-                &sqlx::Error::from(error),
-            )
+            db_contention_error("fork precheck failed before sandbox DELETE", &error)
         })?;
     if active_fork {
         return Err(fork_in_progress_conflict());
@@ -198,7 +190,7 @@ async fn begin_delete_against_active_fork(
         .map_err(|error| {
             db_contention_error(
                 "failed to read sandbox lifecycle before delete",
-                &sqlx::Error::from(error),
+                &error,
             )
         })?
         .map(|lifecycle| {
@@ -212,12 +204,7 @@ async fn begin_delete_against_active_fork(
         .transpose()?;
     mark_deleting(&mut *guard, sandbox_id)
         .await
-        .map_err(|error| {
-            db_contention_error(
-                "failed to persist sandbox delete intent",
-                &sqlx::Error::from(error),
-            )
-        })?;
+        .map_err(|error| db_contention_error("failed to persist sandbox delete intent", &error))?;
     guard
         .commit()
         .await
@@ -240,10 +227,7 @@ async fn restore_lifecycle_after_failed_delete(
         // so the caller is at least told to retry; the residual is that a failed
         // restore still leaves the row pinned until that retry lands.
         .map_err(|error| {
-            db_contention_error(
-                "failed to restore sandbox after deferred deletion",
-                &sqlx::Error::from(error),
-            )
+            db_contention_error("failed to restore sandbox after deferred deletion", &error)
         })?;
     if restored {
         Ok(())
@@ -274,7 +258,7 @@ async fn restore_lifecycle_after_failed_finalize_delete(
         .map_err(|error| {
             db_contention_error(
                 "failed to restore sandbox after deletion finalization",
-                &sqlx::Error::from(error),
+                &error,
             )
         })?;
     if restored {
@@ -895,7 +879,9 @@ impl SandboxController {
             .execution_generation;
         let policy = pplx_space_sandbox_store::auto_lifecycle_policy(pool, id)
             .await
-            .map_err(|error| db_contention_error("failed to reload resume policy", &error.into()))?
+            .map_err(|error| {
+                db_contention_error("failed to reload resume policy", &sqlx::Error::from(error))
+            })?
             .ok_or_else(|| ControllerError::not_found("sandbox"))?;
         Ok(ResumeRequest {
             sandbox_id: id.to_string(),
@@ -1725,9 +1711,8 @@ impl SandboxController {
         // self-healing (retry the DELETE once the upload finalizes).
         let phase_started = std::time::Instant::now();
         tracing::info!(sandbox_id = %id, phase = "snapshot_precheck", result = "started", "sandbox delete phase started");
-        let snapshot_precheck = pplx_space_snapshot_store::upload::in_flight_idle_for(pool, id)
-            .await
-            .map_err(sqlx::Error::from);
+        let snapshot_precheck =
+            pplx_space_snapshot_store::upload::in_flight_idle_for(pool, id).await;
         tracing::info!(
             sandbox_id = %id,
             phase = "snapshot_precheck",
