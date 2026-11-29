@@ -100,6 +100,14 @@ async fn fixture(pool: &PgPool) -> TestResult<[NodeId; 3]> {
     ))
     .execute(pool)
     .await?;
+    // Without statistics the planner takes these tables for empty and plans
+    // the legacy oracle as nested loops over every sandbox and snapshot, many
+    // times slower. The tests compare rows, which do not depend on the plan.
+    sqlx::query(sql!(
+        "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+    ))
+    .execute(pool)
+    .await?;
     Ok(nodes)
 }
 
@@ -248,7 +256,14 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
     let nodes = fixture(pool).await?;
     let [node, _, _] = nodes;
     // Keep a sizable unrelated catalog to make an accidental global hash build
-    // observable in actual rows, without a wall-clock assertion in CI.
+    // observable in actual rows, without a wall-clock assertion in CI. Its
+    // inserts skip their foreign-key checks, most of their cost: each row
+    // references a row that exists, and none of the three tables has an insert
+    // trigger that `replica` would also skip.
+    let mut bulk = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL session_replication_role = replica"))
+        .execute(&mut *bulk)
+        .await?;
     sqlx::query(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by, network_policy_generation)
          SELECT space_uuid_v7(), '00000000-0000-0000-0000-000000000010',
@@ -256,7 +271,7 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
          FROM generate_series(1, $1)"
     ))
     .bind(UNRELATED_ROWS)
-    .execute(pool)
+    .execute(&mut *bulk)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO snapshots (id, sandbox_id, source_node_id, type, state, timestamp)
@@ -264,15 +279,16 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
          FROM sandboxes WHERE lifecycle = 'failed'"
     ))
     .bind(node)
-    .execute(pool)
+    .execute(&mut *bulk)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
          SELECT sn.id, 's3://test-occupancy/unrelated'
          FROM snapshots sn WHERE NOT EXISTS (SELECT 1 FROM occupancy_cases c WHERE c.id=sn.sandbox_id)"
     ))
-    .execute(pool)
+    .execute(&mut *bulk)
     .await?;
+    bulk.commit().await?;
     sqlx::query(sql!(
         "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
     ))

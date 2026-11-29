@@ -39,7 +39,11 @@ const CLAIM_STALE_AFTER_SECS: i64 = 60;
 
 /// The small orgs filling the fleet, each with this many operations running
 /// under a live admission claim and this much retained history.
-const SMALL_ORGS: i32 = 300;
+///
+/// Both plan modes choose the same plans here as with this and
+/// [`ORG_HISTORY`] ten times larger, node for node, with and without
+/// `idx_public_operations_org_state`. A smaller fixture has to keep them.
+const SMALL_ORGS: i32 = 30;
 const SMALL_ORG_RUNNING: i32 = 40;
 const SMALL_ORG_HISTORY: i32 = 20;
 
@@ -51,7 +55,7 @@ const ORG_STALE_CLAIMS: i32 = 50;
 const ORG_DISPATCHER_CLAIMS: i32 = 50;
 const ORG_TEARDOWNS: i32 = 25;
 const ORG_QUEUED: i32 = 100;
-const ORG_HISTORY: i32 = 30_000;
+const ORG_HISTORY: i32 = 3_000;
 
 struct Fixture {
     org_id: OrgId,
@@ -130,6 +134,11 @@ async fn explain_count(
 
 /// A fleet of [`SMALL_ORGS`] small orgs and the counted org, analyzed so both
 /// plan modes see its statistics.
+///
+/// The operation inserts run with `session_replication_role = replica`, which
+/// turns off their foreign-key checks, most of the seed's cost. Every org and
+/// user they reference is inserted first, and the table has no insert trigger
+/// that the setting would also skip.
 async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     let org_id = OrgId::new();
     let user_id = UserId::new();
@@ -154,6 +163,10 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     .bind(user_id)
     .execute(pool)
     .await?;
+    let mut bulk = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL session_replication_role = replica"))
+        .execute(&mut *bulk)
+        .await?;
     // Small orgs: operations running under live admission claims, and short
     // histories.
     sqlx::query(sql!(
@@ -171,7 +184,7 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     .bind(SMALL_ORG_RUNNING)
     .bind(SMALL_ORG_HISTORY)
     .bind(ADMISSION_CLAIM_TOKEN_PREFIX)
-    .execute(pool)
+    .execute(&mut *bulk)
     .await?;
     // The counted org, one row per (kind, state, token, claim time) group.
     sqlx::query(sql!(
@@ -201,8 +214,9 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     .bind(ORG_TEARDOWNS)
     .bind(ORG_QUEUED)
     .bind(ORG_HISTORY)
-    .execute(pool)
+    .execute(&mut *bulk)
     .await?;
+    bulk.commit().await?;
     sqlx::query(sql!("ANALYZE public_operations"))
         .execute(pool)
         .await?;
