@@ -850,9 +850,7 @@ async fn fetch_admin_sandbox(
     pool: &sqlx::PgPool,
     target: AdminSandboxTarget,
 ) -> Result<Option<Sandbox>, DbError> {
-    crate::controllers::sandbox::fetch_sandbox(pool, target.domain_id)
-        .await
-        .map_err(DbError::from)
+    crate::controllers::sandbox::fetch_sandbox(pool, target.domain_id).await
 }
 
 async fn fetch_admin_sandbox_response(

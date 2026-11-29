@@ -579,10 +579,8 @@ pub fn sandbox_to_response(sandbox: &Sandbox, live: Option<&SandboxInfo>) -> San
 pub async fn fetch_sandbox(
     executor: impl pplx_space_postgres_pool::Executor<'_>,
     id: SandboxId,
-) -> Result<Option<Sandbox>, sqlx::Error> {
-    sandbox_store::direct::sandbox_listing::by_id(executor, id)
-        .await
-        .map_err(sqlx::Error::from)
+) -> Result<Option<Sandbox>, DbError> {
+    sandbox_store::direct::sandbox_listing::by_id(executor, id).await
 }
 
 /// Marks a pooled sandbox as started/on-node after its wake completes and
@@ -616,10 +614,9 @@ pub async fn update_and_fetch_post_wake_sandbox(
              in flight",
         )
     };
-    let mut tx = pool.begin().await.map_err(failed)?;
+    let mut tx = pool.begin().await.map_err(DbError::from).map_err(failed)?;
     if !sandbox_store::action_stamp::stamp_pooled_post_wake(&mut *tx, id, active_node_id)
         .await
-        .map_err(sqlx::Error::from)
         .map_err(failed)?
     {
         return Err(lost_cas());
@@ -628,6 +625,6 @@ pub async fn update_and_fetch_post_wake_sandbox(
         .await
         .map_err(failed)?
         .ok_or_else(lost_cas)?;
-    tx.commit().await.map_err(failed)?;
+    tx.commit().await.map_err(DbError::from).map_err(failed)?;
     Ok(sandbox)
 }

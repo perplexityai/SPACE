@@ -367,10 +367,13 @@ impl SandboxController {
             )
             .await
             .map_err(|err| {
-                // `SandboxStoreError` wraps one transparent `DbError`, which
-                // `sqlx::Error::from` turns back into the driver's error, so
-                // the classification survives the store boundary.
-                db_contention_error("failed to update sandbox metadata", &sqlx::Error::from(err))
+                // `SandboxStoreError` wraps one transparent `DbError`, and
+                // classifying that keeps the classification across the store
+                // boundary.
+                db_contention_error(
+                    "failed to update sandbox metadata",
+                    &sandbox_store_db_error(err),
+                )
             })?;
         }
 
@@ -408,7 +411,7 @@ impl SandboxController {
                 .map_err(|err| {
                     db_contention_error(
                         "failed to update sandbox resources",
-                        &sqlx::Error::from(err),
+                        &sandbox_store_db_error(err),
                     )
                 })?;
             }
@@ -510,7 +513,7 @@ impl SandboxController {
                 ControllerError::internal(error)
             })?;
 
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
             db_contention_error("failed to begin sandbox network policy update", &err)
         })?;
         let generation = sandbox_store::intent::set_network_policy_override(
@@ -563,6 +566,7 @@ impl SandboxController {
             ReconcileReason::SandboxNetworkPolicyUpdated,
         )
         .await
+        .map_err(DbError::from)
         .map_err(|error| {
             tracing::warn!(
                 sandbox_id = %sandbox.id,
@@ -591,7 +595,7 @@ impl SandboxController {
             }
             mapped
         })?;
-        tx.commit().await.map_err(|error| {
+        tx.commit().await.map_err(DbError::from).map_err(|error| {
             SandboxEvent::new(
                 sandbox.id,
                 SandboxEventType::NetworkPolicyUpdateFailed,
@@ -620,7 +624,7 @@ impl SandboxController {
         sandbox: &Sandbox,
         enabled: bool,
     ) -> Result<serde_json::Value, ControllerError> {
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
             db_contention_error("failed to begin sandbox snapshot intent update", &err)
         })?;
         sandbox_store::intent::set_snapshots_enabled_desired(&mut *tx, sandbox.id, enabled)
@@ -635,11 +639,12 @@ impl SandboxController {
             ReconcileReason::SandboxDesiredStateUpdated,
         )
         .await
+        .map_err(DbError::from)
         .map_err(|error| {
             db_contention_error("failed to enqueue sandbox snapshot reconciliation", &error)
         })?
         .is_some();
-        tx.commit().await.map_err(|error| {
+        tx.commit().await.map_err(DbError::from).map_err(|error| {
             db_contention_error("failed to commit sandbox snapshot intent", &error)
         })?;
         Ok(serde_json::json!({
@@ -661,11 +666,11 @@ impl SandboxController {
         policy.normalize_in_place();
         validate_v1_policy(&policy).map_err(ControllerError::bad_request)?;
 
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
             db_contention_error("failed to begin sandbox auto lifecycle update", &err)
         })?;
         Self::persist_auto_lifecycle_policy(&mut tx, sandbox.id, &policy).await?;
-        tx.commit().await.map_err(|error| {
+        tx.commit().await.map_err(DbError::from).map_err(|error| {
             db_contention_error("failed to commit sandbox auto lifecycle", &error)
         })?;
 
@@ -682,7 +687,7 @@ impl SandboxController {
             .map_err(|error| {
                 db_contention_error(
                     "failed to update sandbox auto lifecycle",
-                    &sqlx::Error::from(error),
+                    &sandbox_store_db_error(error),
                 )
             })?;
 
@@ -694,6 +699,7 @@ impl SandboxController {
             ReconcileReason::SandboxDesiredStateUpdated,
         )
         .await
+        .map_err(DbError::from)
         .map_err(|error| {
             tracing::warn!(
                 sandbox_id = %sandbox_id,
@@ -733,7 +739,10 @@ impl SandboxController {
                 let execution = sandbox_store::auto_lifecycle_execution(pool, sandbox.id)
                     .await
                     .map_err(|error| {
-                        db_contention_error("read timeout ownership", &sqlx::Error::from(error))
+                        db_contention_error(
+                            "read timeout ownership",
+                            &sandbox_store_db_error(error),
+                        )
                     })?
                     .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))?;
                 let intent = TimeoutIntent::new(&execution, timeout_secs, expected_policy);
@@ -764,6 +773,7 @@ impl SandboxController {
                 let mut tx = pool
                     .begin()
                     .await
+                    .map_err(DbError::from)
                     .map_err(|error| db_contention_error("begin timeout intent", &error))?;
                 // Lock separately from the joined read: after waiting for an
                 // activation's row lock, READ COMMITTED must see its new claim.
@@ -776,7 +786,10 @@ impl SandboxController {
                 let execution = sandbox_store::auto_lifecycle_execution(&mut *tx, sandbox.id)
                     .await
                     .map_err(|error| {
-                        db_contention_error("read timeout ownership", &sqlx::Error::from(error))
+                        db_contention_error(
+                            "read timeout ownership",
+                            &sandbox_store_db_error(error),
+                        )
                     })?
                     .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))?;
                 let presence = RuntimePresence::locked(&execution)?;
@@ -792,6 +805,7 @@ impl SandboxController {
                 }
                 tx.commit()
                     .await
+                    .map_err(DbError::from)
                     .map_err(|error| db_contention_error("commit timeout intent", &error))?;
                 (execution, intent, presence)
             };
@@ -1012,7 +1026,7 @@ impl SandboxController {
             let current = sandbox_store::auto_lifecycle_execution(pool, sandbox_id)
                 .await
                 .map_err(|error| {
-                    db_contention_error("observe timeout ownership", &sqlx::Error::from(error))
+                    db_contention_error("observe timeout ownership", &sandbox_store_db_error(error))
                 })?
                 .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))?;
             if current.execution_generation != Some(generation) {

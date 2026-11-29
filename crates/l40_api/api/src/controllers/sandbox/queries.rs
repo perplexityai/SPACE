@@ -60,7 +60,7 @@ async fn finalize_created_sandbox(
     active_node_id: Option<NodeId>,
     command_ready: bool,
     restore_operation_id: Option<OperationId>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     sandbox_store::create::finalize_created(
         pool,
         sandbox_id,
@@ -71,7 +71,6 @@ async fn finalize_created_sandbox(
         restore_operation_id.map(|operation_id| operation_id.as_uuid()),
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 struct PooledCreateInput<'a> {
@@ -404,9 +403,20 @@ enum PooledCreateRollbackError {
     #[error("failed to clean failed pooled execution claim: {0}")]
     ClaimCleanup(#[source] ControllerError),
     #[error("failed to begin pooled sandbox rollback cleanup transaction: {0}")]
-    BeginCleanup(#[source] sqlx::Error),
+    BeginCleanup(#[source] DbError),
     #[error("failed to clean pooled sandbox rollback database state: {0}")]
-    Cleanup(#[source] sqlx::Error),
+    Cleanup(#[source] DbError),
+}
+
+/// Why a read of the sandbox row a create just published failed.
+#[derive(Debug, thiserror::Error)]
+enum CreatedSandboxFetchError {
+    #[error(transparent)]
+    Database(#[from] DbError),
+    /// The row is gone. Displays as the driver's `RowNotFound` did when this
+    /// was one, so the internal error's message is unchanged.
+    #[error("no rows returned by a query that expected to return at least one row")]
+    Missing,
 }
 
 fn pooled_prepare_failure_disposition(
@@ -620,6 +630,7 @@ async fn resolve_cold_create_resources(
     let shape =
         crate::template_inventory_store::release_build_shape(pool, template, content_hash, runtime)
             .await
+            .map_err(DbError::from)
             .map_err(|err| db_contention_error("failed to load template build shape", &err))?;
     let Some(shape) = shape else {
         return Ok((
@@ -1502,10 +1513,10 @@ impl SandboxController {
                     i64::from(restore_lease_seconds),
                 )
                 .await
-                .map_err(|err| sandbox_insert_error(err.into()))?;
+                .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
             }
             (Some(owner), Some(grant)) => {
-                let mut tx = pool.begin().await.map_err(|err| {
+                let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
                     db_contention_error(
                         "failed to start federated sandbox create transaction",
                         &err,
@@ -1519,7 +1530,7 @@ impl SandboxController {
                     i64::from(restore_lease_seconds),
                 )
                 .await
-                .map_err(|err| sandbox_insert_error(err.into()))?;
+                .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
                 crate::federated_identity::upsert_sandbox_federated_service_grant_tx(
                     &mut tx,
                     sandbox_uuid,
@@ -1530,7 +1541,7 @@ impl SandboxController {
                 )
                 .await
                 .map_err(federated_service_grant_store_error)?;
-                tx.commit().await.map_err(|err| {
+                tx.commit().await.map_err(DbError::from).map_err(|err| {
                     db_contention_error(
                         "failed to commit federated sandbox create transaction",
                         &err,
@@ -1900,7 +1911,8 @@ impl SandboxController {
 
         let sandbox = fetch_sandbox(pool, outcome_sandbox_uuid)
             .await
-            .and_then(|opt| opt.ok_or(sqlx::Error::RowNotFound))
+            .map_err(CreatedSandboxFetchError::from)
+            .and_then(|opt| opt.ok_or(CreatedSandboxFetchError::Missing))
             // Not classified: post-side-effect, as above.
             .map_err(|err| internal_error("Sandbox started but DB fetch failed", err))?;
 
@@ -2457,7 +2469,8 @@ impl SandboxController {
             } else {
                 fetch_sandbox(input.pool, sandbox_uuid)
                     .await
-                    .and_then(|opt| opt.ok_or(sqlx::Error::RowNotFound))
+                    .map_err(CreatedSandboxFetchError::from)
+                    .and_then(|opt| opt.ok_or(CreatedSandboxFetchError::Missing))
                     .map_err(|err| {
                         // Not classified: the pooled sandbox is already
                         // claimed and bound, so a retry takes another slot.
@@ -2820,7 +2833,7 @@ impl SandboxController {
                         .map_err(|error| {
                             db_contention_error(
                                 "failed to reload pooled lifecycle policy",
-                                &sqlx::Error::from(error),
+                                &sandbox_store_db_error(error),
                             )
                         })?
                         .ok_or_else(|| ControllerError::not_found("sandbox"))?;
@@ -2897,13 +2910,14 @@ impl SandboxController {
         let mut tx = pool
             .begin()
             .await
+            .map_err(DbError::from)
             .map_err(PooledCreateRollbackError::BeginCleanup)?;
         delete_with_dependents(&mut *tx, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
             .map_err(PooledCreateRollbackError::Cleanup)?;
         tx.commit()
             .await
+            .map_err(DbError::from)
             .map_err(PooledCreateRollbackError::Cleanup)?;
         Ok(cleanup)
     }
@@ -3062,14 +3076,9 @@ fn warn_env_sanitization_issues(context: &'static str, issues: &[EnvSanitization
     );
 }
 
-fn sandbox_insert_error(error: sqlx::Error) -> ControllerError {
-    let sandbox_id_conflict = match &error {
-        sqlx::Error::Database(database_error) => {
-            database_error.code().as_deref() == Some("23505")
-                && database_error.constraint() == Some("sandboxes_pkey")
-        }
-        _ => false,
-    };
+fn sandbox_insert_error(error: DbError) -> ControllerError {
+    let sandbox_id_conflict =
+        error.sqlstate() == Some("23505") && error.constraint() == Some("sandboxes_pkey");
     if sandbox_id_conflict {
         ControllerError::sandbox_already_exists()
     } else {
@@ -3137,7 +3146,10 @@ async fn insert_pooled_sandbox(
     // post-side-effect hazard is handled once by the caller, which applies
     // `demoted_after_side_effect` — see `try_create_from_pool`.
     .map_err(|err| {
-        db_contention_error("failed to insert pooled sandbox", &sqlx::Error::from(err))
+        db_contention_error(
+            "failed to insert pooled sandbox",
+            &sandbox_store_db_error(err),
+        )
     })?;
 
     Ok(claim.sandbox_id)
@@ -3216,6 +3228,7 @@ async fn commit_pooled_sandbox_claim<A: SubstrateAdapter + ?Sized>(
     let mut tx = pool
         .begin()
         .await
+        .map_err(DbError::from)
         .map_err(|err| db_contention_error("failed to start pooled sandbox commit", &err))?;
     let sandbox_uuid =
         insert_pooled_sandbox(&mut tx, input, create_owner, claim, managed_by).await?;
@@ -3235,6 +3248,7 @@ async fn commit_pooled_sandbox_claim<A: SubstrateAdapter + ?Sized>(
     })?;
     tx.commit()
         .await
+        .map_err(DbError::from)
         .map_err(|err| db_contention_error("failed to commit pool claim", &err))?;
     Ok(sandbox_uuid)
 }
@@ -3269,7 +3283,7 @@ async fn enqueue_pooled_network_policy_reconcile_if_needed(
     network_policy: Option<&NetworkPolicyV1>,
     sandbox_id: SandboxId,
     active_node_id: Option<NodeId>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     if network_policy.is_none() {
         return Ok(());
     }

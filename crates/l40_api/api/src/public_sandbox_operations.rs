@@ -416,7 +416,10 @@ impl UpdateSandboxOperationExecutor {
         }
 
         let sandbox_uuid = payload.sandbox_id;
-        let Some(sandbox) = fetch_sandbox(&self.pool, sandbox_uuid.into()).await? else {
+        let Some(sandbox) = fetch_sandbox(&self.pool, sandbox_uuid.into())
+            .await
+            .map_err(sqlx::Error::from)?
+        else {
             return Err(UpdateSandboxExecutionError::SandboxNotFound);
         };
         if sandbox.org_id != operation.org_id {
@@ -433,7 +436,9 @@ impl UpdateSandboxOperationExecutor {
             )
             .await?;
 
-        let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
+        let updated = fetch_sandbox(&self.pool, sandbox_uuid.into())
+            .await
+            .map_err(sqlx::Error::from)?;
         let state = updated
             .as_ref()
             .map(|sandbox| public_lifecycle_state(&sandbox.lifecycle))
@@ -760,7 +765,9 @@ impl SandboxLifecycleOperationExecutor {
         }
 
         let sandbox_uuid = payload.sandbox_id;
-        let mut sandbox = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
+        let mut sandbox = fetch_sandbox(&self.pool, sandbox_uuid.into())
+            .await
+            .map_err(sqlx::Error::from)?;
         if payload.action == SandboxLifecycleAction::Delete
             && sandbox.is_none()
             && operation.api_product != ApiProduct::Admin
@@ -783,7 +790,9 @@ impl SandboxLifecycleOperationExecutor {
             // A create that succeeds commits its row before it leaves queued
             // or running, so one that finished since the first read has a
             // row by now.
-            sandbox = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
+            sandbox = fetch_sandbox(&self.pool, sandbox_uuid.into())
+                .await
+                .map_err(sqlx::Error::from)?;
         }
         if let Some(sandbox) = sandbox.as_ref()
             && sandbox.org_id != operation.org_id
@@ -877,7 +886,9 @@ impl SandboxLifecycleOperationExecutor {
                     rollback.auto_restart,
                 )
                 .await?;
-            let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
+            let updated = fetch_sandbox(&self.pool, sandbox_uuid.into())
+                .await
+                .map_err(sqlx::Error::from)?;
             let state = updated
                 .as_ref()
                 .map(|sandbox| public_lifecycle_state(&sandbox.lifecycle))
@@ -921,7 +932,9 @@ impl SandboxLifecycleOperationExecutor {
                 activating_client,
             )
             .await?;
-        let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
+        let updated = fetch_sandbox(&self.pool, sandbox_uuid.into())
+            .await
+            .map_err(sqlx::Error::from)?;
         let state = updated
             .as_ref()
             .map(|sandbox| public_lifecycle_state(&sandbox.lifecycle))

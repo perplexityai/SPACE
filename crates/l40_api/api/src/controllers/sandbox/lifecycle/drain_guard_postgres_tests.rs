@@ -1057,7 +1057,7 @@ async fn an_unknown_drain_phase_fails_the_gate_read_under_either_engine() -> Tes
             .err()
             .expect("an unknown phase fails the read");
         assert!(
-            matches!(err, sqlx::Error::ColumnDecode { .. }),
+            err.kind() == pplx_space_postgres_pool::DbErrorKind::Decode,
             "engine {engine:?}: {err:?}"
         );
     }

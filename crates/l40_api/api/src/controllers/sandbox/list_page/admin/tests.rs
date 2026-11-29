@@ -135,7 +135,7 @@ async fn page(
     filter: &AdminSandboxFilter,
     after: Option<SandboxPageCursor>,
     limit: u32,
-) -> Result<ListPage<Sandbox>, sqlx::Error> {
+) -> Result<ListPage<Sandbox>, pplx_space_postgres_pool::DbError> {
     controller(pool)
         .admin_sandbox_page(pool, filter, after, limit, PageBudget::Bounded)
         .await

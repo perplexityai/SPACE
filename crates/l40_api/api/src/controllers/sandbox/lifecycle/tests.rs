@@ -882,7 +882,7 @@ async fn finalize_delete_retries_bounded_lock_waits() -> TestResult {
     for sqlstate in ["55P03", "40001", "40P01"] {
         let error = raise_sqlstate(&db.pool, sqlstate).await;
         assert!(
-            is_retryable_finalize_sandbox_db_delete_error(&error),
+            is_retryable_finalize_sandbox_db_delete_error(&DbError::from(error)),
             "{sqlstate} must be retryable"
         );
     }
@@ -891,7 +891,7 @@ async fn finalize_delete_retries_bounded_lock_waits() -> TestResult {
     // burning the retry budget on it only delays the caller's error.
     let unique_violation = raise_sqlstate(&db.pool, "23505").await;
     assert!(!is_retryable_finalize_sandbox_db_delete_error(
-        &unique_violation
+        &DbError::from(unique_violation)
     ));
     Ok(())
 }
