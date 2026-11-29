@@ -1182,7 +1182,7 @@ async fn ensure_sandbox_owner(
     let found =
         pplx_space_sandbox_store::row_reads::org_owns(pool, SandboxId::from(sandbox_id), org_id)
             .await
-            .map_err(|error| database_error(sqlx::Error::from(error)))?;
+            .map_err(database_error)?;
     if !found {
         return Err(PublicApiError::not_found("sandbox not found"));
     }

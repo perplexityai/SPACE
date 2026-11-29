@@ -522,7 +522,7 @@ impl SandboxController {
         .await
         .map_err(|err| {
             let error = "failed to update sandbox network policy";
-            let mapped = db_contention_error(error, &sqlx::Error::from(err));
+            let mapped = db_contention_error(error, &err);
             // Same rule as the enqueue arm below: the transaction has written
             // nothing on a lost race and the caller retries, so a
             // `NetworkPolicyUpdateFailed` event would record a transient
@@ -625,12 +625,7 @@ impl SandboxController {
         })?;
         sandbox_store::intent::set_snapshots_enabled_desired(&mut *tx, sandbox.id, enabled)
             .await
-            .map_err(|err| {
-                db_contention_error(
-                    "failed to update sandbox snapshot intent",
-                    &sqlx::Error::from(err),
-                )
-            })?;
+            .map_err(|err| db_contention_error("failed to update sandbox snapshot intent", &err))?;
 
         let refs = [ReconcileRef::sandbox_desired_state(sandbox.id)];
         let reconcile_queued = enqueue_sandbox_reconcile_and_trigger_tx(
@@ -685,7 +680,10 @@ impl SandboxController {
         sandbox_store::set_auto_lifecycle_policy(&mut **tx, sandbox_id, policy)
             .await
             .map_err(|error| {
-                db_contention_error("failed to update sandbox auto lifecycle", &error.into())
+                db_contention_error(
+                    "failed to update sandbox auto lifecycle",
+                    &sqlx::Error::from(error),
+                )
             })?;
 
         let refs = [ReconcileRef::sandbox_desired_state(sandbox_id)];
@@ -734,7 +732,9 @@ impl SandboxController {
             ) {
                 let execution = sandbox_store::auto_lifecycle_execution(pool, sandbox.id)
                     .await
-                    .map_err(|error| db_contention_error("read timeout ownership", &error.into()))?
+                    .map_err(|error| {
+                        db_contention_error("read timeout ownership", &sqlx::Error::from(error))
+                    })?
                     .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))?;
                 let intent = TimeoutIntent::new(&execution, timeout_secs, expected_policy);
                 if !intent.expected_matches {
@@ -769,15 +769,15 @@ impl SandboxController {
                 // activation's row lock, READ COMMITTED must see its new claim.
                 let locked = sandbox_store::row_locks::lock_id(&mut *tx, sandbox.id)
                     .await
-                    .map_err(|error| {
-                        db_contention_error("lock timeout intent", &sqlx::Error::from(error))
-                    })?;
+                    .map_err(|error| db_contention_error("lock timeout intent", &error))?;
                 if locked.is_none() {
                     return Err(ControllerError::not_found("sandbox no longer exists"));
                 }
                 let execution = sandbox_store::auto_lifecycle_execution(&mut *tx, sandbox.id)
                     .await
-                    .map_err(|error| db_contention_error("read timeout ownership", &error.into()))?
+                    .map_err(|error| {
+                        db_contention_error("read timeout ownership", &sqlx::Error::from(error))
+                    })?
                     .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))?;
                 let presence = RuntimePresence::locked(&execution)?;
                 let intent = TimeoutIntent::new(&execution, timeout_secs, expected_policy);
@@ -1011,7 +1011,9 @@ impl SandboxController {
         loop {
             let current = sandbox_store::auto_lifecycle_execution(pool, sandbox_id)
                 .await
-                .map_err(|error| db_contention_error("observe timeout ownership", &error.into()))?
+                .map_err(|error| {
+                    db_contention_error("observe timeout ownership", &sqlx::Error::from(error))
+                })?
                 .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))?;
             if current.execution_generation != Some(generation) {
                 return Err(tonic::Status::failed_precondition(

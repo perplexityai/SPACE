@@ -822,27 +822,12 @@ pub(crate) fn durable_snapshot_rpc_error(error: tonic::Status) -> DurableSnapsho
 /// The `warn` lives here so the level tracks the disposition — a bounded lock
 /// wait is the expected outcome of enabling the bound, not a page.
 ///
-/// [`substrate_store_db_error`] is the same classification for a converted
-/// store's `DbError`; change the two together.
-pub(crate) fn substrate_db_error(what: &str, error: &sqlx::Error) -> SubstrateError {
-    let message = format!("{what}: {error}");
-    if pplx_space_postgres_pool::contention::is_lock_contention(error) {
-        // `what` rather than `message`, which already interpolates `error`.
-        tracing::warn!(%error, what, "substrate statement lost a lock race; retryable");
-        return SubstrateError::LockContention { message };
-    }
-    SubstrateError::Failed { message }
-}
-
-/// [`substrate_db_error`] for a converted store's [`DbError`]: the same
-/// message, log line and disposition. `DbError` displays as the driver's error
-/// does, and [`DbError::is_lock_contention`] asks the same question of it.
-///
-/// [`DbError`]: pplx_space_postgres_pool::DbError
-/// [`DbError::is_lock_contention`]: pplx_space_postgres_pool::DbError::is_lock_contention
-pub(crate) fn substrate_store_db_error(
+/// It takes the driver's `sqlx::Error` or a converted store's `DbError`
+/// ([`crate::controllers::DbErrorLike`]); the two classify, render and log
+/// identically.
+pub(crate) fn substrate_db_error(
     what: &str,
-    error: &pplx_space_postgres_pool::DbError,
+    error: &impl crate::controllers::DbErrorLike,
 ) -> SubstrateError {
     let message = format!("{what}: {error}");
     if error.is_lock_contention() {
@@ -851,6 +836,17 @@ pub(crate) fn substrate_store_db_error(
         return SubstrateError::LockContention { message };
     }
     SubstrateError::Failed { message }
+}
+
+/// [`substrate_db_error`] for a converted store's [`DbError`]: one
+/// classification, so the two cannot drift.
+///
+/// [`DbError`]: pplx_space_postgres_pool::DbError
+pub(crate) fn substrate_store_db_error(
+    what: &str,
+    error: &pplx_space_postgres_pool::DbError,
+) -> SubstrateError {
+    substrate_db_error(what, error)
 }
 
 /// Postfix [`substrate_db_error`], so classifying a call site is a one-line
@@ -864,8 +860,9 @@ pub(crate) fn substrate_store_db_error(
 /// `DbError` (which converted store verbs return), so reaching for it on a
 /// `kube` or `tonic` result does not compile. The type checker, not review, is
 /// what keeps the classification on database errors. During the store
-/// conversions, the `DbError` impl unwraps the `sqlx::Error` inside and
-/// classifies that, so a converted verb's error classifies as before.
+/// conversions, the `sqlx::Error` and `DbError` impls both hand their error to
+/// [`substrate_db_error`], which classifies the two identically, so a converted
+/// verb's error classifies as before.
 pub(crate) trait DbContext<T> {
     /// Classify, prefixing `what` onto the message. Phrase `what` as the
     /// existing messages are — `"failed to load the sandbox row"` — since the
@@ -889,11 +886,11 @@ impl<T> DbContext<T> for Result<T, sqlx::Error> {
 
 impl<T> DbContext<T> for Result<T, pplx_space_postgres_pool::DbError> {
     fn db_context(self, what: &'static str) -> Result<T, SubstrateError> {
-        self.map_err(|error| substrate_db_error(what, &sqlx::Error::from(error)))
+        self.map_err(|error| substrate_db_error(what, &error))
     }
 
     fn db_context_with<F: FnOnce() -> String>(self, what: F) -> Result<T, SubstrateError> {
-        self.map_err(|error| substrate_db_error(&what(), &sqlx::Error::from(error)))
+        self.map_err(|error| substrate_db_error(&what(), &error))
     }
 }
 

@@ -90,10 +90,7 @@ pub async fn list_warm_pool_policies(
         return err.into_response();
     }
 
-    match pplx_space_cluster_pool::fc_warm_pool_policies(&state.pool)
-        .await
-        .map_err(sqlx::Error::from)
-    {
+    match pplx_space_cluster_pool::fc_warm_pool_policies(&state.pool).await {
         Ok(policies) => Json(
             policies
                 .into_iter()

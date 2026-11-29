@@ -337,12 +337,7 @@ impl SandboxController {
         let pool_reserved = if org_id.is_none() {
             let rowless = pplx_space_sandbox_teardown::observed_states::rowless_sandbox_ids(pool)
                 .await
-                .map_err(|err| {
-                    db_contention_error(
-                        "list the rowless observed sandboxes",
-                        &sqlx::Error::from(err),
-                    )
-                })?;
+                .map_err(|err| db_contention_error("list the rowless observed sandboxes", &err))?;
             WarmPoolStore::new(pplx_space_postgres_pool::Db::from(pool.clone()))
                 .pool_reservations(&rowless)
                 .await
@@ -361,9 +356,7 @@ impl SandboxController {
             &pool_reserved,
         )
         .await
-        .map_err(|err| {
-            db_contention_error("count sandboxes by spaced version", &sqlx::Error::from(err))
-        })?;
+        .map_err(|err| db_contention_error("count sandboxes by spaced version", &err))?;
         Ok(rows
             .into_iter()
             .map(|row| SpacedVersionCount {
