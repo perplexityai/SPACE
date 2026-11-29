@@ -326,16 +326,16 @@ pub(super) struct ActiveExecutionStatusRow {
 impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
     for ActiveExecutionStatusRow
 {
-    type Error = sqlx::Error;
+    type Error = RowDecodeError;
 
-    /// Parses `state` as the `#[sqlx(try_from = "String")]` column it
-    /// replaced did, failing with the same `ColumnDecode` error.
+    /// Parses `state`, failing with [`RowDecodeError::Column`] for the
+    /// `state` column.
     fn try_from(
         status: pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus,
     ) -> Result<Self, Self::Error> {
         let state = ActiveExecutionState::try_from(status.state).map_err(|error| {
-            sqlx::Error::ColumnDecode {
-                index: "state".to_string(),
+            RowDecodeError::Column {
+                column: "state",
                 source: Box::new(error),
             }
         })?;
@@ -414,7 +414,7 @@ pub(super) struct SandboxExecutionRow {
 impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord>
     for SandboxExecutionRow
 {
-    type Error = sqlx::Error;
+    type Error = RowDecodeError;
 
     fn try_from(
         record: pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord,
@@ -429,8 +429,8 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord>
             route_activation_id,
         } = record;
         let state =
-            ActiveExecutionState::try_from(state).map_err(|error| sqlx::Error::ColumnDecode {
-                index: "state".to_string(),
+            ActiveExecutionState::try_from(state).map_err(|error| RowDecodeError::Column {
+                column: "state",
                 source: Box::new(error),
             })?;
         Ok(Self {
@@ -596,6 +596,36 @@ impl std::fmt::Display for ActiveExecutionState {
     }
 }
 
+/// A store record's value this crate could not parse. Its text follows the
+/// driver's decode errors, `error occurred while decoding column {column}: …`
+/// and `error occurred while decoding: …`, so a malformed stored value is
+/// reported in the same form whether this crate or the driver rejects it.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum RowDecodeError {
+    /// The value of the named column.
+    #[error("error occurred while decoding column {column}: {source}")]
+    Column {
+        column: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// A value whose column the error does not name.
+    #[error("error occurred while decoding: {0}")]
+    Value(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl RowDecodeError {
+    /// The [`SubstrateError::Failed`] a read reports, its message prefixed
+    /// with `what` as [`DbContext::db_context`] prefixes a database error's.
+    /// A value that does not parse is not a lost race, so this is never
+    /// [`SubstrateError::LockContention`].
+    pub(super) fn failed(self, what: &str) -> SubstrateError {
+        SubstrateError::Failed {
+            message: format!("{what}: {self}"),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("unknown active execution state: {0}")]
 pub(super) struct ParseActiveExecutionStateError(String);
@@ -619,7 +649,7 @@ impl std::str::FromStr for ActiveExecutionState {
 impl TryFrom<pplx_space_sandbox_store::suspend_reads::CommittedSuspendMarker>
     for CommittedSuspendArtifactRow
 {
-    type Error = sqlx::Error;
+    type Error = RowDecodeError;
 
     fn try_from(
         marker: pplx_space_sandbox_store::suspend_reads::CommittedSuspendMarker,
@@ -627,18 +657,18 @@ impl TryFrom<pplx_space_sandbox_store::suspend_reads::CommittedSuspendMarker>
         let execution_state = marker
             .execution_state
             .try_into()
-            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            .map_err(|error| RowDecodeError::Value(Box::new(error)))?;
         let artifact_id = marker.artifact_id.map(LocalArtifactId::from_uuid);
         let artifact_kind = marker
             .artifact_kind
             .map(ArtifactKind::try_from)
             .transpose()
-            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            .map_err(|error| RowDecodeError::Value(Box::new(error)))?;
         let artifact_origin = marker
             .artifact_origin
             .map(ArtifactOrigin::try_from)
             .transpose()
-            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            .map_err(|error| RowDecodeError::Value(Box::new(error)))?;
         Ok(Self {
             execution_state,
             artifact_id,

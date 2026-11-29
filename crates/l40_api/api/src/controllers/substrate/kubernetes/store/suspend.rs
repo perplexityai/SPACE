@@ -278,6 +278,7 @@ impl K8sStore {
         generation: ExecutionGeneration,
         expected_pod_uid: &PodUid,
     ) -> Result<Option<super::super::super::PublishedLocalArtifact>, SubstrateError> {
+        let what = "failed to load committed Kubernetes suspend artifact";
         let marker = pplx_space_sandbox_store::suspend_reads::committed_marker(
             &self.pool,
             sandbox_id,
@@ -285,13 +286,10 @@ impl K8sStore {
             expected_pod_uid,
         )
         .await
-        .map_err(sqlx::Error::from)
-        .and_then(|marker| {
-            marker
-                .map(CommittedSuspendArtifactRow::try_from)
-                .transpose()
-        })
-        .db_context("failed to load committed Kubernetes suspend artifact")?;
+        .db_context(what)?
+        .map(CommittedSuspendArtifactRow::try_from)
+        .transpose()
+        .map_err(|error| error.failed(what))?;
         let Some(marker) = marker else {
             return Err(SubstrateError::Unavailable {
                 message: "committed Kubernetes suspend execution changed before pod retirement"

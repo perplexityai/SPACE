@@ -117,7 +117,7 @@
 //! refuses it with `FailedPrecondition` on a node without cluster-api wiring
 //! and otherwise takes a btrfs snapshot of the stopped sandbox.
 
-use pplx_space_postgres_pool::contention;
+use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use std::{fmt, time::Duration};
 
 use pplx_space_accounts::NodeId;
@@ -444,7 +444,7 @@ fn should_try_next_restore_candidate(error: &tonic::Status) -> bool {
     )
 }
 
-fn direct_route_generation_reservation_error(error: sqlx::Error) -> SubstrateError {
+fn direct_route_generation_reservation_error(error: DbError) -> SubstrateError {
     // Retryable but not a lock race, so these three keep the unmarked
     // `Unavailable` rather than joining the contention set: `57014` counts
     // because this reservation is a short CAS, so a statement-timeout
@@ -454,14 +454,15 @@ fn direct_route_generation_reservation_error(error: sqlx::Error) -> SubstrateErr
     // client as `LockContention`, whose one-second `Retry-After` would answer
     // pool exhaustion by synchronising the stalled callers' return
     // (see `crate::controllers::db_contention_error`).
-    if matches!(error, sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut)
-        || contention::is_query_canceled(&error)
-    {
+    if matches!(
+        error.kind(),
+        DbErrorKind::Io | DbErrorKind::PoolTimedOut | DbErrorKind::QueryCanceled
+    ) {
         return SubstrateError::Unavailable {
             message: format!("failed to reserve Direct route identity: {error}"),
         };
     }
-    // The contention SQLSTATEs, and every other `sqlx` error, from here.
+    // The contention SQLSTATEs, and every other database error, from here.
     substrate_db_error("failed to reserve Direct route identity", &error)
 }
 
@@ -1556,7 +1557,6 @@ impl DirectSubstrate {
     ) -> Result<Option<(i64, i64)>, SubstrateError> {
         let reserved = route_provenance::advance_generations(&self.pool, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
             .map_err(direct_route_generation_reservation_error)?;
         Ok(reserved.map(|reserved| {
             (
@@ -1615,7 +1615,6 @@ impl DirectSubstrate {
         // sandboxes table from a startup migration.
         route_provenance::initialize(&self.pool, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
             .map_err(direct_route_generation_reservation_error)?;
         Ok(())
     }
@@ -1710,7 +1709,6 @@ impl DirectSubstrate {
     ) -> Result<pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity, SubstrateError> {
         let inserted = route_provenance::initialize(&self.pool, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
             .map_err(direct_route_generation_reservation_error)?;
         if !inserted {
             return Err(SubstrateError::Failed {

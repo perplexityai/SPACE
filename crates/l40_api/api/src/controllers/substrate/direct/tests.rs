@@ -319,7 +319,7 @@ fn invalid_key_reference_status(message: &'static str) -> tonic::Status {
 
 #[test]
 fn transient_route_generation_reservation_failure_is_unavailable() {
-    let error = direct_route_generation_reservation_error(sqlx::Error::PoolTimedOut);
+    let error = direct_route_generation_reservation_error(DbError::from(sqlx::Error::PoolTimedOut));
     assert!(matches!(error, SubstrateError::Unavailable { .. }));
 }
 

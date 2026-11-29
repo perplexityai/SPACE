@@ -803,7 +803,7 @@ pub(crate) fn durable_snapshot_rpc_error(error: tonic::Status) -> DurableSnapsho
     DurableSnapshotError::NodeRpc(error)
 }
 
-/// Classify a `sqlx` error raised by one of the substrate's own statements.
+/// Classify a database error raised by one of the substrate's own statements.
 ///
 /// A contention SQLSTATE means the statement lost a race and can succeed on
 /// retry, so it becomes a [`SubstrateError::LockContention`] (a marked 503)
@@ -814,7 +814,7 @@ pub(crate) fn durable_snapshot_rpc_error(error: tonic::Status) -> DurableSnapsho
 /// applies here unchanged.
 ///
 /// Unlike the retry predicates in [`direct`], this does *not* fold in
-/// `sqlx::Error::Io` / `PoolTimedOut` or `57014`. Those gate bounded
+/// `Io`, `PoolTimedOut` or `57014`. Those gate bounded
 /// in-process retries, where one more attempt on a fresh connection is cheap.
 /// This is a client-facing disposition: telling every caller stalled behind a
 /// drained pool to retry turns pool exhaustion into a synchronised retry wave.
@@ -836,17 +836,6 @@ pub(crate) fn substrate_db_error(
         return SubstrateError::LockContention { message };
     }
     SubstrateError::Failed { message }
-}
-
-/// [`substrate_db_error`] for a converted store's [`DbError`]: one
-/// classification, so the two cannot drift.
-///
-/// [`DbError`]: pplx_space_postgres_pool::DbError
-pub(crate) fn substrate_store_db_error(
-    what: &str,
-    error: &pplx_space_postgres_pool::DbError,
-) -> SubstrateError {
-    substrate_db_error(what, error)
 }
 
 /// Postfix [`substrate_db_error`], so classifying a call site is a one-line
@@ -897,7 +886,7 @@ impl<T> DbContext<T> for Result<T, pplx_space_postgres_pool::DbError> {
 /// Classify a warm-pool store error.
 ///
 /// `PoolError::Sql` is `#[error(transparent)]`, so routing it through
-/// [`substrate_store_db_error`] leaves the rendered message unchanged and only moves
+/// [`substrate_db_error`] leaves the rendered message unchanged and only moves
 /// the disposition. The other variants are slot-state and parse failures,
 /// which are genuine 500s: a slot that is not `warming` does not become
 /// `warming` on retry.
@@ -910,7 +899,7 @@ impl<T> DbContext<T> for Result<T, pplx_space_postgres_pool::DbError> {
 /// wraps this for them, so the variant split is written once.
 pub(crate) fn pool_error(what: &str, error: &pplx_space_cluster_pool::PoolError) -> SubstrateError {
     match error {
-        pplx_space_cluster_pool::PoolError::Sql(sql) => substrate_store_db_error(what, sql),
+        pplx_space_cluster_pool::PoolError::Sql(sql) => substrate_db_error(what, sql),
         other => SubstrateError::Failed {
             message: format!("{what}: {other}"),
         },
