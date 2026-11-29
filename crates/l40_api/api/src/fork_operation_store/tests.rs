@@ -403,7 +403,6 @@ async fn live_capture_resolves_its_published_snapshot_artifact() {
         .expect("the persisted snapshot and location must remain resolvable");
     assert_eq!(fenced, artifact);
 }
-
 /// Forks of one source elect one capture leader whichever id form each
 /// names the source by: a bare-UUID row from before the `sbx_` form and a
 /// newer `sbx_` row, in either order, are candidates for the same leader.
