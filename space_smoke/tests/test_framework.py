@@ -623,5 +623,57 @@ class BackgroundWorkJoinIsAVerdict(unittest.TestCase):
 
 
 
+class FailurePathNamesItsPath(unittest.TestCase):
+    """A merged scenario's verdict is its failure's message, so the path name
+    must reach it once, without changing how the runner classifies it."""
+
+    def _raised(self, error: BaseException, *paths: str) -> BaseException:
+        from contextlib import ExitStack
+
+        from space_smoke.runtime import failure_path
+
+        try:
+            with ExitStack() as stack:
+                for path in paths:
+                    stack.enter_context(failure_path(path))
+                raise error
+        except BaseException as raised:  # noqa: BLE001 - the subject under test
+            return raised
+        raise AssertionError("unreachable")
+
+    def test_verdict_types_keep_their_class(self) -> None:
+        from space_smoke.runtime import InconclusiveSmoke, ScenarioTimedOut
+
+        for kind in (InvariantViolation, InconclusiveSmoke, ScenarioTimedOut, SmokeConfigurationError):
+            raised = self._raised(kind("boom"), "file_op wake")
+            self.assertIs(type(raised), kind)
+            self.assertEqual(str(raised), "file_op wake: boom")
+
+    def test_the_prefix_is_added_once_through_the_same_path(self) -> None:
+        raised = self._raised(InvariantViolation("boom"), "command wake", "command wake")
+        self.assertEqual(str(raised), "command wake: boom")
+
+    def test_nested_paths_render_outer_first(self) -> None:
+        raised = self._raised(InvariantViolation("msg"), "outer", "inner")
+        self.assertEqual(str(raised), "outer: inner: msg")
+
+    def test_non_string_args_become_a_named_runtime_error(self) -> None:
+        original = KeyError(("attach", 1))
+        raised = self._raised(original, "session_reattach wake")
+        self.assertIs(type(raised), RuntimeError)
+        self.assertTrue(str(raised).startswith("session_reattach wake: KeyError"))
+        self.assertIs(raised.__cause__, original)
+        self.assertEqual(original.args, (("attach", 1),))
+
+    def test_base_exceptions_pass_through_untouched(self) -> None:
+        from space_smoke.runtime import CallsCancelled
+
+        for error in (KeyboardInterrupt("stop"), CallsCancelled("cancelled")):
+            raised = self._raised(error, "file_op wake")
+            self.assertIs(raised, error)
+            self.assertEqual(error.args, (str(error.args[0]),))
+            self.assertFalse(str(raised).startswith("file_op wake"))
+
+
 if __name__ == "__main__":
     unittest.main()

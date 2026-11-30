@@ -13,8 +13,8 @@ from space_smoke.native_files import FileCalls, data
 from space_smoke.native_hardening import NativeEvents, NativeHardeningFixture, NativeResponse
 from space_smoke.registry import scenario
 from space_smoke.runtime import (
+    PathOutcomes,
     cancellation_point,
-    failure_path,
     pause,
     primary_failure,
     run_concurrently,
@@ -385,8 +385,8 @@ def session_reconnect(test: NativeHardeningFixture, state: tuple[Started, Starte
     )
 
 
-def _named(path: str, check: Callable[[], None]) -> None:
-    with failure_path(path):
+def _named(outcomes: PathOutcomes, path: str, check: Callable[[], None]) -> None:
+    with outcomes.step(path):
         check()
 
 
@@ -416,17 +416,15 @@ def access_wakes_idle_suspended_sandboxes(test: NativeHardeningFixture) -> None:
         ("session_reattach wake", session_reattach_setup, session_reattach_wake),
         ("session_reconnect", session_reconnect_setup, session_reconnect),
     ]
+    # A setup that fails ends the scenario before any wake: the paths it
+    # never reached say so in `path_outcomes`.
+    path_outcomes = PathOutcomes(test.context.record, [name for name, _, _ in paths])
     wakes: list[Callable[[], None]] = []
     for name, setup, wake in paths:
-        with failure_path(name):
+        with path_outcomes.step(name, ends=False):
             wakes.append(partial(wake, test, setup(test)))
     outcomes = run_concurrently(
-        [partial(_named, name, check) for (name, _, _), check in zip(paths, wakes)]
-    )
-    test.context.record(
-        "path_outcomes",
-        {name: "passed" if outcome is None else f"{type(outcome).__name__}: {outcome}"[:500]
-         for (name, _, _), outcome in zip(paths, outcomes)},
+        [partial(_named, path_outcomes, name, check) for (name, _, _), check in zip(paths, wakes)]
     )
     failure = primary_failure(outcomes)
     if failure is not None:

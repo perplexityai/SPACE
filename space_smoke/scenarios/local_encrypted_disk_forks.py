@@ -8,8 +8,8 @@ from functools import partial
 import space_smoke as smoke
 from space_smoke.capabilities import EcwSandbox
 from space_smoke.runtime import (
+    PathOutcomes,
     cancellation_point,
-    failure_path,
     primary_failure,
     run_concurrently,
 )
@@ -51,22 +51,25 @@ def encrypted_disk_forks(test: smoke.KindEcw) -> None:
     its own data and VM state. A failure names the fork that failed."""
 
     source = test.sandbox
+    # The forks run in turn: a failure ends the scenario, and the paths it
+    # never reached say so in `path_outcomes`.
+    outcomes = PathOutcomes(test.record, (LIVE, SUSPENDED))
 
-    with failure_path(f"{LIVE} and {SUSPENDED}"):
+    with outcomes.step(LIVE, SUSPENDED, ends=False):
         with test.phase("write disk and memory state before the encrypted forks"):
             source.files.write(DISK_PATH, CONTENT)
             source.files.write(MEMORY_PATH, "source memory only")
             original_boot = source.run(BOOT_ID)
             test.verify(original_boot.exit_code == 0, "source boot identity is unavailable")
 
-    with failure_path(LIVE):
+    with outcomes.step(LIVE, ends=False):
         live = _fork(test, original_boot.stdout, CONTENT, suspended=False)
-    with failure_path(SUSPENDED):
+    with outcomes.step(SUSPENDED, ends=False):
         with test.phase(f"{SUSPENDED}: rewrite the source disk after the live capture"):
             source.files.write(DISK_PATH, SEALED_CONTENT)
         suspended = _fork(test, original_boot.stdout, SEALED_CONTENT, suspended=True)
 
-    with failure_path(f"{LIVE} and {SUSPENDED}"):
+    with outcomes.step(LIVE, SUSPENDED, ends=False):
         with test.phase("retire the source before exercising the children's encryption again"):
             test.delete_sandbox(source)
             test.wait_until_deleted(source)
@@ -76,22 +79,23 @@ def encrypted_disk_forks(test: smoke.KindEcw) -> None:
         # Both forks landed off the source's worker, on the same one: one
         # cordon serves both restores, which run at once.
         with test.cross_node_restore.cordoned(live.node_name):
-            outcomes = run_concurrently(
-                [partial(_restore_child, test, path, child) for path, child in children]
+            restores = run_concurrently(
+                [partial(_restore_child, test, outcomes, path, child) for path, child in children]
             )
-        failure = primary_failure(outcomes)
+        failure = primary_failure(restores)
         if failure is not None:
             raise failure
     else:
         for path, child in children:
             with test.cross_node_restore.cordoned(child.node_name):
-                _restore_child(test, path, child)
+                _restore_child(test, outcomes, path, child)
 
 
-def _restore_child(test: smoke.KindEcw, path: str, child: _Child) -> None:
-    """Suspend the child and restore it, its worker cordoned by the caller."""
+def _restore_child(test: smoke.KindEcw, outcomes: PathOutcomes, path: str, child: _Child) -> None:
+    """Suspend the child and restore it, its worker cordoned by the caller;
+    the path's last step."""
 
-    with failure_path(path):
+    with outcomes.step(path):
         with test.phase(f"{path}: suspend and restore the child without the source sandbox"):
             # The two restores may run at once: an interrupted one stops here.
             cancellation_point()

@@ -25,7 +25,7 @@ from space_smoke.native_recovery import (
     stdout_bytes,
 )
 from space_smoke.registry import scenario
-from space_smoke.runtime import failure_path
+from space_smoke.runtime import PathOutcomes
 
 API_POD_KILL = "api pod kill"
 LEADER_FAILOVER = "leader failover"
@@ -87,12 +87,15 @@ def inline_work_survives_api_pod_kill_and_leader_failover(fixture: KindNativeHar
     """
 
     control = fixture.recovery
+    # The paths run in turn: a failure ends the scenario, and the paths it
+    # never reached say so in `path_outcomes`.
+    path_outcomes = PathOutcomes(fixture.context.record, (API_POD_KILL, LEADER_FAILOVER))
     # Before inline execution is on, so these creates do not run inline and
     # wait out the hold.
     with fixture.context.phase("prepare suspended and running sandboxes"):
-        with failure_path(API_POD_KILL):
+        with path_outcomes.step(API_POD_KILL, ends=False):
             killed = suspended_sandbox(fixture)
-        with failure_path(LEADER_FAILOVER):
+        with path_outcomes.step(LEADER_FAILOVER, ends=False):
             suspended = [suspended_sandbox(fixture) for _ in range(WAKES)]
             running = fixture.create_ready(timeout=120)
             ordering = fixture.create_ready(timeout=120)
@@ -102,9 +105,9 @@ def inline_work_survives_api_pod_kill_and_leader_failover(fixture: KindNativeHar
         ) as release_hold,
         control.owned_faults(),
     ):
-        with failure_path(API_POD_KILL):
+        with path_outcomes.step(API_POD_KILL):
             wake_survives_api_pod_kill(fixture, control, killed)
-        with failure_path(LEADER_FAILOVER):
+        with path_outcomes.step(LEADER_FAILOVER):
             load_survives_leader_failover(fixture, control, release_hold, suspended, running, ordering)
 
 

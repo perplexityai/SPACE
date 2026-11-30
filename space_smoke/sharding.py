@@ -28,12 +28,10 @@ from space_smoke.registry import Scenario, ScenarioRegistry
 # The warm-pool policy's follow of a new release uses the median of three
 # local Kind runs on a 32-CPU host with OTel telemetry (2026-11-28), to be
 # replaced by the CI median once CI has run it.
-# Each scenario merged from several (the native idle-suspend wakes, the
+# The scenarios merged from several (the native idle-suspend wakes, the
 # btrfs-send restore failures, the inline recovery pair and the encrypted
-# forks) uses the sum of its sources' medians less the time the merge saves,
-# and the orphaned-restore-pod GC its median less its dropped phase, each
-# saving the planned estimate; replace them with CI medians once CI has run
-# them.
+# forks) and the trimmed orphaned-restore-pod GC use the median of two Pull
+# CI runs on one tree (2026-11-30), halves rounded up.
 _DURATION_SECONDS = {
     "ecw": {
         "ecw.access_idle_reconnect_preserves_workspace": 21,
@@ -68,7 +66,7 @@ _DURATION_SECONDS = {
         "ecw.warm_pool_environment": 14,
         "ecw.warm_pool_shaped_claim": 14,
         "ecw.watcher_identity": 4,
-        "local.btrfs_send_restore_failures_fail_closed": 60,
+        "local.btrfs_send_restore_failures_fail_closed": 82,
         "local.btrfs_send_restore_pulls_parent_template": 42,
         "local.concurrent_restore_converges_to_one_execution": 58,
         # Three local Kind runs each, with Playwright's Chromium on the host,
@@ -84,7 +82,7 @@ _DURATION_SECONDS = {
         "local.console_turns_away_non_operators": 15,
         "local.deferred_btrfs_send_capture_restores_cross_node": 11,
         "local.ecw_template_build_from_oci_boots": 35,
-        "local.encrypted_disk_forks": 58,
+        "local.encrypted_disk_forks": 49,
         "local.encrypted_resuspend_preserves_cow": 33,
         "local.forced_drain_evacuates_sandbox": 18,
         "local.garbage_collectors_reclaim_independent_resources": 138,
@@ -174,7 +172,7 @@ _DURATION_SECONDS = {
         "native_concurrency.slow_reader": 5,
         "native_contract.command_attach_after_pause": 5,
         "native_contract.command_on_sandbox_not_running": 6,
-        "native_contract.access_wakes_idle_suspended_sandboxes": 50,
+        "native_contract.access_wakes_idle_suspended_sandboxes": 51,
         "native_contract.command_validation": 3,
         "native_contract.completed_delete_replay": 3,
         "native_contract.file_idempotency_across_origins": 3,
@@ -189,7 +187,7 @@ _DURATION_SECONDS = {
         "native_contract.token_scope": 3,
         "native_recovery.attached_stream_drains_through_data_plane_restart": 17,
         "native_recovery.command_survives_data_plane_restart": 16,
-        "native_recovery.inline_work_survives_api_pod_kill_and_leader_failover": 134,
+        "native_recovery.inline_work_survives_api_pod_kill_and_leader_failover": 125,
         "native_recovery.slow_operation_does_not_block_later_work": 21,
     },
 }

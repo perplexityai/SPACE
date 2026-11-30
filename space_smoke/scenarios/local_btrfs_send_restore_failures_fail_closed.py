@@ -20,10 +20,11 @@ CORRUPTED_TEMPLATE = "seed"
 # cluster has no storage location to pull it from, sbx-manager's
 # `GetTemplate` fails and the restore must fail there: nothing received,
 # nothing materialized, no template conjured from nowhere. Forcing, both
-# kind-only and compensated: the template is withheld from the cluster's
-# `template_release_storage_locations` first; the target worker never held
-# it, and template-manager's `delete-template` then guards that it stays
-# absent there. The rows are saved first, their restoration armed as a
+# kind-only and compensated: the template is landed on the target worker
+# first, by a short-lived sandbox started there from it, so the target holds
+# the parent as a warm worker does; then it is withheld from the cluster's
+# `template_release_storage_locations` and removed from the target
+# (template-manager's `delete-template`). The rows are saved first, their restoration armed as a
 # critical compensation before deletion, and put back inside the scenario
 # body, only after that sandbox, its pods and its local rows are gone: the
 # kubelet keeps retrying the failed restore pod, and a retry that can reach
@@ -43,9 +44,9 @@ CORRUPTED_TEMPLATE = "seed"
 # the corrupted stream's receive needs its parent there, where its failed
 # restore leaves a live local row that refuses the parent's removal. The two
 # sandboxes therefore run different templates: the parent-source path the
-# scenario's own minimal template, which no worker prefetches, so nothing but
-# its restore asks for it on the target; the corrupted stream the bench's
-# prefetched seed. The source is cordoned for both restores, so neither can
+# scenario's own minimal template, which no worker prefetches, so the target
+# holds it only because the short-lived sandbox put it there; the corrupted
+# stream the bench's prefetched seed. The source is cordoned for both restores, so neither can
 # reuse its retained local artifact.
 @smoke.scenario(
     "local.btrfs_send_restore_failures_fail_closed",
@@ -57,8 +58,9 @@ CORRUPTED_TEMPLATE = "seed"
 )
 def btrfs_send_restore_failures_fail_closed(test: smoke.KindEcw) -> None:
     """Two sandboxes suspended with the production stream codec on one worker
-    fail to restore onto the other, at once. One, restored while that worker
-    lacks its parent template and the cluster has no storage location for it:
+    fail to restore onto the other, at once. One, restored after its parent
+    template is removed from that worker, which held it, while the cluster has
+    no storage location for it:
     the client sees the failure, sbx-manager reports the restore failed at the
     template lookup, and no instance or template is materialized on that
     worker. The other, whose durable stream is corrupted in object storage:
@@ -75,6 +77,25 @@ def btrfs_send_restore_failures_fail_closed(test: smoke.KindEcw) -> None:
             source_worker = source.node_name
             target_node = test.suspend_codec.other_sandbox_worker(source_worker)
             test.record("target_node", target_node)
+
+    with failure_path(NO_PARENT):
+        with test.phase(f"{NO_PARENT}: land the run-owned template on the target"):
+            # With the source cordoned the create can only start on the
+            # target, which pulls the template for it. Deleted once running:
+            # the target keeps the template and no sandbox from it.
+            template = test.sandbox_template_name()
+            with restore.cordoned(source_worker):
+                lander = test.sandboxes.create()
+            landed = restore.current_placement(lander).node_name
+            test.verify(
+                landed == target_node,
+                "the template's short-lived sandbox did not start on the target",
+                target_node=target_node,
+                landed=landed,
+            )
+            test.delete_sandbox(lander)
+            test.wait_until_deleted(lander)
+            test.suspend_codec.expect_template_present(target_node, template)
 
     with failure_path(CORRUPTED):
         with test.phase("corrupted stream: create a second sandbox beside the first"):
@@ -137,10 +158,9 @@ def _suspend_and_corrupt(sandbox: smoke.KindEcw) -> None:
 def _no_parent_restore_fails(sandbox: smoke.KindEcw, target_node: str) -> None:
     codec = sandbox.suspend_codec
     template = sandbox.sandbox_template_name()
-    with sandbox.phase(f"{NO_PARENT}: withhold the parent's cluster storage; make sure the target lacks it"):
-        # The target never held the run-owned template: nothing prefetches
-        # it. The eviction, after the withholding, guards that it is still
-        # absent there and that no pull can bring it back.
+    with sandbox.phase(f"{NO_PARENT}: withhold the parent's cluster storage, then evict it from the target"):
+        # Withheld first: a removal while its storage is still listed could
+        # let a pull start that the restore then joins.
         codec.withhold_release_storage(template)
         codec.evict_template(target_node, template)
         since = codec.mark_since()

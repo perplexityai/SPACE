@@ -388,6 +388,41 @@ def failure_path(path: str) -> Iterator[None]:
         raise RuntimeError(f"{prefix}{type(error).__name__}: {error}") from error
 
 
+NOT_REACHED = "not reached"
+
+
+class PathOutcomes:
+    """Each path of a scenario that covers several, and how it ended, kept in
+    the scenario's evidence as `path_outcomes`.
+
+    A path reads `not reached` until it runs, so when an earlier failure ends
+    the scenario a red run still says which paths it never covered. A path
+    that ran reads `passed` or its failure.
+    """
+
+    def __init__(self, record: Callable[[str, object], None], names: Sequence[str]) -> None:
+        """`record` is the fixture's own evidence writer."""
+        self._outcomes: dict[str, str] = {name: NOT_REACHED for name in names}
+        record("path_outcomes", self._outcomes)
+
+    @contextmanager
+    def step(self, *names: str, ends: bool = True) -> Iterator[None]:
+        """One step of `names`, its failure named for them (`failure_path`).
+        A failure becomes each one's outcome; a step that `ends` its paths
+        marks them `passed`."""
+
+        try:
+            with failure_path(" and ".join(names)):
+                yield
+        except Exception as error:
+            for name in names:
+                self._outcomes[name] = f"{type(error).__name__}: {error}"[:500]
+            raise
+        if ends:
+            for name in names:
+                self._outcomes[name] = "passed"
+
+
 def _merge_evidence(
     parent: dict[str, object],
     evidence: Sequence[dict[str, object]],

@@ -4469,6 +4469,17 @@ class SuspendCodecAssertions:
             f"{template} after reclaiming cluster-deleted ones: {sorted(referencing)}"
         )
 
+    def expect_template_present(self, node_name: str, template: str) -> None:
+        """The template has at least one build on the worker."""
+
+        present = self._control.template_digest_dirs(node_name, template)
+        self._fixture.verify(
+            present != (),
+            "the template is not on the worker",
+            template=template,
+            worker_node=node_name,
+        )
+
     def expect_template_absent(self, node_name: str, template: str) -> None:
         remaining = self._control.template_digest_dirs(node_name, template)
         self._fixture.verify(
