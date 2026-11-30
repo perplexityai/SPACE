@@ -9,8 +9,10 @@ use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_direct_coordinator::DirectNodeRegistration;
 use pplx_space_feature_flags::FeatureFlagClient;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_status_store::test_support::SnapshotSeed;
 use pplx_space_postgres_pool::Db;
 use pplx_space_test_env::TestResult;
+use std::time::Duration;
 
 use crate::cluster_admission::{ClusterActivationClass, ClusterSandboxAdmission};
 use crate::test_support::{direct_substrate, enabled_config};
@@ -39,15 +41,44 @@ async fn stale_heartbeat_direct_worker_is_not_empty_cluster() -> TestResult {
         },
     )
     .await?;
-    sqlx::query(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, role,
-             scheduling_status, services, updated_at
-         )
-         VALUES ($1, NOW() - INTERVAL '1 hour', NOW() - INTERVAL '30 minutes', true, 'worker', 'ready', '[]'::jsonb, NOW() - INTERVAL '1 hour')",
+    // The worker published itself ready, then went quiet: its last
+    // observation is an hour old and went stale half an hour ago.
+    pplx_space_node_status_store::upsert_from_publish(
+        &db.pool,
+        &pplx_space_node_status_store::NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(Duration::from_secs(30 * 60).as_secs_f64()),
+            scheduling_status: Some("ready"),
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at:
+                pplx_space_node_status_store::LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: Duration::from_secs(30 * 60).as_secs_f64(),
+            environment_refs: pplx_space_node_status_store::EnvironmentRefsWrite::Clear,
+        },
     )
-    .bind(node_id)
-    .execute(&db.pool)
+    .await?;
+    pplx_space_node_status_store::test_support::upsert_snapshot(
+        &db.pool,
+        node_id,
+        SnapshotSeed {
+            reachable: true,
+            inventory: None,
+            stale_in_secs: -30.0 * 60.0,
+            observed_secs_ago: 60.0 * 60.0,
+            environment_refs_secs_ago: None,
+        },
+    )
     .await?;
 
     // No bucket → the only way this returns Ok is if the guard counted the

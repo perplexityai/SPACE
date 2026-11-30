@@ -164,18 +164,9 @@ async fn a_charged_start_records_its_client(
     let mut resident = creating_record(sandbox_id);
     resident.status = "stopped".to_string();
     worker.insert_new(resident).await?;
-    insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
+    insert_stopped_sandbox(&fixture.pool, sandbox_id, node_id).await?;
     insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET active_node_id = $2, placement = 'on_node', lifecycle = 'stopped'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
     seed_record(&fixture.pool, sandbox_id, PREVIOUS).await?;
 
     fixture

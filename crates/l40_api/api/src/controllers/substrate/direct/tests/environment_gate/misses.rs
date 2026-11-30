@@ -105,21 +105,9 @@ async fn on_fails_a_create_no_holder_was_refused_for_as_off_does() -> TestResult
     )
     .await?;
     insert_template_if_absent(&fixture.pool, "unheld").await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('unheld', 'fc', $1, jsonb_build_object('environment', $2::TEXT))"
-    ))
-    .bind(HASH)
-    .bind(E1)
-    .execute(&fixture.pool)
-    .await?;
+    register_release(&fixture.pool, "unheld", HASH, Some(E1)).await?;
     inventory_templates(&fixture.pool, &BTreeSet::from([holder]), "9.0.0").await?;
-    sqlx::query(sql!(
-        "UPDATE node_status_snapshots SET scheduling_status = 'draining' WHERE node_id = $1"
-    ))
-    .bind(holder)
-    .execute(&fixture.pool)
-    .await?;
+    publish_scheduling_status(&fixture.pool, holder, "draining").await?;
 
     // No worker holds `unheld`, and the only holder of the bound E1 build is
     // draining: the gate refused neither, so neither is a miss.

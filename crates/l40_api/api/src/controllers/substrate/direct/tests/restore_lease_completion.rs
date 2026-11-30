@@ -106,14 +106,7 @@ async fn completion_refuses_a_lease_another_claim_replaced() -> TestResult {
         .substrate
         .claim_direct_restore_lease(sandbox_id)
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .execute(&fixture.pool)
-    .await?;
+    expire_restore_lease(&fixture.pool, sandbox_id, stale.token).await?;
     let current = fixture
         .substrate
         .claim_direct_restore_lease(sandbox_id)

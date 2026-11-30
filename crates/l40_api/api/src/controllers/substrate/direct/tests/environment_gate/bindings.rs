@@ -28,14 +28,17 @@ async fn a_pull_takes_the_builds_binding_when_its_release_records_none() -> Test
         "9.0.0",
     )
     .await?;
-    inventory_templates(&fixture.pool, &BTreeSet::from([holder]), "9.0.0").await?;
-    // A release recorded before bindings.
-    sqlx::query(sql!(
-        "UPDATE template_releases SET execution_metadata = NULL WHERE template_name = $1"
-    ))
-    .bind(BOUND_E1)
-    .execute(&fixture.pool)
-    .await?;
+    inventory_builds(&fixture.pool, &BTreeSet::from([holder]), "9.0.0").await?;
+    // The E1 build's release records no binding, as one registered before
+    // bindings does.
+    for (template, environment) in TEMPLATES {
+        let binding = if template == BOUND_E1 {
+            None
+        } else {
+            environment
+        };
+        register_release(&fixture.pool, template, HASH, binding).await?;
+    }
 
     assert_eq!(
         pull_create(&gated(&fixture, On), BOUND_E1).await?,
@@ -54,14 +57,7 @@ async fn a_pull_takes_the_builds_binding_when_its_release_records_none() -> Test
 
     // A build no node holds yet takes its release's binding.
     insert_template_if_absent(&fixture.pool, "unheld").await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('unheld', 'fc', $1, jsonb_build_object('environment', $2::TEXT))"
-    ))
-    .bind(HASH)
-    .bind(E1)
-    .execute(&fixture.pool)
-    .await?;
+    register_release(&fixture.pool, "unheld", HASH, Some(E1)).await?;
     assert_eq!(
         pull_create(&gated(&fixture, On), "unheld").await?,
         BTreeSet::from([puller]),
@@ -143,12 +139,9 @@ async fn a_candidates_own_report_doesnt_unbind_a_bound_build() -> TestResult {
     )
     .await?;
     inventory_templates(&fixture.pool, &BTreeSet::from([unproven, good]), "9.0.0").await?;
-    sqlx::query(sql!(
-        "UPDATE node_template_inventory SET execution_metadata = NULL WHERE template_name = $1"
-    ))
-    .bind(BOUND_E1)
-    .execute(&fixture.pool)
-    .await?;
+    for node in [unproven, good] {
+        inventory(&fixture.pool, node, BOUND_E1, None, "9.0.0").await?;
+    }
 
     let on = gated(&fixture, On);
     assert_eq!(
@@ -211,13 +204,6 @@ async fn without_a_release_binding_each_candidate_is_gated_by_its_own_build() ->
     let split = "split";
     inventory(&fixture.pool, on_e0, split, Some(E0), "9.0.0").await?;
     inventory(&fixture.pool, on_e1, split, Some(E1), "9.0.0").await?;
-    sqlx::query(sql!(
-        "UPDATE node_template_inventory SET observed_at = NOW() + INTERVAL '1 minute'
-         WHERE node_id = $1"
-    ))
-    .bind(on_e1)
-    .execute(&fixture.pool)
-    .await?;
     let both = BTreeSet::from([on_e0, on_e1]);
 
     for gate in EnvironmentPlacementGate::ALL {
@@ -238,15 +224,7 @@ async fn without_a_release_binding_each_candidate_is_gated_by_its_own_build() ->
 
     // A node with evidence for E0 only, caching the E1-bound build, is
     // refused for it.
-    sqlx::query(sql!(
-        "UPDATE node_status_snapshots SET usable_environment_refs = ARRAY[$2],
-             known_environment_refs = ARRAY[$2]
-         WHERE node_id = $1"
-    ))
-    .bind(on_e1)
-    .bind(E0)
-    .execute(&fixture.pool)
-    .await?;
+    publish_environments(&fixture.pool, on_e1, &[E0]).await?;
     assert_eq!(
         cached_create(&gated(&fixture, On), split, CreateBootMode::Cold).await?,
         BTreeSet::from([on_e0])
@@ -327,15 +305,7 @@ async fn a_candidate_is_gated_by_the_build_it_holds_not_the_releases() -> TestRe
     for node in [runs_e0, lists_e1] {
         inventory(&fixture.pool, node, BOUND_E1, Some(E0), "9.0.0").await?;
     }
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ($1, 'fc', $2, jsonb_build_object('environment', $3::TEXT))"
-    ))
-    .bind(BOUND_E1)
-    .bind(HASH)
-    .bind(E1)
-    .execute(&fixture.pool)
-    .await?;
+    register_release(&fixture.pool, BOUND_E1, HASH, Some(E1)).await?;
 
     let on = gated(&fixture, On);
     assert_eq!(

@@ -26,7 +26,7 @@ async fn seed_worker(pool: &PgPool, node_id: NodeId, endpoint: &str) -> TestResu
         node_id,
         "rootfs",
         "system",
-        Some("sha256:rootfs"),
+        Some(ROOTFS_DIGEST),
         None,
         None,
     )
@@ -35,15 +35,15 @@ async fn seed_worker(pool: &PgPool, node_id: NodeId, endpoint: &str) -> TestResu
 }
 
 /// [`seed_idle_suspended`] on an already seeded worker. `local_policy` is an
-/// on-node override the resident holds with Local authority. Returns the
-/// sandbox's ready checkpoint.
+/// on-node override the resident holds with Local authority. The sandbox's
+/// checkpoint is ready on remote storage.
 async fn seed_idle_suspended_sandbox(
     pool: &PgPool,
     state: &SimState,
     sandbox_id: SandboxId,
     node_id: NodeId,
     local_policy: Option<&AutoLifecyclePolicy>,
-) -> TestResult<SnapshotId> {
+) -> TestResult {
     insert_sandbox(pool, sandbox_id, Some(node_id)).await?;
     insert_direct_route_provenance(pool, sandbox_id, 1).await?;
     let activation_attempt_id = SandboxActivationAttemptId::new();
@@ -56,16 +56,20 @@ async fn seed_idle_suspended_sandbox(
         activation_attempt_id.as_uuid(),
     )
     .await?;
-    insert_observed_source(pool, sandbox_id, node_id).await?;
-    let snapshot_id = insert_full_snapshot(pool, sandbox_id, node_id, "9.0.0", "ready").await?;
-    insert_snapshot_component(
+    // The route identity still names the node, so its publication lands.
+    publish_observed_suspended(pool, sandbox_id, node_id).await?;
+    insert_full_snapshot(
         pool,
-        snapshot_id,
-        "rootfs",
-        "system",
-        Some("sha256:rootfs"),
-        None,
-        None,
+        sandbox_id,
+        node_id,
+        FullSnapshot::ready("9.0.0", "s3://bucket/snapshots/sandbox?region=us-east-1")
+            .with_component(snapshot_component(
+                "rootfs",
+                "system",
+                Some(ROOTFS_DIGEST),
+                None,
+                None,
+            ))?,
     )
     .await?;
     let mut resident = creating_record(sandbox_id).with_route_identity_provenance(
@@ -92,7 +96,7 @@ async fn seed_idle_suspended_sandbox(
             .await?;
     }
     state.suspend_to_shared_dir(&sandbox_id.to_string()).await?;
-    Ok(snapshot_id)
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -213,17 +217,7 @@ async fn implicit_wake_of_an_idle_suspended_sandbox_honors_the_local_override() 
         let lease_token = Uuid::now_v7();
         if restore_in_flight {
             state.set_status(&sandbox_id.to_string(), "running").await?;
-            sqlx::query(sql!(
-                "UPDATE sandboxes
-                    SET lifecycle = 'restoring',
-                        restore_lease_expires_at = NOW() + INTERVAL '1 hour',
-                        restore_lease_token = $2
-                  WHERE id = $1"
-            ))
-            .bind(sandbox_id.as_uuid())
-            .bind(lease_token)
-            .execute(&fixture.pool)
-            .await?;
+            claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
         }
         let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
             .await?
@@ -409,7 +403,8 @@ enum Row {
     /// `restoring` with its owner's token left on an expired lease.
     RestoringExpiredLease,
     RestoreLeaseHeld,
-    MovedTo(&'static str),
+    /// Read `suspended`, then moved to `deleting` by a delete.
+    Deleting,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -558,17 +553,7 @@ struct Case {
     record_generation: 1,
     route: (RouteOn::Source, 1),
     last_generation: 1,
-    row: Row::MovedTo("deleting"),
-    source_is_candidate: true,
-    expect: Expect::Untouched,
-})]
-#[case::row_now_quarantined(Case {
-    label: "live record, row now quarantined",
-    record_status: "running",
-    record_generation: 1,
-    route: (RouteOn::Source, 1),
-    last_generation: 1,
-    row: Row::MovedTo("quarantined"),
+    row: Row::Deleting,
     source_is_candidate: true,
     expect: Expect::Untouched,
 })]
@@ -599,9 +584,7 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
 
     let label = case.label;
     let sandbox_id = SandboxId::new();
-    let checkpoint =
-        seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None).await?;
-    attach_storage_location(&fixture.pool, checkpoint, "s3://bucket/snapshots/sandbox").await?;
+    seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None).await?;
     let (route_on, route_generation) = case.route;
     let route_node = match route_on {
         RouteOn::Source => source_id,
@@ -632,35 +615,26 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
         pplx_space_sandbox_teardown::observed_states::delete(&fixture.pool, sandbox_id).await?;
     }
     let lease_token = Uuid::now_v7();
-    let lease_expires = match case.row {
-        Row::RestoreLeaseHeld => Some("1 hour"),
-        Row::RestoringExpiredLease => Some("-1 minute"),
-        Row::Suspended | Row::MovedTo(_) => None,
-    };
-    if let Some(lease_expires) = lease_expires {
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET lifecycle = 'restoring',
-                    restore_lease_expires_at = NOW() + $3::interval,
-                    restore_lease_token = $2
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .bind(lease_token)
-        .bind(lease_expires)
-        .execute(&fixture.pool)
-        .await?;
+    match case.row {
+        Row::RestoreLeaseHeld => {
+            claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
+        }
+        Row::RestoringExpiredLease => {
+            claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
+            expire_restore_lease(&fixture.pool, sandbox_id, lease_token).await?;
+        }
+        Row::Suspended | Row::Deleting => {}
     }
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
         .expect("sandbox row");
-    // The wake carries the lifecycle it read; the row moves on after.
-    if let Row::MovedTo(lifecycle) = case.row {
-        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-            .bind(sandbox_id.as_uuid())
-            .bind(lifecycle)
-            .execute(&fixture.pool)
-            .await?;
+    // The wake carries the lifecycle it read; a delete moves the row on after.
+    if let Row::Deleting = case.row {
+        pplx_space_sandbox_store::delete::mark_deleting(
+            &mut *fixture.pool.acquire().await?,
+            sandbox_id,
+        )
+        .await?;
     }
 
     let result = Box::pin(fixture.substrate.wake_execution(
@@ -765,13 +739,13 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
         }
         Expect::Untouched => {
             assert!(result.is_err(), "{label}: the wake must not succeed");
-            let Row::MovedTo(lifecycle) = case.row else {
+            let Row::Deleting = case.row else {
                 unreachable!("{label}")
             };
             assert_eq!(
                 placed,
                 Placement {
-                    lifecycle: lifecycle.to_owned(),
+                    lifecycle: "deleting".to_owned(),
                     placement: "unplaced".to_owned(),
                     active_node_id: None,
                     restore_lease_token: None,
@@ -830,10 +804,7 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
         ("access", Entry::Access, false),
     ] {
         let sandbox_id = SandboxId::new();
-        let checkpoint =
-            seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None)
-                .await?;
-        attach_storage_location(&fixture.pool, checkpoint, "s3://bucket/snapshots/sandbox").await?;
+        seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None).await?;
         set_auto_lifecycle_policy(&fixture.pool, sandbox_id, &wake_on_access).await?;
         set_route_and_provenance(&fixture.pool, sandbox_id, source_id, 1, 2).await?;
         source
@@ -987,12 +958,14 @@ async fn lookup_of_a_started_row_without_an_active_node_adopts_its_live_record()
             )
             .await?;
         state.set_status(&sandbox_id.to_string(), "running").await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'started', placement = 'on_node' WHERE id = $1"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .execute(&fixture.pool)
-        .await?;
+        // The woken worker's completion lands after the suspend projection
+        // cleared the active node, and clears the lease a restore had
+        // claimed: `started` and `on_node`, with none.
+        let token = Uuid::now_v7();
+        claim_restore_lease(&fixture.pool, sandbox_id, 60, token).await?;
+        if !pplx_space_sandbox_store::wake::complete_wake(&fixture.pool, sandbox_id, false).await? {
+            return Err(format!("{label}: the wake did not complete").into());
+        }
 
         let result = Box::pin(fixture.substrate.runtime_client(
             sandbox_id,

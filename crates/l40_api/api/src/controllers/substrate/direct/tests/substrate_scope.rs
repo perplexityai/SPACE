@@ -125,12 +125,7 @@ async fn placement_lookups_read_only_direct_nodes() -> TestResult {
     let on_kubernetes = SandboxId::new();
     for (sandbox_id, node_id) in [(on_direct, direct), (on_kubernetes, kubernetes)] {
         insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET active_node_id = target_node_id WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&fixture.pool)
-        .await?;
+        place_released_restore(&fixture.pool, sandbox_id, node_id).await?;
     }
 
     assert_eq!(fixture.substrate.sandbox_node(on_direct).await?.id, direct);
@@ -178,9 +173,18 @@ async fn restore_candidates_read_only_direct_nodes() -> TestResult {
     let held_by_direct = SandboxId::new();
     let held_by_kubernetes = SandboxId::new();
     for (sandbox_id, node_id) in [(held_by_direct, direct), (held_by_kubernetes, kubernetes)] {
-        insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-        insert_observed_source(&fixture.pool, sandbox_id, node_id).await?;
-        insert_full_snapshot(&fixture.pool, sandbox_id, node_id, "9.0.0", "failed").await?;
+        insert_observed_sandbox(&fixture.pool, sandbox_id, node_id).await?;
+        insert_full_snapshot(
+            &fixture.pool,
+            sandbox_id,
+            node_id,
+            FullSnapshot::new(
+                SnapshotState::Failed,
+                "9.0.0",
+                "s3://synthetic-bucket/failed?region=us-east-1",
+            ),
+        )
+        .await?;
     }
     let candidates = fixture
         .substrate
@@ -207,12 +211,11 @@ async fn restore_candidates_read_only_direct_nodes() -> TestResult {
     insert_ready_worker(&fixture.pool, source, "127.0.0.1:3", "9.0.0").await?;
     let durable = SandboxId::new();
     insert_sandbox(&fixture.pool, durable, Some(source)).await?;
-    insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         durable,
         source,
-        "9.0.0",
-        Some("s3://synthetic-bucket/durable"),
+        FullSnapshot::ready("9.0.0", "s3://synthetic-bucket/durable?region=us-east-1"),
     )
     .await?;
     let candidates = fixture.substrate.direct_restore_candidates(durable).await?;
