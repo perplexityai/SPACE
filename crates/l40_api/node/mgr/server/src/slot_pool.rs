@@ -704,19 +704,40 @@ impl NetworkPool {
         })
     }
 
+    /// Creates every missing slot as a healthy ready pooled slot in the root
+    /// namespace, as a pool fill does, leaving slots already ready that way.
+    /// Panics on any other slot.
     #[cfg(test)]
     pub(crate) fn set_all_slots_ready_for_test(&self) {
-        self.db
-            .lock()
-            .unwrap()
-            .raw()
-            .execute(
-                "UPDATE network_slots
-                 SET state = 'ready', health = 'healthy', pod_netns_path = NULL,
-                     lease_kind = ?1",
-                params![LeaseKind::Pooled.as_str()],
+        let conn = self.db.lock().unwrap();
+        let now = now_secs();
+        for slot in slots::all_slots(&conn).unwrap() {
+            let (slot_id, generation) = (slot.slot_id, slot.generation);
+            if slot.state == SlotState::Ready
+                && slot.health == SlotHealth::Healthy
+                && slot.sandbox_id.is_none()
+                && slot.pod_netns_path.is_none()
+                && slot.lease_kind == LeaseKind::Pooled
+            {
+                continue;
+            }
+            let claimed = slots::worker::claim_missing_for_create(
+                &conn,
+                slot_id,
+                generation,
+                slot.health.as_str(),
+                now,
             )
             .unwrap();
+            let created =
+                slots::worker::mark_created_ready(&conn, slot_id, generation, None, now).unwrap();
+            if (claimed, created) != (1, 1) {
+                panic!(
+                    "slot {slot_id} is neither missing nor a healthy ready pooled slot in the root namespace: {:?}/{:?}",
+                    slot.state, slot.health
+                );
+            }
+        }
     }
 
     pub fn config(&self) -> NetworkPoolConfig {

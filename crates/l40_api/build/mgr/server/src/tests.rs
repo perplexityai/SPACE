@@ -1243,12 +1243,9 @@ async fn stale_lease_owner_cannot_write_build_result() -> TestResult {
     tokio::time::sleep(Duration::from_millis(100)).await;
     {
         let conn = service.db.lock().unwrap();
-        let result_count: i64 = conn.raw().query_row(
-            "SELECT COUNT(*) FROM build_job_results WHERE job_id = ?1",
-            params![response.job_id],
-            |row| row.get(0),
-        )?;
-        assert_eq!(result_count, 0);
+        let result =
+            pplx_space_build_mgr_store::get_build_result(&conn, &response.job_id.parse()?)?;
+        assert!(result.is_none());
     }
     Ok(())
 }
