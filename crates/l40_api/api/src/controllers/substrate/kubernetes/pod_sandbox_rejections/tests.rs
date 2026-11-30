@@ -1024,11 +1024,9 @@ async fn a_sealed_refusal_reaches_only_the_sealed_wait() {
     let later = rejections.register("pod-later");
     let sealed = later.sealed();
     tokio::pin!(sealed);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut sealed)
-            .await
-            .is_err()
-    );
+    tokio::time::timeout(Duration::from_millis(20), &mut sealed)
+        .await
+        .expect_err("no sealed refusal is recorded for the pod yet");
     observed(&rejections, "pod-later", SEALED_REFUSAL);
     tokio::time::timeout(Duration::from_millis(100), sealed)
         .await
