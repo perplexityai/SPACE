@@ -838,6 +838,31 @@ pub(crate) fn substrate_db_error(
     SubstrateError::Failed { message }
 }
 
+/// Classify a restore claim that returned no outcome.
+///
+/// A claim refused because a registered capture, or the last placement, is
+/// stamped at or ahead of the database clock wrote nothing and lands once the
+/// clock has passed it. That's a retry of this sandbox, not a fleet
+/// condition, so it's [`SubstrateError::LockContention`]: the marked,
+/// retryable 503 with a short `Retry-After`, which the substrate's own
+/// predicates don't read as an unreachable runtime or node, as they do
+/// [`SubstrateError::Unavailable`].
+pub(crate) fn restore_claim_error(
+    what: &str,
+    error: pplx_space_sandbox_store::restore_lease::RestoreClaimError,
+) -> SubstrateError {
+    use pplx_space_sandbox_store::restore_lease::RestoreClaimError;
+    match error {
+        RestoreClaimError::CaptureAheadOfClock { .. } => {
+            tracing::warn!(%error, "restore claim refused; retryable");
+            SubstrateError::LockContention {
+                message: error.to_string(),
+            }
+        }
+        RestoreClaimError::Database(error) => substrate_db_error(what, &sqlx::Error::from(error)),
+    }
+}
+
 /// Postfix [`substrate_db_error`], so classifying a call site is a one-line
 /// change rather than a closure rewrite.
 ///
