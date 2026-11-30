@@ -25,17 +25,28 @@
 //!   `managed_by = 'space'` is not listed and its apply refuses.
 //! - T2 `t2_live_tick_repairs`
 
-use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_snapshot_model::SnapshotId;
+use pplx_space_snapshot_model::{ArtifactOrigin, LocalArtifactId};
 
 use std::time::Duration;
 
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db, try_pg_test_db};
 use pplx_space_durations::PositiveDuration;
 use pplx_space_sandbox_portability::fresh_ready_snapshot_exists;
+use pplx_space_sandbox_store as sandbox_store;
+use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+use pplx_space_sandbox_store::debug_reads::record;
+use pplx_space_sandbox_store::delete::mark_deleting;
+use pplx_space_sandbox_store::ingest::advance_published_activity;
+use pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown_preserving_placement_clock;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_sandbox_teardown::observed_states;
+use pplx_space_snapshot_store as snapshot_store;
+use pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -126,15 +137,12 @@ async fn insert_failed_sandbox(pool: &PgPool, spec: &FailedSandboxSpec) -> TestR
     .execute(pool)
     .await?;
     if !spec.current_marker {
-        sqlx::query(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = NULL,
-                    current_local_artifact_kind = NULL,
-                    current_local_artifact_origin = NULL
-              WHERE id = $1",
+        set_current_local_artifact(
+            &mut *pool.acquire().await?,
+            spec.sandbox_id,
+            None,
+            ArtifactOrigin::Suspend,
         )
-        .bind(spec.sandbox_id)
-        .execute(pool)
         .await?;
     }
     // Both clocks postdate the canonical snapshot (inserted below, 60s older).
@@ -168,13 +176,7 @@ async fn insert_failed_sandbox(pool: &PgPool, spec: &FailedSandboxSpec) -> TestR
     .await?;
 
     if let Some(status) = spec.observed_status {
-        sqlx::query(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '10.1.0.1', 'worker', 'k8s', 'ready')",
-        )
-        .bind(node_id)
-        .execute(pool)
-        .await?;
+        register_ready_node(pool, node_id, "10.1.0.1").await?;
         sqlx::query(
             "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, pid)
              VALUES ($1, $2, $3, $4)",
@@ -188,26 +190,27 @@ async fn insert_failed_sandbox(pool: &PgPool, spec: &FailedSandboxSpec) -> TestR
     }
 
     if spec.unassigned {
-        sqlx::query(
-            "UPDATE sandboxes
-                SET active_node_id = NULL, target_node_id = NULL, placement = 'unplaced'
-              WHERE id = $1",
+        unplace_after_pod_teardown_preserving_placement_clock(
+            &mut *pool.acquire().await?,
+            spec.sandbox_id,
         )
-        .bind(spec.sandbox_id)
-        .execute(pool)
         .await?;
     }
 
-    if spec.snapshot {
-        insert_ready_snapshot(
-            pool,
-            spec.sandbox_id,
-            artifact_id,
-            spec.snapshot_age_secs(),
-            "suspend",
+    let canonical_snapshot = if spec.snapshot {
+        Some(
+            insert_ready_snapshot(
+                pool,
+                spec.sandbox_id,
+                artifact_id,
+                spec.snapshot_age_secs(),
+                "suspend",
+            )
+            .await?,
         )
-        .await?;
-    }
+    } else {
+        None
+    };
     if spec.newer_distinct_snapshot {
         insert_ready_snapshot(
             pool,
@@ -229,17 +232,59 @@ async fn insert_failed_sandbox(pool: &PgPool, spec: &FailedSandboxSpec) -> TestR
         .await?;
     }
     if spec.activity_after_snapshot {
-        sqlx::query(
-            "UPDATE sandboxes
-                SET last_command_at = NOW() - make_interval(secs => $2::BIGINT),
-                    last_access_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .bind(spec.snapshot_age_secs().saturating_sub(30))
-        .execute(pool)
-        .await?;
+        // 30 s after the canonical snapshot, by the database clock that
+        // stamped it.
+        let snapshot_id =
+            canonical_snapshot.expect("activity after the snapshot needs the snapshot");
+        let at = snapshot_store::get(pool, snapshot_id)
+            .await?
+            .expect("snapshot row")
+            .timestamp()
+            + jiff::SignedDuration::from_secs(30);
+        publish_activity(pool, node_id, spec.sandbox_id, Some(at), at).await?;
     }
+    Ok(())
+}
+
+/// Publish `sandbox_id`'s activity from `node_id`, the node it is placed on,
+/// as a node's state publication does: its last access (when given) and its
+/// last command.
+async fn publish_activity(
+    pool: &PgPool,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+    last_access_at: Option<jiff::Timestamp>,
+    last_command_at: jiff::Timestamp,
+) -> TestResult {
+    advance_published_activity(
+        pool,
+        node_id,
+        serde_json::json!([{
+            "sandbox_id": sandbox_id.as_uuid(),
+            "last_access_at": last_access_at.map(|at| at.to_string()),
+            "last_command_at": last_command_at.to_string(),
+        }]),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Insert a `ready` Kubernetes worker `nodes` row at `address`, with no
+/// `node_k8s` row: the Direct registry's `register_node` is the store's one
+/// plain `nodes` insert.
+async fn register_ready_node(pool: &PgPool, node_id: NodeId, address: &str) -> TestResult {
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some(address),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Kubernetes,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
     Ok(())
 }
 
@@ -249,7 +294,7 @@ async fn insert_ready_snapshot(
     artifact_id: Uuid,
     age_secs: i64,
     origin: &str,
-) -> TestResult {
+) -> TestResult<SnapshotId> {
     let snapshot_id = SnapshotId::new();
     sqlx::query(
         "INSERT INTO snapshots
@@ -266,14 +311,24 @@ async fn insert_ready_snapshot(
     .bind(origin)
     .execute(pool)
     .await?;
-    sqlx::query(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         VALUES ($1, 's3://bucket/snapshot')",
+    // With a new id this is the store's one standalone location insert;
+    // like snapshot insert, it records the snapshot's org.
+    attach_fork_copy_location(
+        pool,
+        Uuid::now_v7(),
+        snapshot_id,
+        "s3://bucket/snapshot",
+        OrgId::from_uuid(SEED_ORG_ID),
     )
-    .bind(snapshot_id)
-    .execute(pool)
     .await?;
-    Ok(())
+    Ok(snapshot_id)
+}
+
+async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
+    Ok(record(pool, sandbox_id)
+        .await?
+        .expect("sandbox row")
+        .lifecycle)
 }
 
 fn min_age() -> PositiveDuration {
@@ -509,13 +564,7 @@ async fn f4_authoritative_state_races_skip() -> TestResult {
         .execute(&db.pool)
         .await?;
     let observed_node_id = NodeId::new();
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.1.0.200', 'worker', 'k8s', 'ready')",
-    )
-    .bind(observed_node_id)
-    .execute(&db.pool)
-    .await?;
+    register_ready_node(&db.pool, observed_node_id, "10.1.0.200").await?;
     sqlx::query(
         "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
          VALUES ($1, $2, 'started')",
@@ -524,10 +573,7 @@ async fn f4_authoritative_state_races_skip() -> TestResult {
     .bind(observed_node_id)
     .execute(&db.pool)
     .await?;
-    sqlx::query("UPDATE sandboxes SET lifecycle = 'deleting' WHERE id = $1")
-        .bind(lifecycle_change.sandbox_id)
-        .execute(&db.pool)
-        .await?;
+    mark_deleting(&mut *db.pool.acquire().await?, lifecycle_change.sandbox_id).await?;
 
     for candidate in &candidates {
         let outcome = store
@@ -590,10 +636,7 @@ async fn f4b_repair_reverts_only_a_row_still_failed() -> TestResult {
             .revert_failed_to_suspended(&candidate, min_age())
             .await?;
 
-        let lifecycle: String = sqlx::query_scalar("SELECT lifecycle FROM sandboxes WHERE id = $1")
-            .bind(spec.sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+        let lifecycle = lifecycle_of(&db.pool, spec.sandbox_id).await?;
         let (expected_outcome, expected_lifecycle) = if reverts {
             (ApplyOutcome::RevertedToSuspended, "suspended")
         } else {
@@ -620,19 +663,25 @@ async fn f4c_apply_rechecks_snapshot_eligibility() -> TestResult {
     let candidates = store.list_candidates(100, None, min_age()).await?;
     assert_eq!(candidates.len(), 1, "the repairable row is listed");
 
-    sqlx::query("UPDATE sandboxes SET last_command_at = NOW() WHERE id = $1")
-        .bind(spec.sandbox_id)
-        .execute(&db.pool)
-        .await?;
+    let node_id = record(&db.pool, spec.sandbox_id)
+        .await?
+        .expect("sandbox row")
+        .active_node_id
+        .expect("placed on a node");
+    publish_activity(
+        &db.pool,
+        node_id,
+        spec.sandbox_id,
+        None,
+        jiff::Timestamp::now(),
+    )
+    .await?;
     let outcome = store
         .revert_failed_to_suspended(&candidates[0], min_age())
         .await?;
 
     assert_eq!(outcome, ApplyOutcome::SkippedRaced);
-    let lifecycle: String = sqlx::query_scalar("SELECT lifecycle FROM sandboxes WHERE id = $1")
-        .bind(spec.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let lifecycle = lifecycle_of(&db.pool, spec.sandbox_id).await?;
     assert_eq!(lifecycle, "failed");
     Ok(())
 }
@@ -661,11 +710,10 @@ async fn f5_marker_stale_with_newer_suspend_snapshot_clears_marker() -> TestResu
         .await?;
     assert_eq!(outcome, ApplyOutcome::RevertedToSuspendedMarkerCleared);
 
-    let marker: Option<Uuid> =
-        sqlx::query_scalar("SELECT current_local_artifact_id FROM sandboxes WHERE id = $1")
-            .bind(spec.sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let marker = sandbox_store::get(&db.pool, spec.sandbox_id)
+        .await?
+        .expect("sandbox row")
+        .current_local_artifact_id;
     assert_eq!(marker, None, "stale marker must be cleared");
     Ok(())
 }
@@ -737,11 +785,11 @@ async fn f6_unassigned_frozen_failed_projection_repaired_and_purged() -> TestRes
         "suspended finalization must still clear observed readiness"
     );
 
-    let projection_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_observed_states WHERE sandbox_id = $1")
-            .bind(frozen.sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let projection_rows = i64::from(
+        observed_states::get_with_node(&db.pool, frozen.sandbox_id)
+            .await?
+            .is_some(),
+    );
     assert_eq!(
         projection_rows, 0,
         "the fossil projection must be purged with the flip, or the API \
@@ -766,10 +814,7 @@ async fn t2_live_tick_repairs() -> TestResult {
     let report = reconciler.tick().await;
     assert_eq!((report.reverted, report.raced, report.errors), (1, 0, 0));
 
-    let lifecycle: String = sqlx::query_scalar("SELECT lifecycle FROM sandboxes WHERE id = $1")
-        .bind(spec.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let lifecycle = lifecycle_of(&db.pool, spec.sandbox_id).await?;
     assert_eq!(lifecycle, "suspended");
     Ok(())
 }

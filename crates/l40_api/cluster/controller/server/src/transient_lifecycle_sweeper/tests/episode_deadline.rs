@@ -19,6 +19,7 @@ use pplx_space_api::controllers::substrate::{AbandonedRestoreRetirement, Substra
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
 use pplx_space_durations::PositiveDuration;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::debug_reads::executions;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::{TestEnv, TestResult};
 use sqlx::PgPool;
@@ -128,14 +129,10 @@ fn sink(
 }
 
 async fn execution_active(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active
-         )"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(executions(pool, sandbox_id)
+        .await?
+        .iter()
+        .any(|execution| execution.active))
 }
 
 /// Whether the select lists `sandbox_id`, and if so whether as overdue.

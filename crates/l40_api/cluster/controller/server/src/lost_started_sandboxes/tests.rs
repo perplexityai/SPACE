@@ -544,11 +544,23 @@ async fn t12_absence_must_last_the_grace_and_restarts_on_return() {
 // -----------------------------------------------------------------
 
 mod postgres_backed {
+    use pplx_space_accounts::OrgId;
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+    use pplx_space_node_model::NodeRole;
+    use pplx_space_node_registration_store::drain_write::{
+        DrainColumnsUpdate, update_drain_columns,
+    };
+    use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+    use pplx_space_sandbox_store::debug_reads::{executions, record};
+    use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
     use pplx_space_snapshot_model::SnapshotId;
+    use pplx_space_snapshot_store as snapshot_store;
+    use pplx_space_snapshot_store::delete_snapshot_catalog;
+    use pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location;
     use pplx_space_sql_locator::sql;
     use pplx_space_test_env::TestResult;
     use sqlx::PgPool;
+    use uuid::Uuid;
 
     use super::*;
     use crate::lifecycle_writer_test_support::{ExecutionSeed, insert_execution};
@@ -592,20 +604,34 @@ mod postgres_backed {
     }
 
     async fn insert_node(pool: &PgPool, node_id: NodeId, name: &str) -> TestResult {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by)
-             VALUES ($1, '10.9.8.7'::INET, 'worker', 'k8s')"
-        ))
-        .bind(node_id)
-        .execute(pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-        ))
-        .bind(node_id)
-        .bind(name)
-        .bind(NODE_UID)
-        .execute(pool)
+        register_k8s_worker(pool, node_id, name, NODE_UID).await
+    }
+
+    /// Register Kubernetes node `name` under `uid` as `node_id`, a `registered`
+    /// worker at `10.9.8.7`. Registering it again under another uid is a
+    /// same-name replacement's registration: it records the new uid, stamps
+    /// `node_k8s.updated_at`, and clears the node's drain columns, or is
+    /// refused while a drain engine holds the row.
+    async fn register_k8s_worker(
+        pool: &PgPool,
+        node_id: NodeId,
+        name: &str,
+        uid: &str,
+    ) -> TestResult {
+        register_k8s_node(
+            &mut *pool.acquire().await?,
+            K8sNodeRegistration {
+                node_id,
+                name,
+                uid,
+                role: NodeRole::Worker,
+                address: Some("10.9.8.7"),
+                state: "registered",
+                manage_state: false,
+                instance_id: None,
+            },
+            |_| {},
+        )
         .await?;
         Ok(())
     }
@@ -666,12 +692,15 @@ mod postgres_backed {
         .execute(pool)
         .await?;
         if state == "ready" {
-            sqlx::query(sql!(
-                "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-                 VALUES ($1, 's3://bucket/snapshot')"
-            ))
-            .bind(snapshot_id)
-            .execute(pool)
+            // With a new id this is the store's one standalone location insert;
+            // like snapshot insert, it records the snapshot's org.
+            attach_fork_copy_location(
+                pool,
+                Uuid::now_v7(),
+                snapshot_id,
+                "s3://bucket/snapshot",
+                OrgId::from_uuid(SEED_ORG_ID),
+            )
             .await?;
         }
         Ok(snapshot_id)
@@ -685,17 +714,17 @@ mod postgres_backed {
         pool: &PgPool,
         sandbox_id: SandboxId,
     ) -> TestResult<(String, Option<NodeId>, i64)> {
-        Ok(sqlx::query_as(sql!(
-            "SELECT s.lifecycle,
-                    s.active_node_id,
-                    (SELECT COUNT(*) FROM sandbox_k8s_executions e
-                      WHERE e.sandbox_id = s.id AND e.active)
-               FROM sandboxes s
-              WHERE s.id = $1"
+        let sandbox = record(pool, sandbox_id).await?.expect("sandbox row");
+        let active = executions(pool, sandbox_id)
+            .await?
+            .iter()
+            .filter(|execution| execution.active)
+            .count();
+        Ok((
+            sandbox.lifecycle,
+            sandbox.active_node_id,
+            i64::try_from(active)?,
         ))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await?)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -717,14 +746,16 @@ mod postgres_backed {
             sandbox_state(&db.pool, seeded.sandbox_id).await?,
             ("failed".to_string(), None, 0)
         );
-        let (state, active, terminated): (String, bool, bool) = sqlx::query_as(sql!(
-            "SELECT state, active, terminated_at IS NOT NULL
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND generation = 7"
-        ))
-        .bind(seeded.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let execution = executions(&db.pool, seeded.sandbox_id)
+            .await?
+            .into_iter()
+            .find(|execution| execution.generation == 7)
+            .expect("generation 7 execution");
+        let (state, active, terminated) = (
+            execution.state,
+            execution.active,
+            execution.terminated_at.is_some(),
+        );
         assert_eq!(
             (state.as_str(), active, terminated),
             ("forgotten", false, true)
@@ -750,12 +781,12 @@ mod postgres_backed {
             sandbox_state(&db.pool, seeded.sandbox_id).await?,
             ("started".to_string(), Some(seeded.node_id), 1)
         );
-        let state: String = sqlx::query_scalar(sql!(
-            "SELECT state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(seeded.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let state = executions(&db.pool, seeded.sandbox_id)
+            .await?
+            .into_iter()
+            .find(|execution| execution.active)
+            .expect("active execution")
+            .state;
         assert_eq!(
             state, "recovery_failed",
             "the next wake can still re-arm it"
@@ -827,10 +858,7 @@ mod postgres_backed {
         )
         .await?;
         assert!(listed(&store).await?.is_empty());
-        sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
-            .bind(other_node)
-            .execute(&db.pool)
-            .await?;
+        delete_snapshot_catalog(&mut *db.pool.acquire().await?, other_node).await?;
 
         // From the gone node, inside the settle window: a finalize may be in
         // flight.
@@ -843,10 +871,7 @@ mod postgres_backed {
         )
         .await?;
         assert!(listed(&store).await?.is_empty());
-        sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
-            .bind(recent)
-            .execute(&db.pool)
-            .await?;
+        delete_snapshot_catalog(&mut *db.pool.acquire().await?, recent).await?;
 
         // From the gone node, quiet past the window: dead, and finalized
         // `failed` with the flip.
@@ -861,11 +886,11 @@ mod postgres_backed {
         let candidates = listed(&store).await?;
         assert_eq!(candidates.len(), 1);
         assert!(store.mark_lost(&candidates[0]).await?);
-        let state: String = sqlx::query_scalar(sql!("SELECT state FROM snapshots WHERE id = $1"))
-            .bind(dead)
-            .fetch_one(&db.pool)
-            .await?;
-        assert_eq!(state, "failed");
+        let state = snapshot_store::get(&db.pool, dead)
+            .await?
+            .expect("snapshot row")
+            .state();
+        assert_eq!(state.as_str(), "failed");
         Ok(())
     }
 
@@ -905,12 +930,7 @@ mod postgres_backed {
         let candidate = listed(&store).await?.remove(0);
 
         // A same-name replacement registered after the EC2 lookup.
-        sqlx::query(sql!(
-            "UPDATE node_k8s SET k8s_node_uid = 'replacement-uid' WHERE node_id = $1"
-        ))
-        .bind(seeded.node_id)
-        .execute(&db.pool)
-        .await?;
+        register_k8s_worker(&db.pool, seeded.node_id, NODE_NAME, "replacement-uid").await?;
 
         assert!(!store.mark_lost(&candidate).await?);
 
@@ -933,11 +953,17 @@ mod postgres_backed {
             return Ok(());
         };
         let seeded = seed_stuck(&db.pool, true).await?;
-        sqlx::query(sql!(
-            "UPDATE nodes SET drain_phase = 'draining' WHERE id = $1"
-        ))
-        .bind(seeded.node_id)
-        .execute(&db.pool)
+        update_drain_columns(
+            &db.pool,
+            seeded.node_id,
+            DrainColumnsUpdate {
+                phase: Some("draining"),
+                set_started_at: false,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode: None,
+            },
+        )
         .await?;
         let store = LostStartedDbStore::new(db.pool.clone());
         assert!(listed(&store).await?.is_empty());
@@ -965,16 +991,7 @@ mod postgres_backed {
                 !store.mark_lost(&candidate).await?,
                 "{state} snapshot aged {age} from {source:?} must refuse the flip"
             );
-            sqlx::query(sql!(
-                "DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1"
-            ))
-            .bind(snapshot)
-            .execute(&db.pool)
-            .await?;
-            sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
-                .bind(snapshot)
-                .execute(&db.pool)
-                .await?;
+            delete_snapshot_catalog(&mut *db.pool.acquire().await?, snapshot).await?;
         }
 
         // A covering ready snapshot whose only location is orphaned can't be
@@ -1014,12 +1031,7 @@ mod postgres_backed {
         }
 
         // A wake that replaced the execution with a new generation refuses.
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
-        ))
-        .bind(seeded.sandbox_id)
-        .execute(&db.pool)
-        .await?;
+        finish_active(&db.pool, seeded.sandbox_id, "recovery_failed").await?;
         insert_failed_recovery(&db.pool, seeded.sandbox_id, 8).await?;
         assert!(!store.mark_lost(&candidate).await?);
 

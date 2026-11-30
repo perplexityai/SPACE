@@ -28,6 +28,7 @@
 //! `tests.rs`; in particular it never undoes the lossy age-out of a
 //! `suspending` or `restoring` row, so those undos are not characterized.
 
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +42,10 @@ use pplx_space_durations::PositiveDuration;
 use pplx_space_k8s_ids::{PodName, PodUid};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+use pplx_space_sandbox_store::debug_reads::{executions, record};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -190,6 +194,26 @@ async fn rewrite_lifecycle(pool: &PgPool, sandbox_id: SandboxId, via: &str) -> T
     let lifecycle = row(pool, sandbox_id).await?.lifecycle;
     set_lifecycle(pool, sandbox_id, via).await?;
     set_lifecycle(pool, sandbox_id, &lifecycle).await
+}
+
+/// The row's lifecycle and placement, and the `active` and `state` of its one
+/// execution.
+async fn lifecycle_placement_and_execution(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<(String, String, bool, String)> {
+    let sandbox = record(pool, sandbox_id).await?.expect("sandbox row");
+    let execution = executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .next()
+        .expect("execution row");
+    Ok((
+        sandbox.lifecycle,
+        sandbox.placement,
+        execution.active,
+        execution.state,
+    ))
 }
 
 async fn set_managed_by(pool: &PgPool, sandbox_id: SandboxId, managed_by: &str) -> TestResult {
@@ -729,15 +753,7 @@ async fn revert_cas_retires_only_the_observed_execution() -> TestResult {
             .is_some();
 
         let (lifecycle, placement, active, state): (String, String, bool, String) =
-            sqlx::query_as(sql!(
-                "SELECT s.lifecycle, s.placement, e.active, e.state
-               FROM sandboxes s
-               JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-              WHERE s.id = $1"
-            ))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?;
+            lifecycle_placement_and_execution(pool, sandbox_id).await?;
         // A retiring revert also unplaces the row, so it doesn't stay placed
         // if the best-effort cleanup that follows never runs.
         let expected = if retires {
@@ -788,12 +804,9 @@ async fn without_retirement_the_revert_moves_only_the_lifecycle() -> TestResult 
     .execute(pool)
     .await?;
     let placement_clock = || async {
-        sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(sql!(
-            "SELECT placement_changed_at FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await
+        record(pool, sandbox_id)
+            .await
+            .map(|row| row.expect("sandbox row").placement_changed_at)
     };
     let clock_before = placement_clock().await?;
     let fence = RetireFence::Pod(
@@ -811,15 +824,7 @@ async fn without_retirement_the_revert_moves_only_the_lifecycle() -> TestResult 
         .expect("the revert CAS claims");
 
     let (lifecycle, placement, active, state): (String, String, bool, String) =
-        sqlx::query_as(sql!(
-            "SELECT s.lifecycle, s.placement, e.active, e.state
-               FROM sandboxes s
-               JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-              WHERE s.id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await?;
+        lifecycle_placement_and_execution(pool, sandbox_id).await?;
     assert_eq!(
         (
             lifecycle.as_str(),
@@ -931,12 +936,12 @@ async fn revert_after_the_owner_commits_started_claims_nothing() -> TestResult {
 
     assert!(claimed.is_none(), "the revert must not claim a started row");
     assert_eq!(row(pool, sandbox_id).await?.lifecycle, "started");
-    let (active, state): (bool, String) = sqlx::query_as(sql!(
-        "SELECT active, state FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let execution = executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .next()
+        .expect("execution row");
+    let (active, state) = (execution.active, execution.state);
     assert_eq!((active, state.as_str()), (true, "running"));
     Ok(())
 }
@@ -962,12 +967,9 @@ async fn revert_undo_restores_the_placement_clock() -> TestResult {
     .execute(pool)
     .await?;
     let placement_clock = || async {
-        sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(sql!(
-            "SELECT placement_changed_at FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await
+        record(pool, sandbox_id)
+            .await
+            .map(|row| row.expect("sandbox row").placement_changed_at)
     };
     let original = placement_clock().await?;
 
@@ -1241,18 +1243,15 @@ async fn failed_active_repair_drops_a_disk_pin_and_keeps_a_full_pin() -> TestRes
         let seed = SandboxSeed::new("failed", "k8s").on_node(NodeId::new());
         insert_sandbox(pool, sandbox_id, &seed).await?;
         insert_execution(pool, sandbox_id, ExecutionSeed::RUNNING).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = $3,
-                    current_local_artifact_origin = $4
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(uuid::Uuid::now_v7())
-        .bind(kind)
-        .bind(origin)
-        .execute(pool)
+        set_current_local_artifact(
+            &mut *pool.acquire().await?,
+            sandbox_id,
+            Some((
+                LocalArtifactId::from_uuid(uuid::Uuid::now_v7()),
+                ArtifactKind::from_str(kind)?,
+            )),
+            ArtifactOrigin::from_str(origin)?,
+        )
         .await?;
 
         assert!(
