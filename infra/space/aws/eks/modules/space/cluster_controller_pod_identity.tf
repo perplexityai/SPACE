@@ -9,10 +9,9 @@
 #     can pause `ReplaceUnhealthy` / `Launch` during a node drain and let
 #     the targeted termination through without the ASG racing to replace
 #     it with a fresh instance the operator doesn't want yet.
-#   * `autoscaling:DescribeAutoScalingGroups` (no resource-level scope
-#     supported by AWS — `Resource = "*"`). Read-only state read used to
-#     verify suspended-process state and instance lifecycle before issuing
-#     the terminate.
+#   * `autoscaling:DescribeAutoScalingInstances` (no resource-level scope,
+#     so `Resource = "*"`). The v2 drain controller reads the lifecycle of
+#     its exact fenced instance before an unrecorded termination attempt.
 #   * `eks:DescribeNodegroup` and `eks:UpdateNodegroupConfig` on the
 #     worker EKS nodegroup(s). The reconciler uses these to read live
 #     scaling state and (during a multi-node rollout) shrink/expand the
