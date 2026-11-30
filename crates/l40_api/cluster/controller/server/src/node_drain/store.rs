@@ -2050,14 +2050,10 @@ impl SubstrateSink {
             if let Some(reported) = &fake.teardown_node_artifact {
                 return Ok(reported.clone());
             }
-            let pinned: Option<LocalArtifactId> = sqlx::query_scalar(sql!(
-                "SELECT current_local_artifact_id FROM sandboxes WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|err| EvacuateError::Lookup(err.to_string()))?
-            .flatten();
+            let pinned = sandbox_store::get(&self.pool, sandbox_id)
+                .await
+                .map_err(|err| EvacuateError::Lookup(err.to_string()))?
+                .and_then(|record| record.current_local_artifact_id);
             return Ok(NodeReportedArtifact {
                 present: true,
                 pinned_artifact: pinned,

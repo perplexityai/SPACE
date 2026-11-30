@@ -29,11 +29,15 @@ use std::sync::{Arc, Mutex};
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_test_env::TestResult;
+use serde_json::Value;
 use sqlx::PgPool;
 
 use super::*;
@@ -678,6 +682,35 @@ async fn cohort_restore_defers_rows_the_restore_sweep_would_not_list() -> TestRe
 // Give-up writes reachable without Kubernetes.
 // ---------------------------------------------------------------------------
 
+/// Register the Kubernetes Node of the worker `node_id` under `uid-observed`
+/// as an insert-only registration does (`manage_state: false`, no address): its
+/// `node_k8s` row, with the worker's `nodes` row as it is.
+async fn record_identity(pool: &PgPool, node_id: NodeId) -> TestResult {
+    admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .ok_or("node must exist before its Kubernetes identity")?;
+    let name = format!("synthetic-node-{node_id}");
+    let registered = register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: "uid-observed",
+            role: NodeRole::Worker,
+            address: None,
+            state: "registered",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    if !registered {
+        return Err(format!("node {node_id} must gain its node_k8s row").into());
+    }
+    Ok(())
+}
+
 async fn set_target_node(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
@@ -774,13 +807,7 @@ async fn gone_node_give_up_fails_only_resident_rows_of_the_node() -> TestResult 
     let pool = &db.pool;
     let sink = sink_without_suspend(pool);
     let node_id = insert_forced_draining_node(pool).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, 'uid-observed')"
-    ))
-    .bind(node_id)
-    .bind(format!("synthetic-node-{node_id}"))
-    .execute(pool)
-    .await?;
+    record_identity(pool, node_id).await?;
 
     let mut cases: Vec<(SandboxId, Row, bool)> = Vec::new();
     for stored in StoredSandboxLifecycle::all_as_str() {
@@ -852,13 +879,7 @@ async fn gone_node_mark_lost_fails_only_suspended_rows() -> TestResult {
     let pool = &db.pool;
     let sink = sink_without_suspend(pool);
     let node_id = insert_forced_draining_node(pool).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, 'uid-observed')"
-    ))
-    .bind(node_id)
-    .bind(format!("synthetic-node-{node_id}"))
-    .execute(pool)
-    .await?;
+    record_identity(pool, node_id).await?;
 
     let mut mismatches = Vec::new();
     for (stored, cells) in stored_lifecycle_matrix([None, Some("started")], EXPECTED) {

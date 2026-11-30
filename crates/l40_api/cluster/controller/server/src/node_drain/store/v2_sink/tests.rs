@@ -2,9 +2,27 @@
 //! report, the `drained` edge, the cancel, the terminate transaction and
 //! the listing.
 
+use std::str::FromStr;
+
+use pplx_space_accounts::OrgId;
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_cluster_pool::ClaimedSlotBindSource;
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_k8s_node_id::Ec2InstanceId;
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::direct::{AdminNodeRow, admin_node};
 use pplx_space_node_registration_store::drain_v2::StoredV2Status;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
+use pplx_space_sandbox_store::artifact_marker;
+use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
+use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::upload::finalize_attempt;
+use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot, SnapshotArtifact};
 use pplx_space_test_env::TestResult;
+use serde_json::Value;
 
 use super::*;
 
@@ -56,31 +74,31 @@ async fn catalog(
     kind: &str,
     state: &str,
 ) -> TestResult<Uuid> {
-    let snapshot = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
-                                artifact_kind, artifact_origin, org_id)
-         VALUES ($1, $2, $3, $4, NOW(), $5, $3,
-                 CASE WHEN $3 = 'disk' THEN 'stop' ELSE 'suspend' END, $6::UUID)"
-    ))
-    .bind(snapshot)
-    .bind(id)
-    .bind(kind)
-    .bind(state)
-    .bind(artifact)
-    .bind(ORG)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, $2, 's3://test-bucket/drain-v2?region=us-east-1', $3::UUID)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(snapshot)
-    .bind(ORG)
-    .execute(pool)
-    .await?;
-    Ok(snapshot)
+    let snapshot = SnapshotId::new();
+    let origin = if kind == "disk" {
+        ArtifactOrigin::Stop
+    } else {
+        ArtifactOrigin::Suspend
+    };
+    let new = NewSnapshot::new(
+        snapshot,
+        id,
+        SnapshotKind::from_str(kind)?,
+        SnapshotState::from_str(state)?,
+        OrgId::from_uuid(Uuid::parse_str(ORG)?),
+        ExactStorageUri::parse("s3://test-bucket/drain-v2?region=us-east-1")?,
+    )
+    .with_artifact(SnapshotArtifact::new(
+        Some(LocalArtifactId::from_uuid(artifact)),
+        ArtifactKind::from_str(kind)?,
+        origin,
+        None,
+    )?);
+    let (_, outcome) = pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &new).await?;
+    if outcome != InsertOutcome::Created {
+        return Err(format!("snapshot {snapshot} was already registered").into());
+    }
+    Ok(snapshot.as_uuid())
 }
 
 /// The row's pinned artifact and its kind.
@@ -111,17 +129,62 @@ async fn home(pool: &PgPool, id: SandboxId, node: Option<NodeId>) -> TestResult 
 
 /// Pin `artifact` as the row's current full artifact, as a suspend does.
 async fn pin_full(pool: &PgPool, id: SandboxId, artifact: Uuid) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2, current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(id)
-    .bind(artifact)
-    .execute(pool)
+    let artifact = LocalArtifactId::from_uuid(artifact);
+    artifact_marker::set_current_local_artifact(
+        &mut *pool.acquire().await?,
+        id,
+        Some((artifact, ArtifactKind::Full)),
+        ArtifactOrigin::Suspend,
+    )
+    .await?;
+    // The write checks only the id: read it back so a missing row fails here.
+    let pinned = sandbox_store::get(pool, id)
+        .await?
+        .and_then(|row| row.current_local_artifact_id);
+    if pinned != Some(artifact) {
+        return Err(format!("sandbox {id} must carry the pin, found {pinned:?}").into());
+    }
+    Ok(())
+}
+
+/// Generation 1 of `id`, active and `running` on `node_name`, tracking a pod
+/// with no UID yet.
+async fn first_generation(
+    pool: &PgPool,
+    id: SandboxId,
+    pod_name: &str,
+    pod_namespace: &str,
+    node_name: &str,
+) -> TestResult {
+    insert_first_generation(
+        &mut *pool.acquire().await?,
+        id,
+        &ClaimedSlotBindSource {
+            pod_name: pod_name.to_string(),
+            pod_namespace: pod_namespace.to_string(),
+            pod_uid: None,
+            pod_ip: None,
+            k8s_node_name: Some(node_name.to_string()),
+        },
+        Uuid::now_v7(),
+    )
     .await?;
     Ok(())
+}
+
+/// The node's admin row; a missing row fails.
+async fn node_row(pool: &PgPool, node_id: NodeId) -> TestResult<AdminNodeRow<Value, Value>> {
+    Ok(admin_node(pool, node_id)
+        .await?
+        .ok_or_else(|| format!("node {node_id} must exist"))?)
+}
+
+/// The row's `(active_node_id, target_node_id)`; a missing row fails.
+async fn homes(pool: &PgPool, id: SandboxId) -> TestResult<(Option<NodeId>, Option<NodeId>)> {
+    let record = sandbox_store::get(pool, id)
+        .await?
+        .ok_or_else(|| format!("sandbox {id} must exist"))?;
+    Ok((record.active_node_id, record.target_node_id))
 }
 
 async fn read(
@@ -387,10 +450,16 @@ async fn a_markerless_suspended_row_is_recorded_once_its_artifact_and_a_fresh_sn
         panic!("the reported artifact isn't ready");
     };
     assert!(reason.contains("reported one as ready"), "{reason}");
-    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-        .bind(snapshot)
-        .execute(pool)
-        .await?;
+    // The upload finalizes.
+    finalize_attempt(
+        pool,
+        SnapshotId::from_uuid(snapshot),
+        SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?
+    .ok_or("the reported artifact's upload must be open")?;
     assert_eq!(record(unplaced).await?, EvacuationRecord::Recorded);
     Ok(())
 }
@@ -517,15 +586,7 @@ async fn an_evacuation_waits_for_its_catalog_and_projection_and_skips_what_moved
     catalog(pool, unprojected, artifact, "full", "ready").await?;
     let woken = sandbox(pool, "started", Some(elsewhere)).await?;
     catalog(pool, woken, artifact, "full", "ready").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, state, k8s_node_name)
-         VALUES ($1, 1, $2, 'space', 'running', 'elsewhere')"
-    ))
-    .bind(woken)
-    .bind(format!("pod-{woken}"))
-    .execute(pool)
-    .await?;
+    first_generation(pool, woken, &format!("pod-{woken}"), "space", "elsewhere").await?;
     let stale = sandbox(pool, "started", Some(elsewhere)).await?;
     catalog(pool, stale, artifact, "full", "ready").await?;
     let unbound = sandbox(pool, "started", None).await?;
@@ -610,12 +671,8 @@ async fn the_report_and_the_drained_edge_need_the_rows_own_generation() -> TestR
         "another generation's edge"
     );
     assert!(advance_v2_drained(pool, node, 5).await?);
-    let (phase, status): (Option<String>, serde_json::Value) = sqlx::query_as(sql!(
-        "SELECT drain_phase, drain_status FROM nodes WHERE id = $1"
-    ))
-    .bind(node)
-    .fetch_one(pool)
-    .await?;
+    let row = node_row(pool, node).await?;
+    let (phase, status) = (row.drain_phase, row.drain_status.ok_or("a status")?);
     assert_eq!(phase.as_deref(), Some("drained"));
     assert_eq!(
         status["generation"], 5,
@@ -645,11 +702,7 @@ async fn the_cancel_clears_only_after_its_lift_and_only_its_generations_cancel()
         async { Ok::<_, String>(()) }
     };
     let cleared = |pool: PgPool, node: NodeId| async move {
-        let engine: Option<String> =
-            sqlx::query_scalar(sql!("SELECT drain_engine FROM nodes WHERE id = $1"))
-                .bind(node)
-                .fetch_one(&pool)
-                .await?;
+        let engine = node_row(&pool, node).await?.drain_engine;
         TestResult::Ok(engine.is_none())
     };
     // A cancel listed, then moved on by `moved_on` before the finish.
@@ -800,38 +853,72 @@ async fn the_cancel_clears_nothing_once_a_registration_waiting_on_the_row_commit
         Ok(false),
         "a clear that waited for the registration must read its new UID"
     );
-    let engine: Option<String> =
-        sqlx::query_scalar(sql!("SELECT drain_engine FROM nodes WHERE id = $1"))
-            .bind(node_id)
-            .fetch_one(pool)
-            .await?;
+    let engine = node_row(pool, node_id).await?.drain_engine;
     assert_eq!(engine.as_deref(), Some("v2"), "the cancel stays pending");
     Ok(())
 }
 
+/// Register the worker's Kubernetes Node under UID `uid`, naming `instance`,
+/// as an insert-only registration does (`manage_state: false`, no address): its
+/// `node_k8s` row, with the `nodes` row and its drain as they are.
 async fn identity(pool: &PgPool, node_id: NodeId, instance: Option<&str>) -> TestResult<String> {
+    node_row(pool, node_id).await?;
     let name = format!("worker-{}.synthetic.internal", node_id.as_uuid().simple());
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid, instance_id)
-         VALUES ($1, $2, 'uid', $3)"
-    ))
-    .bind(node_id)
-    .bind(&name)
-    .bind(instance)
-    .execute(pool)
+    let instance = instance
+        .map(|instance| Ec2InstanceId::parse(instance).ok_or("a synthetic instance id"))
+        .transpose()?;
+    let registered = register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: "uid",
+            role: NodeRole::Worker,
+            address: None,
+            state: "registered",
+            manage_state: false,
+            instance_id: instance.as_ref(),
+        },
+        |_| {},
+    )
     .await?;
+    if !registered {
+        return Err(format!("node {node_id} must gain its node_k8s row").into());
+    }
     Ok(name)
 }
 
+/// A publication fresh for a minute.
 async fn heartbeat(pool: &PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots
-            (node_id, observed_at, stale_after, reachable, services, updated_at)
-         VALUES ($1, NOW(), NOW() + INTERVAL '1 minute', TRUE, '[]'::JSONB, NOW())"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(60.0),
+            scheduling_status: None,
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 60.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
     .await?;
+    // The publication writes nothing for a node it doesn't find.
+    node_row(pool, node_id)
+        .await?
+        .status_observed_at
+        .ok_or("the heartbeat must have written a snapshot")?;
     Ok(())
 }
 
@@ -862,13 +949,13 @@ async fn durable(pool: &PgPool, id: SandboxId) -> TestResult {
 }
 
 async fn columns(pool: &PgPool, node_id: NodeId) -> TestResult<NodeColumns> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT drain_phase, drain_engine, drain_status, drain_last_error
-           FROM nodes WHERE id = $1"
+    let row = node_row(pool, node_id).await?;
+    Ok((
+        row.drain_phase,
+        row.drain_engine,
+        row.drain_status,
+        row.drain_last_error,
     ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 /// `(drain_phase, drain_engine, drain_status, drain_last_error)`.
@@ -1042,16 +1129,7 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
             }
             "held by an execution" => {
                 let id = sandbox(pool, "started", None).await?;
-                sqlx::query(sql!(
-                    "INSERT INTO sandbox_k8s_executions
-                        (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state,
-                         active)
-                     VALUES ($1, 1, 'space-sbx-synthetic', 'sandboxes', $2, 'running', TRUE)"
-                ))
-                .bind(id)
-                .bind(&name)
-                .execute(pool)
-                .await?;
+                first_generation(pool, id, "space-sbx-synthetic", "sandboxes", &name).await?;
                 holder = Some(id);
             }
             _ => {}
@@ -1091,12 +1169,7 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
             }
         }
         if let Some(id) = releasable {
-            let (active, target): (Option<NodeId>, Option<NodeId>) = sqlx::query_as(sql!(
-                "SELECT active_node_id, target_node_id FROM sandboxes WHERE id = $1"
-            ))
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
+            let (active, target) = homes(pool, id).await?;
             assert_eq!((active, target), (None, None), "{case}: released");
             let status = StoredV2Status::from_column(stored.as_ref())?.ok_or("status")?;
             assert_eq!(status.evacuated_total, [id.to_string()], "{case}: counted");
@@ -1331,11 +1404,7 @@ async fn the_terminated_delete_holds_its_guards_and_lets_go_on_a_reference() -> 
             node.k8s_node_uid = Some("uid-before".to_owned());
         }
         let outcome = delete_v2_terminated(pool, &node, 7, INSTANCE).await?;
-        let exists: bool =
-            sqlx::query_scalar(sql!("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1)"))
-                .bind(node_id)
-                .fetch_one(pool)
-                .await?;
+        let exists = admin_node::<Value, Value>(pool, node_id).await?.is_some();
         match case {
             "deleted" | "terminated recorded for the fence" => {
                 assert_eq!(outcome, TerminatedDelete::Deleted, "{case}");
@@ -1370,12 +1439,7 @@ async fn the_terminated_delete_holds_its_guards_and_lets_go_on_a_reference() -> 
                     columns(pool, node_id).await?,
                     (None, None, None, Some(got.clone()))
                 );
-                let (active, target): (Option<NodeId>, Option<NodeId>) = sqlx::query_as(sql!(
-                    "SELECT active_node_id, target_node_id FROM sandboxes WHERE id = $1"
-                ))
-                .bind(holder)
-                .fetch_one(pool)
-                .await?;
+                let (active, target) = homes(pool, holder).await?;
                 assert_eq!((active, target), (Some(node_id), Some(node_id)));
             }
             _ => {
@@ -1500,21 +1564,15 @@ async fn the_let_go_clears_only_the_row_the_tick_read() -> TestResult {
                 (None, None, None, Some("the trace".to_owned())),
                 "{case}"
             );
-            let mode: Option<String> =
-                sqlx::query_scalar(sql!("SELECT drain_mode FROM nodes WHERE id = $1"))
-                    .bind(node_id)
-                    .fetch_one(pool)
-                    .await?;
+            let mode = node_row(pool, node_id).await?.drain_mode;
             assert_eq!(mode, None, "{case}");
         } else {
             assert_eq!(stored, Some(status), "{case}");
         }
-        let lifecycle: (String, Option<NodeId>) = sqlx::query_as(sql!(
-            "SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1"
-        ))
-        .bind(pinned)
-        .fetch_one(pool)
-        .await?;
+        let record = sandbox_store::get(pool, pinned)
+            .await?
+            .ok_or("the pinned row must exist")?;
+        let lifecycle = (record.lifecycle, record.active_node_id);
         assert_eq!(lifecycle, ("started".to_owned(), Some(node_id)), "{case}");
     }
     Ok(())

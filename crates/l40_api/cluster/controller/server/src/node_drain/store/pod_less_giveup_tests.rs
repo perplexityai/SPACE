@@ -11,6 +11,8 @@ use pplx_space_api::controllers::substrate::kubernetes::GenerationTeardownEviden
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
 use pplx_space_durations::PositiveDuration;
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::debug_reads;
+use pplx_space_sandbox_teardown::observed_states;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
@@ -161,7 +163,7 @@ async fn give_up_asking<O: GenerationTeardownObserver>(
     })
 }
 
-#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq)]
 struct SandboxRow {
     lifecycle: String,
     placement: String,
@@ -170,26 +172,26 @@ struct SandboxRow {
 }
 
 async fn sandbox_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<SandboxRow> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT lifecycle, placement, active_node_id, target_node_id
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let record = sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    Ok(SandboxRow {
+        lifecycle: record.lifecycle,
+        placement: record.placement,
+        active_node_id: record.active_node_id,
+        target_node_id: record.target_node_id,
+    })
 }
 
 /// `(generation, state, active)` for every execution row, oldest first.
 async fn executions(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Vec<(i64, String, bool)>> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT generation, state, active
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1
-          ORDER BY generation"
-    ))
-    .bind(sandbox_id)
-    .fetch_all(pool)
-    .await?)
+    let mut rows: Vec<_> = debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .map(|row| (row.generation, row.state, row.active))
+        .collect();
+    rows.sort_by_key(|(generation, _, _)| *generation);
+    Ok(rows)
 }
 
 fn unplaced(lifecycle: &str) -> SandboxRow {
@@ -230,13 +232,11 @@ async fn insert_observed(
     Ok(())
 }
 
+/// The sandbox's observed-state rows: at most one, keyed by the sandbox.
 async fn observed_rows(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_observed_states WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(observed_states::get_with_node(pool, sandbox_id)
+        .await?
+        .map_or(0, |_| 1))
 }
 
 // -----------------------------------------------------------------

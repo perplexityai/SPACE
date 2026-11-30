@@ -7,8 +7,12 @@
 //! claims nothing and publishes nothing, and each sits beside the accepted
 //! shape so the refusal is the clause's.
 
+use pplx_space_sandbox_store::artifact_marker;
+use pplx_space_snapshot_model::ArtifactOrigin;
+
 use super::stopped_evacuation_tests::{
     TestResult, enqueued, forced_draining_node, insert_backup, insert_sandbox, marker_of,
+    set_current_artifact,
 };
 use super::*;
 
@@ -58,17 +62,7 @@ async fn re_placed(
     backup: Backup,
 ) -> TestResult<SandboxId> {
     let sandbox = insert_sandbox(pool, Some(node_id), "stopped").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'disk',
-                current_local_artifact_origin = 'stop'
-          WHERE id = $1"
-    ))
-    .bind(sandbox)
-    .bind(pin)
-    .execute(pool)
-    .await?;
+    set_current_artifact(pool, sandbox, pin, ArtifactKind::Disk).await?;
     let (owner, state, orphaned) = match backup {
         Backup::Durable => (sandbox, "ready", false),
         Backup::NotReady => (sandbox, "creating", false),
@@ -307,16 +301,21 @@ async fn a_re_placed_sandbox_started_and_stopped_since_drains_again() -> TestRes
         let re_placed_pin = LocalArtifactId::new();
         let sandbox = re_placed(&db.pool, node_id, re_placed_pin, Backup::Durable).await?;
         if start_cleared_the_pin {
-            sqlx::query(sql!(
-                "UPDATE sandboxes
-                    SET current_local_artifact_id = NULL,
-                        current_local_artifact_kind = NULL,
-                        current_local_artifact_origin = NULL
-                  WHERE id = $1"
-            ))
-            .bind(sandbox)
-            .execute(&db.pool)
+            artifact_marker::set_current_local_artifact(
+                &mut *db.pool.acquire().await?,
+                sandbox,
+                None,
+                ArtifactOrigin::Stop,
+            )
             .await?;
+            if sandbox_store::get(&db.pool, sandbox)
+                .await?
+                .ok_or("the sandbox row must exist")?
+                .current_local_artifact_id
+                .is_some()
+            {
+                return Err(format!("{shape}: the start must have cleared the pin").into());
+            }
         }
         // The stop after that start: a new pin, its backup already durable.
         let fresh_pin = LocalArtifactId::new();

@@ -17,13 +17,19 @@
 //! give-up's row check (`pplx_space_sandbox_store::pod_less_giveup::read_guards`),
 //! a read whose `row_matches` carries the guard.
 
-use pplx_space_accounts::NodeId;
-use pplx_space_db_test_fixtures::try_pg_test_db;
-use pplx_space_node_model::NodeDrainPhase;
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
+use pplx_space_node_model::{NodeDrainPhase, NodeRole};
+use pplx_space_node_registration_store::direct::admin_node;
 use pplx_space_node_registration_store::drain_reads;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_residency::ResidencyEvidence;
+use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
+use serde_json::Value;
 use sqlx::PgPool;
 
 use super::{
@@ -78,14 +84,30 @@ async fn node(pool: &PgPool, phase: &str, engine: Option<&str>) -> TestResult<No
     .bind(engine)
     .execute(pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-    ))
-    .bind(node_id)
-    .bind(format!("node-{node_id}"))
-    .bind(UID)
-    .execute(pool)
+    // Its Kubernetes Node, registered insert-only (`manage_state: false`, no
+    // address): the `node_k8s` row, with the `nodes` row and its drain as they are.
+    admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .ok_or("node must exist before its Kubernetes identity")?;
+    let name = format!("node-{node_id}");
+    let registered = register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: UID,
+            role: NodeRole::Worker,
+            address: None,
+            state: "registered",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    if !registered {
+        return Err(format!("node {node_id} must gain its node_k8s row").into());
+    }
     Ok(node_id)
 }
 
@@ -118,38 +140,43 @@ async fn snapshot_of(
     node_id: NodeId,
     state: &str,
 ) -> TestResult {
-    let snapshot_id = uuid::Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         VALUES ($1, $2, 'full', $3, $4, NOW())"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(state)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    if state == "ready" {
+    let snapshot_id = SnapshotId::new();
+    if state != "ready" {
         sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-             VALUES ($1, $2)"
+            "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
+             VALUES ($1, $2, 'full', $3, $4, NOW())"
         ))
         .bind(snapshot_id)
-        .bind(format!("s3://synthetic-bucket/{snapshot_id}"))
+        .bind(sandbox_id)
+        .bind(state)
+        .bind(node_id)
         .execute(pool)
         .await?;
+        return Ok(());
+    }
+    let snapshot = NewSnapshot::new(
+        snapshot_id,
+        sandbox_id,
+        SnapshotKind::Full,
+        SnapshotState::Ready,
+        OrgId::from_uuid(SEED_ORG_ID),
+        ExactStorageUri::parse(&format!(
+            "s3://synthetic-bucket/{snapshot_id}?region=us-east-1"
+        ))?,
+    )
+    .with_source_node_id(Some(node_id));
+    let (_, outcome) =
+        pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+    if outcome != InsertOutcome::Created {
+        return Err(format!("snapshot {snapshot_id} was already registered").into());
     }
     Ok(())
 }
 
 async fn phase(pool: &PgPool, node_id: NodeId) -> TestResult<Option<String>> {
-    Ok(
-        sqlx::query_scalar(sql!("SELECT drain_phase FROM nodes WHERE id = $1"))
-            .bind(node_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten(),
-    )
+    Ok(admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .and_then(|node| node.drain_phase))
 }
 
 /// A v1 writer keyed on drain phase.

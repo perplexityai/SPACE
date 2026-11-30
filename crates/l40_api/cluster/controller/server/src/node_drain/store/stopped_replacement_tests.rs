@@ -47,12 +47,10 @@ async fn mark(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResu
 }
 
 async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-    Ok(
-        sqlx::query_scalar::<_, String>(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?
+        .lifecycle)
 }
 
 /// **An encrypted stopped resident is never evacuated, and it holds its node.**

@@ -19,8 +19,15 @@
 //!    because on legacy rows the marker is NULL and naming it is what sends a
 //!    backup down the sandbox-id-only route.
 
-use pplx_space_db_test_fixtures::try_pg_test_db;
+use std::str::FromStr;
+
+use pplx_space_accounts::OrgId;
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
 use pplx_space_sandbox_residency::CENSUS_INVENTORY_MAX_AGE;
+use pplx_space_sandbox_store::node_local_backup_pending;
+use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot};
 use pplx_space_test_env::TestResult;
 use uuid::Uuid;
 
@@ -117,38 +124,43 @@ async fn insert_suspended_row(pool: &PgPool, node: NodeId) -> TestResult<Sandbox
 /// Make `sandbox` durable: a `state='ready'` full snapshot with a storage
 /// location, which is what `snapshot_durable_for_source_release` looks for.
 async fn make_durable(pool: &PgPool, sandbox: SandboxId, node: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "WITH inserted AS (
-             INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-             VALUES (space_uuid_v7(), $1, 'full', 'ready', $2, NOW())
-             RETURNING id
-         )
-         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         SELECT id, 's3://test-bucket/' || id FROM inserted"
-    ))
-    .bind(sandbox)
-    .bind(node)
-    .execute(pool)
-    .await?;
+    let snapshot_id = SnapshotId::new();
+    let storage_uri =
+        ExactStorageUri::parse(&format!("s3://test-bucket/{snapshot_id}?region=us-east-1"))?;
+    let snapshot = NewSnapshot::new(
+        snapshot_id,
+        sandbox,
+        SnapshotKind::Full,
+        SnapshotState::Ready,
+        OrgId::from_uuid(SEED_ORG_ID),
+        storage_uri,
+    )
+    .with_source_node_id(Some(node));
+    let (_, outcome) =
+        pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+    if outcome != InsertOutcome::Created {
+        return Err(format!("snapshot {snapshot_id} was already registered").into());
+    }
     Ok(())
 }
 
 /// Queue `sandbox` on `node` as holding an un-backed-up artifact of `kind`.
 /// Returns the artifact id, which the promotion assertions key on.
 async fn enqueue(pool: &PgPool, node: NodeId, sandbox: SandboxId, kind: &str) -> TestResult<Uuid> {
-    let artifact_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO node_local_backup_pending
-             (node_id, sandbox_id, artifact_id, artifact_kind)
-         VALUES ($1, $2, $3, $4)"
-    ))
-    .bind(node)
-    .bind(sandbox)
-    .bind(artifact_id)
-    .bind(kind)
-    .execute(pool)
+    let artifact_id = LocalArtifactId::new();
+    // The node's report of the one artifact; it skips a sandbox with no row.
+    let written = node_local_backup_pending::upsert_reported(
+        pool,
+        node,
+        &[sandbox],
+        &[artifact_id],
+        &[ArtifactKind::from_str(kind)?],
+    )
     .await?;
-    Ok(artifact_id)
+    if written != 1 {
+        return Err(format!("sandbox {sandbox} must be queued on node {node}").into());
+    }
+    Ok(artifact_id.as_uuid())
 }
 
 async fn analyze(pool: &PgPool) -> TestResult {
@@ -485,12 +497,9 @@ async fn a_wrongly_empty_queue_cannot_release_a_node_still_holding_an_artifact()
     // reports the believed-empty state — keying the premise on it would
     // quietly turn this into a test of the enumeration instead of a test of
     // the gate's independence.
-    let queued: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM node_local_backup_pending WHERE node_id = $1"
-    ))
-    .bind(node)
-    .fetch_one(pool)
-    .await?;
+    let queued = node_local_backup_pending::depth(pool, node, &[])
+        .await?
+        .depth;
     assert_eq!(
         queued, 0,
         "premise: the queue must hold nothing for this node, which is the \
