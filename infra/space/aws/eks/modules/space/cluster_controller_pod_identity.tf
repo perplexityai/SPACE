@@ -172,6 +172,7 @@ data "aws_iam_policy_document" "cluster_controller_asg_describe" {
 
     actions = [
       "autoscaling:DescribeAutoScalingGroups",
+      "autoscaling:DescribeAutoScalingInstances",
     ]
 
     resources = ["*"]
