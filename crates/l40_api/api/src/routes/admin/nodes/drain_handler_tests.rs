@@ -43,7 +43,13 @@ use super::tests::enter_direct_test_process;
 use super::{DrainAction, DrainPreviewError, V2DrainPreview, V2DrainProbe, apply_drain_action};
 use crate::controllers::sandbox::SandboxController;
 use crate::controllers::substrate::Substrate;
-use crate::controllers::substrate::kubernetes::tests::substrate_with_store_and_client;
+use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
+    ScriptedWorker, ScriptedWorkerConfig, start_scripted_worker,
+};
+use crate::controllers::substrate::kubernetes::tests::{
+    node_api_pod_on_node, substrate_with_store_and_client,
+    substrate_with_store_client_proxy_port_and_pods,
+};
 use crate::middleware::auth::AuthUser;
 use crate::models::User;
 use crate::routes::AppState;
@@ -55,10 +61,23 @@ use crate::user_role::UserRole;
 /// each test runs in a child process pinned to Direct (see
 /// [`super::tests::enter_direct_test_process`]) and swaps this substrate in.
 async fn kubernetes_state(pool: &PgPool) -> TestResult<AppState> {
+    let mut state = AppState::from_pool(pool.clone()).await?;
+    // `from_pool` reads `SPACE_DRAIN_V2_ENABLED` from the process: pin it
+    // off, and let each test that needs drain v2 turn it on.
+    state.drain_v2_enabled = false;
+    state.sandbox_controller = SandboxController::new(Substrate::from_kubernetes(
+        substrate_with_store_and_client(pool.clone(), unreachable_kube_client()),
+    ));
+    state.v2_drain_probe = std::sync::Arc::new(NoPreview);
+    Ok(state)
+}
+
+/// A Kubernetes API client that fails every request.
+fn unreachable_kube_client() -> kube::Client {
     use axum::http::{Request, Response};
     use kube::client::{Body, ClientBuilder};
 
-    let client = ClientBuilder::new(
+    ClientBuilder::new(
         tower::service_fn(|_req: Request<Body>| async {
             Err::<Response<Body>, Box<dyn std::error::Error + Send + Sync>>(
                 "drain_handler_tests: no Kubernetes API server is reachable".into(),
@@ -66,16 +85,7 @@ async fn kubernetes_state(pool: &PgPool) -> TestResult<AppState> {
         }),
         "space",
     )
-    .build();
-    let mut state = AppState::from_pool(pool.clone()).await?;
-    // `from_pool` reads `SPACE_DRAIN_V2_ENABLED` from the process: pin it
-    // off, and let each test that needs drain v2 turn it on.
-    state.drain_v2_enabled = false;
-    state.sandbox_controller = SandboxController::new(Substrate::from_kubernetes(
-        substrate_with_store_and_client(pool.clone(), client),
-    ));
-    state.v2_drain_probe = std::sync::Arc::new(NoPreview);
-    Ok(state)
+    .build()
 }
 
 /// A [`V2DrainProbe`] that answers every preview unreachable: no admin
@@ -2431,6 +2441,201 @@ async fn a_v2_drain_follows_the_nodes_preview_not_a_stale_stopped_row() -> TestR
             "{case}: the drain starts"
         );
         assert_eq!(probe.calls(), 1, "{case}");
+    }
+    Ok(())
+}
+
+/// `:force-upload-local-snapshots` against `node_id`, as the handler answers.
+async fn post_force_upload(
+    state: &AppState,
+    actor: &User,
+    node_id: NodeId,
+) -> TestResult<(StatusCode, serde_json::Value)> {
+    let response = super::apply_force_upload_local_snapshots(
+        State(state.clone()),
+        Extension(AuthUser(actor.clone())),
+        node_id,
+    )
+    .await
+    .into_response();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+    Ok((status, serde_json::from_slice(&bytes)?))
+}
+
+/// A suspended sandbox pinned to `node_id` with no snapshot in the catalog:
+/// one `:force-upload-local-snapshots` lists and asks the node to upload.
+async fn insert_pinned_local_only(
+    pool: &PgPool,
+    node_id: NodeId,
+) -> TestResult<pplx_space_sandbox_model::SandboxId> {
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row(
+        pool,
+        sandbox_id,
+        "suspended",
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    Ok(sandbox_id)
+}
+
+/// Gives `node_id` a `node_k8s` row, so its admin row names its Kubernetes
+/// node.
+async fn name_k8s_node(pool: &PgPool, node_id: NodeId) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
+    ))
+    .bind(node_id)
+    .bind(format!("ip-10-0-0-44-{node_id}"))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Swaps `state`'s substrate for one whose pod cache holds a ready node-api
+/// pod on `node_id`'s Kubernetes node, at `worker` on loopback, so an upload
+/// the handler asks of that node reaches `worker`.
+async fn reach_worker(
+    state: &mut AppState,
+    pool: &PgPool,
+    node_id: NodeId,
+    worker: &ScriptedWorker,
+) -> TestResult {
+    let k8s_node_name: String = sqlx::query_scalar(sql!(
+        "SELECT k8s_node_name FROM node_k8s WHERE node_id = $1"
+    ))
+    .bind(node_id)
+    .fetch_one(pool)
+    .await?;
+    let mut pod = node_api_pod_on_node(&format!("space-worker-{node_id}"), &k8s_node_name);
+    pod.metadata.annotations = Some(std::collections::BTreeMap::from([(
+        "space.pplx.net/node-api-port".to_string(),
+        worker.port.to_string(),
+    )]));
+    if let Some(status) = pod.status.as_mut() {
+        status.pod_ip = Some("127.0.0.1".to_string());
+    }
+    state.sandbox_controller = SandboxController::new(Substrate::from_kubernetes(
+        substrate_with_store_client_proxy_port_and_pods(
+            pool.clone(),
+            unreachable_kube_client(),
+            pplx_space_sandbox_pod::DEFAULT_SANDBOX_PROXY_PORT,
+            vec![pod],
+        ),
+    ));
+    Ok(())
+}
+
+/// The sandboxes `worker` was asked to upload a snapshot of, in arrival order.
+fn uploads_requested(worker: &ScriptedWorker) -> TestResult<Vec<String>> {
+    use prost::Message as _;
+
+    worker
+        .received("WorkerApi/EnqueueSandboxArtifactBackup")
+        .into_iter()
+        .map(|message| {
+            Ok(
+                pplx_space_sbx_mgr_client::proto::EnqueueArtifactBackupRequest::decode(message)?
+                    .sandbox_id,
+            )
+        })
+        .collect()
+}
+
+/// `:force-upload-local-snapshots` on a node whose drain is v2, in every
+/// phase and while its cancel is pending, is a 409 with its own code. A v1
+/// `drained` node and a v1 forced `draining` node still admit the call and
+/// ask the node to upload the pinned sandbox's snapshot, which the answer
+/// lists in `reuploaded` or `failed`; a gentle v1 drain and a node with no
+/// drain are still refused, without the code. No refused call asks the node
+/// for an upload.
+///
+/// Every node has a ready node-api pod at a scripted worker, which records the
+/// upload requests it gets. An upload the fan-out's re-check aborts is listed
+/// in `failed` as well, so the answer alone can't tell it from an attempted
+/// one; the worker's requests can.
+#[tokio::test(flavor = "current_thread")]
+async fn force_upload_is_refused_under_a_v2_drain_and_runs_under_v1() -> TestResult {
+    // Pinned to Direct as [`enter_direct_test_process`] pins it, with the
+    // plaintext transport and node-api credentials the scripted worker takes.
+    if !crate::test_support::enter_sim_worker_process_with_owned_token_files_and(&[(
+        "SPACE_K8S_CONTROL_PLANE",
+        Some(std::ffi::OsStr::new("false")),
+    )]) {
+        return Ok(());
+    }
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let mut state = kubernetes_state(&db.pool).await?;
+    let actor = managing_org_admin(&db.pool).await?;
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let v2_status = || Some(serde_json::json!({"generation": 42, "deadline_at": 0}));
+
+    for (case, phase) in [
+        ("v2 draining", Some("draining")),
+        ("v2 drained", Some("drained")),
+        ("v2 terminating", Some("terminating")),
+        ("v2 cancel pending", None),
+    ] {
+        let node_id = insert_k8s_node(&db.pool, phase, Some("v2"), v2_status()).await?;
+        let sandbox_id = insert_pinned_local_only(&db.pool, node_id).await?;
+        reach_worker(&mut state, &db.pool, node_id, &worker).await?;
+        let (status, body) = post_force_upload(&state, &actor, node_id).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        assert_eq!(
+            body["code"], "drain_v2_uploads_local_snapshots",
+            "{case}: {body}"
+        );
+        assert!(
+            !uploads_requested(&worker)?.contains(&sandbox_id.to_string()),
+            "{case}: the node was asked to upload"
+        );
+    }
+
+    for (case, phase, mode, runs) in [
+        ("v1 drained", Some("drained"), Some("gentle"), true),
+        ("v1 forced draining", Some("draining"), Some("forced"), true),
+        (
+            "v1 gentle draining",
+            Some("draining"),
+            Some("gentle"),
+            false,
+        ),
+        ("no drain", None, None, false),
+    ] {
+        let node_id = insert_node(&db.pool, phase, mode, false).await?;
+        name_k8s_node(&db.pool, node_id).await?;
+        let sandbox_id = insert_pinned_local_only(&db.pool, node_id).await?;
+        reach_worker(&mut state, &db.pool, node_id, &worker).await?;
+        let (status, body) = post_force_upload(&state, &actor, node_id).await?;
+        assert_eq!(
+            uploads_requested(&worker)?.contains(&sandbox_id.to_string()),
+            runs,
+            "{case}: whether the node was asked to upload: {body}"
+        );
+        if runs {
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            let answer: pplx_space_admin_protocol::ForceUploadLocalSnapshotsResponse =
+                serde_json::from_value(body.clone())?;
+            let attempted: Vec<_> = answer
+                .reuploaded
+                .iter()
+                .copied()
+                .chain(answer.failed.iter().map(|failure| failure.sandbox_id))
+                .collect();
+            assert_eq!(attempted, [sandbox_id], "{case}: {body}");
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+            assert!(body.get("code").is_none(), "{case}: {body}");
+        }
     }
     Ok(())
 }

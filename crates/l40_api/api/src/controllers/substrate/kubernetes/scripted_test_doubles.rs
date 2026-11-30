@@ -206,7 +206,7 @@ pub(super) struct GrpcCall {
 type CallLog = Arc<Mutex<Vec<GrpcCall>>>;
 
 #[derive(Clone)]
-pub(super) enum ScriptedReply {
+pub(crate) enum ScriptedReply {
     Status(tonic::Status),
     Message(Bytes),
     /// Never answer, for callers that bound the call with their own budget.
@@ -346,7 +346,7 @@ fn grpc_unary_ok(message: Bytes) -> http::Response<tonic::body::Body> {
         .expect("static gRPC response builds")
 }
 
-pub(super) struct ScriptedWorkerConfig {
+pub(crate) struct ScriptedWorkerConfig {
     /// Replies keyed by `Service/Method`.
     pub(super) replies: HashMap<&'static str, ScriptedReply>,
     /// Observers keyed by `Service/Method`, for scripted and forwarded calls
@@ -361,7 +361,7 @@ pub(super) struct ScriptedWorkerConfig {
 }
 
 impl ScriptedWorkerConfig {
-    pub(super) fn new(replies: impl IntoIterator<Item = (&'static str, ScriptedReply)>) -> Self {
+    pub(crate) fn new(replies: impl IntoIterator<Item = (&'static str, ScriptedReply)>) -> Self {
         Self {
             replies: replies.into_iter().collect(),
             observers: HashMap::new(),
@@ -371,8 +371,8 @@ impl ScriptedWorkerConfig {
     }
 }
 
-pub(super) struct ScriptedWorker {
-    pub(super) port: u16,
+pub(crate) struct ScriptedWorker {
+    pub(crate) port: u16,
     /// State behind every forwarded `WorkerApi` method.
     pub(super) sim: SimState,
     calls: CallLog,
@@ -390,7 +390,7 @@ impl Drop for ScriptedWorker {
 
 impl ScriptedWorker {
     /// Encoded request messages of every call to `method`, in arrival order.
-    pub(super) fn received(&self, method: &str) -> Vec<Bytes> {
+    pub(crate) fn received(&self, method: &str) -> Vec<Bytes> {
         self.calls
             .lock()
             .unwrap()
@@ -410,7 +410,7 @@ impl ScriptedWorker {
     }
 }
 
-pub(super) async fn start_scripted_worker(
+pub(crate) async fn start_scripted_worker(
     config: ScriptedWorkerConfig,
 ) -> Result<ScriptedWorker, BoxError> {
     let dir = tempfile::tempdir()?;
