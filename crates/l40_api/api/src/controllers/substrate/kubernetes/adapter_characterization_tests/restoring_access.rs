@@ -606,12 +606,7 @@ async fn a_failed_restore_rollback_deletes_its_pod_only_with_retirement_enabled(
             .expect("kube log")
             .iter()
             .any(|request| request.method == Method::DELETE);
-        let active: i64 = sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let active = active_execution_count(&db.pool, sandbox_id).await?;
         assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "suspended");
         assert_eq!(
             (deleted, active),

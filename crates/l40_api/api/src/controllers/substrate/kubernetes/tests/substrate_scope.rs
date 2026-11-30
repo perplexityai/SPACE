@@ -112,16 +112,30 @@ async fn builder_lookup_reads_only_kubernetes_nodes() -> TestResult {
     let kubernetes = NodeId::new();
     let direct = NodeId::new();
     for (node_id, managed_by, node_name) in [
-        (kubernetes, "k8s", "builder-kubernetes"),
-        (direct, "space", "builder-direct"),
+        (
+            kubernetes,
+            pplx_space_node_model::SubstrateKind::Kubernetes,
+            "builder-kubernetes",
+        ),
+        (
+            direct,
+            pplx_space_node_model::SubstrateKind::Space,
+            "builder-direct",
+        ),
     ] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '127.0.0.1', 'builder', $2, 'ready')"
-        ))
-        .bind(node_id)
-        .bind(managed_by)
-        .execute(&db.pool)
+        // The Direct registry's insert, used for its column set: no Kubernetes
+        // verb writes a `nodes` row without its `node_k8s` row.
+        pplx_space_node_registration_store::direct::registry::register_node(
+            &db.pool,
+            node_id,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some("127.0.0.1"),
+                role: pplx_space_node_model::NodeRole::Builder,
+                managed_by,
+                state: Some("ready"),
+                stamp_heartbeat: false,
+            },
+        )
         .await?;
         sqlx::query(sql!(
             "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"

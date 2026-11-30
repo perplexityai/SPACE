@@ -215,12 +215,19 @@ async fn sync_binds_a_registered_builder_to_its_node_uid() -> pplx_space_test_en
 
     // A registered builder: its node row, and its node_k8s row with no UID yet.
     let builder_id = space_k8s_node_id("builder-a", NodeRole::Builder.as_str());
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, last_heartbeat)
-         VALUES ($1, '10.0.0.5'::INET, 'builder', 'k8s', 'registered', NOW())"
-    ))
-    .bind(builder_id)
-    .execute(&db.pool)
+    // The Direct registry's insert, used for its column set: no Kubernetes
+    // verb writes a `nodes` row without its `node_k8s` row.
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        builder_id,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("10.0.0.5"),
+            role: NodeRole::Builder,
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            state: Some("registered"),
+            stamp_heartbeat: true,
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, 'builder-a', NULL)"
@@ -255,7 +262,6 @@ async fn sync_records_the_instance_an_aws_provider_id_names() -> pplx_space_test
     use crate::controllers::substrate::kubernetes::tests::substrate_with_store_client_pods_and_nodes;
     use axum::http::{Request, Response, StatusCode};
     use kube::client::{Body, ClientBuilder};
-    use pplx_space_sql_locator::sql;
 
     type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -301,20 +307,25 @@ async fn sync_records_the_instance_an_aws_provider_id_names() -> pplx_space_test
 
     // A row that already names an instance, from an earlier registration.
     let kept_id = space_k8s_node_id("worker-kept", NodeRole::Worker.as_str());
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.5'::INET, 'worker', 'k8s', 'ready')"
-    ))
-    .bind(kept_id)
-    .execute(&db.pool)
+    let kept_instance = pplx_space_k8s_node_id::Ec2InstanceId::parse("i-0000000c")
+        .ok_or("static instance id parses")?;
+    let mut tx = db.pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: kept_id,
+            name: "worker-kept",
+            uid: "worker-kept-uid",
+            role: NodeRole::Worker,
+            address: Some("10.0.0.5"),
+            state: "ready",
+            manage_state: true,
+            instance_id: Some(&kept_instance),
+        },
+        |_| {},
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid, instance_id)
-         VALUES ($1, 'worker-kept', 'worker-kept-uid', 'i-0000000c')"
-    ))
-    .bind(kept_id)
-    .execute(&db.pool)
-    .await?;
+    tx.commit().await?;
 
     substrate
         .sync_labeled_nodes_to_db(Duration::from_secs(600), 10)
@@ -327,11 +338,14 @@ async fn sync_records_the_instance_an_aws_provider_id_names() -> pplx_space_test
         ("worker-none", None),
         ("worker-kept", Some("i-0000000c")),
     ] {
-        let instance_id: Option<String> =
-            sqlx::query_scalar(sql!("SELECT instance_id FROM node_k8s WHERE node_id = $1"))
-                .bind(space_k8s_node_id(name, NodeRole::Worker.as_str()))
-                .fetch_one(&db.pool)
-                .await?;
+        let mut tx = db.pool.begin().await?;
+        let (_, instance_id) = pplx_space_node_registration_store::locks::share_lock_k8s_identity(
+            &mut *tx,
+            space_k8s_node_id(name, NodeRole::Worker.as_str()),
+        )
+        .await?
+        .ok_or("no node_k8s row")?;
+        tx.commit().await?;
         assert_eq!(instance_id.as_deref(), expected, "{name}");
     }
     Ok(())

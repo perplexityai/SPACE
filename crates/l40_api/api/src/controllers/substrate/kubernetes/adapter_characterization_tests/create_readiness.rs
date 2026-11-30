@@ -117,13 +117,15 @@ fn requested_pod_name(request: &KubeRequest) -> String {
 }
 
 async fn active_attempt(pool: &PgPool, sandbox_id: SandboxId) -> Result<Option<Uuid>, BoxError> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(pplx_space_sandbox_store::k8s_executions::active_execution(
+        pool,
+        sandbox_id,
+        IGNORED_AGE_SECS,
+    )
+    .await?
+    .ok_or("no active execution")?
+    .activation_attempt_id
+    .map(|attempt| attempt.as_uuid()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

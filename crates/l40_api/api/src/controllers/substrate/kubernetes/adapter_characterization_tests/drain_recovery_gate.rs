@@ -44,12 +44,9 @@ async fn started_on_a_v2_node(
 }
 
 async fn executions(pool: &PgPool, sandbox_id: SandboxId) -> Result<i64, BoxError> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(i64::try_from(
+        debug_reads::executions(pool, sandbox_id).await?.len(),
+    )?)
 }
 
 /// The recovery gate's refusal: the drain's 503 with `Retry-After`.

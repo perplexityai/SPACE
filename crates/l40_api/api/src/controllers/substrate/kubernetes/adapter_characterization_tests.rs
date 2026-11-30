@@ -25,6 +25,7 @@ use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::{SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_ID_ANNOTATION};
+use pplx_space_sandbox_store::debug_reads;
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::TemplateName;
 use sqlx::PgPool;
@@ -40,6 +41,10 @@ type TestResult = Result<(), BoxError>;
 /// dial, so a regression that reaches for a runtime fails to connect instead
 /// of reaching whatever listens on this host's loopback.
 const UNDIALED_POD_IP: &str = "192.0.2.1";
+
+/// The age limit the execution reads take for their `create_age_expired`
+/// flag, which these tests don't read.
+const IGNORED_AGE_SECS: i64 = 0;
 
 /// The columns these tests vary on an active `sandbox_k8s_executions` row.
 struct ExecutionSeed<'a> {
@@ -95,12 +100,10 @@ async fn insert_execution(
 }
 
 async fn sandbox_lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> Result<String, BoxError> {
-    Ok(
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?
+        .lifecycle)
 }
 
 /// `(state, active, pod_uid, pod_ip)` of one execution generation, with an
@@ -122,12 +125,13 @@ async fn execution_row(
 }
 
 async fn active_execution_count(pool: &PgPool, sandbox_id: SandboxId) -> Result<i64, BoxError> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let executions = debug_reads::executions(pool, sandbox_id).await?;
+    Ok(i64::try_from(
+        executions
+            .iter()
+            .filter(|execution| execution.active)
+            .count(),
+    )?)
 }
 
 /// A sandbox pod stamped with the identity annotations the create path writes.

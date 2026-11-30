@@ -81,12 +81,7 @@ async fn create_execution_backpressure_refuses_before_claiming_an_execution(
         "{backpressure:?}: expected a retryable refusal, got {:?}",
         outcome.map(|outcome| outcome.sandbox_id)
     );
-    let executions: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let executions = debug_reads::executions(&db.pool, sandbox_id).await?.len();
     assert_eq!(
         executions, 0,
         "{backpressure:?}: no execution may be claimed"
@@ -231,19 +226,8 @@ const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111
 /// substrate with the gate on whose apiserver records the pod create and
 /// refuses it, so the create stops at the POST.
 async fn gated_create_fixture(pool: &PgPool) -> Result<(KubernetesSubstrate, KubeLog), BoxError> {
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id) VALUES ($1, 'seed', $2)
-         ON CONFLICT (name) DO NOTHING"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(pplx_space_db_test_fixtures::SEED_ORG_ID)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "DELETE FROM template_releases WHERE template_name = 'seed'"
-    ))
-    .execute(pool)
-    .await?;
+    super::super::tests::environment_placement::seed_template(pool).await?;
+    pplx_space_template_release_store::removal::delete_releases_of_template(pool, "seed").await?;
     sqlx::query(sql!(
         "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
          VALUES ('seed', 'fc', 'sha256:seed', $1)"

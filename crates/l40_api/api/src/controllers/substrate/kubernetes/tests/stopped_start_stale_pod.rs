@@ -6,7 +6,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_test_env::TestResult;
 
@@ -56,15 +55,20 @@ async fn a_start_that_meets_a_stale_pod_keeps_the_stopped_sandbox_on_its_node() 
         .ensure_pod_exists(&sandbox, None, None, None, Default::default())
         .await?;
 
-    let after_conflict: (String, String, bool, Option<NodeId>) = sqlx::query_as(
-        "SELECT s.lifecycle, e.state, e.active, s.active_node_id
-           FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.generation = 1
-          WHERE s.id = $1",
-    )
-    .bind(sandbox_id)
-    .fetch_one(&pool)
-    .await?;
+    let row = pplx_space_sandbox_store::get(&pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?;
+    let execution = pplx_space_sandbox_store::debug_reads::executions(&pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 1)
+        .ok_or("no generation-1 execution")?;
+    let after_conflict = (
+        row.lifecycle,
+        execution.state,
+        execution.active,
+        row.active_node_id,
+    );
     assert_eq!(
         after_conflict,
         (

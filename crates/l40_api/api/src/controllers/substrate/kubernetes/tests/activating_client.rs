@@ -26,18 +26,19 @@ async fn sandbox_with_a_lost_background_execution(pool: &sqlx::PgPool) -> TestRe
     let sandbox_id = SandboxId::new();
     let artifact_id = Uuid::now_v7();
     insert_test_sandbox_row(pool, sandbox_id, "started").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend',
-                activating_client_id = 'background-client'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(artifact_id)
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+        &mut *tx,
+        sandbox_id,
+        Some((
+            pplx_space_snapshot_model::LocalArtifactId::from_uuid(artifact_id),
+            pplx_space_snapshot_model::ArtifactKind::Full,
+        )),
+        pplx_space_snapshot_model::ArtifactOrigin::Suspend,
+    )
     .await?;
+    record_activating_client(&mut tx, sandbox_id, "background-client").await?;
+    tx.commit().await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         pool,
         sandbox_id,
@@ -56,6 +57,43 @@ async fn sandbox_with_a_lost_background_execution(pool: &sqlx::PgPool) -> TestRe
     .execute(pool)
     .await?;
     Ok(sandbox_id)
+}
+
+/// The age limit the execution status read takes for its `create_age_expired`
+/// flag, which this test doesn't read.
+const IGNORED_AGE_SECS: i64 = 0;
+
+/// Record `client` as the sandbox's activating client, as tracking a pod
+/// labeled with it does.
+async fn record_activating_client(
+    tx: &mut sqlx::PgConnection,
+    sandbox_id: SandboxId,
+    client: &str,
+) -> TestResult {
+    let recorded = pplx_space_sandbox_store::attribute_runtime::set_activating_client(
+        tx,
+        sandbox_id,
+        Some(&ClientId::parse(client)?),
+    )
+    .await?;
+    if !recorded {
+        return Err("the activating client was not recorded".into());
+    }
+    Ok(())
+}
+
+/// The sandbox's activating-client record.
+async fn activating_client_record(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<Option<String>> {
+    Ok(
+        pplx_space_sandbox_store::row_reads::activation_record(pool, sandbox_id)
+            .await?
+            .ok_or("no sandbox row")?
+            .activating_client_id
+            .map(|client| client.as_str().to_string()),
+    )
 }
 
 #[rstest::rstest]
@@ -117,12 +155,7 @@ async fn a_rebuilt_pod_is_labeled_with_its_activating_client(
         expected,
         "the pod's label"
     );
-    let record: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT activating_client_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&pool)
-    .await?;
+    let record = activating_client_record(&pool, sandbox_id).await?;
     assert_eq!(
         record.as_deref(),
         expected,
@@ -306,12 +339,9 @@ async fn a_record_only_repair_leaves_the_execution_state_alone() -> TestResult {
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-failed-recovery-g1";
     insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET activating_client_id = 'stale-client' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&pool)
-    .await?;
+    let mut tx = pool.begin().await?;
+    record_activating_client(&mut tx, sandbox_id, "stale-client").await?;
+    tx.commit().await?;
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions
              (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip, state, active)
@@ -352,15 +382,19 @@ async fn a_record_only_repair_leaves_the_execution_state_alone() -> TestResult {
 
     let _ = substrate.resolve_pod_ip(sandbox_id).await;
 
-    let (state, record): (String, Option<String>) = sqlx::query_as(sql!(
-        "SELECT e.state, s.activating_client_id
-           FROM sandbox_k8s_executions e
-           JOIN sandboxes s ON s.id = e.sandbox_id
-          WHERE e.sandbox_id = $1 AND e.active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&pool)
-    .await?;
+    let status = pplx_space_sandbox_store::k8s_executions::active_execution_status(
+        &pool,
+        sandbox_id,
+        IGNORED_AGE_SECS,
+    )
+    .await?
+    .ok_or("no active execution")?;
+    let (state, record) = (
+        status.state,
+        status
+            .activating_client_id
+            .map(|client| client.as_str().to_string()),
+    );
     assert_eq!(
         record.as_deref(),
         Some("labeled-client"),
@@ -426,12 +460,7 @@ async fn attribution_off_leaves_the_pod_unlabeled_and_the_record_alone() -> Test
         None,
         "the pod is unlabeled"
     );
-    let record: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT activating_client_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&pool)
-    .await?;
+    let record = activating_client_record(&pool, sandbox_id).await?;
     assert_eq!(
         record.as_deref(),
         Some("background-client"),
