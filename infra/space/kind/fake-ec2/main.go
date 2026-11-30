@@ -1,6 +1,6 @@
 // Command space-kind-fake-ec2 is the Kind-only EC2 endpoint the
 // cluster-controller calls through AWS_ENDPOINT_URL_EC2
-// (infra/space/kind/charts/space-kind-fake-ec2). It answers two calls from
+// (infra/space/kind/charts/space-kind-fake-ec2). It answers calls from
 // the cluster's Node objects, which stand in for the instances behind them:
 //
 //   - DescribeInstances filtered on one private-dns-name, which the
@@ -12,6 +12,9 @@
 //     its Kind worker a fake AWS providerID (aws:///<zone>/i-<17 hex>):
 //     space_smoke's set_kind_worker_provider_id re-registers the worker's
 //     Node under it, so its instance has an ID to ask about;
+//   - Auto Scaling's DescribeAutoScalingInstances for one explicit ID,
+//     which the v2 drain uses before dispatch: Node-backed instances read
+//     InService, marked instances read Terminated, and other IDs are absent;
 //   - Auto Scaling's TerminateInstanceInAutoScalingGroup, which the
 //     node-drain `aws` terminator calls through AWS_ENDPOINT_URL_AUTO_SCALING
 //     (the same listener) for the instance behind a Node's providerID.
@@ -483,16 +486,18 @@ type terminateInAutoScalingGroupResponse struct {
 	RequestID string `xml:"ResponseMetadata>RequestId"`
 }
 
-// serveAutoScaling answers the one Auto Scaling call the fixture takes:
-// TerminateInstanceInAutoScalingGroup for one instance, marked terminated as
-// the test control marks it.
+// serveAutoScaling describes or terminates one explicitly named instance.
 func (f *fakeEC2) serveAutoScaling(w http.ResponseWriter, form url.Values, reqID string, entry []any, fail failFunc) {
 	if form.Get("Version") != asgVersion {
 		fail(http.StatusBadRequest, "InvalidAction", "this fake answers Auto Scaling only at version "+asgVersion)
 		return
 	}
+	if form.Get("Action") == "DescribeAutoScalingInstances" {
+		f.describeAutoScalingInstance(w, form, reqID, fail)
+		return
+	}
 	if form.Get("Action") != "TerminateInstanceInAutoScalingGroup" {
-		fail(http.StatusBadRequest, "InvalidAction", "this fake answers only TerminateInstanceInAutoScalingGroup for Auto Scaling")
+		fail(http.StatusBadRequest, "InvalidAction", "this fake answers only DescribeAutoScalingInstances and TerminateInstanceInAutoScalingGroup for Auto Scaling")
 		return
 	}
 	for param := range form {
@@ -529,6 +534,51 @@ func (f *fakeEC2) serveAutoScaling(w http.ResponseWriter, form url.Values, reqID
 	resp.Activity.StatusCode = "InProgress"
 	f.log.Info("terminated in auto scaling group", append(entry, "status", http.StatusOK, "instance_id", id,
 		"previous_state", before.Name, "decrement_capacity", form.Get("ShouldDecrementDesiredCapacity"))...)
+	writeXML(w, http.StatusOK, resp)
+}
+
+type autoScalingInstance struct {
+	InstanceID     string `xml:"InstanceId"`
+	LifecycleState string `xml:"LifecycleState"`
+}
+
+type describeAutoScalingInstancesResponse struct {
+	XMLName   xml.Name              `xml:"DescribeAutoScalingInstancesResponse"`
+	Xmlns     string                `xml:"xmlns,attr"`
+	Members   []autoScalingInstance `xml:"DescribeAutoScalingInstancesResult>AutoScalingInstances>member"`
+	RequestID string                `xml:"ResponseMetadata>RequestId"`
+}
+
+func (f *fakeEC2) describeAutoScalingInstance(w http.ResponseWriter, form url.Values, reqID string, fail failFunc) {
+	for param, values := range form {
+		switch param {
+		case "Action", "Version", "InstanceIds.member.1":
+		default:
+			fail(http.StatusBadRequest, "ValidationError", "unsupported parameter "+param)
+			return
+		}
+		if len(values) != 1 {
+			fail(http.StatusBadRequest, "ValidationError", "expected one value for "+param)
+			return
+		}
+	}
+	id := form.Get("InstanceIds.member.1")
+	if !instanceIDForm.MatchString(id) {
+		fail(http.StatusBadRequest, "ValidationError", "one explicit instance ID is required")
+		return
+	}
+	nodes, err := f.list()
+	if err != nil {
+		fail(http.StatusServiceUnavailable, "Unavailable", "the Kubernetes API did not answer: "+err.Error())
+		return
+	}
+	resp := describeAutoScalingInstancesResponse{Xmlns: asgNS, RequestID: reqID}
+	// Match terminate's membership without changing its state.
+	if _, marked := f.state.marked(id); marked {
+		resp.Members = []autoScalingInstance{{InstanceID: id, LifecycleState: "Terminated"}}
+	} else if f.anyIs(nodes, id) {
+		resp.Members = []autoScalingInstance{{InstanceID: id, LifecycleState: "InService"}}
+	}
 	writeXML(w, http.StatusOK, resp)
 }
 

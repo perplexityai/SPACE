@@ -289,9 +289,33 @@ pub(super) async fn terminated_or_dispatch<S: DrainV2Sink, A: V2InstanceAuthorit
                 )
             });
         };
-        let dispatched = authority
-            .terminate_instance(fence, node.decrement_capacity)
-            .await;
+        // A timed-out terminate may already be waiting on an Auto Scaling hook
+        // while EC2 still says running. Re-read on every attempt, including restart.
+        let dispatched = match authority.instance_lifecycle(fence).await {
+            Ok(Some(state)) => match state.as_str() {
+                "InService" | "Standby" => {
+                    authority
+                        .terminate_instance(fence, node.decrement_capacity)
+                        .await
+                }
+                "Terminating" | "Terminating:Wait" | "Terminating:Proceed" | "Terminated" => Ok(()),
+                _ => {
+                    return waits(format!(
+                        "Auto Scaling answers {state} for fenced instance {fence}; not dispatching its termination"
+                    ));
+                }
+            },
+            Ok(None) => {
+                return waits(format!(
+                    "Auto Scaling does not list fenced instance {fence}; not dispatching its termination"
+                ));
+            }
+            Err(error) => {
+                return waits(format!(
+                    "looking up Auto Scaling lifecycle for fenced instance {fence} failed: {error}"
+                ));
+            }
+        };
         backoff.defer(node.id, Instant::now());
         return match dispatched {
             // The dispatch's record clears the status with its write.
@@ -300,7 +324,7 @@ pub(super) async fn terminated_or_dispatch<S: DrainV2Sink, A: V2InstanceAuthorit
                     tracing::info!(
                         node_id = %node.id,
                         instance_id = fence,
-                        "node_drain v2: Auto Scaling accepted the fenced instance's termination"
+                        "node_drain v2: Auto Scaling accepted or reports termination of the fenced instance"
                     );
                     NodeOutcome::moved(NodeStep::Dispatched)
                 }

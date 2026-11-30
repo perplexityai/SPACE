@@ -21,6 +21,8 @@ http = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
+# The tokenizer already used by aws-smithy-xml, for structural validation.
+xmlparser = "0.13.6"
 
 [dev-dependencies]
 aws-smithy-types = { workspace = true }

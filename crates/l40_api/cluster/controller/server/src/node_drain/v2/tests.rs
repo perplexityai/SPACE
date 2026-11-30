@@ -67,6 +67,7 @@ struct FakeSink {
     registered_uid: Mutex<HashMap<NodeId, String>>,
     /// When set, the terminate transaction fails with this.
     fence_error: Option<String>,
+    record_dispatch: Option<Result<bool, String>>,
     /// The return to `drained`'s answer; `Ok(true)` when unset.
     return_drained: Option<Result<bool, String>>,
     /// When set, a registration of the same machine records this instance
@@ -305,7 +306,7 @@ impl DrainV2Sink for FakeSink {
         instance_id: &str,
     ) -> Result<bool, String> {
         self.log(format!("dispatched {node_id} {generation} {instance_id}"));
-        Ok(true)
+        self.record_dispatch.clone().unwrap_or(Ok(true))
     }
 
     async fn record_terminated_observed(
@@ -361,6 +362,8 @@ struct FakeAuthority {
     terminates: bool,
     answers: HashMap<String, InstanceEvidence>,
     terminate: Result<(), String>,
+    lifecycle: Result<Option<String>, String>,
+    lifecycle_asked: Mutex<Vec<String>>,
     /// Every instance asked about, in order, across calls.
     described: Mutex<Vec<String>>,
     /// How many `describe_instances` calls were made.
@@ -376,6 +379,8 @@ impl FakeAuthority {
             terminates: true,
             answers: HashMap::new(),
             terminate: Ok(()),
+            lifecycle: Ok(Some("InService".into())),
+            lifecycle_asked: Mutex::default(),
             described: Mutex::default(),
             describe_calls: Mutex::default(),
             terminated: Mutex::default(),
@@ -424,6 +429,14 @@ impl V2InstanceAuthority for FakeAuthority {
                 (instance_id.clone(), answer)
             })
             .collect()
+    }
+
+    async fn instance_lifecycle(&self, instance_id: &str) -> Result<Option<String>, String> {
+        self.lifecycle_asked
+            .lock()
+            .unwrap()
+            .push(instance_id.to_owned());
+        self.lifecycle.clone()
     }
 
     async fn terminate_instance(
@@ -3569,5 +3582,130 @@ async fn a_hold_shortened_into_the_past_stalls_only_after_the_bound() {
             "{case}: {:?}",
             sink.calls()
         );
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_terminate_outcome_is_not_resent_after_restart() {
+    let node = V2Node {
+        decrement_capacity: true,
+        ..fenced(false)
+    };
+    let sink = FakeSink {
+        nodes: vec![node.clone()],
+        ..FakeSink::default()
+    };
+    let mut authority = FakeAuthority {
+        terminate: Err("synthetic timeout; outcome unknown".into()),
+        ..FakeAuthority::ok()
+    };
+    let first = run_tick(&sink, &authority).await;
+    assert!(first.dispatched.is_empty());
+    assert!(
+        !sink
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("dispatched "))
+    );
+    assert!(
+        sink.calls()
+            .iter()
+            .any(|call| call.contains("synthetic timeout; outcome unknown"))
+    );
+    assert_eq!(authority.terminated(), vec![(INSTANCE.to_owned(), true)]);
+
+    authority.lifecycle = Ok(Some("Terminating:Wait".into()));
+    // run_tick creates a fresh V2LoopState; only persisted state survives restart.
+    let second = run_tick(&sink, &authority).await;
+    assert_eq!(authority.terminated(), vec![(INSTANCE.to_owned(), true)]);
+    assert_eq!(second.dispatched, vec![node.id]);
+    assert_eq!(
+        sink.calls()
+            .iter()
+            .filter(|call| **call == format!("dispatched {} 5 {INSTANCE}", node.id))
+            .count(),
+        1
+    );
+    assert_eq!(
+        *authority.lifecycle_asked.lock().unwrap(),
+        vec![INSTANCE, INSTANCE]
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn auto_scaling_lifecycle_gates_dispatch() {
+    for (lifecycle, sends, records) in [
+        (Ok(Some("InService")), true, true),
+        (Ok(Some("Standby")), true, true),
+        (Ok(Some("Terminating")), false, true),
+        (Ok(Some("Terminating:Wait")), false, true),
+        (Ok(Some("Terminating:Proceed")), false, true),
+        (Ok(Some("Terminated")), false, true),
+        (Ok(Some("Pending")), false, false),
+        (Ok(Some("FutureState")), false, false),
+        (Ok(None), false, false),
+        (Err("lookup failed"), false, false),
+        (Err("lookup timed out"), false, false),
+    ] {
+        let node = fenced(false);
+        let sink = FakeSink {
+            nodes: vec![node.clone()],
+            ..FakeSink::default()
+        };
+        let authority = FakeAuthority {
+            lifecycle: lifecycle
+                .map(|state| state.map(str::to_owned))
+                .map_err(str::to_owned),
+            ..FakeAuthority::ok()
+        };
+        let state = V2LoopState::default();
+        let report = tick(&sink, &authority, &state).await;
+        assert_eq!(
+            authority.terminated().len(),
+            usize::from(sends),
+            "{lifecycle:?}"
+        );
+        assert_eq!(report.dispatched == [node.id], records, "{lifecycle:?}");
+        if !records {
+            assert!(
+                status_writes(&sink, &node)
+                    .iter()
+                    .flatten()
+                    .any(|status| status.contains("Auto Scaling")),
+                "{:?}",
+                sink.calls()
+            );
+            tick(&sink, &authority, &state).await;
+            assert_eq!(
+                authority.lifecycle_asked.lock().unwrap().len(),
+                1,
+                "failed evidence backs off"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn observed_termination_still_requires_dispatch_cas() {
+    for outcome in [Ok(false), Err("synthetic store failure".to_owned())] {
+        let sink = FakeSink {
+            nodes: vec![fenced(false)],
+            record_dispatch: Some(outcome.clone()),
+            ..FakeSink::default()
+        };
+        let authority = FakeAuthority {
+            lifecycle: Ok(Some("Terminating:Wait".into())),
+            ..FakeAuthority::ok()
+        };
+        assert!(run_tick(&sink, &authority).await.dispatched.is_empty());
+        assert!(authority.terminated().is_empty());
+        if outcome.is_err() {
+            assert!(
+                sink.calls()
+                    .iter()
+                    .any(|call| call.contains("recording the dispatch")
+                        && call.contains("synthetic store failure"))
+            );
+        }
     }
 }

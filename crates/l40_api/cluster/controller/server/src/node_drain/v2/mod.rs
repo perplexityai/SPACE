@@ -149,8 +149,11 @@
 //!    unknown for its own instances only) and,
 //!    while EC2 lists it in
 //!    a state other than `shutting-down` or `terminated` and no dispatch has
-//!    succeeded, asks Auto Scaling to terminate exactly it, recording
-//!    `dispatched_at` on success; it never dispatches after that, and an
+//!    been recorded, reads Auto Scaling's lifecycle for exactly that instance.
+//!    `InService` or `Standby` permits termination; a terminating or terminated
+//!    lifecycle confirms it without another send. Either records `dispatched_at`
+//!    through the dispatch CAS. Missing, unknown or failed lifecycle evidence
+//!    waits out the backoff. It never dispatches after that record, and an
 //!    instance EC2 doesn't list is never dispatched. Once the instance reads
 //!    terminated and a direct GET of the Kubernetes Node answers 404, the
 //!    loop deletes the row while the heartbeat is stale and the row still
@@ -338,6 +341,12 @@ pub trait V2InstanceAuthority: Send + Sync + 'static {
         instance_ids: &[String],
     ) -> impl std::future::Future<Output = HashMap<String, InstanceEvidence>> + Send;
 
+    /// Fresh Auto Scaling lifecycle evidence for exactly the fenced instance.
+    fn instance_lifecycle(
+        &self,
+        instance_id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<String>, String>> + Send;
+
     /// Ask Auto Scaling to terminate exactly `instance_id`.
     fn terminate_instance(
         &self,
@@ -475,6 +484,23 @@ impl V2InstanceAuthority for V2Terminator {
             .await,
         );
         answers
+    }
+
+    async fn instance_lifecycle(&self, instance_id: &str) -> Result<Option<String>, String> {
+        let Self::Ec2 { autoscaling, .. } = self else {
+            return Err(NOT_AWS_TERMINATOR.to_owned());
+        };
+        let instance = Ec2InstanceId::parse(instance_id)
+            .ok_or_else(|| format!("{instance_id} is not an instance id"))?;
+        match tokio::time::timeout(
+            AWS_CALL_TIMEOUT,
+            autoscaling.describe_auto_scaling_instance(instance.as_str()),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(_) => Err("the Auto Scaling lifecycle lookup timed out".to_owned()),
+        }
     }
 
     async fn terminate_instance(
