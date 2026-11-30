@@ -292,7 +292,8 @@ pub(super) fn v1_drain_refusal(
 /// node with a drain in flight, a repeat among them, asks nothing. A
 /// preview that doesn't answer within
 /// [`STOPPED_CHECK_DEADLINE`] (the node unreachable, another preview in
-/// progress, a node already sealed) skips the check, logged: the drain
+/// progress, a node already sealed), or answers without a report, skips the
+/// check, logged: the drain
 /// itself reports a stopped sandbox pending, so it still never finishes.
 pub(super) async fn v2_start_stopped_refusal(
     state: &AppState,
@@ -328,7 +329,10 @@ pub(super) async fn v2_start_stopped_refusal(
     )
     .await
     {
-        Ok(Ok(preview)) => preview.report.unwrap_or_default(),
+        Ok(Ok(preview)) => match preview.report {
+            Some(report) => report,
+            None => return skipped("the node's preview sent no report".to_owned()),
+        },
         Ok(Err(error)) => return skipped(format!("the node's preview failed: {error}")),
         Err(_) => {
             return skipped(format!(

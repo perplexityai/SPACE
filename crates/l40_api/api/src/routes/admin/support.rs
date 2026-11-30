@@ -248,11 +248,16 @@ pub(super) fn db_error(err: DbError) -> (StatusCode, Json<serde_json::Value>) {
 /// with a lost lock race classified as [`ContentionScope::ReadOnly`]: unlike
 /// [`db_error`], it never blames a read for a write the caller didn't make.
 pub(super) fn read_db_error(err: DbError) -> axum::response::Response {
+    read_db_failure(err).into_response()
+}
+
+/// [`read_db_error`]'s answer, before it becomes a response.
+pub(super) fn read_db_failure(err: DbError) -> ApiError {
     if let Some((status, message)) = contention_disposition(ContentionScope::ReadOnly, &err) {
-        return api_error(status, message).into_response();
+        return api_error(status, message);
     }
     tracing::warn!(error = %err, "admin read failed");
-    api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+    api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
 /// Required-JSON-body parser for admin writes. Bodies are never optional

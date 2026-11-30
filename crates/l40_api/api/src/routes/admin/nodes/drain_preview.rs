@@ -18,12 +18,15 @@ use pplx_space_node_registration_store::drain_v2::{
     StoredV2ArtifactKind, StoredV2Blocked, StoredV2Evacuated, StoredV2Pending, StoredV2Wait,
 };
 use pplx_space_postgres_pool::{DbError, DbErrorKind};
+use pplx_space_rpc_contracts::drain_node_signals::DRAIN_CALL_IN_PROGRESS_MARKER;
 use pplx_space_sbx_mgr_client::proto::{ArtifactKind, DrainReport, DrainWait};
 
 use crate::middleware::auth::AuthUser;
 use crate::routes::AppState;
 use crate::routes::admin::node_store;
-use crate::routes::admin::support::{api_error, read_db_error, require_managing_org_admin};
+use crate::routes::admin::support::{
+    ApiError, api_error, read_db_failure, require_managing_org_admin,
+};
 
 /// The longest a drain preview takes once its caller is authorized: reading
 /// the node's rows, then finding its node-api, connecting to it, and the call
@@ -48,14 +51,22 @@ pub enum DrainPreviewError {
     /// The node's node-api or sandbox-manager predates the preview.
     #[error("{0}")]
     Unsupported(String),
-    /// Another preview was in progress on the node (`Aborted`): retryable
-    /// contention, which changed nothing.
+    /// Another preview was in progress on the node: `Aborted` carrying
+    /// [`DRAIN_CALL_IN_PROGRESS_MARKER`]. Retryable contention, which changed
+    /// nothing.
     #[error("{0}")]
     Busy(String),
-    /// The node is sealed against VM activations (`FailedPrecondition`): a
-    /// preview previews only an unsealed node.
+    /// The node is sealed against VM activations: `FailedPrecondition`
+    /// carrying [`ACTIVATIONS_SEALED_MARKER`]. A preview previews only an
+    /// unsealed node.
+    ///
+    /// [`ACTIVATIONS_SEALED_MARKER`]: pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER
     #[error("{0}")]
     Sealed(String),
+    /// The node answered without a report. That says nothing about what a
+    /// drain would find, so it is a failure, not an empty preview.
+    #[error("the node answered the drain preview without a report")]
+    NoReport,
     /// The node refused or failed the preview otherwise.
     #[error("{0}")]
     Failed(tonic::Status),
@@ -66,7 +77,9 @@ impl DrainPreviewError {
     /// caller. A node-api or sandbox-manager without `PreviewDrainNode`
     /// answers `Unimplemented`. The client's own request timeout surfaces as
     /// `Cancelled` carrying [`tonic::TimeoutExpired`]; any other `Cancelled`,
-    /// a handler that panicked among them, is a failure of the node's.
+    /// a handler that panicked among them, is a failure of the node's. An
+    /// `Aborted` or `FailedPrecondition` is busy or sealed only with the
+    /// node's marker for it: without one, it is a failure of the node's too.
     pub(super) fn from_status(status: tonic::Status) -> Self {
         match status.code() {
             tonic::Code::Unimplemented => Self::Unsupported(format!(
@@ -75,10 +88,14 @@ impl DrainPreviewError {
             tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
                 Self::Unreachable(format!("the node didn't answer: {status}"))
             }
-            tonic::Code::Aborted => Self::Busy(format!(
-                "another drain preview is in progress on the node; retry shortly: {status}"
-            )),
-            tonic::Code::FailedPrecondition => Self::Sealed(status.message().to_owned()),
+            tonic::Code::Aborted if status.message().contains(DRAIN_CALL_IN_PROGRESS_MARKER) => {
+                Self::Busy(format!(
+                    "another drain preview is in progress on the node; retry shortly: {status}"
+                ))
+            }
+            _ if crate::controllers::is_activation_sealed(&status) => {
+                Self::Sealed(status.message().to_owned())
+            }
             _ if timed_out(&status) => {
                 Self::Unreachable(format!("the node didn't answer in time: {status}"))
             }
@@ -130,6 +147,11 @@ impl DrainPreviewError {
                      sealed under (docs/troubleshooting.md, 'An orphaned seal'). The node said: \
                      {message}"
                 ),
+            ),
+            Self::NoReport => (
+                StatusCode::BAD_GATEWAY,
+                "node_report_missing",
+                format!("{self}: what a drain would find on it is unknown"),
             ),
             Self::Failed(status) => (
                 StatusCode::BAD_GATEWAY,
@@ -273,8 +295,12 @@ pub(in crate::routes::admin) async fn preview_node_drain(
 /// asking it. A node that refuses as sealed while no v2 drain of it is
 /// recorded has an orphaned seal: the preview answers 409
 /// ([`ORPHANED_SEAL_REASON`]), warns and counts it
-/// (`node_drain.v2.orphaned_seal_refusals`). A node busy with another
-/// preview answers 503 with `Retry-After`.
+/// (`node_drain.v2.orphaned_seal_refusals`); when the re-read that tells
+/// the two apart fails, the read's own error answers, with what the node
+/// said and the refusals. A node busy with another preview answers 503 with
+/// `Retry-After`. A node that answers without a report answers 502
+/// (`node_report_missing`): only a report the node sent, empty or not, is a
+/// preview.
 async fn preview_within(
     state: &AppState,
     node_id: NodeId,
@@ -300,7 +326,7 @@ async fn preview_within(
             substrate_node_id: node.substrate_node_id,
         },
         Ok(None) => return api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
-        Err(answer) => return *answer,
+        Err(answer) => return answer.into_response(),
     };
     if target.role != NodeRole::Worker {
         return api_error(
@@ -323,7 +349,7 @@ async fn preview_within(
     {
         Ok(Some(columns)) => columns,
         Ok(None) => return api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
-        Err(answer) => return *answer,
+        Err(answer) => return answer.into_response(),
     };
     if columns.engine == NodeDrainEngine::V2 {
         return drain_in_progress().into_response();
@@ -338,10 +364,15 @@ async fn preview_within(
             )))
         });
     match answer {
-        Ok(response) => {
-            let report = with_api_refusals(response.report.unwrap_or_default(), &refusals);
-            Json(preview_body(node_id, &report)).into_response()
-        }
+        Ok(response) => match response.report {
+            Some(report) => {
+                Json(preview_body(node_id, &with_api_refusals(report, &refusals))).into_response()
+            }
+            None => {
+                tracing::warn!(%node_id, "drain preview failed: the node sent no report");
+                failure_with_refusals(&DrainPreviewError::NoReport, &refusals)
+            }
+        },
         Err(DrainPreviewError::Sealed(message)) => {
             // A drain started since the columns were read seals the node
             // legitimately; only a seal no drain records is orphaned. The
@@ -378,7 +409,16 @@ async fn preview_within(
                     crate::metrics::node_drain::v2_orphaned_seal_refusal(&node_id.to_string());
                     failure_with_refusals(&DrainPreviewError::Sealed(message), &refusals)
                 }
-                Err(answer) => *answer,
+                // The re-read failed, so whether the seal is orphaned is
+                // unknown: the read's own answer, with what the node said
+                // and the admin API's refusals.
+                Err((status, Json(mut body))) => {
+                    if let Some(fields) = body.as_object_mut() {
+                        fields.insert("node_said".to_owned(), serde_json::json!(message));
+                        fields.insert("refusals".to_owned(), serde_json::json!(refusals));
+                    }
+                    (status, Json(body)).into_response()
+                }
             }
         }
         Err(error) => {
@@ -407,28 +447,28 @@ fn drain_in_progress() -> (StatusCode, Json<serde_json::Value>) {
 /// bounds end first ([`read_timed_out`]). Those bounds are shorter than the
 /// deadline under the public defaults, so they are how a slow read usually
 /// ends. Any other failure of the read is answered as a read's
-/// ([`read_db_error`]).
+/// ([`read_db_failure`]).
 async fn read_node_rows<T>(
     node_id: NodeId,
     read: &str,
     until: tokio::time::Instant,
     ran_out: impl Fn(&str) -> String,
     query: impl std::future::Future<Output = Result<T, DbError>>,
-) -> Result<T, Box<axum::response::Response>> {
+) -> Result<T, ApiError> {
     let error = match tokio::time::timeout_at(until, query).await {
         Ok(Ok(rows)) => return Ok(rows),
         Ok(Err(err)) => match read_timed_out(&err) {
             Some(why) => DrainPreviewError::DatabaseTimeout(format!(
                 "the preview's read of {read} from the database timed out: {why}"
             )),
-            None => return Err(Box::new(read_db_error(err))),
+            None => return Err(read_db_failure(err)),
         },
         Err(_) => DrainPreviewError::DatabaseTimeout(ran_out(&format!(
             "it was reading {read} from the database"
         ))),
     };
     tracing::warn!(%node_id, %error, "drain preview timed out");
-    Err(Box::new(error.response().into_response()))
+    Err(error.response())
 }
 
 /// Why `err` is a read the database's own bounds ended, or `None` when it is
