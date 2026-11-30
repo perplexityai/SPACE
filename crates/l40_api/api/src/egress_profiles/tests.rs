@@ -284,3 +284,15 @@ fn selection_header_is_read_only_for_federated_requests() {
         Err(EgressProfileSelectionError::InvalidRequest)
     ));
 }
+
+#[test]
+fn fork_additions_header_is_ignored_while_additions_are_off() {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(HEADER, axum::http::HeaderValue::from_static("-sensor"));
+    assert_eq!(fork_additions_header(&headers, true, false).unwrap(), None);
+    assert_eq!(fork_additions_header(&headers, false, true).unwrap(), None);
+    assert_eq!(
+        fork_additions_header(&headers, true, true).unwrap(),
+        Some(Some("-sensor"))
+    );
+}

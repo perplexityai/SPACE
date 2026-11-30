@@ -926,6 +926,9 @@ impl SandboxController {
         Ok(Self::new(Substrate::from_env(pool).await?)
             .with_federated_grant_audience(policy.grant_audience)
             .with_egress_profiles(egress_profiles)
+            .with_fork_egress_profile_additions(
+                crate::egress_profiles::fork_additions_enabled_from_env(),
+            )
             .with_tls_interception_exemptions(tls_interception_exemptions))
     }
 

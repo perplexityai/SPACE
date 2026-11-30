@@ -6997,9 +6997,13 @@ async fn ecw_fork_replay_survives_a_removed_egress_profile() -> TestResult {
         let (org, actor, owner) = (org.clone(), actor.clone(), owner.clone());
         async move {
             let mut state = AppState::from_pool(pool).await?;
-            state.sandbox_controller = state.sandbox_controller.clone().with_egress_profiles(
-                crate::egress_profiles::EgressProfiles::from_config(profiles)?,
-            );
+            state.sandbox_controller = state
+                .sandbox_controller
+                .clone()
+                .with_egress_profiles(crate::egress_profiles::EgressProfiles::from_config(
+                    profiles,
+                )?)
+                .with_fork_egress_profile_additions(true);
             let expires_at = (OffsetDateTime::now_utc() + time::Duration::hours(1))
                 .unix_timestamp()
                 .to_string();

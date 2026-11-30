@@ -8,6 +8,14 @@ use pplx_space_net_common::{EgressDefaultAction, EgressDestinationV1, NetworkPol
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 const ENV: &str = "SPACE_EGRESS_PROFILES";
+/// Whether federated ECW forks may add profiles. Off by default: an older
+/// executor ignores the additions a fork payload carries, so enable it only
+/// once every executor runs a version that applies them.
+const FORK_ADDITIONS_ENV: &str = "SPACE_FORK_EGRESS_PROFILE_ADDITIONS_ENABLED";
+
+pub(crate) fn fork_additions_enabled_from_env() -> bool {
+    pplx_space_env_vars::env_flag_var(FORK_ADDITIONS_ENV, false)
+}
 pub(crate) const HEADER: &str = "x-space-egress-profiles";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -373,6 +381,20 @@ fn federated_selection_header(
         .map(Some)
 }
 
+/// The fork's addition header. Outer `None` while additions are off or for a
+/// non-federated request: the fork then ignores the header, as it did before
+/// additions existed.
+fn fork_additions_header(
+    headers: &axum::http::HeaderMap,
+    federated: bool,
+    enabled: bool,
+) -> Result<Option<Option<&str>>, EgressProfileSelectionError> {
+    if !enabled {
+        return Ok(None);
+    }
+    federated_selection_header(headers, federated)
+}
+
 impl crate::controllers::sandbox::SandboxController {
     pub(crate) fn select_egress_profiles(
         &self,
@@ -393,7 +415,7 @@ impl crate::controllers::sandbox::SandboxController {
         headers: &axum::http::HeaderMap,
         federated: bool,
     ) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
-        match federated_selection_header(headers, federated)? {
+        match fork_additions_header(headers, federated, self.fork_egress_profile_additions)? {
             Some(header) => self.egress_profiles.parse_fork_additions(header),
             None => Ok(EgressProfileSelection::default()),
         }

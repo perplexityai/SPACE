@@ -1014,6 +1014,8 @@ pub enum AdmissionPoolPlan {
 #[derive(Clone)]
 pub struct SandboxController {
     pub(crate) egress_profiles: crate::egress_profiles::EgressProfiles,
+    /// Whether federated ECW forks may add egress profiles.
+    pub(crate) fork_egress_profile_additions: bool,
     tls_interception_exemptions:
         Option<crate::tls_interception_exemptions::TlsInterceptionExemptions>,
     federated_grant_audience: pplx_space_accounts::FederatedGrantAudience,
@@ -1060,6 +1062,11 @@ impl SandboxController {
         self
     }
 
+    pub fn with_fork_egress_profile_additions(mut self, enabled: bool) -> Self {
+        self.fork_egress_profile_additions = enabled;
+        self
+    }
+
     pub fn with_federated_grant_audience(
         mut self,
         audience: pplx_space_accounts::FederatedGrantAudience,
@@ -1071,6 +1078,7 @@ impl SandboxController {
     pub fn new(substrate: Substrate) -> Self {
         Self {
             egress_profiles: Default::default(),
+            fork_egress_profile_additions: false,
             tls_interception_exemptions: None,
             federated_grant_audience: crate::federated_identity::FederatedIdentityPolicy::default()
                 .grant_audience,
@@ -1088,6 +1096,7 @@ impl SandboxController {
     ) -> Self {
         Self {
             egress_profiles: Default::default(),
+            fork_egress_profile_additions: false,
             tls_interception_exemptions: None,
             federated_grant_audience: crate::federated_identity::FederatedIdentityPolicy::default()
                 .grant_audience,

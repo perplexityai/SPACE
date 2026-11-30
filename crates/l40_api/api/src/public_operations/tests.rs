@@ -2355,7 +2355,7 @@ async fn fork_hard_deadline_uses_the_persisted_operation_deadline() -> TestResul
     let org_id = seed_org(&db.pool).await?;
     let actor_id = seed_user(&db.pool, OrgId::from_uuid(org_id)).await?;
     let operation_id = create_fork_operation(&db.pool, OrgId::from_uuid(org_id), actor_id).await?;
-    let payload = crate::fork_operations::ForkSandboxPayload::wrap(
+    let payload = crate::fork_operations::ForkSandboxPayload::v1(
         crate::fork_operations::ForkSandboxPayloadV1::new_with_deadline(
             SandboxId::new(),
             crate::fork_operations::ForkRequest::from_wire(Some(60), Some(1))?,
