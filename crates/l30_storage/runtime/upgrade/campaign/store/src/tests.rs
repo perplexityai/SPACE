@@ -19,8 +19,10 @@ use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use super::test_support::{CampaignSeed, insert_campaign, insert_campaign_with_kind};
 use super::*;
 
+mod canary_pins;
 mod kinds;
 mod operator;
+mod receipts;
 mod sandboxes;
 mod twin_readers;
 
@@ -1441,12 +1443,12 @@ async fn completion_inside_a_transaction_older_than_the_campaign_succeeds() -> T
     };
     let campaign = insert_campaign(&db.pool, CampaignSeed::default()).await?;
     // The completion's transaction starts first and waits for the campaign
-    // row, which is then given a later created_at, so the transaction's
-    // now() is from before it.
+    // row, which is then given a later created_at (raising its generation to
+    // 1), so the transaction's now() is from before it.
     let mut locked = lock_campaign(&db.pool, campaign).await?;
     let pool = db.pool.clone();
     let completing =
-        tokio::spawn(async move { complete_if_drained(&Db::from(pool), campaign).await });
+        tokio::spawn(async move { complete_if_drained(&Db::from(pool), campaign, 1).await });
     wait_for_lock_waiter(&db.pool).await?;
     assert!(
         created_after_the_waiter(&mut locked, campaign).await?,
@@ -1469,17 +1471,18 @@ async fn outcomes_store_their_phase_and_error() -> TestResult {
     let campaign = insert_campaign(
         &db.pool,
         CampaignSeed {
-            per_node: 4,
-            per_cluster: 4,
+            per_node: 5,
+            per_cluster: 5,
             ..CampaignSeed::default()
         },
     )
     .await?;
-    pending_on(&db, campaign, None, 4).await?;
+    pending_on(&db, campaign, None, 5).await?;
     let leased = lease(&db, campaign).await?;
     let long = "x".repeat(ItemError::MAX_CHARS + 10);
     let outcomes = [
         (ItemOutcome::Done, "done", None),
+        (ItemOutcome::Skipped(ItemError::new("")), "skipped", None),
         (
             ItemOutcome::Skipped(ItemError::new("deleted")),
             "skipped",
@@ -1725,34 +1728,61 @@ async fn only_a_drained_rolling_campaign_completes() -> TestResult {
         },
     )
     .await?;
-    pending_on(&db, campaign, None, 1).await?;
+    pending_on(&db, campaign, None, 2).await?;
+    let store_db = Db::from(db.pool.clone());
 
     assert!(
-        !complete_if_drained(&Db::from(db.pool.clone()), canary).await?,
+        !complete_if_drained(&store_db, canary, 0).await?,
         "a canary waits for resume"
     );
     assert!(
-        !complete_if_drained(&Db::from(db.pool.clone()), campaign).await?,
+        !complete_if_drained(&store_db, campaign, 0).await?,
         "an item is pending"
     );
     let leased = lease(&db, campaign).await?;
+    finish_item(&db.pool, &leased[0], &ItemOutcome::Done).await?;
     assert!(
-        !complete_if_drained(&Db::from(db.pool.clone()), campaign).await?,
+        !complete_if_drained(&store_db, campaign, 0).await?,
         "an item is in flight"
     );
     finish_item(
         &db.pool,
-        &leased[0],
+        &leased[1],
         &ItemOutcome::Failed(ItemError::new("x")),
     )
     .await?;
 
-    assert!(complete_if_drained(&Db::from(db.pool.clone()), campaign).await?);
+    assert!(
+        !complete_if_drained(&store_db, campaign, 1).await?,
+        "a future expected_generation refuses completion"
+    );
+    let paused = pause_campaign(&store_db, campaign, &PhaseChange::default()).await?;
+    assert_eq!(paused.generation, 1);
+    let resumed = resume_campaign(&store_db, campaign, &PhaseChange::default(), false).await?;
+    assert_eq!(resumed.phase, CampaignPhase::Rolling);
+    assert_eq!(resumed.generation, 2);
+    assert!(
+        !complete_if_drained(&store_db, campaign, 0).await?,
+        "an older expected_generation refuses completion on a drained rolling campaign"
+    );
+    assert!(
+        !complete_if_drained(&store_db, campaign, 1).await?,
+        "an intermediate stale expected_generation refuses completion"
+    );
+    assert!(
+        !complete_if_drained(&store_db, campaign, 3).await?,
+        "a future expected_generation refuses completion after generation advances"
+    );
+    assert_eq!(
+        campaign_phase(&db.pool, campaign).await?,
+        ("rolling".to_owned(), false)
+    );
+    assert!(complete_if_drained(&store_db, campaign, 2).await?);
     assert_eq!(
         campaign_phase(&db.pool, campaign).await?,
         ("completed".to_owned(), true)
     );
-    assert!(!complete_if_drained(&Db::from(db.pool.clone()), campaign).await?);
+    assert!(!complete_if_drained(&store_db, campaign, 3).await?);
     Ok(())
 }
 
@@ -1973,7 +2003,7 @@ async fn a_campaign_over_its_budget_doesnt_complete_or_lease() -> TestResult {
     .bind(campaign)
     .execute(&db.pool)
     .await?;
-    assert!(!complete_if_drained(&Db::from(db.pool.clone()), campaign).await?);
+    assert!(!complete_if_drained(&Db::from(db.pool.clone()), campaign, 0).await?);
     assert!(pause_if_over_budget(&Db::from(db.pool.clone()), campaign).await?);
     Ok(())
 }
@@ -2150,7 +2180,15 @@ fn a_campaign_with_impossible_pacing_or_reason_is_refused_before_the_database() 
                 ..new_campaign(10, CampaignKind::Templates)
             },
             "include_running on a template campaign",
-            "include_running applies only to sandbox campaigns",
+            "include_running applies only to sandboxes campaigns",
+        ),
+        (
+            NewCampaign {
+                include_running: true,
+                ..new_campaign(10, CampaignKind::SandboxForceRestarts)
+            },
+            "include_running on a force-restart campaign",
+            "include_running applies only to sandboxes campaigns",
         ),
         (
             NewCampaign {

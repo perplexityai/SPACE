@@ -196,22 +196,6 @@ pub async fn insert_for_operation(
     Ok(())
 }
 
-/// Delete the records of the operations `operation_ids`, returning the ids
-/// of the records deleted.
-pub async fn delete_for_operations(
-    executor: impl Executor<'_>,
-    operation_ids: &[Uuid],
-) -> Result<Vec<Uuid>, DbError> {
-    Ok(sqlx::query_scalar::<_, Uuid>(sql!(
-        "DELETE FROM public_idempotency_records
-         WHERE operation_id = ANY($1::UUID[])
-         RETURNING id"
-    ))
-    .bind(operation_ids)
-    .fetch_all(executor.into_sqlx())
-    .await?)
-}
-
 /// The operation a live record names, if any, and the fingerprint of the
 /// request that recorded it.
 #[derive(Debug, FromRow)]

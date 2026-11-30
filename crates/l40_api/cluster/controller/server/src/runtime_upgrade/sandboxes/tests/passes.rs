@@ -1,6 +1,8 @@
 //! What the driver plans and finds: holds, stranded sources, attribution
 //! through the catalog, and the sandboxes that hold a campaign open.
 
+use std::time::Duration;
+
 use super::*;
 
 #[tokio::test(flavor = "current_thread")]
@@ -48,7 +50,7 @@ async fn a_campaign_is_held_while_the_policy_doesnt_call_for_its_move() -> TestR
             .into_iter()
             .find(|listed| listed.id == campaign)
             .expect("the campaign is unfinished");
-        let driver = SandboxDriver::new(db.pool.clone(), K8S.as_str(), FakeDispatcher::default());
+        let driver = SandboxDriver::new(db.pool.clone(), K8S, FakeDispatcher::default());
         assert_eq!(driver.plan(&listed).await?, Plan::Hold(reason));
     }
     Ok(())
@@ -434,7 +436,7 @@ async fn a_page_isnt_judged_under_inputs_that_changed_since_the_plan() -> TestRe
     .await?;
     let node = node(&db.pool).await?;
     stopped_on_source(&db.pool, node).await?;
-    let driver = SandboxDriver::new(db.pool.clone(), K8S.as_str(), FakeDispatcher::default());
+    let driver = SandboxDriver::new(db.pool.clone(), K8S, FakeDispatcher::default());
     let campaign = store::list_unfinished(&db.pool)
         .await?
         .into_iter()
@@ -444,7 +446,9 @@ async fn a_page_isnt_judged_under_inputs_that_changed_since_the_plan() -> TestRe
         panic!("a blocked source with an edge scans");
     };
     assert!(plan.moves);
-    let page = driver.find_subjects(&campaign, plan, None, 10).await?;
+    let SubjectScan::Page(page) = driver.find_subjects(&campaign, plan, None, 10).await? else {
+        panic!("the plan matches");
+    };
     assert_eq!(page.on_source.len(), 1);
 
     // Deprecated, the source's running sandboxes no longer count, so a page
@@ -460,7 +464,7 @@ async fn a_page_isnt_judged_under_inputs_that_changed_since_the_plan() -> TestRe
     tx.commit().await?;
     assert_eq!(
         driver.find_subjects(&campaign, plan, None, 10).await,
-        Err(PLAN_CHANGED.to_owned())
+        Ok(SubjectScan::PlanChanged)
     );
     let Plan::Scan(replanned) = driver.plan(&campaign).await? else {
         panic!("a deprecated source with an edge scans");
@@ -487,7 +491,7 @@ async fn only_the_sources_edges_and_every_rows_identity_enter_the_plan() -> Test
     };
     seed_policy(&db.pool, RuntimeEnvironmentState::Deprecated, true).await?;
     let campaign = insert_campaign(&db.pool, seed()).await?;
-    let driver = SandboxDriver::new(db.pool.clone(), K8S.as_str(), FakeDispatcher::default());
+    let driver = SandboxDriver::new(db.pool.clone(), K8S, FakeDispatcher::default());
     let campaign = store::list_unfinished(&db.pool)
         .await?
         .into_iter()
@@ -520,5 +524,308 @@ async fn only_the_sources_edges_and_every_rows_identity_enter_the_plan() -> Test
         after, before,
         "a change to the source's edges restarts the pass"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn blocking_the_source_before_completion_rejects_deprecated_pass_and_moves_running()
+-> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    seed_policy(&db.pool, RuntimeEnvironmentState::Deprecated, true).await?;
+    let campaign = insert_campaign(
+        &db.pool,
+        CampaignSeed {
+            include_running: true,
+            ..seed()
+        },
+    )
+    .await?;
+    let node = node(&db.pool).await?;
+    // Under `Deprecated`, `running` is ignored by a pass even with
+    // `include_running: true`.
+    let running = insert_sandbox(
+        &db.pool,
+        K8S,
+        SandboxLifecycle::Started,
+        node,
+        Published::Bound(source()),
+    )
+    .await?;
+    let dispatcher = FakeDispatcher::default().persisting(db.pool.clone());
+    let driver = SandboxDriver::new(db.pool.clone(), K8S, dispatcher.clone());
+    let listed = store::list_unfinished(&db.pool)
+        .await?
+        .into_iter()
+        .find(|row| row.id == campaign)
+        .expect("unfinished campaign");
+    let deprecated_plan = scan_plan(&driver, &listed).await?;
+
+    // Before the pass's completion transaction commits, an operator blocks the
+    // source so `running` is now in scope for `include_running: true`.
+    let mut tx = db.pool.begin().await?;
+    pplx_space_runtime_environment_policy_store::set_environment_state(
+        &mut *tx,
+        source(),
+        RuntimeEnvironmentState::Blocked,
+        &change(),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let reconciler = reconciler(&db.pool, dispatcher.clone());
+    let mut completion_report = TickReport::default();
+    assert_eq!(
+        reconciler
+            .complete_if_done(&driver, &listed, deprecated_plan, &mut completion_report)
+            .await,
+        crate::runtime_upgrade::CompletionOutcome::PlanChanged,
+        "production complete_if_done must refuse a Deprecated pass once the source is Blocked"
+    );
+    assert!(completion_report.completed.is_empty());
+    assert_eq!(campaign_phase(&db.pool, campaign).await?, "rolling");
+
+    // A fresh reconciler pass under `Blocked` finds, stops, and upgrades `running`.
+    tick_until_finished(&reconciler, &db.pool, campaign, 5).await?;
+    assert_eq!(campaign_phase(&db.pool, campaign).await?, "completed");
+    assert_eq!(dispatcher.upgraded(), vec![running]);
+    Ok(())
+}
+
+/// Completion (`unretired_environments_locked` `FOR SHARE`) and catalog edge
+/// recomputation (`recompute_all_edges` `FOR NO KEY UPDATE`) serialize on
+/// `runtime_environments` in deterministic `environment_ref` order without
+/// deadlocking, and withdrawing the source->target upgrade edge prevents a
+/// stranded campaign from completing.
+#[tokio::test]
+async fn completion_and_edge_recompute_serialize_on_catalog_lock_in_both_orders() -> TestResult {
+    use std::collections::BTreeSet;
+
+    use pplx_space_execution_spec::VersionSortKey;
+    use pplx_space_runtime_environment_catalog_store::{
+        CatalogIdentity, CertificationOutcome, CertifiedEnvironment, record_node_certifications,
+    };
+
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    seed_policy(&db.pool, RuntimeEnvironmentState::Deprecated, true).await?;
+    let node_keep = node(&db.pool).await?;
+    let cert_node = node(&db.pool).await?;
+    let certified_identity = |runtime_version: &str, state_format_version: &str| {
+        Some(CatalogIdentity {
+            runtime: "firecracker".to_owned(),
+            runtime_version: runtime_version.to_owned(),
+            kernel_version: "6.1.155".to_owned(),
+            state_format_name: "firecracker-snapshot".to_owned(),
+            state_format_version: state_format_version.to_owned(),
+        })
+    };
+    let certifications = |edges: BTreeSet<EnvironmentReference>| {
+        vec![
+            CertifiedEnvironment {
+                reference: source(),
+                identity: certified_identity("1.15.1", "9.0.0"),
+                version_sort_key: None,
+                upgrade_edges: edges,
+                memory_edges: BTreeSet::new(),
+            },
+            CertifiedEnvironment {
+                reference: target(),
+                identity: certified_identity("1.17.0", "12.0.0"),
+                version_sort_key: None,
+                upgrade_edges: BTreeSet::new(),
+                memory_edges: BTreeSet::new(),
+            },
+        ]
+    };
+
+    // Order A (overlapping multi-row acquisition): `node_keep` knows only
+    // `source()` (so it abstains on `source() -> target()` and keeps `source()`
+    // certified when `cert_node` withdraws it), while `cert_node` certifies both
+    // `source() -> [target()]` and `target()`. Hold `FOR SHARE` on `source()`
+    // first in `hold_share_tx`, then start `cert_node`'s withdrawal of the
+    // earlier `source()` reference while retaining and updating `target()`.
+    // Pre-locking the sorted affected union blocks `record_node_certifications`
+    // on `source()` before touching `target()`, so `plan_for_completion` finishes
+    // locking `[source(), target()]` without a `40P01` deadlock (whereas taking
+    // `target()` before `source()` in `record_node_certifications` deadlocks).
+    let campaign_a = insert_campaign(&db.pool, seed()).await?;
+    let pool_db = pplx_space_postgres_pool::Db::from(db.pool.clone());
+    let mut keep_tx = pool_db.begin().await?;
+    assert_eq!(
+        record_node_certifications(
+            &mut keep_tx,
+            node_keep,
+            &[CertifiedEnvironment {
+                reference: source(),
+                identity: certified_identity("1.15.1", "9.0.0"),
+                version_sort_key: None,
+                upgrade_edges: BTreeSet::new(),
+                memory_edges: BTreeSet::new(),
+            }],
+        )
+        .await?,
+        CertificationOutcome::Recorded
+    );
+    keep_tx.commit().await?;
+    let mut cert_tx = pool_db.begin().await?;
+    assert_eq!(
+        record_node_certifications(
+            &mut cert_tx,
+            cert_node,
+            &certifications(BTreeSet::from([target()])),
+        )
+        .await?,
+        CertificationOutcome::Recorded
+    );
+    cert_tx.commit().await?;
+
+    let dispatcher = FakeDispatcher::default().persisting(db.pool.clone());
+    let driver = SandboxDriver::new(db.pool.clone(), K8S, dispatcher.clone());
+    let listed_a = store::list_unfinished(&db.pool)
+        .await?
+        .into_iter()
+        .find(|row| row.id == campaign_a)
+        .expect("campaign_a");
+    let moving_plan_a = scan_plan(&driver, &listed_a).await?;
+    assert!(moving_plan_a.moves);
+
+    async fn wait_until_blocked_on_holder(pool: &PgPool, holder_pid: i32, label: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let blocked: bool = sqlx::query_scalar(sql!(
+                "SELECT EXISTS (
+                     SELECT 1
+                     FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND $1 = ANY(pg_blocking_pids(pid))
+                 )"
+            ))
+            .bind(holder_pid)
+            .fetch_one(pool)
+            .await
+            .expect("querying pg_blocking_pids");
+            if blocked {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {label} to block on holder backend pid {holder_pid}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    let mut hold_share_tx = pool_db.begin().await?;
+    let holder_pid_a: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(pplx_space_postgres_pool::Executor::into_sqlx(
+            &mut hold_share_tx,
+        ))
+        .await?;
+    sqlx::query(sql!(
+        "SELECT 1 FROM runtime_environments WHERE environment_ref = $1 FOR SHARE"
+    ))
+    .bind(source().to_string())
+    .execute(pplx_space_postgres_pool::Executor::into_sqlx(
+        &mut hold_share_tx,
+    ))
+    .await?;
+
+    let withdraw_db = pool_db.clone();
+    let withdraw_report = vec![CertifiedEnvironment {
+        reference: target(),
+        identity: certified_identity("1.17.0", "12.0.0"),
+        version_sort_key: Some(VersionSortKey::new(vec![2, 0, 0]).expect("valid sort key")),
+        upgrade_edges: BTreeSet::new(),
+        memory_edges: BTreeSet::new(),
+    }];
+    let withdraw_task = tokio::spawn(async move {
+        let mut withdraw_tx = withdraw_db.begin().await?;
+        let outcome =
+            record_node_certifications(&mut withdraw_tx, cert_node, &withdraw_report).await?;
+        withdraw_tx.commit().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(outcome)
+    });
+    wait_until_blocked_on_holder(
+        &db.pool,
+        holder_pid_a,
+        "record_node_certifications withdrawing source() while retaining target()",
+    )
+    .await;
+    assert!(
+        !withdraw_task.is_finished(),
+        "withdrawing source() while retaining target() must block on source() FOR SHARE before locking target()"
+    );
+    let locked_plan = driver
+        .plan_for_completion(&mut hold_share_tx, &listed_a)
+        .await?;
+    assert_eq!(locked_plan, Plan::Scan(moving_plan_a));
+    hold_share_tx.commit().await?;
+    let outcome_a = withdraw_task.await??;
+    assert_eq!(outcome_a, CertificationOutcome::Recorded);
+    assert!(
+        !scan_plan(&driver, &listed_a).await?.moves,
+        "withdrawing cert_node's source() certification must drop the source() -> target() upgrade edge"
+    );
+
+    // Order B: certify `[target()]`, then hold `record_node_certifications`
+    // (`FOR NO KEY UPDATE` withdrawing the edge via `recompute_edges`) open
+    // while `reconciler.complete_if_done` blocks on `FOR SHARE`; once the
+    // certification withdrawal commits, `complete_if_done` observes `moves: false`
+    // (`PlanChanged`) and keeps `campaign_a` rolling instead of completing stranded.
+    let mut restore_tx = pool_db.begin().await?;
+    assert_eq!(
+        record_node_certifications(
+            &mut restore_tx,
+            cert_node,
+            &certifications(BTreeSet::from([target()])),
+        )
+        .await?,
+        CertificationOutcome::Recorded
+    );
+    restore_tx.commit().await?;
+
+    let mut hold_cert_tx = pool_db.begin().await?;
+    let holder_pid_b: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(pplx_space_postgres_pool::Executor::into_sqlx(
+            &mut hold_cert_tx,
+        ))
+        .await?;
+    assert_eq!(
+        record_node_certifications(
+            &mut hold_cert_tx,
+            cert_node,
+            &certifications(BTreeSet::new()),
+        )
+        .await?,
+        CertificationOutcome::Recorded
+    );
+
+    let reconciler = reconciler(&db.pool, dispatcher);
+    let driver_b = SandboxDriver::new(db.pool.clone(), K8S, FakeDispatcher::default());
+    let listed_b = listed_a.clone();
+    let complete_task = tokio::spawn(async move {
+        let mut report = TickReport::default();
+        let outcome = reconciler
+            .complete_if_done(&driver_b, &listed_b, moving_plan_a, &mut report)
+            .await;
+        (outcome, report.completed)
+    });
+    wait_until_blocked_on_holder(&db.pool, holder_pid_b, "complete_if_done").await;
+    assert!(
+        !complete_task.is_finished(),
+        "complete_if_done FOR SHARE must wait behind uncommitted catalog edge recomputation FOR NO KEY UPDATE"
+    );
+    hold_cert_tx.commit().await?;
+    let (outcome_b, completed_b) = complete_task.await?;
+    assert_eq!(
+        outcome_b,
+        crate::runtime_upgrade::CompletionOutcome::PlanChanged,
+        "withdrawing the upgrade edge in a racing recompute transaction must prevent stranded completion"
+    );
+    assert!(completed_b.is_empty());
+    assert_eq!(campaign_phase(&db.pool, campaign_a).await?, "rolling");
     Ok(())
 }

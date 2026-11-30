@@ -3,7 +3,7 @@
 
 use super::*;
 
-fn templates(seed: CampaignSeed) -> CampaignSeed {
+pub(super) fn templates(seed: CampaignSeed) -> CampaignSeed {
     CampaignSeed {
         kind: CampaignKind::Templates,
         ..seed
@@ -11,7 +11,7 @@ fn templates(seed: CampaignSeed) -> CampaignSeed {
 }
 
 /// `count` template release ids recorded as pending items of `campaign`.
-async fn pending_releases(
+pub(super) async fn pending_releases(
     db: &TestDb,
     campaign: CampaignId,
     count: usize,
@@ -35,19 +35,41 @@ async fn items_go_only_into_campaigns_of_their_subject_kind() -> TestResult {
         return Ok(());
     };
     let sandboxes = insert_campaign(&db.pool, CampaignSeed::default()).await?;
+    let force_restarts = insert_campaign(
+        &db.pool,
+        CampaignSeed {
+            kind: CampaignKind::SandboxForceRestarts,
+            ..CampaignSeed::default()
+        },
+    )
+    .await?;
     let releases = insert_campaign(&db.pool, templates(CampaignSeed::default())).await?;
     let subjects = [Uuid::now_v7()];
 
+    let store_db = Db::from(db.pool.clone());
+    for sandbox_campaign in [sandboxes, force_restarts] {
+        assert_eq!(
+            insert_pending(
+                &store_db,
+                sandbox_campaign,
+                SubjectKind::TemplateRelease,
+                &subjects,
+                MAX_ATTEMPTS
+            )
+            .await?,
+            0
+        );
+    }
     assert_eq!(
         insert_pending(
-            &Db::from(db.pool.clone()),
-            sandboxes,
-            SubjectKind::TemplateRelease,
+            &store_db,
+            force_restarts,
+            SubjectKind::Sandbox,
             &subjects,
             MAX_ATTEMPTS
         )
         .await?,
-        0
+        1
     );
     assert_eq!(
         insert_pending(
@@ -195,10 +217,1051 @@ async fn completion_ignores_skipped_items_and_raises_the_generation() -> TestRes
     )
     .await?;
 
-    assert!(complete_if_drained(&Db::from(db.pool.clone()), campaign).await?);
+    assert!(complete_if_drained(&Db::from(db.pool.clone()), campaign, 0).await?);
     let record = get_record(&db.pool, campaign).await?.expect("exists");
     assert_eq!(record.campaign.phase, CampaignPhase::Completed);
     assert_eq!(record.campaign.generation, 1);
     assert!(record.finished_at.is_some());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn continuing_run_distinguishes_fresh_or_reopened_leases_from_retries_and_redrives()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let campaign = insert_campaign(
+        &db.pool,
+        CampaignSeed {
+            kind: CampaignKind::SandboxForceRestarts,
+            failure_budget: 5,
+            ..CampaignSeed::default()
+        },
+    )
+    .await?;
+    let sandbox = Uuid::now_v7();
+    let store_db = Db::from(db.pool.clone());
+    insert_pending(
+        &store_db,
+        campaign,
+        SubjectKind::Sandbox,
+        &[sandbox],
+        MAX_ATTEMPTS,
+    )
+    .await?;
+
+    let first = &lease(&db, campaign).await?[0];
+    assert_eq!(
+        continuing_run(&db.pool, first).await?,
+        Some(false),
+        "first lease of a newly inserted item isn't continuing an earlier attempt"
+    );
+
+    finish_item(
+        &db.pool,
+        first,
+        &ItemOutcome::Retry(ItemError::new("stopped_at read unavailable")),
+    )
+    .await?;
+    let after_unstarted_retry = &lease(&db, campaign).await?[0];
+    assert_eq!(
+        continuing_run(&db.pool, after_unstarted_retry).await?,
+        Some(false),
+        "pre-start retry keeps the run marked unstarted"
+    );
+
+    lapse_leases(&db.pool, campaign).await?;
+    redrive_expired(&db.pool, campaign, 10).await?;
+    let after_unstarted_redrive = &lease(&db, campaign).await?[0];
+    assert_eq!(
+        continuing_run(&db.pool, after_unstarted_redrive).await?,
+        Some(false),
+        "lease expiry before mark_run_started keeps the run marked unstarted"
+    );
+
+    finish_item(
+        &db.pool,
+        after_unstarted_redrive,
+        &ItemOutcome::Failed(ItemError::new("the upgrade didn't finish within 60s")),
+    )
+    .await?;
+    pause_campaign(
+        &Db::from(db.pool.clone()),
+        campaign,
+        &PhaseChange::default(),
+    )
+    .await?;
+    resume_campaign(
+        &Db::from(db.pool.clone()),
+        campaign,
+        &PhaseChange::default(),
+        true,
+    )
+    .await?;
+    let after_unstarted_deadline = &lease(&db, campaign).await?[0];
+    assert_eq!(
+        continuing_run(&db.pool, after_unstarted_deadline).await?,
+        Some(false),
+        "deadline failure before mark_run_started stays unstarted across retry_failed"
+    );
+
+    assert!(mark_run_started(&db.pool, after_unstarted_deadline).await?);
+    assert_eq!(
+        continuing_run(&db.pool, after_unstarted_deadline).await?,
+        Some(true)
+    );
+
+    finish_item(
+        &db.pool,
+        after_unstarted_deadline,
+        &ItemOutcome::Release(ItemError::new("")),
+    )
+    .await?;
+    let after_release = &lease(&db, campaign).await?[0];
+    assert_eq!(continuing_run(&db.pool, after_release).await?, Some(true));
+
+    finish_item(
+        &db.pool,
+        after_release,
+        &ItemOutcome::Retry(ItemError::new(
+            "before fresh run started: continuation read failed",
+        )),
+    )
+    .await?;
+    let after_started_unstarted_tag = &lease(&db, campaign).await?[0];
+    assert_eq!(
+        continuing_run(&db.pool, after_started_unstarted_tag).await?,
+        Some(true),
+        "an already-started run strips any unstarted prefix on finish_item"
+    );
+
+    finish_item(
+        &db.pool,
+        after_started_unstarted_tag,
+        &ItemOutcome::Retry(ItemError::new("")),
+    )
+    .await?;
+    let after_retry = &lease(&db, campaign).await?[0];
+    assert_eq!(continuing_run(&db.pool, after_retry).await?, Some(true));
+
+    lapse_leases(&db.pool, campaign).await?;
+    redrive_expired(&db.pool, campaign, 10).await?;
+    assert_eq!(
+        continuing_run(&db.pool, after_retry).await?,
+        None,
+        "replaced lease token isn't active"
+    );
+    let after_redrive = &lease(&db, campaign).await?[0];
+    assert_eq!(continuing_run(&db.pool, after_redrive).await?, Some(true));
+
+    finish_item(
+        &db.pool,
+        after_redrive,
+        &ItemOutcome::Failed(ItemError::new("")),
+    )
+    .await?;
+    pause_campaign(
+        &Db::from(db.pool.clone()),
+        campaign,
+        &PhaseChange::default(),
+    )
+    .await?;
+    resume_campaign(
+        &Db::from(db.pool.clone()),
+        campaign,
+        &PhaseChange::default(),
+        true,
+    )
+    .await?;
+    let after_retry_failed = &lease(&db, campaign).await?[0];
+    assert_eq!(
+        continuing_run(&db.pool, after_retry_failed).await?,
+        Some(true)
+    );
+
+    finish_item(
+        &db.pool,
+        after_retry_failed,
+        &ItemOutcome::Skipped(ItemError::new("user stopped")),
+    )
+    .await?;
+    insert_pending(&store_db, campaign, SubjectKind::Sandbox, &[sandbox], 20).await?;
+    let after_reopen = &lease(&db, campaign).await?[0];
+    assert_eq!(
+        continuing_run(&db.pool, after_reopen).await?,
+        Some(false),
+        "reopening a skipped item clears last_error and starts a fresh run"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn released_and_retried_items_rotate_behind_untried_pending_items_within_scan_limit()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let placed_node = node(&db.pool).await?;
+    let second_node = node(&db.pool).await?;
+
+    for kind in CampaignKind::ALL {
+        let bindings: &[bool] = match kind {
+            CampaignKind::Sandboxes | CampaignKind::SandboxForceRestarts => &[true, false],
+            CampaignKind::Templates => &[false],
+        };
+        let subject_kind = kind.subject_kind();
+        for &bind_node in bindings {
+            let campaign = insert_campaign_with_kind(
+                &db.pool,
+                CampaignSeed {
+                    per_node: 1,
+                    per_cluster: 1,
+                    ..CampaignSeed::default()
+                },
+                kind.as_str(),
+            )
+            .await?;
+
+            let mut subjects = match subject_kind {
+                SubjectKind::Sandbox => {
+                    pending_on(&db, campaign, bind_node.then_some(placed_node), 4).await?
+                }
+                SubjectKind::TemplateRelease => {
+                    let ids: Vec<Uuid> = (0..4).map(|_| Uuid::now_v7()).collect();
+                    insert_pending(
+                        &Db::from(db.pool.clone()),
+                        campaign,
+                        SubjectKind::TemplateRelease,
+                        &ids,
+                        10,
+                    )
+                    .await?;
+                    ids
+                }
+            };
+            subjects.sort();
+
+            // With `scan_limit = 2` (< 4 pending items) and `per_cluster = 1`,
+            // `lease_items_after` advances `cursor` around `(campaign_id, phase,
+            // subject_id)` so releasing or retrying the lowest `subject_id` item
+            // walks every subject in order before wrapping around.
+            let store_db = Db::from(db.pool.clone());
+            let mut cursor = None;
+            for (idx, expected) in subjects.iter().copied().enumerate() {
+                let leased = lease_items_after(&store_db, campaign, &mut cursor, LEASE, 2).await?;
+                assert_eq!(leased.len(), 1);
+                assert_eq!(
+                    leased[0].subject_id, expected,
+                    "{kind:?} (bind_node={bind_node}) step {idx} must rotate past held items"
+                );
+                let outcome = if idx == 1 {
+                    ItemOutcome::Retry(ItemError::new("transient"))
+                } else {
+                    ItemOutcome::Release(ItemError::new("held"))
+                };
+                assert!(finish_item(&db.pool, &leased[0], &outcome).await?);
+            }
+
+            let wrapped = lease_items_after(&store_db, campaign, &mut cursor, LEASE, 2).await?;
+            assert_eq!(wrapped.len(), 1);
+            assert_eq!(
+                wrapped[0].subject_id, subjects[0],
+                "{kind:?} (bind_node={bind_node}) wraps back to the earliest released item once all rotated"
+            );
+            assert!(finish_item(&db.pool, &wrapped[0], &ItemOutcome::Done).await?);
+        }
+    }
+
+    // In `canary`, an unstarted `Release` still rotates past `scan_limit` via
+    // `canary_cursor`, while once `mark_run_started` commits, that active canary
+    // stays pinned ahead of untouched items across both `Release` and `Retry` so
+    // a second sandbox isn't stopped mid-canary.
+    let canary_campaign = insert_campaign_with_kind(
+        &db.pool,
+        CampaignSeed {
+            phase: CampaignPhase::Canary,
+            per_node: 1,
+            per_cluster: 1,
+            ..CampaignSeed::default()
+        },
+        CampaignKind::SandboxForceRestarts.as_str(),
+    )
+    .await?;
+    let mut canary_subjects = pending_on(&db, canary_campaign, Some(placed_node), 3).await?;
+    canary_subjects.sort();
+    let store_db = Db::from(db.pool.clone());
+    let mut canary_cursor = None;
+
+    let unstarted =
+        lease_items_after(&store_db, canary_campaign, &mut canary_cursor, LEASE, 1).await?;
+    assert_eq!(unstarted[0].subject_id, canary_subjects[0]);
+    assert!(
+        finish_item(
+            &db.pool,
+            &unstarted[0],
+            &ItemOutcome::Release(ItemError::new("creating"))
+        )
+        .await?
+    );
+
+    let rotated_canary =
+        lease_items_after(&store_db, canary_campaign, &mut canary_cursor, LEASE, 1).await?;
+    assert_eq!(
+        rotated_canary[0].subject_id, canary_subjects[1],
+        "unstarted Release rotates past scan_limit even in canary"
+    );
+    assert!(mark_run_started(&db.pool, &rotated_canary[0]).await?);
+    assert!(
+        finish_item(
+            &db.pool,
+            &rotated_canary[0],
+            &ItemOutcome::Release(ItemError::new("held stopped"))
+        )
+        .await?
+    );
+
+    let pinned_after_release =
+        lease_items_after(&store_db, canary_campaign, &mut canary_cursor, LEASE, 1).await?;
+    assert_eq!(
+        pinned_after_release[0].subject_id, canary_subjects[1],
+        "started canary stays pinned ahead of untouched items on Release"
+    );
+    assert!(
+        finish_item(
+            &db.pool,
+            &pinned_after_release[0],
+            &ItemOutcome::Retry(ItemError::new("start rpc timeout"))
+        )
+        .await?
+    );
+
+    let pinned_after_retry =
+        lease_items_after(&store_db, canary_campaign, &mut canary_cursor, LEASE, 1).await?;
+    assert_eq!(
+        pinned_after_retry[0].subject_id, canary_subjects[1],
+        "started canary stays pinned ahead of untouched items on Retry"
+    );
+    assert!(
+        finish_item(
+            &db.pool,
+            &pinned_after_retry[0],
+            &ItemOutcome::Release(ItemError::new("node temporarily unreachable"))
+        )
+        .await?
+    );
+
+    // If the started canary's node goes temporarily unreachable while an
+    // untouched candidate sits on another reachable node, or another campaign
+    // holds the same subject in flight (`held_elsewhere`), `canary` must return
+    // empty (`[]`) across both node-bound campaign kinds rather than starting a
+    // second untouched sandbox.
+    let untouched_other_node = pending_on(&db, canary_campaign, Some(second_node), 1).await?[0];
+    assert!(untouched_other_node > canary_subjects[1]);
+    upsert_snapshot(
+        &db.pool,
+        placed_node,
+        SnapshotSeed {
+            reachable: false,
+            ..SnapshotSeed::default()
+        },
+    )
+    .await?;
+    assert!(
+        lease_items(&store_db, canary_campaign, LEASE, 4)
+            .await?
+            .is_empty(),
+        "started force-restart canary on an unreachable node must not lease an untouched sandbox on another reachable node"
+    );
+    upsert_snapshot(&db.pool, placed_node, SnapshotSeed::default()).await?;
+
+    let sandboxes_canary = insert_campaign_with_kind(
+        &db.pool,
+        CampaignSeed {
+            phase: CampaignPhase::Canary,
+            per_node: 1,
+            per_cluster: 1,
+            ..CampaignSeed::default()
+        },
+        CampaignKind::Sandboxes.as_str(),
+    )
+    .await?;
+    let started_sandbox_canary = pending_on(&db, sandboxes_canary, Some(placed_node), 1).await?[0];
+    let _untouched_sandbox_canary =
+        pending_on(&db, sandboxes_canary, Some(second_node), 1).await?[0];
+    let first_sandbox_canary = lease_items(&store_db, sandboxes_canary, LEASE, 2).await?;
+    assert_eq!(first_sandbox_canary[0].subject_id, started_sandbox_canary);
+    assert!(
+        finish_item(
+            &db.pool,
+            &first_sandbox_canary[0],
+            &ItemOutcome::Retry(ItemError::new("transient upgrade rpc error")),
+        )
+        .await?
+    );
+    upsert_snapshot(
+        &db.pool,
+        placed_node,
+        SnapshotSeed {
+            reachable: false,
+            ..SnapshotSeed::default()
+        },
+    )
+    .await?;
+    assert!(
+        lease_items(&store_db, sandboxes_canary, LEASE, 4)
+            .await?
+            .is_empty(),
+        "retried sandboxes canary on an unreachable node must not lease a second untouched sandbox on another reachable node"
+    );
+    upsert_snapshot(&db.pool, placed_node, SnapshotSeed::default()).await?;
+
+    let other_campaign = insert_campaign(&db.pool, CampaignSeed::default()).await?;
+    insert_pending(
+        &store_db,
+        other_campaign,
+        SubjectKind::Sandbox,
+        &[canary_subjects[1]],
+        MAX_ATTEMPTS,
+    )
+    .await?;
+    let other_leased = lease_items(&store_db, other_campaign, LEASE, 1).await?;
+    assert_eq!(other_leased[0].subject_id, canary_subjects[1]);
+    assert!(
+        lease_items(&store_db, canary_campaign, LEASE, 1)
+            .await?
+            .is_empty(),
+        "started canary held in flight by another campaign must not lease an untouched sandbox"
+    );
+    assert!(finish_item(&db.pool, &other_leased[0], &ItemOutcome::Done).await?);
+
+    let resumed_canary = lease_items(&store_db, canary_campaign, LEASE, 1).await?;
+    assert_eq!(resumed_canary[0].subject_id, canary_subjects[1]);
+    assert!(
+        finish_item(
+            &db.pool,
+            &resumed_canary[0],
+            &ItemOutcome::Release(ItemError::new("paused before second canary check"))
+        )
+        .await?
+    );
+
+    // If a campaign earlier ran in `rolling` and started two items across two
+    // nodes (`placed_node` and `second_node`) before pausing and resuming in
+    // `canary`, one unreachable started item on `placed_node` must not block
+    // leasing the reachable started item on `second_node`, while untouched
+    // items on a third reachable node remain blocked.
+    let third_node = node(&db.pool).await?;
+    let resumed_from_rolling = insert_campaign_with_kind(
+        &db.pool,
+        CampaignSeed {
+            phase: CampaignPhase::Rolling,
+            per_node: 1,
+            per_cluster: 2,
+            ..CampaignSeed::default()
+        },
+        CampaignKind::SandboxForceRestarts.as_str(),
+    )
+    .await?;
+    let started_on_placed = pending_on(&db, resumed_from_rolling, Some(placed_node), 1).await?[0];
+    let started_on_second = pending_on(&db, resumed_from_rolling, Some(second_node), 1).await?[0];
+    let _untouched_on_third = pending_on(&db, resumed_from_rolling, Some(third_node), 1).await?[0];
+    let rolling_leased = lease_items(&store_db, resumed_from_rolling, LEASE, 4).await?;
+    assert_eq!(rolling_leased.len(), 2);
+    for item in &rolling_leased {
+        assert!(mark_run_started(&db.pool, item).await?);
+        assert!(
+            finish_item(
+                &db.pool,
+                item,
+                &ItemOutcome::Release(ItemError::new("started during rolling")),
+            )
+            .await?
+        );
+    }
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_campaigns SET phase = 'canary' WHERE id = $1"
+    ))
+    .bind(resumed_from_rolling)
+    .execute(&db.pool)
+    .await?;
+    upsert_snapshot(
+        &db.pool,
+        placed_node,
+        SnapshotSeed {
+            reachable: false,
+            ..SnapshotSeed::default()
+        },
+    )
+    .await?;
+    let canary_from_two_started = lease_items(&store_db, resumed_from_rolling, LEASE, 4).await?;
+    assert_eq!(canary_from_two_started.len(), 1);
+    assert_eq!(
+        canary_from_two_started[0].subject_id, started_on_second,
+        "reachable started item must still lease in canary when another started item's node is unreachable"
+    );
+    assert!(
+        finish_item(
+            &db.pool,
+            &canary_from_two_started[0],
+            &ItemOutcome::Release(ItemError::new("still pending")),
+        )
+        .await?
+    );
+    upsert_snapshot(
+        &db.pool,
+        second_node,
+        SnapshotSeed {
+            reachable: false,
+            ..SnapshotSeed::default()
+        },
+    )
+    .await?;
+    assert!(
+        lease_items(&store_db, resumed_from_rolling, LEASE, 4)
+            .await?
+            .is_empty(),
+        "when all started items sit on unreachable nodes, canary must not lease untouched items"
+    );
+    upsert_snapshot(&db.pool, placed_node, SnapshotSeed::default()).await?;
+    upsert_snapshot(&db.pool, second_node, SnapshotSeed::default()).await?;
+    assert_ne!(started_on_placed, started_on_second);
+
+    // `started_pending_target_sandboxes` includes `paused` target-bound items,
+    // skips nodes at `max_in_flight_per_node`, and honors `excluded_nodes`.
+    let stranded_campaign = insert_campaign_with_kind(
+        &db.pool,
+        CampaignSeed {
+            phase: CampaignPhase::Rolling,
+            per_node: 1,
+            per_cluster: 4,
+            ..CampaignSeed::default()
+        },
+        CampaignKind::SandboxForceRestarts.as_str(),
+    )
+    .await?;
+    let node_a_in_flight = pending_on(&db, stranded_campaign, Some(placed_node), 1).await?[0];
+    let node_a_waiting = pending_on(&db, stranded_campaign, Some(placed_node), 1).await?[0];
+    let node_b_paused = insert_sandbox(
+        &db.pool,
+        SubstrateKind::Kubernetes,
+        SandboxLifecycle::Paused,
+        Some(second_node),
+    )
+    .await?;
+    insert_pending(
+        &store_db,
+        stranded_campaign,
+        SubjectKind::Sandbox,
+        &[node_b_paused],
+        MAX_ATTEMPTS,
+    )
+    .await?;
+    for sbx in [node_a_waiting, node_b_paused] {
+        sqlx::query(sql!(
+            "UPDATE sandbox_observed_states
+             SET execution_metadata = jsonb_build_object('environment', $2::text)
+             WHERE sandbox_id = $1"
+        ))
+        .bind(sbx)
+        .bind(environment(1).to_string())
+        .execute(&db.pool)
+        .await?;
+    }
+    for sbx in [node_a_waiting, node_b_paused] {
+        let leased_one =
+            lease_selected_items(&store_db, stranded_campaign, &[sbx], LEASE, 1).await?;
+        assert_eq!(leased_one.len(), 1);
+        assert!(mark_run_started(&db.pool, &leased_one[0]).await?);
+        assert!(
+            finish_item(
+                &db.pool,
+                &leased_one[0],
+                &ItemOutcome::Release(ItemError::new("started on target")),
+            )
+            .await?
+        );
+    }
+    let keep_in_flight =
+        lease_selected_items(&store_db, stranded_campaign, &[node_a_in_flight], LEASE, 1)
+            .await?
+            .pop()
+            .expect("node_a_in_flight leased");
+    assert!(mark_run_started(&db.pool, &keep_in_flight).await?);
+
+    let saturated_probe = started_pending_target_sandboxes(
+        &db.pool,
+        stranded_campaign,
+        SubstrateKind::Kubernetes,
+        &[],
+        None,
+        1,
+    )
+    .await?;
+    assert!(saturated_probe.gate_open);
+    assert_eq!(saturated_probe.probed, 1);
+    assert_eq!(saturated_probe.last_probed, Some(node_a_waiting));
+    assert!(
+        saturated_probe.items.is_empty(),
+        "bounded limit=1 window probes only node_a_waiting and returns its cursor when saturated"
+    );
+    let page = started_pending_target_sandboxes(
+        &db.pool,
+        stranded_campaign,
+        SubstrateKind::Kubernetes,
+        &[],
+        saturated_probe.last_probed,
+        1,
+    )
+    .await?;
+    assert!(page.gate_open);
+    assert_eq!(page.probed, 1);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        page.items[0].sandbox_id, node_b_paused,
+        "advancing past saturated placed_node returns paused target item on second_node"
+    );
+    assert_eq!(page.items[0].node_id, Some(second_node));
+    assert_eq!(page.items[0].remaining_node_slots, Some(1));
+    assert_eq!(page.items[0].remaining_cluster_slots, 3);
+    assert!(!page.items[0].started_on_target);
+
+    assert!(
+        finish_item(
+            &db.pool,
+            &keep_in_flight,
+            &ItemOutcome::Release(ItemError::new("free placed_node")),
+        )
+        .await?
+    );
+    let excluded_page = started_pending_target_sandboxes(
+        &db.pool,
+        stranded_campaign,
+        SubstrateKind::Kubernetes,
+        &[placed_node],
+        None,
+        3,
+    )
+    .await?;
+    assert!(excluded_page.gate_open);
+    assert_eq!(excluded_page.probed, 3);
+    assert_eq!(excluded_page.items.len(), 1);
+    assert_eq!(excluded_page.items[0].sandbox_id, node_b_paused);
+
+    let source_prefix = started_pending_target_sandboxes(
+        &db.pool,
+        stranded_campaign,
+        SubstrateKind::Kubernetes,
+        &[],
+        None,
+        1,
+    )
+    .await?;
+    assert_eq!(source_prefix.probed, 1);
+    assert_eq!(source_prefix.last_probed, Some(node_a_in_flight));
+    assert!(source_prefix.items.is_empty());
+    let first_by_id = started_pending_target_sandboxes(
+        &db.pool,
+        stranded_campaign,
+        SubstrateKind::Kubernetes,
+        &[],
+        source_prefix.last_probed,
+        1,
+    )
+    .await?;
+    assert_eq!(first_by_id.items.len(), 1);
+    assert_eq!(first_by_id.items[0].sandbox_id, node_a_waiting);
+    let second_by_id = started_pending_target_sandboxes(
+        &db.pool,
+        stranded_campaign,
+        SubstrateKind::Kubernetes,
+        &[],
+        Some(node_a_waiting),
+        1,
+    )
+    .await?;
+    assert_eq!(second_by_id.items.len(), 1);
+    assert_eq!(second_by_id.items[0].sandbox_id, node_b_paused);
+    let past_tail = started_pending_target_sandboxes(
+        &db.pool,
+        stranded_campaign,
+        SubstrateKind::Kubernetes,
+        &[],
+        Some(node_b_paused),
+        1,
+    )
+    .await?;
+    assert!(past_tail.gate_open);
+    assert_eq!(past_tail.probed, 0);
+    assert_eq!(past_tail.last_probed, None);
+    assert!(past_tail.items.is_empty());
+
+    // An item marked via `mark_leased_started_on_target` / `mark_started_on_target`
+    // keeps its durable target-settled marker across `Retry`, `Release`, `Failed` +
+    // `resume(retry_failed = true)`, and `redrive_expired`, bypasses node
+    // reachability and per-node pacing once settled, and remains selectable by
+    // `started_pending_target_sandboxes` even after its `sandboxes` row is deleted.
+    let deleted_after_target_start =
+        pending_on(&db, stranded_campaign, Some(second_node), 1).await?[0];
+    let leased_target_start = lease_selected_items(
+        &store_db,
+        stranded_campaign,
+        &[deleted_after_target_start],
+        LEASE,
+        1,
+    )
+    .await?
+    .pop()
+    .expect("deleted_after_target_start leased");
+    assert!(
+        !super::receipts::mark_leased_starting_in_tx(&store_db, &leased_target_start).await?,
+        "unstarted lease must not stamp starting-on-target"
+    );
+    assert!(
+        !mark_leased_started_on_target(&db.pool, &leased_target_start).await?,
+        "unstarted lease must not stamp target-start settlement"
+    );
+    assert!(mark_run_started(&db.pool, &leased_target_start).await?);
+    let mut wrong_token = leased_target_start.clone();
+    wrong_token.lease_token = Uuid::now_v7();
+    assert!(
+        !super::receipts::mark_leased_starting_in_tx(&store_db, &wrong_token).await?,
+        "stale lease token must not stamp starting-on-target"
+    );
+    assert!(
+        !mark_leased_started_on_target(&db.pool, &wrong_token).await?,
+        "stale lease token must not stamp target-start settlement"
+    );
+    assert_eq!(
+        starting_on_target(&db.pool, &leased_target_start).await?,
+        Some(false)
+    );
+    assert_eq!(
+        started_on_target(&db.pool, &leased_target_start).await?,
+        Some(false)
+    );
+    assert!(super::receipts::mark_leased_starting_in_tx(&store_db, &leased_target_start).await?);
+    assert_eq!(
+        starting_on_target(&db.pool, &leased_target_start).await?,
+        Some(true)
+    );
+    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+        .bind(deleted_after_target_start)
+        .bind(SandboxLifecycle::Starting.as_str())
+        .execute(&db.pool)
+        .await?;
+    assert!(
+        finish_item(
+            &db.pool,
+            &leased_target_start,
+            &ItemOutcome::Release(ItemError::new("lost pre-dispatch ack")),
+        )
+        .await?
+    );
+    let starting_page = started_pending_target_sandboxes(
+        &db.pool,
+        stranded_campaign,
+        SubstrateKind::Kubernetes,
+        &[],
+        Some(node_b_paused),
+        4,
+    )
+    .await?;
+    assert_eq!(starting_page.items.len(), 1);
+    assert_eq!(
+        starting_page.items[0].sandbox_id,
+        deleted_after_target_start
+    );
+    assert!(starting_page.items[0].starting_on_target);
+    assert!(!starting_page.items[0].started_on_target);
+    let leased_target_start = lease_selected_items(
+        &store_db,
+        stranded_campaign,
+        &[deleted_after_target_start],
+        LEASE,
+        1,
+    )
+    .await?
+    .pop()
+    .expect("starting item leased via lease_selected_items");
+    assert_eq!(
+        starting_on_target(&db.pool, &leased_target_start).await?,
+        Some(true)
+    );
+    let mut tx = db.pool.begin().await?;
+    assert!(
+        clear_starting_on_target(
+            &mut *tx,
+            stranded_campaign,
+            SubjectKind::Sandbox,
+            deleted_after_target_start,
+        )
+        .await?
+    );
+    tx.commit().await?;
+    assert_eq!(
+        starting_on_target(&db.pool, &leased_target_start).await?,
+        Some(false)
+    );
+    assert_eq!(
+        continuing_run(&db.pool, &leased_target_start).await?,
+        Some(true)
+    );
+    let mut tx = db.pool.begin().await?;
+    assert!(
+        mark_starting_on_target(
+            &mut *tx,
+            stranded_campaign,
+            SubjectKind::Sandbox,
+            deleted_after_target_start,
+        )
+        .await?
+    );
+    tx.commit().await?;
+    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+        .bind(deleted_after_target_start)
+        .bind(SandboxLifecycle::Started.as_str())
+        .execute(&db.pool)
+        .await?;
+    assert!(receipts::mark_leased_starting_in_tx(&store_db, &leased_target_start).await?);
+    assert!(
+        finish_item(
+            &db.pool,
+            &leased_target_start,
+            &ItemOutcome::Retry(ItemError::new("lost post-start ack")),
+        )
+        .await?
+    );
+    let mut tx = db.pool.begin().await?;
+    assert!(
+        mark_started_on_target(
+            &mut *tx,
+            stranded_campaign,
+            SubjectKind::Sandbox,
+            deleted_after_target_start,
+        )
+        .await?
+    );
+    tx.commit().await?;
+    // Even if the node that published the settled sandbox goes unreachable,
+    // receipt-only completion still surfaces in `started_pending_target_sandboxes`
+    // (including when `excluded_nodes` names `second_node`) and leases with
+    // `node_id = None` across both `lease_selected_items` and `lease_items_after`.
+    upsert_snapshot(
+        &db.pool,
+        second_node,
+        SnapshotSeed {
+            reachable: false,
+            ..SnapshotSeed::default()
+        },
+    )
+    .await?;
+    let unreachable_settled_page = started_pending_target_sandboxes(
+        &db.pool,
+        stranded_campaign,
+        SubstrateKind::Kubernetes,
+        &[second_node],
+        Some(node_b_paused),
+        4,
+    )
+    .await?;
+    assert_eq!(unreachable_settled_page.items.len(), 1);
+    assert_eq!(
+        unreachable_settled_page.items[0].sandbox_id,
+        deleted_after_target_start
+    );
+    assert!(unreachable_settled_page.items[0].started_on_target);
+    assert_eq!(unreachable_settled_page.items[0].remaining_node_slots, None);
+    let mut settled_cursor = Some(node_b_paused);
+    let leased_unreachable_rolling =
+        lease_items_after(&store_db, stranded_campaign, &mut settled_cursor, LEASE, 4)
+            .await?
+            .into_iter()
+            .find(|item| item.subject_id == deleted_after_target_start)
+            .expect("settled item leased via lease_items_after despite unreachable node");
+    assert_eq!(leased_unreachable_rolling.node_id, None);
+    assert!(
+        finish_item(
+            &db.pool,
+            &leased_unreachable_rolling,
+            &ItemOutcome::Release(ItemError::new("settles directly on release")),
+        )
+        .await?
+    );
+    let settled_on_release: (String, Option<String>) = sqlx::query_as(sql!(
+        "SELECT phase, last_error
+         FROM runtime_upgrade_items
+         WHERE campaign_id = $1 AND subject_kind = 'sandbox' AND subject_id = $2"
+    ))
+    .bind(stranded_campaign)
+    .bind(deleted_after_target_start)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        settled_on_release,
+        ("done".to_owned(), None),
+        "finishing a target-settled item with Release must transition directly to done with NULL last_error"
+    );
+    // Reset to a pending settled receipt so the deleted-row stranded path exercises
+    // `started_pending_target_sandboxes` and `lease_selected_items` when `sandboxes` is gone.
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_items
+         SET phase = 'pending', attempts = 1, last_error = $3
+         WHERE campaign_id = $1 AND subject_kind = 'sandbox' AND subject_id = $2"
+    ))
+    .bind(stranded_campaign)
+    .bind(deleted_after_target_start)
+    .bind(crate::items::TARGET_START_SETTLED)
+    .execute(&db.pool)
+    .await?;
+    upsert_snapshot(&db.pool, second_node, SnapshotSeed::default()).await?;
+
+    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+        .bind(deleted_after_target_start)
+        .execute(&db.pool)
+        .await?;
+    let deleted_page = started_pending_target_sandboxes(
+        &db.pool,
+        stranded_campaign,
+        SubstrateKind::Kubernetes,
+        &[],
+        Some(node_b_paused),
+        4,
+    )
+    .await?;
+    assert_eq!(deleted_page.items.len(), 1);
+    assert_eq!(
+        deleted_page.items[0].sandbox_id, deleted_after_target_start,
+        "deleted sandbox whose prior attempt settled on target must still match started_pending_target_sandboxes"
+    );
+    assert!(deleted_page.items[0].started_on_target);
+    assert_eq!(deleted_page.items[0].sandbox, None);
+    let releaved_deleted = lease_selected_items(
+        &store_db,
+        stranded_campaign,
+        &[deleted_after_target_start],
+        LEASE,
+        1,
+    )
+    .await?
+    .pop()
+    .expect("deleted_after_target_start re-leased");
+    assert_eq!(releaved_deleted.node_id, None);
+    assert_eq!(
+        started_on_target(&db.pool, &releaved_deleted).await?,
+        Some(true)
+    );
+    assert!(finish_item(&db.pool, &releaved_deleted, &ItemOutcome::Done).await?);
+
+    // When `max_in_flight_per_node = 1` and `max_in_flight_per_cluster = 2`,
+    // skipping `a_2` on `placed_node` while claiming `a_1` and `b_1` must keep
+    // `lease_items_after`'s cursor at `a_1` (before the node-cap skip) rather
+    // than jumping past `a_2` to `b_1`.
+    let node_cap_ring_campaign = insert_campaign(
+        &db.pool,
+        CampaignSeed {
+            from: environment(6),
+            to: environment(7),
+            phase: CampaignPhase::Rolling,
+            per_node: 1,
+            per_cluster: 2,
+            ..CampaignSeed::default()
+        },
+    )
+    .await?;
+    let a_pair = pending_on(&db, node_cap_ring_campaign, Some(placed_node), 2).await?;
+    let b_one = pending_on(&db, node_cap_ring_campaign, Some(second_node), 1).await?[0];
+    assert!(a_pair[0] < a_pair[1] && a_pair[1] < b_one);
+    let mut ring_cursor = None;
+    let tick_1 = lease_items_after(
+        &store_db,
+        node_cap_ring_campaign,
+        &mut ring_cursor,
+        LEASE,
+        8,
+    )
+    .await?;
+    let tick_1_ids: Vec<Uuid> = tick_1.iter().map(|item| item.subject_id).collect();
+    assert_eq!(tick_1_ids, vec![a_pair[0], b_one]);
+    assert_eq!(
+        ring_cursor,
+        Some(a_pair[0]),
+        "cursor must stop at the last claim before the first per-node cap skip"
+    );
+    for item in &tick_1 {
+        assert!(
+            finish_item(
+                &db.pool,
+                item,
+                &ItemOutcome::Release(ItemError::new("still settling")),
+            )
+            .await?
+        );
+    }
+    let tick_2 = lease_items_after(
+        &store_db,
+        node_cap_ring_campaign,
+        &mut ring_cursor,
+        LEASE,
+        8,
+    )
+    .await?;
+    let tick_2_ids: Vec<Uuid> = tick_2.iter().map(|item| item.subject_id).collect();
+    assert_eq!(
+        tick_2_ids,
+        vec![a_pair[1], b_one],
+        "second item on placed_node must be leased on the next tick instead of starving behind a_pair[0] and b_one"
+    );
+    for item in &tick_2 {
+        assert!(finish_item(&db.pool, item, &ItemOutcome::Done).await?);
+    }
+
+    // Starting from `after = None`, `lease_items_after` initializes its cursor
+    // at `Uuid::nil()` and runs the bounded `*_AFTER` queries rather than
+    // scanning past arbitrarily many gated rows: when `3 > scan_limit` (`2`)
+    // pending items sit on an unreachable node ahead of one ready item, the
+    // first tick examines only `2` rows, leases `0`, and advances `after` to
+    // the second unreachable row; the next tick advances past the third and
+    // leases the ready item in both `Canary` and `Rolling`.
+    upsert_snapshot(
+        &db.pool,
+        second_node,
+        SnapshotSeed {
+            reachable: false,
+            ..SnapshotSeed::default()
+        },
+    )
+    .await?;
+    for (idx, phase) in [(8, CampaignPhase::Canary), (10, CampaignPhase::Rolling)] {
+        let bounded_campaign = insert_campaign(
+            &db.pool,
+            CampaignSeed {
+                from: environment(idx),
+                to: environment(idx + 1),
+                phase,
+                per_node: 2,
+                per_cluster: 2,
+                ..CampaignSeed::default()
+            },
+        )
+        .await?;
+        let gated = pending_on(&db, bounded_campaign, Some(second_node), 3).await?;
+        let ready = pending_on(&db, bounded_campaign, Some(placed_node), 1).await?[0];
+        assert!(gated[0] < gated[1] && gated[1] < gated[2] && gated[2] < ready);
+        let mut cursor = None;
+        let first_window =
+            lease_items_after(&store_db, bounded_campaign, &mut cursor, LEASE, 2).await?;
+        assert!(
+            first_window.is_empty(),
+            "first `lease_items_after` window from `None` must stop after `scan_limit` gated rows in {phase:?}"
+        );
+        assert_eq!(cursor, Some(gated[1]));
+        let second_window =
+            lease_items_after(&store_db, bounded_campaign, &mut cursor, LEASE, 2).await?;
+        let second_ids: Vec<Uuid> = second_window.iter().map(|item| item.subject_id).collect();
+        assert_eq!(second_ids, vec![ready]);
+        assert!(finish_item(&db.pool, &second_window[0], &ItemOutcome::Done).await?);
+    }
+    upsert_snapshot(&db.pool, second_node, SnapshotSeed::default()).await?;
     Ok(())
 }

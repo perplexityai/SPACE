@@ -36,7 +36,7 @@ use pplx_space_execution_catalog::catalog::{CompiledEnvironment, template_cache_
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
 use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_runtime_upgrade_campaign_store::{
-    Campaign, CampaignKind, ItemError, ItemOutcome, LeasedItem,
+    Campaign, CampaignKind, ItemError, ItemOutcome, LeasedItem, mark_partial_move,
 };
 use pplx_space_template_release_store::{
     self as releases, InsertTwin, PartitionSelector, ReleaseObjects, ReleaseSubject,
@@ -45,7 +45,7 @@ use pplx_space_template_release_store::{
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{CampaignDriver, Plan, ScanPlan, SubjectPage, TemplateStorageOrigins};
+use super::{CampaignDriver, Plan, ScanPlan, SubjectPage, SubjectScan, TemplateStorageOrigins};
 
 mod metadata;
 
@@ -223,6 +223,22 @@ fn through_bases(error: MoveError, bases: &[(String, String)], depth: usize) -> 
         })
 }
 
+impl TemplateDriver {
+    fn compiled_catalog_hold(&self, campaign: &Campaign) -> Result<Option<&'static str>, String> {
+        if self.catalog.find(campaign.to)?.is_none() {
+            return Ok(Some("target_not_compiled"));
+        }
+        // A source the catalog doesn't compile can't certify the edge; the
+        // per-release cold-boot check still runs on every item.
+        if let Some(source) = self.catalog.find(campaign.from)?
+            && !source.upgrade_targets().contains(&campaign.to)
+        {
+            return Ok(Some("edge_not_certified"));
+        }
+        Ok(None)
+    }
+}
+
 #[async_trait]
 impl CampaignDriver for TemplateDriver {
     fn kind(&self) -> CampaignKind {
@@ -239,15 +255,8 @@ impl CampaignDriver for TemplateDriver {
         if default != Some(campaign.to) {
             return Ok(Plan::Hold("target_not_default"));
         }
-        if self.catalog.find(campaign.to)?.is_none() {
-            return Ok(Plan::Hold("target_not_compiled"));
-        }
-        // A source the catalog doesn't compile can't certify the edge; the
-        // per-release cold-boot check still runs on every item.
-        if let Some(source) = self.catalog.find(campaign.from)?
-            && !source.upgrade_targets().contains(&campaign.to)
-        {
-            return Ok(Plan::Hold("edge_not_certified"));
+        if let Some(reason) = self.compiled_catalog_hold(campaign)? {
+            return Ok(Plan::Hold(reason));
         }
         // A twin takes its template's creates once it commits, so every
         // worker such a create can land on must read a twin's own metadata
@@ -279,27 +288,62 @@ impl CampaignDriver for TemplateDriver {
         }))
     }
 
+    async fn plan_for_completion(
+        &self,
+        tx: &mut pplx_space_postgres_pool::Tx<'_>,
+        campaign: &Campaign,
+    ) -> Result<Plan, String> {
+        if !self.boots_twins {
+            return Ok(Plan::Hold("twins_not_booted"));
+        }
+        let default = pplx_space_runtime_environment_policy_store::share_lock_default(&mut *tx)
+            .await
+            .map_err(|error| format!("reading the default environment: {error}"))?;
+        if default != Some(campaign.to) {
+            return Ok(Plan::Hold("target_not_default"));
+        }
+        if let Some(reason) = self.compiled_catalog_hold(campaign)? {
+            return Ok(Plan::Hold(reason));
+        }
+        let readers = pplx_space_runtime_upgrade_campaign_store::workers_not_reading_twins(
+            &mut *tx,
+            self.managed_by,
+        )
+        .await
+        .map_err(|error| format!("reading which workers read twin metadata: {error}"))?;
+        if readers.holds() {
+            return Ok(Plan::Hold("nodes_dont_read_twins"));
+        }
+        Ok(Plan::Scan(ScanPlan {
+            moves: true,
+            inputs: fingerprint(campaign.to),
+        }))
+    }
+
     async fn find_subjects(
         &self,
         campaign: &Campaign,
         _plan: ScanPlan,
         after: Option<Uuid>,
         limit: u32,
-    ) -> Result<SubjectPage, String> {
+    ) -> Result<SubjectScan, String> {
         let on_source =
             releases::source_releases_page(&self.pool, partition_of(campaign.from), after, limit)
                 .await
                 .map_err(|error| format!("listing the source's releases: {error}"))?;
-        Ok(SubjectPage {
+        Ok(SubjectScan::Page(SubjectPage {
             last: on_source.last().copied(),
             examined: on_source.len(),
             on_source,
             elsewhere: Vec::new(),
-        })
+        }))
     }
 
     async fn upgrade(&self, campaign: &Campaign, item: &LeasedItem) -> ItemOutcome {
-        match self.move_release(campaign, item.subject_id).await {
+        match self
+            .move_release_with_lease(campaign, item.subject_id, Some(item))
+            .await
+        {
             Ok(Moved::Done) => ItemOutcome::Done,
             Ok(Moved::Skipped(reason)) => ItemOutcome::Skipped(ItemError::new(reason)),
             Err(MoveError::Retry(reason)) => ItemOutcome::Retry(ItemError::new(reason)),
@@ -337,10 +381,21 @@ impl TemplateDriver {
     /// and the lease order can't put the base's item first. A canary's one
     /// item therefore moves its build's lineage up to the first base that
     /// already has a twin, and the bases' own items then end done.
+    #[cfg(test)]
     async fn move_release(
         &self,
         campaign: &Campaign,
         release_id: Uuid,
+    ) -> Result<Moved, MoveError> {
+        self.move_release_with_lease(campaign, release_id, None)
+            .await
+    }
+
+    async fn move_release_with_lease(
+        &self,
+        campaign: &Campaign,
+        release_id: Uuid,
+        leased_item: Option<&LeasedItem>,
     ) -> Result<Moved, MoveError> {
         // The prepared levels, `release_id`'s first, and the base references
         // between them: `bases[..k]` led from `release_id` to level `k`, so
@@ -401,8 +456,9 @@ impl TemplateDriver {
         }
         let mut moved = Moved::Done;
         for (depth, level) in levels.into_iter().enumerate().rev() {
+            let partial_item = if depth > 0 { leased_item } else { None };
             moved = self
-                .commit_twin(campaign, level)
+                .commit_twin(campaign, level, partial_item)
                 .await
                 .map_err(|error| through_bases(error, &bases, depth))?;
             // A base that went away while the item ran has no twin, so the
@@ -515,11 +571,15 @@ impl TemplateDriver {
     }
 
     /// Write a prepared twin's `metadata.json`, then insert the twin and copy
-    /// its build's originals' manual pools in one transaction.
+    /// its build's originals' manual pools in one transaction. When
+    /// `partial_item` is `Some`, also marks that leased item's partial base
+    /// progress inside the same transaction so the base twin and canary hold
+    /// marker commit together under an active lease.
     async fn commit_twin(
         &self,
         campaign: &Campaign,
         level: Box<PreparedTwin>,
+        partial_item: Option<&LeasedItem>,
     ) -> Result<Moved, MoveError> {
         let PreparedTwin {
             subject,
@@ -610,6 +670,16 @@ impl TemplateDriver {
             }
         };
         copy_pools(&mut tx, campaign, &subject, inserted).await?;
+        if let Some(item) = partial_item {
+            let marked = mark_partial_move(&mut tx, item)
+                .await
+                .map_err(|error| MoveError::database("recording base twin progress", error))?;
+            if !marked {
+                return Err(MoveError::Released(
+                    "the item lease is no longer active".to_owned(),
+                ));
+            }
+        }
         tx.commit()
             .await
             .map_err(|error| MoveError::database("inserting the twin", error))?;

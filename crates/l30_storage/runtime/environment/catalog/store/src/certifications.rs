@@ -30,12 +30,17 @@ use pplx_space_postgres_pool::{Db, DbError, Executor};
 use pplx_space_sql_locator::sql;
 use sqlx::types::Json;
 
-/// Separates this lock from every other advisory lock on the database.
-const CATALOG_AGGREGATE_LOCK_SEED: i64 = 412_667_309;
+/// Separates these locks from every other advisory lock on the database.
+pub(crate) const CATALOG_AGGREGATE_LOCK_SEED: i64 = 412_667_309;
 /// One lock for the whole aggregate: a node's change can move the edges of any
 /// environment it knows, and writers that each lock their own rows would read
 /// each other's certifications before they commit.
 const CATALOG_AGGREGATE_LOCK_KEY: &str = "runtime_environments edges";
+/// Serializes first-time `runtime_environments` row insertions against
+/// [`crate::unretired_environments_locked`] so an insert-only catalog
+/// publication cannot miss or race an open completion reader that locked only
+/// already-existing rows.
+pub(crate) const CATALOG_PUBLICATION_FENCE_KEY: &str = "runtime_environments publication";
 
 /// The catalog columns of an environment, taken from its definition.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -150,6 +155,65 @@ where
         return Ok(CertificationOutcome::Deferred);
     }
 
+    // Acquire the exclusive publication fence before row locks whenever this
+    // publication introduces an unretired `runtime_environments` row that
+    // `unretired_environments_locked` could not yet lock via `FOR SHARE`.
+    // Existing-row updates skip the exclusive fence so `FOR SHARE` vs
+    // `FOR NO KEY UPDATE` row-order locking stays active.
+    let candidate_refs: Vec<String> = certified
+        .iter()
+        .filter(|environment| environment.identity.is_some())
+        .map(|environment| environment.reference.to_string())
+        .collect();
+    if !candidate_refs.is_empty() {
+        let inserts_unretired_row: bool = sqlx::query_scalar(sql!(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM unnest($1::text[]) AS candidate(environment_ref)
+                 WHERE NOT EXISTS (
+                     SELECT 1
+                     FROM runtime_environments re
+                     WHERE re.environment_ref = candidate.environment_ref
+                       AND re.retired_at IS NULL
+                 )
+             )"
+        ))
+        .bind(&candidate_refs)
+        .fetch_one((&mut *tx).into_sqlx())
+        .await?;
+        if inserts_unretired_row {
+            sqlx::query(sql!(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1::text, $2))"
+            ))
+            .bind(CATALOG_PUBLICATION_FENCE_KEY)
+            .bind(CATALOG_AGGREGATE_LOCK_SEED)
+            .execute((&mut *tx).into_sqlx())
+            .await?;
+        }
+    }
+
+    // Every environment this node certified before or certifies now may have
+    // gained or lost a vote. Lock existing catalog rows across that sorted
+    // union before the upsert below so withdrawing an earlier `environment_ref`
+    // while still certifying a later one can't invert row-lock order against
+    // `unretired_environments_locked` (`ORDER BY environment_ref FOR SHARE`).
+    let affected: Vec<String> = stored
+        .into_keys()
+        .chain(desired.keys().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    sqlx::query(sql!(
+        "SELECT environment_ref
+         FROM runtime_environments
+         WHERE environment_ref = ANY($1)
+         ORDER BY environment_ref
+         FOR NO KEY UPDATE"
+    ))
+    .bind(&affected)
+    .fetch_all((&mut *tx).into_sqlx())
+    .await?;
+
     let catalog_rows: Vec<serde_json::Value> = certified
         .iter()
         .filter_map(|environment| {
@@ -234,9 +298,6 @@ where
     .execute((&mut *tx).into_sqlx())
     .await?;
 
-    // Every environment this node certified before or certifies now may have
-    // gained or lost a vote.
-    let affected: Vec<String> = stored.into_keys().chain(desired.into_keys()).collect();
     recompute_edges(&mut *tx, Some(&affected)).await?;
     Ok(CertificationOutcome::Recorded)
 }
@@ -341,11 +402,21 @@ where
              FROM source
              LEFT JOIN verdict ON verdict.source = source.environment_ref
              GROUP BY source.environment_ref
+         ),
+         locked AS (
+             SELECT re.environment_ref
+             FROM runtime_environments re
+             JOIN aggregate ON re.environment_ref = aggregate.environment_ref
+             WHERE (re.upgrade_edges, re.memory_edges)
+                   IS DISTINCT FROM (aggregate.upgrade_edges, aggregate.memory_edges)
+             ORDER BY re.environment_ref
+             FOR NO KEY UPDATE
          )
          UPDATE runtime_environments re
          SET upgrade_edges = aggregate.upgrade_edges,
              memory_edges = aggregate.memory_edges
          FROM aggregate
+         JOIN locked ON locked.environment_ref = aggregate.environment_ref
          WHERE re.environment_ref = aggregate.environment_ref
            AND (re.upgrade_edges, re.memory_edges)
                IS DISTINCT FROM (aggregate.upgrade_edges, aggregate.memory_edges)"
