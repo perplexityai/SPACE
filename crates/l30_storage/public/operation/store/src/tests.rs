@@ -172,6 +172,50 @@ async fn the_backlog_counts_queued_and_running_operations_by_kind() -> TestResul
     Ok(())
 }
 
+/// The admin reads carry the operation's `claimed_at`, `None` until a claim
+/// stamps it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_admin_reads_carry_claimed_at() -> TestResult {
+    let db = pg_test_db().await?;
+    let target = format!("sbx_{}", Uuid::now_v7());
+    let operation_id = insert_queued(&db.pool, OperationKind::CreateSandbox, &target).await?;
+    let admin = operations::fetch_admin(&db.pool, operation_id)
+        .await?
+        .expect("the inserted operation");
+    assert_eq!(admin.claimed_at, None);
+
+    let claimed_at = time::OffsetDateTime::from_unix_timestamp(1_900_000_000)?;
+    sqlx::query(sql!(
+        "UPDATE public_operations SET claimed_at = $2 WHERE operation_id = $1"
+    ))
+    .bind(operation_id.as_uuid())
+    .bind(claimed_at)
+    .execute(&db.pool)
+    .await?;
+
+    let admin = operations::fetch_admin(&db.pool, operation_id)
+        .await?
+        .expect("the inserted operation");
+    assert_eq!(admin.claimed_at, Some(claimed_at));
+    let listed = operations::list_admin(
+        &db.pool,
+        operations::AdminOperationFilter {
+            org_id: Some(seed_org()?),
+            state: None,
+            kind: None,
+            target_type: None,
+            target_ids: Some(vec![target]),
+            limit: 10,
+        },
+    )
+    .await?;
+    assert_eq!(
+        listed.iter().map(|row| row.claimed_at).collect::<Vec<_>>(),
+        [Some(claimed_at)]
+    );
+    Ok(())
+}
+
 /// With finished operations the bulk of the table, as retention keeps them
 /// for days, the backlog reads an index on `state` rather than scanning the
 /// table. 5,000 finished rows are fewer than `ANALYZE` samples, so the

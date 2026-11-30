@@ -32,6 +32,8 @@ impl From<ExecutionRow> for PodExecution {
             created_at,
             updated_at,
             terminated_at,
+            activation_attempt_id: _,
+            route_activation_id: _,
         } = row;
         Self {
             id,

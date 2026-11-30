@@ -13,7 +13,7 @@ use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::{NodeAddress, NodeManagedBy, NodeRole};
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
 use sqlx::types::{Json, JsonValue};
@@ -201,7 +201,9 @@ pub async fn record(
     .map(SandboxDebugRecord::from))
 }
 
-/// One `sandbox_k8s_executions` row as the debug view shows it.
+/// One `sandbox_k8s_executions` row as the debug view reads it. The pods
+/// source shows every field except `activation_attempt_id` and
+/// `route_activation_id`.
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct ExecutionRow {
     pub id: Uuid,
@@ -219,6 +221,8 @@ pub struct ExecutionRow {
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub terminated_at: Option<OffsetDateTime>,
+    pub activation_attempt_id: Option<SandboxActivationAttemptId>,
+    pub route_activation_id: Option<SandboxActivationAttemptId>,
 }
 
 /// Every execution of `sandbox_id`, newest first.
@@ -239,7 +243,9 @@ pub async fn executions(
                 active,
                 created_at,
                 updated_at,
-                terminated_at
+                terminated_at,
+                activation_attempt_id,
+                route_activation_id
            FROM sandbox_k8s_executions
           WHERE sandbox_id = $1
           ORDER BY created_at DESC, generation DESC"

@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::{debug_reads, k8s_executions, port_exposures, row_reads};
+use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
 async fn insert_port_exposure(
     pool: &PgPool,
@@ -181,6 +182,45 @@ async fn k8s_executions_decode_the_columns_they_alias_or_trim() -> TestResult {
         })
         .collect::<Vec<_>>();
     assert_eq!(pod_uids, [(2, Some("uid-2".to_string())), (1, None)]);
+    Ok(())
+}
+
+/// The debug view's executions carry each row's activation attempt and route
+/// activation ids, `None` where the row has none.
+#[tokio::test(flavor = "current_thread")]
+async fn debug_executions_read_activation_ids() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let id = insert_sandbox(&db.pool, None, "started").await?;
+    insert_execution(&db.pool, id, 1, "uid-1", None, "forgotten", false).await?;
+    insert_execution(&db.pool, id, 2, "uid-2", None, "running", true).await?;
+    let attempt = SandboxActivationAttemptId::new();
+    let route = SandboxActivationAttemptId::new();
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_id = $3, route_activation_id = $4
+          WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(id)
+    .bind(2_i64)
+    .bind(attempt)
+    .bind(route)
+    .execute(&db.pool)
+    .await?;
+
+    let executions = debug_reads::executions(&db.pool, SandboxId::from_uuid(id)).await?;
+    let ids = executions
+        .iter()
+        .map(|row| {
+            (
+                row.generation,
+                row.activation_attempt_id,
+                row.route_activation_id,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [(2, Some(attempt), Some(route)), (1, None, None)]);
     Ok(())
 }
 

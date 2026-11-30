@@ -33,9 +33,10 @@ use uuid::Uuid;
 /// into a field of [`PublicOperationRow`] by a line in their `From`
 /// conversion; an API record that exposes it also needs the field and its
 /// line in that record's conversion. The two admin reads ([`fetch_admin`],
-/// [`list_admin`]) also select the payload's `requested_by_user_id` and the
-/// joined actor's email, with every column qualified by its table, so they
-/// spell this list out and need the new column added there too.
+/// [`list_admin`]) also select the payload's `requested_by_user_id`, the
+/// joined actor's email and `claimed_at`, with every column qualified by its
+/// table, so they spell this list out and need the new column added there
+/// too.
 const PUBLIC_OPERATION_COLUMNS: &str = "operation_id,
        org_id,
        actor_user_id,
@@ -140,13 +141,15 @@ impl From<PublicOperationDecodeRow> for PublicOperationRow {
     }
 }
 
-/// [`PublicOperationRow`] plus the columns only the admin record has: the
-/// payload's `requested_by_user_id` and the joined actor's email.
+/// [`PublicOperationRow`] plus the admin reads' extra columns: the payload's
+/// `requested_by_user_id`, the joined actor's email, and when the operation
+/// was last claimed or had its claim renewed (kept once the claim ends).
 #[derive(Debug)]
 pub struct AdminPublicOperationRow {
     pub operation: PublicOperationRow,
     pub requested_by_user_id: Option<String>,
     pub actor_email: Option<String>,
+    pub claimed_at: Option<OffsetDateTime>,
 }
 
 /// An [`AdminPublicOperationRow`] as read.
@@ -156,6 +159,7 @@ struct AdminPublicOperationDecodeRow {
     operation: PublicOperationDecodeRow,
     requested_by_user_id: Option<String>,
     actor_email: Option<String>,
+    claimed_at: Option<OffsetDateTime>,
 }
 
 impl From<AdminPublicOperationDecodeRow> for AdminPublicOperationRow {
@@ -164,6 +168,7 @@ impl From<AdminPublicOperationDecodeRow> for AdminPublicOperationRow {
             operation: record.operation.into(),
             requested_by_user_id: record.requested_by_user_id,
             actor_email: record.actor_email,
+            claimed_at: record.claimed_at,
         }
     }
 }
@@ -415,7 +420,8 @@ pub async fn fetch_admin(
                     CASE WHEN op.kind = $2
                          THEN op.payload_json ->> 'requested_by_user_id'
                     END AS requested_by_user_id,
-                    actor.email AS actor_email
+                    actor.email AS actor_email,
+                    op.claimed_at
            FROM public_operations op
            LEFT JOIN users actor ON actor.id = op.actor_user_id
           WHERE op.operation_id = $1"
@@ -468,7 +474,8 @@ pub async fn list_admin(
                     CASE WHEN op.kind = $7
                          THEN op.payload_json ->> 'requested_by_user_id'
                     END AS requested_by_user_id,
-                    actor.email AS actor_email
+                    actor.email AS actor_email,
+                    op.claimed_at
            FROM public_operations op
            LEFT JOIN users actor ON actor.id = op.actor_user_id
           WHERE ($1::UUID IS NULL OR op.org_id = $1)
