@@ -140,13 +140,25 @@ fn startup_leasing_reprobe_skips_claimed_sandboxes_and_keeps_the_obligation() {
         let sandbox_id = SandboxId::new().to_string();
         {
             let conn = pool.db.lock().unwrap();
-            conn.raw()
-                .execute(
-                    "UPDATE network_slots SET state = 'leasing', sandbox_id = ?1,
-                     generation = 7, memory_reservation_mib = 8320 WHERE slot_id = 0",
-                    params![sandbox_id],
-                )
-                .unwrap();
+            // An ephemeral claim the previous process never finished setting up.
+            let claimed = slots::claim_ephemeral_lease(
+                &conn,
+                &slots::EphemeralClaim {
+                    slot_id: 0,
+                    read_generation: 0,
+                    read_state: SlotState::Missing.as_str(),
+                    generation: 7,
+                    sandbox_id: &sandbox_id,
+                    sandbox_uid: net::sandbox_uid_for_slot(0),
+                    pod_netns_path: None,
+                    memory_reservation_mib: 8320,
+                    now: now_secs(),
+                },
+            )
+            .unwrap();
+            if claimed != 1 {
+                panic!("claim_ephemeral_lease matched {claimed} rows");
+            }
             *pool.startup_leasing.lock().unwrap() = query_startup_leasing(&conn).unwrap();
             *pool.startup_leases.lock().unwrap() = query_startup_leases(&conn).unwrap();
         }

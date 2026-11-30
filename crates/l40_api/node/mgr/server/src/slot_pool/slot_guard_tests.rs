@@ -206,15 +206,7 @@ async fn releasing_an_owner_leaves_a_colliding_resets_queued_wakeup() {
     for kind in Kind::ALL {
         let (pool, mut jobs) = pool_with_wakeups(1);
         // An ephemeral row reaches host networking only through the teardown.
-        pool.db
-            .lock()
-            .unwrap()
-            .raw()
-            .execute_batch(
-                "UPDATE network_slots
-                 SET state = 'dirty', generation = 7, lease_kind = 'ephemeral'",
-            )
-            .unwrap();
+        released_ephemeral_lease(&pool, 0, 7);
         let owner = kind.acquire(&pool, 0).unwrap();
         // A colliding reset queues its wakeup while the owner still holds the slot.
         let (teardown, teardowns) = refusing_teardown!();
@@ -334,6 +326,35 @@ fn guards_still_exclude_and_release_through_a_poisoned_registry() {
             "{kind:?} released through poison"
         );
         assert_eq!(wakeups(&mut jobs), kind.release_wakeups(), "{kind:?}");
+    }
+}
+
+/// Leases missing slot `slot_id` to a sandbox as a set-up ephemeral lease at
+/// `generation`, then releases it: the slot is dirty, awaiting its reset.
+fn released_ephemeral_lease(pool: &NetworkPool, slot_id: u32, generation: u64) {
+    let conn = pool.db.lock().unwrap();
+    let sandbox_id = format!("sandbox-{slot_id}");
+    let now = now_secs();
+    let claimed = slots::claim_ephemeral_lease(
+        &conn,
+        &slots::EphemeralClaim {
+            slot_id,
+            read_generation: 0,
+            read_state: SlotState::Missing.as_str(),
+            generation,
+            sandbox_id: &sandbox_id,
+            sandbox_uid: net::sandbox_uid_for_slot(slot_id),
+            pod_netns_path: None,
+            memory_reservation_mib: 8320,
+            now,
+        },
+    )
+    .unwrap();
+    let leased =
+        slots::mark_ephemeral_leased(&conn, slot_id, generation, &sandbox_id, now).unwrap();
+    let released = slots::release_lease(&conn, slot_id, generation, &sandbox_id, now).unwrap();
+    if (claimed, leased, released) != (1, 1, 1) {
+        panic!("claim, lease and release matched ({claimed}, {leased}, {released}) rows");
     }
 }
 

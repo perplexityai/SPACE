@@ -499,6 +499,34 @@ fn build_job_payload(template_id: &str) -> BuildJobPayload {
     }
 }
 
+/// The executor of a worker with no concurrency, which starts no job.
+#[derive(Clone)]
+struct StartsNoJob;
+
+#[async_trait]
+impl JobExecutor for StartsNoJob {
+    async fn execute(&self, _job: &Job, _cancellation: CancellationToken) -> Result<i64, JobError> {
+        unreachable!("a worker with no concurrency starts no job")
+    }
+}
+
+/// Submit a build of `template_id` that stays pending, as a build queued
+/// behind a full build-manager does: the worker it goes through has no
+/// concurrency, so the job waits for a slot that never frees.
+pub(crate) fn submit_queued_build(db: &SharedConnection, template_id: &str) -> JobId {
+    db.background_worker(
+        StartsNoJob,
+        WorkerConfig::new(0, BUILD_JOB_TIMEOUT, BUILD_JOB_MAX_ATTEMPTS),
+    )
+    .submit_json(
+        BUILD_JOB_KIND,
+        &build_job_payload(template_id),
+        Some(template_id),
+        None,
+    )
+    .expect("submit a queued build")
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn prune_runs_after_success_when_no_sibling_active() -> TestResult {
     let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome {
@@ -547,14 +575,7 @@ async fn prune_skipped_while_sibling_same_template_job_active() -> TestResult {
     // A queued sibling build for the same template: it may later register
     // and publish an artifact the prune would delete, so prune must wait
     // for a build that finishes with no siblings in flight.
-    {
-        let conn = service.db.lock().expect("test db lock");
-        conn.raw().execute(
-            "INSERT INTO jobs (job_id, kind, payload, subject_id, status)
-             VALUES ('sibling-job', ?1, '{}', 'seed', 'pending')",
-            params![BUILD_JOB_KIND],
-        )?;
-    }
+    submit_queued_build(&service.db, "seed");
 
     let response = service
         .start_build(authorized_request(start_build_request(
@@ -981,35 +1002,34 @@ async fn terminal_job_status_survives_service_recreation() -> TestResult {
 
 #[tokio::test(flavor = "current_thread")]
 async fn expired_running_job_lease_is_marked_failed() -> TestResult {
-    let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome {
-        content_hash: Some(
-            "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string(),
-        ),
-        environment: None,
-    }));
-    let service = BuildManagerDaemonService::with_backend(1, backend)?;
-    let job_id = JobId::new();
-    let payload = serde_json::to_string(&build_job_payload("seed"))?;
+    let backend = Arc::new(BlockingBuildBackend::default());
+    let service = BuildManagerDaemonService::with_backend(1, backend.clone())?;
+    let response = service
+        .start_build(authorized_request(start_build_request(
+            Some(test_recipe()),
+            "seed",
+            vec![],
+        )))
+        .await?
+        .into_inner();
+    backend.wait_started().await;
+    // The running build's lease runs out (backdated here).
     {
         let conn = service.db.lock().unwrap();
         conn.raw().execute(
-            "INSERT INTO jobs (
-                job_id, kind, status, payload, subject_id, dedup_key,
-                max_attempts, lease_owner, lease_expires_at
-             )
-             VALUES (?1, ?2, 'running', ?3, ?4, ?4, 1, 'dead-worker',
-                     datetime('now', '-1 second'))",
-            params![job_id, BUILD_JOB_KIND, payload, "seed"],
+            "UPDATE jobs SET lease_expires_at = datetime('now', '-1 second') WHERE job_id = ?1",
+            params![response.job_id],
         )?;
     }
 
     assert_eq!(service.mark_expired_build_leases_failed(), 1);
     let status = service
         .get_build_status(Request::new(GetBuildStatusRequest {
-            job_id: job_id.to_string(),
+            job_id: response.job_id.clone(),
         }))
         .await?
         .into_inner();
+    backend.release();
 
     assert_eq!(
         BuildState::try_from(status.state).expect("known build state"),
@@ -1231,12 +1251,18 @@ async fn stale_lease_owner_cannot_write_build_result() -> TestResult {
         .await?
         .into_inner();
     backend.wait_started().await;
+    // The worker loses its lease the way build-manager can: the lease runs
+    // out (backdated here) and the reaper fails the job under it.
     {
         let conn = service.db.lock().unwrap();
         conn.raw().execute(
-            "UPDATE jobs SET lease_owner = 'other-worker' WHERE job_id = ?1",
+            "UPDATE jobs SET lease_expires_at = datetime('now', '-1 second') WHERE job_id = ?1",
             params![response.job_id],
         )?;
+    }
+    let reaped = service.mark_expired_build_leases_failed();
+    if reaped != 1 {
+        return Err(format!("the reaper failed {reaped} builds, expected the running one").into());
     }
 
     backend.release();

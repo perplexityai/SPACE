@@ -10,14 +10,15 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use pplx_space_firewall_rules_protocol::decode_revision;
-use rusqlite::params;
+use pplx_space_node_mgr_store::{Connection, slots};
+use pplx_space_sqlite::SqliteU64;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 use crate::firewall::assignment::IncomingAssignment;
-use crate::slot_pool::NetworkPoolConfig;
+use crate::slot_pool::{NetworkPoolConfig, now_secs};
 
 pub(crate) mod linux;
 
@@ -79,18 +80,135 @@ pub(crate) fn pool(slots: u32) -> (Arc<NetworkPool>, mpsc::Receiver<()>) {
     (pool, wakeups)
 }
 
-/// A healthy slot, held by `sandbox-{slot_id}` unless it is ready.
+/// Takes slot `slot_id` to `state` at `generation` through the writes
+/// node-manager makes: a healthy ephemeral lease held by `sandbox-{slot_id}`
+/// when leased, that lease released when dirty, a healthy ready pooled slot
+/// when ready (created, or torn down and created again after a lease), and,
+/// when missing, a missing slot that still records `sandbox-{slot_id}`,
+/// which no writer leaves. Panics on any other state, and on a slot held in
+/// a state it cannot unwind.
 pub(crate) fn set_slot(pool: &NetworkPool, slot_id: u32, state: SlotState, generation: i64) {
-    let update = "UPDATE network_slots SET state = ?1, generation = ?2, health = 'healthy',
-                  sandbox_id = CASE ?1 WHEN 'ready' THEN NULL ELSE 'sandbox-' || ?3 END
-                  WHERE slot_id = ?3";
-    let params = params![state.as_str(), generation, slot_id];
-    pool.db
-        .lock()
-        .unwrap()
-        .raw()
-        .execute(update, params)
-        .unwrap();
+    let generation = u64::try_from(generation).unwrap();
+    drive_slot(&pool.db.lock().unwrap(), slot_id, state, generation);
+}
+
+fn drive_slot(conn: &Connection, slot_id: u32, state: SlotState, generation: u64) {
+    let sandbox_id = format!("sandbox-{slot_id}");
+    let now = now_secs();
+    let row = slots::slot_by_id(conn, slot_id).unwrap().unwrap();
+    let at = |target: SlotState, owned: bool| {
+        row.state == target
+            && row.generation == generation
+            && row.sandbox_id.is_some() == owned
+            && (!owned || row.sandbox_id.as_deref() == Some(sandbox_id.as_str()))
+    };
+    let wrote = |what: &str, rows: usize| {
+        if rows != 1 {
+            panic!("{what} matched {rows} rows");
+        }
+    };
+    match state {
+        SlotState::Leased => {
+            if at(SlotState::Leased, true) {
+                return;
+            }
+            // A lease needs an idle slot: an earlier lease is released and
+            // its slot reset first.
+            let idle = row.sandbox_id.is_none()
+                && (row.state == SlotState::Missing
+                    || (row.state == SlotState::Ready && row.health == SlotHealth::Healthy));
+            if !idle {
+                if row.sandbox_id.as_deref() != Some(sandbox_id.as_str())
+                    || !matches!(row.state, SlotState::Leased | SlotState::Dirty)
+                {
+                    panic!(
+                        "slot {slot_id} is neither idle nor leased or dirty under {sandbox_id}: {row:?}"
+                    );
+                }
+                drive_slot(conn, slot_id, SlotState::Ready, row.generation);
+            }
+            let idle = slots::slot_by_id(conn, slot_id).unwrap().unwrap();
+            let claim = slots::EphemeralClaim {
+                slot_id,
+                read_generation: idle.generation,
+                read_state: idle.state.as_str(),
+                generation,
+                sandbox_id: &sandbox_id,
+                sandbox_uid: crate::net::sandbox_uid_for_slot(slot_id),
+                pod_netns_path: idle.pod_netns_path.as_deref(),
+                memory_reservation_mib: 8320,
+                now,
+            };
+            wrote(
+                "claim_ephemeral_lease",
+                slots::claim_ephemeral_lease(conn, &claim).unwrap(),
+            );
+            wrote(
+                "mark_ephemeral_leased",
+                slots::mark_ephemeral_leased(conn, slot_id, generation, &sandbox_id, now).unwrap(),
+            );
+        }
+        SlotState::Dirty => {
+            if at(SlotState::Dirty, true) {
+                return;
+            }
+            drive_slot(conn, slot_id, SlotState::Leased, generation);
+            wrote(
+                "release_lease",
+                slots::release_lease(conn, slot_id, generation, &sandbox_id, now).unwrap(),
+            );
+        }
+        SlotState::Ready => {
+            if at(SlotState::Ready, false) && row.health == SlotHealth::Healthy {
+                return;
+            }
+            if at(SlotState::Missing, false) {
+                wrote(
+                    "claim_missing_for_create",
+                    slots::worker::claim_missing_for_create(
+                        conn,
+                        slot_id,
+                        generation,
+                        row.health.as_str(),
+                        now,
+                    )
+                    .unwrap(),
+                );
+                wrote(
+                    "mark_created_ready",
+                    slots::worker::mark_created_ready(conn, slot_id, generation, None, now)
+                        .unwrap(),
+                );
+                return;
+            }
+            drive_slot(conn, slot_id, SlotState::Dirty, generation);
+            wrote(
+                "begin_reset",
+                slots::reset::begin_reset(conn, slot_id, generation, now).unwrap(),
+            );
+            // The reset tears the ephemeral lease down to a missing slot,
+            // which is then created again.
+            wrote(
+                "finish_ephemeral_reset",
+                slots::reset::finish_ephemeral_reset(conn, slot_id, generation, now).unwrap(),
+            );
+            drive_slot(conn, slot_id, SlotState::Ready, generation);
+        }
+        // A missing slot that still records `sandbox-{slot_id}`, which no
+        // writer leaves; the census expectations are written against it.
+        SlotState::Missing => wrote(
+            "missing slot update",
+            conn.raw()
+                .execute(
+                    "UPDATE network_slots SET state = 'missing', generation = ?1,
+                     health = 'healthy', sandbox_id = 'sandbox-' || ?2
+                     WHERE slot_id = ?2",
+                    rusqlite::params![SqliteU64(generation), slot_id],
+                )
+                .unwrap(),
+        ),
+        other => panic!("set_slot cannot reach {other:?}"),
+    }
 }
 
 /// Holds the slot as other work would, until dropped.
