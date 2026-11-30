@@ -9,6 +9,7 @@ use pplx_space_api::controllers::substrate::kubernetes::SandboxPodView;
 use pplx_space_api_route::wait_ready_lifecycle_request;
 use pplx_space_cluster_pool::PoolSlot;
 use pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest;
+use tokio_util::sync::CancellationToken;
 use tonic::{Code, transport::Endpoint};
 use uuid::Uuid;
 
@@ -22,13 +23,21 @@ const WARM_SLOT_STARTED_PROBE_MAX_RETRIES: usize = 2;
 const WARM_SLOT_STARTED_PROBE_RETRY_BASE_DELAY: Duration = Duration::from_millis(40);
 const WARM_SLOT_STARTED_PROBE_RETRY_JITTER: Duration = Duration::from_millis(40);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WarmSlotProbeResult {
+    Started,
+    NotReady,
+    Cancelled,
+}
+
 pub(super) trait WarmSlotReadyProbe {
     async fn slot_started(
         &self,
         slot: &PoolSlot,
         metadata: &crate::pod::ReadyPodMetadata,
         content_hash: &str,
-    ) -> bool;
+        shutdown_token: &CancellationToken,
+    ) -> WarmSlotProbeResult;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -167,23 +176,32 @@ impl WarmSlotReadyProbe for SbxManagerWarmSlotReadyProbe {
         slot: &PoolSlot,
         metadata: &crate::pod::ReadyPodMetadata,
         content_hash: &str,
-    ) -> bool {
+        shutdown_token: &CancellationToken,
+    ) -> WarmSlotProbeResult {
         let max_attempts = WARM_SLOT_STARTED_PROBE_MAX_RETRIES + 1;
         for retry_index in 0..=WARM_SLOT_STARTED_PROBE_MAX_RETRIES {
+            if shutdown_token.is_cancelled() {
+                return WarmSlotProbeResult::Cancelled;
+            }
             let attempt = retry_index + 1;
             let started_at = Instant::now();
             let progress = WarmSlotProbeProgress::new();
-            let result = match tokio::time::timeout(
+            let timed_attempt = tokio::time::timeout(
                 self.probe_timeout,
                 self.probe_once(slot, metadata, content_hash, &progress),
-            )
-            .await
-            {
-                Ok(result) => result.map_err(WarmSlotProbeAttemptError::Probe),
-                Err(_) => Err(WarmSlotProbeAttemptError::Timeout(ReconcileIoTimeout {
-                    operation: "warm-slot-started-probe",
-                    timeout_ms: self.probe_timeout.as_millis(),
-                })),
+            );
+            let result = tokio::select! {
+                biased;
+                () = shutdown_token.cancelled() => {
+                    return WarmSlotProbeResult::Cancelled;
+                }
+                outcome = timed_attempt => match outcome {
+                    Ok(result) => result.map_err(WarmSlotProbeAttemptError::Probe),
+                    Err(_) => Err(WarmSlotProbeAttemptError::Timeout(ReconcileIoTimeout {
+                        operation: "warm-slot-started-probe",
+                        timeout_ms: self.probe_timeout.as_millis(),
+                    })),
+                },
             };
 
             match result {
@@ -200,7 +218,7 @@ impl WarmSlotReadyProbe for SbxManagerWarmSlotReadyProbe {
                         duration_ms = started_at.elapsed().as_millis(),
                         "warm pool: sandbox start readiness probe succeeded"
                     );
-                    return true;
+                    return WarmSlotProbeResult::Started;
                 }
                 Err(err) => {
                     let outcome = warm_slot_probe_outcome(&err);
@@ -236,7 +254,13 @@ impl WarmSlotReadyProbe for SbxManagerWarmSlotReadyProbe {
                             error = %err,
                             "warm pool: sandbox start readiness probe failed, retrying"
                         );
-                        tokio::time::sleep(retry_delay).await;
+                        tokio::select! {
+                            biased;
+                            () = shutdown_token.cancelled() => {
+                                return WarmSlotProbeResult::Cancelled;
+                            }
+                            () = tokio::time::sleep(retry_delay) => {}
+                        }
                         continue;
                     }
 
@@ -252,12 +276,12 @@ impl WarmSlotReadyProbe for SbxManagerWarmSlotReadyProbe {
                             progress: &progress,
                         },
                     );
-                    return false;
+                    return WarmSlotProbeResult::NotReady;
                 }
             }
         }
 
-        false
+        WarmSlotProbeResult::NotReady
     }
 }
 
@@ -428,6 +452,7 @@ pub(super) enum ClaimableSlotMetadata {
     Ready(crate::pod::ReadyPodMetadata),
     PodNotReady,
     ProbeFailed(crate::pod::ReadyPodMetadata),
+    Cancelled,
 }
 
 pub(super) async fn claimable_slot_metadata<P>(
@@ -435,6 +460,7 @@ pub(super) async fn claimable_slot_metadata<P>(
     pod: &SandboxPodView,
     ready_probe: &P,
     content_hash: &str,
+    shutdown_token: &CancellationToken,
 ) -> ClaimableSlotMetadata
 where
     P: WarmSlotReadyProbe + Sync,
@@ -442,13 +468,14 @@ where
     let Some(metadata) = ready_pod_metadata(pod) else {
         return ClaimableSlotMetadata::PodNotReady;
     };
-    if ready_probe
-        .slot_started(slot, &metadata, content_hash)
+    match ready_probe
+        .slot_started(slot, &metadata, content_hash, shutdown_token)
         .await
     {
-        return ClaimableSlotMetadata::Ready(metadata);
+        WarmSlotProbeResult::Started => ClaimableSlotMetadata::Ready(metadata),
+        WarmSlotProbeResult::NotReady => ClaimableSlotMetadata::ProbeFailed(metadata),
+        WarmSlotProbeResult::Cancelled => ClaimableSlotMetadata::Cancelled,
     }
-    ClaimableSlotMetadata::ProbeFailed(metadata)
 }
 
 fn emit_promote_probe(content_hash: &str, outcome: ProbeOutcome, started_at: Instant) {

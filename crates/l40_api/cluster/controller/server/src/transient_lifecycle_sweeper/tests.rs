@@ -221,6 +221,9 @@ struct FakeSinkState {
     /// All unrestorable fail CAS attempts, in order. CAS claims unless the id
     /// is in `cas_unclaimed`.
     unrestorable_fail_calls: Vec<SandboxId>,
+    /// When set, `probe_node` notifies once it starts and then pendings forever
+    /// so tests can cancel `shutdown_token` mid-probe.
+    probe_hang_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct FakeSink(StdMutex<FakeSinkState>);
@@ -264,6 +267,10 @@ impl FakeSink {
             .unwrap()
             .probe_errors
             .insert(node_name.to_string());
+    }
+
+    fn set_probe_hang(&self, entered: Arc<tokio::sync::Notify>) {
+        self.0.lock().unwrap().probe_hang_notify = Some(entered);
     }
 
     fn set_probe_unanswered(&self, sandbox_id: SandboxId) {
@@ -504,10 +511,18 @@ impl SweepSink for FakeSink {
         sandbox_ids: &[SandboxId],
         probe_timeout: Duration,
     ) -> Result<HashMap<SandboxId, ProbeObservation>, ProbeNodeError> {
-        let mut state = self.0.lock().unwrap();
-        state
-            .probe_calls
-            .push((node_name.to_string(), sandbox_ids.to_vec()));
+        let hang_notify = {
+            let mut state = self.0.lock().unwrap();
+            state
+                .probe_calls
+                .push((node_name.to_string(), sandbox_ids.to_vec()));
+            state.probe_hang_notify.clone()
+        };
+        if let Some(entered) = hang_notify {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
+        let state = self.0.lock().unwrap();
         if state.probe_errors.contains(node_name) {
             return Err(ProbeNodeError::Timeout(probe_timeout));
         }
@@ -2861,6 +2876,7 @@ mod activation_owner;
 mod crashed_create;
 mod episode_deadline;
 mod failed_cleanup_stop_route;
+mod shutdown_cancel;
 
 mod postgres_backed {
 

@@ -102,6 +102,10 @@ impl ConfigReconcileResult {
             .is_ok_and(ReconcileSummary::completed_required_operations)
     }
 
+    pub(super) fn is_shutdown(&self) -> bool {
+        self.result.as_ref().is_err_and(WarmPoolError::is_shutdown)
+    }
+
     pub(super) fn slot_counts(&self) -> Option<PoolSlotCounts> {
         self.result
             .as_ref()

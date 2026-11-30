@@ -12,7 +12,7 @@ use pplx_space_sandbox_pod::{
 };
 use pplx_space_template_model::{TemplateArtifactDigest, TemplateReference};
 
-use super::{PoolEnvironmentRead, ReconcileSummary, Reconciler, WarmPoolError};
+use super::{PoolEnvironmentRead, ReconcileSummary, Reconciler, TimedIoError, WarmPoolError};
 
 impl Reconciler {
     /// Ask every sandbox node lacking the config's build to write it: the
@@ -34,6 +34,9 @@ impl Reconciler {
         let mut failed = 0;
 
         for node in node_list {
+            if self.shutdown_token.is_cancelled() {
+                return Err(WarmPoolError::Shutdown);
+            }
             let Some(node_name) = node.metadata.name.as_deref() else {
                 continue;
             };
@@ -56,6 +59,7 @@ impl Reconciler {
                 .await
             {
                 Ok(_) => patched += 1,
+                Err(TimedIoError::Shutdown) => return Err(WarmPoolError::Shutdown),
                 Err(err) => {
                     failed += 1;
                     tracing::warn!(

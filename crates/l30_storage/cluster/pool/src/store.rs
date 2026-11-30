@@ -1331,6 +1331,21 @@ impl WarmPoolStore {
     }
 
     pub async fn insert_warming_slot(&self, slot: NewPoolSlot<'_>) -> Result<PoolSlot> {
+        Self::insert_warming_slot_on(&self.pool, slot).await
+    }
+
+    /// The caller must pass its open transaction.
+    pub async fn insert_warming_slot_tx<C>(tx: &mut C, slot: NewPoolSlot<'_>) -> Result<PoolSlot>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        Self::insert_warming_slot_on(tx, slot).await
+    }
+
+    async fn insert_warming_slot_on(
+        executor: impl Executor<'_>,
+        slot: NewPoolSlot<'_>,
+    ) -> Result<PoolSlot> {
         let slot_id = Uuid::now_v7();
         let row = sqlx::query_as::<_, PoolSlotRow>(sql!(
             "INSERT INTO kubernetes_pool_slots (
@@ -1361,7 +1376,7 @@ impl WarmPoolStore {
         .bind(memory_to_mib_i32(slot.memory))
         .bind(slot.pod_name)
         .bind(slot.pod_namespace)
-        .fetch_one((&self.pool).into_sqlx())
+        .fetch_one(executor.into_sqlx())
         .await?;
 
         row.try_into()
@@ -1890,16 +1905,44 @@ impl WarmPoolStore {
     where
         for<'a> &'a mut C: Executor<'a>,
     {
-        let claimed_state = PoolSlotState::Ready.claim()?;
+        let claimed = PoolSlotState::Ready.claim()?;
+        Self::fence_slot_states(tx, slot_id, claimed, &[PoolSlotState::Ready.as_str()]).await
+    }
+
+    /// Fence an open (`warming` or `ready`) slot into unbound `claimed` so
+    /// neither promotion nor create claims can use a pod whose delete is in an
+    /// indeterminate state, leaving pod+row cleanup to the stale-claimed sweep.
+    pub async fn fence_open_slot<C>(tx: &mut C, slot_id: Uuid) -> Result<bool>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        let claimed = PoolSlotState::Warming.fence()?;
+        debug_assert_eq!(claimed, PoolSlotState::Ready.fence()?);
+        let states = [
+            PoolSlotState::Warming.as_str(),
+            PoolSlotState::Ready.as_str(),
+        ];
+        Self::fence_slot_states(tx, slot_id, claimed, &states).await
+    }
+
+    async fn fence_slot_states<C>(
+        tx: &mut C,
+        slot_id: Uuid,
+        claimed_state: PoolSlotState,
+        allowed_states: &[&str],
+    ) -> Result<bool>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
         let result = sqlx::query(sql!(
             "UPDATE kubernetes_pool_slots
              SET state = $1, claim_id = NULL, claimed_at = NOW(), updated_at = NOW()
              WHERE id = $2
-               AND state = $3"
+               AND state = ANY($3)"
         ))
         .bind(claimed_state.as_str())
         .bind(slot_id)
-        .bind(PoolSlotState::Ready.as_str())
+        .bind(allowed_states)
         .execute(tx.into_sqlx())
         .await?;
 

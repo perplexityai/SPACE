@@ -57,6 +57,15 @@ impl PoolSlotState {
         }
     }
 
+    /// Take an open (`warming` or `ready`) slot out of promotable/claimable
+    /// inventory into unbound `claimed` for stale-claimed pod+row reaping.
+    pub(crate) fn fence(self) -> Result<Self, PoolError> {
+        match self {
+            Self::Warming | Self::Ready => Ok(Self::Claimed),
+            from => Err(from.invalid_transition(Self::Claimed)),
+        }
+    }
+
     /// The bind transaction committed: sandbox rows now own the pod and the
     /// slot row is only a retirement receipt. Stamped inside that same
     /// transaction, so its absence on an old `claimed` row proves the
