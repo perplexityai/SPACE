@@ -64,6 +64,7 @@ impl Source {
 }
 
 struct Scan {
+    diagnostic: bool,
     sequence: u64,
     touched: Instant,
     started_at: i64,
@@ -76,6 +77,7 @@ struct Scan {
 impl Scan {
     fn new() -> Self {
         Self {
+            diagnostic: false,
             sequence: 0,
             touched: Instant::now(),
             started_at: jiff::Timestamp::now().as_millisecond(),
@@ -333,22 +335,35 @@ impl OrphanInventory {
             .try_lock()
             .map_err(|_| Status::resource_exhausted("orphan inventory is busy; retry"))?;
         scans.retain(|_, scan| scan.touched.elapsed() < CURSOR_IDLE_TTL);
-        let id = if request.page_token.is_empty() {
+        let diagnostic =
+            request.page_token == pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START;
+        let id = if request.page_token.is_empty() || diagnostic {
             if scans.len() >= MAX_SCANS {
-                // A lost response can strand its single-use cursor. Do not
-                // lock out diagnostics until TTL expiry: evict the least
-                // recently used scan; its next continuation fails Aborted.
+                if diagnostic {
+                    return Err(Status::resource_exhausted(
+                        "orphan diagnostic capacity exhausted",
+                    ));
+                }
+                // A lost response can strand its single-use cursor. Normal
+                // callers reclaim diagnostics first, then the least recently
+                // used normal scan as before. Its continuation fails Aborted.
                 // The registry lock excludes any currently running page.
                 if let Some(oldest) = scans
                     .iter()
-                    .min_by_key(|(_, scan)| scan.touched)
+                    .min_by_key(|(_, scan)| (!scan.diagnostic, scan.touched))
                     .map(|(id, _)| *id)
                 {
                     scans.remove(&oldest);
                 }
             }
             let id = Uuid::now_v7();
-            scans.insert(id, Scan::new());
+            scans.insert(
+                id,
+                Scan {
+                    diagnostic,
+                    ..Scan::new()
+                },
+            );
             id
         } else {
             let (id, sequence) = request

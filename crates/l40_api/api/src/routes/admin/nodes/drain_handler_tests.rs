@@ -1973,6 +1973,7 @@ impl V2DrainProbe for CountedPreview {
             ))
         } else {
             Ok(PreviewDrainNodeResponse {
+                full_evidence: None,
                 report: Some(DrainReport {
                     pending: self
                         .pending
@@ -2013,6 +2014,7 @@ impl V2DrainProbe for PreviewThenHideSandboxes {
                 .await
                 .expect("hide sandboxes");
             Ok(PreviewDrainNodeResponse {
+                full_evidence: None,
                 report: Some(DrainReport {
                     pending: vec![DrainPending {
                         sandbox_id: self.pending.clone(),

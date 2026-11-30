@@ -134,6 +134,41 @@ pub(super) struct DrainRow {
     pub(super) snapshot_bytes: u64,
 }
 
+impl DrainRow {
+    pub(super) fn evidence(&self) -> crate::proto::DrainPreviewRow {
+        use crate::proto::{DrainLocalCleanup as C, DrainLocalLifecycle as L, DrainPreviewRow};
+        let lifecycle = match self.lifecycle.lifecycle() {
+            SandboxState::Creating => L::Creating,
+            SandboxState::Created => L::Created,
+            SandboxState::Starting => L::Starting,
+            SandboxState::Started => L::Started,
+            SandboxState::Stopping => L::Stopping,
+            SandboxState::Stopped => L::Stopped,
+            SandboxState::Deleting => L::Deleting,
+            SandboxState::Pausing => L::Pausing,
+            SandboxState::Paused => L::Paused,
+            SandboxState::Resuming => L::Resuming,
+            SandboxState::Checkpointing => L::Checkpointing,
+            SandboxState::Suspending => L::Suspending,
+            SandboxState::Suspended => L::Suspended,
+            SandboxState::Restoring => L::Restoring,
+            SandboxState::Quarantined => L::Quarantined,
+            SandboxState::Failed => L::Failed,
+        };
+        let cleanup = match self.lifecycle.cleanup() {
+            None => C::None,
+            Some(CleanupState::Required) => C::Required,
+            Some(CleanupState::Failed) => C::Failed,
+        };
+        DrainPreviewRow {
+            sandbox_id: self.sandbox_id.clone(),
+            lifecycle: lifecycle as i32,
+            cleanup: cleanup as i32,
+            pool_member: self.pool_member,
+        }
+    }
+}
+
 /// Something the planner wants started.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum PlannedAction {
@@ -223,6 +258,30 @@ pub(super) enum Wait {
 }
 
 impl Wait {
+    pub(super) const fn reason_code(self) -> crate::proto::DrainPendingReason {
+        use crate::proto::DrainPendingReason as R;
+        match self {
+            Self::Work(_) => R::DrainWork,
+            Self::Queued(_) => R::WindowSlot,
+            Self::Disk => R::DiskSpace,
+            Self::Refused => R::SuspendRefused,
+            Self::Activation => R::ActivationInFlight,
+            Self::Recheck => R::RecheckRequired,
+            Self::Snapshot => R::ArtifactInFlight,
+            Self::WarmPoolEviction => R::WarmPoolEviction,
+            Self::Stopped => R::Stopped,
+            Self::Hold => R::Hold,
+            Self::Settle(SandboxStatus::Owned {
+                cleanup: CleanupState::Failed,
+                ..
+            }) => R::CleanupFailed,
+            Self::Settle(SandboxStatus::Unowned(SandboxState::Quarantined)) => R::Quarantined,
+            // The only settled suspended state is a pin of the wrong kind.
+            Self::Settle(SandboxStatus::Unowned(SandboxState::Suspended)) => R::InvalidSuspendedPin,
+            Self::Settle(_) => R::LifecycleSettling,
+        }
+    }
+
     /// The kind a report gives: held running, being made durable by the
     /// drain, or waiting on work the drain doesn't drive.
     pub(super) const fn kind(self) -> crate::proto::DrainWait {
@@ -1130,6 +1189,7 @@ pub(super) struct DrainScans {
 /// node-manager's orphan inventory, read as the drain needs it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct OrphanFindings {
+    pub(super) evidence: Vec<crate::proto::DrainFinding>,
     pub(super) blocked: Vec<String>,
     /// Cache and run directories, by the sandbox they're named for.
     pub(super) dirs: Vec<(String, String)>,
@@ -1157,18 +1217,40 @@ pub(super) fn classify_orphan_page(
     gateway_run_root: &str,
     findings: &mut OrphanFindings,
 ) {
+    use crate::proto::{DrainFinding, DrainFindingCode};
     for process in &page.orphaned_processes {
+        // Node-manager's structured process field is PID:sandbox_id, with
+        // "unknown" when cgroup ancestry supplies no sandbox identity.
+        let sandbox_id = process
+            .split_once(':')
+            .and_then(|(_, id)| id.parse::<pplx_space_sandbox_model::SandboxId>().ok())
+            .map(|id| id.to_string());
+        findings.evidence.push(DrainFinding {
+            code: DrainFindingCode::OrphanProcess as i32,
+            sandbox_id,
+            detail: format!("untracked runtime process {process}"),
+        });
         findings
             .blocked
             .push(format!("untracked runtime process {process}"));
     }
     for dir in &page.orphaned_cache_dirs {
+        findings.evidence.push(DrainFinding {
+            code: DrainFindingCode::OrphanCacheDir as i32,
+            sandbox_id: Some(dir_sandbox(dir)),
+            detail: format!("orphan cache directory {dir}"),
+        });
         findings
             .dirs
             .push((dir_sandbox(dir), format!("orphan cache directory {dir}")));
     }
     for dir in &page.orphaned_run_dirs {
         if !Path::new(dir).starts_with(gateway_run_root) {
+            findings.evidence.push(DrainFinding {
+                code: DrainFindingCode::OrphanRunDir as i32,
+                sandbox_id: Some(dir_sandbox(dir)),
+                detail: format!("orphan run directory {dir}"),
+            });
             findings
                 .dirs
                 .push((dir_sandbox(dir), format!("orphan run directory {dir}")));

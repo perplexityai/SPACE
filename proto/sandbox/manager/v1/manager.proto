@@ -2371,6 +2371,7 @@ message DrainPending {                  // can't move yet
   string reason = 4;                    // human text: displayed, never parsed or asserted on
   google.protobuf.Timestamp since = 5;  // when the row entered its state; display only
   bool pool_member = 6;                 // a warm-pool member, not a user's sandbox
+  DrainPendingReason reason_code = 7;
 }
 enum DrainWait {
   DRAIN_WAIT_UNSPECIFIED = 0;  // unknown to this build: still pending
@@ -2382,13 +2383,82 @@ enum DrainWait {
                                //   transition that isn't moving)
 }
 message DrainBlocked { string reason = 1; }   // node-wide only; repeated
-message PreviewDrainNodeRequest {}
-// An evacuating drain's view of this unsealed node, changing nothing. It doesn't run
-// node-manager's orphan inventory, so a drain may find more node-wide blockers (a fixed
-// caveat: docs and console). A sealed node refuses with FailedPrecondition naming its
-// generation. One preview at a time per node; another fails with ABORTED and
-// DRAIN_CALL_IN_PROGRESS_MARKER.
-message PreviewDrainNodeResponse { DrainReport report = 1; }
+message PreviewDrainNodeRequest { bool include_orphan_inventory = 1; }
+// An evacuating drain's read-only view of an unsealed node. Cheap requests omit
+// full_evidence. Flagged requests return a presence-bearing receipt only after
+// strict planner reads, a complete diagnostic orphan walk and stable confirmation.
+// An empty present receipt is valid. Older servers omit it; callers must not
+// interpret absence as complete evidence. Sealed nodes refuse with
+// FailedPrecondition. One preview per node; overlapping calls fail with Aborted.
+message PreviewDrainNodeResponse {
+  DrainReport report = 1;
+  DrainPreviewEvidence full_evidence = 2;
+}
+message DrainPreviewEvidence {
+  repeated DrainPreviewRow rows = 1;
+  repeated DrainFinding findings = 2;
+}
+message DrainPreviewRow {
+  string sandbox_id = 1;
+  DrainLocalLifecycle lifecycle = 2;
+  // Node-local pool_template presence only; no control-plane membership inference.
+  bool pool_member = 3;
+  DrainLocalCleanup cleanup = 4;
+}
+message DrainFinding {
+  DrainFindingCode code = 1;
+  optional string sandbox_id = 2;
+  string detail = 3;
+}
+enum DrainLocalLifecycle {
+  DRAIN_LOCAL_LIFECYCLE_UNSPECIFIED = 0;
+  DRAIN_LOCAL_LIFECYCLE_CREATING = 1;
+  DRAIN_LOCAL_LIFECYCLE_CREATED = 2;
+  DRAIN_LOCAL_LIFECYCLE_STARTING = 3;
+  DRAIN_LOCAL_LIFECYCLE_STARTED = 4;
+  DRAIN_LOCAL_LIFECYCLE_STOPPING = 5;
+  DRAIN_LOCAL_LIFECYCLE_STOPPED = 6;
+  DRAIN_LOCAL_LIFECYCLE_DELETING = 7;
+  DRAIN_LOCAL_LIFECYCLE_PAUSING = 8;
+  DRAIN_LOCAL_LIFECYCLE_PAUSED = 9;
+  DRAIN_LOCAL_LIFECYCLE_RESUMING = 10;
+  DRAIN_LOCAL_LIFECYCLE_CHECKPOINTING = 11;
+  DRAIN_LOCAL_LIFECYCLE_SUSPENDING = 12;
+  DRAIN_LOCAL_LIFECYCLE_SUSPENDED = 13;
+  DRAIN_LOCAL_LIFECYCLE_RESTORING = 14;
+  DRAIN_LOCAL_LIFECYCLE_QUARANTINED = 15;
+  DRAIN_LOCAL_LIFECYCLE_FAILED = 16;
+}
+enum DrainLocalCleanup {
+  DRAIN_LOCAL_CLEANUP_UNSPECIFIED = 0;
+  DRAIN_LOCAL_CLEANUP_NONE = 1;
+  DRAIN_LOCAL_CLEANUP_REQUIRED = 2;
+  DRAIN_LOCAL_CLEANUP_FAILED = 3;
+}
+enum DrainFindingCode {
+  DRAIN_FINDING_CODE_UNSPECIFIED = 0;
+  DRAIN_FINDING_CODE_ROWLESS_ARTIFACT = 1;
+  DRAIN_FINDING_CODE_ORPHAN_PROCESS = 2;
+  DRAIN_FINDING_CODE_ORPHAN_CACHE_DIR = 3;
+  DRAIN_FINDING_CODE_ORPHAN_RUN_DIR = 4;
+}
+enum DrainPendingReason {
+  DRAIN_PENDING_REASON_UNSPECIFIED = 0;
+  DRAIN_PENDING_REASON_DRAIN_WORK = 1;
+  DRAIN_PENDING_REASON_WINDOW_SLOT = 2;
+  DRAIN_PENDING_REASON_DISK_SPACE = 3;
+  DRAIN_PENDING_REASON_SUSPEND_REFUSED = 4;
+  DRAIN_PENDING_REASON_ACTIVATION_IN_FLIGHT = 5;
+  DRAIN_PENDING_REASON_RECHECK_REQUIRED = 6;
+  DRAIN_PENDING_REASON_ARTIFACT_IN_FLIGHT = 7;
+  DRAIN_PENDING_REASON_WARM_POOL_EVICTION = 8;
+  DRAIN_PENDING_REASON_LIFECYCLE_SETTLING = 9;
+  DRAIN_PENDING_REASON_STOPPED = 10;
+  DRAIN_PENDING_REASON_HOLD = 11;
+  DRAIN_PENDING_REASON_QUARANTINED = 12;
+  DRAIN_PENDING_REASON_CLEANUP_FAILED = 13;
+  DRAIN_PENDING_REASON_INVALID_SUSPENDED_PIN = 14;
+}
 
 // Node-local facts about the current legacy quarantine-recovery episode.
 // Consumers must not treat this observation as recovery authority.

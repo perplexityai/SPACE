@@ -22,6 +22,42 @@ pub(super) const ORPHAN_INVENTORY_DEADLINE: Duration = Duration::from_secs(20);
 /// How long a call waits before asking a busy orphan inventory again.
 const ORPHAN_INVENTORY_BUSY_RETRY: Duration = Duration::from_millis(200);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InventoryMode {
+    Live,
+    Diagnostic,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EvidenceError {
+    OrphanInventoryIncomplete,
+    NodeReadFailed,
+    RecheckRequired,
+}
+
+impl EvidenceError {
+    fn mark(self, mut status: Status) -> Status {
+        use pplx_space_rpc_contracts::drain_node_signals::*;
+        let value = match self {
+            Self::OrphanInventoryIncomplete => PREVIEW_ORPHAN_INVENTORY_INCOMPLETE,
+            Self::NodeReadFailed => PREVIEW_NODE_READ_FAILED,
+            Self::RecheckRequired => PREVIEW_RECHECK_REQUIRED,
+        };
+        status.metadata_mut().insert(
+            PREVIEW_EVIDENCE_ERROR_METADATA,
+            tonic::metadata::MetadataValue::from_static(value),
+        );
+        status
+    }
+
+    fn node_status(status: Status) -> Status {
+        match status.code() {
+            tonic::Code::Internal => Self::NodeReadFailed.mark(status),
+            _ => Self::RecheckRequired.mark(status),
+        }
+    }
+}
+
 /// What one pass of the drain read and decided.
 pub(super) struct DrainPass {
     pub(super) plan: DrainPlan,
@@ -162,30 +198,139 @@ impl SandboxManagerService {
         // It changes nothing, but answers what a drain would find on the
         // whole node, so it takes the drain's authority.
         self.authorize_peer(&request, "PreviewDrainNode", ALLOW_NODE_DRAIN)?;
-        let PreviewDrainNodeRequest {} = request.into_inner();
-        self.refuse_preview_while_sealed()?;
-        let _preview = self.drain_actions.enter_preview()?;
+        let PreviewDrainNodeRequest {
+            include_orphan_inventory,
+        } = request.into_inner();
+        self.refuse_preview_while_sealed().map_err(|status| {
+            if include_orphan_inventory {
+                EvidenceError::node_status(status)
+            } else {
+                status
+            }
+        })?;
+        let _preview = self.drain_actions.enter_preview().map_err(|status| {
+            if include_orphan_inventory {
+                EvidenceError::RecheckRequired.mark(status)
+            } else {
+                status
+            }
+        })?;
         let timeout = self.drain_actions.call_timeout;
         // Tagged, so what the drain's scans log during a preview says it came
         // from one.
         let span = tracing::info_span!("drain_node_preview", preview = true);
-        let report = tokio::time::timeout(timeout, async {
-            // Not node-manager's orphan inventory: its scans are shared by
-            // every caller on the node and few, so a preview's could evict a
-            // drain call's or node-ctl's.
+        let response = tokio::time::timeout(timeout, async {
             let work = self.read_drain_work().instrument(span.clone()).await;
-            span.in_scope(|| self.finish_preview(DrainScans::default(), work))
+            if include_orphan_inventory {
+                let first = self
+                    .read_plan_reads()
+                    .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
+                let seal = self.activation_seal.status();
+                let orphans = self
+                    .read_orphan_inventory_mode(InventoryMode::Diagnostic)
+                    .await
+                    .map_err(|status| EvidenceError::OrphanInventoryIncomplete.mark(status))?;
+                self.finish_full_preview(first, seal, orphans, work)
+                    .map_err(EvidenceError::node_status)
+            } else {
+                let report = span.in_scope(|| self.finish_preview(DrainScans::default(), work))?;
+                Ok(PreviewDrainNodeResponse {
+                    report: Some(report),
+                    full_evidence: None,
+                })
+            }
         })
         .await
         .map_err(|_| {
-            Status::deadline_exceeded(format!(
+            let status = Status::deadline_exceeded(format!(
                 "the drain preview didn't finish within {}s",
                 timeout.as_secs()
-            ))
+            ));
+            if include_orphan_inventory {
+                EvidenceError::OrphanInventoryIncomplete.mark(status)
+            } else {
+                status
+            }
         })??;
-        Ok(Response::new(PreviewDrainNodeResponse {
-            report: Some(report),
-        }))
+        Ok(Response::new(response))
+    }
+
+    /// Confirm the same local planner evidence under artifact read locks. The
+    /// orphan inventory remains a bounded live walk, never an atomic host snapshot.
+    pub(super) fn finish_full_preview(
+        &self,
+        first: PlanReads,
+        seal: ActivationSealStatus,
+        orphans: OrphanFindings,
+        work: DrainWork,
+    ) -> Result<PreviewDrainNodeResponse, Status> {
+        use crate::proto::{DrainFinding, DrainFindingCode, DrainPreviewEvidence};
+        self.refuse_preview_while_sealed()?;
+        let _guards = first
+            .rows
+            .iter()
+            .map(|row| {
+                self.write_gate
+                    .try_lock_for_read(&row.sandbox_id, write_gate::Reader::DrainConfirm)
+                    .ok_or_else(|| Status::aborted("drain preview artifacts are busy; retry"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let again = self.read_plan_reads().map_err(Status::internal)?;
+        if first.rows != again.rows
+            || first.entered != again.entered
+            || first.inputs.local_only != again.inputs.local_only
+            || first.inputs.pending_backups != again.inputs.pending_backups
+            || first.inputs.active_uploads != again.inputs.active_uploads
+            || seal != self.activation_seal.status()
+            || work.running != self.drain_actions.running()
+        {
+            return Err(Status::aborted("drain preview evidence changed; retry"));
+        }
+        self.refuse_preview_while_sealed()?;
+        let ids = row_ids(&first.rows);
+        let mut findings: Vec<_> = orphans
+            .evidence
+            .into_iter()
+            .filter(|finding| {
+                !matches!(
+                    finding.code(),
+                    DrainFindingCode::OrphanCacheDir | DrainFindingCode::OrphanRunDir
+                ) || !finding
+                    .sandbox_id
+                    .as_ref()
+                    .is_some_and(|id| ids.contains(id))
+            })
+            .collect();
+        for (sandbox_id, artifacts) in &first.inputs.local_only {
+            if !ids.contains(sandbox_id) {
+                for (artifact, _) in artifacts {
+                    findings.push(DrainFinding {
+                        code: DrainFindingCode::RowlessArtifact as i32,
+                        sandbox_id: Some(sandbox_id.clone()),
+                        detail: format!("local-only artifact {artifact} of sandbox {sandbox_id} has no sandbox row"),
+                    });
+                }
+            }
+        }
+        let evidence = DrainPreviewEvidence {
+            rows: first.rows.iter().map(DrainRow::evidence).collect(),
+            findings,
+        };
+        let reads = first.with_work(work);
+        let mut plan = plan(&reads.rows, &reads.inputs);
+        fold_scans(
+            &mut plan,
+            &ids,
+            DrainScans {
+                blocked: orphans.blocked,
+                orphan_dirs: orphans.dirs,
+            },
+            &seal,
+        );
+        Ok(PreviewDrainNodeResponse {
+            report: Some(report(plan, &reads.entered, &pool_member_ids(&reads.rows))),
+            full_evidence: Some(evidence),
+        })
     }
 
     /// What a drain call scans outside the rows: node-manager's orphan
@@ -436,14 +581,33 @@ impl SandboxManagerService {
     /// Read node-manager's whole orphan inventory, one page at a time,
     /// within [`ORPHAN_INVENTORY_DEADLINE`].
     async fn read_orphan_inventory(&self) -> OrphanFindings {
+        self.read_orphan_inventory_mode(InventoryMode::Live)
+            .await
+            .unwrap_or_else(|error| OrphanFindings {
+                blocked: vec![error.message().to_owned()],
+                ..OrphanFindings::default()
+            })
+    }
+
+    async fn read_orphan_inventory_mode(
+        &self,
+        mode: InventoryMode,
+    ) -> Result<OrphanFindings, Status> {
         let mut findings = OrphanFindings::default();
         let gateway_run_root = pplx_space_host_layout::paths::NET_GATEWAY_RUN_DIR;
         let read = async {
-            let mut client =
-                self.node_manager.connect().await.map_err(|error| {
-                    format!("can't reach node-manager's orphan inventory: {error}")
-                })?;
-            let mut page_token = String::new();
+            let mut client = self.node_manager.connect().await.map_err(|error| {
+                Status::unavailable(format!(
+                    "can't reach node-manager's orphan inventory: {error}"
+                ))
+            })?;
+            let mut page_token = match mode {
+                InventoryMode::Live => String::new(),
+                InventoryMode::Diagnostic => {
+                    pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START.to_owned()
+                }
+            };
+            let mut seen = BTreeSet::new();
             loop {
                 let page = match client
                     .list_orphan_candidates(
@@ -458,12 +622,38 @@ impl SandboxManagerService {
                     // answers a page asked while another caller's (an
                     // overlapping `:terminate` probe, or node-ctl) is served
                     // busy: ask again within the deadline.
-                    Err(status) if status.code() == tonic::Code::ResourceExhausted => {
+                    Err(status)
+                        if mode == InventoryMode::Live
+                            && status.code() == tonic::Code::ResourceExhausted =>
+                    {
                         tokio::time::sleep(ORPHAN_INVENTORY_BUSY_RETRY).await;
                         continue;
                     }
-                    Err(status) => return Err(format!("orphan inventory failed: {status}")),
+                    Err(status) if mode == InventoryMode::Diagnostic => return Err(status),
+                    Err(status) => {
+                        return Err(Status::new(
+                            status.code(),
+                            format!("orphan inventory failed: {status}"),
+                        ));
+                    }
                 };
+                if mode == InventoryMode::Diagnostic {
+                    if !page.warnings.is_empty()
+                        || (page.next_page_token.is_empty() && !page.complete)
+                    {
+                        return Err(Status::unavailable(
+                            "orphan inventory incomplete or warning-bearing",
+                        ));
+                    }
+                    if (!page.next_page_token.is_empty() && page.complete)
+                        || (!page.next_page_token.is_empty()
+                            && !seen.insert(page.next_page_token.clone()))
+                        || page.next_page_token
+                            == pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START
+                    {
+                        return Err(Status::data_loss("malformed orphan inventory page"));
+                    }
+                }
                 classify_orphan_page(&page, gateway_run_root, &mut findings);
                 if page.next_page_token.is_empty() {
                     return Ok(());
@@ -471,16 +661,24 @@ impl SandboxManagerService {
                 page_token = page.next_page_token;
             }
         };
-        let failure = match tokio::time::timeout(ORPHAN_INVENTORY_DEADLINE, read).await {
-            Ok(Ok(())) => None,
-            Ok(Err(failure)) => Some(failure),
-            Err(_) => Some(format!(
-                "orphan inventory didn't finish within {}s",
-                ORPHAN_INVENTORY_DEADLINE.as_secs()
+        match tokio::time::timeout(ORPHAN_INVENTORY_DEADLINE, read).await {
+            Ok(Ok(())) => Ok(findings),
+            Ok(Err(error)) if mode == InventoryMode::Live => {
+                findings.blocked.push(error.message().to_owned());
+                Ok(findings)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) if mode == InventoryMode::Live => {
+                findings.blocked.push(format!(
+                    "orphan inventory didn't finish within {}s",
+                    ORPHAN_INVENTORY_DEADLINE.as_secs()
+                ));
+                Ok(findings)
+            }
+            Err(_) => Err(Status::deadline_exceeded(
+                "orphan inventory deadline exceeded",
             )),
-        };
-        findings.blocked.extend(failure);
-        findings
+        }
     }
 
     /// The reads every pass makes of the rows: every row, when each entered
@@ -709,6 +907,7 @@ pub(super) fn report(
                 running: plan.started.contains(&wait.sandbox_id),
                 pool_member: pool_members.contains(&wait.sandbox_id),
                 reason: wait.reason(),
+                reason_code: wait.wait.reason_code() as i32,
                 sandbox_id: wait.sandbox_id,
             })
             .collect(),

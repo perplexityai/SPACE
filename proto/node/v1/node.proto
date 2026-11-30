@@ -1014,7 +1014,11 @@ message ValidateGatewayCallerRequest {
 message ValidateGatewayCallerResponse {}
 
 message ListOrphanCandidatesRequest {
-  // Opaque, single-use cursor. Restart the scan on Aborted (expiry/restart).
+  // Empty starts a normal scan. "diagnostic-start-v1" starts a lower-priority
+  // scan: at capacity it refuses without evicting any cursor. Normal starts
+  // reclaim diagnostic cursors first. Old servers reject this nonempty token
+  // as invalid, so a diagnostic never accidentally starts an evicting scan.
+  // Subsequent tokens are opaque, single-use cursors. Restart on Aborted.
   string page_token = 2;
 }
 

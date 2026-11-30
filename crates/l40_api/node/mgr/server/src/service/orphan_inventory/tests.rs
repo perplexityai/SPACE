@@ -187,3 +187,33 @@ fn process_evidence_preserves_tracked_ancestry_and_unreadable_is_not_absence() {
     assert!(page.next_page_token.is_empty());
     assert!(!page.warnings.is_empty());
 }
+
+#[test]
+fn diagnostic_starts_never_displace_normal_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = roots(dir.path());
+    for n in 0..900 {
+        std::fs::write(roots[0].join(format!("sns-{n}")), []).unwrap();
+    }
+    let registry = OrphanInventory::default();
+    let read = |token: String| {
+        registry.page_with(
+            ListOrphanCandidatesRequest { page_token: token },
+            &[],
+            &roots,
+            || Ok(vec![]),
+        )
+    };
+    let normal = read(String::new()).unwrap().next_page_token;
+    let diagnostic = read("diagnostic-start-v1".into()).unwrap().next_page_token;
+    for _ in 2..MAX_SCANS {
+        read(String::new()).unwrap();
+    }
+    assert_eq!(
+        read("diagnostic-start-v1".into()).unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    read(String::new()).unwrap();
+    assert_eq!(read(diagnostic).unwrap_err().code(), tonic::Code::Aborted);
+    read(normal).unwrap();
+}

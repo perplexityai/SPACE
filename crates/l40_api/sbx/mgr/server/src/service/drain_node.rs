@@ -108,9 +108,10 @@
 //! the drain's memory of earlier calls included. It plans as an evacuating
 //! drain would, so it lists a started sandbox with the work an evacuating
 //! drain would start for it, never held, and answers the report a drain call
-//! would. It doesn't read node-manager's orphan inventory, whose few scans
-//! every caller on the node shares, so a drain may find more node-wide
-//! blockers. A sealed node refuses it with `FailedPrecondition`, naming the
+//! would. Cheap requests omit node-manager's orphan inventory. Requests for
+//! full evidence use a lower-priority diagnostic scan, refuse incomplete
+//! evidence and confirm stable planner reads before returning a receipt.
+//! A sealed node refuses it with `FailedPrecondition`, naming the
 //! generation it is sealed under, and one preview runs at a time: another
 //! fails at once with `Aborted` and the same marker as a `DrainNode` call.
 

@@ -41,6 +41,12 @@ pub mod wake_signals {
 /// `PreviewDrainNode`. The node attaches them and its callers classify on
 /// them; both name these constants.
 pub mod drain_node_signals {
+    /// Full-preview failure provenance; absence of a receipt always means unknown.
+    pub const PREVIEW_EVIDENCE_ERROR_METADATA: &str = "space-drain-preview-evidence-error";
+    pub const PREVIEW_ORPHAN_INVENTORY_INCOMPLETE: &str = "orphan_inventory_incomplete";
+    pub const PREVIEW_NODE_READ_FAILED: &str = "node_read_failed";
+    pub const PREVIEW_RECHECK_REQUIRED: &str = "recheck_required";
+
     /// `Aborted` message marker of a drain call that arrived while another
     /// was in progress on the node: a `DrainNode` call (a drain or a cancel)
     /// while another `DrainNode` call runs, or a preview while another

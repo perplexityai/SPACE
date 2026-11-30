@@ -6961,6 +6961,7 @@ dependencies = [
  "pplx-space-node-mgr-client",
  "pplx-space-node-model",
  "pplx-space-rpc-auth",
+ "pplx-space-rpc-contracts",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
