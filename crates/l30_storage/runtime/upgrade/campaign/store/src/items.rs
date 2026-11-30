@@ -177,8 +177,9 @@ pub struct LeasedItem {
     /// Leases taken on this item so far, this one included.
     pub attempts: u64,
     /// For a kind where [`CampaignKind::paces_per_node`] holds, the node that
-    /// last published the subject, if it still has a published state. Always
-    /// `None` for other kinds.
+    /// last published the subject when it still has a published state and
+    /// isn't bypassing its source node after a `sandbox_force_restarts`
+    /// target-side marker. Always `None` for other kinds.
     pub node_id: Option<NodeId>,
 }
 
@@ -237,11 +238,11 @@ pub async fn lease_items(
 
 /// Like [`lease_items`], but scans from `after` around the `subject_id` ring
 /// (wrapping back to the start when fewer than `scan_limit` pending items
-/// follow `after`) and updates `after` to the last item leased (or the last
-/// item scanned when none could be leased), so items released back to
-/// `pending` can't starve items behind `scan_limit` across ticks. When an item
-/// in the scan window is skipped solely because its node is at `per_node`, the
-/// cursor stays before that skipped item so later ticks re-consider it once a
+/// follow `after`) and advances `after` across the scanned window so items
+/// released back to `pending` or parked on a saturated node don't starve
+/// unsaturated nodes behind `scan_limit`. When an item is claimed before a
+/// saturated-node skip in the same window, `after` stops at that last pre-skip
+/// claim so the skipped node item is reconsidered ahead of later claims once a
 /// slot opens.
 pub async fn lease_items_after(
     db: &Db,
@@ -276,11 +277,14 @@ async fn lease_in(
         after,
         last_scanned: None,
         skipped_on_saturated_node: false,
-        cursor_before_saturated_skip: after,
+        cursor_before_saturated_skip: None,
     };
     let leased = pplx_space_rollout_queue::claim(&mut claiming, lease, scan_limit).await;
     let next_cursor = match &leased {
-        Ok(_) if claiming.skipped_on_saturated_node => claiming.cursor_before_saturated_skip,
+        Ok(items) if claiming.skipped_on_saturated_node => claiming
+            .cursor_before_saturated_skip
+            .or_else(|| items.first().map(|item| item.subject_id))
+            .or(claiming.last_scanned),
         Ok(items) => items
             .last()
             .map(|item| item.subject_id)
