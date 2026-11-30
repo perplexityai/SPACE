@@ -52,6 +52,18 @@ const MAX_COOPERATIVE_UNAVAILABILITY: Duration = Duration::from_secs(2);
 /// `pplx-space-observability` gives the trace provider to shut down. A stub
 /// that waited longer would only delay a failure.
 const TRACE_AGENT_HOLD_BOUND: Duration = Duration::from_secs(5);
+/// How long the stub trace agent keeps holding the cooperative holder's
+/// requests after its successor serves, before the test releases them. A
+/// holder whose shutdown did not wait on them, and that exits within this
+/// window, fails. Every run pays it, so it stays short. Local debug-build
+/// runs had at least 4.57 s of the hold left when the successor first
+/// served, with every CPU saturated.
+const HELD_SHUTDOWN_WINDOW: Duration = Duration::from_millis(200);
+/// How soon the cooperative holder must exit once the stub trace agent
+/// answers what it held. Local debug-build runs observed at most 0.02 s, and
+/// at most 0.34 s with every CPU saturated; the margin absorbs a loaded
+/// runner.
+const RELEASED_EXIT_BOUND: Duration = Duration::from_secs(2);
 
 fn nodectl_binary() -> PathBuf {
     std::env::var_os("NEXTEST_BIN_EXE_space-nodectl-svc")
@@ -556,9 +568,9 @@ async fn cooperative_handoff_moves_the_socket_to_the_passive_instance() {
         || async move { probing.saw(a_pid) },
     )
     .await;
-    // From here the agent holds what a sends it, and a's shutdown waits on
-    // that, so b can serve while the hold lasts only if a released the
-    // service mutex before its shutdown.
+    // From here the agent holds what a sends it. When a's shutdown waits on
+    // that, which the test checks below, b can serve while the hold lasts
+    // only if a released the service mutex before its shutdown.
     let hold_deadline = agent.hold();
     let sigterm_at = Instant::now();
     a.signal(Signal::SIGTERM);
@@ -588,11 +600,11 @@ async fn cooperative_handoff_moves_the_socket_to_the_passive_instance() {
         tokio::time::sleep(POLL_INTERVAL).await;
     }
     let held_wait = held_wait_began.elapsed();
-    let held_by_release = agent.held();
-    agent.release();
+    let held_after_wait = agent.held();
+    let mut exited_after_release = None;
     if traced && a_outlived_handoff {
         assert!(
-            held_by_release > 0,
+            held_after_wait > 0,
             "a was still running when b served, but the stub agent held none of its requests \
              before its {TRACE_AGENT_HOLD_BOUND:?} hold lapsed: a sent the stub nothing to wait \
              on, so its being alive says nothing about the order of its mutex release and its \
@@ -604,12 +616,51 @@ async fn cooperative_handoff_moves_the_socket_to_the_passive_instance() {
         assert!(
             served_at < hold_deadline,
             "b first served {serving_after:?} after SIGTERM, after the stub agent's \
-             {TRACE_AGENT_HOLD_BOUND:?} hold on a's {held_by_release} requests had lapsed: a \
+             {TRACE_AGENT_HOLD_BOUND:?} hold on a's {held_after_wait} requests had lapsed: a \
              must release the service mutex before its shutdown work, or b took longer than \
              {TRACE_AGENT_HOLD_BOUND:?} to serve\n{}",
             node.evidence()
         );
+        // A held request shows only that a sent one, not that its shutdown
+        // waits for the answer. An a that sent its requests without waiting
+        // on them, then kept running after its shutdown, exits inside the
+        // window if it kept running no longer than about the window, and
+        // fails the exit bound below if it kept running past both.
+        let window_ends = Instant::now() + HELD_SHUTDOWN_WINDOW;
+        assert!(
+            window_ends < hold_deadline,
+            "b first served {serving_after:?} after SIGTERM, too late for the stub agent to hold \
+             a's requests for another {HELD_SHUTDOWN_WINDOW:?} before its \
+             {TRACE_AGENT_HOLD_BOUND:?} hold lapsed\n{}",
+            node.evidence()
+        );
+        tokio::time::sleep(window_ends.saturating_duration_since(Instant::now())).await;
+        assert!(
+            a.is_running(),
+            "a exited while the stub agent still held its {} requests, within \
+             {HELD_SHUTDOWN_WINDOW:?} of b serving: a's shutdown did not wait on them, so its \
+             being alive when b served says nothing about the order of its mutex release and its \
+             shutdown\n{}",
+            agent.held(),
+            node.evidence()
+        );
+        agent.release();
+        // And once the stub answers, nothing else keeps a running.
+        let released_at = Instant::now();
+        while a.is_running() && released_at.elapsed() < RELEASED_EXIT_BOUND {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        assert!(
+            !a.is_running(),
+            "a was still running {RELEASED_EXIT_BOUND:?} after the stub agent answered the {} \
+             requests it held: they were not what kept a running, so its being alive when b \
+             served says nothing about the order of its mutex release and its shutdown\n{}",
+            agent.held(),
+            node.evidence()
+        );
+        exited_after_release = Some(released_at.elapsed());
     }
+    agent.release();
     if traced {
         // An a that exited while the stub still held its requests, or that
         // sent none, did not wait on them, so its exit says nothing about
@@ -672,7 +723,8 @@ async fn cooperative_handoff_moves_the_socket_to_the_passive_instance() {
     eprintln!(
         "cooperative handoff: SIGTERM to b serving {serving_after:?}; \
          unavailable {unavailable:?} across {failed} failed probes; \
-         {held_by_release} requests held, {held_wait:?} waited for one after b served"
+         {held_after_wait} requests held, {held_wait:?} waited for one after b served; \
+         a exited {exited_after_release:?} after their release"
     );
     assert!(
         unavailable <= MAX_COOPERATIVE_UNAVAILABILITY,
