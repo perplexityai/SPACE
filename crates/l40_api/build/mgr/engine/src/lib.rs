@@ -833,6 +833,7 @@ impl TemplateBuilder {
             let metadata = current_guest_runtime_metadata(&binaries).await?;
             Some((reference, metadata, binaries))
         } else {
+            warn_if_inherited_guest_lags_builder(template_id, &resolved_base).await;
             None
         };
 
@@ -1883,6 +1884,55 @@ async fn installed_guest_binary_version(binaries: &Path) -> Result<String, Build
     version.ok_or_else(|| BuildError::message("missing installed guest version"))
 }
 
+/// Whether a recipe build's inherited guest is older than the builder's own.
+///
+/// Uses semantic-version precedence, so build metadata never makes a guest
+/// look older. Unparseable versions never report a lag.
+fn inherited_guest_lags_builder(inherited: &str, builder: &str) -> bool {
+    match (
+        semver::Version::parse(inherited.trim()),
+        semver::Version::parse(builder.trim()),
+    ) {
+        (Ok(inherited), Ok(builder)) => inherited.cmp_precedence(&builder).is_lt(),
+        _ => false,
+    }
+}
+
+/// Recipe builds keep the base rootfs's guest, so a template rebuilt on an
+/// old base keeps an old guest however new the builder is. Report that once
+/// per build so operators can see which base chain needs rebuilding.
+/// Informational only: the build continues unchanged, and a builder guest
+/// version that cannot be read is logged at debug and otherwise ignored.
+async fn warn_if_inherited_guest_lags_builder(template_id: &str, base: &BaseTemplateBuild) {
+    let Some(inherited) = base.metadata.spaced_version.as_deref() else {
+        return;
+    };
+    let builder = match scratch_guest_bin_dir() {
+        Ok(binaries) => guest_binary_version(&binaries).await,
+        Err(error) => Err(error),
+    };
+    let builder = match builder {
+        Ok(version) => version,
+        Err(error) => {
+            tracing::debug!(
+                template_id,
+                error = %error,
+                "builder guest version unavailable; skipped inherited guest comparison"
+            );
+            return;
+        }
+    };
+    if inherited_guest_lags_builder(inherited, &builder) {
+        tracing::warn!(
+            template_id,
+            base_resolved = %base.resolved_reference,
+            inherited_spaced_version = inherited,
+            builder_spaced_version = %builder,
+            "recipe build inherits a guest older than the builder's guest; rebuild the base chain to ship the current guest"
+        );
+    }
+}
+
 async fn current_guest_runtime_metadata(
     binaries: &Path,
 ) -> Result<GuestRuntimeMetadata, BuildError> {
@@ -2613,6 +2663,9 @@ mod env_expansion_tests;
 
 #[cfg(test)]
 mod registration_tests;
+
+#[cfg(test)]
+mod inherited_guest_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod apt_mirror_tests;
