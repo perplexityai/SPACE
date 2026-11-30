@@ -105,7 +105,8 @@ space_pull_docker_image() {
 # matter for surviving a crash as well. For the same reason the data directory
 # is a tmpfs: each test's database is a copy of the template's files, created
 # and deleted a file at a time, and that is cheaper in memory than on the
-# runner's disk. CI runs 24 tests at once. Most hold two or three connections,
+# runner's disk. CI runs NEXTEST_TEST_THREADS tests at once (see
+# .github/workflows/common-ci.yml). Most hold two or three connections,
 # but a few hold eight or ten, so the default limit of 100 is raised.
 space_start_test_postgres() {
     local docker_options=()

@@ -946,11 +946,10 @@ jobs:
             --env CI=true
             --env CARGO_INCREMENTAL=0
             --env GITHUB_ACTIONS=true
-            # 24 tests at once on the 16-vCPU runner. At 30 the tests, the test
-            # Postgres and Redis saturated its CPUs, so CPU-heavy tests ran
-            # 10-20% longer and crowded the duration gate; at 24 the job takes
-            # as long as before, since the side checks beside the tests already
-            # set its length.
+            # 24 tests at once on the 16-vCPU runner, whose CPUs the test
+            # Postgres and Redis and the side checks share with the tests. At
+            # 30, CPU-heavy tests ran slower and crowded the duration gate.
+            # Watch the gate and nextest's run time when changing it.
             --env NEXTEST_TEST_THREADS=24
             --env SPACE_CI_BASE_SHA
             --env SPACE_CI_PULL_REQUEST_HEAD_SHA
