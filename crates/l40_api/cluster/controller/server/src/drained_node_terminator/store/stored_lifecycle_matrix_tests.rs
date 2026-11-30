@@ -10,9 +10,11 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::debug_reads::record;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
-use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
@@ -50,24 +52,31 @@ const EXPECTED: &[&str] = &[
 /// A `drained` `k8s` worker registered under [`NODE_UID`].
 async fn insert_drained_node(pool: &PgPool) -> TestResult<NodeId> {
     let node_id = insert_node(pool, Some(PHASE_DRAINED), None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, 'ip-10-0-0-99.synthetic.internal', $2)"
-    ))
-    .bind(node_id)
-    .bind(NODE_UID)
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id,
+            name: "ip-10-0-0-99.synthetic.internal",
+            uid: NODE_UID,
+            role: NodeRole::Worker,
+            address: None,
+            state: "registered",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    tx.commit().await?;
     Ok(node_id)
 }
 
 async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-    Ok(
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(record(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row is gone")?
+        .lifecycle)
 }
 
 #[tokio::test(flavor = "current_thread")]

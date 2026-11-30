@@ -1,9 +1,12 @@
-use pplx_space_accounts::NodeId;
-use pplx_space_node_model::SubstrateKind;
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::SnapshotId;
+use pplx_space_snapshot_model::{
+    ArtifactKind, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+};
 
-use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
 use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -13,11 +16,19 @@ use super::{
     OrphanDeleteRefusal, PHASE_DRAINED, ResidencyEvidence,
 };
 use crate::drained_node_terminator::PHASE_TERMINATING;
-use pplx_space_node_registration_store::drained_node;
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_registration_store::{K8sNodeRegistration, drained_node, register_k8s_node};
+use pplx_space_sandbox_store::debug_reads::{executions, record};
 use pplx_space_sandbox_store::drain_gate_blockers;
 use pplx_space_sandbox_store::lost::{
-    lock_unrecoverable_candidates, mark_unrecoverable_sandboxes_lost_query,
+    lock_unrecoverable_candidates, mark_unrecoverable_sandboxes_lost,
 };
+use pplx_space_sandbox_store::node_local_backup_pending;
+use pplx_space_snapshot_store::NewSnapshot;
+use pplx_space_snapshot_store::listing::{StoredSnapshot, stored_for_sandbox};
+use pplx_space_snapshot_store::upload::finalize_attempt;
 
 use pplx_space_test_env::TestResult;
 
@@ -28,51 +39,117 @@ fn node_uid(node_id: NodeId) -> String {
 }
 
 async fn insert_drained_node(pool: &PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at)
-         VALUES ($1, '10.0.0.5'::inet, 'worker', 'k8s', 'registered', 'drained', NOW())"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    insert_node_in_phase(pool, node_id, "10.0.0.5", PHASE_DRAINED).await
+}
+
+/// A Kubernetes worker at `address` whose drain started now in `phase`.
+async fn insert_node_in_phase(
+    pool: &PgPool,
+    node_id: NodeId,
+    address: &str,
+    phase: &'static str,
+) -> TestResult {
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some(address),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Kubernetes,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
+    if !update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some(phase),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?
+    {
+        return Err("the node row is gone".into());
+    }
     // The reap's identity guard requires a node_k8s row; register one with
     // a deterministic uid so the delete test can bind a matching (or
     // deliberately mismatched) `$2`.
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(node_id)
-    .bind(format!("ip-test-{node_id}"))
-    .bind(node_uid(node_id))
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id,
+            name: &format!("ip-test-{node_id}"),
+            uid: &node_uid(node_id),
+            role: NodeRole::Worker,
+            address: None,
+            state: "registered",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    tx.commit().await?;
     Ok(())
+}
+
+/// The organization every sandbox here belongs to.
+fn seed_org() -> OrgId {
+    OrgId::from_uuid(SEED_ORG_ID)
+}
+
+/// The gone-node mark-lost flip of `claimed` on `node`, guarded by
+/// `expected_uid`, run on its own connection.
+async fn mark_lost(
+    pool: &PgPool,
+    node: NodeId,
+    expected_uid: &str,
+    claimed: &[SandboxId],
+) -> TestResult<Vec<SandboxId>> {
+    let mut conn = pool.acquire().await?;
+    Ok(mark_unrecoverable_sandboxes_lost(
+        &mut *conn,
+        node,
+        Some(expected_uid),
+        claimed,
+        DEAD_UPLOAD_SETTLE,
+    )
+    .await?)
+}
+
+/// `sandbox_id`'s only snapshot; an error unless it has exactly one.
+async fn only_snapshot(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<StoredSnapshot> {
+    let [snapshot]: [StoredSnapshot; 1] = stored_for_sandbox(pool, sandbox_id)
+        .await?
+        .try_into()
+        .map_err(|rows: Vec<StoredSnapshot>| {
+            format!("expected one snapshot, found {}", rows.len())
+        })?;
+    Ok(snapshot)
 }
 
 async fn insert_suspended_sandbox_with_creating_snapshot(
     pool: &PgPool,
     node_id: NodeId,
-) -> TestResult {
-    insert_suspended_with_creating_upload_from(pool, node_id, node_id).await?;
-    Ok(())
+) -> TestResult<SandboxId> {
+    insert_suspended_with_creating_upload_from(pool, node_id, node_id).await
 }
 
 /// `None` means either the row is gone (the recovery delete reaped it) or
-/// it exists with a NULL `drain_phase`. `fetch_optional` + `flatten` is
-/// required: a reaped row returns zero rows, which `fetch_one` would
-/// surface as `RowNotFound` rather than `Ok(None)`. The delete tests only
+/// it exists with a NULL `drain_phase`. The delete tests only
 /// ever assert `None` for the reaped-row case, so the two readings don't
 /// collide here.
 async fn drain_phase(pool: &PgPool, node_id: NodeId) -> TestResult<Option<String>> {
     Ok(
-        sqlx::query_scalar::<_, Option<String>>(sql!(
-            "SELECT drain_phase FROM nodes WHERE id = $1"
-        ))
-        .bind(node_id)
-        .fetch_optional(pool)
-        .await?
-        .flatten(),
+        admin_node::<serde_json::Value, serde_json::Value>(pool, node_id)
+            .await?
+            .and_then(|node| node.drain_phase),
     )
 }
 
@@ -87,7 +164,7 @@ async fn inflight_upload_blocks_terminate_until_finalized() -> TestResult {
     let pool = &db.pool;
     let node = NodeId::new();
     insert_drained_node(pool, node).await?;
-    insert_suspended_sandbox_with_creating_snapshot(pool, node).await?;
+    let sandbox = insert_suspended_sandbox_with_creating_snapshot(pool, node).await?;
 
     let count: i64 = drain_gate_blockers::count_on_node(pool, node).await?;
     assert_eq!(
@@ -105,17 +182,10 @@ async fn inflight_upload_blocks_terminate_until_finalized() -> TestResult {
 
     // Finalize the upload (creating → ready + storage location), then the
     // flip proceeds.
-    sqlx::query(sql!(
-        "UPDATE snapshots SET state = 'ready' WHERE source_node_id = $1"
-    ))
-    .bind(node)
-    .execute(pool)
-    .await?;
-    let snapshot_id: SnapshotId =
-        sqlx::query_scalar(sql!("SELECT id FROM snapshots WHERE source_node_id = $1"))
-            .bind(node)
-            .fetch_one(pool)
-            .await?;
+    let snapshot_id = only_snapshot(pool, sandbox).await?.id;
+    finalize_attempt(pool, snapshot_id, SnapshotState::Ready, None, None)
+        .await?
+        .ok_or("the upload is no longer creating")?;
     sqlx::query(sql!(
         "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
          VALUES ($1, $2)"
@@ -292,10 +362,15 @@ async fn terminate_blocks_marked_sandbox_until_current_upload_ready() -> TestRes
     );
 
     // Finalize the current upload → newest is ready → terminate proceeds.
-    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-        .bind(current)
-        .execute(pool)
-        .await?;
+    finalize_attempt(
+        pool,
+        SnapshotId::from_uuid(current),
+        SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?
+    .ok_or("the upload is no longer creating")?;
     sqlx::query(sql!(
         "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
          VALUES ($1, 's3://test-bucket/current-upload')"
@@ -349,23 +424,18 @@ async fn insert_suspended_with_durable_snapshot(
 ) -> TestResult<SandboxId> {
     let sandbox_id = insert_suspended_without_snapshots(pool, node_id).await?;
     let snapshot_id = SnapshotId::new();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         VALUES ($1, $2, 'full', 'ready', $3, NOW())"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         VALUES ($1, $2)"
-    ))
-    .bind(snapshot_id)
-    .bind(format!("s3://test-bucket/{snapshot_id}"))
-    .execute(pool)
-    .await?;
+    let snapshot = NewSnapshot::new(
+        snapshot_id,
+        sandbox_id,
+        SnapshotKind::Full,
+        SnapshotState::Ready,
+        seed_org(),
+        ExactStorageUri::parse(&format!("s3://test-bucket/{snapshot_id}?region=us-east-1"))?,
+    )
+    .with_source_node_id(Some(node_id));
+    let mut tx = pool.begin().await?;
+    pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
+    tx.commit().await?;
     Ok(sandbox_id)
 }
 
@@ -510,22 +580,7 @@ async fn delete_drained_orphan_guards() -> TestResult {
     // drain_phase guard (node_k8s present + matching uid, so the refusal is
     // unambiguously the phase, not the identity guard).
     let terminating = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at)
-         VALUES ($1, '10.0.0.6'::inet, 'worker', 'k8s', 'registered', 'terminating', NOW())"
-    ))
-    .bind(terminating)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(terminating)
-    .bind(format!("ip-test-{terminating}"))
-    .bind(node_uid(terminating))
-    .execute(pool)
-    .await?;
+    insert_node_in_phase(pool, terminating, "10.0.0.6", PHASE_TERMINATING).await?;
     let deleted = u64::from(
         drained_node::delete_if_orphan(
             pool,
@@ -612,12 +667,10 @@ async fn age_snapshots_past_dead_upload_settle(pool: &PgPool, sandbox_id: Sandbo
 }
 
 async fn lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-    Ok(
-        sqlx::query_scalar::<_, String>(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(record(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row is gone")?
+        .lifecycle)
 }
 
 /// The gone-node mark-lost CAS flips exactly the provably-unrecoverable
@@ -633,7 +686,6 @@ async fn mark_unrecoverable_sandboxes_lost_guards() -> TestResult {
         return Ok(());
     };
     let pool = &db.pool;
-    let query = mark_unrecoverable_sandboxes_lost_query();
 
     // One gone node carrying all four sandbox shapes at once, so the
     // RETURNING set must discriminate between them.
@@ -658,28 +710,14 @@ async fn mark_unrecoverable_sandboxes_lost_guards() -> TestResult {
     ];
 
     // Stale observed uid → identity guard refuses the whole flip.
-    let marked: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
-        .bind(node)
-        .bind(Some("stale-observed-uid".to_string()))
-        .bind(&all_candidates)
-        .bind(DEAD_UPLOAD_SETTLE.as_secs() as i64)
-        .bind(SubstrateKind::Kubernetes)
-        .fetch_all(pool)
-        .await?;
+    let marked = mark_lost(pool, node, "stale-observed-uid", &all_candidates).await?;
     assert!(
         marked.is_empty(),
         "a stale observed kube uid must refuse the mark-lost flip"
     );
 
     // Matching uid → exactly the two unrecoverable rows flip.
-    let mut marked: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
-        .bind(node)
-        .bind(Some(node_uid(node)))
-        .bind(&all_candidates)
-        .bind(DEAD_UPLOAD_SETTLE.as_secs() as i64)
-        .bind(SubstrateKind::Kubernetes)
-        .fetch_all(pool)
-        .await?;
+    let mut marked = mark_lost(pool, node, &node_uid(node), &all_candidates).await?;
     marked.sort();
     let mut expected = vec![lost_zero_snapshots, lost_dead_upload];
     expected.sort();
@@ -707,14 +745,7 @@ async fn mark_unrecoverable_sandboxes_lost_guards() -> TestResult {
     // FK-lock race with a concurrent BeginArtifactBackup insert. It
     // waits for the next tick's claim instead.
     let late_arrival = insert_suspended_without_snapshots(pool, node).await?;
-    let marked: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
-        .bind(node)
-        .bind(Some(node_uid(node)))
-        .bind(vec![spared_durable])
-        .bind(DEAD_UPLOAD_SETTLE.as_secs() as i64)
-        .bind(SubstrateKind::Kubernetes)
-        .fetch_all(pool)
-        .await?;
+    let marked = mark_lost(pool, node, &node_uid(node), &[spared_durable]).await?;
     assert!(
         marked.is_empty(),
         "an unclaimed candidate must not flip even when it matches the predicate"
@@ -728,31 +759,9 @@ async fn mark_unrecoverable_sandboxes_lost_guards() -> TestResult {
     // A node not in `drained` (e.g. terminating) → phase guard refuses
     // even for an otherwise-unrecoverable sandbox.
     let terminating = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at)
-         VALUES ($1, '10.0.0.7'::inet, 'worker', 'k8s', 'registered', 'terminating', NOW())"
-    ))
-    .bind(terminating)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(terminating)
-    .bind(format!("ip-test-{terminating}"))
-    .bind(node_uid(terminating))
-    .execute(pool)
-    .await?;
+    insert_node_in_phase(pool, terminating, "10.0.0.7", PHASE_TERMINATING).await?;
     let parked = insert_suspended_without_snapshots(pool, terminating).await?;
-    let marked: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
-        .bind(terminating)
-        .bind(Some(node_uid(terminating)))
-        .bind(vec![parked])
-        .bind(DEAD_UPLOAD_SETTLE.as_secs() as i64)
-        .bind(SubstrateKind::Kubernetes)
-        .fetch_all(pool)
-        .await?;
+    let marked = mark_lost(pool, terminating, &node_uid(terminating), &[parked]).await?;
     assert!(
         marked.is_empty(),
         "only `drained` nodes are eligible for the gone-node give-up"
@@ -820,22 +829,7 @@ async fn delete_refusal_diagnostics_classify_guards() -> TestResult {
 
     // Phase guard: a row that drifted out of `drained`.
     let terminating = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at)
-         VALUES ($1, '10.0.0.8'::inet, 'worker', 'k8s', 'registered', 'terminating', NOW())"
-    ))
-    .bind(terminating)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(terminating)
-    .bind(format!("ip-test-{terminating}"))
-    .bind(node_uid(terminating))
-    .execute(pool)
-    .await?;
+    insert_node_in_phase(pool, terminating, "10.0.0.8", PHASE_TERMINATING).await?;
     let outcome = sink
         .delete_drained_node_if_orphan(terminating, Some(node_uid(terminating)))
         .await?;
@@ -905,13 +899,16 @@ async fn mark_lost_retires_stale_execution_and_placement() -> TestResult {
     assert_eq!(marked, vec![sandbox]);
     assert_eq!(lifecycle(pool, sandbox).await?, "failed");
 
-    let (active, state, terminated): (bool, String, bool) = sqlx::query_as(sql!(
-        "SELECT active, state, terminated_at IS NOT NULL
-           FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox)
-    .fetch_one(pool)
-    .await?;
+    let execution = executions(pool, sandbox)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("the sandbox has no execution")?;
+    let (active, state, terminated) = (
+        execution.active,
+        execution.state,
+        execution.terminated_at.is_some(),
+    );
     assert!(
         !active,
         "the stale execution must be retired in the same transaction"
@@ -919,12 +916,10 @@ async fn mark_lost_retires_stale_execution_and_placement() -> TestResult {
     assert_eq!(state, "forgotten");
     assert!(terminated, "terminated_at must be stamped");
 
-    let (placement, active_node_id): (String, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT placement, active_node_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox)
-    .fetch_one(pool)
-    .await?;
+    let row = record(pool, sandbox)
+        .await?
+        .ok_or("the sandbox row is gone")?;
+    let (placement, active_node_id) = (row.placement, row.active_node_id);
     assert_eq!(
         placement, "unplaced",
         "stale placement must not survive the flip"
@@ -967,11 +962,7 @@ async fn fresh_same_node_creating_upload_defers_mark_lost() -> TestResult {
         "a fresh same-node creating upload must defer the give-up"
     );
     assert_eq!(lifecycle(pool, sandbox).await?, "suspended");
-    let snapshot_state: String =
-        sqlx::query_scalar(sql!("SELECT state FROM snapshots WHERE sandbox_id = $1"))
-            .bind(sandbox)
-            .fetch_one(pool)
-            .await?;
+    let snapshot_state = only_snapshot(pool, sandbox).await?.state;
     assert_eq!(
         snapshot_state, "creating",
         "a fresh creating row must not be finalized failed"
@@ -1014,11 +1005,7 @@ async fn gone_node_dead_upload_converges() -> TestResult {
         .mark_unrecoverable_sandboxes_lost(node, Some(node_uid(node)))
         .await?;
     assert_eq!(marked, vec![sandbox]);
-    let snapshot_state: String =
-        sqlx::query_scalar(sql!("SELECT state FROM snapshots WHERE sandbox_id = $1"))
-            .bind(sandbox)
-            .fetch_one(pool)
-            .await?;
+    let snapshot_state = only_snapshot(pool, sandbox).await?.state;
     assert_eq!(
         snapshot_state, "failed",
         "the dead same-node creating upload must be finalized failed"
@@ -1058,20 +1045,21 @@ async fn mark_lost_yields_to_concurrent_snapshot_finalize() -> TestResult {
     // Aged past the settle so the quiet-period guard does not veto:
     // the lock serialization is the mechanism under test here.
     age_snapshots_past_dead_upload_settle(pool, sandbox).await?;
-    let snapshot_id: SnapshotId =
-        sqlx::query_scalar(sql!("SELECT id FROM snapshots WHERE sandbox_id = $1"))
-            .bind(sandbox)
-            .fetch_one(pool)
-            .await?;
+    let snapshot_id = only_snapshot(pool, sandbox).await?.id;
 
     // FinalizeArtifactBackup(READY) in flight: the upload completed and
     // the finalizer's transaction holds the snapshot row, not yet
     // committed.
     let mut finalize_tx = pool.begin().await?;
-    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-        .bind(snapshot_id)
-        .execute(&mut *finalize_tx)
-        .await?;
+    finalize_attempt(
+        &mut *finalize_tx,
+        snapshot_id,
+        SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?
+    .ok_or("the upload is no longer creating")?;
     sqlx::query(sql!(
         "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
          VALUES ($1, 's3://test-bucket/late-finalize')"
@@ -1100,11 +1088,11 @@ async fn mark_lost_yields_to_concurrent_snapshot_finalize() -> TestResult {
         "suspended",
         "the just-became-durable sandbox must survive the raced give-up"
     );
-    let snapshot_state: String =
-        sqlx::query_scalar(sql!("SELECT state FROM snapshots WHERE id = $1"))
-            .bind(snapshot_id)
-            .fetch_one(pool)
-            .await?;
+    let snapshot_state = pplx_space_snapshot_store::get(pool, snapshot_id)
+        .await?
+        .ok_or("the snapshot is gone")?
+        .state()
+        .as_str();
     assert_eq!(
         snapshot_state, "ready",
         "the finalized snapshot must not be clobbered to failed"
@@ -1195,10 +1183,21 @@ async fn mark_lost_refuses_when_concurrent_undrain_commits_first() -> TestResult
     // Admin undrain in an open transaction: the row lock is held, the
     // change not yet committed.
     let mut undrain_tx = pool.begin().await?;
-    sqlx::query(sql!("UPDATE nodes SET drain_phase = NULL WHERE id = $1"))
-        .bind(node)
-        .execute(&mut *undrain_tx)
-        .await?;
+    if !update_drain_columns(
+        &mut *undrain_tx,
+        node,
+        DrainColumnsUpdate {
+            phase: None,
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?
+    {
+        return Err("the node row is gone".into());
+    }
 
     // The give-up runs concurrently. Locked guards block it behind the
     // undrain's row lock; snapshot-only guards would sail past and flip.
@@ -1494,16 +1493,17 @@ async fn the_claim_locks_only_rows_without_a_durable_copy() -> TestResult {
 }
 
 async fn enqueue_for(pool: &PgPool, node: NodeId, sandbox: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_local_backup_pending
-             (node_id, sandbox_id, artifact_id, artifact_kind)
-         VALUES ($1, $2, $3, 'full')"
-    ))
-    .bind(node)
-    .bind(sandbox)
-    .bind(Uuid::now_v7())
-    .execute(pool)
+    let written = node_local_backup_pending::upsert_reported(
+        pool,
+        node,
+        &[sandbox],
+        &[LocalArtifactId::new()],
+        &[ArtifactKind::Full],
+    )
     .await?;
+    if written != 1 {
+        return Err(format!("the backup-pending row was not written ({written} rows)").into());
+    }
     Ok(())
 }
 
@@ -1523,15 +1523,11 @@ async fn the_give_up_drops_its_queue_row_on_this_node_only() -> TestResult {
     let sandbox = insert_suspended_without_snapshots(pool, node).await?;
     enqueue_for(pool, node, sandbox).await?;
     enqueue_for(pool, other_node, sandbox).await?;
+    // The node's rows less those of other sandboxes: this sandbox's row.
     let queue_rows = |node: NodeId| async move {
-        sqlx::query_scalar::<_, i64>(sql!(
-            "SELECT COUNT(*) FROM node_local_backup_pending
-              WHERE node_id = $1 AND sandbox_id = $2"
-        ))
-        .bind(node)
-        .bind(sandbox)
-        .fetch_one(pool)
-        .await
+        node_local_backup_pending::depth(pool, node, &[sandbox])
+            .await
+            .map(|rows| rows.depth - rows.retained_absent)
     };
 
     let marked = sink

@@ -1,6 +1,13 @@
-use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::LocalArtifactId;
+use pplx_space_sandbox_store::debug_reads::record;
+use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+use pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location;
+use pplx_space_template_model::TemplateName;
+use pplx_space_template_store::templates;
 
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +22,50 @@ use uuid::Uuid;
 use super::*;
 
 use pplx_space_test_env::TestResult;
+
+/// A `deleted` worker `managed_by` manages, at `10.0.0.1`.
+async fn insert_deleted_node(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    managed_by: SubstrateKind,
+) -> TestResult {
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by,
+            state: Some("deleted"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Whether a `nodes` row has `node_id`.
+async fn node_exists(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult<bool> {
+    Ok(
+        admin_node::<serde_json::Value, serde_json::Value>(pool, node_id)
+            .await?
+            .is_some(),
+    )
+}
+
+/// Whether a `sandboxes` row has `sandbox_id`.
+async fn sandbox_exists(pool: &sqlx::PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
+    Ok(record(pool, sandbox_id).await?.is_some())
+}
+
+/// Whether a `templates` row, deleted or not, is named `name`.
+async fn template_exists(pool: &sqlx::PgPool, name: &str) -> TestResult<bool> {
+    Ok(
+        templates::owner(pool, &TemplateName::try_from(name.to_owned())?)
+            .await?
+            .is_some(),
+    )
+}
 
 #[derive(Clone, Default)]
 struct FakeSink {
@@ -97,13 +148,7 @@ async fn store_prunes_only_expired_direct_node_tombstones() -> TestResult {
         (old_node, "10.0.0.11:9802"),
         (recent_node, "10.0.0.12:9802"),
     ] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '10.0.0.1'::INET, 'worker', 'space', 'deleted')"
-        ))
-        .bind(node_id)
-        .execute(&db.pool)
-        .await?;
+        insert_deleted_node(&db.pool, NodeId::from_uuid(node_id), SubstrateKind::Space).await?;
         sqlx::query(sql!(
             "INSERT INTO node_direct (node_id, node_api_endpoint, deleted_at)
              VALUES ($1, $2, NOW())"
@@ -125,16 +170,8 @@ async fn store_prunes_only_expired_direct_node_tombstones() -> TestResult {
         .await?;
 
     assert_eq!(report.direct_nodes_deleted, 1);
-    let old_exists: bool =
-        sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1)"))
-            .bind(old_node)
-            .fetch_one(&db.pool)
-            .await?;
-    let recent_exists: bool =
-        sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1)"))
-            .bind(recent_node)
-            .fetch_one(&db.pool)
-            .await?;
+    let old_exists = node_exists(&db.pool, NodeId::from_uuid(old_node)).await?;
+    let recent_exists = node_exists(&db.pool, NodeId::from_uuid(recent_node)).await?;
     assert!(!old_exists);
     assert!(recent_exists);
     Ok(())
@@ -162,16 +199,8 @@ async fn store_prunes_expired_deleted_template_without_releases_or_inventory() -
         .await?;
 
     assert_eq!(report.templates_deleted, 1);
-    let old_exists: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS(SELECT 1 FROM templates WHERE name = 'old-deleted-template')"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
-    let recent_exists: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS(SELECT 1 FROM templates WHERE name = 'recent-deleted-template')"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let old_exists = template_exists(&db.pool, "old-deleted-template").await?;
+    let recent_exists = template_exists(&db.pool, "recent-deleted-template").await?;
     assert!(!old_exists);
     assert!(recent_exists);
     Ok(())
@@ -215,11 +244,7 @@ async fn store_prunes_expired_deleted_sandbox_and_its_warm_pool_receipt() -> Tes
 
     assert_eq!(report.deleted_sandboxes_deleted, 1);
     assert_eq!(report.storage_locations_detached, 0);
-    let old_exists: bool =
-        sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1)"))
-            .bind(old_sandbox)
-            .fetch_one(&db.pool)
-            .await?;
+    let old_exists = sandbox_exists(&db.pool, old_sandbox).await?;
     assert!(!old_exists);
     assert_eq!(pool_slot_receipt_state(&db.pool, old_sandbox).await?, None);
     assert_eq!(
@@ -299,17 +324,17 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
         .bind(name)
         .fetch_one(&db.pool)
         .await?;
-        if let Some(storage_uri) = storage_uri {
-            sqlx::query(sql!(
-                "INSERT INTO snapshot_storage_locations
-                     (snapshot_id, storage_connection_string, org_id)
-                 VALUES ($1, $2, $3)"
-            ))
-            .bind(snapshot_id)
-            .bind(storage_uri)
-            .bind(SEED_ORG_ID)
-            .execute(&db.pool)
-            .await?;
+        if let Some(storage_uri) = storage_uri
+            && !attach_fork_copy_location(
+                &db.pool,
+                Uuid::now_v7(),
+                SnapshotId::from_uuid(snapshot_id),
+                storage_uri,
+                OrgId::from_uuid(SEED_ORG_ID),
+            )
+            .await?
+        {
+            return Err("the storage location was not attached".into());
         }
     }
     // The fixture's pin update touched `updated_at`; age the row past
@@ -361,12 +386,13 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
         .prune_tombstones(Duration::from_secs(7 * 24 * 60 * 60), 100)
         .await;
 
-    let remaining: Vec<SandboxId> = sqlx::query_scalar(sql!(
-        "SELECT id FROM sandboxes WHERE id = ANY($1) ORDER BY id"
-    ))
-    .bind(&sandboxes)
-    .fetch_all(&db.pool)
-    .await?;
+    let mut remaining = Vec::new();
+    for &sandbox_id in &sandboxes {
+        if sandbox_exists(&db.pool, sandbox_id).await? {
+            remaining.push(sandbox_id);
+        }
+    }
+    remaining.sort();
     let locations: Vec<(String, Option<Uuid>, bool)> = sqlx::query_as(sql!(
         "SELECT storage_connection_string, snapshot_id, orphaned_at IS NOT NULL
            FROM snapshot_storage_locations
@@ -403,11 +429,7 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
     // (lifecycle, row exists, location attached, location orphaned)
     let mut kept_states = Vec::new();
     for (lifecycle, sandbox_id, storage_uri) in kept {
-        let exists: bool =
-            sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1)"))
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let exists = sandbox_exists(&db.pool, sandbox_id).await?;
         let (snapshot_id, orphaned): (Option<Uuid>, bool) = sqlx::query_as(sql!(
             "SELECT snapshot_id, orphaned_at IS NOT NULL
                FROM snapshot_storage_locations
@@ -485,11 +507,7 @@ async fn store_prunes_only_expired_deleted_sandboxes_of_every_stored_lifecycle()
 
     let mut mismatches = Vec::new();
     for (stored, sandbox_id, pruned) in rows {
-        let exists: bool =
-            sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1)"))
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let exists = sandbox_exists(&db.pool, sandbox_id).await?;
         if exists == pruned {
             mismatches.push(format!("{stored}: row exists {exists}"));
         }
@@ -513,13 +531,7 @@ async fn store_keeps_direct_tombstone_pinned_only_by_target_node() -> TestResult
         return Ok(());
     };
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.1'::INET, 'worker', 'space', 'deleted')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    insert_deleted_node(&db.pool, node_id, SubstrateKind::Space).await?;
     sqlx::query(sql!(
         "INSERT INTO node_direct (node_id, node_api_endpoint, deleted_at)
          VALUES ($1, '10.0.0.13:9802', NOW() - INTERVAL '8 days')"
@@ -575,17 +587,10 @@ async fn store_prunes_and_counts_only_direct_node_tombstones() -> TestResult {
     let direct_node = Uuid::now_v7();
     let k8s_node = Uuid::now_v7();
     for (node_id, managed_by, endpoint) in [
-        (direct_node, "space", "10.0.0.21:9802"),
-        (k8s_node, "k8s", "10.0.0.22:9802"),
+        (direct_node, SubstrateKind::Space, "10.0.0.21:9802"),
+        (k8s_node, SubstrateKind::Kubernetes, "10.0.0.22:9802"),
     ] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '10.0.0.1'::INET, 'worker', $2, 'deleted')"
-        ))
-        .bind(node_id)
-        .bind(managed_by)
-        .execute(&db.pool)
-        .await?;
+        insert_deleted_node(&db.pool, NodeId::from_uuid(node_id), managed_by).await?;
         sqlx::query(sql!(
             "INSERT INTO node_direct (node_id, node_api_endpoint, deleted_at)
              VALUES ($1, $2, NOW() - INTERVAL '8 days')"
@@ -602,11 +607,7 @@ async fn store_prunes_and_counts_only_direct_node_tombstones() -> TestResult {
 
     assert_eq!(report.direct_nodes_deleted, 1);
     assert_eq!(report.direct_node_tombstones, 0);
-    let k8s_exists: bool =
-        sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1)"))
-            .bind(k8s_node)
-            .fetch_one(&db.pool)
-            .await?;
+    let k8s_exists = node_exists(&db.pool, NodeId::from_uuid(k8s_node)).await?;
     assert!(k8s_exists);
     Ok(())
 }
