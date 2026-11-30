@@ -2470,23 +2470,24 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         // node-bound RPCs that can never succeed (suspend, backup
         // enqueue) to the guarded give-ups; in every other case
         // (`Park`) the node keeps its pre-recovery behavior.
-        let (gone_recovery, mut gone_resident_giveup_complete) = match shutdown_token
+        let gone_recovery = match shutdown_token
             .run_until_cancelled(self.ensure_cordon(node_id, PHASE_DRAINING))
             .await
             .flatten()
         {
             None => return,
-            Some(CordonOutcome::Cordoned) => (None, true),
+            Some(CordonOutcome::Cordoned) => None,
             Some(CordonOutcome::KubeNodeGone) => {
                 match shutdown_token
                     .run_until_cancelled(self.assess_gone_draining_node(node_id, report))
                     .await
                 {
-                    Some(assessed) => (assessed, false),
+                    Some(assessed) => assessed,
                     None => return,
                 }
             }
         };
+        let mut gone_resident_giveup_complete = gone_recovery.is_none();
 
         // KubeNodeGone bulk give-up, before the resident/evacuatable
         // listings so this tick already observes the post-flip set (and

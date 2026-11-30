@@ -5392,6 +5392,10 @@ async fn g1_gone_node_without_lookup_parks_and_keeps_promoting() {
     // The promote path still runs (the prior behavior, fail-safe).
     assert_eq!(reconciler.sink.promoted(), vec![(pinned, node)]);
     assert!(reconciler.sink.marked_lost_on_gone_node().is_empty());
+    assert_eq!(report.drained_transitions, 0);
+    assert_eq!(reconciler.tick().await.drained_transitions, 1);
+    let st = reconciler.sink.current_state(node);
+    assert_eq!(st.as_deref(), Some(PHASE_DRAINED));
 }
 
 #[tokio::test]
@@ -5591,25 +5595,24 @@ async fn g7b_gone_node_holds_draining_until_created_release_completes() {
     sink.set_initial_state(node, PHASE_DRAINING);
     sink.set_draining_list(vec![node]);
     sink.set_cordon_kube_node_gone(node);
-    sink.enqueue_fail_on_gone_node_outcome(
-        node,
+    let inc = |failed| {
         Ok(GoneNodeResidentGiveup {
-            failed: 1,
+            failed,
             complete: false,
-        }),
-    );
-    sink.enqueue_fail_on_gone_node_outcome(node, Err("created release error"));
+        })
+    };
+    for out in [inc(1), Err("created release error"), inc(0)] {
+        sink.enqueue_fail_on_gone_node_outcome(node, out);
+    }
     let lookup = Arc::new(FakeInstanceLookup::default());
     lookup.set_gone(node, Some("uid-1"));
-    let reconciler = reconciler_with_lookup(sink, Arc::clone(&lookup));
+    let reconciler = reconciler_with_lookup(sink, lookup);
 
     let r1 = reconciler.tick().await;
     assert_eq!(r1.kube_node_gone_failed_sandboxes, 1);
     assert_eq!(r1.drained_transitions, 0);
     assert_eq!(reconciler.tick().await.drained_transitions, 0);
-    lookup.fail(node);
     assert_eq!(reconciler.tick().await.drained_transitions, 0);
-    lookup.set_gone(node, Some("uid-1"));
     assert_eq!(reconciler.tick().await.drained_transitions, 1);
     let st = reconciler.sink.current_state(node);
     assert_eq!(st.as_deref(), Some(PHASE_DRAINED));
