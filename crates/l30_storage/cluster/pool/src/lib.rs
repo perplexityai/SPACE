@@ -3,6 +3,8 @@
 #[cfg(feature = "kubernetes")]
 mod configs;
 #[cfg(feature = "kubernetes")]
+pub mod drain_preview;
+#[cfg(feature = "kubernetes")]
 mod error;
 #[cfg(feature = "kubernetes")]
 mod models;

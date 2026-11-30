@@ -131,6 +131,138 @@ pub async fn node_references(
     Ok(references)
 }
 
+/// Evidence for one sandbox in the terminate fence's union of references.
+/// Execution-only holders survive even when there is no sandbox row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewNodeReference {
+    pub sandbox_id: SandboxId,
+    pub lifecycle: Option<
+        Result<crate::StoredSandboxLifecycle, pplx_space_sandbox_model::SandboxLifecycleParseError>,
+    >,
+    pub active_node_id: Option<NodeId>,
+    pub target_node_id: Option<NodeId>,
+    pub holds_active: bool,
+    pub holds_target: bool,
+    /// Counts include every active execution, including unnamed executions.
+    pub active_executions: i64,
+    pub executions_on_node: i64,
+    /// Zero when the caller supplies no recorded Kubernetes node name.
+    pub executions_on_other_named_nodes: i64,
+    pub executions_without_node: i64,
+    pub restore_in_flight: bool,
+    pub activation_in_flight: bool,
+    /// The live release would clear this row's active and target placement.
+    /// False for execution-only holders, even if their snapshot is durable.
+    pub releases_placement: bool,
+    /// Only this execution would be retired, and only if `releases_placement`.
+    pub source_execution_id: Option<Uuid>,
+}
+
+/// A bounded prefix by sandbox ID. Overflow means this is incomplete evidence,
+/// never a readiness verdict. A zero limit still probes for overflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewNodeReferences {
+    pub rows: Vec<PreviewNodeReference>,
+    pub overflow: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct PreviewRow {
+    sandbox_id: SandboxId,
+    lifecycle: Option<String>,
+    active_node_id: Option<NodeId>,
+    target_node_id: Option<NodeId>,
+    holds_active: bool,
+    holds_target: bool,
+    active_executions: i64,
+    executions_on_node: i64,
+    executions_on_other_named_nodes: i64,
+    executions_without_node: i64,
+    restore_in_flight: bool,
+    activation_in_flight: bool,
+    releases_placement: bool,
+    source_execution_id: Option<Uuid>,
+}
+
+/// Read at most `limit` distinct holders and probe one more for overflow.
+/// Uses the exact three guards of [`node_references`]; differential PG tests
+/// pin their equivalence. No writes or row locks. The API should pass the
+/// registered node ID and recorded Kubernetes name, read in the same short
+/// read-only snapshot as this evidence and its pool/evacuation reads. A name
+/// mismatch is not resolved here; `None` matches no named executions.
+/// This evidence is advisory: termination must still run its mutating fence.
+pub async fn preview_node_references(
+    executor: impl Executor<'_>,
+    node_id: NodeId,
+    k8s_node_name: Option<&str>,
+    execution_ownership_ttl_secs: i64,
+    limit: u32,
+) -> Result<PreviewNodeReferences, DbError> {
+    static PREVIEW: LazyLock<String> = LazyLock::new(|| {
+        let releasable = releasable_suspended("$3");
+        let restoring = restore_in_flight("$3");
+        let activating = activation_in_flight();
+        // Bound the union before joining evidence; execution-only IDs must
+        // not disappear through an inner join to sandboxes.
+        sql!(format!(
+            "SELECT refs.id AS sandbox_id, s.lifecycle, s.active_node_id, s.target_node_id,
+                    COALESCE(s.active_node_id = $1 AND s.lifecycle NOT IN ('failed', 'deleted'), FALSE) AS holds_active,
+                    COALESCE(s.target_node_id = $1 AND s.lifecycle NOT IN ('failed', 'deleted'), FALSE) AS holds_target,
+                    (SELECT COUNT(*) FROM sandbox_k8s_executions e WHERE e.sandbox_id = refs.id AND e.active) AS active_executions,
+                    (SELECT COUNT(*) FROM sandbox_k8s_executions e WHERE e.sandbox_id = refs.id AND e.active AND e.k8s_node_name = $2) AS executions_on_node,
+                    (SELECT COUNT(*) FROM sandbox_k8s_executions e WHERE e.sandbox_id = refs.id AND e.active AND e.k8s_node_name <> $2) AS executions_on_other_named_nodes,
+                    (SELECT COUNT(*) FROM sandbox_k8s_executions e WHERE e.sandbox_id = refs.id AND e.active AND e.k8s_node_name IS NULL) AS executions_without_node,
+                    {restoring} AS restore_in_flight,
+                    {activating} AS activation_in_flight,
+                    COALESCE((s.active_node_id = $1 OR s.target_node_id = $1) AND {releasable}, FALSE) AS releases_placement,
+                    (SELECT id FROM sandbox_k8s_executions
+                      WHERE sandbox_id = refs.id AND active AND k8s_node_name = $2
+                      ORDER BY generation DESC LIMIT 1) AS source_execution_id
+               FROM (
+                   SELECT id FROM sandboxes WHERE active_node_id = $1 AND lifecycle NOT IN ('failed', 'deleted')
+                   UNION
+                   SELECT id FROM sandboxes WHERE target_node_id = $1 AND lifecycle NOT IN ('failed', 'deleted')
+                   UNION
+                   SELECT sandbox_id FROM sandbox_k8s_executions WHERE active AND k8s_node_name = $2
+                   ORDER BY id LIMIT $4
+               ) refs
+               LEFT JOIN sandboxes s ON s.id = refs.id
+              ORDER BY refs.id"
+        ))
+    });
+    let mut rows: Vec<PreviewRow> = sqlx::query_as(sqlx::AssertSqlSafe(PREVIEW.as_str()))
+        .bind(node_id)
+        .bind(k8s_node_name)
+        .bind(execution_ownership_ttl_secs)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(executor.into_sqlx())
+        .await?;
+    let overflow = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    Ok(PreviewNodeReferences {
+        overflow,
+        rows: rows
+            .into_iter()
+            .map(|row| PreviewNodeReference {
+                sandbox_id: row.sandbox_id,
+                lifecycle: row.lifecycle.map(|value| value.parse()),
+                active_node_id: row.active_node_id,
+                target_node_id: row.target_node_id,
+                holds_active: row.holds_active,
+                holds_target: row.holds_target,
+                active_executions: row.active_executions,
+                executions_on_node: row.executions_on_node,
+                executions_on_other_named_nodes: row.executions_on_other_named_nodes,
+                executions_without_node: row.executions_without_node,
+                restore_in_flight: row.restore_in_flight,
+                activation_in_flight: row.activation_in_flight,
+                releases_placement: row.releases_placement,
+                source_execution_id: row.source_execution_id,
+            })
+            .collect(),
+    })
+}
+
 /// Retire `execution_id`, the row's source execution, as `forgotten`, the
 /// pod-tracking write-off state: the row no longer runs on the node, and its
 /// pod dies with the machine. Only that execution, and only while it is

@@ -472,3 +472,45 @@ async fn a_marked_row_waits_for_its_newest_snapshot() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn batch_verdicts_preserve_missing_duplicate_and_mismatched_reports() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = insert_node(pool, NODE_NAME).await?;
+    let id = insert_sandbox(pool, "suspended", Some(node)).await?;
+    let artifact = Uuid::now_v7();
+    full_snapshot(pool, id, artifact, "ready", 60).await?;
+    let gone = SandboxId::new();
+    let reports = [
+        (id, artifact),
+        (gone, artifact),
+        (id, Uuid::now_v7()),
+        (id, artifact),
+    ];
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    let batch = evacuation_verdicts(&mut *tx, node, &reports).await?;
+    assert_eq!(
+        batch[0],
+        EvacuationVerdict::Released(ReleaseReason::Durable)
+    );
+    assert_eq!(batch[1], EvacuationVerdict::Released(ReleaseReason::Gone));
+    assert!(matches!(batch[2], EvacuationVerdict::Holds(_)));
+    assert_eq!(batch[3], batch[0]);
+    for (report, actual) in reports.into_iter().zip(batch) {
+        assert_eq!(
+            actual,
+            evacuation_verdict(&mut *tx, node, report.0, report.1).await?
+        );
+    }
+    assert!(evacuation_verdicts(&mut *tx, node, &[]).await?.is_empty());
+    tx.rollback().await?;
+    Ok(())
+}
