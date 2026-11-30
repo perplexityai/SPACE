@@ -191,7 +191,14 @@ const MAX_BLOCKING_PROBES: usize = 4;
 /// Retained-source inspections keep their slot until a stuck filesystem call
 /// returns, even after the caller's deadline. A separate pool keeps them from
 /// exhausting the diagnostic lane that orphan evidence and size probes use.
-const MAX_SEND_SOURCE_INSPECTIONS: usize = 4;
+///
+/// The lane refuses rather than waits, and sandbox-manager rolls a suspend
+/// back when its inspection is refused. So it admits every suspend that
+/// sandbox-manager's drain window and idle auto-suspend scheduler can have in
+/// flight: the Filesystem lane's default 20 arrivals (4 permits and 16
+/// waiting), which sandbox-manager sizes those two callers against. Each slot
+/// is at most one blocking-pool thread, well under Tokio's default bound.
+const MAX_SEND_SOURCE_INSPECTIONS: usize = 20;
 /// Concurrent cache artifact deletions. Deletion runs as blocking filesystem
 /// work that outlives a cancelled caller, so the bound belongs here, held by
 /// the closure that does the work, not with any one caller's admission.
