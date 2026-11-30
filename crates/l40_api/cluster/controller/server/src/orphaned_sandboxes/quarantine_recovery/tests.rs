@@ -1,8 +1,13 @@
 use super::*;
-use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections};
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_sandbox_quarantine_store::{active_quarantine, quarantine_history};
+use pplx_space_sandbox_store::debug_reads::{executions, record};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+use pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use uuid::Uuid;
@@ -14,11 +19,17 @@ async fn fixture(pool: &PgPool) -> TestResult<store::Candidate> {
     let node = NodeId::new();
     let snapshot = SnapshotId::new();
     let artifact = LocalArtifactId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id,address,role,managed_by) VALUES ($1,'192.0.2.10','worker','k8s')"
-    ))
-    .bind(node)
-    .execute(pool)
+    register_node(
+        pool,
+        node,
+        &RegistryNodeWrite {
+            address: Some("192.0.2.10"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Kubernetes,
+            state: None,
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO node_k8s (node_id,k8s_node_name) VALUES ($1,'worker-example')"
@@ -43,9 +54,17 @@ async fn fixture(pool: &PgPool) -> TestResult<store::Candidate> {
         "INSERT INTO snapshots (id,sandbox_id,org_id,type,state,timestamp,local_artifact_id,artifact_kind,artifact_origin,size_bytes)
          VALUES ($1,$2,$3::UUID,'full','ready',NOW()-INTERVAL '21 minutes',$4,'full','suspend',1024)"
     )).bind(snapshot).bind(id).bind(SEED_ORG_ID).bind(artifact).execute(pool).await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id,storage_connection_string) VALUES ($1,'s3://example-bucket/snapshot')"
-    )).bind(snapshot).execute(pool).await?;
+    if !attach_fork_copy_location(
+        pool,
+        Uuid::now_v7(),
+        snapshot,
+        "s3://example-bucket/snapshot",
+        OrgId::from_uuid(SEED_ORG_ID),
+    )
+    .await?
+    {
+        return Err("the storage location was not attached".into());
+    }
     Ok(store::candidates(pool, None, Some(id), 2).await?.remove(0))
 }
 
@@ -78,16 +97,20 @@ async fn publication_quarantine_repair_preserves_identity_and_retires_stale_owne
             false
         )
     );
-    let active: bool = sqlx::query_scalar(sql!(
-        "SELECT active OR pod_ip IS NOT NULL FROM sandbox_k8s_executions WHERE id=$1"
-    ))
-    .bind(c.execution_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let execution = executions(&db.pool, c.sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.id == c.execution_id)
+        .ok_or("the candidate's execution is gone")?;
+    let active = execution.active || execution.pod_ip.is_some();
     assert!(!active);
-    let archived: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_quarantine_history WHERE sandbox_id=$1 AND quarantine_id=$2 AND action='recovered_to_suspended'"
-    )).bind(c.sandbox_id).bind(c.quarantine_id).fetch_one(&db.pool).await?;
+    let archived = quarantine_history(&db.pool, c.sandbox_id, u32::MAX)
+        .await?
+        .into_iter()
+        .filter(|entry| {
+            entry.quarantine_id == c.quarantine_id && entry.action == "recovered_to_suspended"
+        })
+        .count();
     assert_eq!(archived, 1);
     Ok(())
 }
@@ -163,12 +186,7 @@ async fn publication_quarantine_repair_rechecks_evidence_after_probes() -> TestR
             .execute(&db.pool)
             .await?;
         assert!(!store::recover(&db.pool, &c).await?, "{label}");
-        let present: bool = sqlx::query_scalar(sql!(
-            "SELECT EXISTS(SELECT 1 FROM sandbox_quarantine_state WHERE sandbox_id=$1)"
-        ))
-        .bind(c.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let present = active_quarantine(&db.pool, c.sandbox_id).await?.is_some();
         assert!(present, "{label}: retain the quarantine");
     }
     Ok(())
@@ -211,11 +229,10 @@ async fn publication_quarantine_repair_recovers_only_a_row_still_quarantined() -
 
         let recovered = store::recover(&db.pool, &c).await?;
 
-        let lifecycle: String =
-            sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id=$1"))
-                .bind(c.sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let lifecycle = record(&db.pool, c.sandbox_id)
+            .await?
+            .ok_or("the sandbox row is gone")?
+            .lifecycle;
         let expected_lifecycle = if recovers { "suspended" } else { stored };
         if recovered != recovers || lifecycle != expected_lifecycle {
             mismatches.push(format!(

@@ -34,6 +34,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 
@@ -476,13 +478,7 @@ async fn placement_gate_blocks_on_each_pinning_column_independently() -> TestRes
         (target_pinned, "orphan-target"),
         (terminal_pinned, "orphan-terminal"),
     ] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by)
-             VALUES ($1, '10.0.0.1'::INET, 'worker', 'k8s')"
-        ))
-        .bind(node_id)
-        .execute(&db.pool)
-        .await?;
+        register_worker(&db.pool, node_id, SubstrateKind::Kubernetes).await?;
         sqlx::query(sql!(
             "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
         ))
@@ -532,6 +528,27 @@ async fn placement_gate_blocks_on_each_pinning_column_independently() -> TestRes
     Ok(())
 }
 
+/// A worker `managed_by` manages, at `10.0.0.1`, in the default state.
+async fn register_worker(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    managed_by: SubstrateKind,
+) -> TestResult {
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by,
+            state: None,
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 async fn insert_pinned_sandbox(
     pool: &sqlx::PgPool,
     active_node_id: Option<NodeId>,
@@ -565,15 +582,11 @@ async fn direct_nodes_are_neither_candidates_nor_deleted() -> TestResult {
     };
     let k8s_node = NodeId::new();
     let direct_node = NodeId::new();
-    for (node_id, managed_by) in [(k8s_node, "k8s"), (direct_node, "space")] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by)
-             VALUES ($1, '10.0.0.1'::INET, 'worker', $2)"
-        ))
-        .bind(node_id)
-        .bind(managed_by)
-        .execute(&db.pool)
-        .await?;
+    for (node_id, managed_by) in [
+        (k8s_node, SubstrateKind::Kubernetes),
+        (direct_node, SubstrateKind::Space),
+    ] {
+        register_worker(&db.pool, node_id, managed_by).await?;
         sqlx::query(sql!(
             "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
         ))

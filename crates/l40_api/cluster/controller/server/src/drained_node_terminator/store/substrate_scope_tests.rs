@@ -5,7 +5,9 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::pg_test_db;
-use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -18,7 +20,7 @@ use super::{
 use crate::lifecycle_writer_test_support::{
     SandboxSeed, bounded, insert_sandbox, single_backend_pool, wait_until_blocked,
 };
-use pplx_space_sandbox_store::lost::mark_unrecoverable_sandboxes_lost_query;
+use pplx_space_sandbox_store::lost::mark_unrecoverable_sandboxes_lost;
 
 const SUBSTRATES: [(SubstrateKind, bool); 2] = [
     (SubstrateKind::Kubernetes, true),
@@ -33,14 +35,33 @@ fn node_uid(node_id: NodeId) -> String {
 /// substrate scope can tell a direct row apart.
 async fn insert_drained_node(pool: &PgPool, managed_by: SubstrateKind) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at)
-         VALUES ($1, '10.0.0.5'::inet, 'worker', $2, 'registered', 'drained', NOW())"
-    ))
-    .bind(node_id)
-    .bind(managed_by)
-    .execute(pool)
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.5"),
+            role: NodeRole::Worker,
+            managed_by,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
+    if !update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some(super::PHASE_DRAINED),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?
+    {
+        return Err("the node row is gone".into());
+    }
     sqlx::query(sql!(
         "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
     ))
@@ -99,18 +120,18 @@ async fn list_and_reap_skip_direct_nodes() -> TestResult {
 #[tokio::test(flavor = "current_thread")]
 async fn mark_lost_update_skips_direct_nodes() -> TestResult {
     let db = pg_test_db().await?;
-    let query = mark_unrecoverable_sandboxes_lost_query();
     for (managed_by, kubernetes) in SUBSTRATES {
         let node_id = insert_drained_node(&db.pool, managed_by).await?;
         let sandbox_id = insert_unrecoverable_sandbox(&db.pool, node_id).await?;
-        let marked: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
-            .bind(node_id)
-            .bind(Some(node_uid(node_id)))
-            .bind(vec![sandbox_id])
-            .bind(DEAD_UPLOAD_SETTLE.as_secs().cast_signed())
-            .bind(SubstrateKind::Kubernetes)
-            .fetch_all(&db.pool)
-            .await?;
+        let mut conn = db.pool.acquire().await?;
+        let marked = mark_unrecoverable_sandboxes_lost(
+            &mut *conn,
+            node_id,
+            Some(&node_uid(node_id)),
+            &[sandbox_id],
+            DEAD_UPLOAD_SETTLE,
+        )
+        .await?;
         let expected = if kubernetes {
             vec![sandbox_id]
         } else {

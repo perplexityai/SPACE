@@ -10,8 +10,13 @@
 //! keeps every row blocking.
 
 use pplx_space_accounts::NodeId;
-use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_teardown::direct::observed_publication::{
+    DegradedObservedState, write_degraded_observed_states,
+};
 
 use std::time::Duration;
 
@@ -63,13 +68,33 @@ async fn insert_drained_node_with_census(
     census: Census,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at)
-         VALUES ($1, '10.0.0.7'::inet, 'worker', 'k8s', 'registered', 'drained', NOW())"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.7"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Kubernetes,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
+    if !update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some("drained"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?
+    {
+        return Err("the node row is gone".into());
+    }
     sqlx::query(sql!(
         "INSERT INTO node_status_snapshots (
              node_id, observed_at, stale_after, reachable, role,
@@ -130,15 +155,21 @@ async fn insert_started_sandbox_placed(
     Ok(sandbox_id)
 }
 
+/// `node_id` reports `sandbox_id` `started`. The sandbox must be placed on
+/// `node_id`: the publication skips one placed elsewhere.
 async fn observe_sandbox(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, observed_at, updated_at)
-         VALUES ($1, $2, 'started', NOW(), NOW())"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
+    let written = write_degraded_observed_states(
+        pool,
+        node_id,
+        &[DegradedObservedState {
+            sandbox_id,
+            status: Some("started".to_owned()),
+        }],
+    )
     .await?;
+    if written != [sandbox_id] {
+        return Err(format!("the publication wrote {written:?}, not {sandbox_id}").into());
+    }
     Ok(())
 }
 
