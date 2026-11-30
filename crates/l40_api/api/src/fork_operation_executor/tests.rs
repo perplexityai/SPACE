@@ -12,6 +12,12 @@ use super::*;
 async fn unfrozen_source_selects_capture_only_for_ordinary_forks(
     #[case] classed_fork: bool,
 ) -> pplx_space_test_env::TestResult {
+    // Keep the large test future off the test thread's small stack.
+    Box::pin(unfrozen_source_selects_capture(classed_fork)).await
+}
+
+#[cfg(feature = "kubernetes")]
+async fn unfrozen_source_selects_capture(classed_fork: bool) -> pplx_space_test_env::TestResult {
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
     use pplx_space_node_model::SubstrateKind;
     use pplx_space_public_api::{OperationKind, OperationTargetType};
@@ -88,7 +94,7 @@ async fn unfrozen_source_selects_capture_only_for_ordinary_forks(
         SandboxController::new(substrate),
     );
 
-    let result = executor.execute(&claim_token, &operation).await;
+    let result = Box::pin(executor.execute(&claim_token, &operation)).await;
     if classed_fork {
         assert_eq!(result.state, OperationState::Failed);
         assert_eq!(
