@@ -102,7 +102,7 @@ fn parse_instance_lifecycle(
     let mut namespace_seen = false;
     let mut id = None;
     let mut state = None;
-    // This closed AWS protocol needs plain scalars, not general XML content.
+    // Lifecycle evidence needs plain scalars, not general XML content.
     // Consume every token once: scoped Smithy decoding can silently discard text,
     // CDATA and attribute errors. Never return evidence before the document ends.
     for token in xmlparser::Tokenizer::from(body) {
@@ -171,15 +171,14 @@ fn parse_instance_lifecycle(
             },
             Token::Text { text } => {
                 let text = text.as_str();
-                // Entity expansion is unnecessary for IDs and lifecycle names.
-                if text.contains('&') {
-                    return Err(invalid());
-                }
                 let slot = match stack.last() {
                     Some(&"InstanceId") => &mut id,
                     Some(&"LifecycleState") => &mut state,
                     Some(&"NextToken") => return Err(invalid()),
                     _ => {
+                        if !valid_metadata_text(text) {
+                            return Err(invalid());
+                        }
                         if !text.trim().is_empty()
                             && matches!(
                                 stack.last(),
@@ -191,7 +190,8 @@ fn parse_instance_lifecycle(
                         continue;
                     }
                 };
-                if slot.replace(text.to_owned()).is_some() {
+                // Entity expansion is unnecessary for IDs and lifecycle names.
+                if text.contains('&') || slot.replace(text.to_owned()).is_some() {
                     return Err(invalid());
                 }
             }
@@ -211,6 +211,34 @@ fn parse_instance_lifecycle(
         return Err(invalid());
     }
     Ok(state)
+}
+
+fn valid_metadata_text(text: &str) -> bool {
+    let xml_char = |value: u32| matches!(value, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
+    // Validate without decoding: metadata must never supply lifecycle evidence.
+    // xmlparser accepts unknown entities and replaces invalid numeric scalars.
+    text.chars().all(|c| xml_char(u32::from(c)))
+        && text.split('&').skip(1).all(|tail| {
+            let Some((reference, _)) = tail.split_once(';') else {
+                return false;
+            };
+            if matches!(reference, "amp" | "lt" | "gt" | "apos" | "quot") {
+                return true;
+            }
+            let (digits, radix) = if let Some(digits) = reference.strip_prefix("#x") {
+                (digits, 16)
+            } else if let Some(digits) = reference.strip_prefix('#') {
+                (digits, 10)
+            } else {
+                return false;
+            };
+            !digits.is_empty()
+                && digits.bytes().all(|b| match radix {
+                    16 => b.is_ascii_hexdigit(),
+                    _ => b.is_ascii_digit(),
+                })
+                && u32::from_str_radix(digits, radix).is_ok_and(xml_char)
+        })
 }
 
 #[cfg(test)]

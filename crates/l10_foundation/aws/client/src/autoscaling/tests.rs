@@ -55,7 +55,15 @@ async fn describe_one_instance_decodes_complete_evidence() {
     let member = "<member><InstanceId>i-1234567890abcdef0</InstanceId><LifecycleState>Terminating:Wait</LifecycleState><HealthStatus>HEALTHY</HealthStatus></member>";
     for (contents, expected) in [
         (
+            format!("<AutoScalingInstances>{}</AutoScalingInstances>", member.replace("</member>", "<AutoScalingGroupName>workers&amp;batch</AutoScalingGroupName></member>")),
+            Some("Terminating:Wait"),
+        ),
+        (
             format!("<AutoScalingInstances>{member}</AutoScalingInstances>"),
+            Some("Terminating:Wait"),
+        ),
+        (
+            format!("<AutoScalingInstances>{}</AutoScalingInstances>", member.replace("</member>", "<AutoScalingGroupName>&amp;&lt;&gt;&apos;&quot;&#9;&#10;&#13;&#32;&#55295;&#57344;&#65533;&#65536;&#1114111;&#x9;&#xA;&#xD;&#x20;&#xD7FF;&#xE000;&#xFFFD;&#x10000;&#x10FFFF;</AutoScalingGroupName></member>")),
             Some("Terminating:Wait"),
         ),
         ("<AutoScalingInstances></AutoScalingInstances>".into(), None),
@@ -113,6 +121,8 @@ fn describe_rejects_incomplete_or_ambiguous_evidence() {
         complete.replace("InService", "InService<![CDATA[Bogus]]>"),
         complete.replace("i-1234567890abcdef0", "i-1234567890<!-- separator -->abcdef0"),
         complete.replace("InService", "In&#83;ervice"),
+        complete.replace("i-1234567890abcdef0", "i-1234567890abcdef&#48;"),
+        complete.replace("</AutoScalingInstances>", "</AutoScalingInstances><NextToken>&#32;</NextToken>"),
         complete.replace("</InstanceId>", "</InstanceId><InstanceId>i-1234567890abcdef0</InstanceId>"),
         complete.replace("</DescribeAutoScalingInstancesResult>", "</DescribeAutoScalingInstancesResult><DescribeAutoScalingInstancesResult><AutoScalingInstances/></DescribeAutoScalingInstancesResult>"),
         complete.replace("</member>", "</member><member/>"),
@@ -153,7 +163,13 @@ fn describe_rejects_incomplete_or_ambiguous_evidence() {
             "</LifecycleState><LifecycleState>Standby</LifecycleState>",
         ),
         format!("{complete}<broken"),
-    ] {
+    ].into_iter().chain([
+        "&undefined;", "workers&batch", "&amp", "&amp;&bad;", "&&amp;",
+        "&#;", "&#x;", "&#+32;", "&#x+20;", "&#X20;", "&#12a;",
+        "&#0;", "&#8;", "&#11;", "&#31;", "&#55296;", "&#xDFFF;",
+        "&#65534;", "&#xFFFF;", "&#1114112;", "&#x110000;", "&#4294967296;",
+        "\u{0}", "\u{b}", "\u{ffff}",
+    ].map(|metadata| complete.replace("</member>", &format!("<AutoScalingGroupName>{metadata}</AutoScalingGroupName></member>")))) {
         assert!(
             parse_instance_lifecycle(&body, "i-1234567890abcdef0").is_err(),
             "{body}"
