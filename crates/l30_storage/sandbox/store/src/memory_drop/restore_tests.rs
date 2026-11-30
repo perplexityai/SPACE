@@ -31,6 +31,9 @@ macro_rules! exec {
 }
 
 type Pool = sqlx::PgPool;
+type ArtId = LocalArtifactId;
+type Cand = MemoryDropCandidate;
+type Group = MemoryDropCoverageGroup;
 type LeaseRow = (String, Option<String>, Option<Uuid>, Option<OffsetDateTime>);
 
 async fn insert_with_meta(pool: &Pool, meta: &Value) -> TestResult<Fixture> {
@@ -39,41 +42,26 @@ async fn insert_with_meta(pool: &Pool, meta: &Value) -> TestResult<Fixture> {
     Ok(f)
 }
 
-async fn set_pin(
-    p: &Pool,
-    id: SandboxId,
-    lc: &str,
-    a: Option<LocalArtifactId>,
-    k: Option<&str>,
-    o: Option<&str>,
-) -> TestResult {
+async fn set_pin(p: &Pool, id: SandboxId, lc: &str, ko: Option<(ArtId, &str, &str)>) -> TestResult {
+    let (a, k, o) = ko.map_or((None, None, None), |(a, k, o)| (Some(a), Some(k), Some(o)));
     exec! { p, "UPDATE sandboxes SET lifecycle = $2, current_local_artifact_id = $3, current_local_artifact_kind = $4, current_local_artifact_origin = $5 WHERE id = $1", id, lc, a, k, o };
     Ok(())
 }
 
-async fn set_full_pin(p: &Pool, id: SandboxId, lc: &str, art: LocalArtifactId) -> TestResult {
-    set_pin(p, id, lc, Some(art), Some("full"), Some("suspend")).await
+async fn set_full_pin(p: &Pool, id: SandboxId, lc: &str, art: ArtId) -> TestResult {
+    set_pin(p, id, lc, Some((art, "full", "suspend"))).await
 }
 
-async fn commit_tx(
-    p: &Pool,
-    id: SandboxId,
-    tok: Uuid,
-    c: &MemoryDropCandidate,
-    disk: LocalArtifactId,
-) -> TestResult<bool> {
+async fn commit_tx(p: &Pool, id: SandboxId, tok: Uuid, c: &Cand) -> TestResult<bool> {
     let mut tx = p.begin().await?;
-    let ok = commit_for_restore(&mut *tx, id, tok, c, disk).await?;
+    let ok = commit_for_restore(&mut *tx, id, tok, c, ArtId::new()).await?;
     tx.commit().await?;
     Ok(ok)
 }
 
-async fn claim_restore(pool: &Pool, id: SandboxId) -> Uuid {
-    let tok = Uuid::now_v7();
-    crate::restore_lease::claim_user_restore(pool, id, 300, tok, 60, None)
-        .await
-        .unwrap()
-        .unwrap();
+async fn claim_restore(p: &Pool, id: SandboxId) -> Uuid {
+    let (tok, res) = (Uuid::now_v7(), crate::restore_lease::claim_user_restore);
+    res(p, id, 300, tok, 60, None).await.unwrap().unwrap();
     tok
 }
 
@@ -84,18 +72,15 @@ async fn lease_state(pool: &Pool, id: SandboxId) -> Result<LeaseRow, sqlx::Error
     sqlx::query_as(q).bind(id).fetch_one(pool).await
 }
 
-fn group_for<'a>(gs: &'a [MemoryDropCoverageGroup], meta: &Value) -> &'a MemoryDropCoverageGroup {
+fn group_for<'a>(gs: &'a [Group], m: &Value) -> &'a Group {
     gs.iter()
-        .find(|g| g.execution_metadata.as_ref() == Some(meta))
+        .find(|g| g.execution_metadata.as_ref() == Some(m))
         .unwrap()
 }
 
-fn flags(g: &MemoryDropCoverageGroup) -> (bool, bool, bool) {
-    (
-        g.unplaced_on_gone_node,
-        g.needs_droppable_pin,
-        g.droppable_pin,
-    )
+fn flags(g: &Group) -> (bool, bool, bool) {
+    let gone = g.unplaced_on_gone_node;
+    (gone, g.needs_droppable_pin, g.droppable_pin)
 }
 
 #[tokio::test]
@@ -123,19 +108,18 @@ async fn restore_drop_lifecycle_lease_guards_and_unplaced_park() -> TestResult {
     assert!(renew_for_restore(p, id, tok, Duration::from_secs(600)).await?);
     assert!(lease_state(p, id).await?.3.unwrap() > before);
 
-    let disk = LocalArtifactId::new();
     exec! { p, "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", id };
     assert!(!renew_for_restore(p, id, tok, Duration::from_secs(60)).await?);
-    assert!(!commit_tx(p, id, tok, &cand, disk).await? && !dropped(p, id).await?);
+    assert!(!commit_tx(p, id, tok, &cand).await? && !dropped(p, id).await?);
     let (lc, kind, _, _) = lease_state(p, id).await?;
     assert_eq!((lc.as_str(), kind.as_deref()), ("restoring", Some("full")));
 
     exec! { p, "UPDATE sandboxes SET restore_lease_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $1", id };
-    assert!(!commit_tx(p, id, other, &cand, disk).await?);
-    assert!(commit_tx(p, id, tok, &cand, disk).await? && dropped(p, id).await?);
-    assert_eq!(full_pinned_artifact_id(p, id).await?, None);
-    let already_dropped = Some(RestoreDropRefusal::AlreadyDropped);
-    assert_eq!(refusal_for_restore(p, id, tok).await?, already_dropped);
+    assert!(!commit_tx(p, id, other, &cand).await?);
+    assert!(commit_tx(p, id, tok, &cand).await? && full_pinned_artifact_id(p, id).await?.is_none());
+    assert!(dropped(p, id).await?);
+    let dropped_err = Some(RestoreDropRefusal::AlreadyDropped);
+    assert_eq!(refusal_for_restore(p, id, tok).await?, dropped_err);
     let (lc, kind, ltok, _) = lease_state(p, id).await?;
     assert_eq!((lc.as_str(), kind.as_deref()), ("suspended", Some("disk")));
     assert_eq!(ltok, None);
@@ -164,50 +148,38 @@ async fn coverage_groups_classify_placement_encryption_lifecycle_and_dropped_row
     let enc_e1 = insert_with_meta(p, &e1).await?;
     insert_node(p, enc_e1.target_node_id, "worker-live-e1").await?;
     exec! { p, "UPDATE sandboxes SET volume_encryption = TRUE WHERE id = ANY($1)", vec![enc_e0.sandbox_id.as_uuid(), enc_e1.sandbox_id.as_uuid()] };
-
     let drop_row = insert_with_meta(p, &e0).await?;
-    let sum = |gs: Vec<MemoryDropCoverageGroup>| gs.iter().map(|g| g.sandboxes).sum::<u64>();
+    let sum = |gs: Vec<Group>| gs.iter().map(|g| g.sandboxes).sum::<u64>();
     let (before, dtok) = (sum(coverage_groups(p, def).await?), Uuid::now_v7());
     let dcand = seal_row(p, drop_row.sandbox_id, dtok, TTL).await?.unwrap();
-    assert!(commit(p, drop_row.sandbox_id, dtok, &dcand, LocalArtifactId::new()).await?);
+    assert!(commit(p, drop_row.sandbox_id, dtok, &dcand, ArtId::new()).await?);
     assert_eq!(sum(coverage_groups(p, def).await?) + 1, before);
-
     let (stopped_up, stopped_e0) = (Fixture::insert(p).await?, Fixture::insert(p).await?);
-    let (up_disk, stop_node) = (LocalArtifactId::new(), NodeId::new());
+    let (up_disk, stop_node) = (ArtId::new(), NodeId::new());
     insert_node(p, stop_node, "worker-stop-obs").await?;
     for sbx in [stopped_up.sandbox_id, stopped_e0.sandbox_id] {
         exec! { p, "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, execution_metadata) VALUES ($1, $2, 'stopped', $3)", sbx, stop_node, &e0 };
     }
     exec! { p, "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind, artifact_origin, execution_metadata, org_id) VALUES ($1, $2, 'disk', 'ready', NOW(), $3, 'disk', 'stop', $4, $5::UUID)", Uuid::now_v7(), stopped_up.sandbox_id, up_disk, &e1, SEED_ORG_ID };
-    let (d, s) = (Some("disk"), Some("stop"));
-    set_pin(p, stopped_up.sandbox_id, "stopped", Some(up_disk), d, s).await?;
-    set_pin(p, stopped_e0.sandbox_id, "stopped", None, None, None).await?;
-
-    let sh = insert_with_meta(p, &e0).await?;
-    set_pin(p, sh.sandbox_id, "suspended", None, None, None).await?;
+    let stop_pin = Some((up_disk, "disk", "stop"));
+    set_pin(p, stopped_up.sandbox_id, "stopped", stop_pin).await?;
+    set_pin(p, stopped_e0.sandbox_id, "stopped", None).await?;
+    let (sh, bad_art) = (insert_with_meta(p, &e0).await?, ArtId::new());
+    set_pin(p, sh.sandbox_id, "suspended", None).await?;
     exec! { p, "UPDATE sandboxes SET placement_changed_at = NULL WHERE id = $1", sh.sandbox_id };
-    let bad_e1 = insert_snapshot_in(
-        p,
-        sh.sandbox_id,
-        LocalArtifactId::new(),
-        "1 second",
-        "failed",
-    )
-    .await?;
+    let bad_e1 = insert_snapshot_in(p, sh.sandbox_id, bad_art, "1 second", "failed").await?;
     exec! { p, "UPDATE snapshots SET execution_metadata = $2 WHERE id = $1", bad_e1, &e1 };
-    let (f_ok, f_bad) = (
-        insert_with_meta(p, &e0).await?,
-        insert_with_meta(p, &e0).await?,
-    );
+    let f_ok = insert_with_meta(p, &e0).await?;
+    let f_bad = insert_with_meta(p, &e0).await?;
     set_full_pin(p, f_ok.sandbox_id, "failed", f_ok.artifact_id).await?;
-    set_full_pin(p, f_bad.sandbox_id, "failed", LocalArtifactId::new()).await?;
+    set_full_pin(p, f_bad.sandbox_id, "failed", ArtId::new()).await?;
 
     let gs = coverage_groups(p, def).await?;
-    let count_for = |m: &Value| {
+    let count_for = |m: &Value| -> u64 {
         gs.iter()
             .filter(|g| g.execution_metadata.as_ref() == Some(m))
             .map(|g| g.sandboxes)
-            .sum::<u64>()
+            .sum()
     };
     assert_eq!((count_for(&e0), count_for(&e1)), (7, 2));
     for (gone, enc, needs, drop_pin, n) in [
@@ -218,15 +190,11 @@ async fn coverage_groups_classify_placement_encryption_lifecycle_and_dropped_row
         (true, true, true, true, 1),
     ] {
         assert!(gs.iter().any(|g| {
-            let (ug, ge, nd, sb) = (
-                g.unplaced_on_gone_node,
-                g.encrypted,
-                g.needs_droppable_pin,
-                g.sandboxes,
-            );
+            let (gn, nd) = (g.unplaced_on_gone_node, g.needs_droppable_pin);
+            let k = (gn, g.encrypted, nd, g.sandboxes);
             g.execution_metadata.as_ref() == Some(&e0)
                 && g.kubernetes
-                && (ug, ge, nd, sb) == (gone, enc, needs, n)
+                && k == (gone, enc, needs, n)
                 && (!needs || g.droppable_pin == drop_pin)
         }));
     }
@@ -243,51 +211,44 @@ async fn coverage_and_restore_drop_enforce_lease_clocks_uri_policies_and_pin_inv
     let active = insert_with_meta(p, &act_m).await?;
     claim_restore(p, active.sandbox_id).await;
 
-    let (ow, ow_art) = (insert_with_meta(p, &pre_m).await?, LocalArtifactId::new());
-    let ow_tok = claim_restore(p, ow.sandbox_id).await;
-    let ow_snap = insert_snapshot_in(p, ow.sandbox_id, ow_art, "-5 seconds", "ready").await?;
+    let (ow, ow_art) = (insert_with_meta(p, &pre_m).await?, ArtId::new());
+    let (ow_id, ow_tok) = (ow.sandbox_id, claim_restore(p, ow.sandbox_id).await);
+    let ow_snap = insert_snapshot_in(p, ow_id, ow_art, "-5 seconds", "ready").await?;
     exec! { p, "UPDATE snapshots SET execution_metadata = $2 WHERE id = $1", ow_snap, &post_m };
-    set_full_pin(p, ow.sandbox_id, "restoring", ow_art).await?;
-    assert_eq!(candidate_for_restore(p, ow.sandbox_id, ow_tok).await?, None);
-    let no_copy = RestoreDropRefusal::Refused(MemoryDropRefusal::NoDurableCopy);
-    assert_eq!(
-        refusal_for_restore(p, ow.sandbox_id, ow_tok).await?,
-        Some(no_copy)
-    );
+    set_full_pin(p, ow_id, "restoring", ow_art).await?;
+    assert_eq!(candidate_for_restore(p, ow_id, ow_tok).await?, None);
+    let no_copy = Some(RestoreDropRefusal::Refused(
+        MemoryDropRefusal::NoDurableCopy,
+    ));
+    assert_eq!(refusal_for_restore(p, ow_id, ow_tok).await?, no_copy);
     let synth = MemoryDropCandidate {
         org_id: OrgId::from_uuid(SEED_ORG_ID),
         pinned_artifact_id: ow_art,
         full_snapshot_id: ow_snap,
         storage_connection_string: storage_uri(ow.sandbox_id, ow_snap),
     };
-    assert!(!commit_tx(p, ow.sandbox_id, ow_tok, &synth, LocalArtifactId::new()).await?);
+    assert!(!commit_tx(p, ow.sandbox_id, ow_tok, &synth).await?);
     exec! { p, "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", ow.sandbox_id };
 
     let uri_m = json!({"e": 4});
     let uf = insert_with_meta(p, &uri_m).await?;
     let (sid, snap_id) = (uf.sandbox_id, uf.snapshot_id);
     let pfx = format!("s3://test-bucket/suspend_snapshots/00/{sid}/{snap_id}");
+    use MemoryDropEndpointPolicy as Pol;
     let policies = [
-        MemoryDropEndpointPolicy::DefaultEndpoints,
-        MemoryDropEndpointPolicy::AllowHttpsOverrides,
-        MemoryDropEndpointPolicy::AllowPlaintextEndpoints,
+        Pol::DefaultEndpoints,
+        Pol::AllowHttpsOverrides,
+        Pol::AllowPlaintextEndpoints,
     ];
-    let cases = [
-        (
-            "s3://test-bucket/legacy-prefix?region=us-east-1".to_owned(),
-            [false; 3],
-        ),
+    let u_leg = "s3://test-bucket/legacy-prefix?region=us-east-1".to_owned();
+    let u_https = format!("{pfx}?region=us-east-1&endpoint=https://s3.example.test");
+    let u_http = format!("{pfx}?region=us-east-1&endpoint=http://s3.example.test:7070");
+    for (uri, wants) in [
+        (u_leg, [false; 3]),
         (format!("{pfx}?path_style=trueregion=us-east-1"), [false; 3]),
-        (
-            format!("{pfx}?region=us-east-1&endpoint=https://s3.example.test"),
-            [false, true, true],
-        ),
-        (
-            format!("{pfx}?region=us-east-1&endpoint=http://s3.example.test:7070"),
-            [false, false, true],
-        ),
-    ];
-    for (uri, wants) in cases {
+        (u_https, [false, true, true]),
+        (u_http, [false, false, true]),
+    ] {
         exec! { p, "UPDATE snapshot_storage_locations SET storage_connection_string = $2 WHERE snapshot_id = $1", snap_id, &uri };
         for (pol, want) in policies.into_iter().zip(wants) {
             let gs = coverage_groups(p, pol).await?;
@@ -299,7 +260,7 @@ async fn coverage_and_restore_drop_enforce_lease_clocks_uri_policies_and_pin_inv
     exec! { p, "UPDATE snapshots SET execution_metadata = NULL, runtime = 'firecracker', runtime_version = '1.7.0', state_format_name = 'firecracker-snapshot', state_format_version = '1' WHERE id = $1", pre_meta.snapshot_id };
     let (unrec, live_node) = (Fixture::insert(p).await?, NodeId::new());
     insert_node(p, live_node, "worker-exec-less-obs").await?;
-    set_pin(p, unrec.sandbox_id, "started", None, None, None).await?;
+    set_pin(p, unrec.sandbox_id, "started", None).await?;
     exec! { p, "UPDATE sandboxes SET placement = 'placed', target_node_id = $2 WHERE id = $1", unrec.sandbox_id, live_node };
     exec! { p, "DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1", unrec.snapshot_id };
     exec! { p, "DELETE FROM snapshots WHERE sandbox_id = $1", unrec.sandbox_id };
@@ -341,20 +302,12 @@ async fn coverage_and_restore_drop_enforce_lease_clocks_uri_policies_and_pin_inv
         .iter()
         .find(|g| g.recorded && g.execution_metadata.is_none())
         .unwrap();
+    let unrec_n = gs.iter().find(|g| !g.recorded).unwrap().sandboxes;
     assert_eq!(v1.runtime_version.as_deref(), Some("1.7.0"));
-    assert_eq!(
-        (
-            flags(v1),
-            gs.iter().find(|g| !g.recorded).unwrap().sandboxes
-        ),
-        ((true, true, false), 1)
-    );
+    assert_eq!((flags(v1), unrec_n), ((true, true, false), 1));
     let sg = group_for(&gs, &stop_m);
-    assert!(
-        !sg.needs_droppable_pin
-            && !sg.unplaced_on_gone_node
-            && group_for(&gs, &lease_m).unplaced_on_gone_node
-    );
+    assert!(!sg.needs_droppable_pin && !sg.unplaced_on_gone_node);
+    assert!(group_for(&gs, &lease_m).unplaced_on_gone_node);
     Ok(())
 }
 
@@ -371,23 +324,23 @@ async fn renew_and_lock_candidate_refuse_lease_expired_under_row_lock() -> TestR
         exec! { &db.pool, "UPDATE sandboxes SET lifecycle = 'restoring', restore_lease_token = $2, restore_lease_expires_at = clock_timestamp() + INTERVAL '400 milliseconds' WHERE id = $1", f.sandbox_id, tok };
         let mut lock_tx = db.pool.begin().await?;
         exec! { &mut *lock_tx, "SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE", f.sandbox_id };
-        let (pool, sandbox_id) = (db.pool.clone(), f.sandbox_id);
+        let (pool, sbx) = (db.pool.clone(), f.sandbox_id);
         let waiter = tokio::spawn(async move {
             if check_cand {
                 let mut tx = pool.begin().await?;
-                let ok = lock_candidate_for_restore(&mut *tx, sandbox_id, tok)
+                let ok = lock_candidate_for_restore(&mut *tx, sbx, tok)
                     .await?
                     .is_some();
                 tx.commit().await?;
                 TestResult::Ok(ok)
             } else {
-                TestResult::Ok(renew_for_restore(&pool, sandbox_id, tok, TTL).await?)
+                TestResult::Ok(renew_for_restore(&pool, sbx, tok, TTL).await?)
             }
         });
         let (deadline, mut saw_pre) = (tokio::time::Instant::now() + Duration::from_secs(5), false);
         loop {
             let (w, exp): (bool, bool) = sqlx::query_as(poll_q)
-                .bind(f.sandbox_id)
+                .bind(sbx)
                 .fetch_one(&mut *lock_tx)
                 .await?;
             saw_pre |= w && !exp;

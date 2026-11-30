@@ -16,8 +16,8 @@ use sqlx::PgPool;
 use super::{
     canonical_route_key, delete_if_orphan, expire_abandoned_staged_locations,
     has_staged_unowned_location, lock_snapshot_stage, lock_storage_route, orphan_pending,
-    orphan_staged_unowned_location, orphan_unowned_location, page, refresh_staged_unowned_location,
-    stage_unowned_location,
+    orphan_staged_or_unowned_location, orphan_staged_unowned_location, orphan_unowned_location,
+    page, refresh_staged_unowned_location, stage_unowned_location,
 };
 use crate::{InsertOutcome, InsertSnapshotError as InsertErr};
 
@@ -226,20 +226,15 @@ async fn staging_archives_displaced_uri_scopes_expiry_to_bucket_and_blocks_inser
     let (p, org_id) = (&db.pool, OrgId::from_uuid(SEED_ORG_ID));
     let (sbx, restaged) = (insert_sandbox(p).await?, SnapshotId::new());
     let b = format!("s3://test-bucket/{sbx}/{restaged}");
-    let ea = "https://s3-old.example.test?m=a";
-    let eb = "https://s3-new.example.test?m=b";
-    let uri_a = parse_uri(format!(
-        "{b}?region=us-east-1&endpoint={ea}&path_style=false"
-    ))?;
-    let uri_a2 = parse_uri(format!(
-        "{b}?path_style=false&endpoint={ea}&region=us-east-1"
-    ))?;
-    let uri_b1 = parse_uri(format!(
-        "{b}?region=us-east-1&endpoint={eb}&path_style=false"
-    ))?;
-    let uri_b = parse_uri(format!(
-        "{b}?path_style=false&endpoint={eb}&region=us-east-1"
-    ))?;
+    let (ea, eb) = (
+        "https://s3-old.example.test?m=a",
+        "https://s3-new.example.test?m=b",
+    );
+    let mk = |q: String| parse_uri(format!("{b}?{q}"));
+    let uri_a = mk(format!("region=us-east-1&endpoint={ea}&path_style=false"))?;
+    let uri_a2 = mk(format!("path_style=false&endpoint={ea}&region=us-east-1"))?;
+    let uri_b1 = mk(format!("region=us-east-1&endpoint={eb}&path_style=false"))?;
+    let uri_b = mk(format!("path_style=false&endpoint={eb}&region=us-east-1"))?;
     assert!(stage(p, restaged, &uri_a).await?.is_some());
     assert!(stage(p, restaged, &uri_b1).await?.is_some());
     assert!(stage(p, restaged, &uri_a2).await?.is_none());
@@ -258,8 +253,14 @@ async fn staging_archives_displaced_uri_scopes_expiry_to_bucket_and_blocks_inser
     assert_ne!(canonical_route_key(&uri_b), canonical_route_key(&uri_b_ps));
     assert!(stage(p, custom, &c_old).await?.is_some());
     let stale_c = stage(p, custom, &c_uri).await?.unwrap();
-    assert!(stage(p, custom, &c_ps).await?.is_some());
+    let mid_c = stage(p, custom, &c_ps).await?.unwrap();
     assert!(!orphan_unowned_location(p, custom, &c_old, org_id).await?);
+    assert!(!orphan_unowned_location(p, custom, &c_uri, org_id).await?);
+    assert!(!orphan_staged_or_unowned_location(p, custom, &c_uri, org_id, stale_c).await?);
+    assert!(!orphan_staged_unowned_location(p, custom, stale_c).await?);
+    assert!(orphan_staged_or_unowned_location(p, custom, &c_uri, org_id, mid_c).await?);
+    assert!(delete_if_orphan(p, custom.as_uuid()).await?);
+    assert!(stage(p, custom, &c_ps).await?.is_some());
     assert!(orphan_unowned_location(p, custom, &c_pri, org_id).await?);
     assert!(orphan_pending(p, &c_pri_ps).await? && has_staged_unowned_location(p, custom).await?);
     assert!(!orphan_pending(p, &c_uri).await? && !orphan_pending(p, &c_ps).await?);
@@ -275,10 +276,17 @@ async fn staging_archives_displaced_uri_scopes_expiry_to_bucket_and_blocks_inser
         "s3://org-custom-bucket/{sbx}/{unstaged}?region=us-east-1"
     ))?;
     let free_s = disk_snap(unstaged, sbx, free_u.clone());
+    let mut rr_tx = p.begin().await?;
+    sqlx::query(sql!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        .execute(&mut *rr_tx)
+        .await?;
+    let rr_res = crate::insert(&mut *rr_tx, &free_s).await;
+    assert!(matches!(rr_res, Err(InsertErr::Database(_))));
+    rr_tx.rollback().await?;
     assert_eq!(insert_tx(p, &free_s).await?, InsertOutcome::Created);
     assert_eq!(
         attached_uri(p, unstaged).await?,
-        Some(free_u.as_wire().to_owned())
+        Some(free_u.as_wire().into())
     );
 
     let age_q = sql!(
@@ -288,16 +296,14 @@ async fn staging_archives_displaced_uri_scopes_expiry_to_bucket_and_blocks_inser
         .bind(vec![restaged.as_uuid(), custom.as_uuid()])
         .execute(p)
         .await?;
-    let exp_n =
-        expire_abandoned_staged_locations(p, Duration::from_secs(3600), "test-bucket").await?;
-    assert_eq!(exp_n, 1);
+    assert_eq!(
+        expire_abandoned_staged_locations(p, Duration::from_secs(3600), "test-bucket").await?,
+        1
+    );
     assert!(!orphan_pending(p, &c_uri).await? && orphan_pending(p, &uri_b).await?);
     let stage_c = stage(p, custom, &c_ps).await?.unwrap();
-    let stale_e = insert_tx(
-        p,
-        &disk_snap(custom, sbx, c_uri.clone()).with_staged_location(stale_c),
-    )
-    .await;
+    let stale_s = disk_snap(custom, sbx, c_uri.clone()).with_staged_location(stale_c);
+    let stale_e = insert_tx(p, &stale_s).await;
     assert!(matches!(stale_e, Err(InsertErr::LocationOrphaned { snapshot_id: s }) if s == custom));
 
     let mut adopt_tx = p.begin().await?;
@@ -310,24 +316,26 @@ async fn staging_archives_displaced_uri_scopes_expiry_to_bucket_and_blocks_inser
         Some(custom.as_uuid())
     );
     assert!(!has_staged_unowned_location(p, custom).await?);
-    assert_eq!(
-        attached_uri(p, custom).await?,
-        Some(c_uri.as_wire().to_owned())
-    );
+    assert_eq!(attached_uri(p, custom).await?, Some(c_uri.as_wire().into()));
 
     let rejected = disk_snap(restaged, sbx, uri_b.clone()).with_staged_location(stage_rb);
     for swept in [false, true] {
         if swept {
-            assert!(delete_if_orphan(p, restaged.as_uuid()).await?);
-            assert!(!orphan_pending(p, &uri_b).await?);
+            assert!(
+                delete_if_orphan(p, restaged.as_uuid()).await?
+                    && !orphan_pending(p, &uri_b).await?
+            );
         }
         let e = insert_tx(p, &rejected).await;
         assert!(matches!(e, Err(InsertErr::LocationOrphaned { snapshot_id: s }) if s == restaged));
         assert!(unattached(p, restaged).await?);
     }
     let stage_rb2 = stage(p, restaged, &uri_b).await?.unwrap();
-    let stale_ref = refresh_staged_unowned_location(p, restaged, stage_rb).await?;
-    assert!(stale_ref.is_none());
+    assert!(
+        refresh_staged_unowned_location(p, restaged, stage_rb)
+            .await?
+            .is_none()
+    );
     let stage_rb2 = refresh_staged_unowned_location(p, restaged, stage_rb2)
         .await?
         .unwrap();
@@ -362,16 +370,17 @@ async fn route_lock_serializes_stage_adoption_and_failed_copy_cleanup() -> TestR
     let (staged_1, stale_1) = (SnapshotId::new(), SnapshotId::new());
     let uri_1 = parse_uri(uri_of(sbx, staged_1))?;
     let mut tx_stage = p.begin().await?;
-    assert!(stage(&mut *tx_stage, staged_1, &uri_1).await?.is_some());
+    let tok_1a = stage(&mut *tx_stage, staged_1, &uri_1).await?.unwrap();
     let (pool, u1) = (p.clone(), uri_1.clone());
     let cleanup =
         tokio::spawn(async move { orphan_unowned_location(&pool, stale_1, &u1, org_id).await });
     wait_for_blocked_lock(&mut tx_stage).await?;
     tx_stage.commit().await?;
     assert!(!cleanup.await?? && has_staged_unowned_location(p, staged_1).await?);
-    assert!(
-        !orphan_pending(p, &uri_1).await? && orphan_staged_unowned_location(p, staged_1).await?
-    );
+    let tok_1b = stage(p, staged_1, &uri_1).await?.unwrap();
+    assert!(!orphan_staged_unowned_location(p, staged_1, tok_1a).await?);
+    assert!(!orphan_pending(p, &uri_1).await?);
+    assert!(orphan_staged_unowned_location(p, staged_1, tok_1b).await?);
 
     let orphan_2 = SnapshotId::new();
     let uri_2 = parse_uri(uri_of(sbx, orphan_2))?;
@@ -417,15 +426,15 @@ async fn route_lock_serializes_stage_adoption_and_failed_copy_cleanup() -> TestR
     lock_snapshot_stage(&mut *tx_b, other_b).await?;
     lock_storage_route(&mut *tx_b, &uri_4).await?;
     assert!(!orphan_pending(&mut *tx_b, &uri_4).await?);
-    let pool = p.clone();
-    let exp = tokio::spawn(async move {
-        expire_abandoned_staged_locations(&pool, Duration::from_secs(3600), "test-bucket").await
-    });
+    let (pool, h1) = (p.clone(), Duration::from_secs(3600));
+    let exp =
+        tokio::spawn(
+            async move { expire_abandoned_staged_locations(&pool, h1, "test-bucket").await },
+        );
     wait_for_blocked_lock(&mut tx_b).await?;
     let b_res = crate::insert(&mut *tx_b, &disk_snap(other_b, sbx, uri_4.clone())).await;
-    assert!(
-        matches!(b_res, Err(InsertErr::StorageLocationConflict { snapshot_id: s }) if s == other_b)
-    );
+    let is_loc_err = |r: Result<InsertOutcome, InsertErr>, id| matches!(r, Err(InsertErr::StorageLocationConflict { snapshot_id }) if snapshot_id == id);
+    assert!(is_loc_err(b_res.map(|(_, o)| o), other_b));
     tx_b.commit().await?;
     assert_eq!(exp.await??, 1);
     assert!(orphan_pending(p, &uri_4).await? && unattached(p, other_b).await?);
@@ -441,10 +450,7 @@ async fn route_lock_serializes_stage_adoption_and_failed_copy_cleanup() -> TestR
     let ins_y = tokio::spawn(async move { insert_tx(&pool, &disk_snap(id5, sbx, uri_y)).await });
     wait_for_blocked_lock(&mut tx_s).await?;
     tx_s.commit().await?;
-    let y_res = ins_y.await?;
-    assert!(
-        matches!(y_res, Err(InsertErr::StorageLocationConflict { snapshot_id: s }) if s == id5)
-    );
+    assert!(is_loc_err(ins_y.await?, id5));
     assert!(has_staged_unowned_location(p, id5).await? && unattached(p, id5).await?);
     Ok(())
 }

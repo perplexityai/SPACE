@@ -1284,7 +1284,8 @@ pub enum InsertOutcome {
 /// caller owns the transaction so the two-table mutation cannot be committed
 /// partially.
 ///
-/// The caller must pass its open transaction.
+/// The caller must pass its open `READ COMMITTED` transaction; other isolation
+/// levels are rejected so lock-then-read route guards see committed stages/orphans.
 pub async fn insert<C>(
     tx: &mut C,
     snapshot: &NewSnapshot,
@@ -1303,8 +1304,9 @@ where
         .as_ref()
         .map(SnapshotContentHash::as_stored);
 
-    // Serialize per-snapshot staging/registration before taking route locks or writing rows.
+    // Enforce READ COMMITTED and serialize per-snapshot staging/registration before writing rows.
     let snapshot_id = snapshot.id;
+    orphan_locations::require_read_committed(&mut *tx).await?;
     orphan_locations::lock_snapshot_stage(&mut *tx, snapshot_id).await?;
 
     // Keep the conflict target implicit: snapshots has both a primary key on

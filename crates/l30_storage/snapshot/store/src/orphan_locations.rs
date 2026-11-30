@@ -141,6 +141,15 @@ async fn lock_advisory(tx: &mut impl TxHandle, key: &str, seed: i64) -> Result<(
     Ok(())
 }
 
+pub(crate) async fn require_read_committed(tx: &mut impl TxHandle) -> Result<(), DbError> {
+    let q = sql!("SELECT current_setting('transaction_isolation')");
+    let iso: String = sqlx::query_scalar(q).fetch_one(tx.cx()).await?;
+    if iso != "read committed" {
+        return Err(sqlx::Error::Protocol(format!("expected read committed, got {iso}")).into());
+    }
+    Ok(())
+}
+
 /// Serialize per-snapshot staging, registration, and stage retirement across routes.
 pub(crate) async fn lock_snapshot_stage(
     tx: &mut impl TxHandle,
@@ -196,15 +205,16 @@ static ORPHAN_UNOWNED_SQL: LazyLock<String> = LazyLock::new(|| {
     let s3 = same_route_sql("existing.storage_connection_string", "$2", 4);
     sql!(format!(
         "WITH retired_stage AS (
-             UPDATE snapshot_storage_locations ssl SET orphaned_at = NOW()
-              WHERE ssl.id = $1 AND ssl.snapshot_id IS NULL AND ssl.orphaned_at IS NULL AND {s1}
+             UPDATE snapshot_storage_locations ssl SET orphaned_at = clock_timestamp()
+              WHERE $8::TIMESTAMPTZ IS NOT NULL AND ssl.id = $1 AND ssl.created_at = $8
+                AND ssl.snapshot_id IS NULL AND ssl.orphaned_at IS NULL AND {s1}
                 AND NOT EXISTS (SELECT 1 FROM snapshots WHERE id = $1)
                 AND NOT EXISTS (SELECT 1 FROM snapshot_storage_locations other
                                  WHERE other.id <> $1 AND other.orphaned_at IS NULL AND {s2})
              RETURNING ssl.id
          ), inserted_orphan AS (
              INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id, orphaned_at)
-             SELECT NULL, $2, $3, NOW()
+             SELECT NULL, $2, $3, clock_timestamp()
               WHERE NOT EXISTS (SELECT 1 FROM snapshots WHERE id = $1)
                 AND NOT EXISTS (SELECT 1 FROM retired_stage)
                 AND NOT EXISTS (SELECT 1 FROM snapshot_storage_locations existing WHERE {s3})
@@ -245,7 +255,7 @@ static EXPIRE_SELECT_SQL: LazyLock<String> = LazyLock::new(|| {
 
 static EXPIRE_UPDATE_SQL: LazyLock<String> = LazyLock::new(|| {
     sql!(format!(
-        "UPDATE snapshot_storage_locations ssl SET orphaned_at = NOW()
+        "UPDATE snapshot_storage_locations ssl SET orphaned_at = clock_timestamp()
            FROM unnest($3::UUID[], $4::TEXT[]) AS locked(id, wire)
           WHERE ssl.id = locked.id AND ssl.storage_connection_string = locked.wire AND {EXPIRE_ELIGIBLE_SQL}"
     ))
@@ -359,15 +369,12 @@ async fn stage_unowned_in_tx(
 /// Stage an unowned destination `storage_uri` at `id = snapshot_id` before
 /// copying bytes into it, returning its [`StagedLocation`] token (`None` when blocked).
 pub async fn stage_unowned_location<'c>(
-    executor: impl OrphanLocationExecutor<'c>,
-    snapshot_id: SnapshotId,
-    storage_uri: &ExactStorageUri,
+    ex: impl OrphanLocationExecutor<'c>,
+    id: SnapshotId,
+    uri: &ExactStorageUri,
     org_id: OrgId,
 ) -> Result<Option<StagedLocation>, DbError> {
-    Ok(executor
-        .run(tx_sealed::Op::Stage(snapshot_id, storage_uri, org_id))
-        .await?
-        .1)
+    Ok(ex.run(tx_sealed::Op::Stage(id, uri, org_id)).await?.1)
 }
 
 /// Whether an unowned staged location (`id = snapshot_id`) currently exists.
@@ -408,13 +415,15 @@ pub async fn refresh_staged_unowned_location(
 async fn orphan_staged_in_tx(
     tx: &mut impl TxHandle,
     snapshot_id: SnapshotId,
+    stage: StagedLocation,
 ) -> Result<bool, DbError> {
     lock_snapshot_stage(tx, snapshot_id).await?;
     let q_wire = sql!(
-        "SELECT storage_connection_string FROM snapshot_storage_locations WHERE id = $1 AND snapshot_id IS NULL AND orphaned_at IS NULL"
+        "SELECT storage_connection_string FROM snapshot_storage_locations WHERE id = $1 AND created_at = $2 AND snapshot_id IS NULL AND orphaned_at IS NULL"
     );
     let Some(wire): Option<String> = sqlx::query_scalar(q_wire)
         .bind(snapshot_id.as_uuid())
+        .bind(stage.0)
         .fetch_optional(tx.cx())
         .await?
     else {
@@ -422,30 +431,29 @@ async fn orphan_staged_in_tx(
     };
     lock_advisory(tx, &canonical_route_key_wire(&wire), ROUTE_LOCK_SEED).await?;
     let upd = sql!(
-        "UPDATE snapshot_storage_locations SET orphaned_at = NOW()
-          WHERE id = $1 AND storage_connection_string = $2 AND snapshot_id IS NULL AND orphaned_at IS NULL
+        "UPDATE snapshot_storage_locations SET orphaned_at = clock_timestamp()
+          WHERE id = $1 AND storage_connection_string = $2 AND created_at = $3
+            AND snapshot_id IS NULL AND orphaned_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM snapshots WHERE id = $1)"
     );
     Ok(sqlx::query(upd)
         .bind(snapshot_id.as_uuid())
         .bind(wire)
+        .bind(stage.0)
         .execute(tx.cx())
         .await?
         .rows_affected()
         == 1)
 }
 
-/// Transition an already-staged unowned location to an orphan under snapshot and
-/// route locks when no `snapshots` row owns `snapshot_id`.
+/// Transition `stage` to an orphan under snapshot and route locks when its
+/// token is still active and no `snapshots` row owns `snapshot_id`.
 pub async fn orphan_staged_unowned_location<'c>(
-    executor: impl OrphanLocationExecutor<'c>,
-    snapshot_id: SnapshotId,
+    ex: impl OrphanLocationExecutor<'c>,
+    id: SnapshotId,
+    stage: StagedLocation,
 ) -> Result<bool, DbError> {
-    Ok(executor
-        .run(tx_sealed::Op::OrphanStaged(snapshot_id))
-        .await?
-        .0
-        != 0)
+    Ok(ex.run(tx_sealed::Op::OrphanStaged(id, stage)).await?.0 != 0)
 }
 
 async fn expire_abandoned_in_tx(
@@ -482,15 +490,15 @@ async fn expire_abandoned_in_tx(
         .rows_affected())
 }
 
-/// Stamp `orphaned_at = NOW()` on aged unowned per-attempt staged locations in
-/// `scoped_bucket` with no custom encrypted credentials, taking each route lock
-/// before stamping so expiry serializes with snapshot attachment.
+/// Stamp `orphaned_at = clock_timestamp()` on aged unowned per-attempt staged
+/// locations in `scoped_bucket` with no custom encrypted credentials, taking
+/// each route lock before stamping so expiry serializes with snapshot attachment.
 pub async fn expire_abandoned_staged_locations<'c>(
-    executor: impl OrphanLocationExecutor<'c>,
+    ex: impl OrphanLocationExecutor<'c>,
     max_age: Duration,
     scoped_bucket: &str,
 ) -> Result<u64, DbError> {
-    Ok(executor
+    Ok(ex
         .run(tx_sealed::Op::Expire(max_age, scoped_bucket))
         .await?
         .0)
@@ -501,6 +509,7 @@ async fn orphan_unowned_in_tx(
     snapshot_id: SnapshotId,
     storage_uri: &ExactStorageUri,
     org_id: OrgId,
+    stage: Option<StagedLocation>,
 ) -> Result<bool, DbError> {
     lock_snapshot_stage(tx, snapshot_id).await?;
     lock_storage_route(tx, storage_uri).await?;
@@ -514,6 +523,7 @@ async fn orphan_unowned_in_tx(
         .bind(region)
         .bind(endpoint)
         .bind(path_style)
+        .bind(stage.map(|s| s.0))
         .fetch_one(tx.cx())
         .await?)
 }
@@ -524,13 +534,14 @@ async fn dispatch_op(
 ) -> Result<(u64, Option<StagedLocation>), DbError> {
     match op {
         tx_sealed::Op::Stage(id, u, o) => Ok((0, stage_unowned_in_tx(tx, id, u, o).await?)),
-        tx_sealed::Op::OrphanStaged(id) => {
-            Ok((u64::from(orphan_staged_in_tx(tx, id).await?), None))
+        tx_sealed::Op::OrphanStaged(id, s) => {
+            Ok((u64::from(orphan_staged_in_tx(tx, id, s).await?), None))
         }
         tx_sealed::Op::Expire(age, b) => Ok((expire_abandoned_in_tx(tx, age, b).await?, None)),
-        tx_sealed::Op::OrphanUnowned(id, u, o) => {
-            Ok((u64::from(orphan_unowned_in_tx(tx, id, u, o).await?), None))
-        }
+        tx_sealed::Op::Orphan(id, u, o, s) => Ok((
+            u64::from(orphan_unowned_in_tx(tx, id, u, o, s).await?),
+            None,
+        )),
     }
 }
 
@@ -547,9 +558,14 @@ mod tx_sealed {
 
     pub enum Op<'a> {
         Stage(SnapshotId, &'a ExactStorageUri, OrgId),
-        OrphanStaged(SnapshotId),
+        OrphanStaged(SnapshotId, StagedLocation),
         Expire(Duration, &'a str),
-        OrphanUnowned(SnapshotId, &'a ExactStorageUri, OrgId),
+        Orphan(
+            SnapshotId,
+            &'a ExactStorageUri,
+            OrgId,
+            Option<StagedLocation>,
+        ),
     }
 
     pub trait Sealed<'c> {
@@ -583,7 +599,10 @@ mod tx_sealed {
                 where
                     'c: 'a,
                 {
-                    Box::pin(super::dispatch_op(self, op))
+                    Box::pin(async move {
+                        super::require_read_committed(self).await?;
+                        super::dispatch_op(self, op).await
+                    })
                 }
             }
         };
@@ -595,9 +614,25 @@ mod tx_sealed {
     impl_tx!(&'c mut sqlx::PgConnection);
 }
 
-/// Pool or open transaction handle accepted by staged/orphan location mutators.
+/// Pool or open `READ COMMITTED` transaction handle accepted by staged/orphan mutators.
 pub trait OrphanLocationExecutor<'c>: tx_sealed::Sealed<'c> + Send {}
 impl<'c, T: tx_sealed::Sealed<'c> + Send> OrphanLocationExecutor<'c> for T {}
+
+/// Retire `stage` on `storage_uri` (or insert an orphan row when already swept
+/// and no active stage or owning `snapshots` row exists).
+pub async fn orphan_staged_or_unowned_location<'c>(
+    ex: impl OrphanLocationExecutor<'c>,
+    id: SnapshotId,
+    uri: &ExactStorageUri,
+    org_id: OrgId,
+    stage: StagedLocation,
+) -> Result<bool, DbError> {
+    Ok(ex
+        .run(tx_sealed::Op::Orphan(id, uri, org_id, Some(stage)))
+        .await?
+        .0
+        != 0)
+}
 
 /// Register `storage_uri` as an orphan, for bytes a caller wrote under the
 /// prefix of a snapshot it then didn't register: the sweeper deletes them.
@@ -607,17 +642,13 @@ impl<'c, T: tx_sealed::Sealed<'c> + Send> OrphanLocationExecutor<'c> for T {}
 /// same statement: a concurrent writer that derived the same prefix and won
 /// owns those bytes.
 pub async fn orphan_unowned_location<'c>(
-    executor: impl OrphanLocationExecutor<'c>,
-    snapshot_id: SnapshotId,
-    storage_uri: &ExactStorageUri,
+    ex: impl OrphanLocationExecutor<'c>,
+    id: SnapshotId,
+    uri: &ExactStorageUri,
     org_id: OrgId,
 ) -> Result<bool, DbError> {
-    Ok(executor
-        .run(tx_sealed::Op::OrphanUnowned(
-            snapshot_id,
-            storage_uri,
-            org_id,
-        ))
+    Ok(ex
+        .run(tx_sealed::Op::Orphan(id, uri, org_id, None))
         .await?
         .0
         != 0)
