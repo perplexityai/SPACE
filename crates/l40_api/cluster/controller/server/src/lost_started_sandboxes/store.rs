@@ -204,7 +204,9 @@ impl LostStartedSink for LostStartedDbStore {
     }
 }
 
-/// A read-only transaction for the census's reads, with
+/// A read-only `REPEATABLE READ` transaction for the census's reads, so the
+/// second pass's two statements see one snapshot and classify each resident
+/// once, with
 /// [`CENSUS_STATEMENT_TIMEOUT`] as its `statement_timeout`, so Postgres
 /// cancels a read that runs long (SQLSTATE `57014`) instead of the role's
 /// longer default. `SET LOCAL` semantics: the setting ends with the
@@ -213,9 +215,11 @@ async fn begin_census_read(
     pool: &PgPool,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query(sql!("SET TRANSACTION READ ONLY"))
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(sql!(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    ))
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(sql!("SELECT set_config('statement_timeout', $1, TRUE)"))
         .bind(CENSUS_STATEMENT_TIMEOUT.as_millis().to_string())
         .execute(&mut *tx)

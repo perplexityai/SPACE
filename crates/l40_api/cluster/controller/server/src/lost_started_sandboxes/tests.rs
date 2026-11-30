@@ -1397,10 +1397,18 @@ mod postgres_backed {
         .bind(disk_artifact)
         .execute(&db.pool)
         .await?;
+        insert_snapshot(
+            &db.pool,
+            stopped_id,
+            "ready",
+            "1 minute",
+            Some(registered_node.node_id),
+        )
+        .await?;
         assert_eq!(
             census_counts(&store, registered_node.node_id).await?,
             counts(1, 1),
-            "a local-only stopped sandbox counts at rest"
+            "a stopped sandbox with only a full backup counts at rest"
         );
         let disk_snapshot = SnapshotId::new();
         sqlx::query(sql!(
@@ -1520,13 +1528,7 @@ mod postgres_backed {
             Some((SourceNode::RowDeleted, 1, 0)),
             "counted, but not as recent"
         );
-
-        let lookup = Arc::new(FakeLookup::default());
-        let report = Reconciler::new(config(), store, lookup.clone(), presence())
-            .tick()
-            .await;
-        assert_eq!(gone(&report), (0, 0));
-        assert!(lookup.calls().is_empty());
+        // That such a node never reaches the second pass is S9's claim.
         Ok(())
     }
 
@@ -1880,7 +1882,15 @@ async fn s3_not_ready_must_last_the_grace() {
     let report = reconciler.tick().await;
     assert_eq!(verdict_totals(&report, StrandedVerdict::NotReady), (0, 0));
 
-    tokio::time::advance(Duration::from_secs(601)).await;
+    tokio::time::advance(Duration::from_secs(599)).await;
+    let report = reconciler.tick().await;
+    assert_eq!(
+        verdict_totals(&report, StrandedVerdict::NotReady),
+        (0, 0),
+        "not yet at the grace"
+    );
+
+    tokio::time::advance(Duration::from_secs(2)).await;
     let report = reconciler.tick().await;
     assert_eq!(verdict_totals(&report, StrandedVerdict::NotReady), (1, 2));
     assert_eq!(gone(&report), (0, 0), "not ready is never gone");
@@ -2011,8 +2021,10 @@ async fn s8_census_lookups_resume_after_the_last_judged_node() {
     let report = reconciler.tick().await;
     let first: HashSet<String> = lookup.calls().into_iter().collect();
     assert_eq!(first.len(), 2);
+    assert_eq!(lookup.calls().len(), 2, "the cap holds on the first tick");
     assert_eq!(gone(&report), (2, 2));
     let report = reconciler.tick().await;
+    assert_eq!(lookup.calls().len(), 4, "the cap holds on the second tick");
     // Every node has been judged gone once; the one the budget defers on
     // the second tick keeps that verdict.
     assert_eq!(gone(&report), (3, 3));
@@ -2024,7 +2036,7 @@ async fn s8_census_lookups_resume_after_the_last_judged_node() {
     assert_eq!(gone(&report), (3, 3), "rotating again zeroes nothing");
 
     let calls = lookup.calls();
-    assert_eq!(calls.len(), 6, "the cap still holds per tick");
+    assert_eq!(calls.len(), 6, "the cap holds on the third tick");
     let skipped = ["dead-a", "dead-b", "dead-c"]
         .into_iter()
         .find(|name| !first.contains(*name))
@@ -2137,7 +2149,22 @@ async fn assert_census_skipped(stage: CensusStage, fault: CensusFault, reason: C
         presence(),
     );
 
-    let report = reconciler.tick().await;
+    let started = tokio::time::Instant::now();
+    // A watchdog just past the client deadline, on the same clock: a missing
+    // or longer deadline fails here instead of leaving the test pending.
+    let report = tokio::time::timeout(
+        CENSUS_READ_DEADLINE + Duration::from_secs(1),
+        reconciler.tick(),
+    )
+    .await
+    .expect("the tick returns by the census read deadline");
+    let elapsed = started.elapsed();
+    if matches!(fault, CensusFault::Hangs) {
+        assert!(
+            elapsed >= CENSUS_READ_DEADLINE,
+            "a hung read is abandoned at the deadline, not before: {elapsed:?}"
+        );
+    }
 
     assert_eq!(report.census_skipped, Some(CensusSkip { stage, reason }));
     assert!(report.stranded_nodes.is_empty(), "no partial census");
