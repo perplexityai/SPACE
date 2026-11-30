@@ -6836,38 +6836,6 @@ pub(crate) mod service_tests {
         assert_eq!(row.state, SandboxStatus::from(SandboxState::Created));
     }
 
-    #[test]
-    fn reconcile_inventory_skips_import_staging_markers() {
-        for marker in ["instance.importing", "snapshot.importing", "instance.new"] {
-            let conn = crate::db::test_conn();
-            let cache_dir = tempfile::tempdir().unwrap();
-            let run_dir = tempfile::tempdir().unwrap();
-            let sandbox_id = SandboxId::new();
-            let sandbox_id_string = sandbox_id.to_string();
-            std::fs::create_dir_all(cache_dir.path().join(&sandbox_id_string).join(marker))
-                .unwrap();
-
-            let report = reconcile_sandbox_inventory_in(
-                &conn,
-                cache_dir.path(),
-                run_dir.path(),
-                ReconcileSource::Test,
-            )
-            .unwrap();
-
-            assert!(
-                report.changed_ids().is_empty(),
-                "{marker} must not be materialized"
-            );
-            assert!(
-                crate::db::get_sandbox(&conn, &sandbox_id_string)
-                    .unwrap()
-                    .is_none(),
-                "{marker} must not create a DB row"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn reconcile_inventory_staging_lock_protects_active_and_reclaims_abandoned_restore() {
         let conn = crate::db::test_conn();

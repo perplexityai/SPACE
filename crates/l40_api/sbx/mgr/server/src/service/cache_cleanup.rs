@@ -709,17 +709,6 @@ fn insert_orphaned_sandbox_row_in_transaction(
     })
 }
 
-/// Whether the sandbox's cache holds staging under these fixed names.
-/// Inventory defers such a sandbox rather than materializing a row from it.
-/// No known writer uses these names; the check stays until every rollback
-/// target is confirmed not to write them.
-fn sandbox_has_import_staging(cache_dir: &Path, sandbox_id: SandboxId) -> bool {
-    let sandbox_root = cache_dir.join(sandbox_id.to_string());
-    sandbox_root.join("instance.importing").exists()
-        || sandbox_root.join("snapshot.importing").exists()
-        || sandbox_root.join("instance.new").exists()
-}
-
 pub(super) fn reclaim_abandoned_restore_metadata_staging<StagingGuard>(
     cache_dir: &Path,
     source: ReconcileSource,
@@ -1258,19 +1247,6 @@ where
             );
             continue;
         };
-        if sandbox_has_import_staging(paths.cache_dir, *sandbox_id) {
-            inventory_reconcile(
-                InventoryReconcileOperation::OrphanMaterialization,
-                InventoryReconcileOutcome::Deferred,
-                InventoryReconcileReason::ImportStaging,
-            );
-            tracing::debug!(
-                source = %source,
-                sandbox_id = %sandbox_id,
-                "skipping sandbox with import staging names during inventory reconcile"
-            );
-            continue;
-        }
         // Periodic DB and directory cursors advance independently: absence from
         // this DB page is not absence from SQLite. Avoid receiver RPCs for rows
         // owned by another page; recheck again in the insertion transaction.
