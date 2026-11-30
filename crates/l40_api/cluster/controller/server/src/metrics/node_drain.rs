@@ -87,6 +87,16 @@ pub fn v2_terminate_failure(node_id: &str) {
     );
 }
 
+/// The fenced instance's Auto Scaling lifecycle was absent, unrecognized or
+/// could not be read; the v2 loop deferred dispatch.
+pub fn v2_lifecycle_lookup_failure(node_id: &str) {
+    counter(
+        "node_drain.v2.lifecycle_lookup_failures",
+        1,
+        &[tag("node", node_id)],
+    );
+}
+
 /// The v2 loop deleted the row of a node whose fenced instance EC2 says is
 /// terminated.
 pub fn v2_node_deleted() {

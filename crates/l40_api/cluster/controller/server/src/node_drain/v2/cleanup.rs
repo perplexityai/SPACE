@@ -291,26 +291,35 @@ pub(super) async fn terminated_or_dispatch<S: DrainV2Sink, A: V2InstanceAuthorit
         };
         // A timed-out terminate may already be waiting on an Auto Scaling hook
         // while EC2 still says running. Re-read on every attempt, including restart.
+        // Auto Scaling describes are eventually consistent: a just-accepted
+        // termination can still read InService. This narrows the resend window,
+        // not a guarantee of exactly-once dispatch.
         let dispatched = match authority.instance_lifecycle(fence).await {
-            Ok(Some(state)) => match state.as_str() {
-                "InService" | "Standby" => {
-                    authority
-                        .terminate_instance(fence, node.decrement_capacity)
-                        .await
-                }
-                "Terminating" | "Terminating:Wait" | "Terminating:Proceed" | "Terminated" => Ok(()),
-                _ => {
-                    return waits(format!(
-                        "Auto Scaling answers {state} for fenced instance {fence}; not dispatching its termination"
-                    ));
-                }
-            },
+            Ok(Some(LifecycleState::InService | LifecycleState::Standby)) => {
+                authority
+                    .terminate_instance(fence, node.decrement_capacity)
+                    .await
+            }
+            Ok(Some(
+                LifecycleState::Terminating
+                | LifecycleState::TerminatingWait
+                | LifecycleState::TerminatingProceed
+                | LifecycleState::Terminated,
+            )) => Ok(()),
+            Ok(Some(LifecycleState::Other(state))) => {
+                crate::metrics::node_drain::v2_lifecycle_lookup_failure(&node.id.to_string());
+                return waits(format!(
+                    "Auto Scaling answers {state} for fenced instance {fence}; not dispatching its termination"
+                ));
+            }
             Ok(None) => {
+                crate::metrics::node_drain::v2_lifecycle_lookup_failure(&node.id.to_string());
                 return waits(format!(
                     "Auto Scaling does not list fenced instance {fence}; not dispatching its termination"
                 ));
             }
             Err(error) => {
+                crate::metrics::node_drain::v2_lifecycle_lookup_failure(&node.id.to_string());
                 return waits(format!(
                     "looking up Auto Scaling lifecycle for fenced instance {fence} failed: {error}"
                 ));

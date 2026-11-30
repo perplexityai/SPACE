@@ -151,7 +151,10 @@
 //!    a state other than `shutting-down` or `terminated` and no dispatch has
 //!    been recorded, reads Auto Scaling's lifecycle for exactly that instance.
 //!    `InService` or `Standby` permits termination; a terminating or terminated
-//!    lifecycle confirms it without another send. Either records `dispatched_at`
+//!    lifecycle confirms it without another send. If another actor started the
+//!    termination, the drain records it as dispatched without applying the
+//!    drain's decrement intent, as when it previously observed termination.
+//!    Either records `dispatched_at`
 //!    through the dispatch CAS. Missing, unknown or failed lifecycle evidence
 //!    waits out the backoff. It never dispatches after that record, and an
 //!    instance EC2 doesn't list is never dispatched. Once the instance reads
@@ -189,6 +192,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_aws_client::autoscaling::LifecycleState;
 use pplx_space_k8s_node_id::Ec2InstanceId;
 use pplx_space_node_registration_store::drain_v2::StoredV2Report;
 use pplx_space_sandbox_model::SandboxId;
@@ -345,7 +349,7 @@ pub trait V2InstanceAuthority: Send + Sync + 'static {
     fn instance_lifecycle(
         &self,
         instance_id: &str,
-    ) -> impl std::future::Future<Output = Result<Option<String>, String>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<LifecycleState>, String>> + Send;
 
     /// Ask Auto Scaling to terminate exactly `instance_id`.
     fn terminate_instance(
@@ -486,7 +490,10 @@ impl V2InstanceAuthority for V2Terminator {
         answers
     }
 
-    async fn instance_lifecycle(&self, instance_id: &str) -> Result<Option<String>, String> {
+    async fn instance_lifecycle(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<LifecycleState>, String> {
         let Self::Ec2 { autoscaling, .. } = self else {
             return Err(NOT_AWS_TERMINATOR.to_owned());
         };
