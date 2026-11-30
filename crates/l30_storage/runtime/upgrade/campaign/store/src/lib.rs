@@ -106,8 +106,7 @@ pub use create::{
 };
 pub use items::{
     ItemOutcome, LeaseError, LeasedItem, RETIRED_ATTEMPTS, RedriveReport, finish_item,
-    finish_item_phase, insert_pending, lease_items, lease_items_after, lease_selected_items,
-    leased_partial_move_recorded, lock_leasing_campaign, mark_leased_partial_move, redrive_expired,
+    finish_item_phase, insert_pending, lease_items, lease_items_after, lease_selected_items, leased_partial_move_recorded, lock_leasing_campaign, mark_leased_partial_move, redrive_expired,
     release_lapsed_in_finished, renew_lease, retire_skipped,
 };
 pub use nodeless_stranded::{PendingNodelessPage, pending_nodeless_subjects};
@@ -127,6 +126,8 @@ pub use twin_readers::{
 
 #[cfg(test)]
 mod nodeless_plan_tests;
+#[cfg(test)]
+mod plan_tests;
 #[cfg(test)]
 mod tests;
 
