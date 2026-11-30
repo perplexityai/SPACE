@@ -171,6 +171,24 @@ const PLAN_CASES: [(NonZeroUsize, &str); 4] = [
 // eligible set and a shorter page is provably a prefix of the same answer.
 const _: () = assert!(GENUINE_WORK < PRODUCTION_PAGE.get());
 
+/// Open a transaction whose inserts skip their foreign-key checks, for the
+/// three seed helpers below.
+///
+/// `session_replication_role = replica` turns off the per-row checks Postgres
+/// runs as internal triggers, two per row on each of `sandboxes`, `snapshots`
+/// and `snapshot_storage_locations`, and they were about half of each insert.
+/// Every reference the fixture writes is to the seed user and org or to a row
+/// it inserted first, so there is nothing for a check to catch. The setting
+/// also skips ordinary triggers, and none of the three tables has an insert
+/// trigger: the only triggers of `sandboxes` itself run before an update.
+async fn begin_unchecked(pool: &PgPool) -> TestResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL session_replication_role = replica"))
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 /// Insert sandboxes with the supplied ids and matching lifecycles, pinned to
 /// `node`, in the order given.
 ///
@@ -186,7 +204,10 @@ const _: () = assert!(GENUINE_WORK < PRODUCTION_PAGE.get());
 /// already yields the node's rows in id order, so this guards a plan that
 /// stops using it; see
 /// [`page_is_the_lowest_ids_and_excludes_non_suspended_rows`].
+///
+/// Runs without foreign-key checks; see [`begin_unchecked`].
 async fn insert_rows(pool: &PgPool, node: Uuid, ids: &[Uuid], lifecycles: &[&str]) -> TestResult {
+    let mut tx = begin_unchecked(pool).await?;
     sqlx::query(sql!(
         "INSERT INTO sandboxes (
              id, user_id, org_id, lifecycle, placement, managed_by,
@@ -205,8 +226,9 @@ async fn insert_rows(pool: &PgPool, node: Uuid, ids: &[Uuid], lifecycles: &[&str
     .bind(ids)
     .bind(lifecycles)
     .bind(node)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -237,40 +259,54 @@ async fn insert_other_lifecycle_rows(pool: &PgPool, node: Uuid) -> TestResult<Ve
 /// Register a `state='ready'` full snapshot plus its storage-location row for
 /// every sandbox in `sandbox_ids`, making each one durable and therefore not an
 /// answer.
+///
+/// Both ids are `gen_random_uuid()` rather than the PL/pgSQL `space_uuid_v7()`
+/// their columns default to, which costs about ten times as much, twice per
+/// row. Nothing reads their order: the statement joins the two tables on
+/// `ssl.snapshot_id = sn.id`, an equality, and reaches `snapshots` by
+/// `sandbox_id`, and no test reads a snapshot id back. The sandbox ids, whose
+/// order the plans and the page assertions do depend on, are the caller's
+/// UUIDv7s. Runs without foreign-key checks; see [`begin_unchecked`].
 async fn insert_ready_backups(pool: &PgPool, sandbox_ids: &[Uuid]) -> TestResult {
+    let mut tx = begin_unchecked(pool).await?;
     sqlx::query(sql!(
         "WITH inserted AS (
              INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-             SELECT space_uuid_v7(), t.sandbox_id, 'full', 'ready', NULL, NOW()
+             SELECT gen_random_uuid(), t.sandbox_id, 'full', 'ready', NULL, NOW()
                FROM UNNEST($1::uuid[]) AS t(sandbox_id)
              RETURNING id
          )
-         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         SELECT id, 's3://test-bucket/' || id FROM inserted"
+         INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string)
+         SELECT gen_random_uuid(), id, 's3://test-bucket/' || id FROM inserted"
     ))
     .bind(sandbox_ids)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
 /// Register a fresh `state='creating'` full snapshot uploading from
 /// `source_node` for every sandbox in `sandbox_ids`: the population the
 /// in-flight check quantifies over.
+///
+/// The snapshot id and the skipped checks are as in [`insert_ready_backups`].
 async fn insert_inflight_uploads(
     pool: &PgPool,
     sandbox_ids: &[Uuid],
     source_node: Uuid,
 ) -> TestResult {
+    let mut tx = begin_unchecked(pool).await?;
     sqlx::query(sql!(
         "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         SELECT space_uuid_v7(), t.sandbox_id, 'full', 'creating', $2, NOW()
+         SELECT gen_random_uuid(), t.sandbox_id, 'full', 'creating', $2, NOW()
            FROM UNNEST($1::uuid[]) AS t(sandbox_id)"
     ))
     .bind(sandbox_ids)
     .bind(source_node)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
