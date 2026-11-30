@@ -4639,7 +4639,7 @@ fn encrypt_then_decrypt_via_maybe_zstd_writer_round_trips() {
 #[cfg(unix)]
 #[tokio::test]
 async fn encrypted_compressed_memory_restore_is_sparse() {
-    use crate::crypto::{encrypt_stream_blocking, encrypted_sibling};
+    use crate::crypto::{CHUNK_SIZE, encrypt_stream_blocking, encrypted_sibling};
 
     const MEMORY_BYTES: usize = 8 * 1024 * 1024;
     let dir = tempfile::tempdir().unwrap();
@@ -4778,9 +4778,17 @@ async fn encrypted_compressed_memory_restore_is_sparse() {
     );
 
     std::fs::remove_file(&plaintext_path).unwrap();
+    // Uncompressed ciphertext runs AES-GCM over every plaintext byte, which is
+    // slow in an unoptimized test build, so this case uses two full AEAD
+    // chunks and a partial last one instead of all of `expected`. The markers
+    // make a later chunk and the partial chunk distinguishable from zeros.
+    const UNCOMPRESSED_BYTES: usize = 2 * CHUNK_SIZE + 4096;
+    let mut uncompressed = expected[..UNCOMPRESSED_BYTES].to_vec();
+    uncompressed[CHUNK_SIZE + 17..CHUNK_SIZE + 21].copy_from_slice(b"live");
+    uncompressed[UNCOMPRESSED_BYTES - 4..].copy_from_slice(b"tail");
     let mut ciphertext = Vec::new();
     encrypt_stream_blocking(
-        &mut std::io::Cursor::new(&expected),
+        &mut std::io::Cursor::new(&uncompressed),
         &mut ciphertext,
         &key,
         &entry_aad,
@@ -4804,7 +4812,7 @@ async fn encrypted_compressed_memory_restore_is_sparse() {
     .expect_complete();
     assert!(!was_decompressed);
     assert_eq!(report, DecompressionReport::default());
-    assert_eq!(std::fs::read(&plaintext_path).unwrap(), expected);
+    assert_eq!(std::fs::read(&plaintext_path).unwrap(), uncompressed);
     let logical_bytes = std::fs::metadata(&plaintext_path).unwrap().len();
     let physical_bytes = allocated_bytes(&plaintext_path);
     assert!(
