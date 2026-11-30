@@ -137,11 +137,60 @@ first real rollout.
   MNG (its `cohort_taint_key` must be the default). Without this, evacuation pods
   schedule against the incumbent pool (or stay `Pending`), defeating
   the rollout.
-- **Drain v2 must be enabled.** The script starts worker drains with
-  `engine: v2`, `hold_seconds: 0`,
+- **Drain v2 must be enabled before the script runs.** The script starts
+  worker drains with `engine: v2`, `hold_seconds: 0`,
   `replace_after_terminate: false` and `require_undrained: true`.
   The incumbent MNG shrinks on termination and the request can't shorten
   someone else's drain. The script will not fall back to v1.
+
+  Run it on a cluster only after all of these, in this order:
+
+  1. Every API replica, the cluster controller and the worker images run
+     a release with drain v2, and that release is the cluster's rollback
+     target.
+  2. No v1 drain is in flight (see below).
+  3. `SPACE_DRAIN_V2_ENABLED` is on in both the API and the cluster
+     controller. The
+     [configuration reference](../../../../../../docs/configuration.md)
+     lists what else the switch needs, including the `aws` node-drain
+     terminator, without which a v2 drain never terminates its node.
+
+  **With the switch off.** A cluster with the switch off refuses the
+  script's `:drain` (`400`, `drain engine v2 is not enabled on this
+  cluster`). The script stops at the first such refusal: it emits
+  `evacuation_incomplete` with `drains_may_still_be_in_flight: true` and
+  exits with status 2. It doesn't wait for drains it already started; the
+  cluster controller still drains or cancels those. Check them before
+  running it again.
+
+  **In-flight v1 drains.** The script neither starts nor finishes a v1
+  drain. It never drains or terminates a source node under one, and that
+  node still counts against `--max-concurrent-node-drains`, so the
+  rollout can't complete while it stays. Finish or undrain every v1
+  drain before switching, with the previous script image while the switch
+  is still off or by hand, and don't point this image at a cluster with a
+  v1 drain in flight. Once the switch is on, the API refuses every v1 `:drain`.
+
+  **Restarts.** A restarted Job, or a rerun of the script, picks up drains
+  from the nodes' recorded state: a node already draining, drained or
+  terminating counts against the drain limit and isn't drained again, and
+  a drained node with no recorded refusal is sent `:terminate`. When the
+  controller refuses a termination (`terminate refused:`, with the node
+  back in `drained`), the script sends `:terminate` again once, and only
+  if this same process sent the refused one for the same instance and
+  drain. A refusal recorded before the restart is reported
+  (`terminate_controller_blocked`) but not retried: resolve what it
+  names, then send `:terminate` yourself or undrain the node.
+
+  **Rollback.** Stop the Job first, so it starts no more drains; stopping
+  it cancels nothing the controller is already doing. Then, on a control
+  plane that still runs drain v2, let each recorded v2 drain finish (the
+  node is terminated and its row is gone), or undrain it and let its
+  cancel finish. Only then turn the switch off or run the previous image:
+  that image's v1 drains are refused while the switch is on, and a v1
+  drain must not run beside a v2 one. See
+  [A v2 node drain that waits](../../../../../../docs/troubleshooting.md#a-v2-node-drain-that-waits)
+  for drains that don't finish.
 
 **Still pending — wire up before the first real rollout:**
 
