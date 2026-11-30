@@ -1,0 +1,564 @@
+//! Stale-claim, receipt-backstop, cleanup-pending, cordoned-node, and excess-slot sweeps.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+use k8s_openapi::api::core::v1::Pod;
+use kube::{Api, api::DeleteParams};
+use pplx_space_api::controllers::substrate::SubstrateAdapter;
+use pplx_space_cluster_pool::{PoolConfig, PoolSlot, WarmPoolStore};
+use pplx_space_sandbox_store::delete::delete_with_dependents;
+use uuid::Uuid;
+
+use super::{
+    ReconcileSummary, Reconciler, WarmPoolError, is_not_found_error, slot_matches_config,
+    target_open_slots,
+};
+
+const STALE_CLAIMED_SLOT_SWEEP_LIMIT: i64 = 100;
+const CLEANUP_PENDING_SLOT_SWEEP_LIMIT: i64 = 100;
+/// Generous relative to any in-flight sandbox-delete transaction: the sweep
+/// only backstops receipts the delete paths' inline retire missed, so there
+/// is no urgency, and staying far behind the deleting transaction removes any
+/// chance of sampling its uncommitted absence.
+const ORPHANED_RECEIPT_DRAIN_GRACE: Duration = Duration::from_secs(60 * 60);
+/// The receipt backstops (dead-claimed and orphaned-bound sweeps) catch
+/// receipts the inline retires in suspend finalization and sandbox delete
+/// missed — steady-state matches are ~zero, so they run at a slow cadence
+/// with a bounded scan window per run instead of rescanning the table every
+/// reconcile tick. At 10k rows per 5 minutes a 700k-row table is fully
+/// revisited in ~6 hours, which bounds how long a missed receipt can linger;
+/// per-run Postgres cost stays constant as the table grows.
+pub(super) const RECEIPT_BACKSTOP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const RECEIPT_BACKSTOP_SCAN_WINDOW: i64 = 10_000;
+/// Windows per backstop per gated run: 100k rows every 5 minutes sweeps a
+/// 700k-row table in ~35 minutes while each individual query stays bounded
+/// at [`RECEIPT_BACKSTOP_SCAN_WINDOW`] rows.
+const RECEIPT_BACKSTOP_WINDOWS_PER_RUN: usize = 10;
+
+#[derive(Default)]
+pub(super) struct ReceiptBackstopState {
+    pub(super) last_run: Option<Instant>,
+    pub(super) dead_claimed_lap: Option<BackstopLap>,
+    pub(super) orphaned_lap: Option<BackstopLap>,
+}
+
+/// One in-progress sweep lap: resume position plus the high-water id captured
+/// when the lap started. Slot ids are UUIDv7, so pinning the lap to the ids
+/// that existed at its start keeps lap length independent of the insert rate;
+/// rows born mid-lap wait for the next lap. `None` in
+/// [`ReceiptBackstopState`] means the next run starts a fresh lap.
+#[derive(Clone, Copy)]
+pub(super) struct BackstopLap {
+    pub(super) cursor: Uuid,
+    pub(super) high_water: Uuid,
+}
+
+#[derive(Clone, Copy)]
+enum ReceiptBackstop {
+    DeadClaimed,
+    Orphaned,
+}
+
+impl Reconciler {
+    pub(super) async fn delete_stale_claimed_slots(
+        &self,
+    ) -> Result<ReconcileSummary, WarmPoolError> {
+        let slots = self
+            .timed_postgres(
+                "stale-unbound-claimed-slots",
+                self.store.stale_unbound_claimed_slots(
+                    self.claimed_slot_timeout,
+                    STALE_CLAIMED_SLOT_SWEEP_LIMIT,
+                ),
+            )
+            .await?;
+
+        Ok(
+            Self::delete_stale_claimed_slot_batch(slots, |slot| async move {
+                self.delete_claimed_slot_pod(&slot).await
+            })
+            .await,
+        )
+    }
+
+    pub(super) async fn delete_stale_claimed_slot_batch<F, Fut>(
+        slots: Vec<PoolSlot>,
+        mut delete_slot: F,
+    ) -> ReconcileSummary
+    where
+        F: FnMut(PoolSlot) -> Fut,
+        Fut: Future<Output = Result<bool, WarmPoolError>>,
+    {
+        let mut summary = ReconcileSummary::default();
+
+        for slot in slots {
+            match delete_slot(slot.clone()).await {
+                Ok(true) => summary.deleted_stale_claimed_slots += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        pool_slot_id = %slot.id,
+                        sandbox_id = %slot.reserved_sandbox_id,
+                        pod_name = %slot.pod_name,
+                        pod_namespace = %slot.pod_namespace,
+                        error = %err,
+                        "warm pool: failed to delete stale claimed slot; continuing reconcile"
+                    );
+                }
+            }
+        }
+
+        summary
+    }
+
+    /// Run up to [`RECEIPT_BACKSTOP_WINDOWS_PER_RUN`] bounded windows of each
+    /// receipt backstop, at most once per [`RECEIPT_BACKSTOP_INTERVAL`].
+    /// Ticks inside the interval are no-ops. Each backstop commits its cursor
+    /// after every successful window and the two run independently, so a
+    /// failure in one neither rewinds its own completed windows nor the other
+    /// backstop's progress.
+    pub(super) async fn sweep_receipt_backstops(&self) -> Result<ReconcileSummary, WarmPoolError> {
+        {
+            let mut state = self
+                .receipt_backstops
+                .lock()
+                .expect("receipt backstop state mutex poisoned");
+            if state
+                .last_run
+                .is_some_and(|at| at.elapsed() < RECEIPT_BACKSTOP_INTERVAL)
+            {
+                return Ok(ReconcileSummary::default());
+            }
+            state.last_run = Some(Instant::now());
+        }
+
+        let dead = self
+            .run_backstop_lap_windows(ReceiptBackstop::DeadClaimed)
+            .await;
+        let orphaned = self
+            .run_backstop_lap_windows(ReceiptBackstop::Orphaned)
+            .await;
+
+        let summary = ReconcileSummary {
+            deleted_dead_claimed_slots: usize::try_from(*dead.as_ref().unwrap_or(&0))
+                .expect("sweep bounded by scan window"),
+            deleted_orphaned_receipts: usize::try_from(*orphaned.as_ref().unwrap_or(&0))
+                .expect("sweep bounded by scan window"),
+            ..Default::default()
+        };
+        dead?;
+        orphaned?;
+        Ok(summary)
+    }
+
+    /// Run one gated batch of windows for a single backstop, starting a fresh
+    /// lap when none is in progress and committing the cursor to
+    /// [`Reconciler::receipt_backstops`] after every window. Stops early when
+    /// the lap completes; the next gated run starts the next lap.
+    async fn run_backstop_lap_windows(
+        &self,
+        backstop: ReceiptBackstop,
+    ) -> Result<u64, WarmPoolError> {
+        let mut deleted = 0;
+        for _ in 0..RECEIPT_BACKSTOP_WINDOWS_PER_RUN {
+            let lap = match self.backstop_lap(backstop) {
+                Some(lap) => lap,
+                None => {
+                    let Some(high_water) = self
+                        .timed_postgres("receipt-backstop-high-water", self.store.newest_slot_id())
+                        .await?
+                    else {
+                        return Ok(deleted);
+                    };
+                    let lap = BackstopLap {
+                        cursor: Uuid::nil(),
+                        high_water,
+                    };
+                    self.store_backstop_lap(backstop, Some(lap));
+                    lap
+                }
+            };
+
+            let outcome = match backstop {
+                ReceiptBackstop::DeadClaimed => {
+                    self.timed_postgres(
+                        "dead-claimed-slot-drain",
+                        self.store.sweep_dead_claimed_slots_window(
+                            self.claimed_slot_timeout,
+                            lap.cursor,
+                            lap.high_water,
+                            RECEIPT_BACKSTOP_SCAN_WINDOW,
+                        ),
+                    )
+                    .await?
+                }
+                ReceiptBackstop::Orphaned => {
+                    self.timed_postgres(
+                        "orphaned-receipt-drain",
+                        self.store.sweep_orphaned_bound_receipts_window(
+                            ORPHANED_RECEIPT_DRAIN_GRACE,
+                            lap.cursor,
+                            lap.high_water,
+                            RECEIPT_BACKSTOP_SCAN_WINDOW,
+                        ),
+                    )
+                    .await?
+                }
+            };
+            deleted += outcome.deleted;
+            match outcome.next_cursor {
+                Some(cursor) => self.store_backstop_lap(
+                    backstop,
+                    Some(BackstopLap {
+                        cursor,
+                        high_water: lap.high_water,
+                    }),
+                ),
+                None => {
+                    self.store_backstop_lap(backstop, None);
+                    return Ok(deleted);
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
+    fn backstop_lap(&self, backstop: ReceiptBackstop) -> Option<BackstopLap> {
+        let state = self
+            .receipt_backstops
+            .lock()
+            .expect("receipt backstop state mutex poisoned");
+        match backstop {
+            ReceiptBackstop::DeadClaimed => state.dead_claimed_lap,
+            ReceiptBackstop::Orphaned => state.orphaned_lap,
+        }
+    }
+
+    fn store_backstop_lap(&self, backstop: ReceiptBackstop, lap: Option<BackstopLap>) {
+        let mut state = self
+            .receipt_backstops
+            .lock()
+            .expect("receipt backstop state mutex poisoned");
+        match backstop {
+            ReceiptBackstop::DeadClaimed => state.dead_claimed_lap = lap,
+            ReceiptBackstop::Orphaned => state.orphaned_lap = lap,
+        }
+    }
+
+    pub(super) async fn delete_cleanup_pending_slots(
+        &self,
+    ) -> Result<ReconcileSummary, WarmPoolError> {
+        let slots = self
+            .timed_postgres(
+                "cleanup-pending-slots",
+                self.store
+                    .cleanup_pending_slots(CLEANUP_PENDING_SLOT_SWEEP_LIMIT),
+            )
+            .await?;
+
+        Ok(
+            Self::delete_cleanup_pending_slot_batch(slots, |slot| async move {
+                self.delete_cleanup_pending_slot(&slot).await
+            })
+            .await,
+        )
+    }
+
+    pub(super) async fn delete_cleanup_pending_slot_batch<F, Fut>(
+        slots: Vec<PoolSlot>,
+        mut delete_slot: F,
+    ) -> ReconcileSummary
+    where
+        F: FnMut(PoolSlot) -> Fut,
+        Fut: Future<Output = Result<bool, WarmPoolError>>,
+    {
+        let mut summary = ReconcileSummary::default();
+
+        for slot in slots {
+            let result = delete_slot(slot.clone()).await;
+            Self::record_cleanup_pending_slot_delete_result(&mut summary, &slot, result);
+        }
+
+        summary
+    }
+
+    pub(super) fn record_cleanup_pending_slot_delete_result(
+        summary: &mut ReconcileSummary,
+        slot: &PoolSlot,
+        result: Result<bool, WarmPoolError>,
+    ) {
+        match result {
+            Ok(true) => {
+                summary.deleted_cleanup_pending_slots += 1;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    pool_slot_id = %slot.id,
+                    sandbox_id = %slot.reserved_sandbox_id,
+                    pod_name = %slot.pod_name,
+                    pod_namespace = %slot.pod_namespace,
+                    error = %err,
+                    "warm pool: failed to delete cleanup-pending slot; continuing reconcile"
+                );
+            }
+        }
+    }
+
+    /// Evict this config's unclaimed (`warming`/`ready`) slots whose pod is
+    /// known to be on a cordoned node, deleting the pod and freeing the
+    /// slot. The slot's `k8s_node_name` is recorded when the slot is marked
+    /// ready, so this catches every `ready` slot — the unclaimed warm
+    /// capacity that matters. A `warming` slot has no recorded node yet;
+    /// since a cordoned node still runs its already-scheduled pods, the
+    /// warming pod can still go ready, and is then evicted on the following
+    /// tick. `delete_slot_pod` takes the open-slot delete lock, so a slot
+    /// that is claimed concurrently (between this listing and the lock) is
+    /// left untouched — we never evict a slot a caller just took.
+    pub(super) async fn evict_slots_on_cordoned_nodes(
+        &self,
+        config: &PoolConfig,
+        cordoned: &HashSet<String>,
+    ) -> Result<ReconcileSummary, WarmPoolError> {
+        let mut summary = ReconcileSummary::default();
+        if cordoned.is_empty() {
+            return Ok(summary);
+        }
+
+        for slot in self
+            .timed_postgres("cordoned-open-slots", self.store.open_slots(config.id))
+            .await?
+        {
+            let Some(node) = slot.k8s_node_name.as_deref() else {
+                continue;
+            };
+            if !cordoned.contains(node) {
+                continue;
+            }
+            if self.delete_slot_pod(&slot).await? {
+                summary.deleted_cordoned_slots += 1;
+                tracing::info!(
+                    slot_id = %slot.id,
+                    pod = %slot.pod_name,
+                    node = %node,
+                    reason = "warm_pool_evict_cordoned",
+                    "warm pool: evicted unclaimed slot from cordoned node"
+                );
+            }
+        }
+
+        Ok(summary)
+    }
+
+    pub(super) async fn delete_mismatched_open_slots(
+        &self,
+        config: &PoolConfig,
+    ) -> Result<ReconcileSummary, WarmPoolError> {
+        let mut summary = ReconcileSummary::default();
+
+        for slot in self
+            .timed_postgres("mismatched-open-slots", self.store.open_slots(config.id))
+            .await?
+        {
+            if slot_matches_config(&slot, config, &self.namespace) {
+                continue;
+            }
+
+            if self.delete_slot_pod(&slot).await? {
+                summary.deleted_mismatched_slots += 1;
+            }
+        }
+
+        Ok(summary)
+    }
+
+    pub(super) async fn delete_excess_open_slots(
+        &self,
+        config: &PoolConfig,
+    ) -> Result<ReconcileSummary, WarmPoolError> {
+        let target = target_open_slots(config);
+        let open_slots = self
+            .timed_postgres("excess-open-slots", self.store.open_slots(config.id))
+            .await?;
+        let delete_count = open_slots
+            .len()
+            .saturating_sub(usize::try_from(target).unwrap_or(0));
+        let mut summary = ReconcileSummary::default();
+
+        for slot in open_slots.into_iter().rev().take(delete_count) {
+            if self.delete_slot_pod(&slot).await? {
+                summary.deleted_excess_slots += 1;
+            }
+        }
+
+        Ok(summary)
+    }
+
+    pub(super) async fn delete_slot_pod(&self, slot: &PoolSlot) -> Result<bool, WarmPoolError> {
+        let mut tx = self
+            .timed_postgres("delete-slot-txn-begin", self.pool.begin())
+            .await?;
+        if !self
+            .timed_postgres(
+                "delete-slot-lock-open-slot",
+                WarmPoolStore::lock_open_slot_for_delete(&mut *tx, slot.id),
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+
+        let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &slot.pod_namespace);
+        if let Err(err) = self
+            .timed_k8s(
+                "delete-slot-pod",
+                pods.delete(&slot.pod_name, &DeleteParams::default()),
+            )
+            .await
+            && !is_not_found_error(&err)
+        {
+            return Err(err.into());
+        }
+        self.timed_postgres(
+            "delete-slot-row",
+            WarmPoolStore::delete_locked_open_slot(&mut *tx, slot.id),
+        )
+        .await?;
+        self.timed_postgres("delete-slot-txn-commit", tx.commit())
+            .await?;
+        Ok(true)
+    }
+
+    /// Reap one stale unbound claimed slot: recheck the reap predicate,
+    /// delete the backing Kubernetes pod, then remove the slot row — in that
+    /// order, with the pod delete outside any Postgres transaction. A slow
+    /// Kubernetes API call must not pin a row lock and a pooled connection.
+    ///
+    /// Crash-safety comes from retry plus idempotence rather than atomicity:
+    /// if anything fails after the pod delete, the slot row survives, the
+    /// next sweep re-finds it, and the repeated pod delete lands on NotFound
+    /// (tolerated). The row is only removed after the locked re-verification
+    /// inside `finalize_slot_delete` confirms the slot is still stale and
+    /// unbound. A bind that is still uncommitted during the lock-free recheck
+    /// can commit after this function deletes the pod; repair loops own that
+    /// residual failure mode.
+    pub(super) async fn reap_stale_claimed_slot<RFut, PFut, FFut>(
+        recheck_stale_unbound: impl FnOnce() -> RFut,
+        delete_pod: impl FnOnce() -> PFut,
+        finalize_slot_delete: impl FnOnce() -> FFut,
+    ) -> Result<bool, WarmPoolError>
+    where
+        RFut: Future<Output = Result<bool, WarmPoolError>>,
+        PFut: Future<Output = Result<(), WarmPoolError>>,
+        FFut: Future<Output = Result<bool, WarmPoolError>>,
+    {
+        // The batch scan that produced this candidate may be many seconds
+        // stale by the time the slot is processed; re-verify right before the
+        // irreversible pod delete.
+        if !recheck_stale_unbound().await? {
+            return Ok(false);
+        }
+        delete_pod().await?;
+        finalize_slot_delete().await
+    }
+
+    async fn delete_claimed_slot_pod(&self, slot: &PoolSlot) -> Result<bool, WarmPoolError> {
+        Self::reap_stale_claimed_slot(
+            || async {
+                self.timed_postgres(
+                    "delete-claimed-slot-recheck",
+                    self.store
+                        .stale_unbound_claimed_slot_exists(slot.id, self.claimed_slot_timeout),
+                )
+                .await
+            },
+            || async {
+                let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &slot.pod_namespace);
+                match self
+                    .timed_k8s(
+                        "delete-claimed-slot-pod",
+                        pods.delete(&slot.pod_name, &DeleteParams::default()),
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(err) if is_not_found_error(&err) => Ok(()),
+                    Err(err) => Err(err.into()),
+                }
+            },
+            || async {
+                let mut tx = self
+                    .timed_postgres("delete-claimed-slot-txn-begin", self.pool.begin())
+                    .await?;
+                if !self
+                    .timed_postgres(
+                        "delete-claimed-slot-lock",
+                        WarmPoolStore::lock_stale_unbound_claimed_slot_for_delete(
+                            &mut *tx,
+                            slot.id,
+                            self.claimed_slot_timeout,
+                        ),
+                    )
+                    .await?
+                {
+                    return Ok(false);
+                }
+                self.timed_postgres(
+                    "delete-claimed-slot-row",
+                    WarmPoolStore::delete_locked_claimed_slot(&mut *tx, slot.id),
+                )
+                .await?;
+                self.timed_postgres("delete-claimed-slot-txn-commit", tx.commit())
+                    .await?;
+                Ok(true)
+            },
+        )
+        .await
+    }
+
+    async fn delete_cleanup_pending_slot(&self, slot: &PoolSlot) -> Result<bool, WarmPoolError> {
+        let sandbox_id = slot.reserved_sandbox_id;
+        self.timed_grpc_substrate(
+            "cleanup-pending-delete-execution",
+            self.substrate.delete_execution(sandbox_id),
+        )
+        .await?;
+
+        let mut tx = self
+            .timed_postgres("cleanup-pending-txn-begin", self.pool.begin())
+            .await?;
+        if !self
+            .timed_postgres(
+                "cleanup-pending-lock-slot",
+                WarmPoolStore::lock_cleanup_pending_slot_for_delete(&mut *tx, slot.id),
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        self.timed_postgres(
+            "cleanup-pending-finalize-sandbox-delete",
+            delete_with_dependents(&mut *tx, slot.reserved_sandbox_id),
+        )
+        .await?;
+        self.timed_postgres(
+            "cleanup-pending-delete-slot-row",
+            WarmPoolStore::delete_locked_cleanup_pending_slot(&mut *tx, slot.id),
+        )
+        .await?;
+        self.timed_postgres("cleanup-pending-txn-commit", tx.commit())
+            .await?;
+
+        tracing::info!(
+            sandbox_id = %sandbox_id,
+            pool_slot_id = %slot.id,
+            pod_name = %slot.pod_name,
+            pod_namespace = %slot.pod_namespace,
+            "warm pool: deleted cleanup-pending claimed slot"
+        );
+
+        Ok(true)
+    }
+}
