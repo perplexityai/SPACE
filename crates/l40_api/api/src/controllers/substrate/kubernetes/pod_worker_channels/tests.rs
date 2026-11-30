@@ -154,11 +154,12 @@ async fn a_new_entry_sweeps_retired_ones_and_the_map_is_bounded() {
     assert_eq!(channels.len(), 1, "the closed entry is swept");
 
     // Filling the map through `keep` would sweep it once per new entry,
-    // about 8.4 million liveness checks in all, which at the test build's
-    // opt-level 0 took most of this test's run. So every slot but the last
-    // is filled directly, with one shared lazy channel. The `keep` that
-    // fills the last slot still sweeps the full map of live entries and must
-    // keep every one, and the `keep` past it still meets the bound.
+    // about 8.4 million liveness checks in all, which at opt-level 0 (CI's
+    // Linux test build) took most of this test's run. So the slots between
+    // the entry `keep` stored above and the last one are filled directly,
+    // with one shared lazy channel. The `keep` that fills the last slot still
+    // sweeps the full map of live entries and must keep every one, and the
+    // `keep` past it still meets the bound.
     let lazy = channel();
     {
         let mut entries = channels.lock();
