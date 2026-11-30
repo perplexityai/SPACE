@@ -1,4 +1,3 @@
-use aws_smithy_xml::decode::{Document, try_data};
 use aws_types::SdkConfig;
 
 use crate::query::{
@@ -87,100 +86,128 @@ fn parse_instance_lifecycle(
 ) -> Result<Option<String>, AwsClientError> {
     let invalid =
         || AwsClientError::Xml("incomplete or ambiguous Auto Scaling instance response".into());
-    // ScopedDecoder skips tokenizer errors and does not validate matching end tags.
-    // Validate the whole document before using any of its evidence.
+    use xmlparser::{ElementEnd, Token};
+
+    const ROOT: &str = "DescribeAutoScalingInstancesResponse";
+    const RESULT: &str = "DescribeAutoScalingInstancesResult";
+    const ITEMS: &str = "AutoScalingInstances";
     let mut stack = Vec::new();
+    let mut root_seen = false;
+    let mut result_seen = false;
+    let mut instances_seen = false;
+    let mut member_seen = false;
+    let mut id_seen = false;
+    let mut state_seen = false;
+    let mut token_seen = false;
+    let mut namespace_seen = false;
+    let mut id = None;
+    let mut state = None;
+    // This closed AWS protocol needs plain scalars, not general XML content.
+    // Consume every token once: scoped Smithy decoding can silently discard text,
+    // CDATA and attribute errors. Never return evidence before the document ends.
     for token in xmlparser::Tokenizer::from(body) {
-        use xmlparser::{ElementEnd, Token};
+        let scalar = matches!(
+            stack.last(),
+            Some(&"InstanceId" | &"LifecycleState" | &"NextToken")
+        );
         match token.map_err(|error| AwsClientError::Xml(error.to_string()))? {
             Token::ElementStart { prefix, local, .. } => {
-                stack.push((prefix.as_str(), local.as_str()))
+                if !prefix.is_empty() || scalar {
+                    return Err(invalid());
+                }
+                let name = local.as_str();
+                let (parent, seen): (&[&str], &mut bool) = match name {
+                    ROOT => (&[], &mut root_seen),
+                    RESULT => (&[ROOT], &mut result_seen),
+                    ITEMS => (&[ROOT, RESULT], &mut instances_seen),
+                    "member" => (&[ROOT, RESULT, ITEMS], &mut member_seen),
+                    "InstanceId" => (&[ROOT, RESULT, ITEMS, "member"], &mut id_seen),
+                    "LifecycleState" => (&[ROOT, RESULT, ITEMS, "member"], &mut state_seen),
+                    "NextToken" => (&[ROOT, RESULT], &mut token_seen),
+                    _ => {
+                        if stack.is_empty() || stack.last() == Some(&ITEMS) {
+                            return Err(invalid());
+                        }
+                        stack.push(name);
+                        continue;
+                    }
+                };
+                if stack != parent || std::mem::replace(seen, true) {
+                    return Err(invalid());
+                }
+                stack.push(name);
             }
-            Token::ElementEnd {
-                end: ElementEnd::Close(prefix, local),
+            Token::Attribute {
+                prefix,
+                local,
+                value,
                 ..
             } => {
-                if stack.pop() != Some((prefix.as_str(), local.as_str())) {
+                // AWS uses only a default namespace on the response envelope.
+                // Reject other attributes instead of leaving escapes unvalidated.
+                if stack != [ROOT]
+                    || !prefix.is_empty()
+                    || local.as_str() != "xmlns"
+                    || !matches!(
+                        value.as_str(),
+                        "https://autoscaling.amazonaws.com/doc/2011-01-01/"
+                            | "http://autoscaling.amazonaws.com/doc/2011-01-01/"
+                    )
+                    || std::mem::replace(&mut namespace_seen, true)
+                {
                     return Err(invalid());
                 }
             }
-            Token::ElementEnd {
-                end: ElementEnd::Empty,
-                ..
-            } => {
-                stack.pop().ok_or_else(invalid)?;
-            }
-            _ => {}
-        }
-    }
-    if !stack.is_empty() {
-        return Err(invalid());
-    }
-    let mut document = Document::new(body);
-    let mut root = document.root_element()?;
-    if !root
-        .start_el()
-        .matches("DescribeAutoScalingInstancesResponse")
-    {
-        return Err(invalid());
-    }
-    let mut result_seen = false;
-    let mut instances_seen = false;
-    let mut state = None;
-    while let Some(mut result) = root.next_tag() {
-        if !result
-            .start_el()
-            .matches("DescribeAutoScalingInstancesResult")
-        {
-            continue;
-        }
-        if result_seen {
-            return Err(invalid());
-        }
-        result_seen = true;
-        while let Some(mut field) = result.next_tag() {
-            match field.start_el().local() {
-                "NextToken" => {
-                    if !try_data(&mut field)?.is_empty() {
+            Token::ElementEnd { end, .. } => match end {
+                ElementEnd::Close(prefix, local) => {
+                    if !prefix.is_empty() || stack.pop() != Some(local.as_str()) {
                         return Err(invalid());
                     }
                 }
-                "AutoScalingInstances" => {
-                    if instances_seen {
-                        return Err(invalid());
-                    }
-                    instances_seen = true;
-                    while let Some(mut member) = field.next_tag() {
-                        if !member.start_el().matches("member") || state.is_some() {
-                            return Err(invalid());
-                        }
-                        let mut id = None;
-                        while let Some(mut value) = member.next_tag() {
-                            let slot = match value.start_el().local() {
-                                "InstanceId" => &mut id,
-                                "LifecycleState" => &mut state,
-                                _ => continue,
-                            };
-                            if slot.is_some() {
-                                return Err(invalid());
-                            }
-                            *slot = Some(try_data(&mut value)?.into_owned());
-                            if value.next_tag().is_some() {
-                                return Err(invalid());
-                            }
-                        }
-                        if id.as_deref() != Some(instance_id)
-                            || state.as_deref().is_none_or(str::is_empty)
+                ElementEnd::Empty => {
+                    stack.pop().ok_or_else(invalid)?;
+                }
+                ElementEnd::Open => {}
+            },
+            Token::Text { text } => {
+                let text = text.as_str();
+                // Entity expansion is unnecessary for IDs and lifecycle names.
+                if text.contains('&') {
+                    return Err(invalid());
+                }
+                let slot = match stack.last() {
+                    Some(&"InstanceId") => &mut id,
+                    Some(&"LifecycleState") => &mut state,
+                    Some(&"NextToken") => return Err(invalid()),
+                    _ => {
+                        if !text.trim().is_empty()
+                            && matches!(
+                                stack.last(),
+                                None | Some(&ROOT | &RESULT | &ITEMS | &"member")
+                            )
                         {
                             return Err(invalid());
                         }
+                        continue;
                     }
+                };
+                if slot.replace(text.to_owned()).is_some() {
+                    return Err(invalid());
                 }
-                _ => {}
             }
+            Token::Declaration { .. } => {}
+            Token::Comment { .. } if !scalar => {}
+            // CDATA, processing instructions and DTDs are outside this protocol.
+            _ => return Err(invalid()),
         }
     }
-    if !result_seen || !instances_seen {
+    if !stack.is_empty()
+        || !root_seen
+        || !result_seen
+        || !instances_seen
+        || (member_seen
+            && (id.as_deref() != Some(instance_id) || state.as_deref().is_none_or(str::is_empty)))
+    {
         return Err(invalid());
     }
     Ok(state)

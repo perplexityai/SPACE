@@ -53,9 +53,24 @@ async fn terminate_error_response_includes_code_and_message() {
 #[tokio::test]
 async fn describe_one_instance_decodes_complete_evidence() {
     let member = "<member><InstanceId>i-1234567890abcdef0</InstanceId><LifecycleState>Terminating:Wait</LifecycleState><HealthStatus>HEALTHY</HealthStatus></member>";
-    for (members, expected) in [(member, Some("Terminating:Wait")), ("", None)] {
+    for (contents, expected) in [
+        (
+            format!("<AutoScalingInstances>{member}</AutoScalingInstances>"),
+            Some("Terminating:Wait"),
+        ),
+        ("<AutoScalingInstances></AutoScalingInstances>".into(), None),
+        ("<AutoScalingInstances/><NextToken/>".into(), None),
+        (
+            "<AutoScalingInstances/><NextToken></NextToken>".into(),
+            None,
+        ),
+        (
+            format!("<AutoScalingInstances>{member}</AutoScalingInstances><NextToken/>"),
+            Some("Terminating:Wait"),
+        ),
+    ] {
         let body = format!(
-            r#"<DescribeAutoScalingInstancesResponse xmlns="https://autoscaling.amazonaws.com/doc/2011-01-01/"><DescribeAutoScalingInstancesResult><AutoScalingInstances>{members}</AutoScalingInstances></DescribeAutoScalingInstancesResult><ResponseMetadata><RequestId>example</RequestId></ResponseMetadata></DescribeAutoScalingInstancesResponse>"#
+            r#"<DescribeAutoScalingInstancesResponse xmlns="https://autoscaling.amazonaws.com/doc/2011-01-01/"><DescribeAutoScalingInstancesResult>{contents}</DescribeAutoScalingInstancesResult><ResponseMetadata><RequestId>example</RequestId></ResponseMetadata></DescribeAutoScalingInstancesResponse>"#
         );
         let transport = RecordingTransport::new(vec![QueryResponse::new(StatusCode::OK, body)]);
         let client = Client::with_transport("us-west-2", credentials_provider(), transport.clone());
@@ -89,6 +104,27 @@ fn describe_rejects_incomplete_or_ambiguous_evidence() {
         "<AutoScalingInstances>{member}</AutoScalingInstances>"
     ));
     for body in [
+        complete.replace("InService", "InService<!-- separator -->Bogus"),
+        complete.replace("InService", "<![CDATA[InService]]>"),
+        complete.replace("InService", "InService<?separator value?>Bogus"),
+        complete.replace("</AutoScalingInstances>", "</AutoScalingInstances><NextToken>mo<!-- separator -->re</NextToken>"),
+        complete.replace("</AutoScalingInstances>", "</AutoScalingInstances><NextToken> </NextToken>"),
+        complete.replace("</AutoScalingInstances>", "</AutoScalingInstances><NextToken>&invalid;</NextToken>"),
+        complete.replace("InService", "InService<![CDATA[Bogus]]>"),
+        complete.replace("i-1234567890abcdef0", "i-1234567890<!-- separator -->abcdef0"),
+        complete.replace("InService", "In&#83;ervice"),
+        complete.replace("</InstanceId>", "</InstanceId><InstanceId>i-1234567890abcdef0</InstanceId>"),
+        complete.replace("</DescribeAutoScalingInstancesResult>", "</DescribeAutoScalingInstancesResult><DescribeAutoScalingInstancesResult><AutoScalingInstances/></DescribeAutoScalingInstancesResult>"),
+        complete.replace("</member>", "</member><member/>"),
+        complete.replace("</member>", "</member><extra><member/></extra>"),
+        complete.replace("</AutoScalingInstances>", "</AutoScalingInstances><NextToken/><NextToken/>"),
+        complete.replace("</AutoScalingInstances>", "</AutoScalingInstances><NextToken><![CDATA[more]]></NextToken>"),
+        complete.replace("</AutoScalingInstances>", "</AutoScalingInstances><NextToken><!-- separator -->more</NextToken>"),
+        complete.replace("</AutoScalingInstances>", "</AutoScalingInstances><NextToken><nested>more</nested></NextToken>"),
+        complete.replace("</AutoScalingInstances>", "</AutoScalingInstances><extra bad=\"&invalid;\"/><NextToken>more</NextToken>"),
+        complete.replace("</AutoScalingInstances>", "</AutoScalingInstances><extra bad=\"&invalid;\"/><AutoScalingInstances/>"),
+        complete.replace("</DescribeAutoScalingInstancesResponse>", "<extra><NextToken>more</NextToken></extra></DescribeAutoScalingInstancesResponse>"),
+        complete.replace("</member>", "</x:member>"),
         "<WrongResponse/>".to_owned(),
         response(""),
         response("<AutoScalingInstances><member/></AutoScalingInstances>"),
