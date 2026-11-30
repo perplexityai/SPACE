@@ -123,6 +123,16 @@ export function DrainPreviewPanel({
           />
         </>
       ) : null}
+      {result?.orphanInventoryCoverage ? (
+        <Descriptions size="small" column={1} title="Orphan inventory coverage">
+          <Descriptions.Item label="Gateway run directories">
+            {result.orphanInventoryCoverage.gateway_run_dirs === 'enumerated' ? 'Enumerated' : 'Confirmed absent'}
+          </Descriptions.Item>
+          <Descriptions.Item label="Forward chain (root network namespace only)">
+            {result.orphanInventoryCoverage.root_forward_chain === 'enumerated' ? 'Enumerated' : 'Confirmed absent'}
+          </Descriptions.Item>
+        </Descriptions>
+      ) : null}
       {preview ? (
         <>
           <Descriptions size="small" column={2}>

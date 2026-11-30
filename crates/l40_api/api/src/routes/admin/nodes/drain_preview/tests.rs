@@ -8,8 +8,9 @@ use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, re
 use pplx_space_rpc_contracts::drain_node_signals::DRAIN_CALL_IN_PROGRESS_MARKER;
 use pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER;
 use pplx_space_sbx_mgr_client::proto::{
-    ArtifactKind, DrainBlocked, DrainEvacuated, DrainPending, DrainPreviewEvidence, DrainReport,
-    DrainWait, PreviewDrainNodeResponse,
+    ArtifactKind, DrainBlocked, DrainEvacuated, DrainOrphanInventoryCoverage,
+    DrainOrphanResourceState, DrainPending, DrainPreviewEvidence, DrainReport, DrainWait,
+    PreviewDrainNodeResponse,
 };
 use pplx_space_sql_locator::sql;
 
@@ -61,7 +62,13 @@ fn report() -> PreviewDrainNodeResponse {
 fn full_empty() -> PreviewDrainNodeResponse {
     PreviewDrainNodeResponse {
         report: Some(DrainReport::default()),
-        full_evidence: Some(DrainPreviewEvidence::default()),
+        full_evidence: Some(DrainPreviewEvidence {
+            orphan_inventory_coverage: Some(DrainOrphanInventoryCoverage {
+                gateway_run_dirs: DrainOrphanResourceState::Enumerated.into(),
+                root_forward_chain: DrainOrphanResourceState::Absent.into(),
+            }),
+            ..Default::default()
+        }),
     }
 }
 
@@ -1282,6 +1289,39 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
             }),
         ),
         (
+            "missing-coverage".to_owned(),
+            Ok(PreviewDrainNodeResponse {
+                report: Some(DrainReport::default()),
+                full_evidence: Some(DrainPreviewEvidence::default()),
+            }),
+        ),
+        (
+            "unrecognized-coverage".to_owned(),
+            Ok(PreviewDrainNodeResponse {
+                report: Some(DrainReport::default()),
+                full_evidence: Some(DrainPreviewEvidence {
+                    orphan_inventory_coverage: Some(DrainOrphanInventoryCoverage {
+                        gateway_run_dirs: DrainOrphanResourceState::Enumerated.into(),
+                        root_forward_chain: i32::MAX,
+                    }),
+                    ..Default::default()
+                }),
+            }),
+        ),
+        (
+            "unspecified-coverage".to_owned(),
+            Ok(PreviewDrainNodeResponse {
+                report: Some(DrainReport::default()),
+                full_evidence: Some(DrainPreviewEvidence {
+                    orphan_inventory_coverage: Some(DrainOrphanInventoryCoverage {
+                        gateway_run_dirs: DrainOrphanResourceState::Unspecified.into(),
+                        root_forward_chain: DrainOrphanResourceState::Absent.into(),
+                    }),
+                    ..Default::default()
+                }),
+            }),
+        ),
+        (
             "unmarked-abort".to_owned(),
             Err(DrainPreviewError::from_status(tonic::Status::aborted(
                 "the transaction was aborted",
@@ -1327,6 +1367,19 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
     assert_eq!(body["verdict"], "unknown");
     assert_eq!(body["reasons"][0]["code"], "unsupported_version");
 
+    for name in [
+        "missing-coverage",
+        "unrecognized-coverage",
+        "unspecified-coverage",
+    ] {
+        let node = insert_node(pool, "worker", "k8s", name).await?;
+        let (status, body) = get(node).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{name}: {body}");
+        assert_eq!(body["verdict"], "unknown");
+        assert_eq!(body["reasons"][0]["code"], "orphan_inventory_incomplete");
+        assert_eq!(body.get("orphan_inventory_coverage"), None);
+        assert_eq!(body.get("warm_pool_evictions"), None);
+    }
     for name in ["unmarked-abort", "unmarked-precondition"] {
         let node = insert_node(pool, "worker", "k8s", name).await?;
         let (status, body) = get(node).await;
@@ -1395,6 +1448,10 @@ async fn a_full_receipt_and_current_eligible_node_can_be_clean() -> TestResult {
     );
     assert_eq!(body["reasons"], serde_json::json!([]));
     assert_eq!(body["warm_pool_evictions"], 0);
+    assert_eq!(
+        body["orphan_inventory_coverage"],
+        serde_json::json!({"gateway_run_dirs": "enumerated", "root_forward_chain": "absent"})
+    );
     Ok(())
 }
 

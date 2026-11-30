@@ -15,12 +15,14 @@ import {
 } from './drain-preview.ts';
 
 const NODE = '0b4f5c1e-7d2a-4c9b-9f31-2a6e8d0c5b17';
+const COVERAGE = { gateway_run_dirs: 'enumerated', root_forward_chain: 'absent' };
 
 const preview = (over = {}) => ({
   node_id: NODE,
   evacuated: [],
   pending: [],
   blocked: [],
+  orphan_inventory_coverage: COVERAGE,
   ...over,
 });
 
@@ -47,6 +49,8 @@ test('legacy successes and malformed verdicts never render as CLEAN', () => {
     preview({ verdict: 'clean', checked_at: 'yesterday', reasons: [] }),
     preview({ verdict: 'clean', checked_at: CHECKED, reasons: [{}] }),
     preview({ verdict: 'future', checked_at: CHECKED, reasons: [] }),
+    preview({ verdict: 'clean', checked_at: CHECKED, reasons: [], orphan_inventory_coverage: undefined }),
+    preview({ verdict: 'clean', checked_at: CHECKED, reasons: [], orphan_inventory_coverage: { ...COVERAGE, root_forward_chain: 'unrecognized' } }),
   ]) {
     assert.equal(previewReadiness(data).verdict, 'unknown');
   }
@@ -57,7 +61,9 @@ test('ordinary planned work does not override the complete server verdict', () =
     verdict: 'clean', checked_at: CHECKED, reasons: [],
     pending: [pending('a', 'moving', true), pending('b', 'external', true)],
   });
-  assert.deepEqual(previewReadiness(value), { verdict: 'clean', checkedAt: CHECKED, reasons: [] });
+  assert.deepEqual(previewReadiness(value), {
+    verdict: 'clean', checkedAt: CHECKED, reasons: [], orphanInventoryCoverage: COVERAGE,
+  });
 });
 
 test('the readiness badge counts a reason once across sources', () => {

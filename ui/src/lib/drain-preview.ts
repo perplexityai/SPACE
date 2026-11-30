@@ -64,6 +64,7 @@ export interface DrainPreview {
   checked_at?: string;
   reasons?: PreviewReason[];
   warm_pool_evictions?: number;
+  orphan_inventory_coverage?: OrphanInventoryCoverage;
 }
 
 export function previewPath(nodeId: string): string {
@@ -71,6 +72,13 @@ export function previewPath(nodeId: string): string {
 }
 
 export type PreviewVerdict = 'clean' | 'not_clean' | 'unknown';
+
+export type InventoryState = 'enumerated' | 'absent';
+
+export interface OrphanInventoryCoverage {
+  gateway_run_dirs: InventoryState;
+  root_forward_chain: InventoryState;
+}
 
 export interface PreviewReason {
   code: string;
@@ -83,6 +91,7 @@ export interface Readiness {
   verdict: PreviewVerdict;
   checkedAt?: string;
   reasons: PreviewReason[];
+  orphanInventoryCoverage?: OrphanInventoryCoverage;
 }
 
 // The waits a drain finishes through on its own: its own work (`moving`), and
@@ -105,6 +114,15 @@ function isPreviewReason(value: unknown): value is PreviewReason {
     (detail === undefined || typeof detail === 'string');
 }
 
+function orphanInventoryCoverage(value: unknown): OrphanInventoryCoverage | undefined {
+  if (value === null || typeof value !== 'object') return;
+  const { gateway_run_dirs, root_forward_chain } = value as Partial<OrphanInventoryCoverage>;
+  if ((gateway_run_dirs === 'enumerated' || gateway_run_dirs === 'absent') &&
+      (root_forward_chain === 'enumerated' || root_forward_chain === 'absent')) {
+    return { gateway_run_dirs, root_forward_chain };
+  }
+}
+
 // An old API can return 200 and an empty report. Only the explicit,
 // structurally complete readiness response may render a green badge.
 export function previewReadiness(value: unknown, failed = false): Readiness {
@@ -112,16 +130,23 @@ export function previewReadiness(value: unknown, failed = false): Readiness {
   const checkedAt = typeof fields.checked_at === 'string' && Number.isFinite(Date.parse(fields.checked_at))
     ? fields.checked_at : undefined;
   const reasons = Array.isArray(fields.reasons) ? fields.reasons.filter(isPreviewReason) : [];
+  const coverage = orphanInventoryCoverage(fields.orphan_inventory_coverage);
   if (!checkedAt || !Array.isArray(fields.reasons) || reasons.length !== fields.reasons.length ||
       (fields.verdict !== 'clean' && fields.verdict !== 'not_clean' && fields.verdict !== 'unknown') ||
       (fields.verdict === 'clean' && reasons.length !== 0) ||
-      (fields.verdict === 'not_clean' && reasons.length === 0)) {
+      (fields.verdict === 'not_clean' && reasons.length === 0) ||
+      (!failed && fields.verdict !== 'unknown' && !coverage)) {
     return {
       verdict: 'unknown',
       reasons: failed ? reasons : [{ source: 'api', code: 'invalid_evidence', detail: 'The API did not return a complete readiness verdict.' }],
     };
   }
-  return { verdict: failed ? 'unknown' : fields.verdict, checkedAt, reasons };
+  return {
+    verdict: failed ? 'unknown' : fields.verdict,
+    checkedAt,
+    reasons,
+    ...(coverage ? { orphanInventoryCoverage: coverage } : {}),
+  };
 }
 
 const ACTIVITY_CODES = new Set([

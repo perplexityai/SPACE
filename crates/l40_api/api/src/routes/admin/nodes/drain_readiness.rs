@@ -17,8 +17,8 @@ use pplx_space_sandbox_store::{
     },
 };
 use pplx_space_sbx_mgr_client::proto::{
-    ArtifactKind, DrainFindingCode, DrainLocalCleanup, DrainLocalLifecycle, DrainPendingReason,
-    DrainPreviewEvidence, DrainReport,
+    ArtifactKind, DrainFindingCode, DrainLocalCleanup, DrainLocalLifecycle,
+    DrainOrphanResourceState, DrainPendingReason, DrainPreviewEvidence, DrainReport,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -135,8 +135,32 @@ pub(super) struct Reason {
 #[derive(Default)]
 pub(super) struct Readiness {
     reasons: Vec<Reason>,
+    orphan_inventory_coverage: Option<OrphanInventoryCoverage>,
     // Present only after both evidence sources completed the cross-check.
     warm_pool_evictions: Option<usize>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum InventoryState {
+    Enumerated,
+    Absent,
+}
+
+impl InventoryState {
+    fn from_wire(value: i32) -> Option<Self> {
+        match DrainOrphanResourceState::try_from(value).ok()? {
+            DrainOrphanResourceState::Enumerated => Some(Self::Enumerated),
+            DrainOrphanResourceState::Absent => Some(Self::Absent),
+            DrainOrphanResourceState::Unspecified => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct OrphanInventoryCoverage {
+    gateway_run_dirs: InventoryState,
+    root_forward_chain: InventoryState,
 }
 
 impl Readiness {
@@ -170,9 +194,12 @@ impl Readiness {
     }
 
     pub fn local_evidence_invalid(&self) -> bool {
-        self.reasons
-            .iter()
-            .any(|reason| matches!(reason.code, Code::EvidenceLimit | Code::InvalidEvidence))
+        self.reasons.iter().any(|reason| {
+            matches!(
+                reason.code,
+                Code::EvidenceLimit | Code::InvalidEvidence | Code::OrphanInventoryIncomplete
+            )
+        })
     }
 
     pub fn body(self, mut body: serde_json::Value, status: StatusCode) -> serde_json::Value {
@@ -225,6 +252,12 @@ impl Readiness {
             serde_json::json!(jiff::Timestamp::now().to_string()),
         );
         fields.insert("reasons".into(), serde_json::json!(self.reasons));
+        if let Some(coverage) = self.orphan_inventory_coverage {
+            fields.insert(
+                "orphan_inventory_coverage".into(),
+                serde_json::json!(coverage),
+            );
+        }
         if let Some(count) = self.warm_pool_evictions {
             fields.insert("warm_pool_evictions".into(), serde_json::json!(count));
         }
@@ -279,6 +312,24 @@ pub(super) fn read_node_evidence(
     readiness: &mut Readiness,
 ) -> BTreeMap<SandboxId, LocalRow> {
     let mut rows = BTreeMap::new();
+    readiness.orphan_inventory_coverage =
+        evidence
+            .orphan_inventory_coverage
+            .as_ref()
+            .and_then(|coverage| {
+                Some(OrphanInventoryCoverage {
+                    gateway_run_dirs: InventoryState::from_wire(coverage.gateway_run_dirs)?,
+                    root_forward_chain: InventoryState::from_wire(coverage.root_forward_chain)?,
+                })
+            });
+    if readiness.orphan_inventory_coverage.is_none() {
+        readiness.push(
+            Code::OrphanInventoryIncomplete,
+            Source::Node,
+            None,
+            Some("the node did not establish gateway run directory and root network namespace forward-chain coverage".into()),
+        );
+    }
     if [
         evidence.rows.len(),
         evidence.findings.len(),
@@ -803,7 +854,9 @@ pub(super) fn cross_check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pplx_space_sbx_mgr_client::proto::{DrainPending, DrainPreviewRow};
+    use pplx_space_sbx_mgr_client::proto::{
+        DrainOrphanInventoryCoverage, DrainPending, DrainPreviewRow,
+    };
 
     fn evaluate(
         lifecycle: DrainLocalLifecycle,
@@ -811,6 +864,10 @@ mod tests {
     ) -> (StatusCode, serde_json::Value) {
         let sandbox_id = SandboxId::new().to_string();
         let evidence = DrainPreviewEvidence {
+            orphan_inventory_coverage: Some(DrainOrphanInventoryCoverage {
+                gateway_run_dirs: DrainOrphanResourceState::Enumerated.into(),
+                root_forward_chain: DrainOrphanResourceState::Enumerated.into(),
+            }),
             rows: vec![DrainPreviewRow {
                 sandbox_id: sandbox_id.clone(),
                 lifecycle: lifecycle.into(),
