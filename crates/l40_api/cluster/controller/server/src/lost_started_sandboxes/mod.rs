@@ -516,20 +516,24 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
                 .list_candidates(self.config.batch_size, self.scan_after)
                 .await
             {
-                Ok(rows) => rows,
+                Ok(rows) => {
+                    // A short page ends the sweep; the next tick starts from
+                    // the beginning. Advance before acting so a tick that
+                    // rate-limits still moves forward.
+                    self.scan_after = if rows.len() < self.config.batch_size as usize {
+                        None
+                    } else {
+                        rows.last().map(|candidate| candidate.sandbox_id)
+                    };
+                    rows
+                }
                 Err(err) => {
+                    // Keep the cursor, so the next tick retries this page
+                    // rather than restarting the sweep. The census still runs.
                     tracing::warn!(error = %err, "lost_started_sandboxes: list_candidates failed");
                     Vec::new()
                 }
             }
-        };
-        // A short page ends the sweep; the next tick starts from the
-        // beginning. Advance before acting so a tick that rate-limits still
-        // moves forward.
-        self.scan_after = if candidates.len() < self.config.batch_size as usize {
-            None
-        } else {
-            candidates.last().map(|candidate| candidate.sandbox_id)
         };
         report.scanned = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
 
@@ -540,6 +544,9 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
             .presence
             .live_node_names()
             .filter(|names| !names.is_empty());
+        // Sampled with the membership, before any await, so the census judges
+        // a node's readiness and its presence from the same reflector state.
+        let not_ready = self.presence.not_ready_node_names();
         match &live_nodes {
             Some(names) => self.absent_since.retain(|name, _| !names.contains(name)),
             None => self.absent_since.clear(),
@@ -636,6 +643,7 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
         if self.config.census_enabled {
             self.census(
                 live_nodes.as_ref(),
+                not_ready,
                 &mut absent_since,
                 &mut verdicts,
                 &mut report,
@@ -656,6 +664,7 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
     async fn census(
         &mut self,
         live_nodes: Option<&HashSet<String>>,
+        not_ready: Option<HashSet<String>>,
         absent_since: &mut HashMap<String, tokio::time::Instant>,
         verdicts: &mut HashMap<String, CachedVerdict>,
         report: &mut TickReport,
@@ -667,7 +676,6 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
             tracing::debug!("lost_started_sandboxes: census skipped; node membership unknown");
             return;
         };
-        let not_ready = self.presence.not_ready_node_names();
         match &not_ready {
             Some(names) => self.not_ready_since.retain(|name, _| names.contains(name)),
             None => self.not_ready_since.clear(),

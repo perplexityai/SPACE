@@ -18,6 +18,7 @@
 //! - T10 `t10_failed_direct_node_lookup_defers`
 //! - T11 `t11_run_stops_mid_tick_when_cancelled`
 //! - T12 `t12_absence_must_last_the_grace_and_restarts_on_return`
+//! - T15 `t15_failed_page_read_keeps_the_cursor`
 //!
 //! ## S - Stranded-sandbox census (fake sink and lookup)
 //! - S1 `s1_census_separates_gone_from_unverifiable`
@@ -50,6 +51,7 @@
 //! - P12 `p12_census_counts_running_and_at_rest_residents`
 //! - P13 `p13_old_deleted_node_with_a_durable_suspend_is_not_a_suspect`
 //! - P14 `p14_recently_deleted_node_with_a_local_only_suspend_counts_at_rest`
+//! - P15 `p15_resident_with_an_in_flight_upload_counts_once`
 
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
@@ -213,6 +215,10 @@ struct FakeSinkState {
     count_calls: Vec<NodeId>,
     /// Makes one census read fail or never return.
     census_fault: Option<(CensusStage, CensusFault)>,
+    /// Makes the next `list_candidates` call fail.
+    fail_next_list: bool,
+    /// `node_residents` attempts, counted before any fault.
+    residents_calls: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -330,6 +336,14 @@ impl FakeSink {
         self.0.lock().unwrap().census_fault = Some((stage, fault));
     }
 
+    fn fail_next_list(&self) {
+        self.0.lock().unwrap().fail_next_list = true;
+    }
+
+    fn residents_calls(&self) -> u32 {
+        self.0.lock().unwrap().residents_calls
+    }
+
     fn heal_census(&self) {
         self.0.lock().unwrap().census_fault = None;
     }
@@ -366,6 +380,9 @@ impl LostStartedSink for Arc<FakeSink> {
     ) -> Result<Vec<LostCandidate>, sqlx::Error> {
         let mut state = self.0.lock().unwrap();
         state.list_calls.push(after);
+        if std::mem::take(&mut state.fail_next_list) {
+            return Err(sqlx::Error::PoolTimedOut);
+        }
         if state.pages.is_empty() {
             return Ok(Vec::new());
         }
@@ -379,6 +396,7 @@ impl LostStartedSink for Arc<FakeSink> {
     }
 
     async fn node_residents(&self) -> Result<Vec<NodeResidents>, sqlx::Error> {
+        self.0.lock().unwrap().residents_calls += 1;
         if let Some(fault) = self.census_fault(CensusStage::Residents) {
             return fault.strike().await;
         }
@@ -598,6 +616,39 @@ async fn t6_cursor_advances_on_a_full_page_and_wraps_on_a_short_one() {
     assert_eq!(
         sink.0.lock().unwrap().list_calls,
         vec![None, Some(last), None]
+    );
+}
+
+#[tokio::test]
+async fn t15_failed_page_read_keeps_the_cursor() {
+    let full: Vec<LostCandidate> = (0..2)
+        .map(|_| candidate(registered("live", None)))
+        .collect();
+    let last = full.last().unwrap().sandbox_id;
+    let sink = FakeSink::new(vec![full, vec![candidate(registered("live", None))]]);
+    let lookup = Arc::new(FakeLookup::default().live("live"));
+    let config = ReconcilerConfig {
+        batch_size: 2,
+        ..config()
+    };
+    let mut reconciler = Reconciler::new(config, sink.clone(), lookup.clone(), presence());
+
+    reconciler.tick().await;
+    sink.fail_next_list();
+    let failed = reconciler.tick().await;
+    reconciler.tick().await;
+    reconciler.tick().await;
+
+    assert_eq!(failed.scanned, 0);
+    assert_eq!(
+        sink.residents_calls(),
+        4,
+        "the census runs on a failed page read"
+    );
+    assert_eq!(
+        sink.0.lock().unwrap().list_calls,
+        vec![None, Some(last), Some(last), None],
+        "a failed read retries the same page; a short page then wraps"
     );
 }
 
@@ -1490,6 +1541,50 @@ mod postgres_backed {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn p15_resident_with_an_in_flight_upload_counts_once() -> TestResult {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        let seeded = seed_stuck(&db.pool, true).await?;
+        let store = LostStartedDbStore::new(db.pool.clone(), ResidencyEvidence::LifecycleOnly);
+        assert_eq!(census_counts(&store, seeded.node_id).await?, counts(1, 0));
+
+        // Still resident on the node, its suspend upload from the node in
+        // flight and no durable copy: at rest once, not also running.
+        let suspending = SandboxId::new();
+        sqlx::query(sql!(
+            "INSERT INTO sandboxes
+                (id, user_id, org_id, managed_by, lifecycle, placement,
+                 active_node_id, target_node_id, network_policy_generation,
+                 placement_changed_at, last_command_at, last_access_at)
+             VALUES ($1, $2::uuid, $3::uuid, 'k8s', 'suspending', 'on_node',
+                     $4, $4, 1, NOW() - INTERVAL '1 hour',
+                     NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour')"
+        ))
+        .bind(suspending)
+        .bind(SEED_USER_ID)
+        .bind(SEED_ORG_ID)
+        .bind(seeded.node_id)
+        .execute(&db.pool)
+        .await?;
+        insert_snapshot(
+            &db.pool,
+            suspending,
+            "creating",
+            "1 minute",
+            Some(seeded.node_id),
+        )
+        .await?;
+        assert_eq!(census_counts(&store, seeded.node_id).await?, counts(1, 1));
+
+        // With a durable copy the upload isn't stranded, so the resident is
+        // running again, still once.
+        insert_snapshot(&db.pool, suspending, "ready", "30 seconds", None).await?;
+        assert_eq!(census_counts(&store, seeded.node_id).await?, counts(2, 0));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn p10_flip_rechecks_restore_sources_and_generation() -> TestResult {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
@@ -1730,8 +1825,11 @@ async fn s2_live_ready_nodes_and_empty_counts_are_not_reported() {
     sink.with_node(listed, registered("listed", None), counts(4, 0));
     sink.with_node(ec2_live, registered("ec2-live", None), counts(4, 0));
     sink.with_node(api_live, registered("api-live", None), counts(4, 0));
-    // Gone, but every resident is at rest with a durable copy.
-    sink.with_node(NodeId::new(), SourceNode::RowDeleted, counts(0, 0));
+    // Gone, with a resident in the first pass, but the second pass finds it
+    // at rest with a durable copy.
+    let durable_only = NodeId::new();
+    sink.with_node(durable_only, SourceNode::RowDeleted, counts(0, 0));
+    sink.set_residents(durable_only, 1, counts(0, 0));
     let lookup = Arc::new(FakeLookup::default().live("ec2-live"));
     let presence = Arc::new(FakePresence::listing(&["listed"]).existing("api-live"));
     let mut reconciler = Reconciler::new(config(), sink.clone(), lookup.clone(), presence);
@@ -1749,6 +1847,10 @@ async fn s2_live_ready_nodes_and_empty_counts_are_not_reported() {
     for live in [listed, ec2_live, api_live] {
         assert!(!counted.contains(&live), "live nodes get no second pass");
     }
+    assert!(
+        counted.contains(&durable_only),
+        "the durable-only node reaches the second pass"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1854,6 +1956,7 @@ async fn s6_cold_reflector_skips_the_census() {
     let report = reconciler.tick().await;
 
     assert!(report.stranded_nodes.is_empty());
+    assert_eq!(sink.residents_calls(), 0, "a cold tick reads nothing");
     assert!(sink.count_calls().is_empty());
 }
 
@@ -2027,6 +2130,7 @@ async fn assert_census_skipped(stage: CensusStage, fault: CensusFault, reason: C
     assert_eq!(report.census_skipped, Some(CensusSkip { stage, reason }));
     assert!(report.stranded_nodes.is_empty(), "no partial census");
     assert!(report.stranded_sandboxes.is_empty(), "no partial census");
+    assert_eq!(sink.residents_calls(), 1, "no retry in the tick");
     let count_reads = usize::from(stage == CensusStage::Counts);
     assert_eq!(
         sink.count_calls().len(),

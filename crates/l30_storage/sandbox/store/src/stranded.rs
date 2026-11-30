@@ -11,7 +11,9 @@ use std::time::Duration;
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sandbox_portability::current_disk_artifact_backup_ready;
+use pplx_space_sandbox_portability::{
+    current_disk_artifact_backup_ready, snapshot_durable_for_source_release,
+};
 use pplx_space_sandbox_residency::{
     ResidencyEvidence, occupies_node_predicate, resident_lifecycle,
 };
@@ -131,10 +133,31 @@ fn active_node_counts_query(residency: ResidencyEvidence) -> String {
     let resident = resident_lifecycle("s");
     let occupies = occupies_node_predicate("s", "s.active_node_id", residency);
     let durable = current_disk_artifact_backup_ready("s");
+    let upload_durable = snapshot_durable_for_source_release("s");
     sql!(
         format!(
             "SELECT s.active_node_id,
-                    COUNT(*) FILTER (WHERE {resident} AND {occupies}) AS running,
+                    COUNT(*) FILTER (
+                        WHERE {resident} AND {occupies}
+                          -- Classify each sandbox once per node: the admin
+                          -- console's local snapshots, the other half of the
+                          -- second pass, already count a resident whose
+                          -- current-placement full upload from this node is in
+                          -- flight with no durable copy.
+                          AND NOT CASE
+                              WHEN EXISTS (
+                                  SELECT 1
+                                    FROM snapshots up
+                                   WHERE up.sandbox_id = s.id
+                                     AND up.source_node_id = s.active_node_id
+                                     AND up.type = 'full'
+                                     AND up.state = 'creating'
+                                     AND (s.placement_changed_at IS NULL
+                                          OR up.timestamp >= s.placement_changed_at)
+                              ) THEN NOT {upload_durable}
+                              ELSE FALSE
+                          END
+                    ) AS running,
                     COUNT(*) FILTER (
                         WHERE s.lifecycle = 'stopped' AND NOT {durable}
                     ) AS stopped_without_copy
@@ -157,7 +180,10 @@ static ACTIVE_NODE_COUNTS_CENSUS_AWARE: LazyLock<String> =
 /// `residency`, for the suspect `node_ids`:
 ///
 /// - `running`: the drain gate's residents, [`resident_lifecycle`] and
-///   [`occupies_node_predicate`], whose state lived only on the node;
+///   [`occupies_node_predicate`], whose state lived only on the node, minus
+///   those the admin console's local snapshots already count: a resident
+///   (say `suspending`) with a current-placement full upload from this node
+///   in flight and no durable copy ([`snapshot_durable_for_source_release`]);
 /// - `stopped_without_copy`: `stopped` residents whose pinned disk artifact
 ///   has no ready backup ([`current_disk_artifact_backup_ready`], the proof
 ///   a stopped evacuation releases its node on). A stopped sandbox keeps its
