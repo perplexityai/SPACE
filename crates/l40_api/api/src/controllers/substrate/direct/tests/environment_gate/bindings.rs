@@ -53,13 +53,7 @@ async fn a_pull_takes_the_builds_binding_when_its_release_records_none() -> Test
     );
 
     // A build no node holds yet takes its release's binding.
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id)
-         VALUES ($1, 'unheld', NULL, '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
-    .await?;
+    insert_template_if_absent(&fixture.pool, "unheld").await?;
     sqlx::query(sql!(
         "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
          VALUES ('unheld', 'fc', $1, jsonb_build_object('environment', $2::TEXT))"
@@ -77,15 +71,15 @@ async fn a_pull_takes_the_builds_binding_when_its_release_records_none() -> Test
     // An inventory row recorded under a legacy unprefixed hash binds a pull
     // that names the build's `sha256:` spelling.
     let unprefixed = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff";
-    insert_template_inventory(&fixture.pool, holder, "legacy-spelled", unprefixed, "9.0.0").await?;
-    sqlx::query(sql!(
-        "UPDATE node_template_inventory
-         SET execution_metadata = jsonb_build_object('environment', $2::TEXT)
-         WHERE node_id = $1 AND template_name = 'legacy-spelled'"
-    ))
-    .bind(holder)
-    .bind(E1)
-    .execute(&fixture.pool)
+    publish_template_inventory(
+        &fixture.pool,
+        holder,
+        "legacy-spelled",
+        unprefixed,
+        "9.0.0",
+        0,
+        Some(E1),
+    )
     .await?;
     let pulled: BTreeSet<NodeId> = gated(&fixture, On)
         .pull_on_create_worker_candidates(
@@ -102,22 +96,15 @@ async fn a_pull_takes_the_builds_binding_when_its_release_records_none() -> Test
     // And one recorded under the `sha256:` spelling binds a pull that names
     // the legacy unprefixed one, as a tag left on a legacy release reports.
     let unprefixed = "2222333344445555666677778888999900001111bbbbccccddddeeeeffff0000";
-    insert_template_inventory(
+    publish_template_inventory(
         &fixture.pool,
         holder,
         "canonical-spelled",
         &format!("sha256:{unprefixed}"),
         "9.0.0",
+        0,
+        Some(E1),
     )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE node_template_inventory
-         SET execution_metadata = jsonb_build_object('environment', $2::TEXT)
-         WHERE node_id = $1 AND template_name = 'canonical-spelled'"
-    ))
-    .bind(holder)
-    .bind(E1)
-    .execute(&fixture.pool)
     .await?;
     let pulled: BTreeSet<NodeId> = gated(&fixture, On)
         .pull_on_create_worker_candidates("canonical-spelled", Some(unprefixed), "fc")
@@ -189,12 +176,7 @@ async fn a_candidates_own_report_doesnt_unbind_a_bound_build() -> TestResult {
 
     // With only the unproven node holding the build, the last-known fallback
     // runs too, and the build's binding gates it as well.
-    sqlx::query(sql!(
-        "DELETE FROM node_template_inventory WHERE node_id = $1"
-    ))
-    .bind(good)
-    .execute(&fixture.pool)
-    .await?;
+    forget_templates(&fixture.pool, good).await?;
     assert_eq!(
         cached_create(&on, BOUND_E1, CreateBootMode::Cold).await?,
         BTreeSet::new()
@@ -495,18 +477,15 @@ async fn a_pull_gates_a_holder_by_its_own_row_of_the_digest() -> TestResult {
         (other_digest, "sha256:another", Some(E0)),
     ];
     for (node, hash, environment) in rows {
-        insert_template_inventory(&fixture.pool, node, "spelled", hash, "9.0.0").await?;
-        sqlx::query(sql!(
-            "UPDATE node_template_inventory
-             SET execution_metadata = CASE WHEN $4::TEXT IS NULL THEN NULL
-                     ELSE jsonb_build_object('environment', $4::TEXT) END
-             WHERE node_id = $1 AND template_name = $2 AND content_hash = $3"
-        ))
-        .bind(node)
-        .bind("spelled")
-        .bind(hash)
-        .bind(environment)
-        .execute(&fixture.pool)
+        publish_template_inventory(
+            &fixture.pool,
+            node,
+            "spelled",
+            hash,
+            "9.0.0",
+            0,
+            environment,
+        )
         .await?;
     }
     let pull = |gate| {

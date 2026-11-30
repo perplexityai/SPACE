@@ -223,19 +223,15 @@ async fn insert_route_identity(
     node_id: NodeId,
     execution_generation: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities
-         (sandbox_id, route_generation, current_node_id, substrate_kind,
-          execution_generation, activation_attempt_id)
-         VALUES ($1, $3, $2, 'space', $3, $4)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(execution_generation)
-    .bind(SandboxActivationAttemptId::new())
-    .execute(pool)
-    .await?;
-    Ok(())
+    seed_route_identity(
+        pool,
+        sandbox_id,
+        node_id,
+        u64::try_from(execution_generation)?,
+        execution_generation,
+        SandboxActivationAttemptId::new().as_uuid(),
+    )
+    .await
 }
 
 /// Seeds `case`'s row on `source` and returns it as seeded.
@@ -296,11 +292,10 @@ async fn seed(
                 .await?;
         }
         Seed::MovedToDeleting => {
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle = 'deleting' WHERE id = $1"
-            ))
-            .bind(sandbox_id.as_uuid())
-            .execute(pool)
+            pplx_space_sandbox_store::delete::mark_deleting(
+                &mut *pool.acquire().await?,
+                sandbox_id,
+            )
             .await?;
         }
         Seed::Suspended | Seed::ExpiredToken | Seed::LiveLease => {}
