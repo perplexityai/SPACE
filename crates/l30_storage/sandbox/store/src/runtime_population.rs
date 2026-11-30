@@ -12,6 +12,11 @@ use pplx_space_sandbox_portability::{
 };
 use pplx_space_sql_locator::sql;
 
+#[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
+mod tests;
+
 /// One group of [`sandbox_population`]: sandboxes with the same binding
 /// record and lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -36,6 +41,49 @@ pub struct SandboxPopulationRow {
 /// Kubernetes evacuation is read off `evacuation_restore_target`, and a
 /// storage location already recorded on a pod isn't visible here. `$1` and
 /// `$2` are the Direct and Kubernetes `managed_by` values.
+///
+/// Each cohort projects narrow scalar columns (`environment_ref`, `recorded`,
+/// `lifecycle`, `runnable`, `malformed`) rather than raw `execution_metadata`
+/// (`jsonb`) so Cohort 3's `Sort` and the outer `GROUP BY` carry only the
+/// extracted `environment` string and boolean flags instead of full JSONB
+/// documents.
+///
+/// The non-`deleted` rows are partitioned into five disjoint cohorts by
+/// lifecycle and substrate (`sandboxes_managed_by_check` restricts `managed_by`
+/// to `$1` and `$2`) so each branch touches only the tables its binding rule
+/// consults, keeps `sn.type = 'full' AND sn.state = 'ready'` at top level for
+/// Kubernetes snapshot lookups (`idx_snapshots_sandbox_ready_latest_covering`),
+/// and stays below PostgreSQL's join-collapse limit:
+///
+/// 1. Lifecycles outside `suspended`, `restoring` and `failed` read only
+///    `sandbox_observed_states`, never probing `snapshots` or
+///    `sandbox_k8s_executions`.
+/// 2. Direct `suspended` and `restoring` rows (`managed_by = $1`) probe
+///    `snapshots` alone with `LIMIT 1`: source-node Direct restore uses the
+///    newest `full` snapshot regardless of upload state, and remote Direct
+///    restore's `no_newer_full_snapshot` guard never falls back past that
+///    newest `full` snapshot to an older `ready` one.
+/// 3. Steady-state Kubernetes `suspended` rows (`evacuation_restore_target IS NULL`)
+///    resolve their newest non-orphaned `ready` `full` snapshot with a
+///    left-deep `LEFT JOIN snapshots ... LEFT JOIN snapshot_storage_locations`
+///    and `DISTINCT ON (sb.id)` ordered by `(ssl.id IS NOT NULL) DESC,
+///    sn.timestamp DESC, sn.id DESC` rather than a `LIMIT 1` lateral
+///    (`idx_snapshot_storage_locations_snapshot_id_unique` keeps the storage
+///    join at most 1:1 per snapshot): when `stopped`/`deleted` rows dominate,
+///    PostgreSQL probes `snapshots` by `sandbox_id` per `suspended` row and
+///    `idx_snapshot_storage_locations_snapshot_id_unique` per matching `ready`
+///    `full` snapshot, and when `suspended` Kubernetes rows dominate the
+///    fleet, PostgreSQL can switch to set-based hash or merge joins instead of
+///    nested-loop index probes.
+/// 4. Kubernetes `restoring` rows and evacuating `suspended` rows evaluate
+///    `no_newer_full_snapshot` and `restore_retry_source_snapshot_is_current`
+///    only across that transient in-flight set, also backed by
+///    `idx_snapshots_sandbox_ready_latest_covering`.
+/// 5. `failed` rows check live observations first, then gate the
+///    `sandbox_k8s_executions` probe, `failed_repair_revert_eligibility` and
+///    repair snapshot selection behind `LIMIT 1` lateral subqueries so
+///    PostgreSQL keeps their `One-Time Filter`s intact instead of pulling
+///    nested `EXISTS` sublinks into the outer join graph.
 static SANDBOX_POPULATION_QUERY: LazyLock<String> = LazyLock::new(|| {
     let marked = snapshot_is_current_local_artifact("sb", "sn");
     let retry_source = restore_retry_source_snapshot_is_current("sb", "sn");
@@ -43,116 +91,209 @@ static SANDBOX_POPULATION_QUERY: LazyLock<String> = LazyLock::new(|| {
     let repair = failed_repair_revert_eligibility("sb");
     let (repairable, stale_marker) = (repair.eligible, repair.clear_marker);
     sql!(format!(
-        "SELECT binding.metadata ->> 'environment' AS environment_ref,
-                binding.recorded,
-                sb.lifecycle,
-                CASE
-                    WHEN sb.lifecycle = 'deleting' THEN FALSE
-                    WHEN sb.lifecycle = 'failed'
-                        THEN sos.sandbox_id IS NOT NULL
-                             OR (sb.managed_by = $2 AND (live.execution OR {repairable}))
-                    ELSE TRUE
-                END AS runnable,
-                (binding.metadata IS NOT NULL
-                 AND (jsonb_typeof(binding.metadata) <> 'object'
-                      OR (binding.metadata ? 'environment'
-                          AND jsonb_typeof(binding.metadata -> 'environment') NOT IN ('string', 'null'))))
-                    AS malformed,
+        "SELECT population.environment_ref,
+                population.recorded,
+                population.lifecycle,
+                population.runnable,
+                population.malformed,
                 COUNT(*) AS sandboxes
-         FROM sandboxes sb
-         LEFT JOIN sandbox_observed_states sos
-                -- A failed row's observation is evidence only while it looks
-                -- live, as the repair loop reads it: a status other than
-                -- failed, a pid, or a sandbox still assigned to a node.
-                -- Otherwise it predates the failure.
-                ON sos.sandbox_id = sb.id
-                AND (sb.lifecycle NOT IN ('suspended', 'restoring', 'failed')
-                     OR (sb.lifecycle = 'failed'
-                         AND (sos.status IS DISTINCT FROM 'failed'
-                              OR sos.pid IS NOT NULL
-                              OR sb.active_node_id IS NOT NULL)))
-         -- The repair loop's evidence that a failed sandbox's VM may still run
-         -- (`pplx_space_sandbox_store::repair::failed_repair_row_state_guards`):
-         -- an execution the Kubernetes substrate holds active or with a pod IP.
-         CROSS JOIN LATERAL (
-             SELECT EXISTS (
-                 SELECT 1 FROM sandbox_k8s_executions e
-                  WHERE e.sandbox_id = sb.id AND (e.active OR e.pod_ip IS NOT NULL)
-             ) AS execution
-         ) live
-         LEFT JOIN LATERAL (
-             SELECT sn.id, sn.execution_metadata
-             FROM snapshots sn
-             WHERE sn.sandbox_id = sb.id
-               AND sn.type = 'full'
-               AND (
-                   -- A sandbox a restore would bring back: its substrate's rule.
-                   (sb.lifecycle IN ('suspended', 'restoring')
-                    AND (
-                        (sb.managed_by = $1 AND (
-                            sb.lifecycle = 'suspended' OR {retry_source}
-                        ))
-                        OR (sb.managed_by = $2
-                            AND sn.state = 'ready'
-                            AND EXISTS (
-                                SELECT 1
-                                FROM snapshot_storage_locations ssl
-                                WHERE ssl.snapshot_id = sn.id AND ssl.orphaned_at IS NULL
-                            )
-                            AND (
-                                (sb.evacuation_restore_target IS NOT NULL AND (
-                                    {marked}
-                                    OR (sb.current_local_artifact_id IS NULL AND {newest_full})
-                                ))
-                                OR (sb.evacuation_restore_target IS NULL
-                                    AND sb.lifecycle = 'suspended'
-                                    AND (
-                                        {marked}
-                                        OR (
-                                            sb.current_local_artifact_id IS NULL
-                                            AND (sb.placement_changed_at IS NULL
-                                                 OR sn.timestamp >= sb.placement_changed_at)
-                                        )
-                                    ))
-                                OR (sb.evacuation_restore_target IS NULL
-                                    AND sb.lifecycle = 'restoring'
-                                    AND {retry_source})
-                            ))
-                    ))
-                   -- A failed sandbox the repair loop can revert to suspended,
-                   -- then restored from its durable suspend snapshot.
-                   -- Only Kubernetes runs the repair loop, and it leaves a row
-                   -- alone while its node still reports the VM live.
-                   OR (sb.lifecycle = 'failed'
-                       AND sb.managed_by = $2
-                       AND sos.sandbox_id IS NULL
-                       AND NOT live.execution
-                       AND {repairable}
-                       AND sn.state = 'ready'
-                       AND EXISTS (
-                           SELECT 1
-                           FROM snapshot_storage_locations ssl
-                           WHERE ssl.snapshot_id = sn.id AND ssl.orphaned_at IS NULL
-                       )
-                       -- Repair clears a marker no current backup holds, then
-                       -- restores as a markerless sandbox would.
-                       AND ({marked} OR sb.current_local_artifact_id IS NULL OR {stale_marker}))
-               )
-             ORDER BY sn.timestamp DESC, sn.id DESC
-             LIMIT 1
-         ) current_snapshot ON TRUE
-         CROSS JOIN LATERAL (
-             -- The chosen snapshot decides, even with no metadata; the
-             -- observation only stands in when no snapshot was chosen.
-             SELECT CASE
-                        WHEN current_snapshot.id IS NOT NULL
-                            THEN current_snapshot.execution_metadata
-                        ELSE sos.execution_metadata
-                    END AS metadata,
-                    (current_snapshot.id IS NOT NULL OR sos.sandbox_id IS NOT NULL)
-                        AS recorded
-         ) binding
-         WHERE sb.lifecycle <> 'deleted'
+         FROM (
+             SELECT sos.execution_metadata ->> 'environment' AS environment_ref,
+                    (sos.sandbox_id IS NOT NULL) AS recorded,
+                    sb.lifecycle,
+                    (sb.lifecycle <> 'deleting') AS runnable,
+                    (sos.execution_metadata IS NOT NULL
+                     AND (jsonb_typeof(sos.execution_metadata) <> 'object'
+                          OR (sos.execution_metadata ? 'environment'
+                              AND jsonb_typeof(sos.execution_metadata -> 'environment') NOT IN ('string', 'null'))))
+                        AS malformed
+             FROM sandboxes sb
+             LEFT JOIN sandbox_observed_states sos
+                    ON sos.sandbox_id = sb.id
+             WHERE sb.lifecycle NOT IN ('deleted', 'suspended', 'restoring', 'failed')
+
+             UNION ALL
+
+             SELECT current_snapshot.execution_metadata ->> 'environment' AS environment_ref,
+                    (current_snapshot.id IS NOT NULL) AS recorded,
+                    sb.lifecycle,
+                    TRUE AS runnable,
+                    (current_snapshot.execution_metadata IS NOT NULL
+                     AND (jsonb_typeof(current_snapshot.execution_metadata) <> 'object'
+                          OR (current_snapshot.execution_metadata ? 'environment'
+                              AND jsonb_typeof(current_snapshot.execution_metadata -> 'environment') NOT IN ('string', 'null'))))
+                        AS malformed
+             FROM sandboxes sb
+             LEFT JOIN LATERAL (
+                 -- Wrap `sn.type` (`NOT NULL`) in a no-op concatenation so PostgreSQL
+                 -- planners that consider `BitmapAnd` across `idx_snapshots_state_type`
+                 -- (which has no `sandbox_id`) probe `idx_snapshots_sandbox_id` directly.
+                 SELECT sn.id, sn.execution_metadata
+                 FROM snapshots sn
+                 WHERE sn.sandbox_id = sb.id
+                   AND sn.type || '' = 'full'
+                   AND (sb.lifecycle = 'suspended' OR {retry_source})
+                 ORDER BY sn.timestamp DESC, sn.id DESC
+                 LIMIT 1
+             ) current_snapshot ON TRUE
+             WHERE sb.lifecycle IN ('suspended', 'restoring')
+               AND sb.managed_by = $1
+
+             UNION ALL
+
+             (
+                 SELECT DISTINCT ON (sb.id)
+                        CASE
+                            WHEN ssl.id IS NOT NULL
+                                THEN sn.execution_metadata ->> 'environment'
+                        END AS environment_ref,
+                        (ssl.id IS NOT NULL) AS recorded,
+                        'suspended'::text AS lifecycle,
+                        TRUE AS runnable,
+                        (ssl.id IS NOT NULL
+                         AND sn.execution_metadata IS NOT NULL
+                         AND (jsonb_typeof(sn.execution_metadata) <> 'object'
+                              OR (sn.execution_metadata ? 'environment'
+                                  AND jsonb_typeof(sn.execution_metadata -> 'environment') NOT IN ('string', 'null'))))
+                            AS malformed
+                 FROM sandboxes sb
+                 LEFT JOIN snapshots sn
+                   ON sn.sandbox_id = sb.id
+                  AND sn.type = 'full'
+                  AND sn.state = 'ready'
+                  AND (
+                      {marked}
+                      OR (
+                          sb.current_local_artifact_id IS NULL
+                          AND (sb.placement_changed_at IS NULL
+                               OR sn.timestamp >= sb.placement_changed_at)
+                      )
+                  )
+                 LEFT JOIN snapshot_storage_locations ssl
+                   ON ssl.snapshot_id = sn.id
+                  AND ssl.orphaned_at IS NULL
+                 WHERE sb.lifecycle = 'suspended'
+                   AND sb.managed_by = $2
+                   AND sb.evacuation_restore_target IS NULL
+                 ORDER BY sb.id,
+                          (ssl.id IS NOT NULL) DESC,
+                          sn.timestamp DESC,
+                          sn.id DESC
+             )
+
+             UNION ALL
+
+             SELECT current_snapshot.execution_metadata ->> 'environment' AS environment_ref,
+                    (current_snapshot.id IS NOT NULL) AS recorded,
+                    sb.lifecycle,
+                    TRUE AS runnable,
+                    (current_snapshot.execution_metadata IS NOT NULL
+                     AND (jsonb_typeof(current_snapshot.execution_metadata) <> 'object'
+                          OR (current_snapshot.execution_metadata ? 'environment'
+                              AND jsonb_typeof(current_snapshot.execution_metadata -> 'environment') NOT IN ('string', 'null'))))
+                        AS malformed
+             FROM sandboxes sb
+             LEFT JOIN LATERAL (
+                 SELECT sn.id, sn.execution_metadata
+                 FROM snapshots sn
+                 JOIN snapshot_storage_locations ssl
+                   ON ssl.snapshot_id = sn.id
+                  AND ssl.orphaned_at IS NULL
+                 WHERE sn.sandbox_id = sb.id
+                   AND sn.type = 'full'
+                   AND sn.state = 'ready'
+                   AND (
+                       (sb.evacuation_restore_target IS NOT NULL
+                        AND ({marked}
+                             OR (sb.current_local_artifact_id IS NULL
+                                 AND {newest_full})))
+                       OR (sb.evacuation_restore_target IS NULL
+                           AND {retry_source})
+                   )
+                 ORDER BY sn.timestamp DESC, sn.id DESC
+                 LIMIT 1
+             ) current_snapshot ON TRUE
+             WHERE sb.managed_by = $2
+               AND (sb.lifecycle = 'restoring'
+                    OR (sb.lifecycle = 'suspended'
+                        AND sb.evacuation_restore_target IS NOT NULL))
+
+             UNION ALL
+
+             -- A failed row's observation is evidence only while it looks live,
+             -- as the repair loop reads it
+             -- (`pplx_space_sandbox_store::repair::failed_repair_row_state_guards`):
+             -- a status other than failed, a pid, or a sandbox still assigned
+             -- to a node. Without a live observation, an active execution or
+             -- one still holding a pod IP keeps a Kubernetes sandbox runnable
+             -- without a binding record; otherwise only repair-eligible
+             -- Kubernetes rows resolve a durable suspend snapshot.
+             SELECT chosen.metadata ->> 'environment' AS environment_ref,
+                    (current_snapshot.id IS NOT NULL OR sos.sandbox_id IS NOT NULL) AS recorded,
+                    sb.lifecycle,
+                    (sos.sandbox_id IS NOT NULL
+                     OR live_execution.present IS NOT NULL
+                     OR COALESCE(repair.eligible, FALSE)) AS runnable,
+                    (chosen.metadata IS NOT NULL
+                     AND (jsonb_typeof(chosen.metadata) <> 'object'
+                          OR (chosen.metadata ? 'environment'
+                              AND jsonb_typeof(chosen.metadata -> 'environment') NOT IN ('string', 'null'))))
+                        AS malformed
+             FROM sandboxes sb
+             LEFT JOIN sandbox_observed_states sos
+                    ON sos.sandbox_id = sb.id
+                   AND (sos.status IS DISTINCT FROM 'failed'
+                        OR sos.pid IS NOT NULL
+                        OR sb.active_node_id IS NOT NULL)
+             LEFT JOIN LATERAL (
+                 SELECT TRUE AS present
+                 FROM sandbox_k8s_executions e
+                 WHERE sb.managed_by = $2
+                   AND sos.sandbox_id IS NULL
+                   AND e.sandbox_id = sb.id
+                   AND (e.active OR e.pod_ip IS NOT NULL)
+                 LIMIT 1
+             ) live_execution ON TRUE
+             LEFT JOIN LATERAL (
+                 SELECT ({repairable}) AS eligible
+                 WHERE sb.managed_by = $2
+                   AND sos.sandbox_id IS NULL
+                   AND live_execution.present IS NULL
+                 LIMIT 1
+             ) repair ON TRUE
+             -- Repair clears a marker no current backup holds, so markerless
+             -- fallback also applies when `stale_marker.clear` is true; the
+             -- chosen snapshot decides `recorded` even when its metadata is NULL.
+             LEFT JOIN LATERAL (
+                 SELECT ({stale_marker}) AS clear
+                 WHERE repair.eligible IS TRUE
+                 LIMIT 1
+             ) stale_marker ON TRUE
+             LEFT JOIN LATERAL (
+                 SELECT sn.id, sn.execution_metadata
+                 FROM snapshots sn
+                 JOIN snapshot_storage_locations ssl
+                   ON ssl.snapshot_id = sn.id
+                  AND ssl.orphaned_at IS NULL
+                 WHERE repair.eligible IS TRUE
+                   AND sn.sandbox_id = sb.id
+                   AND sn.type = 'full'
+                   AND sn.state = 'ready'
+                   AND ({marked}
+                        OR sb.current_local_artifact_id IS NULL
+                        OR stale_marker.clear IS TRUE)
+                 ORDER BY sn.timestamp DESC, sn.id DESC
+                 LIMIT 1
+             ) current_snapshot ON TRUE
+             CROSS JOIN LATERAL (
+                 SELECT CASE
+                            WHEN current_snapshot.id IS NOT NULL
+                                THEN current_snapshot.execution_metadata
+                            ELSE sos.execution_metadata
+                        END AS metadata
+             ) chosen
+             WHERE sb.lifecycle = 'failed'
+         ) population
          GROUP BY 1, 2, 3, 4, 5"
     ))
 });
