@@ -119,24 +119,20 @@ fn parse_instance_lifecycle(
             continue;
         }
         while let Some(mut tag) = result.next_tag() {
-            match tag.start_el().local() {
-                "AutoScalingInstances" => {
-                    found_instances = true;
-                    while let Some(mut member) = tag.next_tag() {
-                        if member.start_el().matches("member") {
-                            if lifecycle.is_some() {
-                                return Err(invalid_lifecycle_evidence());
-                            }
-                            lifecycle = Some(parse_lifecycle_member(&mut member, instance_id)?);
-                        }
-                    }
-                }
-                "NextToken" => {
-                    if !try_data(&mut tag)?.is_empty() {
+            if tag.start_el().matches("NextToken") && !try_data(&mut tag)?.is_empty() {
+                return Err(invalid_lifecycle_evidence());
+            }
+            if !tag.start_el().matches("AutoScalingInstances") {
+                continue;
+            }
+            found_instances = true;
+            while let Some(mut member) = tag.next_tag() {
+                if member.start_el().matches("member") {
+                    if lifecycle.is_some() {
                         return Err(invalid_lifecycle_evidence());
                     }
+                    lifecycle = Some(parse_lifecycle_member(&mut member, instance_id)?);
                 }
-                _ => {}
             }
         }
     }
