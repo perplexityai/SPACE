@@ -38,6 +38,7 @@ test-support = []
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["derive", "json", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "uuid", "time"] }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["serde-human-readable"] }
@@ -65,7 +66,6 @@ pplx-space-sql-locator = { workspace = true }
 pplx-space-state-reconciliation = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 pplx-space-db-test-fixtures = { workspace = true }
 pplx-space-test-env = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
