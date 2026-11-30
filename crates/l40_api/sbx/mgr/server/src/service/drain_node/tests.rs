@@ -4591,58 +4591,88 @@ fn full_preview_request() -> Request<PreviewDrainNodeRequest> {
     })
 }
 
+/// Every status a row can carry, as a lone non-pool row with nothing pinned
+/// or running: its evidence and what the planner reports it pending for. The
+/// expectations match with no wildcard arm, so a new lifecycle, teardown or
+/// cleanup doesn't compile until its case is written; the sweep is over
+/// `SandboxStatus::all()` and must reach every lifecycle and cleanup on the
+/// wire, so a lifecycle missing from that list fails it.
 #[test]
 fn preview_types_preserve_lifecycle_cleanup_and_planner_reasons() {
     use crate::proto::{
         DrainPendingReason as R, SandboxCleanupState as C, SandboxLifecycleState as L,
     };
-    let cases = [
-        (
-            SandboxStatus::Unowned(SandboxState::Started),
-            L::Started,
-            C::Unspecified,
-            R::DrainWork,
-        ),
-        (
-            SandboxStatus::Unowned(SandboxState::Paused),
-            L::Paused,
-            C::Unspecified,
-            R::DrainWork,
-        ),
-        (
-            SandboxStatus::Unowned(SandboxState::Stopped),
-            L::Stopped,
-            C::Unspecified,
-            R::Stopped,
-        ),
-        (
-            SandboxStatus::Unowned(SandboxState::Quarantined),
-            L::Quarantined,
-            C::Unspecified,
-            R::Quarantined,
-        ),
-        (
-            SandboxStatus::Owned {
-                teardown: crate::state::Teardown::Deleting,
-                cleanup: CleanupState::Failed,
-            },
-            L::Deleting,
-            C::Failed,
-            R::CleanupFailed,
-        ),
-    ];
-    for (state, lifecycle, cleanup, reason) in cases {
-        let row = row("sandbox", state);
+    use crate::state::Teardown;
+    use SandboxState as S;
+
+    fn expected(status: SandboxStatus) -> (L, C, Option<R>) {
+        match status {
+            SandboxStatus::Unowned(state) => {
+                let (lifecycle, reason) = match state {
+                    S::Creating => (L::Creating, Some(R::LifecycleSettling)),
+                    S::Created => (L::Created, Some(R::LifecycleSettling)),
+                    S::Starting => (L::Starting, Some(R::LifecycleSettling)),
+                    S::Started => (L::Started, Some(R::DrainWork)),
+                    S::Stopping => (L::Stopping, Some(R::LifecycleSettling)),
+                    S::Stopped => (L::Stopped, Some(R::Stopped)),
+                    S::Deleting => (L::Deleting, Some(R::LifecycleSettling)),
+                    S::Pausing => (L::Pausing, Some(R::LifecycleSettling)),
+                    S::Paused => (L::Paused, Some(R::DrainWork)),
+                    S::Resuming => (L::Resuming, Some(R::LifecycleSettling)),
+                    S::Checkpointing => (L::Checkpointing, Some(R::LifecycleSettling)),
+                    S::Suspending => (L::Suspending, Some(R::LifecycleSettling)),
+                    // Nothing pinned: the drain publishes its snapshot.
+                    S::Suspended => (L::Suspended, Some(R::DrainWork)),
+                    S::Restoring => (L::Restoring, Some(R::LifecycleSettling)),
+                    S::Quarantined => (L::Quarantined, Some(R::Quarantined)),
+                    // Nothing pinned to keep: finished, not pending.
+                    S::Failed => (L::Failed, None),
+                };
+                (lifecycle, C::Unspecified, reason)
+            }
+            SandboxStatus::Owned { teardown, cleanup } => {
+                let lifecycle = match teardown {
+                    Teardown::Stopping => L::Stopping,
+                    Teardown::Deleting => L::Deleting,
+                    Teardown::Suspending => L::Suspending,
+                };
+                let (cleanup, reason) = match cleanup {
+                    CleanupState::Required => (C::Required, R::LifecycleSettling),
+                    CleanupState::Failed => (C::Failed, R::CleanupFailed),
+                };
+                (lifecycle, cleanup, Some(reason))
+            }
+        }
+    }
+
+    let mut lifecycles = BTreeSet::new();
+    let mut cleanups = BTreeSet::new();
+    for status in SandboxStatus::all() {
+        let (lifecycle, cleanup, reason) = expected(status);
+        let row = row("sandbox", status);
         let evidence = row.evidence();
-        assert_eq!(evidence.lifecycle(), lifecycle);
-        assert_eq!(evidence.cleanup(), cleanup);
+        assert_eq!(evidence.lifecycle(), lifecycle, "{status}");
+        assert_eq!(evidence.cleanup(), cleanup, "{status}");
         let report = report(
             plan(&[row], &PlanInputs::default()),
             &BTreeMap::new(),
             &BTreeSet::new(),
         );
-        assert_eq!(report.pending[0].reason_code(), reason);
+        let reasons: Vec<_> = report.pending.iter().map(|p| p.reason_code()).collect();
+        assert_eq!(reasons, Vec::from_iter(reason), "{status}");
+        lifecycles.insert(lifecycle);
+        cleanups.insert(cleanup);
     }
+    // The wire enums' values are small; scanning past them finds nothing.
+    let wire = 0..=i32::from(u8::MAX);
+    let wire_lifecycles: BTreeSet<_> = wire
+        .clone()
+        .filter_map(|value| L::try_from(value).ok())
+        .filter(|lifecycle| *lifecycle != L::Unspecified)
+        .collect();
+    let wire_cleanups: BTreeSet<_> = wire.filter_map(|value| C::try_from(value).ok()).collect();
+    assert_eq!(lifecycles, wire_lifecycles);
+    assert_eq!(cleanups, wire_cleanups);
 }
 
 #[tokio::test]
