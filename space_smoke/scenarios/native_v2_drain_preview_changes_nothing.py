@@ -4,7 +4,7 @@ import time
 from typing import Any, cast
 
 import space_smoke as smoke
-from space_smoke.capabilities import DurableLifecycleSandbox, StoppableLifecycleSandbox
+from space_smoke.capabilities import StoppableLifecycleSandbox
 from space_smoke.drain_v2 import PENDING_RUNNING_FIELD, WAIT_HOLD
 
 
@@ -21,9 +21,8 @@ from space_smoke.drain_v2 import PENDING_RUNNING_FIELD, WAIT_HOLD
 # stopped sandbox, so the preview lists the stopped one pending on work it
 # doesn't drive, which is what `:drain` reads to refuse a worker holding
 # one (`native.v2_drain_refuses_stopped_sandboxes`); this run never drains.
-# A pending entry's reason is display text, so the run reads only which
-# sandboxes are pending and what each waits on. The run deletes that row and
-# the directory.
+# Read typed readiness reasons, not pending display text. The run deletes
+# the planted row and directory.
 @smoke.scenario(
     "native.v2_drain_preview_changes_nothing",
     api_surfaces=("native",),
@@ -36,7 +35,7 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
     """With no v2 drain of it recorded, a worker holds a started and a
     stopped sandbox and a sandbox it quarantined from a cache directory no
     sandbox owned. The admin preview, of an evacuating drain, reports the
-    quarantined one pending and no sandbox blocked, the started sandbox
+    quarantined one pending and blocked, the started sandbox
     pending running and waiting on its move, never a hold, and the stopped
     one, which a drain never moves, pending, not running and waiting on
     nothing the drain drives (`external`): a drain could not finish yet.
@@ -50,9 +49,40 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
 
     drain = test.drain_v2
 
-    with test.phase("pin a started and a stopped sandbox to one worker"):
-        drain.pin_to_resident_worker()
-        running = cast(DurableLifecycleSandbox, test.sandbox)
+    with test.phase("pin a worker before creating residents or a pool slot"):
+        drain.pin_to_resident_worker(away_from_fixture=True)
+        drain.give_fake_instance()
+        running = drain.create_resident()
+        drain.expect_lifecycles({running.sandbox_id: "started"})
+
+    with test.phase("a real unclaimed warm-pool VM is clean and not evicted by the check"):
+        with drain.readiness_warm_slot() as (config_id, candidate):
+            report = drain.preview()
+            test.verify(
+                report.get("verdict") == "clean" and report.get("warm_pool_evictions") == 1,
+                "an ordinary resident plus a ready unclaimed pool VM did not read clean",
+                report=report,
+            )
+            test.verify(
+                drain.warm_slot(config_id) == candidate
+                and not drain.unschedulable()
+                and drain.drain_phase() is None,
+                "the readiness check changed the pool VM or worker",
+                candidate=candidate,
+            )
+            claimed = drain.create_resident()
+            drain.expect_slot_claim(claimed, candidate)
+            drain.expect_lifecycles({claimed.sandbox_id: "started"})
+            report = drain.preview()
+            claimed_entry = drain.pending_entries(report).get(drain.bare_id(claimed.sandbox_id))
+            test.verify(
+                report.get("verdict") == "clean"
+                and claimed_entry is not None and claimed_entry.get(PENDING_RUNNING_FIELD) is True,
+                "a bound pool claim did not become normal running evacuation work",
+                report=report,
+            )
+
+    with test.phase("stop a second sandbox on the pinned worker"):
         stopped = cast(StoppableLifecycleSandbox, drain.create_resident())
         stopped.stop()
         drain.expect_lifecycles({running.sandbox_id: "started", stopped.sandbox_id: "stopped"})
@@ -77,7 +107,12 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
             )
             test.wait(5)
         test.record("preview", report)
-        drain.expect_nothing_blocked_per_sandbox(report)
+        codes = {reason.get("code") for reason in report.get("reasons", [])}
+        test.verify(
+            report.get("verdict") == "not_clean" and {"stopped", "quarantined"} <= codes,
+            "stopped or quarantined sandboxes did not block readiness",
+            report=report,
+        )
         drain.expect_node_lifecycles({running.sandbox_id: "started", stopped.sandbox_id: "stopped"})
         entries = drain.pending_entries(report)
         started_entry = entries.get(drain.bare_id(running.sandbox_id))

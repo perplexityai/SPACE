@@ -8,8 +8,8 @@ use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, re
 use pplx_space_rpc_contracts::drain_node_signals::DRAIN_CALL_IN_PROGRESS_MARKER;
 use pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER;
 use pplx_space_sbx_mgr_client::proto::{
-    ArtifactKind, DrainBlocked, DrainEvacuated, DrainPending, DrainReport, DrainWait,
-    PreviewDrainNodeResponse,
+    ArtifactKind, DrainBlocked, DrainEvacuated, DrainPending, DrainPreviewEvidence, DrainReport,
+    DrainWait, PreviewDrainNodeResponse,
 };
 use pplx_space_sql_locator::sql;
 
@@ -44,6 +44,7 @@ fn report() -> PreviewDrainNodeResponse {
                         nanos: 0,
                     }),
                     pool_member: true,
+                    ..DrainPending::default()
                 },
                 DrainPending {
                     sandbox_id: "sbx-new".into(),
@@ -55,6 +56,14 @@ fn report() -> PreviewDrainNodeResponse {
                 reason: "orphan inventory scan failed".into(),
             }],
         }),
+        ..PreviewDrainNodeResponse::default()
+    }
+}
+
+fn full_empty() -> PreviewDrainNodeResponse {
+    PreviewDrainNodeResponse {
+        report: Some(DrainReport::default()),
+        full_evidence: Some(DrainPreviewEvidence::default()),
     }
 }
 
@@ -348,8 +357,12 @@ async fn an_operator_previews_a_node_and_nothing_is_written() -> TestResult {
     let before = node_rows(pool, node).await?;
 
     let (status, body) = harness.as_operator(Method::GET, &path, &[], None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, preview_body(node, &report().report.unwrap()));
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body["verdict"], "unknown");
+    let legacy = preview_body(node, &report().report.unwrap());
+    for key in ["node_id", "evacuated", "pending", "blocked"] {
+        assert_eq!(body[key], legacy[key], "{key}");
+    }
     harness
         .assert_refused_to_non_operators(Method::GET, &path, None)
         .await;
@@ -383,7 +396,13 @@ async fn an_operator_previews_a_node_and_nothing_is_written() -> TestResult {
             StatusCode::BAD_REQUEST,
             None,
         ),
-        ("worker", "space", "127.0.0.1:9801", StatusCode::OK, None),
+        (
+            "worker",
+            "space",
+            "127.0.0.1:9801",
+            StatusCode::NOT_IMPLEMENTED,
+            Some("node_version_unsupported"),
+        ),
         (
             "worker",
             "k8s",
@@ -424,14 +443,11 @@ async fn an_operator_previews_a_node_and_nothing_is_written() -> TestResult {
 /// recorded gets the node's answer as it is.
 #[tokio::test(flavor = "current_thread")]
 async fn the_preview_reports_what_drain_would_refuse_the_node_for() -> TestResult {
-    let finished = PreviewDrainNodeResponse {
-        full_evidence: None,
-        report: Some(DrainReport::default()),
-    };
+    let finished = full_empty();
     let unreachable = || Err(DrainPreviewError::Unreachable("connection refused".into()));
     let scripts = BTreeMap::from([
         ("recorded".to_owned(), Ok(finished.clone())),
-        ("unrecorded".to_owned(), Ok(report())),
+        ("unrecorded".to_owned(), Ok(finished.clone())),
         ("127.0.0.1:9802".to_owned(), Ok(finished.clone())),
         ("recorded-unreachable".to_owned(), unreachable()),
         ("unrecorded-unreachable".to_owned(), unreachable()),
@@ -449,30 +465,23 @@ async fn the_preview_reports_what_drain_would_refuse_the_node_for() -> TestResul
     const NO_INSTANCE: &str = "drain engine v2 needs the node's EC2 instance recorded: the \
                                drain terminates that instance, and asks EC2 about it when the \
                                node stops answering";
-    let node_level = |reasons: &[&str]| -> Vec<serde_json::Value> {
-        reasons
-            .iter()
-            .map(|reason| serde_json::json!({"reason": reason}))
-            .collect()
-    };
-    for (managed_by, name, instance, refusals, node_blocked) in [
-        ("k8s", "recorded", true, vec![], vec![]),
+    for (managed_by, name, instance, codes) in [
+        ("k8s", "recorded", true, &["stale_heartbeat"][..]),
         (
             "k8s",
             "unrecorded",
             false,
-            vec![NO_INSTANCE],
-            preview_body(NodeId::new(), &report().report.unwrap())["blocked"]
-                .as_array()
-                .unwrap()
-                .clone(),
+            &["missing_instance", "stale_heartbeat"][..],
         ),
         (
             "space",
             "127.0.0.1:9802",
             false,
-            vec![KUBERNETES_ONLY, NO_INSTANCE],
-            vec![],
+            &[
+                "unsupported_substrate",
+                "missing_instance",
+                "stale_heartbeat",
+            ][..],
         ),
     ] {
         let node = insert_node_with(pool, "worker", managed_by, name, instance).await?;
@@ -485,9 +494,22 @@ async fn the_preview_reports_what_drain_would_refuse_the_node_for() -> TestResul
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{name}: {body}");
-        let mut expected = node_level(&refusals);
-        expected.extend(node_blocked);
-        assert_eq!(body["blocked"], serde_json::Value::from(expected), "{name}");
+        assert_eq!(body["verdict"], "not_clean", "{body}");
+        for code in codes {
+            assert!(
+                body["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["code"] == *code),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            body["blocked"].as_array().unwrap().len(),
+            codes.len(),
+            "{body}"
+        );
     }
 
     // A node that can't answer still gets the admin API's refusals, every
@@ -890,7 +912,7 @@ async fn the_deadline_bounds_the_sealed_answers_re_read() -> TestResult {
     assert!(
         body["error"]
             .as_str()
-            .is_some_and(|error| error.contains("the node's drain columns")),
+            .is_some_and(|error| error.contains("the node's readiness identity")),
         "{body}"
     );
     assert_eq!(
@@ -1064,7 +1086,8 @@ async fn a_node_with_a_v2_drain_recorded_is_not_previewed() -> TestResult {
         )
         .await;
         if previews {
-            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{name}: {body}");
+            assert_eq!(body["verdict"], "unknown");
         } else {
             assert_eq!(
                 (status, body["reason"].as_str()),
@@ -1223,13 +1246,29 @@ fn assert_no_instance_refusal(body: &serde_json::Value) {
 
 /// A node that answers without a report has said nothing about what a drain
 /// would find: 502 `node_report_missing`, with the admin API's refusals, and
-/// never an empty preview. A node that sends an empty report is a preview
-/// that found nothing: 200, every list empty. A node's `Aborted` or
+/// never an empty preview. An empty legacy report without the receipt is
+/// not evidence. A node's `Aborted` or
 /// `FailedPrecondition` without its busy or sealed marker is a failed
 /// preview: 502 `node_preview_failed`, not a busy node or an orphaned seal.
 #[tokio::test(flavor = "current_thread")]
 async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
+    let incomplete = |reason: &'static str| {
+        let mut status = tonic::Status::failed_precondition("the full read did not complete");
+        status.metadata_mut().insert(
+            PREVIEW_EVIDENCE_ERROR_METADATA,
+            tonic::metadata::MetadataValue::from_static(reason),
+        );
+        Err(DrainPreviewError::from_status(status))
+    };
     let scripts = BTreeMap::from([
+        (
+            "scan-incomplete".to_owned(),
+            incomplete("orphan_inventory_incomplete"),
+        ),
+        (
+            "unstable-evidence".to_owned(),
+            incomplete("recheck_required"),
+        ),
         (
             "no-report".to_owned(),
             Ok(PreviewDrainNodeResponse::default()),
@@ -1277,20 +1316,15 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
         "{body}"
     );
     assert_eq!(body.get("pending"), None, "{body}");
+    assert_eq!(body["verdict"], "unknown");
+    assert_eq!(body["reasons"][0]["code"], "missing_report");
     assert_no_instance_refusal(&body);
 
     let empty = insert_node(pool, "worker", "k8s", "empty-report").await?;
     let (status, body) = get(empty).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body,
-        serde_json::json!({
-            "node_id": empty,
-            "evacuated": [],
-            "pending": [],
-            "blocked": [],
-        })
-    );
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body["verdict"], "unknown");
+    assert_eq!(body["reasons"][0]["code"], "unsupported_version");
 
     for name in ["unmarked-abort", "unmarked-precondition"] {
         let node = insert_node(pool, "worker", "k8s", name).await?;
@@ -1301,5 +1335,146 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
             "{name}: {body}"
         );
     }
+    for (name, expected_status, code) in [
+        (
+            "scan-incomplete",
+            StatusCode::BAD_GATEWAY,
+            "orphan_inventory_incomplete",
+        ),
+        (
+            "unstable-evidence",
+            StatusCode::CONFLICT,
+            "recheck_required",
+        ),
+    ] {
+        let node = insert_node(pool, "worker", "k8s", name).await?;
+        let (status, body) = get(node).await;
+        assert_eq!(status, expected_status, "{body}");
+        assert_eq!(body["verdict"], "unknown");
+        assert_eq!(body["reasons"][0]["code"], code);
+    }
+    Ok(())
+}
+
+async fn heartbeat(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO node_status_snapshots
+             (node_id, observed_at, stale_after, reachable, services, updated_at)
+         VALUES ($1, NOW(), NOW() + INTERVAL '1 hour', TRUE, '[]'::JSONB, NOW())"
+    ))
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_receipt_and_current_eligible_node_can_be_clean() -> TestResult {
+    let Some(harness) = admin_router_harness_with(|state| {
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+            "complete".to_owned(),
+            Ok(full_empty()),
+        )])));
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let node = insert_node(&harness.db.pool, "worker", "k8s", "complete").await?;
+    heartbeat(&harness.db.pool, node).await?;
+    let (status, body) =
+        answer_of(preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await)
+            .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "clean");
+    assert!(
+        body["checked_at"]
+            .as_str()
+            .is_some_and(|s| s.parse::<jiff::Timestamp>().is_ok())
+    );
+    assert_eq!(body["reasons"], serde_json::json!([]));
+    assert_eq!(body["warm_pool_evictions"], 0);
+    Ok(())
+}
+
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_reported_evacuation_without_its_durable_artifact_is_not_clean() -> TestResult {
+    let id = pplx_space_sandbox_model::SandboxId::new();
+    let mut response = full_empty();
+    response
+        .report
+        .as_mut()
+        .unwrap()
+        .evacuated
+        .push(DrainEvacuated {
+            sandbox_id: id.to_string(),
+            artifact_id: uuid::Uuid::new_v4().to_string(),
+            artifact_kind: ArtifactKind::Full as i32,
+        });
+    let Some(harness) = admin_router_harness_with(|state| {
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+            "evacuation".to_owned(),
+            Ok(response),
+        )])));
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let pool = &harness.db.pool;
+    let node = insert_node(pool, "worker", "k8s", "evacuation").await?;
+    heartbeat(pool, node).await?;
+    crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row(
+        pool,
+        id,
+        "suspended",
+    )
+    .await?;
+    let (status, body) =
+        answer_of(preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await)
+            .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "not_clean");
+    assert_eq!(body["reasons"][0]["code"], "evacuation_unrecorded");
+    assert_eq!(body["blocked"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+struct IdentityChangesDuringPreview(NodeId);
+
+impl V2DrainProbe for IdentityChangesDuringPreview {
+    fn preview<'a>(
+        &'a self,
+        state: &'a AppState,
+        _target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
+    ) -> V2DrainPreview<'a> {
+        Box::pin(async move {
+            sqlx::query(sql!(
+                "UPDATE node_k8s SET k8s_node_uid = 'replacement' WHERE node_id = $1"
+            ))
+            .bind(self.0)
+            .execute(&state.pool)
+            .await
+            .expect("replace the node identity after the first read");
+            Ok(full_empty())
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replaced_identity_cannot_use_a_successful_receipt() -> TestResult {
+    let Some(harness) = admin_router_harness_with(|_| {}).await? else {
+        return Ok(());
+    };
+    let node = insert_node(&harness.db.pool, "worker", "k8s", "replaced").await?;
+    heartbeat(&harness.db.pool, node).await?;
+    let mut state = harness.state.clone();
+    state.v2_drain_probe = std::sync::Arc::new(IdentityChangesDuringPreview(node));
+    let (status, body) =
+        answer_of(preview_within(&state, node, std::time::Duration::from_secs(30)).await).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["verdict"], "unknown");
+    assert_eq!(body["reasons"][0]["code"], "node_identity_changed");
     Ok(())
 }

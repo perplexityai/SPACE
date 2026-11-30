@@ -97,11 +97,13 @@ from space_smoke.capabilities import (
     DrainV2Control,
     DrainV2Status,
     DurableLifecycleSandbox,
+    KindWarmPoolConfig,
     KindWorkerControl,
     RawCallSandbox,
     ResidentLifecycleSandbox,
     SandboxRowState,
     SnapshotRecord,
+    WarmPoolCandidate,
 )
 from space_smoke.runtime import (
     Compensation,
@@ -1534,6 +1536,47 @@ class DrainV2Assertions:
         """The pinned worker's v2 drain preview, through the admin API."""
 
         return self._control.drain_v2_preview(self.node_id)
+
+    @contextmanager
+    def readiness_warm_slot(self) -> Iterator[tuple[str, WarmPoolCandidate]]:
+        """One real, receipt-owned Kind pool slot on the pinned worker."""
+        release = self._control.acquire_cold_create_setup()
+        lease = self._scope.defer("release the warm-pool setup lease", release, critical=True)
+        try:
+            selection = self._control.prepare_warm_pool("seed", KindWarmPoolConfig(2, 1024))
+            restore = self._scope.defer(
+                "restore the readiness test's warm-pool configuration",
+                selection.restore,
+                critical=True,
+            )
+            try:
+                candidate = self.warm_slot(selection.config_id)
+                self._fixture.verify(
+                    candidate.node_name == self.node_name and candidate.state == "started",
+                    "the ready pool slot is not a running VM on the pinned worker",
+                    candidate=candidate,
+                )
+                yield selection.config_id, candidate
+            finally:
+                restore.release()
+        finally:
+            lease.release()
+
+    def warm_slot(self, config_id: str) -> WarmPoolCandidate:
+        return self._control.warm_pool_candidate(config_id)
+
+    def expect_slot_claim(
+        self, sandbox: DurableLifecycleSandbox, candidate: WarmPoolCandidate
+    ) -> None:
+        claimed = self._control.warm_pool_claim_pod(self.bare_id(sandbox.sandbox_id))
+        self._fixture.verify(
+            candidate.sandbox_id == self.bare_id(claimed.sandbox_id)
+            and candidate.pod_uid == claimed.pod_uid
+            and candidate.slot_id == claimed.slot_id,
+            "the create did not adopt the ready VM",
+            candidate=candidate,
+            claimed=claimed,
+        )
 
     def plant_quarantined_sandbox(self, *, timeout: float = 300) -> tuple[str, Compensation]:
         """A sandbox the pinned worker quarantines: a cache directory named

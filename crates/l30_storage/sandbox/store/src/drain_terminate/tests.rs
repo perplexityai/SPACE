@@ -416,6 +416,17 @@ async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
     let execution_only = insert_sandbox(pool, "suspended", None, Some(other)).await?;
     durable_snapshot(pool, execution_only, 60).await?;
     let source = insert_execution(pool, execution_only, "suspended", 0).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_id = $2,
+                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
+                activation_attempt_target_state = 'running'
+          WHERE id = $1"
+    ))
+    .bind(source)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
     let terminal = insert_sandbox(pool, "deleted", None, None).await?;
     insert_execution(pool, terminal, "running", 0).await?;
     let other_execution = insert_execution(pool, target, "suspended", 0).await?;
@@ -489,6 +500,10 @@ async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
             assert!(!row.holds_active && !row.holds_target && !row.releases_placement);
             assert_eq!(row.source_execution_id, Some(source));
             assert_eq!(row.executions_on_node, 1);
+            assert!(
+                row.activation_in_flight,
+                "an execution-only holder can be activating"
+            );
         }
     }
     tx.rollback().await?;

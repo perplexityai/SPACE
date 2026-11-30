@@ -5,16 +5,11 @@
 // a v2 drain holds isn't previewed.
 
 export const PREVIEW_CHANGES_NOTHING =
-  "A preview changes nothing on the node: it seals nothing, starts no suspend or upload, and writes nothing. It reports what a v2 drain evacuating now would find on this node: before its deadline a drain leaves each running sandbox it could suspend running, listed pending with the wait hold, whatever this preview lists for it. A sandbox that can't move yet is listed pending with what it waits on; only a node-wide problem, such as a scan that failed, blocks.";
-
-// The fixed caveat of every preview: the node skips node-manager's orphan
-// inventory for it, which a drain call reads.
-export const PREVIEW_SKIPS_ORPHAN_INVENTORY =
-  "A preview skips node-manager's orphan inventory (untracked runtime processes, orphan cache and run directories), which a drain call reads, so a drain can find more node-wide blockers than its preview.";
+  "A readiness check is read-only: it does not cordon the node or start a drain.";
 
 // The preview buttons' tooltip: what a preview changes, and what it leaves
 // to a drain.
-export const PREVIEW_TOOLTIP = `${PREVIEW_CHANGES_NOTHING} ${PREVIEW_SKIPS_ORPHAN_INVENTORY}`;
+export const PREVIEW_TOOLTIP = `${PREVIEW_CHANGES_NOTHING} Conditions can change after the check. CLEAN is not permission to terminate.`;
 
 // How long the console waits for one preview. The API bounds a preview once
 // it has authorized the caller, from its reads of the node's rows through
@@ -65,13 +60,30 @@ export interface DrainPreview {
   evacuated: DrainPreviewEvacuated[];
   pending: DrainPreviewPending[];
   blocked: DrainPreviewBlocked[];
+  verdict?: PreviewVerdict;
+  checked_at?: string;
+  reasons?: PreviewReason[];
+  warm_pool_evictions?: number;
 }
 
 export function previewPath(nodeId: string): string {
   return `/v1/nodes/${encodeURIComponent(nodeId)}/drain-v2-preview`;
 }
 
-export type PreviewVerdict = 'finish' | 'wait' | 'block';
+export type PreviewVerdict = 'clean' | 'not_clean' | 'unknown';
+
+export interface PreviewReason {
+  code: string;
+  source: 'node' | 'postgres' | 'api';
+  sandbox_id?: string;
+  detail?: string;
+}
+
+export interface Readiness {
+  verdict: PreviewVerdict;
+  checkedAt?: string;
+  reasons: PreviewReason[];
+}
 
 // The waits a drain finishes through on its own: its own work (`moving`), and
 // a running sandbox it holds until its deadline (`hold`).
@@ -84,38 +96,62 @@ export function isWait(wait: DrainWait): boolean {
   return !CLEARS.has(wait);
 }
 
-// A drain would block on anything blocked; otherwise it would wait when a
-// pending sandbox waits on what the drain doesn't drive, and finish when every
-// pending one moves as it runs, or nothing is pending.
-export function previewVerdict(preview: Pick<DrainPreview, 'blocked' | 'pending'>): PreviewVerdict {
-  if (preview.blocked.length) return 'block';
-  return preview.pending.some(({ wait }) => isWait(wait)) ? 'wait' : 'finish';
+function isPreviewReason(value: unknown): value is PreviewReason {
+  if (typeof value !== 'object' || value === null) return false;
+  const { code, source, sandbox_id, detail } = value as Partial<PreviewReason>;
+  return typeof code === 'string' && code.length > 0 &&
+    (source === 'api' || source === 'node' || source === 'postgres') &&
+    (sandbox_id === undefined || typeof sandbox_id === 'string') &&
+    (detail === undefined || typeof detail === 'string');
 }
 
-const items = (n: number) => (n === 1 ? 'one sandbox' : `${n} sandboxes`);
-
-// What a stopped sandbox among a preview's waits means for a start: a v2
-// drain doesn't move one, so `:drain {engine: v2}` refuses up front while the
-// node's preview lists one. The reasons stay display text, so the console
-// can't say which wait is a stopped sandbox.
-export const STOPPED_REFUSES_UP_FRONT =
-  'a stopped one among them makes :drain {engine: v2} refuse up front';
-
-export function verdictText(preview: Pick<DrainPreview, 'blocked' | 'pending'>): string {
-  switch (previewVerdict(preview)) {
-    case 'block':
-      return `A drain would block: ${preview.blocked.length} ${preview.blocked.length === 1 ? 'blocker' : 'blockers'}`;
-    case 'wait': {
-      const waits = preview.pending.filter(({ wait }) => isWait(wait)).length;
-      return `A drain would wait on ${items(waits)} it doesn't move itself; ${STOPPED_REFUSES_UP_FRONT}`;
-    }
-    default: {
-      const n = preview.pending.length;
-      return n
-        ? `A drain would finish once it has made ${items(n)} durable`
-        : 'A drain would finish at once';
-    }
+// An old API can return 200 and an empty report. Only the explicit,
+// structurally complete readiness response may render a green badge.
+export function previewReadiness(value: unknown, failed = false): Readiness {
+  const fields = (value && typeof value === 'object' ? value : {}) as Partial<DrainPreview>;
+  const checkedAt = typeof fields.checked_at === 'string' && Number.isFinite(Date.parse(fields.checked_at))
+    ? fields.checked_at : undefined;
+  const reasons = Array.isArray(fields.reasons) ? fields.reasons.filter(isPreviewReason) : [];
+  if (!checkedAt || !Array.isArray(fields.reasons) || reasons.length !== fields.reasons.length ||
+      (fields.verdict !== 'clean' && fields.verdict !== 'not_clean' && fields.verdict !== 'unknown') ||
+      (fields.verdict === 'clean' && reasons.length !== 0) ||
+      (fields.verdict === 'not_clean' && reasons.length === 0)) {
+    return {
+      verdict: 'unknown',
+      reasons: failed ? reasons : [{ source: 'api', code: 'invalid_evidence', detail: 'The API did not return a complete readiness verdict.' }],
+    };
   }
+  return { verdict: failed ? 'unknown' : fields.verdict, checkedAt, reasons };
+}
+
+const ACTIVITY_CODES = new Set([
+  'activation_in_flight', 'artifact_in_flight', 'recheck_required', 'lifecycle_settling', 'pool_claim_in_flight',
+]);
+const INCOMPLETE_CODES = new Set([
+  'unsupported_version', 'missing_report', 'invalid_evidence', 'node_busy',
+  'node_unreachable', 'node_read_failed', 'orphan_inventory_incomplete',
+  'postgres_read_failed', 'evidence_limit', 'node_identity_changed',
+]);
+
+export function readinessSummary(result: Readiness): string | undefined {
+  if (result.verdict === 'clean') return;
+  if (result.verdict === 'unknown') {
+    return !result.reasons.some(({ code }) => INCOMPLETE_CODES.has(code)) &&
+      result.reasons.some(({ code }) => ACTIVITY_CODES.has(code))
+      ? 'Activity in flight; recheck'
+      : 'Could not verify readiness';
+  }
+  const counts = new Map<string, number>();
+  const seen = new Set<string>();
+  for (const { code, sandbox_id } of result.reasons) {
+    if (sandbox_id !== undefined) {
+      const key = JSON.stringify([code, sandbox_id]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    counts.set(code, (counts.get(code) ?? 0) + 1);
+  }
+  return [...counts].map(([code, count]) => `${count} ${code.replaceAll('_', ' ')}`).join(', ');
 }
 
 // What the pending sandboxes wait on, by wait, the most common first, then by
@@ -124,11 +160,6 @@ export function pendingCounts(pending: Pick<DrainPreviewPending, 'wait'>[]): [st
   const counts = new Map<string, number>();
   for (const { wait } of pending) counts.set(wait, (counts.get(wait) ?? 0) + 1);
   return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-}
-
-// The first `limit` blockers' reasons, one line each, as the node gave them.
-export function firstReasons(blocked: DrainPreviewBlocked[], limit = 2): string[] {
-  return blocked.slice(0, limit).map((b) => b.reason);
 }
 
 export type PreviewFailureKind = 'unreachable' | 'unsupported' | 'busy' | 'draining' | 'orphaned_seal' | 'error';
@@ -140,6 +171,11 @@ export interface PreviewFailure {
   // reports even when the node can't answer; empty when it has none, or
   // never got as far as reading them.
   refusals: string[];
+}
+
+export function failedReadiness(err: unknown): Readiness {
+  const body = err && typeof err === 'object' && 'body' in err ? err.body : undefined;
+  return previewReadiness(body, true);
 }
 
 // A failed preview read as the API answers it (`drain_preview.rs`): its
@@ -236,31 +272,13 @@ export async function runBounded<T, R>(
 
 export interface PreviewRow {
   nodeId: string;
-  name: string;
-  verdict: PreviewVerdict | 'error';
-  blockers: number;
-  reasons: string[];
-  pending: number;
-  failure: PreviewFailure | null;
+  readiness: Readiness;
 }
 
 // One row of the nodes list's results table.
-export function previewRow(node: { id: string; name: string | null }, result: Settled<DrainPreview>): PreviewRow {
-  const name = node.name?.trim() || node.id;
-  if (!result.ok) {
-    const failure = previewFailure(result.error);
-    const refusals = refusalsText(failure.refusals);
-    const reasons = refusals ? [failure.message, refusals] : [failure.message];
-    return { nodeId: node.id, name, verdict: 'error', blockers: 0, reasons, pending: 0, failure };
-  }
-  const preview = result.value;
+export function previewRow(node: { id: string }, result: Settled<DrainPreview>): PreviewRow {
   return {
     nodeId: node.id,
-    name,
-    verdict: previewVerdict(preview),
-    blockers: preview.blocked.length,
-    reasons: firstReasons(preview.blocked),
-    pending: preview.pending.length,
-    failure: null,
+    readiness: result.ok ? previewReadiness(result.value) : failedReadiness(result.error),
   };
 }

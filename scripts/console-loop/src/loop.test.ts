@@ -17,7 +17,7 @@ import {
 } from './seed.ts';
 import {
   CONSOLE_PREVIEW_CONCURRENCY, CONSOLE_PREVIEW_TIMEOUT_MS, PREVIEW_WAIT_MARGIN_MS, everyPage, previewAllWaitMs, previewResultsMismatches,
-  previewVerdictIn, previewWaitMs, resultVerdictIn, type ResultVerdict,
+  previewWaitMs, resultVerdictIn, type ResultVerdict,
 } from './nodes.ts';
 import { sameStack } from './stack.ts';
 
@@ -45,15 +45,13 @@ test('--only and --skip refuse what is not a step name or tag', () => {
   assert.throws(() => parseSelection(',', STEPS, 'only'), /names no step or tag/);
 });
 
-test('previewVerdictIn reads the one verdict a preview names', () => {
-  assert.equal(previewVerdictIn('would finish'), 'finish');
-  assert.equal(previewVerdictIn('A drain would finish at once'), 'finish');
-  assert.equal(previewVerdictIn("would wait A drain would wait on 2 items that can turn into blockers"), 'wait');
-  assert.equal(previewVerdictIn('would block A drain would block: 1 blocker'), 'block');
-  assert.equal(previewVerdictIn('worker-a would wait 0 none'), 'wait');
-  assert.equal(previewVerdictIn('worker-a error unreachable'), null);
-  assert.equal(previewVerdictIn('would finish would block'), null, 'two verdicts are none');
-  assert.equal(previewVerdictIn('would waiting'), null);
+test('resultVerdictIn reads only the badge, not nearby text or legacy success', () => {
+  assert.equal(resultVerdictIn('CLEAN'), 'clean');
+  assert.equal(resultVerdictIn('NOT CLEAN'), 'not_clean');
+  assert.equal(resultVerdictIn(' UNKNOWN '), 'unknown');
+  assert.equal(resultVerdictIn('CLEAN NOT CLEAN'), null);
+  assert.equal(resultVerdictIn('would finish'), null);
+  assert.equal(resultVerdictIn('Not checked'), null);
 });
 
 test("the preview steps' budget is the console's", async () => {
@@ -88,10 +86,10 @@ function pagedTable(rows: { nodeId: string | null; verdict: string }[], pageSize
 }
 
 const VERDICT_CELL: Record<ResultVerdict, string> = {
-  finish: 'would finish', wait: 'would wait', block: 'would block', error: 'error unreachable',
+  clean: 'CLEAN', not_clean: 'NOT CLEAN', unknown: 'UNKNOWN',
 };
 const workerIds = (n: number) => Array.from({ length: n }, (_, i) => `node-${String(i).padStart(3, '0')}`);
-const verdictFor = (i: number): ResultVerdict => (['finish', 'wait', 'block', 'error'] as const)[i % 4];
+const verdictFor = (i: number): ResultVerdict => (['clean', 'not_clean', 'unknown'] as const)[i % 3];
 
 test("the bulk preview check reads every page of the results, past the console's 50 a page", async () => {
   const ids = workerIds(120);
@@ -118,32 +116,35 @@ test('everyPage stops at its bound and says the table is not complete', async ()
 
 test('a results row is checked against its own preview, and every worker has exactly one row', () => {
   const expected = new Map<string, ResultVerdict | null>([
-    ['node-a', 'block'], ['node-b', 'finish'], ['node-c', 'error'], ['node-d', null],
+    ['node-a', 'not_clean'], ['node-b', 'clean'], ['node-c', 'unknown'], ['node-d', null],
   ]);
   assert.deepEqual(previewResultsMismatches(expected, [
-    { nodeId: 'node-a', verdict: 'would block' },
-    { nodeId: 'node-b', verdict: 'would finish' },
-    { nodeId: 'node-c', verdict: 'error unreachable' },
+    { nodeId: 'node-a', verdict: 'NOT CLEAN' },
+    { nodeId: 'node-b', verdict: 'CLEAN' },
+    { nodeId: 'node-c', verdict: 'UNKNOWN' },
+    { nodeId: 'node-d', verdict: 'Not checked' },
+  ]), []);
+  assert.deepEqual(previewResultsMismatches(expected, [
+    { nodeId: 'node-a', verdict: 'NOT CLEAN' },
+    { nodeId: 'node-b', verdict: 'CLEAN' },
+    { nodeId: 'node-c', verdict: 'UNKNOWN' },
   ]), ['node-d has no row on any page']);
   assert.deepEqual(previewResultsMismatches(expected, [
-    { nodeId: 'node-a', verdict: 'would finish' },
-    { nodeId: 'node-b', verdict: 'would finish' },
-    { nodeId: 'node-b', verdict: 'would finish' },
-    { nodeId: 'node-c', verdict: 'would wait' },
-    { nodeId: 'node-d', verdict: 'would finish' },
-    { nodeId: 'node-e', verdict: 'would finish' },
-    { nodeId: null, verdict: 'would block' },
+    { nodeId: 'node-a', verdict: 'CLEAN' },
+    { nodeId: 'node-b', verdict: 'CLEAN' },
+    { nodeId: 'node-b', verdict: 'CLEAN' },
+    { nodeId: 'node-c', verdict: 'NOT CLEAN' },
+    { nodeId: 'node-d', verdict: 'CLEAN' },
+    { nodeId: 'node-e', verdict: 'CLEAN' },
+    { nodeId: null, verdict: 'NOT CLEAN' },
   ]), [
-    'node-a shows finish, but its preview answered block',
-    'node-c shows wait, but its preview answered error',
-    'node-d has a row but the page asked no preview of it',
+    'node-a shows clean, but its preview answered not_clean',
+    'node-c shows not_clean, but its preview answered unknown',
+    'node-d has a verdict but the page asked no preview of it',
     'node-e has a row but is not a listed worker',
-    'a row links to no node (would block)',
+    'a row links to no node (NOT CLEAN)',
     'node-b has 2 rows',
   ]);
-  assert.equal(resultVerdictIn('error unreachable'), 'error');
-  assert.equal(resultVerdictIn('would wait'), 'wait');
-  assert.equal(resultVerdictIn('no verdict'), null);
 });
 
 test('normalizer replaces seeded names, IDs and numbers', () => {
@@ -338,20 +339,20 @@ test('loopbackAddresses keeps loopback and turns every other IPv4 address into o
 const NODE_PAGE_BUTTONS = [
   { text: 'Cordon', name: 'Cordon' },
   { text: 'Forced drain', name: 'Forced drain' },
-  { text: 'Preview v2 drain', name: 'eye Preview v2 drain' },
+  { text: 'Check v2 drain readiness', name: 'eye Check v2 drain readiness' },
   { text: 'Refresh', name: 'reload Refresh' },
 ];
 const NODES_LIST_BUTTONS = [
-  { text: 'Preview v2 drain on all workers', name: 'eye Preview v2 drain on all workers' },
+  { text: 'Check all listed workers', name: 'eye Check all listed workers' },
   { text: 'Refresh', name: 'reload Refresh' },
 ];
 
 test('clickTarget finds a button by its visible text when an icon label leads its name', () => {
-  assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'Preview v2 drain'), 2);
-  assert.equal(clickTarget(NODE_PAGE_BUTTONS, '  Preview  v2 drain '), 2);
-  assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'eye Preview v2 drain'), 2, 'the whole accessible name still works');
-  assert.equal(clickTarget(NODES_LIST_BUTTONS, 'Preview v2 drain on all workers'), 0);
-  assert.equal(clickTarget(NODES_LIST_BUTTONS, 'Preview v2 drain'), null, 'a label never picks a longer button');
+  assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'Check v2 drain readiness'), 2);
+  assert.equal(clickTarget(NODE_PAGE_BUTTONS, '  Check  v2 drain readiness '), 2);
+  assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'eye Check v2 drain readiness'), 2, 'the whole accessible name still works');
+  assert.equal(clickTarget(NODES_LIST_BUTTONS, 'Check all listed workers'), 0);
+  assert.equal(clickTarget(NODES_LIST_BUTTONS, 'Check all'), null, 'a label never picks a longer button');
   assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'Undrain'), null);
 });
 

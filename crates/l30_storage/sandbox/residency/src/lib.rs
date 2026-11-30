@@ -768,21 +768,18 @@ pub fn node_proves_sandbox_absent(sandbox_alias: &str, node_expr: &str) -> Strin
 /// drain's require-empty check before the node's row goes, and any row that
 /// still names the node refuses it.
 pub fn node_unreferenced(node_param: &str, name_param: &str) -> String {
+    let active = active_node_reference("s", node_param);
+    let target = target_node_reference("s", node_param);
+    let execution = k8s_execution_reference("e", name_param);
     format!(
         "NOT EXISTS (
-             SELECT 1 FROM sandboxes
-              WHERE active_node_id = {node_param}
-                AND lifecycle NOT IN ('failed', 'deleted')
+             SELECT 1 FROM sandboxes s WHERE {active}
          )
          AND NOT EXISTS (
-             SELECT 1 FROM sandboxes
-              WHERE target_node_id = {node_param}
-                AND lifecycle NOT IN ('failed', 'deleted')
+             SELECT 1 FROM sandboxes s WHERE {target}
          )
          AND NOT EXISTS (
-             SELECT 1 FROM sandbox_k8s_executions
-              WHERE active
-                AND k8s_node_name = {name_param}
+             SELECT 1 FROM sandbox_k8s_executions e WHERE {execution}
          )"
     )
 }
@@ -817,6 +814,25 @@ pub fn active_inflight_start_execution_exists(sandbox_alias: &str) -> String {
                AND e.activation_attempt_expires_at > NOW()
         )"
     )
+}
+
+/// Placement sides of the terminate fence. A terminal row does not hold a
+/// placement reference, but an active execution on that row still holds.
+pub fn active_node_reference(alias: &str, node: &str) -> String {
+    placement_node_reference(alias, "active_node_id", node)
+}
+
+pub fn target_node_reference(alias: &str, node: &str) -> String {
+    placement_node_reference(alias, "target_node_id", node)
+}
+
+fn placement_node_reference(alias: &str, column: &str, node: &str) -> String {
+    format!("{alias}.{column} = {node} AND {alias}.lifecycle NOT IN ('failed', 'deleted')")
+}
+
+/// Execution side of the terminate fence; a NULL name matches nothing.
+pub fn k8s_execution_reference(alias: &str, name: &str) -> String {
+    format!("{alias}.active AND {alias}.k8s_node_name = {name}")
 }
 
 #[cfg(test)]

@@ -645,6 +645,15 @@ pub trait V2DrainProbe: Send + Sync {
         state: &'a AppState,
         target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a>;
+
+    /// The readiness GET needs a complete inventory; drain-start does not.
+    fn preview_readiness<'a>(
+        &'a self,
+        state: &'a AppState,
+        target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
+    ) -> V2DrainPreview<'a> {
+        self.preview(state, target)
+    }
 }
 
 /// [`V2DrainProbe`] through the node's internal node-api.
@@ -660,24 +669,37 @@ impl V2DrainProbe for NodeApiV2DrainProbe {
         state: &'a AppState,
         target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
-        Box::pin(async move {
-            let mut client =
-                crate::controllers::substrate::connect_internal_node_api_client_for_target(
-                    state.sandbox_controller.substrate(),
-                    &target.as_target(),
-                    DRAIN_NODE_PROBE_TIMEOUT,
-                )
-                .await
-                .map_err(|error| DrainPreviewError::Unreachable(error.to_string()))?;
-            client
-                .preview_drain_node(pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest {
-                    include_orphan_inventory: false,
-                })
-                .await
-                .map(tonic::Response::into_inner)
-                .map_err(DrainPreviewError::from_status)
-        })
+        Box::pin(probe_preview(state, target, false))
     }
+
+    fn preview_readiness<'a>(
+        &'a self,
+        state: &'a AppState,
+        target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
+    ) -> V2DrainPreview<'a> {
+        Box::pin(probe_preview(state, target, true))
+    }
+}
+
+async fn probe_preview(
+    state: &AppState,
+    target: &crate::controllers::substrate::OwnedNodeApiTarget,
+    include_orphan_inventory: bool,
+) -> Result<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse, DrainPreviewError> {
+    let mut client = crate::controllers::substrate::connect_internal_node_api_client_for_target(
+        state.sandbox_controller.substrate(),
+        &target.as_target(),
+        DRAIN_NODE_PROBE_TIMEOUT,
+    )
+    .await
+    .map_err(|error| DrainPreviewError::Unreachable(error.to_string()))?;
+    client
+        .preview_drain_node(pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest {
+            include_orphan_inventory,
+        })
+        .await
+        .map(tonic::Response::into_inner)
+        .map_err(DrainPreviewError::from_status)
 }
 
 /// RFC 3339 of Unix seconds `seconds`; `None` out of range.

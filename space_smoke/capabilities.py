@@ -2258,7 +2258,7 @@ class DrainV2Status:
     status: dict[str, Any] | None
 
 
-class DrainV2Control(KindWorkerControl, Protocol):
+class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
     """Kind-only operations for the drain v2 scenarios, with the controller's
     drain env and the Kind worker's instance, stop and replacement."""
 
@@ -2300,6 +2300,12 @@ class DrainV2Control(KindWorkerControl, Protocol):
         """`GET /nodes/{node_id}/drain-v2-preview`: what a v2 drain would find
         on the node, which the node answers without changing anything."""
         ...
+
+    def acquire_cold_create_setup(self) -> Callable[[], None]: ...
+
+    def prepare_warm_pool(
+        self, template: str, config: KindWarmPoolConfig
+    ) -> WarmPoolSelection: ...
 
     def plant_orphan_cache_dir(self, node_name: str, sandbox_id: str) -> str:
         """Make an empty sandbox cache directory named `sandbox_id` on the

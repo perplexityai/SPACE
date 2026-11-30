@@ -44,6 +44,7 @@ use crate::models::User;
 use crate::routes::AppState;
 
 mod drain_preview;
+mod drain_readiness;
 mod drain_v2;
 mod holds;
 mod read_state;

@@ -118,15 +118,6 @@ export class KindNodes {
   }
 }
 
-// The verdict a v2 drain preview's text or tag names, as the console shows
-// it (`previewVerdict` in `ui/src/lib/drain-preview.ts`): "would finish",
-// "would wait" or "would block"; null for text that names none, or more
-// than one.
-export function previewVerdictIn(text: string): 'finish' | 'wait' | 'block' | null {
-  const named = [...new Set([...text.matchAll(/\bwould (finish|wait|block)\b/g)].map((m) => m[1]))];
-  return named.length === 1 ? (named[0] as 'finish' | 'wait' | 'block') : null;
-}
-
 // The console's wait for one preview and its bound on the previews the nodes
 // list runs at once (`DRAIN_PREVIEW_TIMEOUT_MS` and `PREVIEW_ALL_CONCURRENCY`
 // in `ui/src/lib/drain-preview.ts`, which a unit test holds these to).
@@ -149,14 +140,16 @@ export function previewAllWaitMs(workers: number): number {
   return Math.ceil(workers / CONSOLE_PREVIEW_CONCURRENCY) * CONSOLE_PREVIEW_TIMEOUT_MS + PREVIEW_WAIT_MARGIN_MS;
 }
 
-// A row of the nodes list's preview results as its verdict cell reads: a
-// preview's verdict, or "error" for a preview that failed.
-export type ResultVerdict = 'finish' | 'wait' | 'block' | 'error';
+export type ResultVerdict = 'clean' | 'not_clean' | 'unknown';
 
-// The verdict a results row's verdict cell shows (`verdictTag` in
-// `ui/src/components/drain-preview.tsx`), or null for a cell that shows none.
+// Read just the badge text, never a reason or the timestamp below it.
 export function resultVerdictIn(text: string): ResultVerdict | null {
-  return previewVerdictIn(text) ?? (/^error\b/.test(text.trim()) ? 'error' : null);
+  switch (text.trim()) {
+    case 'CLEAN': return 'clean';
+    case 'NOT CLEAN': return 'not_clean';
+    case 'UNKNOWN': return 'unknown';
+    default: return null;
+  }
 }
 
 // Every row of a paginated table: `read` gives the rows of the page shown,
@@ -198,7 +191,7 @@ export function previewResultsMismatches(
     }
     const want = expected.get(row.nodeId) ?? null;
     const got = resultVerdictIn(row.verdict);
-    if (want === null) mismatches.push(`${row.nodeId} has a row but the page asked no preview of it`);
+    if (want === null && got !== null) mismatches.push(`${row.nodeId} has a verdict but the page asked no preview of it`);
     else if (got !== want) mismatches.push(`${row.nodeId} shows ${got ?? `"${row.verdict}"`}, but its preview answered ${want}`);
   }
   for (const [nodeId, rows] of seen) {
