@@ -299,6 +299,7 @@ it already taken; it should stay at 0.
 | Metric | What it shows |
 | --- | --- |
 | `operations.dispatcher.in_flight` against `operations.dispatcher.capacity`, and `operations.dispatcher.other_in_flight` against `operations.dispatcher.other_capacity` | Slot use. The second pair at its capacity means work other than teardowns is waiting for a slot. |
+| `operations.backlog.total.queued` and `operations.backlog.total.oldest_queued_age_seconds`, then `operations.backlog.queued` by `kind` | Operations waiting for a claim, and the oldest one's age. A count or age that keeps growing means the queue is not draining; see [Public operations backlog](observability.md#public-operations-backlog). |
 | `operations.queue_wait_ms` (p50 and p95, by `kind`) | How long a claimable operation waited for a slot. A stale reclaim is not counted. |
 | `db.pool.utilization`, `db.pool.connections_in_use` and `db.pool.acquire_total_ms` for the cluster controller, by `database_identity` | Pool headroom. `space_user` utilization near 1 and acquire times near the acquire timeout come before abandoned executions. |
 | `operations.stale_claim` | Executions that finished after another claimant re-drove them. Should stay at 0. |
