@@ -3,10 +3,13 @@
 Reusable Terraform module for the **new managed node group** in a SPACE
 two-MNG blue-green node rollout. The MNG itself is permanent — it
 survives the rollout and becomes the steady-state worker pool. Only the
-cohort taint is transient: it fences steady-state user sandbox pods off
-the new MNG while sandboxes migrate from the incumbent MNG, then is
-dropped in the cleanup PR once the incumbent is empty and gets
-destroyed.
+cohort taint is transient. Under drain v2, which the rollout script
+drives, nothing restores an evacuated sandbox into a fenced pool, so the
+script removes the taint from each target node once the node is Ready
+and registered with SPACE. The declared taint then fences only joining
+nodes, and it is what a rollback to the previous script image with v1
+drains needs. The cleanup PR drops it once the incumbent is empty and
+gets destroyed.
 
 For when to use a blue-green rollout instead of an EKS in-place node
 group update, see
@@ -16,22 +19,29 @@ group update, see
 
 Declares a single `aws_eks_node_group` carrying a cohort taint
 (`space.pplx.net/rollout-cohort=<cohort-tag>:NoSchedule` by default) so
-that steady-state SPACE user sandbox pods will not land on it while
-sandboxes are migrating, while the cluster-controller's evacuation pods
-— which carry a matching toleration and a matching required
-nodeAffinity term — will. Once the rollout completes and the incumbent
-MNG is destroyed, this MNG **is** the worker pool; the cleanup PR
-drops the cohort taint by setting `cohort_taint_value = null`.
+that SPACE user sandbox pods do not land on a node that carries it.
+Under drain v2 no sandbox pod tolerates the taint: a v2 drain creates
+no evacuation pod, and a woken sandbox's restore pod carries no cohort
+toleration. The rollout script therefore removes the taint from each
+target node once the node is Ready and registered with SPACE, so it
+keeps a node closed to sandbox pods only while the node joins. Under v1 drains,
+which the previous script image starts, the cluster-controller's
+evacuation pods carry a matching toleration and a matching required
+nodeAffinity term, and that script keeps `H` target nodes tainted for
+them. Once the rollout completes and the incumbent MNG is destroyed,
+this MNG **is** the worker pool; the cleanup PR drops the cohort taint
+by setting `cohort_taint_value = null`.
 
 In addition to the taint, the module declares a Kubernetes label with
 the same key and value (e.g.
 `space.pplx.net/rollout-cohort=<cohort-tag>`) on every node in the
-MNG. The taint by itself only fences user pods *off* the new MNG; the
-matching label is what pulls cluster-controller evacuation pods *onto*
-it, via the required nodeAffinity term the cluster-controller derives
-from its `clusterController.drainEvacuationPlacement.cohortValue` Helm
-value. Both the taint and the label drop out when
-`cohort_taint_value` is `null`.
+MNG. Under v1 drains, the taint by itself only fences user pods *off*
+the new MNG; the matching label is what pulls cluster-controller
+evacuation pods *onto* it, via the required nodeAffinity term the
+cluster-controller derives from its
+`clusterController.drainEvacuationPlacement.cohortValue` Helm value.
+Both the taint and the label drop out when `cohort_taint_value` is
+`null`.
 
 The cohort taint is declared in the EKS `taints` block rather than in
 user-data so EKS applies it at kubelet registration time. This closes
@@ -70,9 +80,13 @@ the incumbent worker pool wherever possible.
     ```
     kubectl taint nodes -l eks.amazonaws.com/nodegroup=<new-mng> <taint-key>-
     ```
-    Without this, live nodes keep the taint until they are replaced
-    (recycled by ASG), which means the cohort toleration is still
-    required for any new pods placed on them.
+    The rollout script has already removed the taint from every
+    target node that was Ready when it finished; this step is for the
+    nodes that joined after the Job exited, which come up tainted
+    while the MNG still declares the taint. Without it, those nodes
+    keep the taint until they are replaced (recycled by ASG), which
+    means the cohort toleration is still required for any new pods
+    placed on them.
 
   - **Cohort label — currently-registered nodes**: EKS **does**
     reconcile MNG label changes onto live nodes via the
@@ -123,25 +137,56 @@ first real rollout.
 
 **Already shipped (plumbing exists; configure before kicking off a rollout):**
 
-- **Cluster-controller evacuation placement.** The
+- **Cluster-controller evacuation placement (v1 drains only).** The
   `space-cluster-controller` Helm value
   `clusterController.drainEvacuationPlacement.cohortValue` (env var
   `SPACE_CLUSTER_CONTROLLER_DRAIN_EVACUATION_COHORT_VALUE`) decides
-  the target cohort the cluster-controller's evacuation `Restore`
-  pods are pinned to. The cohort key is fixed at
-  `space.pplx.net/rollout-cohort`. When the value is non-empty the
-  cluster-controller renders a matching `Equal`-operator toleration *and* a required
-  nodeAffinity term on each evacuation pod, so it can only land on
-  the target MNG. Default is empty (no placement). Before a rollout,
-  set the value to the `cohort_taint_value` declared on the target
-  MNG (its `cohort_taint_key` must be the default). Without this, evacuation pods
-  schedule against the incumbent pool (or stay `Pending`), defeating
-  the rollout.
+  the target cohort a v1 drain's evacuation `Restore` pods are pinned
+  to. It has no effect while `SPACE_DRAIN_V2_ENABLED` is on in the
+  cluster controller: with it on, the controller runs none of v1's drain
+  writers, the restore of sandboxes a v1 drain evacuated included, and
+  turning it on requires that no sandbox is still waiting for such a
+  restore (see the
+  [configuration reference](../../../../../../docs/configuration.md)).
+  The rollout script doesn't need it. Keep it set only when a rollback
+  to v1 drains is planned (see **Rollback** below). The cohort
+  key is fixed at `space.pplx.net/rollout-cohort`. When the value is
+  non-empty the cluster-controller renders a matching `Equal`-operator
+  toleration *and* a required nodeAffinity term on each evacuation pod,
+  so it can only land on the target MNG. Default is empty (no
+  placement). For v1 drains, set the value to the `cohort_taint_value`
+  declared on the target MNG (its `cohort_taint_key` must be the
+  default); without it, v1 evacuation pods schedule against the
+  incumbent pool (or stay `Pending`).
 - **Drain v2 must be enabled before the script runs.** The script starts
   worker drains with `engine: v2`, `hold_seconds: 0`,
   `replace_after_terminate: false` and `require_undrained: true`.
   The incumbent MNG shrinks on termination and the request can't shorten
   someone else's drain. The script will not fall back to v1.
+
+  **Where woken residents land.** A v2 drain restores nothing: a resident
+  it evacuated stays suspended until a call wakes it (`:wake`, an ECW
+  `connect`, or a call its wake policy wakes on; under the native default
+  policy any other call answers `409` with a `wake` hint), and the wake
+  restores it on any schedulable worker, an untainted target node or a
+  source node whose drain has not started. The script removes the cohort taint from each
+  target node once the node is Ready and registered with SPACE, so the
+  `H` extra target nodes are not held back for evacuations: creates and
+  wakes share them. A resident that restores on a source node is
+  evacuated again when that node's drain runs: one more suspend, nothing
+  lost. The script doesn't cordon source nodes, and that is accepted: the
+  source pool's free capacity stays available to creates and wakes, and
+  the v2 drain owns each node's cordon.
+
+  **Taint key check.** At startup the script reads the taints the target
+  node group declares and exits with status 2, naming them, when the
+  group declares taints and none has the `--cohort-taint-key` key (default
+  `space.pplx.net/rollout-cohort`). A target that declares other taints
+  (a caller's `extra_taints`, or the `space` module's `workers_taints`)
+  and no cohort taint is refused: declare the cohort taint on it. A
+  target that declares no taint at all passes. Never pass the key of a
+  taint that must stay: the script removes the taint with that key from
+  every target node.
 
   Run it on a cluster only after all of these, in this order:
 
@@ -161,7 +206,10 @@ first real rollout.
   `evacuation_incomplete` with `drains_may_still_be_in_flight: true` and
   exits with status 2. It doesn't wait for drains it already started; the
   cluster controller still drains or cancels those. Check them before
-  running it again.
+  running it again. Each tick removes the cohort taint before any `:drain`
+  is sent, so by then the script has removed it from every Ready target
+  node the admin API lists (a dry run removes none); re-apply it as under
+  **Rollback** before running the previous image.
 
   **In-flight v1 drains.** The script neither starts nor finishes a v1
   drain. It never drains or terminates a source node under one, and that
@@ -170,6 +218,11 @@ first real rollout.
   drain before switching, with the previous script image while the switch
   is still off or by hand, and don't point this image at a cluster with a
   v1 drain in flight. Once the switch is on, the API refuses every v1 `:drain`.
+  Pointed at such a cluster anyway, the script still removes the cohort
+  taint from each Ready target node the admin API lists on every tick (a
+  dry run removes none), so that drain's evacuation pods land among
+  creates and wakes; re-apply the taint as under **Rollback** before
+  finishing the drain with the previous image.
 
   **Restarts.** A restarted Job, or a rerun of the script, picks up drains
   from the nodes' recorded state: a node already draining, drained or
@@ -192,6 +245,22 @@ first real rollout.
   [A v2 node drain that waits](../../../../../../docs/troubleshooting.md#a-v2-node-drain-that-waits)
   for drains that don't finish.
 
+  To continue with the previous script image and v1 drains, also keep
+  `clusterController.drainEvacuationPlacement.cohortValue` set to the
+  target's cohort, and re-apply the cohort taint to every target node
+  before starting the previous image. That image assumes `H` target
+  nodes stay tainted for its evacuations: its startup check refuses only
+  when untainted target nodes outnumber the source nodes already
+  terminated, so without the taint it may refuse or may start with less
+  fenced capacity than it assumes. With the taint back, its budget
+  removes it again, one target node per source node terminated, keeping
+  `H` tainted. `NoSchedule` evicts nothing already running on a node.
+
+  ```
+  kubectl taint nodes -l eks.amazonaws.com/nodegroup=<target-mng> \
+    <taint-key>=<cohort-value>:NoSchedule --overwrite
+  ```
+
 **Still pending — wire up before the first real rollout:**
 
 - **Node-local DaemonSets tolerate the cohort taint.** The SPACE node
@@ -199,8 +268,13 @@ first real rollout.
   `space-node-manager`, `space-runtime-manager`, `space-sandbox-manager`,
   `space-template-manager`, `space-volume-manager` — and any other
   DaemonSet expected to run on every worker must carry the matching
-  toleration in their Helm values, otherwise the new nodes register
-  but never become drain targets. The toleration shape is the same
+  toleration in their Helm values. The API's node inventory sync
+  registers a node from its Kubernetes labels, without those DaemonSets,
+  so the script removes the taint from it and the wave gate counts it
+  either way. A DaemonSet without the toleration starts on a target node
+  only after the script has removed that node's taint, and not at all on
+  a node that joins after the Job exits, until the cleanup step removes
+  the taint. The toleration shape is the same
   `Exists`-operator on `space.pplx.net/rollout-cohort`.
 
 ## Rollout flow at a glance
@@ -218,9 +292,11 @@ monotonically increasing `workers-N` index.
    `workers_rollout_cohorts`, not new module blocks. Those entries share
    the steady-state pool's instance types, capacity type and subnets.
 2. **Drive the rollout.** The operator runs the rollout script. It
-   ratchets the new MNG's `desired_size` up wave-by-wave, calls the
-   admin `:drain` endpoint on eligible incumbent workers, and waits for
-   durability and then the controller's AWS termination. The target ratchets
+   ratchets the new MNG's `desired_size` up wave-by-wave, removes the
+   cohort taint from each new node once it is Ready and registered with
+   SPACE, calls the admin `:drain` endpoint on eligible incumbent
+   workers, and waits for durability and then the controller's AWS
+   termination. The target ratchets
    on the observed source capacity decrement, not on the `:terminate` HTTP
    response. Watch `drain_refused` and `terminate_controller_blocked`;
    `evacuation_incomplete` means the rollout did not finish, including when
@@ -365,4 +441,4 @@ See `variables.tf`.
 |-------------------|--------------------------------------------------------------------------------------------------------------|
 | `node_group_name` | Name of the new MNG. Pass to the rollout script's `--target-mng` flag.                                       |
 | `node_group_arn`  | ARN of the new MNG.                                                                                          |
-| `cohort_taint`    | Object `{ key, value }` describing the declared cohort taint (also surfaced as a matching node label with the same key+value), or `null` once both have been cleared. The cluster-controller's `drainEvacuationPlacement.cohortValue` Helm value must match this value, and the key must be `space.pplx.net/rollout-cohort`. |
+| `cohort_taint`    | Object `{ key, value }` describing the declared cohort taint (also surfaced as a matching node label with the same key+value), or `null` once both have been cleared. Pass the key to the rollout script's `--cohort-taint-key` when it isn't the default. For v1 drains only, the cluster-controller's `drainEvacuationPlacement.cohortValue` Helm value must match this value, and the key must be `space.pplx.net/rollout-cohort`; while `SPACE_DRAIN_V2_ENABLED` is on in the cluster controller, that value has no effect (the controller runs none of v1's drain writers). |

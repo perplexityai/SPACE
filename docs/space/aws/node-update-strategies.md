@@ -133,17 +133,23 @@ a builder capacity failure does not hold up unrelated work.
 
 ## Sandbox-aware two-MNG blue/green
 
-`scripts/space-rollout-mng.py` moves sandboxes from a source MNG to a target
-MNG through the cluster-controller drain reconciler, which evacuates each
-sandbox onto the target instead of evicting it. The target MNG declares a
-cohort taint that only evacuation pods tolerate. As each source node
-terminates, the script removes the taint from one Ready target node, which
-then accepts user creates. It aims to keep `H` Ready target nodes tainted
-for incoming evacuations, and untaints those last ones when the source is
-empty. `H` is intended headroom, not a guarantee: the drain gate counts
-every Ready target node, tainted or not, so it can start a drain while
-fewer than `H` of them are tainted. The target module and taint are
-described in [`rollout-mng`](../../../infra/space/aws/eks/modules/rollout-mng/README.md).
+`scripts/space-rollout-mng.py` moves a worker fleet from a source MNG to a
+target MNG by draining source nodes with drain v2, which suspends each
+resident durably instead of evicting it. A v2 drain restores nothing: a
+resident stays suspended until a call wakes it (`:wake`, an ECW `connect`,
+or a call its wake policy wakes on), and the wake restores it on any
+schedulable worker, an untainted target node or a source node whose drain
+has not started. One that restores
+on such a source node is evacuated again when that node's drain runs. The
+target MNG declares a cohort taint, which only a v1 drain's evacuation pods
+tolerate; the script removes it from each target node once the node is Ready
+and registered with SPACE, so it keeps only joining nodes unschedulable. The
+script doesn't cordon source nodes: their free capacity stays available to
+creates and wakes, and each v2 drain cordons its own node. `H` is extra
+target capacity that creates and wakes share; none of it is held back for
+evacuations. The target module and taint are described in
+[`rollout-mng`](../../../infra/space/aws/eks/modules/rollout-mng/README.md),
+with what a rollback to the previous script image and v1 drains needs.
 
 The script's two knobs:
 
@@ -159,20 +165,25 @@ capacity can dip below that while a replacement target node boots, because
 a source terminate lowers the source at once and the target node takes
 time to become Ready.
 
-The target must carry the `space.pplx.net/rollout-cohort` taint and its
-matching node label, as `rollout-mng` declares them. The script reads target
-taints on every tick. Its sanity check fails the run when target nodes lack
-the taint, except that on a resumed rollout it allows one untainted target
-node per source node already terminated. It repeats that check each tick
-only until it sees one tainted Ready target node, and does not re-check the
-taints of target nodes that join after that. For a custom-AMI node group,
+The target carries the `space.pplx.net/rollout-cohort` taint and its
+matching node label, as `rollout-mng` declares them; a rollback to v1 drains
+needs both. At startup the script reads the taints the target node group
+declares and exits when the group declares taints but none with
+`--cohort-taint-key`; a group that declares no taint passes. It then reads
+target node taints on every tick and removes the cohort taint from each
+Ready target node registered with SPACE, and, before it reports completion,
+from every Ready target node still carrying it. For a custom-AMI node group,
 EKS applies node group taints after the node registers, unless the bootstrap
 passes them to kubelet with `--register-with-taints`; the shared worker
 bootstrap does not. A new target node can therefore accept a user pod before
 its taint arrives, and an operator check cannot close that window. Use a
-`rollout-mng` or `workers_rollout_cohorts` target. A
-`worker_capacity_groups` entry does not set either today, so it can be a
-rollout source but not a target.
+`rollout-mng` or `workers_rollout_cohorts` target with a
+`cohort_taint_value`, which declares the cohort taint and label. A
+`worker_capacity_groups` entry declares neither, only
+`workers_taints`: the script refuses it as a target while `workers_taints`
+is set, and accepts it while that list is empty, as a target whose nodes
+take sandbox pods as soon as they join and that a rollback to v1 drains
+can't use. Use such an entry as a rollout source.
 
 The target must also be able to grow to `N + H`. A `rollout-mng` or
 `workers_rollout_cohorts` target takes its `max_size` from the caller. The
@@ -184,7 +195,8 @@ Tradeoffs:
 
 - Capacity loss is bounded by `K` draining nodes; the rest of the fleet
   keeps accepting work.
-- Sandboxes are migrated, not stopped.
+- Sandboxes are suspended durably, not stopped; each stays suspended until
+  a call wakes it, and the wake restores it on any schedulable worker.
 - It needs `H` extra instances of the target's type for the whole rollout.
   With reservations, check free slots per AZ and instance type, not just the
   pool total.
@@ -193,12 +205,15 @@ Tradeoffs:
   tens of minutes to terminate, and a terminating source node still counts
   against `K`, so small `K` on bare metal is slow.
 - Each rollout is operator-driven and needs supporting changes: the
-  target's Terraform entry, the cluster-controller's
-  `drainEvacuationPlacement.cohortValue` set to the target's cohort, and a
-  cleanup change that removes the cohort taint and records the final sizes.
+  target's Terraform entry and a cleanup change that removes the cohort
+  taint and records the final sizes. The cluster-controller's
+  `drainEvacuationPlacement.cohortValue` has no effect while
+  `SPACE_DRAIN_V2_ENABLED` is on in the cluster controller, which then runs
+  none of v1's drain writers; set it to the target's cohort only when a
+  rollback to v1 drains is planned.
 
 Today the orchestrator handles one source and one target per run, and the
-evacuation placement selects one cohort value cluster-wide.
+v1 evacuation placement selects one cohort value cluster-wide.
 `workers_rollout_cohorts` entries inherit `workers-1`'s instance types and
 subnets, so they can only roll a fleet shaped like `workers-1`. Capacity
 groups with a different instance type or a single-AZ subnet pool need
