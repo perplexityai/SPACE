@@ -137,6 +137,20 @@ fn describe_rejects_incomplete_or_ambiguous_evidence() {
             "next page",
             describe_response("<AutoScalingInstances/><NextToken>next</NextToken>"),
         ),
+        (
+            "cut off right after </member>",
+            describe_response(&instances(MEMBER))
+                .split_once("</member>")
+                .map(|(head, _)| format!("{head}</member>"))
+                .unwrap(),
+        ),
+        (
+            "cut off right after </AutoScalingInstances>",
+            describe_response(&instances(MEMBER))
+                .split_once("</AutoScalingInstances>")
+                .map(|(head, _)| format!("{head}</AutoScalingInstances>"))
+                .unwrap(),
+        ),
     ] {
         assert!(parse_instance_lifecycle(&body, INSTANCE).is_err(), "{case}");
     }

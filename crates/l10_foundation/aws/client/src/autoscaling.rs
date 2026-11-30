@@ -1,4 +1,4 @@
-use aws_smithy_xml::decode::{Document, ScopedDecoder, try_data};
+use aws_smithy_xml::decode::{Document, ScopedDecoder, XmlDecodeError, try_data};
 use aws_types::SdkConfig;
 
 use crate::query::{
@@ -106,6 +106,7 @@ fn parse_instance_lifecycle(
     body: &str,
     instance_id: &str,
 ) -> Result<Option<LifecycleState>, AwsClientError> {
+    require_closed_root(body)?;
     let mut document = Document::new(body);
     let mut root = document.root_element()?;
     let mut found_instances = false;
@@ -170,6 +171,26 @@ fn parse_lifecycle_member(
         return Err(invalid_lifecycle_evidence());
     }
     lifecycle.ok_or_else(invalid_lifecycle_evidence)
+}
+
+/// `ScopedDecoder::next_tag` ends a scope at the end of the input as it does
+/// at the closing tag, and skips a tokenizer error, so a body cut off after
+/// its member would still decode to evidence. Walk the same token stream
+/// first: every token must parse, and the input must not end inside an
+/// element. (A cut inside the root's own start tag leaves no root element.)
+/// It does not compare tag names or validate attribute values: an answer
+/// malformed in those ways is not what a cut-off body looks like.
+fn require_closed_root(body: &str) -> Result<(), XmlDecodeError> {
+    let mut depth = None;
+    for token in Document::new(body) {
+        depth = Some(token?.1);
+    }
+    match depth {
+        Some(0) => Ok(()),
+        _ => Err(XmlDecodeError::custom(
+            "the document ends before its root element closes",
+        )),
+    }
 }
 
 fn invalid_lifecycle_evidence() -> AwsClientError {
