@@ -95,38 +95,85 @@ async fn try_redis_bucket() -> TestResult<Option<(Option<ContainerAsync<Redis>>,
     }
 }
 
-async fn seed_start_eligible_node(pool: &PgPool) -> Result<(), sqlx::Error> {
+/// Register `node_id` as a Direct worker at `127.0.0.1` through the admin
+/// node registry's write, with no heartbeat and an empty metadata object.
+async fn register_direct_worker(
+    pool: &PgPool,
+    node_id: pplx_space_accounts::NodeId,
+    name: Option<&str>,
+    node_api_endpoint: &str,
+) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+    use pplx_space_direct_coordinator::{DirectNodeRegistration, create_node};
+    use pplx_space_node_model::{NodeRole, SubstrateKind};
+
+    create_node(
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        &DirectNodeRegistration {
+            node_id,
+            name,
+            address: Some("127.0.0.1"),
+            node_api_endpoint,
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: None,
+            metadata: &serde_json::json!({}),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Publish a reachable, `ready` status for `node_id`, fresh for an hour, with
+/// no other facets.
+async fn publish_ready_node_status(
+    pool: &PgPool,
+    node_id: pplx_space_accounts::NodeId,
+) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+    use pplx_space_node_status_store::{
+        EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+    };
+
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(3600.0),
+            scheduling_status: Some("ready"),
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 3600.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
+    .await?;
+    // The publication writes nothing for a node that isn't registered.
+    let published = pplx_space_node_status_store::status_summaries::<
+        serde_json::Value,
+        serde_json::Value,
+    >(pool, &[node_id])
+    .await?;
+    if !published.iter().any(|status| status.reachable) {
+        return Err(format!("node {node_id} has no published status").into());
+    }
+    Ok(())
+}
+
+async fn seed_start_eligible_node(pool: &PgPool) -> TestResult {
     let node_id = NodeId::new();
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')",
-    )
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO node_direct (node_id, name, node_api_endpoint)
-         VALUES ($1, 'worker-test', '127.0.0.1:9802')",
-    )
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO node_status_snapshots (
-             node_id,
-             observed_at,
-             stale_after,
-             reachable,
-             role,
-             scheduling_status,
-             services,
-             updated_at
-         )
-         VALUES ($1, NOW(), NOW() + INTERVAL '1 hour', true, 'worker', 'ready', '[]'::jsonb, NOW())",
-    )
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    register_direct_worker(pool, node_id, Some("worker-test"), "127.0.0.1:9802").await?;
+    publish_ready_node_status(pool, node_id).await?;
     Ok(())
 }
 

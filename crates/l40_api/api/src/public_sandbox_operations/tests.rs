@@ -121,29 +121,23 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
         },
         "tls_interception": "on"
     }))?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id, visibility, network_policy_json)
-         VALUES ($1, 'seed', NULL, 'generic', $2)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(serde_json::to_value(&policy)?)
-    .execute(&db.pool)
-    .await?;
-    let release_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash)
-         VALUES ($1, 'seed', 'fc', 'sha256:native-policy-test')"
-    ))
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'seed', 'latest')"
-    ))
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_template_store::templates::insert_if_absent(
+        &db.pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: "seed",
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &policy,
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("the seed template is already registered")?;
+    let release_id =
+        crate::test_support::insert_release(&db.pool, "seed", "sha256:native-policy-test").await?;
+    crate::test_support::insert_tag(&db.pool, "seed", release_id, "latest").await?;
 
     let exemptions =
         TlsInterceptionExemptions::from_config(r#"[{"wildcard_domain":"*.relay.example.test"}]"#)?;
@@ -240,14 +234,15 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
                 .as_names(),
             if selected { vec!["sensor"] } else { vec![] },
         );
-        let persisted: Option<sqlx::types::Json<NetworkPolicyV1>> = sqlx::query_scalar(sql!(
-            "SELECT network_policy_override_json FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let persisted: Option<NetworkPolicyV1> =
+            pplx_space_sandbox_store::debug_reads::record(&db.pool, sandbox_id)
+                .await?
+                .ok_or("the sandbox row exists")?
+                .network_policy_override_json
+                .map(serde_json::from_value)
+                .transpose()?;
         assert_eq!(persisted.is_some(), configured || !inherit_template);
-        let effective = persisted.as_ref().map(|value| &value.0).unwrap_or(&policy);
+        let effective = persisted.as_ref().unwrap_or(&policy);
         let mut expected = policy.clone();
         if configured {
             expected.tls_interception_exemptions = serde_json::from_value(serde_json::json!([
@@ -326,30 +321,28 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
     Ok(())
 }
 
-async fn seed_org(pool: &PgPool) -> Result<OrgId, sqlx::Error> {
+async fn seed_org(pool: &PgPool) -> TestResult<OrgId> {
     let id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug, byok_enabled)
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(id)
-    .bind(format!("Org {id}"))
-    .bind(format!("org-{}", id.as_uuid().simple()))
-    .execute(pool)
+    crate::test_support::create_organization(
+        pool,
+        id,
+        &format!("Org {id}"),
+        &format!("org-{}", id.as_uuid().simple()),
+    )
     .await?;
     Ok(id)
 }
 
-async fn seed_user(pool: &PgPool, org_id: OrgId) -> Result<UserId, sqlx::Error> {
+async fn seed_user(pool: &PgPool, org_id: OrgId) -> TestResult<UserId> {
     let id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'hash', 'Test User', $3, 'member')"
-    ))
-    .bind(id)
-    .bind(format!("{id}@example.test"))
-    .bind(org_id)
-    .execute(pool)
+    crate::test_support::create_member(
+        pool,
+        id,
+        org_id,
+        &format!("{id}@example.test"),
+        "hash",
+        "Test User",
+    )
     .await?;
     Ok(id)
 }
@@ -715,54 +708,47 @@ fn generic_429_is_not_marked_admission_backpressure() {
 async fn seed_unpinned_create_operation(pool: &PgPool) -> ClaimedPublicOperation {
     let org_id = OrgId::new();
     let actor_user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Create operation retry test', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("create-operation-retry-{org_id}"))
-    .execute(pool)
+    crate::test_support::create_organization(
+        pool,
+        org_id,
+        "Create operation retry test",
+        &format!("create-operation-retry-{org_id}"),
+    )
     .await
     .expect("organization insert");
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'unused', 'Create operation retry test', $3, 'member')"
-    ))
-    .bind(actor_user_id)
-    .bind(format!(
-        "create-operation-retry-{actor_user_id}@example.com"
-    ))
-    .bind(org_id)
-    .execute(pool)
+    crate::test_support::create_member(
+        pool,
+        actor_user_id,
+        org_id,
+        &format!("create-operation-retry-{actor_user_id}@example.com"),
+        "unused",
+        "Create operation retry test",
+    )
     .await
     .expect("user insert");
 
-    let template_release_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id)
-         VALUES ($1, 'seed', NULL, NULL)
-         ON CONFLICT (name) DO NOTHING"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(pool)
+    // A `seed` template already registered is kept.
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: "seed",
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
     .await
     .expect("template insert");
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash)
-         VALUES ($1, 'seed', 'fc', 'sha256:create-operation-retry')"
-    ))
-    .bind(template_release_id)
-    .execute(pool)
-    .await
-    .expect("template release insert");
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'seed', 'latest')"
-    ))
-    .bind(template_release_id)
-    .execute(pool)
-    .await
-    .expect("template release tag insert");
+    let template_release_id =
+        crate::test_support::insert_release(pool, "seed", "sha256:create-operation-retry")
+            .await
+            .expect("template release insert");
+    crate::test_support::insert_tag(pool, "seed", template_release_id, "latest")
+        .await
+        .expect("template release tag insert");
 
     let sandbox_id = PublicSandboxId::new();
     ClaimedPublicOperation {
@@ -1433,17 +1419,15 @@ async fn admitted_create_re_execution_after_success_does_not_create_again() -> T
         assert_eq!(result.state, OperationState::Succeeded);
     }
 
-    let sandboxes: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let sandboxes = i64::from(
+        pplx_space_sandbox_store::get(&db.pool, sandbox_id)
+            .await?
+            .is_some(),
+    );
     assert_eq!(sandboxes, 1);
-    let executions: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let executions = pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
+        .await?
+        .len();
     assert_eq!(
         executions, 0,
         "re-execution must not start another execution"
@@ -1582,11 +1566,18 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
 
 const UPLOAD_CONFLICT_MESSAGE: &str = "sandbox has a suspend-snapshot upload in flight; retry the DELETE after the snapshot finalizes";
 
-async fn finalize_snapshot(pool: &PgPool, snapshot_id: SnapshotId) -> Result<(), sqlx::Error> {
-    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-        .bind(snapshot_id)
-        .execute(pool)
-        .await?;
+/// Mark `snapshot_id`'s upload `ready` through the upload's finalize, failing
+/// when no snapshot `snapshot_id` is `creating` or already `ready`.
+async fn finalize_snapshot(pool: &PgPool, snapshot_id: SnapshotId) -> TestResult {
+    pplx_space_snapshot_store::upload::finalize_attempt(
+        pool,
+        snapshot_id,
+        pplx_space_snapshot_model::SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?
+    .ok_or("the upload's snapshot is creating")?;
     Ok(())
 }
 
@@ -1787,14 +1778,21 @@ async fn a_delete_that_cannot_wait_fails_with_its_conflict() -> TestResult {
             .await?;
         }
         if fork_active {
-            sqlx::query(sql!(
-                "INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id)
-                 VALUES ($1, $2, 'fork_sandbox', 'sandbox', $3)"
-            ))
-            .bind(Uuid::now_v7())
-            .bind(org_id)
-            .bind(sandbox_id.to_string())
-            .execute(&db.pool)
+            pplx_space_public_operation_store::operations::insert(
+                &db.pool,
+                pplx_space_public_operation_store::operations::NewOperation {
+                    operation_id: OperationId::new(),
+                    org_id,
+                    actor_user_id: None,
+                    api_product: "native",
+                    kind: OperationKind::ForkSandbox,
+                    target_type: Some(&OperationTargetType::Sandbox),
+                    target_id: Some(&sandbox_id.to_string()),
+                    payload_json: serde_json::json!({}),
+                    gc_after_days: 7,
+                    traceparent: None,
+                },
+            )
             .await?;
         }
         let operation = claimed_delete_operation(sandbox_id, org_id, actor, api_product);
@@ -1898,12 +1896,12 @@ async fn an_upload_caught_at_the_locked_check_requeues_the_delete() -> TestResul
         "the prior lifecycle is restored"
     );
 
-    let snapshot_id: SnapshotId = sqlx::query_scalar(sql!(
-        "SELECT id FROM snapshots WHERE sandbox_id = $1 AND state = 'creating'"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let snapshot_id = pplx_space_snapshot_store::listing::stored_for_sandbox(&db.pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|snapshot| snapshot.state == "creating")
+        .ok_or("the upload's snapshot is creating")?
+        .id;
     finalize_snapshot(&db.pool, snapshot_id).await?;
     let finished = executor.execute(&operation).await;
     assert_eq!(finished.state, OperationState::Succeeded);

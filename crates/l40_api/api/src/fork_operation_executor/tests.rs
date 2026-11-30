@@ -120,10 +120,12 @@ async fn unfrozen_source_selects_capture_before_yielding() -> pplx_space_test_en
 #[tokio::test]
 async fn ready_capture_completes_in_one_claim_but_pending_upload_still_yields()
 -> pplx_space_test_env::TestResult {
+    use pplx_space_artifact_model::ExactStorageUri;
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
     use pplx_space_node_model::SubstrateKind;
     use pplx_space_public_api::{OperationKind, OperationTargetType};
-    use pplx_space_snapshot_model::LocalArtifactId;
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotKind};
+    use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
     use pplx_space_sql_locator::sql;
 
     use crate::fork_operations::ForkSandboxPayload;
@@ -157,25 +159,23 @@ async fn ready_capture_completes_in_one_claim_but_pending_upload_still_yields()
         .bind(SubstrateKind::Kubernetes)
         .execute(&db.pool)
         .await?;
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (
-                 id, sandbox_id, type, state, artifact_kind, artifact_origin, org_id, local_artifact_id
-             ) VALUES ($1, $2, 'disk', $3, 'disk', 'fork', $4, $5)"
-        ))
-        .bind(snapshot)
-        .bind(source)
-        .bind(state.as_str())
-        .bind(SEED_ORG_ID)
-        .bind(local_artifact)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string)
-             VALUES ($1, $2, 's3://snapshots/example-artifact')"
-        ))
-        .bind(uuid::Uuid::now_v7())
-        .bind(snapshot)
-        .execute(&db.pool)
+        crate::test_support::insert_snapshot(
+            &db.pool,
+            &NewSnapshot::new(
+                snapshot,
+                source,
+                SnapshotKind::Disk,
+                state,
+                OrgId::from_uuid(SEED_ORG_ID),
+                ExactStorageUri::parse("s3://snapshots/example-artifact?region=us-east-1")?,
+            )
+            .with_artifact(SnapshotArtifact::new(
+                Some(local_artifact),
+                ArtifactKind::Disk,
+                ArtifactOrigin::Fork,
+                None,
+            )?),
+        )
         .await?;
         let source_id = source.to_string();
         let store = PublicOperationStore::new(db.pool.clone());
@@ -731,20 +731,20 @@ mod cold_copy_tests {
             return;
         };
         let node_id = NodeId::new();
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')"
-        ))
-        .bind(node_id)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint)
-             VALUES ($1, 'http://127.0.0.1:9802')"
-        ))
-        .bind(node_id)
-        .execute(&db.pool)
+        pplx_space_direct_coordinator::create_node(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            &pplx_space_direct_coordinator::DirectNodeRegistration {
+                node_id,
+                name: None,
+                address: Some("127.0.0.1"),
+                node_api_endpoint: "http://127.0.0.1:9802",
+                role: pplx_space_node_model::NodeRole::Worker,
+                managed_by: pplx_space_node_model::SubstrateKind::Space,
+                state: None,
+                metadata: &serde_json::json!({}),
+                stamp_heartbeat: false,
+            },
+        )
         .await
         .unwrap();
 
@@ -833,27 +833,22 @@ mod cold_copy_tests {
         let user_id = UserId::new();
         let sandbox_id = SandboxId::new();
         let snapshot_id = SnapshotId::new();
-        let storage_location_id = uuid::Uuid::now_v7();
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $3)"
-        ))
-        .bind(org_id)
-        .bind(format!("Fork copy retirement {org_id}"))
-        .bind(format!(
-            "fork-copy-retirement-{}",
-            org_id.as_uuid().simple()
-        ))
-        .execute(&db.pool)
+        crate::test_support::create_organization(
+            &db.pool,
+            org_id,
+            &format!("Fork copy retirement {org_id}"),
+            &format!("fork-copy-retirement-{}", org_id.as_uuid().simple()),
+        )
         .await
         .unwrap();
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-             VALUES ($1, $2, 'unused', 'Fork copy retirement', $3, 'member')"
-        ))
-        .bind(user_id)
-        .bind(format!("fork-copy-retirement-{user_id}@example.com"))
-        .bind(org_id)
-        .execute(&db.pool)
+        crate::test_support::create_member(
+            &db.pool,
+            user_id,
+            org_id,
+            &format!("fork-copy-retirement-{user_id}@example.com"),
+            "unused",
+            "Fork copy retirement",
+        )
         .await
         .unwrap();
         sqlx::query(pplx_space_sql_locator::sql!(
@@ -867,25 +862,28 @@ mod cold_copy_tests {
         .execute(&db.pool)
         .await
         .unwrap();
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO snapshots (
-                 id, sandbox_id, type, state, artifact_kind, artifact_origin, org_id
-             ) VALUES ($1, $2, 'disk', 'ready', 'disk', 'fork', $3)"
-        ))
-        .bind(snapshot_id)
-        .bind(sandbox_id)
-        .bind(org_id)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO snapshot_storage_locations (
-                 id, snapshot_id, storage_connection_string
-             ) VALUES ($1, $2, 's3://fork-copy-retirement/artifact')"
-        ))
-        .bind(storage_location_id)
-        .bind(snapshot_id)
-        .execute(&db.pool)
+        let storage_location_id = crate::test_support::insert_snapshot(
+            &db.pool,
+            &pplx_space_snapshot_store::NewSnapshot::new(
+                snapshot_id,
+                sandbox_id,
+                pplx_space_snapshot_model::SnapshotKind::Disk,
+                pplx_space_snapshot_model::SnapshotState::Ready,
+                org_id,
+                "s3://fork-copy-retirement/artifact?region=us-east-1"
+                    .parse()
+                    .unwrap(),
+            )
+            .with_artifact(
+                pplx_space_snapshot_store::SnapshotArtifact::new(
+                    None,
+                    pplx_space_snapshot_model::ArtifactKind::Disk,
+                    pplx_space_snapshot_model::ArtifactOrigin::Fork,
+                    None,
+                )
+                .unwrap(),
+            ),
+        )
         .await
         .unwrap();
 
@@ -894,13 +892,10 @@ mod cold_copy_tests {
             .await
             .unwrap();
 
-        let snapshot_exists: bool = sqlx::query_scalar(pplx_space_sql_locator::sql!(
-            "SELECT EXISTS (SELECT 1 FROM snapshots WHERE id = $1)"
-        ))
-        .bind(snapshot_id)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+        let snapshot_exists = pplx_space_snapshot_store::get(&db.pool, snapshot_id)
+            .await
+            .unwrap()
+            .is_some();
         let location_orphaned: bool = sqlx::query_scalar(pplx_space_sql_locator::sql!(
             "SELECT orphaned_at IS NOT NULL
              FROM snapshot_storage_locations WHERE id = $1"

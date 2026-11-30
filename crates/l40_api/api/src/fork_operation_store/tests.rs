@@ -194,27 +194,22 @@ async fn retiring_a_published_copy_removes_the_snapshot_and_orphans_its_location
     let org_id = OrgId::new();
     let user_id = UserId::new();
     let source_sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(org_id)
-    .bind(format!("Fork copy retirement {org_id}"))
-    .bind(format!(
-        "fork-copy-retirement-{}",
-        org_id.as_uuid().simple()
-    ))
-    .execute(&db.pool)
+    crate::test_support::create_organization(
+        &db.pool,
+        org_id,
+        &format!("Fork copy retirement {org_id}"),
+        &format!("fork-copy-retirement-{}", org_id.as_uuid().simple()),
+    )
     .await
     .unwrap();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'unused', 'Fork copy retirement', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("fork-copy-retirement-{user_id}@example.com"))
-    .bind(org_id)
-    .execute(&db.pool)
+    crate::test_support::create_member(
+        &db.pool,
+        user_id,
+        org_id,
+        &format!("fork-copy-retirement-{user_id}@example.com"),
+        "unused",
+        "Fork copy retirement",
+    )
     .await
     .unwrap();
     sqlx::query(sql!(
@@ -266,26 +261,22 @@ async fn retiring_a_published_copy_removes_the_snapshot_and_orphans_its_location
             .await
             .unwrap()
     );
-    let rebound_owner: Uuid =
-        sqlx::query_scalar(sql!("SELECT sandbox_id FROM snapshots WHERE id = $1"))
-            .bind(snapshot_id)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(rebound_owner, target_sandbox_id.as_uuid());
+    let rebound_owner = pplx_space_snapshot_store::get(&db.pool, snapshot_id)
+        .await
+        .unwrap()
+        .expect("the copied snapshot exists")
+        .sandbox_id();
+    assert_eq!(rebound_owner, target_sandbox_id);
 
     store
         .retire_copied_artifact(snapshot_id, storage_location_id)
         .await
         .unwrap();
 
-    let snapshot_exists: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (SELECT 1 FROM snapshots WHERE id = $1)"
-    ))
-    .bind(snapshot_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let snapshot_exists = pplx_space_snapshot_store::get(&db.pool, snapshot_id)
+        .await
+        .unwrap()
+        .is_some();
     let location_orphaned: bool = sqlx::query_scalar(sql!(
         "SELECT orphaned_at IS NOT NULL
          FROM snapshot_storage_locations WHERE id = $1"
@@ -307,15 +298,14 @@ async fn retiring_a_published_copy_removes_the_snapshot_and_orphans_its_location
         })
         .await
         .unwrap();
-    let location_reattached: bool = sqlx::query_scalar(sql!(
-        "SELECT snapshot_id = $2 AND orphaned_at IS NULL
-         FROM snapshot_storage_locations WHERE id = $1"
-    ))
-    .bind(storage_location_id)
-    .bind(snapshot_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    // The snapshot's read joins its location by `snapshot_id`.
+    let location_reattached = pplx_space_snapshot_store::get(&db.pool, snapshot_id)
+        .await
+        .unwrap()
+        .and_then(|snapshot| snapshot.storage_location().cloned())
+        .is_some_and(|location| {
+            location.id() == storage_location_id && location.orphaned_at().is_none()
+        });
     assert!(location_reattached);
 }
 
@@ -329,27 +319,22 @@ async fn live_capture_resolves_its_published_snapshot_artifact() {
     let sandbox_id = SandboxId::new();
     let snapshot_id = SnapshotId::new();
     let local_artifact_id = LocalArtifactId::new();
-    let storage_location_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $3)"
-    ))
-    .bind(org_id)
-    .bind(format!("Fork artifact selection {org_id}"))
-    .bind(format!(
-        "fork-artifact-selection-{}",
-        org_id.as_uuid().simple()
-    ))
-    .execute(&db.pool)
+    crate::test_support::create_organization(
+        &db.pool,
+        org_id,
+        &format!("Fork artifact selection {org_id}"),
+        &format!("fork-artifact-selection-{}", org_id.as_uuid().simple()),
+    )
     .await
     .unwrap();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'unused', 'Fork artifact selection', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("fork-artifact-selection-{user_id}@example.com"))
-    .bind(org_id)
-    .execute(&db.pool)
+    crate::test_support::create_member(
+        &db.pool,
+        user_id,
+        org_id,
+        &format!("fork-artifact-selection-{user_id}@example.com"),
+        "unused",
+        "Fork artifact selection",
+    )
     .await
     .unwrap();
     sqlx::query(sql!(
@@ -363,28 +348,28 @@ async fn live_capture_resolves_its_published_snapshot_artifact() {
     .execute(&db.pool)
     .await
     .unwrap();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, artifact_kind, artifact_origin,
-             local_artifact_id, artifact_snapshot_name, org_id
-         ) VALUES ($1, $2, 'disk', 'ready', 'disk', 'snapshot', $3, $4, $5)"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(local_artifact_id)
-    .bind("fork-selection-regression")
-    .bind(org_id)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (
-             id, snapshot_id, storage_connection_string
-         ) VALUES ($1, $2, 's3://fork-artifact-selection/artifact')"
-    ))
-    .bind(storage_location_id)
-    .bind(snapshot_id)
-    .execute(&db.pool)
+    let storage_location_id = crate::test_support::insert_snapshot(
+        &db.pool,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            pplx_space_snapshot_model::SnapshotKind::Disk,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            org_id,
+            "s3://fork-artifact-selection/artifact?region=us-east-1"
+                .parse()
+                .unwrap(),
+        )
+        .with_artifact(
+            pplx_space_snapshot_store::SnapshotArtifact::new(
+                Some(local_artifact_id),
+                pplx_space_snapshot_model::ArtifactKind::Disk,
+                pplx_space_snapshot_model::ArtifactOrigin::Snapshot,
+                Some("fork-selection-regression".parse().unwrap()),
+            )
+            .unwrap(),
+        ),
+    )
     .await
     .unwrap();
 

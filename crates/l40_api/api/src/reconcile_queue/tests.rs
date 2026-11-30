@@ -272,33 +272,26 @@ mod postgres_tests {
     }
 
     async fn sandbox_exists(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-        let count: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?;
-        Ok(count > 0)
+        Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+            .await?
+            .is_some())
     }
 
     async fn snapshot_rows_for_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
-        let count: i64 =
-            sqlx::query_scalar(sql!("SELECT COUNT(*) FROM snapshots WHERE sandbox_id = $1"))
-                .bind(sandbox_id)
-                .fetch_one(pool)
-                .await?;
-        Ok(count)
+        let rows = pplx_space_snapshot_store::listing::stored_for_sandbox(pool, sandbox_id).await?;
+        Ok(i64::try_from(rows.len())?)
     }
 
+    /// A location's `snapshot_id` references its snapshot and is unique, so
+    /// the snapshot's read finds every location that names it.
     async fn storage_location_rows_for_snapshot(
         pool: &PgPool,
         snapshot_id: SnapshotId,
     ) -> TestResult<i64> {
-        let count: i64 = sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM snapshot_storage_locations WHERE snapshot_id = $1"
-        ))
-        .bind(snapshot_id)
-        .fetch_one(pool)
-        .await?;
-        Ok(count)
+        let located = pplx_space_snapshot_store::get(pool, snapshot_id)
+            .await?
+            .is_some_and(|snapshot| snapshot.storage_location().is_some());
+        Ok(i64::from(located))
     }
 
     async fn storage_location_orphan_row(
@@ -525,12 +518,16 @@ mod postgres_tests {
             .await?;
         }
         if present == Some(true) {
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle = 'deleting' WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(&db.pool)
-            .await?;
+            let mut tx = db.pool.begin().await?;
+            pplx_space_sandbox_store::delete::mark_deleting(&mut *tx, sandbox_id).await?;
+            tx.commit().await?;
+            let lifecycle = pplx_space_sandbox_store::get(&db.pool, sandbox_id)
+                .await?
+                .ok_or("missing sandbox fixture")?
+                .lifecycle;
+            if lifecycle != "deleting" {
+                return Err(format!("the sandbox stayed {lifecycle}").into());
+            }
         }
 
         // Pause finalization at the fork-operation check, after it locks the

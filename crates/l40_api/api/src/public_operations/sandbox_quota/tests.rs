@@ -620,42 +620,37 @@ async fn record_create(
     }
 }
 
-async fn seed_org(pool: &PgPool) -> Result<OrgId, sqlx::Error> {
+async fn seed_org(pool: &PgPool) -> TestResult<OrgId> {
     let id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $2)"
-    ))
-    .bind(id)
-    .bind(format!("quota-{id}"))
-    .execute(pool)
-    .await?;
+    let name = format!("quota-{id}");
+    crate::test_support::create_organization(pool, id, &name, &name).await?;
     Ok(id)
 }
 
 /// A local user, or a federated-identity one for `subject`.
-async fn seed_user(
-    pool: &PgPool,
-    org_id: OrgId,
-    subject: Option<&str>,
-) -> Result<UserId, sqlx::Error> {
+async fn seed_user(pool: &PgPool, org_id: OrgId, subject: Option<&str>) -> TestResult<UserId> {
     let id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (
-             id, email, password_hash, display_name, org_id, role,
-             owner_source, upstream_issuer, upstream_subject_id
-         )
-         VALUES ($1, $2, 'hash', 'Quota User', $3, 'member',
-                 CASE WHEN $4::TEXT IS NULL THEN 'local' ELSE 'federated_identity' END,
-                 CASE WHEN $4::TEXT IS NULL THEN NULL ELSE 'example-issuer' END,
-                 $4)"
-    ))
-    .bind(id)
-    .bind(format!("{id}@example.test"))
-    .bind(org_id)
-    .bind(subject)
-    .execute(pool)
+    let email = format!("{id}@example.test");
+    let Some(subject) = subject else {
+        crate::test_support::create_member(pool, id, org_id, &email, "hash", "Quota User").await?;
+        return Ok(id);
+    };
+    let user = pplx_space_accounts_store::users::upsert_federated_user(
+        pool,
+        pplx_space_accounts_store::FederatedUser {
+            proposed_id: id,
+            proposed_email: &email,
+            display_name: "Quota User",
+            org_id,
+            upstream_issuer: "example-issuer",
+            upstream_subject_id: subject,
+        },
+    )
     .await?;
-    Ok(id)
+    if user.id != id {
+        return Err(format!("subject {subject} already maps to user {:?}", user.id).into());
+    }
+    Ok(user.id)
 }
 
 async fn seed_sandbox(
