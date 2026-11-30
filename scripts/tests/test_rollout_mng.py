@@ -17,7 +17,7 @@ import json
 import pathlib
 import sys
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -3286,3 +3286,283 @@ class TestTerminateWaveDefersToTheGuard:
         assert [event for event, _ in events] == [
             rollout.Event.TERMINATE_BLOCKED_ACTIVE_SANDBOXES
         ]
+
+
+class _RolloutWorld:
+    """An in-memory cluster that `run_loop` drives end to end.
+
+    It plays EKS, Auto Scaling, EC2, kubectl and the admin API, and advances one
+    controller step per poll: a v2 drain stays `draining` for two polls, then
+    reads `drained`; an accepted `:terminate` drops the admin row and the
+    Kubernetes node, and the next poll removes the instance with a capacity
+    decrement, which Auto Scaling refuses below `min`. Raising a target
+    `desired` joins Ready nodes carrying the cohort taint.
+    """
+
+    BASE = "https://example.invalid"
+    CHECK_IN_FLIGHT = ("draining", "drained", "terminating")
+
+    def __init__(
+        self,
+        source_azs: dict[str, str],
+        *,
+        ineligible: frozenset[str] = frozenset(),
+        v2_off_after: int | None = None,
+    ) -> None:
+        self.now = 0.0
+        self.polls = 0
+        self.ineligible = ineligible
+        self.v2_off_after = v2_off_after
+        self.mng = {
+            "source": {"min": len(source_azs), "desired": len(source_azs), "max": len(source_azs)},
+            "target": {"min": 0, "desired": 0, "max": 0},
+        }
+        # instance id -> {group, az, dns, lifecycle}
+        self.instances: dict[str, dict[str, Any]] = {}
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.k8s_ready: set[str] = set()
+        self.tainted: set[str] = set()
+        self.drain_ticks: dict[str, int] = {}
+        self.drain_posts: list[str] = []
+        self.accepted_drains: list[str] = []
+        self.in_flight_at_post: list[int] = []
+        for iid, az in source_azs.items():
+            self._join("source", iid, az, tainted=False)
+
+    # -- world mechanics ------------------------------------------------
+    def _join(self, group: str, iid: str, az: str, *, tainted: bool) -> None:
+        dns = f"{iid}.internal"
+        self.instances[iid] = {"group": group, "az": az, "dns": dns, "lifecycle": "InService"}
+        self.rows[f"node-{iid}"] = {
+            "id": f"node-{iid}", "k8s_node_name": dns, "role": "worker", "state": "ready",
+            "drain_phase": None, "drain_engine": None, "terminate_decrement_capacity": False,
+            "sandboxes_active": 0, "sandboxes_local_snapshots": 0, "drain": None,
+            "drain_last_error": None,
+        }
+        self.k8s_ready.add(dns)
+        if tainted:
+            self.tainted.add(dns)
+
+    def source_in_flight(self) -> int:
+        """Source nodes a drain is still occupying: drain phase or mid-termination."""
+        count = 0
+        for iid, inst in self.instances.items():
+            if inst["group"] != "source":
+                continue
+            row = self.rows.get(f"node-{iid}")
+            if (row and row["drain_phase"] in self.CHECK_IN_FLIGHT) or inst["lifecycle"] == "Terminating":
+                count += 1
+        return count
+
+    def step(self) -> None:
+        self.polls += 1
+        assert self.polls < 400, "rollout did not finish"
+        for iid, inst in list(self.instances.items()):
+            if inst["lifecycle"] == "Terminating":
+                mng = self.mng[inst["group"]]
+                assert mng["desired"] - 1 >= mng["min"], "ASG refuses to decrement below min"
+                mng["desired"] -= 1
+                del self.instances[iid]
+        for node_id, row in list(self.rows.items()):
+            iid = node_id.removeprefix("node-")
+            if row["drain_phase"] == "draining":
+                self.drain_ticks[node_id] -= 1
+                if self.drain_ticks[node_id] == 0:
+                    row["drain_phase"] = "drained"
+            elif row["drain_phase"] == "terminating":
+                self.instances[iid]["lifecycle"] = "Terminating"
+                self.k8s_ready.discard(row["k8s_node_name"])
+                del self.rows[node_id]
+        target = [i for i in self.instances if self.instances[i]["group"] == "target"]
+        for n in range(len(target), self.mng["target"]["desired"]):
+            self._join("target", f"i-t{n:02d}", "zone-a", tainted=True)
+
+    # -- AWS ------------------------------------------------------------
+    def _paginator(self, name: str) -> Any:
+        world = self
+
+        class Paginator:
+            def paginate(self, **kw: Any) -> list[dict[str, Any]]:
+                if name == "describe_auto_scaling_groups":
+                    return [{"AutoScalingGroups": [
+                        {"AutoScalingGroupName": asg, "Instances": [
+                            {"InstanceId": iid, "LifecycleState": i["lifecycle"],
+                             "HealthStatus": "Healthy", "AvailabilityZone": i["az"]}
+                            for iid, i in world.instances.items() if f"asg-{i['group']}" == asg
+                        ]}
+                        for asg in kw["AutoScalingGroupNames"]
+                    ]}]
+                assert name == "describe_instances"
+                return [{"Reservations": [{"Instances": [
+                    {"InstanceId": iid, "PrivateDnsName": world.instances[iid]["dns"],
+                     "State": {"Name": "running"}}
+                    for iid in kw["InstanceIds"] if iid in world.instances
+                ]}]}]
+
+        return Paginator()
+
+    def describe_nodegroup(self, clusterName: str, nodegroupName: str) -> dict[str, Any]:
+        m = self.mng[nodegroupName]
+        return {"nodegroup": {
+            "status": "ACTIVE",
+            "scalingConfig": {"minSize": m["min"], "desiredSize": m["desired"], "maxSize": m["max"]},
+            "resources": {"autoScalingGroups": [{"name": f"asg-{nodegroupName}"}]},
+        }}
+
+    def update_nodegroup_config(self, clusterName: str, nodegroupName: str, scalingConfig: dict[str, int]) -> None:
+        lo, want, hi = scalingConfig["minSize"], scalingConfig["desiredSize"], scalingConfig["maxSize"]
+        assert 0 <= lo <= want <= hi and hi >= 1, scalingConfig
+        self.mng[nodegroupName] = {"min": lo, "desired": want, "max": hi}
+
+    def aws(self) -> Any:
+        return SimpleNamespace(
+            eks=SimpleNamespace(
+                describe_nodegroup=self.describe_nodegroup,
+                update_nodegroup_config=self.update_nodegroup_config,
+            ),
+            autoscaling=SimpleNamespace(get_paginator=self._paginator),
+            ec2=SimpleNamespace(get_paginator=self._paginator),
+        )
+
+    # -- kubectl --------------------------------------------------------
+    def target_nodes_by_taint(self, *_: Any) -> tuple[set[str], set[str], set[str]]:
+        target = {i["dns"] for i in self.instances.values() if i["group"] == "target"}
+        ready = target & self.k8s_ready
+        return ready & self.tainted, ready - self.tainted, (target - self.k8s_ready) - self.tainted
+
+    def install(self, monkeypatch: Any) -> None:
+        monkeypatch.setattr(rollout, "kubectl_ready_node_names", lambda *_: set(self.k8s_ready))
+        monkeypatch.setattr(rollout, "kubectl_target_nodes_by_taint", self.target_nodes_by_taint)
+        monkeypatch.setattr(
+            rollout, "kubectl_remove_cohort_taint", lambda _ctx, name, _key: self.tainted.discard(name)
+        )
+        monkeypatch.setattr(rollout, "kubectl_pending_evacuation_pod_count", lambda *_: 0)
+        monkeypatch.setattr(rollout.time, "monotonic", lambda: self.now)
+
+        def sleep(seconds: float) -> None:
+            self.now += seconds
+            self.step()
+
+        monkeypatch.setattr(rollout.time, "sleep", sleep)
+
+    # -- admin API ------------------------------------------------------
+    @staticmethod
+    def _resp(status: int, body: Any) -> Any:
+        def raise_for_status() -> None:
+            if status >= 400:
+                raise rollout.requests.HTTPError(f"{status}")
+
+        return SimpleNamespace(
+            status_code=status, json=lambda: body, headers={}, text=json.dumps(body),
+            raise_for_status=raise_for_status,
+        )
+
+    def api(self) -> Any:
+        world = self
+        prefix = f"{self.BASE}{rollout.ADMIN_API_PREFIX}/nodes"
+
+        class Session:
+            def get(self, url: str, params: Any = None, timeout: Any = None) -> Any:
+                if url == prefix:
+                    return world._resp(200, [dict(r) for r in world.rows.values()])
+                row = world.rows.get(url.removeprefix(prefix + "/"))
+                return world._resp(200, dict(row)) if row else world._resp(404, {"error": "not found"})
+
+            def post(self, url: str, json: Any = None, timeout: Any = None) -> Any:
+                node_id, _, verb = url.removeprefix(prefix + "/").partition(":")
+                row = world.rows[node_id]
+                if verb == "drain":
+                    return world._drain(node_id, row, json)
+                assert verb == "terminate"
+                if row["drain_phase"] != "drained":
+                    return world._resp(409, {"error": "not drained", "current_drain_phase": row["drain_phase"]})
+                row["drain_phase"] = "terminating"
+                row["drain"] = {"generation": 1, "fenced": True}
+                return world._resp(202, {})
+
+        api = rollout.AdminApi(self.BASE, "token", dry_run=False)
+        api.session = Session()
+        return api
+
+    def _drain(self, node_id: str, row: dict[str, Any], body: dict[str, Any]) -> Any:
+        self.drain_posts.append(node_id)
+        self.in_flight_at_post.append(self.source_in_flight())
+        assert body["engine"] == "v2" and body["require_undrained"] is True
+        if self.v2_off_after is not None and len(self.accepted_drains) >= self.v2_off_after:
+            return self._resp(400, {"error": "drain engine v2 is not enabled on this cluster"})
+        if node_id in self.ineligible:
+            return self._resp(409, {
+                "error": "drain engine v2 needs the node's EC2 instance recorded; this node has none",
+                "code": "drain_v2_node_ineligible",
+            })
+        if row["drain_phase"] is not None:
+            return self._resp(409, {"error": "already draining", "current_drain_phase": row["drain_phase"]})
+        row.update(
+            drain_phase="draining", drain_engine="v2",
+            terminate_decrement_capacity=not body["replace_after_terminate"],
+            drain={"generation": 1, "fenced": False},
+        )
+        self.drain_ticks[node_id] = 2
+        self.accepted_drains.append(node_id)
+        return self._resp(202, {})
+
+
+class TestRunLoopDrivesAMultiNodeSourceGroup:
+    """`run_loop` against a four-node source group, end to end.
+
+    Kind can only run a one-source, one-target rollout, so iteration across
+    nodes, pacing, skip handling and the mid-run v2 stop are proved here.
+    Zone A holds i-01 and i-02, zone B holds i-03 and i-04.
+    """
+
+    SOURCE: ClassVar[dict[str, str]] = {"i-01": "zone-a", "i-02": "zone-a", "i-03": "zone-b", "i-04": "zone-b"}
+
+    @staticmethod
+    def _run(world: _RolloutWorld, monkeypatch: Any, capsys: Any) -> tuple[int, list[dict[str, Any]]]:
+        world.install(monkeypatch)
+        cfg = rollout.parse_args([
+            "--eks-cluster-name", "example", "--source-mng", "source",
+            "--target-mng", "target", "--cohort", "new", "--space-api", world.BASE,
+            "--aws-region", "us-east-1", "--max-concurrent-node-drains", "1",
+            "--initial-source-desired-size", "4", "--rollout-kind", "lt",
+            "--poll-interval", "5", "--no-progress-timeout", "3600",
+        ])
+        code = rollout.run_loop(cfg, world.aws(), world.api())
+        return code, [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+    def test_drains_every_node_one_at_a_time_alternating_zones(self, monkeypatch, capsys) -> None:
+        world = _RolloutWorld(self.SOURCE)
+        code, events = self._run(world, monkeypatch, capsys)
+        assert code == 0
+        assert events[-1]["event"] == "evacuation_complete"
+        assert world.drain_posts == ["node-i-01", "node-i-03", "node-i-02", "node-i-04"]
+        assert world.in_flight_at_post == [0, 0, 0, 0]
+        assert not [i for i in world.instances.values() if i["group"] == "source"]
+        assert world.mng["source"]["desired"] == 0
+        target = [i["dns"] for i in world.instances.values() if i["group"] == "target"]
+        assert len(target) == 5 and not world.tainted & set(target)
+
+    def test_an_ineligible_node_is_skipped_and_the_rest_still_drain(self, monkeypatch, capsys) -> None:
+        world = _RolloutWorld(self.SOURCE, ineligible=frozenset({"node-i-02"}))
+        code, events = self._run(world, monkeypatch, capsys)
+        assert code == 2
+        assert world.drain_posts == ["node-i-01", "node-i-03", "node-i-02", "node-i-04"]
+        assert world.accepted_drains == ["node-i-01", "node-i-03", "node-i-04"]
+        assert world.in_flight_at_post == [0, 0, 0, 0]
+        refused = [e for e in events if e["event"] == "drain_refused"]
+        assert [(e["node_id"], e["code"]) for e in refused] == [("node-i-02", "node_ineligible")]
+        assert events[-1]["event"] == "evacuation_incomplete"
+        assert events[-1]["reason"] == "remaining source nodes refused drain admission"
+        assert [r["instance_id"] for r in events[-1]["remaining"]] == ["i-02"]
+        assert [i for i, v in world.instances.items() if v["group"] == "source"] == ["i-02"]
+
+    def test_v2_turned_off_part_way_stops_with_exit_2(self, monkeypatch, capsys) -> None:
+        world = _RolloutWorld(self.SOURCE, v2_off_after=2)
+        code, events = self._run(world, monkeypatch, capsys)
+        assert code == 2
+        assert world.accepted_drains == ["node-i-01", "node-i-03"]
+        assert world.drain_posts == ["node-i-01", "node-i-03", "node-i-02"]
+        assert events[-1]["event"] == "evacuation_incomplete"
+        assert events[-1]["reason"] == "drain engine v2 is not enabled on this cluster"
+        assert events[-1]["drains_may_still_be_in_flight"] is True
+        assert sorted(i for i, v in world.instances.items() if v["group"] == "source") == ["i-02", "i-04"]
