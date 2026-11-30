@@ -425,8 +425,8 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
             );
         }
     }
-    // Closed before the database is dropped: `DROP DATABASE` waits 100 ms
-    // for a session that is still connected to exit.
+    // Closed before the database is dropped, so the drop finds none of this
+    // pool's sessions.
     pool.close().await;
     Ok(())
 }
