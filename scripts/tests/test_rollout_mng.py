@@ -3518,12 +3518,14 @@ class TestRunLoopDrivesAMultiNodeSourceGroup:
     SOURCE: ClassVar[dict[str, str]] = {"i-01": "zone-a", "i-02": "zone-a", "i-03": "zone-b", "i-04": "zone-b"}
 
     @staticmethod
-    def _run(world: _RolloutWorld, monkeypatch: Any, capsys: Any) -> tuple[int, list[dict[str, Any]]]:
+    def _run(
+        world: _RolloutWorld, monkeypatch: Any, capsys: Any, *, max_drains: int = 1
+    ) -> tuple[int, list[dict[str, Any]]]:
         world.install(monkeypatch)
         cfg = rollout.parse_args([
             "--eks-cluster-name", "example", "--source-mng", "source",
             "--target-mng", "target", "--cohort", "new", "--space-api", world.BASE,
-            "--aws-region", "us-east-1", "--max-concurrent-node-drains", "1",
+            "--aws-region", "us-east-1", "--max-concurrent-node-drains", str(max_drains),
             "--initial-source-desired-size", "4", "--rollout-kind", "lt",
             "--poll-interval", "5", "--no-progress-timeout", "3600",
         ])
@@ -3556,13 +3558,21 @@ class TestRunLoopDrivesAMultiNodeSourceGroup:
         assert [r["instance_id"] for r in events[-1]["remaining"]] == ["i-02"]
         assert [i for i, v in world.instances.items() if v["group"] == "source"] == ["i-02"]
 
-    def test_v2_turned_off_part_way_stops_with_exit_2(self, monkeypatch, capsys) -> None:
-        world = _RolloutWorld(self.SOURCE, v2_off_after=2)
-        code, events = self._run(world, monkeypatch, capsys)
+    def test_v2_turned_off_with_a_drain_in_flight_stops_with_exit_2(self, monkeypatch, capsys) -> None:
+        world = _RolloutWorld(self.SOURCE, v2_off_after=1)
+        code, events = self._run(world, monkeypatch, capsys, max_drains=2)
         assert code == 2
-        assert world.accepted_drains == ["node-i-01", "node-i-03"]
-        assert world.drain_posts == ["node-i-01", "node-i-03", "node-i-02"]
+        assert world.accepted_drains == ["node-i-01"]
+        # The refused POST is the last one: no drain follows it.
+        assert world.drain_posts == ["node-i-01", "node-i-03"]
+        # i-01's drain still held a slot when i-03's POST was refused.
+        assert world.in_flight_at_post == [0, 1]
+        # The loop returned without waiting for the accepted drain to finish.
+        assert world.rows["node-i-01"]["drain_phase"] == "draining"
+        assert world.instances["i-01"]["lifecycle"] == "InService"
         assert events[-1]["event"] == "evacuation_incomplete"
         assert events[-1]["reason"] == "drain engine v2 is not enabled on this cluster"
         assert events[-1]["drains_may_still_be_in_flight"] is True
-        assert sorted(i for i, v in world.instances.items() if v["group"] == "source") == ["i-02", "i-04"]
+        assert sorted(i for i, v in world.instances.items() if v["group"] == "source") == [
+            "i-01", "i-02", "i-03", "i-04"
+        ]
