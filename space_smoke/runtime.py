@@ -395,9 +395,11 @@ class PathOutcomes:
     """Each path of a scenario that covers several, and how it ended, kept in
     the scenario's evidence as `path_outcomes`.
 
-    A path reads `not reached` until it runs, so when an earlier failure ends
-    the scenario a red run still says which paths it never covered. A path
-    that ran reads `passed` or its failure.
+    A path reads `passed` once the step that ends it ends, or the failure or
+    interrupt of the first of its steps to raise. Until then it reads
+    `not reached`, also when its earlier steps passed and another path's
+    failure ended the run first, so a red run says which paths it never
+    finished.
     """
 
     def __init__(self, record: Callable[[str, object], None], names: Sequence[str]) -> None:
@@ -414,7 +416,7 @@ class PathOutcomes:
         try:
             with failure_path(" and ".join(names)):
                 yield
-        except Exception as error:
+        except BaseException as error:  # an interrupt too; re-raised unchanged
             for name in names:
                 self._outcomes[name] = f"{type(error).__name__}: {error}"[:500]
             raise

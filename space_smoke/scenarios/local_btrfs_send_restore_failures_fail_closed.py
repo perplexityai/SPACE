@@ -159,8 +159,11 @@ def _no_parent_restore_fails(sandbox: smoke.KindEcw, target_node: str) -> None:
     codec = sandbox.suspend_codec
     template = sandbox.sandbox_template_name()
     with sandbox.phase(f"{NO_PARENT}: withhold the parent's cluster storage, then evict it from the target"):
-        # Withheld first: a removal while its storage is still listed could
-        # let a pull start that the restore then joins.
+        # Withheld first, the order a prefetched template needs: a prefetch
+        # tick could re-pull one removed while its storage is still listed.
+        # Nothing prefetches this run-owned template, so, unlike the seed the
+        # source scenario used, no prefetch tick meets its withheld storage;
+        # only the restore below asks for it.
         codec.withhold_release_storage(template)
         codec.evict_template(target_node, template)
         since = codec.mark_since()
