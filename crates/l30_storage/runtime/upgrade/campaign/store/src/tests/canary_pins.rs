@@ -37,22 +37,19 @@ async fn sel_ids(d: &Db, c: CampaignId, ids: &[Uuid], l: u32) -> TestResult<Vec<
 }
 
 async fn reset_all(p: &PgPool, cid: CampaignId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE runtime_upgrade_items
-         SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = 0, last_error = NULL
-         WHERE campaign_id = $1"
-    ))
-    .bind(cid).execute(p).await?;
+    let q = sql!(
+        "UPDATE runtime_upgrade_items SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = 0, last_error = NULL WHERE campaign_id = $1"
+    );
+    sqlx::query(q).bind(cid).execute(p).await?;
     Ok(())
 }
 
 async fn set_mark(p: &PgPool, it: (CampaignId, Uuid), m: (i64, Option<&str>)) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE runtime_upgrade_items
-         SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = $3, last_error = $4
-         WHERE campaign_id = $1 AND subject_id = $2"
-    ))
-    .bind(it.0).bind(it.1).bind(m.0).bind(m.1).execute(p).await?;
+    let q = sql!(
+        "UPDATE runtime_upgrade_items SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = $3, last_error = $4 WHERE campaign_id = $1 AND subject_id = $2"
+    );
+    let q = sqlx::query(q).bind(it.0).bind(it.1);
+    q.bind(m.0).bind(m.1).execute(p).await?;
     Ok(())
 }
 
@@ -186,16 +183,22 @@ async fn ring_cursor_selected_order_and_saturated_node_skip_across_kinds() -> Te
     assert_eq!(after_ids(&db, g_cid, &mut init_cur, 2).await?, [g[3]]);
 
     let s_cid = seed_cmp(pool, (5, 6, 1, 2), Fr, Rolling).await?;
-    let s = sorted_sbx(pool, &[na, na, nb].map(|n| (n, 5, Stopped))).await?;
+    let s = sorted_sbx(pool, &[na, na, na, nb].map(|n| (n, 5, Stopped))).await?;
     insert_pending(&db, s_cid, SubjectKind::Sandbox, &s, 4).await?;
-    let got_s = sel_ids(&db, s_cid, &[s[2], s[2], s[0], s[1]], 2).await?;
-    assert_eq!(got_s, [s[2], s[0]]);
+    let got_s = sel_ids(&db, s_cid, &[s[3], s[3], s[0], s[1]], 2).await?;
+    assert_eq!(got_s, [s[3], s[0]]);
     reset_all(pool, s_cid).await?;
     let mut ring = None;
-    let tick1 = after_ids(&db, s_cid, &mut ring, 3).await?;
-    assert_eq!((tick1, ring), (vec![s[0], s[2]], Some(s[0])));
+    let tick1 = after_ids(&db, s_cid, &mut ring, 4).await?;
+    assert_eq!((tick1, ring), (vec![s[0], s[3]], Some(s[0])));
     reset_all(pool, s_cid).await?;
-    assert_eq!(after_ids(&db, s_cid, &mut ring, 3).await?, [s[1], s[2]]);
+    assert_eq!(after_ids(&db, s_cid, &mut ring, 4).await?, [s[1], s[3]]);
+    reset_all(pool, s_cid).await?;
+    let mut live = None;
+    let first = after_ids(&db, s_cid, &mut live, 1).await?;
+    assert_eq!((first, live), (vec![s[0]], Some(s[0])));
+    assert!(after_ids(&db, s_cid, &mut live, 2).await?.is_empty() && live == Some(s[2]));
+    assert_eq!(after_ids(&db, s_cid, &mut live, 2).await?, [s[3]]);
     Ok(())
 }
 
