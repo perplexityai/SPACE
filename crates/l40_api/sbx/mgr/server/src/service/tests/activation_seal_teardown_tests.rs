@@ -31,7 +31,7 @@ use crate::proto::{
 use crate::service::activation_support::internal_request;
 use crate::service::grpc_lifecycle::{GUEST_PREPARATION, GuestPreparation};
 use crate::service::start_support::{ActivationAdmissionKind, REQUESTED_VM_ACTIVATIONS};
-use crate::service::tests::service_tests::insert_test_sandbox;
+use crate::service::tests::node_manager_transport_tests::insert_encrypted_sandbox;
 use crate::service::{SandboxManagerService, SandboxManagerServiceOptions};
 use crate::state::SandboxState;
 
@@ -169,14 +169,9 @@ async fn run(
         conn.execute_batch("ALTER TABLE activation_seal RENAME TO activation_seal_hidden")
             .unwrap();
     }
-    insert_test_sandbox(&conn, id, teardown.state());
     // An encrypted volume skips suspend's plaintext-COW probe of the host
     // cache directory.
-    conn.execute(
-        "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-        [id],
-    )
-    .unwrap();
+    insert_encrypted_sandbox(&conn, id, teardown.state());
     let node_manager = FakeNodeManager::default()
         .unary("CleanupSandbox", |_: CleanupSandboxRequest| {
             Ok(CleanupSandboxResponse::default())
