@@ -134,8 +134,8 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
         Arc::default();
     let sentinel_observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sentinel_notify = Arc::new(tokio::sync::Notify::new());
-    let pod_watch_opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let pod_watch_notify = Arc::new(tokio::sync::Notify::new());
+    let pod_get_observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pod_get_notify = Arc::new(tokio::sync::Notify::new());
     let event_watches = Arc::new(AtomicUsize::new(0));
     let reply_pod_name = Arc::clone(&pod_name);
     let reply_post_returned_at = Arc::clone(&post_returned_at);
@@ -146,8 +146,8 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
     let reply_sentinel = Arc::clone(&sentinel);
     let reply_sentinel_observed = Arc::clone(&sentinel_observed);
     let reply_sentinel_notify = Arc::clone(&sentinel_notify);
-    let reply_pod_watch_opened = Arc::clone(&pod_watch_opened);
-    let reply_pod_watch_notify = Arc::clone(&pod_watch_notify);
+    let reply_pod_get_observed = Arc::clone(&pod_get_observed);
+    let reply_pod_get_notify = Arc::clone(&pod_get_notify);
     let reply_event_watches = Arc::clone(&event_watches);
     let (client, log) = scripted_kube_client_async(move |request| {
         let pod_name = Arc::clone(&reply_pod_name);
@@ -159,8 +159,8 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
         let sentinel = Arc::clone(&reply_sentinel);
         let sentinel_observed = Arc::clone(&reply_sentinel_observed);
         let sentinel_notify = Arc::clone(&reply_sentinel_notify);
-        let pod_watch_opened = Arc::clone(&reply_pod_watch_opened);
-        let pod_watch_notify = Arc::clone(&reply_pod_watch_notify);
+        let pod_get_observed = Arc::clone(&reply_pod_get_observed);
+        let pod_get_notify = Arc::clone(&reply_pod_get_notify);
         let event_watches = Arc::clone(&reply_event_watches);
         async move {
             let name = pod_name.lock().unwrap().clone();
@@ -231,14 +231,10 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
                     *post_returned_at.lock().unwrap() = Some(Instant::now());
                     pending_pod(&name)
                 }
-                // The per-pod watch never reports an IP.
-                Method::GET if request.path == PODS_PATH => {
-                    pod_watch_opened.store(true, Ordering::SeqCst);
-                    pod_watch_notify.notify_waiters();
-                    KubeReply::Hang
-                }
                 Method::GET if name.as_deref().map(pod_path).as_ref() == Some(&request.path) => {
                     let name = name.as_deref().expect("the pod was created");
+                    pod_get_observed.store(true, Ordering::SeqCst);
+                    pod_get_notify.notify_waiters();
                     if release_on_pod_get && pod_gets.fetch_add(1, Ordering::SeqCst) == 0 {
                         if let Err(reply) = observe_released_refusal(name).await {
                             return reply;
@@ -435,16 +431,16 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
         }
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let notified = pod_watch_notify.notified();
+                let notified = pod_get_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if pod_watch_opened.load(Ordering::SeqCst) {
+                if pod_get_observed.load(Ordering::SeqCst) {
                     break Ok::<(), String>(());
                 }
                 tokio::select! {
                     res = &mut create_fut => {
                         break Err(format!(
-                            "create settled before entering the pod readiness watch: {:?}",
+                            "create settled before entering the pod readiness wait: {:?}",
                             res.err()
                         ));
                     }
@@ -453,12 +449,12 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
             }
         })
         .await
-        .map_err(|_| "non-fail-fast create must enter the pod readiness watch")??;
-        let during_watch =
+        .map_err(|_| "non-fail-fast create must enter the pod readiness wait")??;
+        let during_wait =
             std::future::poll_fn(|cx| std::task::Poll::Ready(create_fut.as_mut().poll(cx))).await;
-        if let std::task::Poll::Ready(res) = during_watch {
+        if let std::task::Poll::Ready(res) = during_wait {
             return Err(format!(
-                "non-fail-fast refusal must keep waiting in the pod readiness watch: {:?}",
+                "non-fail-fast refusal must keep waiting in pod readiness: {:?}",
                 res.err()
             )
             .into());
@@ -469,21 +465,12 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
             .expect("the pod was created before entering the readiness watch");
         tokio::time::pause();
         let before_deadline = post_at + readiness_timeout - Duration::from_secs(2);
+        let now = Instant::now();
         assert!(
-            Instant::now() < before_deadline,
+            now < before_deadline,
             "watch setup overran the {readiness_timeout:?} readiness budget"
         );
-        tokio::select! {
-            res = &mut create_fut => {
-                tokio::time::resume();
-                return Err(format!(
-                    "non-fail-fast refusal settled before its {readiness_timeout:?} readiness deadline: {:?}",
-                    res.err()
-                )
-                .into());
-            }
-            () = tokio::time::sleep_until(before_deadline) => {}
-        }
+        tokio::time::advance(before_deadline - now).await;
         tokio::time::resume();
         if let Ok(res) = tokio::time::timeout(Duration::from_millis(50), &mut create_fut).await {
             return Err(format!(
@@ -517,6 +504,12 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
     substrate.shutdown_token.cancel();
     substrate.task_tracker.close();
     substrate.task_tracker.wait().await;
+    assert!(
+        requests_matching(&log, &Method::GET)
+            .iter()
+            .all(|request| request.path != PODS_PATH),
+        "pre-IP readiness must never open a per-pod watch"
+    );
     let event_reads: Vec<_> = requests_matching(&log, &Method::GET)
         .into_iter()
         .filter(|request| request.path == EVENTS_PATH)
@@ -657,12 +650,15 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
     insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active)
-         VALUES ($1, 1, $2, 'space', $3, 'running', TRUE)"
+             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip, state, active)
+         VALUES ($1, 1, $2, 'space', $3, $4::INET, 'running', TRUE)"
     ))
     .bind(sandbox_id)
     .bind(pod_name)
     .bind(pod_uid)
+    .bind(
+        (boundary == RefusalBoundary::LookupErrorAndRefusalReadyTogether).then_some("10.244.0.99"),
+    )
     .execute(&db.pool)
     .await?;
 
@@ -702,8 +698,8 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
     let rejections = substrate.pod_sandbox_rejections.clone();
     let wall_now = jiff::Timestamp::now();
 
-    let pod_watch_opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let pod_watch_notify = Arc::new(tokio::sync::Notify::new());
+    let pod_get_observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pod_get_notify = Arc::new(tokio::sync::Notify::new());
     let client = match boundary {
         RefusalBoundary::LookupErrorAndRefusalReadyTogether => {
             let rejections = rejections.clone();
@@ -720,15 +716,13 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
         }
         RefusalBoundary::ExpiredDeadlineAndRefusalReadyTogether => {
             let pending = sandbox_pod(pod_name, pod_uid, sandbox_id, 1, "Pending", None);
-            let opened = Arc::clone(&pod_watch_opened);
-            let notify = Arc::clone(&pod_watch_notify);
+            let observed = Arc::clone(&pod_get_observed);
+            let notify = Arc::clone(&pod_get_notify);
             let (client, _) = scripted_kube_client(move |request| {
                 if request.method == Method::GET && request.path == pod_path(pod_name) {
-                    pod_reply(&pending)
-                } else if request.method == Method::GET && request.path == PODS_PATH {
-                    opened.store(true, Ordering::SeqCst);
+                    observed.store(true, Ordering::SeqCst);
                     notify.notify_waiters();
-                    KubeReply::Hang
+                    pod_reply(&pending)
                 } else {
                     kube_status(StatusCode::BAD_REQUEST, "BadRequest")
                 }
@@ -788,7 +782,6 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
             sandbox_id,
             &target,
             deadline,
-            "create",
             Some(&refusal),
         );
         tokio::pin!(wait_fut);
@@ -843,16 +836,16 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
             RefusalBoundary::ExpiredDeadlineAndRefusalReadyTogether => {
                 tokio::time::timeout(Duration::from_secs(2), async {
                     loop {
-                        let notified = pod_watch_notify.notified();
+                        let notified = pod_get_notify.notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
-                        if pod_watch_opened.load(Ordering::SeqCst) {
+                        if pod_get_observed.load(Ordering::SeqCst) {
                             break Ok(());
                         }
                         tokio::select! {
                             res = &mut wait_fut => {
                                 break Err(format!(
-                                    "wait finished before pod watch opened: {res:?}"
+                                    "wait finished before initial fallback pod GET: {res:?}"
                                 ));
                             }
                             () = &mut notified => {}
@@ -860,7 +853,15 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
                     }
                 })
                 .await
-                .map_err(|_| "pod watch must open before deadline".to_owned())??;
+                .map_err(|_| "fallback pod GET must run before deadline".to_owned())??;
+                let after_get =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(wait_fut.as_mut().poll(cx)))
+                        .await;
+                if let std::task::Poll::Ready(res) = after_get {
+                    return Err(format!(
+                        "pending pod GET must keep wait parked until deadline: {res:?}"
+                    ));
+                }
                 tokio::time::pause();
                 // Drive Tokio's timer wheel strictly past `deadline` while
                 // `wait_fut` stays parked so `timeout_at(deadline, raced)` is
