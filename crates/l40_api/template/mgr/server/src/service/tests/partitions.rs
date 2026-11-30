@@ -26,6 +26,30 @@ fn twin() -> TemplateCachePartition {
 }
 
 fn insert_bound_build(conn: &crate::db::Connection, environment: EnvironmentReference) {
+    let cache_partition =
+        pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment));
+    upsert_bound_build_in(conn, environment, cache_partition);
+    crate::db::upsert_snapshot(
+        conn,
+        crate::db::SnapshotKey {
+            name: NAME,
+            content_hash: &hash(),
+            cache_partition,
+            vcpu: 2,
+            memory_mib: 1024,
+        },
+        &cache_partition.to_string(),
+    )
+    .unwrap();
+}
+
+/// Records the build bound to `environment` in `cache_partition`, without a
+/// base snapshot.
+fn upsert_bound_build_in(
+    conn: &crate::db::Connection,
+    environment: EnvironmentReference,
+    cache_partition: TemplateCachePartition,
+) {
     let mut manifest = TemplateManifest {
         runtime: "fc".to_string(),
         arch: "x86_64".to_string(),
@@ -35,8 +59,6 @@ fn insert_bound_build(conn: &crate::db::Connection, environment: EnvironmentRefe
         ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]).with_environment(environment),
     );
     let hash = hash();
-    let cache_partition =
-        pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment));
     crate::db::upsert_build(
         conn,
         &crate::db::BuildUpsert {
@@ -50,18 +72,6 @@ fn insert_bound_build(conn: &crate::db::Connection, environment: EnvironmentRefe
             artifact_size_bytes: 1,
             state: "ready",
         },
-    )
-    .unwrap();
-    crate::db::upsert_snapshot(
-        conn,
-        crate::db::SnapshotKey {
-            name: NAME,
-            content_hash: &hash,
-            cache_partition,
-            vcpu: 2,
-            memory_mib: 1024,
-        },
-        &cache_partition.to_string(),
     )
     .unwrap();
 }
@@ -141,26 +151,11 @@ async fn get_template_resolves_each_environment_build_of_one_rootfs(
 #[tokio::test]
 async fn a_lookup_touches_only_the_build_it_serves() {
     let (_root, service) = twin_fixture();
-    let last_used = |partition: TemplateCachePartition| -> String {
-        service
-            .db
-            .lock()
-            .unwrap()
-            .raw()
-            .query_row(
-                "SELECT last_used_at FROM template_builds WHERE cache_partition = ?1",
-                [partition.key()],
-                |row| row.get(0),
-            )
-            .unwrap()
+    let last_used = |partition: TemplateCachePartition| {
+        crate::db::last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), partition)
     };
-    service
-        .db
-        .lock()
-        .unwrap()
-        .raw()
-        .execute("UPDATE template_builds SET last_used_at = '0'", [])
-        .unwrap();
+    // Plant 1, not 0: `last_used_at_for_test` reads an unparseable value as 0.
+    crate::db::set_last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), 1).unwrap();
     let mut request = lookup(Some(twin_environment()));
     // Without snapshot dimensions, the lookup also reads the template's
     // base-snapshot policy.
@@ -175,8 +170,8 @@ async fn a_lookup_touches_only_the_build_it_serves() {
         .await
         .unwrap();
 
-    assert_eq!(last_used(TemplateCachePartition::Legacy), "0");
-    assert_ne!(last_used(twin()), "0");
+    assert_eq!(last_used(TemplateCachePartition::Legacy), 1);
+    assert!(last_used(twin()) > 1);
 }
 
 #[tokio::test]
@@ -658,15 +653,8 @@ async fn base_snapshot_reconcile_resolves_an_adopted_legacy_build() {
     {
         let conn = service.db.lock().unwrap();
         crate::db::delete_build(&conn, NAME, &hash(), TemplateCachePartition::Legacy).unwrap();
-        conn.raw()
-            .execute("DELETE FROM template_snapshots WHERE name = ?1", [NAME])
-            .unwrap();
-        conn.raw()
-            .execute(
-                "UPDATE template_builds SET cache_partition = '' WHERE name = ?1",
-                [NAME],
-            )
-            .unwrap();
+        crate::db::delete_build(&conn, NAME, &hash(), twin()).unwrap();
+        upsert_bound_build_in(&conn, twin_environment(), TemplateCachePartition::Legacy);
     }
     let service = service.without_sbx_connect_retries();
 
@@ -756,27 +744,12 @@ async fn a_deferred_partition_reconcile_leaves_the_build_s_lru_clock_alone() {
     let (root, service) = twin_fixture();
     let service = service.without_sbx_connect_retries();
     let reset = || {
-        service
-            .db
-            .lock()
-            .unwrap()
-            .raw()
-            .execute("UPDATE template_builds SET last_used_at = '0'", [])
+        // Plant 1, not 0: `last_used_at_for_test` reads an unparseable value as 0.
+        crate::db::set_last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), 1)
             .unwrap();
     };
-    let last_used = || -> String {
-        service
-            .db
-            .lock()
-            .unwrap()
-            .raw()
-            .query_row(
-                "SELECT last_used_at FROM template_builds WHERE cache_partition = ?1",
-                [twin().key()],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
+    let last_used =
+        || crate::db::last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), twin());
 
     reset();
     // The capture starts, touching its build, and stops at its rootfs check:
@@ -787,7 +760,7 @@ async fn a_deferred_partition_reconcile_leaves_the_build_s_lru_clock_alone() {
     let error = started.outcome.error.unwrap_or_default();
     assert!(error.contains("template rootfs not found"), "{error}");
     assert!(error.contains(&*root.path().to_string_lossy()), "{error}");
-    assert_ne!(last_used(), "0");
+    assert!(last_used() > 1);
 
     reset();
     let deferred = service
@@ -795,7 +768,7 @@ async fn a_deferred_partition_reconcile_leaves_the_build_s_lru_clock_alone() {
         .await;
     let error = deferred.outcome.error.unwrap_or_default();
     assert!(error.contains("retry deferred"), "{error}");
-    assert_eq!(last_used(), "0");
+    assert_eq!(last_used(), 1);
 }
 
 fn cached_only_lookup() -> Request<crate::proto::GetTemplateRequest> {
@@ -1055,15 +1028,8 @@ async fn a_required_lookup_answers_with_an_adopted_legacy_build_bound_to_it() {
     {
         let conn = service.db.lock().unwrap();
         crate::db::delete_build(&conn, NAME, &hash(), TemplateCachePartition::Legacy).unwrap();
-        conn.raw()
-            .execute("DELETE FROM template_snapshots WHERE name = ?1", [NAME])
-            .unwrap();
-        conn.raw()
-            .execute(
-                "UPDATE template_builds SET cache_partition = '' WHERE name = ?1",
-                [NAME],
-            )
-            .unwrap();
+        crate::db::delete_build(&conn, NAME, &hash(), twin()).unwrap();
+        upsert_bound_build_in(&conn, twin_environment(), TemplateCachePartition::Legacy);
     }
     let mut request = required_lookup(twin_environment());
     request.get_mut().vcpu = None;
@@ -1135,26 +1101,16 @@ async fn a_required_lookup_needs_an_environment_and_an_exact_digest_and_isn_t_ca
 #[tokio::test]
 async fn a_required_lookup_touches_no_other_environment_s_build() {
     let (_root, service) = legacy_only_fixture();
-    let legacy_last_used = || -> String {
-        service
-            .db
-            .lock()
-            .unwrap()
-            .raw()
-            .query_row(
-                "SELECT last_used_at FROM template_builds WHERE cache_partition = ''",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
+    let legacy_last_used = || {
+        crate::db::last_used_at_for_test(
+            &service.db.lock().unwrap(),
+            NAME,
+            &hash(),
+            TemplateCachePartition::Legacy,
+        )
     };
-    service
-        .db
-        .lock()
-        .unwrap()
-        .raw()
-        .execute("UPDATE template_builds SET last_used_at = '0'", [])
-        .unwrap();
+    // Plant 1, not 0: `last_used_at_for_test` reads an unparseable value as 0.
+    crate::db::set_last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), 1).unwrap();
     let mut request = required_lookup(twin_environment());
     // Without snapshot dimensions, the lookup also reads the template's
     // base-snapshot policy.
@@ -1172,7 +1128,7 @@ async fn a_required_lookup_touches_no_other_environment_s_build() {
         )
         .await
         .unwrap();
-    assert_eq!(legacy_last_used(), "0");
+    assert_eq!(legacy_last_used(), 1);
 }
 
 /// An authorized lookup that requires its environment's build resolves the

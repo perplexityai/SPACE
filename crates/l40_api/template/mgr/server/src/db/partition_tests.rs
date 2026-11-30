@@ -411,9 +411,7 @@ fn a_cloud_hypervisor_environment_build_fills_a_pool_from_its_partition() {
         &cloud_hypervisor_manifest(),
     );
     assert_ne!(partition, TemplateCachePartition::Legacy);
-    conn.raw()
-        .execute("UPDATE template_builds SET last_used_at = '0'", [])
-        .unwrap();
+    set_last_used_at_for_test(&conn, NAME, CH_HASH, 0).unwrap();
 
     let refill = crate::pool_manager::pool_refill_build(&conn, NAME)
         .unwrap()
@@ -423,14 +421,8 @@ fn a_cloud_hypervisor_environment_build_fills_a_pool_from_its_partition() {
         (refill.content_hash.as_str(), refill.cache_partition),
         (CH_HASH, partition)
     );
-    let last_used: String = conn
-        .raw().query_row(
-            "SELECT last_used_at FROM template_builds WHERE content_hash = ?1 AND cache_partition = ?2",
-            rusqlite::params![CH_HASH, partition.key()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_ne!(last_used, "0");
+    let last_used = last_used_at_for_test(&conn, NAME, CH_HASH, partition);
+    assert_ne!(last_used, 0);
 }
 
 /// Pool creates and clones reach sandbox-manager without an environment, and
@@ -763,10 +755,7 @@ fn builds_are_refused_outside_their_binding_partition() {
             "{environment:?} in {partition}"
         );
     }
-    let rows: i64 = conn
-        .raw()
-        .query_row("SELECT COUNT(*) FROM template_builds", [], |row| row.get(0))
-        .unwrap();
+    let rows = list_builds_for_hash(&conn, NAME, HASH).unwrap().len();
     assert_eq!(rows, 0);
     upsert(
         &conn,
@@ -1037,12 +1026,7 @@ fn a_twin_mid_eviction_holds_back_pulls_of_its_digest() {
     let conn = test_conn();
     seed_twins(&conn);
     assert!(!is_build_marked_deleting(&conn, NAME, HASH).unwrap());
-    conn.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting' WHERE cache_partition = ?1",
-            [twin().key()],
-        )
-        .unwrap();
+    mark_build_deleting_for_test(&conn, NAME, HASH, twin());
     // A pull learns its partition only from the release manifest.
     assert!(is_build_marked_deleting(&conn, NAME, HASH).unwrap());
 }
