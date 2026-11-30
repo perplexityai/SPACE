@@ -16,11 +16,16 @@
 use std::num::NonZeroUsize;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_residency::CENSUS_PLACEMENT_SETTLE;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::node_holds;
 use pplx_space_sandbox_store::test_support::NON_CANONICAL_ROWS;
+use serde_json::Value;
 
 use super::*;
 
@@ -85,17 +90,37 @@ async fn insert_node(pool: &PgPool) -> TestResult<NodeId> {
     .bind(PHASE_DRAINING)
     .execute(pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, role,
-             scheduling_status, services, sandbox_inventory_pruned_at, updated_at
-         )
-         VALUES ($1, NOW(), NOW() + INTERVAL '1 hour', TRUE,
-                 'worker', 'ready', '[]'::jsonb, NOW(), NOW())"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    // The node publishes `ready`, fresh for an hour, with a census accepted
+    // now.
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(3600.0),
+            scheduling_status: Some("ready"),
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: true,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 3600.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
     .await?;
+    // The publication writes nothing for a node it doesn't find.
+    admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .and_then(|node| node.status_observed_at)
+        .ok_or("the publication must have written a snapshot")?;
     Ok(node_id)
 }
 

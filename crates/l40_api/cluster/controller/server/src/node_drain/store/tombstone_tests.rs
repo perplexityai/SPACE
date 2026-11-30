@@ -3,6 +3,10 @@ use pplx_space_accounts::NodeId;
 use std::time::Duration;
 
 use pplx_space_db_test_fixtures::{try_pg_test_db, try_pg_test_db_with_max_connections};
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use serde_json::Value;
 
 use super::*;
 
@@ -59,11 +63,12 @@ async fn delete_terminating_node_inserts_tombstone() -> TestResult {
     let deleted = delete_terminating_node_and_record_tombstone(&db.pool, node_id).await?;
     assert!(deleted, "expected terminating row to be deleted");
 
-    let remaining: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM nodes WHERE id = $1"))
-        .bind(node_id)
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(remaining, 0, "nodes row must be gone");
+    let remaining = admin_node::<Value, Value>(&db.pool, node_id).await?;
+    assert_eq!(
+        remaining.map(|node| node.id),
+        None,
+        "nodes row must be gone"
+    );
 
     let (tomb_name, role, reason): (String, String, Option<String>) = sqlx::query_as(sql!(
         "SELECT k8s_node_name, role, reason FROM node_k8s_tombstones WHERE node_id = $1"
@@ -86,22 +91,35 @@ async fn delete_terminating_node_is_noop_when_phase_drifted() -> TestResult {
         return Ok(());
     };
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase)
-         VALUES ($1, '10.0.0.99'::inet, 'worker', 'k8s', 'registered', NULL)"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    let node_name = format!("space-test-node-{}", node_id.as_uuid().simple());
+    let registered = register_k8s_node(
+        &mut *db.pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: &node_name,
+            uid: "kube-uid",
+            role: NodeRole::Worker,
+            address: Some("10.0.0.99"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    if !registered {
+        return Err("registering a new node must write its rows".into());
+    }
 
     let deleted = delete_terminating_node_and_record_tombstone(&db.pool, node_id).await?;
     assert!(!deleted, "phase != terminating must be a no-op");
 
-    let still_present: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM nodes WHERE id = $1"))
-        .bind(node_id)
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(still_present, 1, "row must survive the no-op");
+    let still_present = admin_node::<Value, Value>(&db.pool, node_id).await?;
+    assert_eq!(
+        still_present.map(|node| node.id),
+        Some(node_id),
+        "row must survive the no-op"
+    );
 
     let tomb_count: i64 = sqlx::query_scalar(sql!(
         "SELECT COUNT(*) FROM node_k8s_tombstones WHERE node_id = $1"

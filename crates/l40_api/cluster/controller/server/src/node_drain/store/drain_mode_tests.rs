@@ -28,6 +28,7 @@ use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 
 use super::*;
 
@@ -136,22 +137,31 @@ async fn evacuation_claim_refuses_a_node_that_turned_gentle() -> TestResult {
     .bind(sandbox_id)
     .execute(&db.pool)
     .await?;
-    sqlx::query(sql!("UPDATE nodes SET drain_mode = $2 WHERE id = $1"))
-        .bind(node_id)
-        .bind(NodeDrainMode::Gentle)
-        .execute(&db.pool)
-        .await?;
+    let regentled = update_drain_columns(
+        &db.pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(NodeDrainMode::Gentle),
+        },
+    )
+    .await?;
+    if !regentled {
+        return Err("the gentle re-drain must write the node's row".into());
+    }
 
     assert!(
         !claim_evacuation_suspend(&db.pool, sandbox_id, node_id, SandboxLifecycle::Started,)
             .await?,
         "a gentle drain must not be claimable, even from a tick that listed it as forced"
     );
-    let lifecycle: String =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?
+        .lifecycle;
     assert_eq!(
         lifecycle, "started",
         "and the sandbox must be left running, not moved to suspending"

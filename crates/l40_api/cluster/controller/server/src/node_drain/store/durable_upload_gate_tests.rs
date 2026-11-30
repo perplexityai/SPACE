@@ -1,10 +1,22 @@
-use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+use pplx_space_snapshot_model::{
+    ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+};
+use pplx_space_snapshot_store::listing::{StoredSnapshot, stored_for_sandbox};
+use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot};
+use serde_json::Value;
 use uuid::Uuid;
 
-use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_portability::{fresh_ready_snapshot_exists, latest_full_snapshot_ready};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
+use pplx_space_sandbox_store::artifact_marker;
 use pplx_space_sandbox_store::drain::{
     abandon_stale_resident_sandboxes_query, adopt_remote_snapshot_for_drain_query,
     adopt_remote_snapshot_on_gone_node_query, fail_resident_sandboxes_on_gone_node_query,
@@ -56,28 +68,56 @@ async fn insert_snapshot(
     state: &str,
     source_node_id: NodeId,
 ) -> TestResult {
-    let snapshot_id = SnapshotId::new();
+    if state == "ready" {
+        return register_snapshot(pool, SnapshotId::new(), sandbox_id, source_node_id).await;
+    }
     sqlx::query(sql!(
         "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
          VALUES ($1, $2, 'full', $3, $4, NOW())"
     ))
-    .bind(snapshot_id)
+    .bind(SnapshotId::new())
     .bind(sandbox_id)
     .bind(state)
     .bind(source_node_id)
     .execute(pool)
     .await?;
-    if state == "ready" {
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-             VALUES ($1, $2)"
-        ))
-        .bind(snapshot_id)
-        .bind(format!("s3://test-bucket/{snapshot_id}"))
-        .execute(pool)
-        .await?;
+    Ok(())
+}
+
+/// Register ready full snapshot `snapshot_id` of `sandbox_id` from
+/// `source_node_id`, stamped now, with its storage location.
+async fn register_snapshot(
+    pool: &PgPool,
+    snapshot_id: SnapshotId,
+    sandbox_id: SandboxId,
+    source_node_id: NodeId,
+) -> TestResult {
+    let storage_uri =
+        ExactStorageUri::parse(&format!("s3://test-bucket/{snapshot_id}?region=us-east-1"))?;
+    let snapshot = NewSnapshot::new(
+        snapshot_id,
+        sandbox_id,
+        SnapshotKind::Full,
+        SnapshotState::Ready,
+        OrgId::from_uuid(SEED_ORG_ID),
+        storage_uri,
+    )
+    .with_source_node_id(Some(source_node_id));
+    let (_, outcome) =
+        pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+    if outcome != InsertOutcome::Created {
+        return Err(format!("snapshot {snapshot_id} was already registered").into());
     }
     Ok(())
+}
+
+/// The sandbox's newest catalog row (`stored_for_sandbox` lists newest first).
+async fn first_snapshot(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<StoredSnapshot> {
+    Ok(stored_for_sandbox(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("the sandbox must have a snapshot")?)
 }
 
 /// Insert a `state='creating'` full snapshot whose `timestamp` is
@@ -111,12 +151,10 @@ async fn drain_blocking_count(pool: &PgPool, node_id: NodeId) -> TestResult<i64>
 }
 
 async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-    Ok(
-        sqlx::query_scalar::<_, String>(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?
+        .lifecycle)
 }
 
 /// Run the reupload give-up CAS ([`adopt_remote_snapshot_for_drain_query`])
@@ -620,6 +658,22 @@ async fn adopt_remote_snapshot_refuses_when_newest_snapshot_unready() -> TestRes
     Ok(())
 }
 
+/// `restoring` → `started` through the lifecycle-only post-action stamp, so
+/// the row's triggers make the only other writes. (A user's real start goes
+/// through `stamp_started_after_start`, which also writes placement.)
+async fn user_start(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    if !stamp_action_lifecycle(
+        pool,
+        sandbox_id,
+        ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id} must take the start's stamp").into());
+    }
+    Ok(())
+}
+
 async fn set_evacuation_marker(pool: &PgPool, sandbox_id: SandboxId, target: &str) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandboxes SET evacuation_restore_target = $2 WHERE id = $1"
@@ -636,17 +690,20 @@ async fn set_current_local_artifact(
     sandbox_id: SandboxId,
     local_artifact_id: LocalArtifactId,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(local_artifact_id)
-    .execute(pool)
+    artifact_marker::set_current_local_artifact(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        Some((local_artifact_id, ArtifactKind::Full)),
+        ArtifactOrigin::Suspend,
+    )
     .await?;
+    // The write checks only the id: read it back so a missing row fails here.
+    let pinned = sandbox_store::get(pool, sandbox_id)
+        .await?
+        .and_then(|row| row.current_local_artifact_id);
+    if pinned != Some(local_artifact_id) {
+        return Err(format!("sandbox {sandbox_id} must carry the pin, found {pinned:?}").into());
+    }
     Ok(())
 }
 
@@ -1422,17 +1479,36 @@ async fn evacuation_marker_auto_cleared_when_leaving_suspend_window() -> TestRes
 
     // restoring → started (a user Start, or the cohort-restore finalize)
     // clears the marker via the trigger, on any path.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-    ))
-    .bind(sandbox)
-    .execute(pool)
-    .await?;
+    user_start(pool, sandbox).await?;
     assert_eq!(
         marker_of(sandbox).await?,
         None,
         "marker is auto-cleared when the sandbox leaves the suspend/restore window"
     );
+    Ok(())
+}
+
+/// Move the node to `phase`, keeping its drain's start and mode.
+async fn set_drain_phase(
+    pool: &PgPool,
+    node_id: NodeId,
+    phase: Option<&'static str>,
+) -> TestResult {
+    let written = update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase,
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?;
+    if !written {
+        return Err(format!("node {node_id} must exist").into());
+    }
     Ok(())
 }
 
@@ -1579,10 +1655,7 @@ async fn abandon_sweep_flips_stale_nonevacuation_transient_only() -> TestResult 
     // aged, unmarked transient.
     let other = NodeId::new();
     insert_draining_node(pool, other).await?;
-    sqlx::query(sql!("UPDATE nodes SET drain_phase = NULL WHERE id = $1"))
-        .bind(other)
-        .execute(pool)
-        .await?;
+    set_drain_phase(pool, other, None).await?;
     let stuck = SandboxId::new();
     insert_sandbox(pool, stuck, "starting", Some(other)).await?;
     pin_active_and_age(pool, stuck, other, None, 3600).await?;
@@ -2046,12 +2119,7 @@ async fn backoff_state_resets_when_marker_clears() -> TestResult {
     insert_sandbox(pool, taken_over, "restoring", Some(node)).await?;
     set_evacuation_marker(pool, taken_over, "started").await?;
     set_backoff_state(pool, taken_over, 3, Some(600)).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-    ))
-    .bind(taken_over)
-    .execute(pool)
-    .await?;
+    user_start(pool, taken_over).await?;
     assert_eq!(evacuation_marker_of(pool, taken_over).await?, None);
     assert_eq!(
         backoff_columns(pool, taken_over).await?,
@@ -2103,15 +2171,31 @@ async fn backoff_state_resets_when_marker_clears() -> TestResult {
 // KubeNodeGone recovery queries
 // -----------------------------------------------------------------
 
-async fn insert_node_k8s(pool: &PgPool, node_id: NodeId, uid: Option<&str>) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, 'ip-10-0-0-50.ec2.internal', $2)"
-    ))
-    .bind(node_id)
-    .bind(uid)
-    .execute(pool)
+/// Register the worker's Kubernetes Node under `uid` as an insert-only
+/// registration does (`manage_state: false`, no address): its `node_k8s` row,
+/// with the `nodes` row and its drain as they are.
+async fn insert_node_k8s(pool: &PgPool, node_id: NodeId, uid: &str) -> TestResult {
+    admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .ok_or("node must exist before its Kubernetes identity")?;
+    let registered = register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: "ip-10-0-0-50.ec2.internal",
+            uid,
+            role: NodeRole::Worker,
+            address: None,
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    if !registered {
+        return Err(format!("node {node_id} must gain its node_k8s row").into());
+    }
     Ok(())
 }
 
@@ -2218,7 +2302,7 @@ async fn gone_node_bulk_fail_flips_dead_residents_only() -> TestResult {
     let pool = &db.pool;
     let node = NodeId::new();
     insert_draining_node(pool, node).await?;
-    insert_node_k8s(pool, node, Some("uid-1")).await?;
+    insert_node_k8s(pool, node, "uid-1").await?;
 
     // (A) live VM at instance death -> dead, flipped.
     let started = SandboxId::new();
@@ -2292,12 +2376,7 @@ async fn gone_node_bulk_fail_flips_dead_residents_only() -> TestResult {
     let late = SandboxId::new();
     insert_sandbox(pool, late, "started", Some(node)).await?;
     pin_active_and_age(pool, late, node, None, 3600).await?;
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_phase = 'drained' WHERE id = $1"
-    ))
-    .bind(node)
-    .execute(pool)
-    .await?;
+    set_drain_phase(pool, node, Some("drained")).await?;
     assert!(
         fail_on_gone_node(pool, node, Some("uid-1"))
             .await?
@@ -2321,7 +2400,7 @@ async fn gone_node_mark_lost_refuses_any_ready_snapshot() -> TestResult {
     let pool = &db.pool;
     let node = NodeId::new();
     insert_draining_node(pool, node).await?;
-    insert_node_k8s(pool, node, Some("uid-1")).await?;
+    insert_node_k8s(pool, node, "uid-1").await?;
 
     // (A) placement-stale ready snapshot (older than the 1h-old
     // placement_changed_at): the legacy freshness-anchored guard would
@@ -2387,12 +2466,7 @@ async fn gone_node_mark_lost_refuses_any_ready_snapshot() -> TestResult {
 
     // (D) drain-phase guard: once the node leaves `draining`, the
     // verdict no longer applies — refuse wholesale.
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_phase = 'drained' WHERE id = $1"
-    ))
-    .bind(node)
-    .execute(pool)
-    .await?;
+    set_drain_phase(pool, node, Some("drained")).await?;
     let after_undrain = SandboxId::new();
     insert_sandbox(pool, after_undrain, "suspended", Some(node)).await?;
     assert_eq!(
@@ -2421,7 +2495,7 @@ async fn gone_node_adopt_requires_current_cycle_snapshot_and_identity() -> TestR
     let pool = &db.pool;
     let node = NodeId::new();
     insert_draining_node(pool, node).await?;
-    insert_node_k8s(pool, node, Some("uid-1")).await?;
+    insert_node_k8s(pool, node, "uid-1").await?;
 
     // (A) current-cycle ready snapshot (registered after the row entered
     // `suspended`): adoptable — but only under the observed uid.
@@ -2460,12 +2534,7 @@ async fn gone_node_adopt_requires_current_cycle_snapshot_and_identity() -> TestR
     assert_eq!(adopt_remote_snapshot(pool, stale, node, 600).await?, 1);
 
     // (C) drain-phase guard: an undrained node refuses wholesale.
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_phase = 'drained' WHERE id = $1"
-    ))
-    .bind(node)
-    .execute(pool)
-    .await?;
+    set_drain_phase(pool, node, Some("drained")).await?;
     let late = SandboxId::new();
     insert_sandbox(pool, late, "suspended", Some(node)).await?;
     age_lifecycle(pool, late, 3600).await?;
@@ -2508,7 +2577,7 @@ async fn gone_node_inflight_snapshot_flip_unblocks_drain_gate() -> TestResult {
     let pool = &db.pool;
     let node = NodeId::new();
     insert_draining_node(pool, node).await?;
-    insert_node_k8s(pool, node, Some("uid-1")).await?;
+    insert_node_k8s(pool, node, "uid-1").await?;
 
     // The flagged shape: a sandbox the bulk fail just flipped, with a
     // surviving in-flight upload row from the dead node.
@@ -2541,12 +2610,11 @@ async fn gone_node_inflight_snapshot_flip_unblocks_drain_gate() -> TestResult {
 
     // The flip under the observed uid: exactly this node's creating row.
     assert_eq!(fail_inflight_snapshots(pool, node, Some("uid-1")).await?, 1);
-    let (state, reason): (String, Option<String>) = sqlx::query_as(sql!(
-        "SELECT state, failure_reason FROM snapshots WHERE sandbox_id = $1"
-    ))
-    .bind(failed_resident)
-    .fetch_one(pool)
-    .await?;
+    let StoredSnapshot {
+        state,
+        failure_reason: reason,
+        ..
+    } = first_snapshot(pool, failed_resident).await?;
     assert_eq!(state, "failed");
     assert_eq!(reason.as_deref(), Some(GONE_NODE_UPLOAD_FAILURE_REASON));
     assert_eq!(
@@ -2554,23 +2622,14 @@ async fn gone_node_inflight_snapshot_flip_unblocks_drain_gate() -> TestResult {
         0,
         "terminalizing the dead node's upload must release the drain gate"
     );
-    let other_state: String =
-        sqlx::query_scalar(sql!("SELECT state FROM snapshots WHERE sandbox_id = $1"))
-            .bind(other_nodes_upload)
-            .fetch_one(pool)
-            .await?;
+    let other_state = first_snapshot(pool, other_nodes_upload).await?.state;
     assert_eq!(
         other_state, "creating",
         "another node's in-flight upload must be untouched"
     );
 
     // Drain-phase guard: once the node leaves `draining`, refuse.
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_phase = 'drained' WHERE id = $1"
-    ))
-    .bind(node)
-    .execute(pool)
-    .await?;
+    set_drain_phase(pool, node, Some("drained")).await?;
     let late_upload = SandboxId::new();
     insert_sandbox(pool, late_upload, "suspended", Some(node)).await?;
     insert_snapshot(pool, late_upload, "creating", node).await?;

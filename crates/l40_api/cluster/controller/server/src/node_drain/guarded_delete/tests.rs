@@ -1,11 +1,22 @@
 //! The guarded delete against Postgres: each guard refuses on its own, and
 //! names what holds the node; a node nothing names goes with no tombstone.
 
+use pplx_space_cluster_pool::ClaimedSlotBindSource;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+use pplx_space_k8s_node_id::Ec2InstanceId;
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
+use serde_json::Value;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::*;
 
@@ -31,36 +42,60 @@ fn name_of(node_id: NodeId) -> String {
 /// A Kubernetes node with no heartbeat, recording [`UID`] and [`INSTANCE`].
 async fn insert_node(pool: &PgPool) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by)
-         VALUES ($1, '10.0.0.8'::INET, 'worker', $2)"
-    ))
-    .bind(node_id)
-    .bind(SubstrateKind::Kubernetes)
-    .execute(pool)
+    let name = name_of(node_id);
+    let instance = Ec2InstanceId::parse(INSTANCE).ok_or("synthetic instance id must parse")?;
+    let registered = register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: UID,
+            role: NodeRole::Worker,
+            address: Some("10.0.0.8"),
+            state: "registered",
+            manage_state: true,
+            instance_id: Some(&instance),
+        },
+        |_| {},
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid, instance_id)
-         VALUES ($1, $2, $3, $4)"
-    ))
-    .bind(node_id)
-    .bind(name_of(node_id))
-    .bind(UID)
-    .bind(INSTANCE)
-    .execute(pool)
-    .await?;
+    if !registered {
+        return Err("registering a new node must write its rows".into());
+    }
     Ok(node_id)
 }
 
+/// A publication fresh for a minute.
 async fn heartbeat(pool: &PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots
-            (node_id, observed_at, stale_after, reachable, services, updated_at)
-         VALUES ($1, NOW(), NOW() + INTERVAL '1 minute', TRUE, '[]'::JSONB, NOW())"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(60.0),
+            scheduling_status: None,
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 60.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
     .await?;
+    // The publication writes nothing for a node it doesn't find.
+    admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .and_then(|node| node.status_observed_at)
+        .ok_or("the heartbeat must have written a snapshot")?;
     Ok(())
 }
 
@@ -91,28 +126,26 @@ async fn insert_row(
     Ok(id)
 }
 
+/// Generation 1 of `sandbox_id`, active and `running` on `node_name`.
 async fn insert_execution(pool: &PgPool, sandbox_id: SandboxId, node_name: &str) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-         VALUES ($1, 1, $2, 'sandboxes', $3, 'running', TRUE)"
-    ))
-    .bind(sandbox_id)
-    .bind(format!("space-sbx-{}", sandbox_id.as_uuid().simple()))
-    .bind(node_name)
-    .execute(pool)
+    insert_first_generation(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        &ClaimedSlotBindSource {
+            pod_name: format!("space-sbx-{}", sandbox_id.as_uuid().simple()),
+            pod_namespace: "sandboxes".to_string(),
+            pod_uid: None,
+            pod_ip: None,
+            k8s_node_name: Some(node_name.to_string()),
+        },
+        Uuid::now_v7(),
+    )
     .await?;
     Ok(())
 }
 
 async fn node_exists(pool: &PgPool, node_id: NodeId) -> TestResult<bool> {
-    Ok(
-        sqlx::query_scalar::<_, i32>(sql!("SELECT 1 FROM nodes WHERE id = $1"))
-            .bind(node_id)
-            .fetch_optional(pool)
-            .await?
-            .is_some(),
-    )
+    Ok(admin_node::<Value, Value>(pool, node_id).await?.is_some())
 }
 
 async fn delete(

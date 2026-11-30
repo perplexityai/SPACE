@@ -12,8 +12,12 @@
 //! be: each near-miss is a *possible* yes turned into a no by exactly one field,
 //! seeded alongside a real yes so no assertion holds vacuously.
 
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_portability::current_disk_artifact_backup_ready;
-use pplx_space_snapshot_model::SnapshotId;
+use pplx_space_sandbox_store::artifact_marker;
+use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotState};
+use pplx_space_snapshot_store::listing::stored_for_sandbox;
+use pplx_space_snapshot_store::upload::finalize_attempt;
 
 use super::*;
 
@@ -44,6 +48,31 @@ pub(super) async fn forced_draining_node(pool: &PgPool) -> TestResult<NodeId> {
     insert_node(pool, Some(PHASE_DRAINING), "forced").await
 }
 
+/// Write `phase` and a gentle mode into the node's drain columns, keeping
+/// its drain's start.
+async fn set_gentle_phase(
+    pool: &PgPool,
+    node_id: NodeId,
+    phase: Option<&'static str>,
+) -> TestResult {
+    let written = update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase,
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(NodeDrainMode::Gentle),
+        },
+    )
+    .await?;
+    if !written {
+        return Err(format!("node {node_id} must exist").into());
+    }
+    Ok(())
+}
+
 /// A resident sandbox in `lifecycle`, placed long enough ago that the census
 /// settle window is never what a case is measuring.
 pub(super) async fn insert_sandbox(
@@ -72,24 +101,26 @@ pub(super) async fn insert_sandbox(
     Ok(sandbox_id)
 }
 
-async fn set_current_artifact(
+pub(super) async fn set_current_artifact(
     pool: &PgPool,
     sandbox_id: SandboxId,
     artifact_id: LocalArtifactId,
     kind: ArtifactKind,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = $3,
-                current_local_artifact_origin = 'stop'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(artifact_id)
-    .bind(kind.as_str())
-    .execute(pool)
+    artifact_marker::set_current_local_artifact(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        Some((artifact_id, kind)),
+        ArtifactOrigin::Stop,
+    )
     .await?;
+    // The write checks only the id: read it back so a missing row fails here.
+    let pinned = sandbox_store::get(pool, sandbox_id)
+        .await?
+        .and_then(|row| row.current_local_artifact_id);
+    if pinned != Some(artifact_id) {
+        return Err(format!("sandbox {sandbox_id} must carry the pin, found {pinned:?}").into());
+    }
     Ok(())
 }
 
@@ -132,13 +163,33 @@ pub(super) async fn insert_backup(
     Ok(())
 }
 
+/// Close every upload of `sandbox_id` in `state`, as the node's upload report
+/// does. Each of the sandbox's snapshots must be an open (`creating`) upload.
+async fn finalize_uploads(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    state: SnapshotState,
+) -> TestResult {
+    let snapshots = stored_for_sandbox(pool, sandbox_id).await?;
+    if snapshots.is_empty() {
+        return Err(format!("sandbox {sandbox_id} must have an upload").into());
+    }
+    for snapshot in snapshots {
+        if snapshot.state != "creating" {
+            return Err(format!("snapshot {} must be an open upload", snapshot.id).into());
+        }
+        finalize_attempt(pool, snapshot.id, state, None, None)
+            .await?
+            .ok_or_else(|| format!("snapshot {} must be an open upload", snapshot.id))?;
+    }
+    Ok(())
+}
+
 async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-    Ok(
-        sqlx::query_scalar::<_, String>(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?
+        .lifecycle)
 }
 
 pub(super) async fn marker_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<String>> {
@@ -963,12 +1014,7 @@ async fn the_teardown_re_asks_the_whole_claim_before_erasing_anything() -> TestR
     let undrained_node = forced_draining_node(&db.pool).await?;
     let undrained = insert_sandbox(&db.pool, Some(undrained_node), "stopped").await?;
     claim_and_publish(&db.pool, undrained, undrained_node, pin, "ready").await?;
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_phase = NULL, drain_mode = 'gentle' WHERE id = $1"
-    ))
-    .bind(undrained_node)
-    .execute(&db.pool)
-    .await?;
+    set_gentle_phase(&db.pool, undrained_node, None).await?;
 
     let sink = teardown_sink(db.pool.clone());
     assert_eq!(
@@ -1172,12 +1218,7 @@ async fn the_opening_read_reports_what_a_tick_needs_to_skip_finished_work() -> T
     );
 
     // Durable: the tick goes straight to the teardown, having written nothing.
-    sqlx::query(sql!(
-        "UPDATE snapshots SET state = 'ready' WHERE sandbox_id = $1"
-    ))
-    .bind(fresh)
-    .execute(&db.pool)
-    .await?;
+    finalize_uploads(&db.pool, fresh, SnapshotState::Ready).await?;
     let state = sink
         .stopped_evacuation_state(fresh, node_id)
         .await
@@ -1226,17 +1267,20 @@ async fn a_pin_committed_while_the_claim_waits_still_refuses_it() -> TestResult 
     // pinless check stands between the drain and an unattributable artifact.
     let foreign_pin = LocalArtifactId::new();
     let mut pinning = db.pool.begin().await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'disk',
-                current_local_artifact_origin = 'stop'
-          WHERE id = $1"
-    ))
-    .bind(sandbox)
-    .bind(foreign_pin)
-    .execute(&mut *pinning)
+    artifact_marker::set_current_local_artifact(
+        &mut *pinning,
+        sandbox,
+        Some((foreign_pin, ArtifactKind::Disk)),
+        ArtifactOrigin::Stop,
+    )
     .await?;
+    if sandbox_store::get(&mut *pinning, sandbox)
+        .await?
+        .and_then(|row| row.current_local_artifact_id)
+        != Some(foreign_pin)
+    {
+        return Err("the pinning transaction must hold the pin".into());
+    }
 
     // Pre-warm the connection the racing task will lease. `try_pg_test_db` caps
     // the pool at 2 and this fixture holds one, so a task that paid TCP + auth
@@ -1296,12 +1340,10 @@ pub(super) fn enqueued(pin: LocalArtifactId) -> EnqueuedArtifactBackup {
 }
 
 async fn cluster_pin(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<LocalArtifactId>> {
-    Ok(sqlx::query_scalar::<_, Option<LocalArtifactId>>(sql!(
-        "SELECT current_local_artifact_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?
+        .current_local_artifact_id)
 }
 
 /// **A tick must not re-ask for an upload that is already running.**
@@ -1385,12 +1427,7 @@ async fn a_live_upload_attempt_is_not_re_enqueued_every_tick() -> TestResult {
     // Widening the predicate to any state would make a failed upload wait
     // forever — the mirror failure of the leak, and worse, since the leak is
     // visible and this would be silent.
-    sqlx::query(sql!(
-        "UPDATE snapshots SET state = 'failed' WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox)
-    .execute(&db.pool)
-    .await?;
+    finalize_uploads(&db.pool, sandbox, SnapshotState::Failed).await?;
     let outcome = sink.evacuate_stopped_sandbox(sandbox, node_id).await?;
     assert!(
         matches!(
@@ -1712,12 +1749,7 @@ async fn the_pin_write_re_asserts_the_claim_it_was_handed() -> TestResult {
     let undrained_node = forced_draining_node(&db.pool).await?;
     let undrained = insert_sandbox(&db.pool, Some(undrained_node), "stopped").await?;
     claim(&db.pool, undrained, undrained_node).await?;
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_phase = NULL, drain_mode = 'gentle' WHERE id = $1"
-    ))
-    .bind(undrained_node)
-    .execute(&db.pool)
-    .await?;
+    set_gentle_phase(&db.pool, undrained_node, None).await?;
     assert!(
         !record_stopped_evacuation_artifact(&db.pool, undrained, undrained_node, pin,).await?,
         "an `:undrain` between the claim and this write must stop it — this was the one \
@@ -2132,12 +2164,7 @@ async fn drift_on_a_drain_owned_pin_is_not_reported_as_unattributable() -> TestR
     // does not hold, pin present — opposite meaning.
     let ours = insert_sandbox(&db.pool, Some(node_id), "stopped").await?;
     claim_and_publish(&db.pool, ours, node_id, pin, "creating").await?;
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_phase = NULL, drain_mode = 'gentle' WHERE id = $1"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    set_gentle_phase(&db.pool, node_id, None).await?;
     let outcome = sink.evacuate_stopped_sandbox(ours, node_id).await?;
     assert!(
         matches!(outcome, StoppedEvacuationOutcome::Deferred { .. }),
@@ -2242,12 +2269,7 @@ async fn the_durability_verdict_gates_the_destroy_and_not_only_the_answer() -> T
     );
 
     // Same sandbox, same tick order, one column different.
-    sqlx::query(sql!(
-        "UPDATE snapshots SET state = 'ready' WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox)
-    .execute(&db.pool)
-    .await?;
+    finalize_uploads(&db.pool, sandbox, SnapshotState::Ready).await?;
     let outcome = sink.evacuate_stopped_sandbox(sandbox, node_id).await?;
     assert!(
         matches!(
@@ -2488,12 +2510,10 @@ async fn a_release_refused_after_the_pod_delete_keeps_the_node() -> TestResult {
         matches!(outcome, StoppedEvacuationOutcome::Deferred { .. }),
         "a refused release must defer rather than report the node released; got {outcome:?}"
     );
-    let (placement, active_node_id): (String, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT placement, active_node_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox)
-    .fetch_one(&db.pool)
-    .await?;
+    let record = sandbox_store::get(&db.pool, sandbox)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    let (placement, active_node_id) = (record.placement, record.active_node_id);
     assert_eq!(
         (placement.as_str(), active_node_id),
         ("on_node", Some(node_id)),
@@ -2903,10 +2923,7 @@ async fn the_stall_age_is_silent_where_no_claim_could_have_run() -> TestResult {
     // evacuatable residents under gentle, so no claim could be progressing —
     // and a hold there is `node_drain.termination_blocking_residents`' to
     // report, not this series'.
-    sqlx::query(sql!("UPDATE nodes SET drain_mode = 'gentle' WHERE id = $1"))
-        .bind(node_id)
-        .execute(&db.pool)
-        .await?;
+    set_gentle_phase(&db.pool, node_id, Some(PHASE_DRAINING)).await?;
     assert_eq!(
         stall_secs(&sink).await?,
         0,
