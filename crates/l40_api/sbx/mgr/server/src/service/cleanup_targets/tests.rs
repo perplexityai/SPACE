@@ -77,14 +77,15 @@ async fn selected_cleanup_rechecks_template_and_owner_after_acquiring_admission_
             let conn = crate::db::test_conn();
             let id = SandboxId::new();
             insert_test_sandbox(&conn, &id.to_string(), SandboxState::Started);
-            conn.execute(
-                "UPDATE sandboxes SET user = ?1 WHERE id = ?2",
-                crate::db::fixture::params![
+            crate::db::update_user(
+                &conn,
+                &id.to_string(),
+                &pplx_space_accounts::SandboxOwner::parse(
                     SandboxOwnerKind::TemplateManager
                         .reserved_owner_label()
                         .unwrap(),
-                    id.to_string()
-                ],
+                )
+                .unwrap(),
             )
             .unwrap();
             let service = service_for_teardown_test(conn);

@@ -1808,11 +1808,7 @@ fn kind(sandbox_id: &str, wait: WireWait, running: bool) -> (String, WireWait, b
 async fn a_pending_entry_says_whether_it_is_a_warm_pool_member() {
     let conn = crate::db::test_conn();
     let member = started_sandbox(&conn);
-    conn.execute(
-        "UPDATE sandboxes SET pool_template = 'seed' WHERE id = ?1",
-        [&member],
-    )
-    .unwrap();
+    crate::db::set_pool_template(&conn, &member, Some("seed")).unwrap();
     let user = started_sandbox(&conn);
     let service = SandboxManagerService::for_test(conn);
     let first = service.begin_drain(7, HOLD).unwrap();
@@ -1953,20 +1949,23 @@ async fn the_report_has_an_entry_for_every_reason_the_node_isnt_finished() {
     assert!(!scanned.blocked.is_empty());
 
     // An artifact without a durable copy.
-    insert_artifact(
+    insert_named_artifact(
         &service.db.lock().unwrap(),
+        "sbx-a",
         NAMED_ARTIFACT,
-        ("snapshot", Some("kept")),
+        "kept",
+        "/tmp/a",
         false,
-        "ready",
     );
     assert!(!report(&sealed, DrainScans::default()).blocked.is_empty());
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM local_artifacts", [])
-        .unwrap();
+    assert_eq!(
+        crate::db::local_artifact_leases::delete_orphan_artifact_row(
+            &service.db.lock().unwrap(),
+            NAMED_ARTIFACT
+        )
+        .unwrap(),
+        1
+    );
 
     // A scan of the rows that failed.
     service
@@ -2003,25 +2002,7 @@ async fn a_suspended_sandbox_is_reported_from_its_row_across_a_restart() {
     let path = dir.path().join("manager.sqlite");
     crate::db::create_test_schema_on_disk(&path);
     let conn = crate::db::Connection::open_at(&path).unwrap();
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-             current_local_artifact_id, current_local_artifact_kind,
-             current_local_artifact_origin
-         ) VALUES ('sbx-a', 'uuid8', 'suspended', 'seed', 'u', 'fc', '0', '0',
-                   '{}', '{}', '{}', ?1, 'full', 'suspend')",
-        crate::db::fixture::params![FULL_ARTIFACT],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, backup_completed_at
-         ) VALUES (?1, 'sbx-a', 'full', 'suspend', NULL, '/tmp/a', '0', '1')",
-        crate::db::fixture::params![FULL_ARTIFACT],
-    )
-    .unwrap();
+    insert_suspended_row(&conn, "sbx-a", FULL_ARTIFACT, true);
 
     let (service, first) = sealed_service_with(conn, 7);
     let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
@@ -2085,27 +2066,31 @@ async fn a_stopped_sandbox_is_pending_from_its_row_whatever_it_pins() {
         ("sbx-pending", "uuid3", Some(PENDING_DISK), false),
         ("sbx-encrypted", "uuid4", None, true),
     ] {
-        conn.execute(
-            "INSERT INTO sandboxes (
-                 id, uuid8, state, template, user, runtime, created_at, updated_at,
-                 process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-                 current_local_artifact_id, current_local_artifact_kind,
-                 current_local_artifact_origin, volume_encryption
-             ) VALUES (?1, ?2, 'stopped', 'seed', 'u', 'fc', '0', '0', '{}', '{}', '{}',
-                       ?3, CASE WHEN ?3 IS NULL THEN NULL ELSE 'disk' END,
-                       CASE WHEN ?3 IS NULL THEN NULL ELSE 'stop' END, ?4)",
-            crate::db::fixture::params![id, uuid8, pin, encrypted],
-        )
-        .unwrap();
+        insert_row(
+            &conn,
+            id,
+            uuid8,
+            "u",
+            None,
+            SandboxState::Stopped,
+            encrypted,
+        );
         if let Some(pin) = pin {
-            conn.execute(
-                "INSERT INTO local_artifacts (
-                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                     local_path, created_at, backup_completed_at, state
-                 ) VALUES (?1, ?2, 'disk', 'stop', '/tmp/a', '0', ?3, 'ready')",
-                crate::db::fixture::params![pin, id, (pin == DISK_ARTIFACT).then_some("1")],
+            let execution = crate::db::read::sandbox(&conn, id)
+                .unwrap()
+                .unwrap()
+                .node_execution_id;
+            crate::db::publish_stopped_artifact(
+                &conn,
+                id,
+                execution,
+                pin.parse().unwrap(),
+                "/tmp/a",
             )
             .unwrap();
+            if pin == DISK_ARTIFACT {
+                crate::db::mark_local_artifact_backup_completed(&conn, pin).unwrap();
+            }
         }
     }
     let (service, first) = sealed_service_with(conn, 7);
@@ -2152,26 +2137,16 @@ async fn a_stopped_sandbox_is_pending_from_its_row_whatever_it_pins() {
 /// A suspended sandbox whose pinned full snapshot is durable, and a failed
 /// one with nothing to keep, on `conn`.
 fn insert_finished_rows(conn: &crate::db::Connection) {
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-             current_local_artifact_id, current_local_artifact_kind,
-             current_local_artifact_origin
-         ) VALUES ('sbx-a', 'uuid8', 'suspended', 'seed', 'u', 'fc', '0', '0',
-                   '{}', '{}', '{}', ?1, 'full', 'suspend')",
-        crate::db::fixture::params![FULL_ARTIFACT],
-    )
-    .unwrap();
-    insert_artifact(conn, FULL_ARTIFACT, ("suspend", None), true, "ready");
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json
-         ) VALUES ('sbx-f', 'uuid9', 'failed', 'seed', 'u', 'fc', '0', '0', '{}', '{}', '{}')",
-        [],
-    )
-    .unwrap();
+    insert_suspended_row(conn, "sbx-a", FULL_ARTIFACT, true);
+    insert_row(
+        conn,
+        "sbx-f",
+        "uuid9",
+        "u",
+        None,
+        SandboxState::Failed,
+        false,
+    );
 }
 
 /// Each row the plan finds finished, evacuated or with nothing to keep, is
@@ -2247,14 +2222,7 @@ async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
             [FULL_ARTIFACT],
         )
         .unwrap();
-        db.execute(
-            "INSERT INTO local_artifacts (
-                 local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                 snapshot_name, local_path, created_at, backup_completed_at, state
-             ) VALUES (?1, 'sbx-f', 'full', 'snapshot', 'late', '/tmp/f', '0', NULL, 'ready')",
-            [NAMED_ARTIFACT],
-        )
-        .unwrap();
+        insert_named_artifact(&db, "sbx-f", NAMED_ARTIFACT, "late", "/tmp/f", false);
     }
     service.confirm_finished_rows(&mut demoted, &stale.rows, &stale.inputs);
     let mut pending: Vec<_> = demoted
@@ -2274,22 +2242,28 @@ async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
     assert!(demoted.evacuated.is_empty(), "{demoted:?}");
 }
 
-fn insert_artifact(
+/// `artifact`, a full named snapshot of `sandbox_id` at `local_path`, whose
+/// backup completed when `backed_up`.
+fn insert_named_artifact(
     conn: &crate::db::Connection,
+    sandbox_id: &str,
     artifact: &str,
-    origin_and_name: (&str, Option<&str>),
+    name: &str,
+    local_path: &str,
     backed_up: bool,
-    state: &str,
 ) {
-    let (origin, name) = origin_and_name;
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, backup_completed_at, state
-         ) VALUES (?1, 'sbx-a', 'full', ?2, ?3, '/tmp/a', '0', ?4, ?5)",
-        crate::db::fixture::params![artifact, origin, name, backed_up.then_some("1"), state],
+    crate::db::publish_named_local_artifact(
+        conn,
+        sandbox_id,
+        artifact.parse().unwrap(),
+        pplx_space_snapshot_model::ArtifactKind::Full,
+        &name.parse().unwrap(),
+        local_path,
     )
     .unwrap();
+    if backed_up {
+        crate::db::mark_local_artifact_backup_completed(conn, artifact).unwrap();
+    }
 }
 
 /// A suspended sandbox whose current snapshot is durable still holds the
@@ -2299,38 +2273,31 @@ fn insert_artifact(
 #[tokio::test]
 async fn a_local_only_named_snapshot_is_pending_until_it_is_durable() {
     let conn = crate::db::test_conn();
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-             current_local_artifact_id, current_local_artifact_kind,
-             current_local_artifact_origin
-         ) VALUES ('sbx-a', 'uuid8', 'suspended', 'seed', 'u', 'fc', '0', '0',
-                   '{}', '{}', '{}', ?1, 'full', 'suspend')",
-        crate::db::fixture::params![FULL_ARTIFACT],
-    )
-    .unwrap();
-    insert_artifact(&conn, FULL_ARTIFACT, ("suspend", None), true, "ready");
-    insert_artifact(
+    insert_suspended_row(&conn, "sbx-a", FULL_ARTIFACT, true);
+    insert_named_artifact(&conn, "sbx-a", NAMED_ARTIFACT, "kept", "/tmp/a", false);
+    insert_named_artifact(
         &conn,
-        NAMED_ARTIFACT,
-        ("snapshot", Some("kept")),
-        false,
-        "ready",
-    );
-    insert_artifact(
-        &conn,
+        "sbx-a",
         "01939e3e-9004-7000-8000-000000000001",
-        ("snapshot", Some("durable")),
+        "durable",
+        "/tmp/a",
         true,
-        "ready",
     );
-    insert_artifact(
+    insert_named_artifact(
         &conn,
+        "sbx-a",
         "01939e3e-9005-7000-8000-000000000001",
-        ("snapshot", Some("going")),
+        "going",
+        "/tmp/a",
         false,
-        "deleting",
+    );
+    assert_eq!(
+        crate::db::local_artifact_leases::mark_artifact_deleting(
+            &conn,
+            "01939e3e-9005-7000-8000-000000000001"
+        )
+        .unwrap(),
+        1
     );
     let (service, first) = sealed_service_with(conn, 7);
 
@@ -2342,14 +2309,7 @@ async fn a_local_only_named_snapshot_is_pending_until_it_is_durable() {
     );
     assert_eq!(report.evacuated.len(), 1, "{report:?}");
 
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE local_artifacts SET backup_completed_at = '2' WHERE local_artifact_id = ?1",
-            [NAMED_ARTIFACT],
-        )
+    crate::db::mark_local_artifact_backup_completed(&service.db.lock().unwrap(), NAMED_ARTIFACT)
         .unwrap();
     service.drain_actions.wait_idle().await;
     let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
@@ -3462,18 +3422,7 @@ async fn a_drain_action_rechecks_its_seal() {
 #[tokio::test]
 async fn a_pending_upload_becomes_an_evacuation() {
     let conn = crate::db::test_conn();
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-             current_local_artifact_id, current_local_artifact_kind,
-             current_local_artifact_origin
-         ) VALUES ('sbx-a', 'uuid8', 'suspended', 'seed', 'u', 'fc', '0', '0',
-                   '{}', '{}', '{}', ?1, 'full', 'suspend')",
-        crate::db::fixture::params![FULL_ARTIFACT],
-    )
-    .unwrap();
-    insert_artifact(&conn, FULL_ARTIFACT, ("suspend", None), false, "ready");
+    insert_suspended_row(&conn, "sbx-a", FULL_ARTIFACT, false);
     let (service, first) = sealed_service_with(conn, 7);
 
     let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
@@ -4291,6 +4240,76 @@ async fn a_preview_finds_a_drain_finished_only_with_nothing_pending_or_blocked()
     assert_eq!(waiting.pending[0].reason, super::planner::STOPPED_REASON);
 }
 
+/// A sandbox in `state` as `insert_test_sandbox` writes it, on an encrypted
+/// volume.
+pub(super) fn insert_encrypted_sandbox(
+    conn: &crate::db::Connection,
+    id: &str,
+    state: SandboxState,
+) {
+    let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap());
+    insert_row(conn, id, uuid8.as_str(), "user", Some("hash"), state, true);
+}
+
+/// A row named `id` and `uuid8`, owned by `user`, in `state`, as an insert
+/// writes it.
+fn insert_row(
+    conn: &crate::db::Connection,
+    id: &str,
+    uuid8: &str,
+    user: &str,
+    template_hash: Option<&str>,
+    state: SandboxState,
+    volume_encryption: bool,
+) {
+    let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::parse(uuid8).unwrap();
+    let user = pplx_space_accounts::SandboxOwner::parse(user).unwrap();
+    crate::db::insert_sandbox(
+        conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id,
+            uuid8: &uuid8,
+            state: state.into(),
+            template: "seed",
+            template_hash,
+            user: &user,
+            runtime: "fc",
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption,
+            process_env: &BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+    )
+    .unwrap();
+}
+
+/// Suspended `id` pinning `artifact`, a full suspend checkpoint whose backup
+/// completed when `backed_up`.
+fn insert_suspended_row(conn: &crate::db::Connection, id: &str, artifact: &str, backed_up: bool) {
+    insert_row(conn, id, "uuid8", "u", None, SandboxState::Suspended, false);
+    assert!(
+        crate::db::adopt_suspended_local_artifact_preserving_updated_at(
+            conn,
+            id,
+            artifact.parse().unwrap(),
+            "/tmp/a",
+        )
+        .unwrap(),
+        "suspended {id} must take the pin"
+    );
+    if backed_up {
+        crate::db::mark_local_artifact_backup_completed(conn, artifact).unwrap();
+    }
+}
+
 /// A row in `status`, as the store would hold it: a cleanup's teardown
 /// transition carries the completion that leads to it.
 fn insert_in_status(conn: &crate::db::Connection, status: SandboxStatus) -> String {
@@ -4405,33 +4424,18 @@ async fn a_preview_reports_every_arm_as_a_drain_call_does() {
             _ => Some(pending(&id, WireWait::External, false)),
         });
         let member = insert_in_status(&conn, status);
-        conn.execute(
-            "UPDATE sandboxes SET pool_template = 'seed' WHERE id = ?1",
-            [&member],
-        )
-        .unwrap();
+        crate::db::set_pool_template(&conn, &member, Some("seed")).unwrap();
         if status.cleanup() == Some(CleanupState::Failed) {
             expected.push(pending(&member, WireWait::External, false));
         } else if may_hold_vm(status) {
             expected.push(pending(&member, WireWait::External, running));
         }
     }
-    let encrypted = insert_in_status(&conn, S::Stopped.into());
-    conn.execute(
-        "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-        [&encrypted],
-    )
-    .unwrap();
+    let encrypted = pplx_space_sandbox_model::SandboxId::new().to_string();
+    insert_encrypted_sandbox(&conn, &encrypted, S::Stopped);
     expected.push(pending(&encrypted, WireWait::External, false));
     let gone = pplx_space_sandbox_model::SandboxId::new().to_string();
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, backup_completed_at, state
-         ) VALUES (?1, ?2, 'disk', 'stop', NULL, '/tmp/a', '0', NULL, 'ready')",
-        crate::db::fixture::params![NAMED_ARTIFACT, gone],
-    )
-    .unwrap();
+    insert_named_artifact(&conn, &gone, NAMED_ARTIFACT, "kept", "/tmp/a", false);
     expected.push(blocked(&format!(
         "local-only artifact {NAMED_ARTIFACT} of sandbox {gone} has no sandbox row"
     )));
@@ -4500,11 +4504,7 @@ async fn a_preview_reports_when_each_row_entered_its_state() {
         [long_ago.to_string()],
     )
     .unwrap();
-    conn.execute(
-        "UPDATE sandboxes SET pool_template = 'seed' WHERE id = ?1",
-        [&pool_member],
-    )
-    .unwrap();
+    crate::db::set_pool_template(&conn, &pool_member, Some("seed")).unwrap();
     let service = SandboxManagerService::for_test(conn);
     let since = Some(prost_types::Timestamp {
         seconds: long_ago,
