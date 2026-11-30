@@ -22,6 +22,7 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_snapshot_model::LocalArtifactId;
 
+use super::stopped_restore_selector_tests::set_artifact_pin;
 use super::*;
 
 /// Columns are the markerless `restoring` recovery and the `started`
@@ -77,17 +78,7 @@ impl Recovery {
             Self::Started => {
                 insert_sandbox(pool, sandbox_id, "started").await?;
                 let artifact_id = LocalArtifactId::new();
-                sqlx::query(sql!(
-                    "UPDATE sandboxes
-                     SET current_local_artifact_id = $2,
-                         current_local_artifact_kind = 'full',
-                         current_local_artifact_origin = 'suspend'
-                     WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .bind(artifact_id)
-                .execute(pool)
-                .await?;
+                set_artifact_pin(pool, sandbox_id, Some((artifact_id, ArtifactKind::Full))).await?;
                 insert_ready_full_snapshot_relative_to_lifecycle(
                     pool,
                     sandbox_id,

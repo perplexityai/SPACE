@@ -5,6 +5,9 @@
 
 use pplx_space_k8s_ids::PodName;
 
+use pplx_space_sandbox_store::debug_reads::{ExecutionRow, executions};
+use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+
 use super::*;
 use crate::controllers::substrate::{ObservedPod, RecordedExecution};
 
@@ -125,15 +128,8 @@ async fn an_unchanged_write_stamps_a_row_from_before_the_record() -> TestResult 
     )
     .await?;
     let state_and_updated_at = || async {
-        sqlx::query_as::<_, (String, OffsetDateTime)>(sql!(
-            "SELECT state, updated_at
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND generation = $2"
-        ))
-        .bind(sandbox_id)
-        .bind(generation)
-        .fetch_one(&fixture.pool)
-        .await
+        let execution = execution_row(&fixture.pool, sandbox_id, generation).await?;
+        TestResult::Ok((execution.state, execution.updated_at))
     };
     let before = state_and_updated_at().await?;
 
@@ -156,14 +152,9 @@ async fn an_unchanged_write_stamps_a_row_from_before_the_record() -> TestResult 
     let backfilled = SandboxId::new();
     let pod_name = K8sStore::execution_pod_name(backfilled, 1);
     insert_sandbox(&fixture.pool, backfilled, "failed").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace)
-         VALUES ($1, 1, $2, 'space')"
-    ))
-    .bind(backfilled)
-    .bind(&pod_name)
-    .execute(&fixture.pool)
-    .await?;
+    insert_creating_claim(&fixture.pool, backfilled, 1, &pod_name, "space")
+        .await?
+        .ok_or("the generation-1 claim inserts")?;
     let identity = ExecutionIdentity {
         pod_name: PodName::parse(&pod_name)?,
         generation: Some(1),
@@ -265,16 +256,16 @@ async fn every_clearing_writer_stamps_the_pod_it_clears() -> TestResult {
         .row
         .generation;
     let owner = Uuid::now_v7();
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '120 seconds'
-          WHERE id = $1"
-    ))
-    .bind(reset)
-    .bind(owner)
-    .execute(&fixture.pool)
-    .await?;
+    // An ownership window of 0 takes the lease over the claim just made.
+    pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
+        &fixture.pool,
+        reset,
+        120,
+        owner,
+        0,
+    )
+    .await?
+    .ok_or("the markerless restoring row takes the lease")?;
     record_unstamped_pod_uid(&fixture.pool, reset, generation, "pinned-pod", "created").await?;
     assert!(
         !fixture
@@ -401,20 +392,26 @@ async fn writers_from_before_the_record_keep_existing_stamps() -> TestResult {
     Ok(())
 }
 
+/// The execution at `generation`, as the debug view reads it.
+async fn execution_row(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    generation: i64,
+) -> TestResult<ExecutionRow> {
+    Ok(executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == generation)
+        .ok_or_else(|| format!("{sandbox_id} has an execution at generation {generation}"))?)
+}
+
 async fn execution_state(
     pool: &PgPool,
     sandbox_id: SandboxId,
     generation: i64,
 ) -> TestResult<(String, Option<String>)> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT state, HOST(pod_ip)::TEXT
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_one(pool)
-    .await?)
+    let execution = execution_row(pool, sandbox_id, generation).await?;
+    Ok((execution.state, execution.pod_ip))
 }
 
 /// A confirmed node address is recorded only on the `created` row that
@@ -522,14 +519,19 @@ async fn a_late_confirmation_does_not_undo_a_committed_suspend() -> TestResult {
             .record_confirmed_pod_ip(sandbox_id, generation, "suspending-pod", pod_ip)
             .await?
     );
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
     let execution_generation = ExecutionGeneration::new(generation)?;
     let pod_uid = PodUid::parse("suspending-pod")?;
+    if !pplx_space_sandbox_store::suspend::claim(
+        &fixture.pool,
+        sandbox_id,
+        execution_generation,
+        &pod_uid,
+        SandboxLifecycle::Started,
+    )
+    .await?
+    {
+        return Err("the running execution claims the suspend".into());
+    }
     let artifact = super::super::super::super::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,

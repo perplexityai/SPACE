@@ -245,12 +245,15 @@ pub(super) async fn a_fresh_stopped_claim_is_not_rolled_back_on_a_clean_failure(
          is no lease for the failure path to release"
     );
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'stopped' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        pool,
+        sandbox_id,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+    )
+    .await?
+    {
+        return Err("the stop stamp must move the claimed row".into());
+    }
     assert_eq!(
         claim_row(pool, sandbox_id).await?,
         StoppedClaimRow {

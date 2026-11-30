@@ -10,6 +10,7 @@
 
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 
+use super::stopped_restore_selector_tests::set_artifact_pin;
 use super::*;
 
 /// The Postgres `sandboxes` columns both writes move, and the state of the
@@ -149,17 +150,7 @@ async fn failed_recovery_revert_keeps_only_a_backed_marker() -> TestResult {
         let sandbox_id = SandboxId::new();
         let artifact = LocalArtifactId::new();
         insert_sandbox(pool, sandbox_id, "started").await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(artifact)
-        .execute(pool)
-        .await?;
+        set_artifact_pin(pool, sandbox_id, Some((artifact, ArtifactKind::Full))).await?;
         insert_ready_full_snapshot_relative_to_lifecycle(
             pool,
             sandbox_id,

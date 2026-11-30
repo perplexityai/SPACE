@@ -3,6 +3,10 @@
 //! tombstone that commits mid-upsert rolls back every caller's transaction.
 
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::direct::{AdminNodeRow, admin_node};
+use pplx_space_node_registration_store::lookup::k8s_node_identity;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::*;
@@ -69,10 +73,42 @@ impl RegistrationCaller {
     }
 }
 
+/// Insert `node_id`'s `nodes` row alone: a worker at `address` in `state`,
+/// managed by `managed_by`, with no heartbeat and no `node_k8s` row.
+pub(super) async fn insert_node_row(
+    pool: &PgPool,
+    node_id: NodeId,
+    address: &str,
+    managed_by: SubstrateKind,
+    state: &str,
+) -> TestResult {
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some(address),
+            role: NodeRole::Worker,
+            managed_by,
+            state: Some(state),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// `node_id`'s admin row; `None` when its `nodes` row is gone.
+pub(super) async fn node_row(
+    pool: &PgPool,
+    node_id: NodeId,
+) -> TestResult<Option<AdminNodeRow<serde_json::Value, serde_json::Value>>> {
+    Ok(admin_node(pool, node_id).await?)
+}
+
 /// What any registration leaves behind for a node and the sandbox placed on
 /// it: the `nodes` and `node_k8s` rows, the sandbox's active node, and the
 /// active execution's Kubernetes node name.
-#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct RegistrationFootprint {
     nodes: i64,
     node_k8s: i64,
@@ -106,19 +142,19 @@ pub(super) async fn registration_footprint(
     node_id: NodeId,
     sandbox_id: SandboxId,
 ) -> TestResult<RegistrationFootprint> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT (SELECT COUNT(*) FROM nodes WHERE id = $1) AS nodes,
-                (SELECT COUNT(*) FROM node_k8s WHERE node_id = $1) AS node_k8s,
-                s.active_node_id,
-                e.k8s_node_name AS execution_node_name
-         FROM sandboxes s
-         LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
-         WHERE s.id = $2"
-    ))
-    .bind(node_id)
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let sandbox = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the placed sandbox row exists")?;
+    let executions = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id).await?;
+    Ok(RegistrationFootprint {
+        nodes: i64::from(node_row(pool, node_id).await?.is_some()),
+        node_k8s: i64::from(k8s_node_identity(pool, node_id).await?.is_some()),
+        active_node_id: sandbox.active_node_id,
+        execution_node_name: executions
+            .into_iter()
+            .find(|execution| execution.active)
+            .and_then(|execution| execution.k8s_node_name),
+    })
 }
 
 /// Every `NodeLifecycleState`, so a sweep over it covers the whole enum.
@@ -222,11 +258,16 @@ async fn only_a_managed_state_write_overwrites_an_existing_node_state() -> TestR
     // Read back after every case has run, so a write that strayed onto
     // another case's row shows up there too.
     for (node_id, expected, expected_address, case) in cases {
-        let (state, address): (String, String) =
-            sqlx::query_as(sql!("SELECT state, HOST(address) FROM nodes WHERE id = $1"))
-                .bind(node_id)
-                .fetch_one(&fixture.pool)
-                .await?;
+        let row = node_row(&fixture.pool, node_id)
+            .await?
+            .ok_or_else(|| format!("{case}: the node row exists"))?;
+        let state = row
+            .state
+            .ok_or_else(|| format!("{case}: the node has a state"))?;
+        let address = row
+            .address
+            .ok_or_else(|| format!("{case}: the node has an address"))?
+            .to_string();
         assert_eq!(state, expected.as_str(), "{case}");
         assert_eq!(address, expected_address, "{case}: address");
     }
@@ -261,13 +302,12 @@ async fn tombstone_committed_mid_registration_rolls_back_every_caller() -> TestR
             .bind(node_id)
             .execute(&mut *terminate)
             .await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s_tombstones (node_id, k8s_node_name, role, reason)
-             VALUES ($1, $2, 'worker', 'admin-terminate')"
-        ))
-        .bind(node_id)
-        .bind(&node_name)
-        .execute(&mut *terminate)
+        pplx_space_node_registration_store::tombstone::record_admin_terminate_tombstone(
+            &mut *terminate,
+            node_id,
+            &node_name,
+            NodeRole::Worker.as_str(),
+        )
         .await?;
 
         let store = fixture.store.clone();
@@ -336,15 +376,17 @@ async fn a_v2_nodes_new_uid_without_an_instance_is_skipped_by_every_caller() -> 
             matches!(result, Err(SubstrateError::NodeTombstoned { .. })),
             "{caller:?}: {result:?}"
         );
-        let kept: (Option<String>, Option<String>, Option<serde_json::Value>) =
-            sqlx::query_as(sql!(
-                "SELECT k.k8s_node_uid, n.drain_phase, n.drain_status
-               FROM nodes n JOIN node_k8s k ON k.node_id = n.id
-              WHERE n.id = $1"
-            ))
-            .bind(node_id)
-            .fetch_one(&fixture.pool)
-            .await?;
+        let registration = k8s_node_identity(&fixture.pool, node_id)
+            .await?
+            .ok_or_else(|| format!("{caller:?}: the node_k8s row exists"))?;
+        let node = node_row(&fixture.pool, node_id)
+            .await?
+            .ok_or_else(|| format!("{caller:?}: the node row exists"))?;
+        let kept = (
+            registration.k8s_node_uid,
+            node.drain_phase,
+            node.drain_status,
+        );
         assert_eq!(
             kept,
             (
@@ -354,11 +396,10 @@ async fn a_v2_nodes_new_uid_without_an_instance_is_skipped_by_every_caller() -> 
             ),
             "{caller:?}"
         );
-        let placed: Option<NodeId> =
-            sqlx::query_scalar(sql!("SELECT active_node_id FROM sandboxes WHERE id = $1"))
-                .bind(sandbox_id)
-                .fetch_one(&fixture.pool)
-                .await?;
+        let placed = pplx_space_sandbox_store::get(&fixture.pool, sandbox_id)
+            .await?
+            .ok_or_else(|| format!("{caller:?}: the sandbox row exists"))?
+            .active_node_id;
         assert_eq!(placed, None, "{caller:?}");
     }
     Ok(())

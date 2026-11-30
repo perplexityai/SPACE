@@ -6,9 +6,12 @@
 //! fixture.
 
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
 use pplx_space_snapshot_model::LocalArtifactId;
 
+use super::node_registration_tests::insert_node_row;
 use super::*;
 
 /// Which execution row the sandbox carries when the revert runs.
@@ -42,7 +45,7 @@ struct Case {
     /// marker row), which is what proves restore selection stays durable.
     durable_source: bool,
     execution: Execution,
-    /// A node converged the row to `started` before the rollback ran.
+    /// The row left `restoring` for `started` before the rollback ran (a start's post-action stamp).
     converged_to_started: bool,
     /// Revert with the claim's lease token, or tokenless as an evacuation
     /// claim does.
@@ -60,7 +63,7 @@ enum Expected {
     NotReverted,
 }
 
-#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq)]
 struct RevertedRow {
     lifecycle: String,
     placement: String,
@@ -72,17 +75,22 @@ struct RevertedRow {
 }
 
 async fn reverted_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<RevertedRow> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT s.lifecycle, s.placement, s.active_node_id, s.target_node_id,
-                s.current_local_artifact_id,
-                e.active AS execution_active, e.state AS execution_state
-           FROM sandboxes s
-           LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-          WHERE s.id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let sandbox = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the reverted sandbox row exists")?;
+    let execution = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .next();
+    Ok(RevertedRow {
+        lifecycle: sandbox.lifecycle,
+        placement: sandbox.placement,
+        active_node_id: sandbox.active_node_id,
+        target_node_id: sandbox.target_node_id,
+        current_local_artifact_id: sandbox.current_local_artifact_id,
+        execution_active: execution.as_ref().map(|execution| execution.active),
+        execution_state: execution.map(|execution| execution.state),
+    })
 }
 
 const PRE_RESTORE_URI: &str = "s3://bucket/pre-restore?region=us-east-1";
@@ -225,12 +233,13 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
         let sandbox_id = SandboxId::new();
         let node_id = NodeId::new();
         insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '10.0.0.11', 'worker', 'k8s', 'ready')"
-        ))
-        .bind(node_id)
-        .execute(&fixture.pool)
+        insert_node_row(
+            &fixture.pool,
+            node_id,
+            "10.0.0.11",
+            SubstrateKind::Kubernetes,
+            "ready",
+        )
         .await?;
         let execution_attempt = SandboxActivationAttemptId::new();
         let claim_attempt = match case.attempt {
@@ -291,13 +300,15 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
         .bind(node_id)
         .execute(&fixture.pool)
         .await?;
-        if case.converged_to_started {
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(&fixture.pool)
-            .await?;
+        if case.converged_to_started
+            && !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+                &fixture.pool,
+                sandbox_id,
+                ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+            )
+            .await?
+        {
+            return Err(format!("{}: the start stamp must move the row", case.name).into());
         }
         let before = reverted_row(&fixture.pool, sandbox_id).await?;
 
@@ -400,12 +411,13 @@ pub(super) async fn without_retirement_a_failed_restore_revert_moves_only_the_li
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.12', 'worker', 'k8s', 'ready')"
-    ))
-    .bind(node_id)
-    .execute(&fixture.pool)
+    insert_node_row(
+        &fixture.pool,
+        node_id,
+        "10.0.0.12",
+        SubstrateKind::Kubernetes,
+        "ready",
+    )
     .await?;
     sqlx::query(sql!(
         "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
@@ -448,12 +460,12 @@ pub(super) async fn without_retirement_a_failed_restore_revert_moves_only_the_li
     .await?;
     let before = reverted_row(&fixture.pool, sandbox_id).await?;
     let clock = || async {
-        sqlx::query_scalar::<_, Option<OffsetDateTime>>(sql!(
-            "SELECT placement_changed_at FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
-        .await
+        TestResult::Ok(
+            pplx_space_sandbox_store::debug_reads::record(&fixture.pool, sandbox_id)
+                .await?
+                .ok_or("the sandbox row exists")?
+                .placement_changed_at,
+        )
     };
     let clock_before = clock().await?;
 

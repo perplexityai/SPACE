@@ -9,7 +9,7 @@
 //! mint no second container.
 
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+use pplx_space_snapshot_model::{ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotState};
 
 use super::*;
 use pplx_space_db_test_fixtures::SEED_ORG_ID;
@@ -97,29 +97,32 @@ async fn insert_disk_snapshot_with_id(
     Ok(snapshot_id)
 }
 
-async fn set_artifact_pin(
+/// Pin `artifact` as the row's current local artifact through the marker
+/// writer, or clear the pin. The origin tracks the kind:
+/// `publish_stopped_artifact` mints `disk`/`stop`, and the suspend writers mint
+/// `full`/`suspend`. Fails unless the row then reads the pinned id.
+pub(super) async fn set_artifact_pin(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    artifact_id: Option<LocalArtifactId>,
-    kind: Option<&str>,
+    artifact: Option<(LocalArtifactId, ArtifactKind)>,
 ) -> TestResult {
-    // Origin tracks kind: `publish_stopped_artifact` mints `disk`/`stop`, and
-    // the suspend writers mint `full`/`suspend`. Deriving it here keeps the
-    // invalid `(Some(id), None)` combination out of every call site.
-    let origin = kind.map(|kind| if kind == "disk" { "stop" } else { "suspend" });
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = $3,
-                current_local_artifact_origin = $4
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(artifact_id)
-    .bind(kind)
-    .bind(origin)
-    .execute(pool)
+    let origin = match artifact {
+        Some((_, ArtifactKind::Disk)) => ArtifactOrigin::Stop,
+        Some((_, ArtifactKind::Full)) | None => ArtifactOrigin::Suspend,
+    };
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+        &mut *tx, sandbox_id, artifact, origin,
+    )
     .await?;
+    let pinned = pplx_space_sandbox_store::get(&mut *tx, sandbox_id)
+        .await?
+        .ok_or("the pinned sandbox row exists")?
+        .current_local_artifact_id;
+    tx.commit().await?;
+    if pinned != artifact.map(|(id, _)| id) {
+        return Err(format!("{sandbox_id}: the pin reads {pinned:?}, not {artifact:?}").into());
+    }
     Ok(())
 }
 
@@ -157,7 +160,12 @@ pub(super) async fn stopped_disk_selector_requires_the_pinned_ready_disk_artifac
     let artifact_id = LocalArtifactId::new();
     let uri = "s3://space-test/stopped-disk-evacuated?region=us-east-1";
     insert_sandbox(&fixture.pool, sandbox_id, "stopped").await?;
-    set_artifact_pin(&fixture.pool, sandbox_id, Some(artifact_id), Some("disk")).await?;
+    set_artifact_pin(
+        &fixture.pool,
+        sandbox_id,
+        Some((artifact_id, ArtifactKind::Disk)),
+    )
+    .await?;
     let snapshot_id = insert_disk_snapshot(
         &fixture.pool,
         sandbox_id,
@@ -174,10 +182,15 @@ pub(super) async fn stopped_disk_selector_requires_the_pinned_ready_disk_artifac
         "an in-flight disk upload is not yet a restore source"
     );
 
-    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-        .bind(snapshot_id)
-        .execute(&fixture.pool)
-        .await?;
+    pplx_space_snapshot_store::upload::finalize_attempt(
+        &fixture.pool,
+        snapshot_id,
+        SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?
+    .ok_or("the in-flight disk upload finalizes")?;
     assert_eq!(
         selected_stopped_uri(fixture, sandbox_id).await?.as_deref(),
         Some(uri),
@@ -220,13 +233,18 @@ pub(super) async fn stopped_disk_selector_requires_the_pinned_ready_disk_artifac
     // No markerless legacy branch. A sandbox that lost its pin, and a
     // snapshot that carries no artifact identity, are each unselectable —
     // there is no timestamp rule that would substitute for the identity.
-    set_artifact_pin(&fixture.pool, sandbox_id, None, None).await?;
+    set_artifact_pin(&fixture.pool, sandbox_id, None).await?;
     assert_eq!(
         selected_stopped_uri(fixture, sandbox_id).await?,
         None,
         "a sandbox with no artifact pin has nothing to resolve the artifact by"
     );
-    set_artifact_pin(&fixture.pool, sandbox_id, Some(artifact_id), Some("disk")).await?;
+    set_artifact_pin(
+        &fixture.pool,
+        sandbox_id,
+        Some((artifact_id, ArtifactKind::Disk)),
+    )
+    .await?;
     sqlx::query(sql!(
         "UPDATE snapshots
             SET local_artifact_id = NULL, artifact_kind = NULL, artifact_origin = NULL
@@ -310,8 +328,7 @@ pub(super) async fn stopped_disk_selector_requires_the_pinned_ready_disk_artifac
     set_artifact_pin(
         &fixture.pool,
         tie_sandbox,
-        Some(tie_artifact_id),
-        Some("disk"),
+        Some((tie_artifact_id, ArtifactKind::Disk)),
     )
     .await?;
     // Inserted high-id first so insertion order cannot stand in for the
@@ -348,14 +365,14 @@ pub(super) async fn stopped_disk_selector_requires_the_pinned_ready_disk_artifac
     .bind(tie_sandbox)
     .execute(&fixture.pool)
     .await?;
-    let tied: (i64,) = sqlx::query_as(sql!(
-        "SELECT COUNT(DISTINCT timestamp) FROM snapshots WHERE sandbox_id = $1"
-    ))
-    .bind(tie_sandbox)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let tied = pplx_space_snapshot_store::listing::stored_for_sandbox(&fixture.pool, tie_sandbox)
+        .await?
+        .into_iter()
+        .map(|snapshot| snapshot.timestamp)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     assert_eq!(
-        tied.0, 1,
+        tied, 1,
         "the two rows must share one timestamp, or this asserts the timestamp \
          ordering again rather than the tiebreak"
     );
@@ -385,8 +402,7 @@ pub(super) async fn stopped_disk_selector_ignores_a_full_artifact_and_a_foreign_
     set_artifact_pin(
         &fixture.pool,
         full_only,
-        Some(full_artifact_id),
-        Some("full"),
+        Some((full_artifact_id, ArtifactKind::Full)),
     )
     .await?;
     let full_snapshot_id = insert_ready_full_snapshot_relative_to_lifecycle(
@@ -433,8 +449,10 @@ pub(super) async fn stopped_disk_selector_ignores_a_full_artifact_and_a_foreign_
     set_artifact_pin(
         &fixture.pool,
         foreign,
-        Some(LocalArtifactId::from_uuid(pinned_artifact_id)),
-        Some("disk"),
+        Some((
+            LocalArtifactId::from_uuid(pinned_artifact_id),
+            ArtifactKind::Disk,
+        )),
     )
     .await?;
     insert_disk_snapshot(
@@ -454,8 +472,7 @@ pub(super) async fn stopped_disk_selector_ignores_a_full_artifact_and_a_foreign_
     set_artifact_pin(
         &fixture.pool,
         foreign,
-        Some(foreign_artifact_id),
-        Some("disk"),
+        Some((foreign_artifact_id, ArtifactKind::Disk)),
     )
     .await?;
     assert_eq!(
@@ -492,8 +509,7 @@ pub(super) async fn stopped_disk_selector_agrees_with_the_retention_never_prune_
     set_artifact_pin(
         &fixture.pool,
         sandbox_id,
-        Some(pinned_artifact_id),
-        Some("disk"),
+        Some((pinned_artifact_id, ArtifactKind::Disk)),
     )
     .await?;
     // The stale row is *newer*, so ordering alone would pick it. Only the pin
