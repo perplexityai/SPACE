@@ -26,6 +26,11 @@
 //! marks a 429 relayed from a sandbox service rather than produced by a
 //! data-plane limit. Upload admission rejections also count in
 //! `data_plane.upload.rejected`, so don't sum the two.
+//! `data_plane.stream.output_truncated{kind,transport}` counts Native process
+//! streams whose `process_exited` reported `output_truncated: true`, having
+//! skipped output the guest no longer retained, by session `kind` and
+//! `transport` (`sse` or `websocket`). It is counted as the frame is built,
+//! so a client that is gone by then may not receive it.
 //! `data_plane.upload.in_flight` and `data_plane.upload.in_flight_bytes` are
 //! per-pod gauges of ECW `POST /files` uploads that resolved their route,
 //! passed request validation, and passed upload admission when it's on, with
@@ -387,6 +392,24 @@ pub fn stream_closed(kind: &str, result: &str) {
         "data_plane.stream.closed",
         1,
         &[tag("kind", kind), tag("result", result)],
+    );
+}
+
+metric_vocabulary!(
+    /// How a Native process stream reaches its client: the `transport` tag.
+    StreamTransport {
+        Sse => "sse",
+        WebSocket => "websocket",
+    }
+);
+
+/// A Native process stream reported `output_truncated: true` in its
+/// `process_exited`.
+pub fn stream_output_truncated(kind: &str, transport: StreamTransport) {
+    counter(
+        "data_plane.stream.output_truncated",
+        1,
+        &[tag("kind", kind), tag("transport", transport.as_str())],
     );
 }
 
