@@ -690,6 +690,8 @@ async fn delete_throttling_retry_does_not_retry_non_429_errors() {
 
 /// The `stopped` restore plan reads only the store, so the kube client here is
 /// a capture-only mock that never receives a request.
+mod v2_drain_restore_tests;
+
 mod stopped_restore_plan_tests {
 
     use super::*;
