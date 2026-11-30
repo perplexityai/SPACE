@@ -8,7 +8,6 @@ use pplx_space_public_api::{
 
 use super::*;
 use pplx_space_sql_locator::sql;
-use sqlx::types::Json;
 
 use pplx_space_test_env::TestResult;
 
@@ -229,19 +228,20 @@ async fn create_operation_reuses_key_after_idempotency_retention_expires() -> Te
 
     let second_operation_id = store.create_operation(input).await?.expect_created();
     assert_ne!(second_operation_id, first_operation_id);
-    let retained_operation_id = sqlx::query_scalar::<_, Uuid>(sql!(
-        "SELECT operation_id
-         FROM public_idempotency_records
-         WHERE org_id = $1
-           AND api_product = 'native'
-           AND method = 'POST'
-           AND path_template = '/v1/sandboxes'
-           AND idempotency_key = $2"
-    ))
-    .bind(org_id)
-    .bind(key.as_str())
-    .fetch_one(&db.pool)
-    .await?;
+    let retained_operation_id = pplx_space_public_operation_store::idempotency::find_live(
+        &db.pool,
+        "native",
+        pplx_space_public_operation_store::idempotency::IdempotencyKeyRef {
+            org_id: OrgId::from_uuid(org_id),
+            method: "POST",
+            path_template: "/v1/sandboxes",
+            idempotency_key: key.as_str(),
+        },
+    )
+    .await?
+    .ok_or("the key's record is retained")?
+    .operation_id
+    .ok_or("the retained record names an operation")?;
     assert_eq!(retained_operation_id, second_operation_id.as_uuid());
     Ok(())
 }
@@ -441,16 +441,20 @@ async fn active_sandbox_deletes_coalesce_per_tenant_and_target() -> TestResult {
     assert_ne!(ids[0], other_target_id);
     assert_ne!(ids[0], other_org_operation_id);
 
-    let active: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*)
-           FROM public_operations
-          WHERE org_id = $1 AND kind = 'delete_sandbox' AND target_id = $2
-            AND state IN ('queued', 'running')"
-    ))
-    .bind(org_id)
-    .bind(&target_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let active = target_operations(
+        &db.pool,
+        OrgId::from_uuid(org_id),
+        &target_id,
+        Some(OperationKind::DeleteSandbox),
+    )
+    .await?
+    .into_iter()
+    .filter(|row| {
+        [OperationState::Queued, OperationState::Running]
+            .iter()
+            .any(|state| row.operation.state == state.as_str())
+    })
+    .count();
     assert_eq!(active, 1);
     Ok(())
 }
@@ -634,12 +638,10 @@ async fn inserts_for_one_sandbox_commit_in_request_order() -> TestResult {
     superseded.record();
     let second_id = second.await??.expect_created();
 
-    let second_requested_at: time::OffsetDateTime = sqlx::query_scalar(sql!(
-        "SELECT requested_at FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(second_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let second_requested_at = admin_operation(&db.pool, second_id)
+        .await?
+        .operation
+        .requested_at;
     assert!(
         second_requested_at > committing_at,
         "the second insert is stamped after the first commits"
@@ -773,13 +775,43 @@ async fn claim_wakes(
 async fn operation_state_and_attempts(
     pool: &PgPool,
     operation_id: OperationId,
-) -> Result<(String, i32), sqlx::Error> {
-    sqlx::query_as(sql!(
-        "SELECT state, attempts FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(pool)
-    .await
+) -> TestResult<(String, i32)> {
+    let operation = admin_operation(pool, operation_id).await?.operation;
+    Ok((operation.state, operation.attempts))
+}
+
+/// `operation_id`'s row as the admin read returns it.
+async fn admin_operation(
+    pool: &PgPool,
+    operation_id: OperationId,
+) -> TestResult<pplx_space_public_operation_store::operations::AdminPublicOperationRow> {
+    Ok(
+        pplx_space_public_operation_store::operations::fetch_admin(pool, operation_id)
+            .await?
+            .ok_or_else(|| format!("operation {operation_id} exists"))?,
+    )
+}
+
+/// Every operation of `org_id` on `target_id`, of `kind` when given, newest
+/// first.
+async fn target_operations(
+    pool: &PgPool,
+    org_id: OrgId,
+    target_id: &str,
+    kind: Option<OperationKind>,
+) -> TestResult<Vec<pplx_space_public_operation_store::operations::AdminPublicOperationRow>> {
+    Ok(pplx_space_public_operation_store::operations::list_admin(
+        pool,
+        pplx_space_public_operation_store::operations::AdminOperationFilter {
+            org_id: Some(org_id),
+            state: None,
+            kind,
+            target_type: None,
+            target_ids: Some(vec![target_id.to_owned()]),
+            limit: 1000,
+        },
+    )
+    .await?)
 }
 
 /// Admission claims the operation it records only when nothing else for its
@@ -1274,21 +1306,13 @@ async fn wait_for_advisory_lock_waiter(pool: &PgPool) -> TestResult {
 
 /// A target's operations in the dispatcher's `(requested_at, operation_id)`
 /// order.
-async fn dispatch_order(
-    pool: &PgPool,
-    org_id: OrgId,
-    target_id: &str,
-) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(sql!(
-        "SELECT operation_id
-           FROM public_operations
-          WHERE org_id = $1 AND target_id = $2
-          ORDER BY requested_at, operation_id"
-    ))
-    .bind(org_id)
-    .bind(target_id)
-    .fetch_all(pool)
-    .await
+async fn dispatch_order(pool: &PgPool, org_id: OrgId, target_id: &str) -> TestResult<Vec<Uuid>> {
+    let mut operations = target_operations(pool, org_id, target_id, None).await?;
+    operations.sort_by_key(|row| (row.operation.requested_at, row.operation.operation_id));
+    Ok(operations
+        .into_iter()
+        .map(|row| row.operation.operation_id)
+        .collect())
 }
 
 #[tokio::test]
@@ -1635,12 +1659,7 @@ async fn claimed_payload_updates_require_the_active_claim_generation() -> TestRe
         .await?;
     assert!(updated);
 
-    let Json(stored_payload): Json<serde_json::Value> = sqlx::query_scalar(sql!(
-        "SELECT payload_json FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let stored_payload = fork_payload(&db.pool, OrgId::from_uuid(org_id), operation_id).await?;
     assert_eq!(stored_payload, updated_payload);
     Ok(())
 }
@@ -1735,14 +1754,8 @@ async fn release_claimed_operation_requeues_with_backoff() -> TestResult {
             .await?,
         ReleasedClaim::Requeued
     );
-    let delay_secs: f64 = sqlx::query_scalar(sql!(
-        "SELECT EXTRACT(EPOCH FROM next_attempt_at - updated_at)::DOUBLE PRECISION
-         FROM public_operations
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let released = admin_operation(&db.pool, operation_id).await?.operation;
+    let delay_secs = (released.next_attempt_at - released.updated_at).as_seconds_f64();
     assert!((delay_secs - 300.5).abs() < 0.001, "{delay_secs}");
 
     let operation = store
@@ -1909,15 +1922,20 @@ async fn admin_operations_name_the_actor_by_email() -> TestResult {
             .expect_created();
         operations.push(operation);
     }
-    sqlx::query(sql!("UPDATE users SET email = $2 WHERE id = $1"))
-        .bind(kept)
-        .bind("renamed-actor@example.test")
-        .execute(&db.pool)
-        .await?;
-    sqlx::query(sql!("DELETE FROM users WHERE id = $1"))
-        .bind(gone)
-        .execute(&db.pool)
-        .await?;
+    pplx_space_accounts_store::users::update_user_profile(
+        &db.pool,
+        kept,
+        pplx_space_accounts_store::UserProfilePatch {
+            email: Some("renamed-actor@example.test".to_owned()),
+            password_hash: None,
+            display_name: None,
+        },
+    )
+    .await?
+    .ok_or("the kept actor exists")?;
+    if !pplx_space_accounts_store::users::delete_user(&db.pool, gone).await? {
+        return Err("the gone actor existed".into());
+    }
 
     let listed = store
         .list_operations_admin(ListAdminPublicOperations {
@@ -2048,14 +2066,15 @@ async fn gc_expired_removes_terminal_operations_and_idempotency_records() -> Tes
             .is_some()
     );
 
-    let event_count = sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT COUNT(*)
-         FROM public_operation_events
-         WHERE operation_id = $1"
-    ))
-    .bind(terminal_operation.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    // Every writer numbers an operation's events from 1, so `sequence > 0` skips none.
+    let event_count = pplx_space_public_operation_store::events::list_after_sequence(
+        &db.pool,
+        terminal_operation,
+        None,
+        1000,
+    )
+    .await?
+    .len();
     assert_eq!(event_count, 0);
 
     let idempotency_count =
@@ -2363,13 +2382,16 @@ async fn fork_hard_deadline_uses_the_persisted_operation_deadline() -> TestResul
             Duration::from_secs(42),
         ),
     );
-    sqlx::query(sql!(
-        "UPDATE public_operations SET payload_json = $2 WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .bind(Json(serde_json::to_value(payload)?))
-    .execute(&db.pool)
-    .await?;
+    if !pplx_space_public_operation_store::operations::set_active_fork_payload(
+        &db.pool,
+        OrgId::from_uuid(org_id),
+        operation_id,
+        serde_json::to_value(payload)?,
+    )
+    .await?
+    {
+        return Err("the fork operation is queued".into());
+    }
 
     let timeout = PublicOperationStore::new(db.pool.clone())
         .fetch_fork_hard_deadline(OrgId::from_uuid(org_id), operation_id)
@@ -2567,16 +2589,7 @@ async fn terminal_fork_failure_scrubs_the_claimed_federated_grant() -> TestResul
         "the active claim should own terminal credential scrubbing"
     );
 
-    let stored = sqlx::query_scalar::<_, Json<serde_json::Value>>(sql!(
-        "SELECT payload_json
-             FROM public_operations
-             WHERE org_id = $1 AND operation_id = $2"
-    ))
-    .bind(org_id)
-    .bind(operation.id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?
-    .0;
+    let stored = fork_payload(&db.pool, OrgId::from_uuid(org_id), operation.id).await?;
     assert_eq!(
         stored.pointer("/payload/federated_create/owner"),
         Some(&serde_json::json!({"issuer": "example-issuer"})),
@@ -2624,13 +2637,7 @@ async fn gc_scrubs_canceled_fork_credentials_before_row_retention_expires() -> T
         })
         .await?;
 
-    let payload = sqlx::query_scalar::<_, Json<serde_json::Value>>(sql!(
-        "SELECT payload_json FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?
-    .0;
+    let payload = fork_payload(&db.pool, OrgId::from_uuid(org_id), operation_id).await?;
     assert_eq!(
         payload.pointer("/payload/federated_create/service_grant_base64"),
         None,
@@ -3024,44 +3031,43 @@ async fn the_retention_sweep_keeps_a_record_renewed_while_it_waits() -> TestResu
     Ok(())
 }
 
-async fn seed_org(pool: &PgPool) -> Result<Uuid, sqlx::Error> {
+async fn seed_org(pool: &PgPool) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (
-             id,
-             name,
-             slug,
-             byok_enabled
-         )
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(id)
-    .bind(format!("Org {id}"))
-    .bind(format!("org-{}", id.simple()))
-    .execute(pool)
+    crate::test_support::create_organization(
+        pool,
+        OrgId::from_uuid(id),
+        &format!("Org {id}"),
+        &format!("org-{}", id.simple()),
+    )
     .await?;
     Ok(id)
 }
 
-async fn seed_user(pool: &PgPool, org_id: OrgId) -> Result<Uuid, sqlx::Error> {
+async fn seed_user(pool: &PgPool, org_id: OrgId) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO users (
-             id,
-             email,
-             password_hash,
-             display_name,
-             org_id,
-             role
-         )
-         VALUES ($1, $2, 'hash', 'Test User', $3, 'member')"
-    ))
-    .bind(id)
-    .bind(format!("{id}@example.test"))
-    .bind(org_id)
-    .execute(pool)
+    crate::test_support::create_member(
+        pool,
+        UserId::from_uuid(id),
+        org_id,
+        &format!("{id}@example.test"),
+        "hash",
+        "Test User",
+    )
     .await?;
     Ok(id)
+}
+
+/// The payload of the fork operation `operation_id` of `org_id`.
+async fn fork_payload(
+    pool: &PgPool,
+    org_id: OrgId,
+    operation_id: OperationId,
+) -> TestResult<serde_json::Value> {
+    Ok(
+        pplx_space_public_operation_store::operations::fork_payload(pool, org_id, operation_id)
+            .await?
+            .ok_or_else(|| format!("fork operation {operation_id} exists"))?,
+    )
 }
 
 /// Adding or dropping a `public_operations` column must not break the

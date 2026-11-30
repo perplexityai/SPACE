@@ -1,6 +1,9 @@
+use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::TestDbResult;
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_sql_locator::sql;
-use pplx_space_template_model::{TemplateId, TemplateVisibility};
+use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
+use pplx_space_template_store::templates::NewTemplate;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -9,16 +12,40 @@ pub(super) async fn insert_org_specific_template(
     name: &str,
     owner_org: Uuid,
 ) -> TestDbResult<()> {
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id, visibility, network_policy_generation)
-         VALUES ($1, $2, NULL, $3, $4, 1)"
-    ))
-    .bind(TemplateId::new().as_uuid())
-    .bind(name)
-    .bind(owner_org)
-    .bind(TemplateVisibility::OrgSpecific.as_str())
-    .execute(pool)
-    .await?;
+    insert_template(
+        pool,
+        name,
+        Some(OrgId::from_uuid(owner_org)),
+        TemplateVisibility::OrgSpecific,
+        TemplateDesiredState::Present,
+    )
+    .await
+}
+
+/// Register `name` through the template store's insert, with no description
+/// and the default (deny-all) network policy. A template of that name already
+/// registered fails the call.
+async fn insert_template(
+    pool: &PgPool,
+    name: &str,
+    org_id: Option<OrgId>,
+    visibility: TemplateVisibility,
+    desired_state: TemplateDesiredState,
+) -> TestDbResult<()> {
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name,
+            description: None,
+            org_id,
+            visibility,
+            network_policy: &NetworkPolicyV1::default(),
+            desired_state,
+        },
+    )
+    .await?
+    .ok_or_else(|| format!("template {name} is already registered"))?;
     Ok(())
 }
 
@@ -98,18 +125,6 @@ pub(super) async fn seed_resolver_world(pool: &PgPool) -> TestDbResult<ResolverW
         .await?;
         Ok(id)
     }
-    async fn tag(pool: &PgPool, template: &str, release: Uuid, tag: &str) -> TestDbResult<()> {
-        sqlx::query(sql!(
-            "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-             VALUES ($1, $2, $3)"
-        ))
-        .bind(release)
-        .bind(template)
-        .bind(tag)
-        .execute(pool)
-        .await?;
-        Ok(())
-    }
     async fn retag(
         pool: &PgPool,
         template: &str,
@@ -132,19 +147,23 @@ pub(super) async fn seed_resolver_world(pool: &PgPool) -> TestDbResult<ResolverW
     }
 
     for name in [RESOLVER_TEMPLATE, RESOLVER_UNTAGGED_TEMPLATE] {
-        sqlx::query(sql!("INSERT INTO templates (id, name) VALUES ($1, $2)"))
-            .bind(TemplateId::new().as_uuid())
-            .bind(name)
-            .execute(pool)
-            .await?;
+        insert_template(
+            pool,
+            name,
+            None,
+            TemplateVisibility::Generic,
+            TemplateDesiredState::Present,
+        )
+        .await?;
     }
     insert_org_specific_template(pool, RESOLVER_PRIVATE_TEMPLATE, RESOLVER_OWNER_ORG).await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, desired_state) VALUES ($1, $2, 'deleting')"
-    ))
-    .bind(TemplateId::new().as_uuid())
-    .bind(RESOLVER_DELETING_TEMPLATE)
-    .execute(pool)
+    insert_template(
+        pool,
+        RESOLVER_DELETING_TEMPLATE,
+        None,
+        TemplateVisibility::Generic,
+        TemplateDesiredState::Deleting,
+    )
     .await?;
 
     let t = RESOLVER_TEMPLATE;
@@ -203,11 +222,13 @@ pub(super) async fn seed_resolver_world(pool: &PgPool) -> TestDbResult<ResolverW
         None,
     )
     .await?;
-    tag(pool, t, world.bare, "legacy").await?;
+    crate::test_support::insert_tag(pool, t, world.bare, "legacy").await?;
     retag(pool, t, world.bare, "legacy", "30 seconds").await?;
-    tag(pool, t, newest_created, "latest").await?;
+    crate::test_support::insert_tag(pool, t, newest_created, "latest").await?;
     retag(pool, t, world.latest_holder, "latest", "1 minute").await?;
-    tag(pool, RESOLVER_PRIVATE_TEMPLATE, world.private, "latest").await?;
-    tag(pool, RESOLVER_DELETING_TEMPLATE, world.deleting, "latest").await?;
+    crate::test_support::insert_tag(pool, RESOLVER_PRIVATE_TEMPLATE, world.private, "latest")
+        .await?;
+    crate::test_support::insert_tag(pool, RESOLVER_DELETING_TEMPLATE, world.deleting, "latest")
+        .await?;
     Ok(world)
 }

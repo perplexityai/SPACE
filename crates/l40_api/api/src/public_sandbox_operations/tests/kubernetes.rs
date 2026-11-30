@@ -38,34 +38,41 @@ async fn insert_reserved_pool_slot(
     claim: CreateSandboxPoolClaim,
     state: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id)
-         VALUES ($1, 'seed', NULL, NULL)
-         ON CONFLICT (name) DO NOTHING"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(pool)
+    // A `seed` template already registered is kept.
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: "seed",
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
     .await?;
-    let release_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash)
-         VALUES ($1, 'seed', 'fc', 'sha256:admitted-pool')"
-    ))
-    .bind(release_id)
-    .execute(pool)
+    let release_id =
+        crate::test_support::insert_release(pool, "seed", "sha256:admitted-pool").await?;
+    let mut tx = pool.begin().await?;
+    let config_id = pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
+        &mut *tx,
+        release_id,
+        &pplx_space_cluster_pool::ManualPoolConfigSpec {
+            vcpu: 4,
+            memory_mib: 2048,
+            disk_mib: None,
+            reset_disk_to_template_default: false,
+            target_ready_slots: 1,
+            refill_per_tick: 1,
+            max_warming_slots: 1,
+            namespace: "space",
+            enabled: true,
+            encryptable: false,
+        },
+    )
     .await?;
-    let config_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled
-         )
-         VALUES ($1, $2, 4, 2048, 1, 1, 1, 'space', true)"
-    ))
-    .bind(config_id)
-    .bind(release_id)
-    .execute(pool)
-    .await?;
+    tx.commit().await?;
     sqlx::query(sql!(
         "INSERT INTO kubernetes_pool_slots (
              id, config_id, template_release_id, reserved_sandbox_id, template_name,
@@ -133,28 +140,31 @@ async fn admitted_create_re_execution_after_success_does_not_create_again() -> T
         assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
     }
 
-    let sandboxes: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let sandboxes = i64::from(
+        pplx_space_sandbox_store::get(&db.pool, sandbox_id)
+            .await?
+            .is_some(),
+    );
     assert_eq!(sandboxes, 1);
-    let executions: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let executions = pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
+        .await?
+        .len();
     assert_eq!(
         executions, 0,
         "re-execution must not start another execution"
     );
 
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_slots SET state = 'cleanup_pending' WHERE id = $1"
-    ))
-    .bind(claim.pool_slot_id)
-    .execute(&db.pool)
-    .await?;
+    let mut tx = db.pool.begin().await?;
+    if !pplx_space_cluster_pool::WarmPoolStore::mark_claimed_slot_cleanup_pending(
+        &mut *tx,
+        claim.claim_id,
+        sandbox_id,
+    )
+    .await?
+    {
+        return Err("the reserved slot is claimed".into());
+    }
+    tx.commit().await?;
     let result = executor.execute(&operation).await;
     assert_eq!(result.state, OperationState::Queued, "{result:?}");
     assert_eq!(

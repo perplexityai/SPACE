@@ -42,13 +42,20 @@ async fn insert_template(
     visibility: &str,
     org_id: Option<OrgId>,
 ) -> TestResult {
-    sqlx::query("INSERT INTO templates (id, name, org_id, visibility) VALUES ($1, $2, $3, $4)")
-        .bind(Uuid::now_v7())
-        .bind(name)
-        .bind(org_id)
-        .bind(visibility)
-        .execute(pool)
-        .await?;
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name,
+            description: None,
+            org_id,
+            visibility: pplx_space_template_model::TemplateVisibility::parse(visibility)?,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or_else(|| format!("template {name} is already registered"))?;
     Ok(())
 }
 
@@ -60,27 +67,26 @@ async fn insert_group(
     is_default: bool,
 ) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO node_groups (id, name, org_id, template_policy, is_default)
-         VALUES ($1, $2, $3, $4, $5)",
+    pplx_space_node_group_store::insert_node_group(
+        pool,
+        pplx_space_node_group_store::NewNodeGroup {
+            id: NodeGroupId::from_uuid(id),
+            name: &NodeGroupName::parse(name)?,
+            org_id,
+            template_policy,
+            is_default,
+        },
     )
-    .bind(id)
-    .bind(name)
-    .bind(org_id)
-    .bind(template_policy.as_str())
-    .bind(is_default)
-    .execute(pool)
     .await?;
     Ok(id)
 }
 
 async fn allow_template(pool: &PgPool, group_id: Uuid, template_name: &str) -> TestResult {
-    sqlx::query(
-        "INSERT INTO node_group_template_compat (node_group_id, template_name) VALUES ($1, $2)",
+    pplx_space_node_group_store::insert_template_compat(
+        pool,
+        NodeGroupId::from_uuid(group_id),
+        &[template_name.to_owned()],
     )
-    .bind(group_id)
-    .bind(template_name)
-    .execute(pool)
     .await?;
     Ok(())
 }
@@ -457,10 +463,20 @@ async fn a_template_pending_deletion_still_resolves() -> TestResult {
         return Ok(());
     };
     let pool = &fixture.pool;
-    insert_template(pool, "seed", "generic", None).await?;
-    sqlx::query("UPDATE templates SET desired_state = 'deleted' WHERE name = 'seed'")
-        .execute(pool)
-        .await?;
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: "seed",
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Deleted,
+        },
+    )
+    .await?
+    .ok_or("the seed template is already registered")?;
     insert_group(
         pool,
         "workers",

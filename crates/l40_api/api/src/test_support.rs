@@ -113,6 +113,104 @@ pub(crate) fn enabled_config() -> ClusterSandboxAdmissionConfig {
     }
 }
 
+/// Create organization `id`, with no parent, theme or logo.
+pub(crate) async fn create_organization(
+    pool: &PgPool,
+    id: pplx_space_accounts::OrgId,
+    name: &str,
+    slug: &str,
+) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::NewOrganization {
+            id,
+            name: name.to_owned(),
+            slug: slug.to_owned(),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Create user `id`, a `member` of `org_id`.
+pub(crate) async fn create_member(
+    pool: &PgPool,
+    id: pplx_space_accounts::UserId,
+    org_id: pplx_space_accounts::OrgId,
+    email: &str,
+    password_hash: &str,
+    display_name: &str,
+) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+    pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::NewUser {
+            id,
+            email: email.to_owned(),
+            password_hash: password_hash.to_owned(),
+            display_name: display_name.to_owned(),
+            org_id,
+            role: pplx_space_accounts_store::UserRole::Member,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Insert `snapshot` and its storage location in one transaction, and return
+/// the location's id.
+pub(crate) async fn insert_snapshot(
+    pool: &PgPool,
+    snapshot: &pplx_space_snapshot_store::NewSnapshot,
+) -> pplx_space_db_test_fixtures::TestDbResult<uuid::Uuid> {
+    let mut tx = pool.begin().await?;
+    let (record, outcome) = pplx_space_snapshot_store::insert(&mut *tx, snapshot).await?;
+    if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the snapshot was already registered".into());
+    }
+    tx.commit().await?;
+    Ok(record
+        .storage_location()
+        .ok_or("the snapshot has no storage location")?
+        .id())
+}
+
+/// Register a Firecracker release of `template` at `hash`, with no execution
+/// metadata, owned as the template is, and return its id.
+pub(crate) async fn insert_release(
+    pool: &PgPool,
+    template: &str,
+    hash: &str,
+) -> pplx_space_db_test_fixtures::TestDbResult<uuid::Uuid> {
+    let mut tx = pool.begin().await?;
+    let release = pplx_space_template_release_store::registration::insert_release(
+        &mut *tx, template, "fc", hash, None, None,
+    )
+    .await?
+    .ok_or_else(|| format!("{template} has no template row or already has {hash}"))?;
+    tx.commit().await?;
+    Ok(release.id)
+}
+
+/// Create `tag` of `template`, pointing at `release_id`.
+pub(crate) async fn insert_tag(
+    pool: &PgPool,
+    template: &str,
+    release_id: uuid::Uuid,
+    tag: &str,
+) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+    let tag = pplx_space_template_model::TemplateTag::parse(tag)?;
+    if !pplx_space_template_store::release_tags::insert_if_absent(pool, release_id, template, &tag)
+        .await?
+    {
+        return Err(format!("{template} already has tag {tag}").into());
+    }
+    Ok(())
+}
+
 /// Lock `public_operations` in `lock`, a connection inside a transaction, and
 /// start `request`, returning once the request's first read of that table
 /// waits on the lock. Its earlier reads have run; it finishes after `lock`'s

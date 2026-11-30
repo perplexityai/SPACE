@@ -85,19 +85,15 @@ async fn delete_removes_disabled_empty_pool_configs_and_policies() -> TestResult
         fetch_template_desired_state(&db.pool, &template).await?,
         Some(TemplateDesiredState::Deleted)
     );
-    let configs: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM kubernetes_pool_configs WHERE id = ANY($1)"
-    ))
-    .bind(vec![manual, autoscaler])
-    .fetch_one(&db.pool)
-    .await?;
+    let configs = pool_configs_present(&db.pool, &[manual, autoscaler]).await?;
     assert_eq!(configs, 0);
-    let policies: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM warm_pool_policies WHERE template_name = $1"
-    ))
-    .bind(template.as_str())
-    .fetch_one(&db.pool)
-    .await?;
+    // `warm_pool_policies_runtime_check` admits only `fc`, so the read's
+    // runtime filter drops no row.
+    let policies = pplx_space_cluster_pool::fc_warm_pool_policies(&db.pool)
+        .await?
+        .into_iter()
+        .filter(|policy| policy.template_name == template.as_str())
+        .count();
     assert_eq!(policies, 0, "a recreated template must not inherit them");
     Ok(())
 }
@@ -190,12 +186,7 @@ async fn a_disabled_config_committed_while_the_delete_runs_is_retried_away() -> 
         "{}",
         result.progress_message
     );
-    let configs: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM kubernetes_pool_configs WHERE id = $1"
-    ))
-    .bind(config_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let configs = pool_configs_present(&db.pool, &[config_id]).await?;
     assert_eq!(configs, 0);
     Ok(())
 }
@@ -231,6 +222,21 @@ async fn an_unmarked_delete_of_a_template_in_use_leaves_it_present() -> TestResu
     assert_eq!(error["reason"], "template_in_use");
     assert_eq!(error["enabled_pool_policies"], "2 vCPU/4096 MiB");
     Ok(())
+}
+
+/// How many of `ids` name a pool config. A config's release key is
+/// `ON DELETE RESTRICT`, so the read's join to its release drops none.
+async fn pool_configs_present(pool: &PgPool, ids: &[Uuid]) -> TestResult<usize> {
+    let store = pplx_space_cluster_pool::WarmPoolStore::new(pplx_space_postgres_pool::Db::from(
+        pool.clone(),
+    ));
+    let mut present = 0;
+    for id in ids {
+        if store.config_with_counts(*id).await?.is_some() {
+            present += 1;
+        }
+    }
+    Ok(present)
 }
 
 async fn wait_until_a_session_waits_on_a_lock<T>(
@@ -308,17 +314,12 @@ pub(crate) async fn insert_release(
     template: &TemplateName,
     hash_byte: u8,
 ) -> TestResult<Uuid> {
-    let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash)
-         VALUES ($1, $2, 'fc', $3)"
-    ))
-    .bind(id)
-    .bind(template.as_str())
-    .bind(format!("sha256:{}", format!("{hash_byte:02x}").repeat(32)))
-    .execute(pool)
-    .await?;
-    Ok(id)
+    crate::test_support::insert_release(
+        pool,
+        template.as_str(),
+        &format!("sha256:{}", format!("{hash_byte:02x}").repeat(32)),
+    )
+    .await
 }
 
 pub(crate) async fn insert_pool_config(
@@ -382,28 +383,50 @@ pub(crate) async fn insert_policy(
     template: &TemplateName,
     enabled: bool,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO warm_pool_policies (
-             template_name, vcpu, memory_mib, min_ready_slots, max_ready_slots, enabled
-         )
-         VALUES ($1, 2, 4096, 1, 2, $2)"
-    ))
-    .bind(template.as_str())
-    .bind(enabled)
-    .execute(pool)
+    // The table's defaults for the fields the policy doesn't set.
+    let policy = pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
+        pool,
+        &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
+            template_name: template.as_str(),
+            vcpu: 2,
+            memory_mib: 4096,
+            disk_mib: None,
+            min_ready_slots: 1,
+            max_ready_slots: 2,
+            refill_per_tick: 5,
+            max_warming_slots: 10,
+            retain_releases: 2,
+            disk_io_max_operations_per_sec: None,
+            disk_io_max_bandwidth_mib_per_sec: None,
+            enabled,
+            reset_disk_to_template_default: false,
+            reset_disk_io_to_default: false,
+        },
+    )
     .await?;
+    // An insert stamps both columns with one `now()`; an update of an
+    // existing policy restamps only `updated_at`.
+    if policy.created_at != policy.updated_at {
+        return Err(format!("{template} already had a 2 vCPU / 4096 MiB policy").into());
+    }
     Ok(())
 }
 
 async fn insert_template(pool: &PgPool, template: &TemplateName) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id)
-         VALUES ($1, $2, NULL, NULL)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(template.as_str())
-    .execute(pool)
-    .await?;
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: template.as_str(),
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or_else(|| format!("template {template} is already registered"))?;
     Ok(())
 }
 
@@ -414,15 +437,17 @@ async fn insert_node(
     managed_by: &str,
     address_octet: u8,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, $2::INET, $3, $4, 'ready')"
-    ))
-    .bind(node_id)
-    .bind(format!("10.0.0.{address_octet}"))
-    .bind(role)
-    .bind(managed_by)
-    .execute(pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node_id,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some(&format!("10.0.0.{address_octet}")),
+            role: role.parse()?,
+            managed_by: managed_by.parse()?,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     Ok(())
 }
@@ -439,13 +464,15 @@ async fn insert_direct_node(pool: &PgPool, node_id: NodeId, deleted: bool) -> Te
         .execute(pool)
         .await?;
     } else {
-        sqlx::query(sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint, deleted_at)
-             VALUES ($1, $2, NULL)"
-        ))
-        .bind(node_id)
-        .bind(endpoint)
-        .execute(pool)
+        pplx_space_direct_store::nodes::register(
+            pool,
+            node_id,
+            &pplx_space_direct_store::nodes::NodeDirectWrite {
+                name: None,
+                node_api_endpoint: &endpoint,
+                metadata: &serde_json::json!({}),
+            },
+        )
         .await?;
     }
     Ok(())

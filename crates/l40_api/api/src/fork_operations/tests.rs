@@ -3,7 +3,6 @@ use pplx_space_accounts::UserId;
 use pplx_space_snapshot_model::SnapshotId;
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
-use sqlx::types::Json;
 
 use super::*;
 
@@ -703,12 +702,14 @@ async fn admission_reuses_matching_request_and_preserves_original_targets() -> T
     .await?;
     assert_eq!(second, CreatePublicOperationResult::Existing(operation_id));
 
-    let stored: Json<ForkSandboxPayload> =
-        sqlx::query_scalar("SELECT payload_json FROM public_operations WHERE operation_id = $1")
-            .bind(operation_id.as_uuid())
-            .fetch_one(&db.pool)
-            .await?;
-    let stored = stored.0.into_v1();
+    let stored = pplx_space_public_operation_store::operations::fork_payload(
+        &db.pool,
+        OrgId::from_uuid(org_id),
+        operation_id,
+    )
+    .await?
+    .ok_or("the fork operation exists")?;
+    let stored = serde_json::from_value::<ForkSandboxPayload>(stored)?.into_v1();
     assert_eq!(stored.source_sandbox_id(), source_sandbox_id);
     assert_eq!(stored.requested_count().get(), 1);
     assert_eq!(stored.ecw_host_domain(), Some("e2b.example.test"));
@@ -838,32 +839,28 @@ async fn admission_rejects_same_key_with_different_request() -> TestResult {
     Ok(())
 }
 
-async fn seed_org(pool: &sqlx::PgPool) -> Result<Uuid, sqlx::Error> {
+async fn seed_org(pool: &sqlx::PgPool) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO organizations (id, name, slug, byok_enabled)
-         VALUES ($1, $2, $3, false)",
+    crate::test_support::create_organization(
+        pool,
+        OrgId::from_uuid(id),
+        &format!("Fork Admission Org {id}"),
+        &format!("fork-admission-{}", id.simple()),
     )
-    .bind(id)
-    .bind(format!("Fork Admission Org {id}"))
-    .bind(format!("fork-admission-{}", id.simple()))
-    .execute(pool)
     .await?;
     Ok(id)
 }
 
-async fn seed_user(pool: &sqlx::PgPool, org_id: OrgId) -> Result<Uuid, sqlx::Error> {
+async fn seed_user(pool: &sqlx::PgPool, org_id: OrgId) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO users (
-             id, email, password_hash, display_name, org_id, role
-         )
-         VALUES ($1, $2, 'hash', 'Fork Admission Test', $3, 'member')",
+    crate::test_support::create_member(
+        pool,
+        UserId::from_uuid(id),
+        org_id,
+        &format!("fork-admission-{id}@example.com"),
+        "hash",
+        "Fork Admission Test",
     )
-    .bind(id)
-    .bind(format!("fork-admission-{id}@example.com"))
-    .bind(org_id)
-    .execute(pool)
     .await?;
     Ok(id)
 }

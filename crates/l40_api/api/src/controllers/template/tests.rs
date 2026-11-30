@@ -196,11 +196,20 @@ async fn build_admission_authorizes_and_pins_the_base_release(
     assert_eq!(base.base, format!("private-base@{hash_a}"));
     assert_eq!(request.org_id, Some(owner.to_string()));
 
-    sqlx::query(sql!(
-        "UPDATE templates SET visibility = 'generic' WHERE name = 'private-base'"
-    ))
-    .execute(&db.pool)
+    pplx_space_template_store::templates::update_visibility(
+        &db.pool,
+        "private-base",
+        pplx_space_template_model::TemplateVisibility::Generic,
+        None,
+    )
     .await?;
+    let visibility = pplx_space_template_store::templates::access(&db.pool, "private-base")
+        .await?
+        .ok_or("the base template exists")?
+        .visibility;
+    if visibility != "generic" {
+        return Err(format!("the base template stayed {visibility}").into());
+    }
     let mut shared = base_submission("private-base:stable".into(), OrgId::from_uuid(stranger));
     shared.authorize_base(&db.pool).await?;
     let Some(Kind::FromTemplate(base)) = shared.recipe.origin.and_then(|origin| origin.kind) else {
@@ -303,13 +312,7 @@ async fn accepted_build_pins_only_its_own_base_grant(
     let pool = &fixture._db.pool;
     insert_org_specific_template(pool, "private-base", TEST_ORG.as_uuid()).await?;
     let other_builder = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.2'::INET, 'builder', 'k8s', 'ready')"
-    ))
-    .bind(other_builder.as_uuid())
-    .execute(pool)
-    .await?;
+    register_k8s_builder(pool, other_builder, "10.0.0.2").await?;
     let child = TemplateName::parse("code-runtime").unwrap();
     let base = TemplateName::parse("private-base").unwrap();
     async fn pinned_builder(
@@ -408,6 +411,28 @@ async fn accepted_build_pins_only_its_own_base_grant(
     Ok(())
 }
 
+/// Insert `node_id`'s `nodes` row as a `ready` Kubernetes builder at
+/// `address`, with no heartbeat.
+async fn register_k8s_builder(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    address: &str,
+) -> TestDbResult<()> {
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node_id,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some(address),
+            role: pplx_space_node_model::NodeRole::Builder,
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 struct TemplateControllerFixture {
     controller: TemplateController,
     store: TemplateBuildJobsStore,
@@ -419,13 +444,7 @@ struct TemplateControllerFixture {
 async fn template_controller_fixture() -> TestDbResult<TemplateControllerFixture> {
     let db = pg_test_db().await?;
     let builder_node_id = NodeId::new();
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.1'::INET, 'builder', 'k8s', 'ready')"
-    ))
-    .bind(builder_node_id.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    register_k8s_builder(&db.pool, builder_node_id, "10.0.0.1").await?;
     let store = TemplateBuildJobsStore::new(db.pool.clone());
     // Direct is only a placeholder: the tests using this fixture never reach the substrate.
     let substrate = Substrate::from_direct(
@@ -942,10 +961,16 @@ async fn failed_acceptance_revokes_only_its_publication_grant(
             sqlx::query(trigger).execute(pool).await?;
         }
         AcceptanceFailure::DeletedBuilder => {
-            sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
-                .bind(fixture.builder_node_id.as_uuid())
-                .execute(pool)
-                .await?;
+            // The builder has no `node_k8s` row, drain or sandboxes: an orphan.
+            if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
+                pool,
+                fixture.builder_node_id,
+                None,
+            )
+            .await?
+            {
+                return Err("the builder node was not deleted".into());
+            }
         }
         AcceptanceFailure::MissingBuilder => response.builder_node_id.clear(),
         AcceptanceFailure::InvalidBuilder => response.builder_node_id = "not-a-node-id".into(),

@@ -18,13 +18,17 @@ async fn store_fixture() -> TestDbResult<StoreFixture> {
     let store = TemplateBuildJobsStore::new(db.pool.clone());
     let builder_nodes = [NodeId::new(), NodeId::new()];
     for (index, node_id) in builder_nodes.iter().enumerate() {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, $2::INET, 'builder', 'k8s', 'ready')"
-        ))
-        .bind(node_id.as_uuid())
-        .bind(format!("10.0.0.{}", index + 1))
-        .execute(&db.pool)
+        pplx_space_node_registration_store::direct::registry::register_node(
+            &db.pool,
+            *node_id,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some(&format!("10.0.0.{}", index + 1)),
+                role: pplx_space_node_model::NodeRole::Builder,
+                managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+                state: Some("ready"),
+                stamp_heartbeat: false,
+            },
+        )
         .await?;
     }
     Ok(StoreFixture {
@@ -32,6 +36,26 @@ async fn store_fixture() -> TestDbResult<StoreFixture> {
         builder_nodes,
         db,
     })
+}
+
+/// Register `name` as a generic template owned by `TEST_ORG`, with the
+/// default network policy.
+async fn insert_owned_template(pool: &sqlx::PgPool, name: &TemplateName) -> TestDbResult<()> {
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: name.as_str(),
+            description: None,
+            org_id: Some(TEST_ORG),
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or_else(|| format!("template {name} is already registered"))?;
+    Ok(())
 }
 
 fn template_name() -> TemplateName {
@@ -168,10 +192,16 @@ async fn deleting_builder_node_keeps_job_for_unpinned_fallback(
         )
         .await?;
 
-    sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
-        .bind(fixture.builder_nodes[0].as_uuid())
-        .execute(&fixture.db.pool)
-        .await?;
+    // The builder has no `node_k8s` row, drain or sandboxes: an orphan.
+    if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
+        &fixture.db.pool,
+        fixture.builder_nodes[0],
+        None,
+    )
+    .await?
+    {
+        return Err("the builder node was not deleted".into());
+    }
     let job = fixture
         .store
         .lookup_build(TEST_ORG, &template_name, &daemon_job_id.to_string())
@@ -257,14 +287,7 @@ async fn input_writes_reject_a_different_template_owner(
 ) -> TestDbResult<()> {
     let fixture = store_fixture.await?;
     let name = template_name();
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id) VALUES ($3, $1, $2)"
-    ))
-    .bind(name.as_str())
-    .bind(TEST_ORG.as_uuid())
-    .bind(uuid::Uuid::now_v7())
-    .execute(&fixture.db.pool)
-    .await?;
+    insert_owned_template(&fixture.db.pool, &name).await?;
     let other = OrgId::from_uuid(uuid::Uuid::from_u128(2));
 
     let rejected = fixture
@@ -388,14 +411,7 @@ async fn legacy_build_reads_respect_a_registered_template_owner(
 ) -> TestDbResult<()> {
     let fixture = store_fixture.await?;
     let name = template_name();
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id) VALUES ($1, $2, $3)"
-    ))
-    .bind(uuid::Uuid::now_v7())
-    .bind(name.as_str())
-    .bind(TEST_ORG.as_uuid())
-    .execute(&fixture.db.pool)
-    .await?;
+    insert_owned_template(&fixture.db.pool, &name).await?;
     sqlx::query(sql!(
         "INSERT INTO template_build_jobs (template_id, build_id, daemon_job_id) VALUES ($1, 'legacy', $2)"
     )).bind(name.as_str()).bind(BuildRunId::new().to_string()).execute(&fixture.db.pool).await?;
