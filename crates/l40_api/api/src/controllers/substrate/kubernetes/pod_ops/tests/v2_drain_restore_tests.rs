@@ -13,7 +13,6 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use std::sync::Mutex;
 
-const SOURCE_NODE: &str = "source-node";
 const REMOTE_URI: &str = "s3://space-test/suspended-full?region=us-east-1";
 
 /// A sandbox row in `lifecycle` with a retired generation-1 execution and a
@@ -48,9 +47,12 @@ async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -
     Ok(())
 }
 
-/// A worker registered as `SOURCE_NODE` in drain `engine` and `phase`.
+/// A worker registered as Kubernetes node `k8s_node_name` in drain `engine`
+/// and `phase`. Each case names its own node, so cases sharing a database
+/// stay independent.
 async fn insert_source_node(
     pool: &PgPool,
+    k8s_node_name: &str,
     engine: Option<&str>,
     phase: Option<&str>,
 ) -> TestResult<NodeId> {
@@ -71,7 +73,7 @@ async fn insert_source_node(
     .await?;
     sqlx::query("INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)")
         .bind(node_id)
-        .bind(SOURCE_NODE)
+        .bind(k8s_node_name)
         .execute(pool)
         .await?;
     Ok(node_id)
@@ -120,14 +122,15 @@ const SOURCE_DRAINS: [(&str, Option<&str>, Option<&str>, bool); 7] = [
 /// the node as a preference only.
 #[tokio::test(flavor = "current_thread")]
 async fn a_node_only_restore_is_not_pinned_to_a_v2_draining_node() -> TestResult {
-    for (case, engine, phase, refused) in SOURCE_DRAINS {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = db.pool.clone();
+    for (drain, (case, engine, phase, refused)) in SOURCE_DRAINS.into_iter().enumerate() {
         for remote_uri in [None, Some(REMOTE_URI)] {
             let case = format!("{case}, remote copy: {}", remote_uri.is_some());
-            let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-            let pool = db.pool.clone();
+            let source_node = format!("source-node-{drain}-{}", remote_uri.is_some());
             let sandbox_id = SandboxId::new();
             insert_sandbox(&pool, sandbox_id, "suspended").await?;
-            insert_source_node(&pool, engine, phase).await?;
+            insert_source_node(&pool, &source_node, engine, phase).await?;
             let creates = Arc::new(Mutex::new(Vec::new()));
             let substrate = substrate_with_store_and_client(
                 pool.clone(),
@@ -141,7 +144,7 @@ async fn a_node_only_restore_is_not_pinned_to_a_v2_draining_node() -> TestResult
                 .ensure_pod_exists(
                     &sandbox,
                     None,
-                    Some(SOURCE_NODE),
+                    Some(source_node.as_str()),
                     remote_uri,
                     Default::default(),
                 )
@@ -161,7 +164,7 @@ async fn a_node_only_restore_is_not_pinned_to_a_v2_draining_node() -> TestResult
                 assert_eq!(
                     pod.pointer("/spec/nodeName")
                         .and_then(serde_json::Value::as_str),
-                    remote_uri.is_none().then_some(SOURCE_NODE),
+                    remote_uri.is_none().then_some(source_node.as_str()),
                     "{case}: only a node-only restore is pre-bound"
                 );
             }
@@ -176,17 +179,21 @@ async fn a_node_only_restore_is_not_pinned_to_a_v2_draining_node() -> TestResult
 /// `RestoreContextUnavailable`. Neither creates a pod.
 #[tokio::test(flavor = "current_thread")]
 async fn no_restore_context_is_retryable_only_under_a_v2_drain() -> TestResult {
-    for (case, engine, phase, retryable) in [
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = db.pool.clone();
+    for (drain, (case, engine, phase, retryable)) in [
         ("no drain", None, None, false),
         ("v1 forced draining", None, Some("draining"), false),
         ("v2 draining", Some("v2"), Some("draining"), true),
         ("v2 cancel pending", Some("v2"), None, true),
-    ] {
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let sandbox_id = SandboxId::new();
         insert_sandbox(&pool, sandbox_id, "paused").await?;
-        let node_id = insert_source_node(&pool, engine, phase).await?;
+        let node_id =
+            insert_source_node(&pool, &format!("home-node-{drain}"), engine, phase).await?;
         sqlx::query(
             "UPDATE sandboxes SET active_node_id = $2, placement = 'on_node' WHERE id = $1",
         )
