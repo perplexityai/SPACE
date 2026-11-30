@@ -143,10 +143,12 @@ test('failed checks preserve typed details but never take a green verdict', () =
   const result = failedReadiness(error);
   assert.deepEqual(result, { verdict: 'unknown', checkedAt: CHECKED, reasons: [reason] });
   assert.equal(readinessSummary(result), 'Activity in flight; recheck');
-  assert.equal(readinessSummary({
-    ...result,
-    reasons: [...result.reasons, { code: 'postgres_read_failed', source: 'postgres' }],
-  }), 'Could not verify readiness');
+  for (const code of ['postgres_read_failed', 'drain_in_progress']) {
+    assert.equal(readinessSummary({
+      ...result,
+      reasons: [...result.reasons, { code, source: 'postgres' }],
+    }), 'Could not verify readiness');
+  }
   assert.equal(failedReadiness(apiError(502, { verdict: 'clean', checked_at: CHECKED, reasons: [] })).verdict, 'unknown');
   assert.equal(previewRow({ id: NODE }, { ok: false, error: new Error('connection reset') }).readiness.verdict, 'unknown');
 });

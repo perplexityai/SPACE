@@ -130,7 +130,7 @@ const ACTIVITY_CODES = new Set([
 const INCOMPLETE_CODES = new Set([
   'unsupported_version', 'missing_report', 'invalid_evidence', 'node_busy',
   'node_unreachable', 'node_read_failed', 'orphan_inventory_incomplete',
-  'postgres_read_failed', 'evidence_limit', 'node_identity_changed',
+  'postgres_read_failed', 'evidence_limit', 'node_identity_changed', 'drain_in_progress', 'orphaned_seal',
 ]);
 
 export function readinessSummary(result: Readiness): string | undefined {

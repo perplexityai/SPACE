@@ -16,7 +16,7 @@ use pplx_space_node_registration_store::drain_v2::{
 };
 use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use pplx_space_rpc_contracts::drain_node_signals::{
-    DRAIN_CALL_IN_PROGRESS_MARKER, PREVIEW_EVIDENCE_ERROR_METADATA,
+    DRAIN_CALL_IN_PROGRESS_MARKER, PREVIEW_EVIDENCE_ERROR_METADATA, PREVIEW_NODE_READ_FAILED,
     PREVIEW_ORPHAN_INVENTORY_INCOMPLETE, PREVIEW_RECHECK_REQUIRED,
 };
 use pplx_space_sbx_mgr_client::proto::{ArtifactKind, DrainReport, DrainWait};
@@ -84,12 +84,6 @@ impl DrainPreviewError {
     /// node's marker for it: without one, it is a failure of the node's too.
     pub(super) fn from_status(status: tonic::Status) -> Self {
         match status.code() {
-            tonic::Code::Unimplemented => Self::Unsupported(format!(
-                "the node's sandbox-manager or node-api doesn't support drain previews: {status}"
-            )),
-            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
-                Self::Unreachable(format!("the node didn't answer: {status}"))
-            }
             tonic::Code::Aborted if status.message().contains(DRAIN_CALL_IN_PROGRESS_MARKER) => {
                 Self::Busy(format!(
                     "another drain preview is in progress on the node; retry shortly: {status}"
@@ -97,6 +91,23 @@ impl DrainPreviewError {
             }
             _ if crate::controllers::is_activation_sealed(&status) => {
                 Self::Sealed(status.message().to_owned())
+            }
+            _ if matches!(
+                preview_evidence_error(&status),
+                Some(
+                    PREVIEW_ORPHAN_INVENTORY_INCOMPLETE
+                        | PREVIEW_NODE_READ_FAILED
+                        | PREVIEW_RECHECK_REQUIRED
+                )
+            ) =>
+            {
+                Self::Failed(status)
+            }
+            tonic::Code::Unimplemented => Self::Unsupported(format!(
+                "the node's sandbox-manager or node-api doesn't support drain previews: {status}"
+            )),
+            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
+                Self::Unreachable(format!("the node didn't answer: {status}"))
             }
             _ if timed_out(&status) => {
                 Self::Unreachable(format!("the node didn't answer in time: {status}"))
@@ -571,11 +582,7 @@ fn failure_with_refusals(error: &DrainPreviewError, refusals: &[&str]) -> axum::
         DrainPreviewError::Sealed(_) => Code::OrphanedSeal,
         DrainPreviewError::NoReport => Code::MissingReport,
         DrainPreviewError::Failed(node_status) => {
-            match node_status
-                .metadata()
-                .get(PREVIEW_EVIDENCE_ERROR_METADATA)
-                .and_then(|value| value.to_str().ok())
-            {
+            match preview_evidence_error(node_status) {
                 Some(PREVIEW_ORPHAN_INVENTORY_INCOMPLETE) => Code::OrphanInventoryIncomplete,
                 Some(PREVIEW_RECHECK_REQUIRED) => {
                     status = StatusCode::CONFLICT;
@@ -604,6 +611,13 @@ fn failure_with_refusals(error: &DrainPreviewError, refusals: &[&str]) -> axum::
             .insert(axum::http::header::RETRY_AFTER, value);
     }
     response
+}
+
+fn preview_evidence_error(status: &tonic::Status) -> Option<&str> {
+    status
+        .metadata()
+        .get(PREVIEW_EVIDENCE_ERROR_METADATA)
+        .and_then(|value| value.to_str().ok())
 }
 
 #[cfg(test)]

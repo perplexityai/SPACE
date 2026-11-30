@@ -928,7 +928,7 @@ mod tests {
                 },
             )])
         };
-        let check = |local, references, slots| {
+        let check = |local: &BTreeMap<SandboxId, LocalRow>, references, slots| {
             let mut readiness = Readiness::default();
             cross_check(
                 node_id,
@@ -990,6 +990,7 @@ mod tests {
         assert_eq!(body["verdict"], "clean");
         assert_eq!(body["warm_pool_evictions"], 0);
         let body = check(
+            &local,
             BTreeMap::from([(
                 id,
                 Reference {

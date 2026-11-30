@@ -19,7 +19,6 @@ use crate::routes::admin::test_fixtures::{TestResult, admin_router_harness_with}
 
 fn report() -> PreviewDrainNodeResponse {
     PreviewDrainNodeResponse {
-        full_evidence: None,
         report: Some(DrainReport {
             evacuated: vec![DrainEvacuated {
                 sandbox_id: "sbx-stopped".into(),
@@ -34,7 +33,6 @@ fn report() -> PreviewDrainNodeResponse {
                     ..DrainPending::default()
                 },
                 DrainPending {
-                    reason_code: 0,
                     sandbox_id: "sbx-stuck".into(),
                     wait: DrainWait::External as i32,
                     running: false,
@@ -1252,8 +1250,8 @@ fn assert_no_instance_refusal(body: &serde_json::Value) {
 /// preview: 502 `node_preview_failed`, not a busy node or an orphaned seal.
 #[tokio::test(flavor = "current_thread")]
 async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
-    let incomplete = |reason: &'static str| {
-        let mut status = tonic::Status::failed_precondition("the full read did not complete");
+    let incomplete = |code, reason: &'static str| {
+        let mut status = tonic::Status::new(code, "the full read did not complete");
         status.metadata_mut().insert(
             PREVIEW_EVIDENCE_ERROR_METADATA,
             tonic::metadata::MetadataValue::from_static(reason),
@@ -1263,11 +1261,14 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
     let scripts = BTreeMap::from([
         (
             "scan-incomplete".to_owned(),
-            incomplete("orphan_inventory_incomplete"),
+            incomplete(
+                tonic::Code::DeadlineExceeded,
+                PREVIEW_ORPHAN_INVENTORY_INCOMPLETE,
+            ),
         ),
         (
             "unstable-evidence".to_owned(),
-            incomplete("recheck_required"),
+            incomplete(tonic::Code::FailedPrecondition, PREVIEW_RECHECK_REQUIRED),
         ),
         (
             "no-report".to_owned(),
