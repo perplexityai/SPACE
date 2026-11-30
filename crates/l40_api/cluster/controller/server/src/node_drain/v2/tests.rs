@@ -3637,20 +3637,25 @@ async fn an_unknown_terminate_outcome_is_not_resent_after_restart() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn auto_scaling_lifecycle_gates_dispatch() {
-    for (lifecycle, sends, records, loses_cas) in [
-        (Ok(Some("InService")), true, true, false),
-        (Ok(Some("Standby")), true, true, false),
-        (Ok(Some("Terminating")), false, true, false),
-        (Ok(Some("Terminating:Wait")), false, true, false),
-        (Ok(Some("Terminating:Wait")), false, false, true),
-        (Ok(Some("Terminating:Proceed")), false, true, false),
-        (Ok(Some("Terminated")), false, true, false),
-        (Ok(Some("Pending")), false, false, false),
-        (Ok(Some("FutureState")), false, false, false),
-        (Ok(None), false, false, false),
-        (Err("lookup failed"), false, false, false),
+    for (lifecycle, sends, records, loses_cas, decrement_capacity) in [
+        (Ok(Some("InService")), true, true, false, false),
+        (Ok(Some("Standby")), true, true, false, false),
+        (Ok(Some("Terminating")), false, true, false, false),
+        (Ok(Some("Terminating:Wait")), false, true, false, false),
+        // No earlier send by this drain: the requested decrement is not sent.
+        (Ok(Some("Terminating:Wait")), false, true, false, true),
+        (Ok(Some("Terminating:Wait")), false, false, true, false),
+        (Ok(Some("Terminating:Proceed")), false, true, false, false),
+        (Ok(Some("Terminated")), false, true, false, false),
+        (Ok(Some("Pending")), false, false, false, false),
+        (Ok(Some("FutureState")), false, false, false, false),
+        (Ok(None), false, false, false, false),
+        (Err("lookup failed"), false, false, false, false),
     ] {
-        let node = fenced(false);
+        let node = V2Node {
+            decrement_capacity,
+            ..fenced(false)
+        };
         let sink = FakeSink {
             nodes: vec![node.clone()],
             record_dispatch: loses_cas.then_some(Ok(false)),
