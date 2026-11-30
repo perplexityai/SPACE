@@ -15,9 +15,8 @@ from space_smoke.drain_v2 import PENDING_RUNNING_FIELD, WAIT_HOLD
 # preview models an evacuating drain, as past its deadline, so the running
 # sandbox waits on its move rather than a hold. What can't move yet is an
 # empty cache directory named for a sandbox nothing knows: sandbox-manager's
-# inventory makes a quarantined row of it, which the run waits for, so the
-# preview's verdict doesn't race the inventory, and the preview names it
-# pending, since a sandbox is never blocked. A v2 drain never moves a
+# inventory makes a quarantined row of it. Readiness names it in both
+# the preview plan and the typed reasons. A v2 drain never moves a
 # stopped sandbox, so the preview lists the stopped one pending on work it
 # doesn't drive, which is what `:drain` reads to refuse a worker holding
 # one (`native.v2_drain_refuses_stopped_sandboxes`); this run never drains.
@@ -27,25 +26,16 @@ from space_smoke.drain_v2 import PENDING_RUNNING_FIELD, WAIT_HOLD
     "native.v2_drain_preview_changes_nothing",
     api_surfaces=("native",),
     substrates=("kubernetes",),
+    backends=("kind",),
     timeout_minutes=30,
     tier="manual",
     manual_reason="runs by name until the drain v2 scenarios have a record of consecutive clean runs on Kind",
 )
 def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
-    """With no v2 drain of it recorded, a worker holds a started and a
-    stopped sandbox and a sandbox it quarantined from a cache directory no
-    sandbox owned. The admin preview, of an evacuating drain, reports the
-    quarantined one pending and blocked, the started sandbox
-    pending running and waiting on its move, never a hold, and the stopped
-    one, which a drain never moves, pending, not running and waiting on
-    nothing the drain drives (`external`): a drain could not finish yet.
-    Right after it, the worker's sandbox-manager still holds both rows in
-    their lifecycles. Afterwards nothing has moved: the started sandbox still
-    runs, neither gained a snapshot, the node row has no drain phase, and a
-    create and a start still land on the worker. Once the quarantined
-    sandbox is removed, the preview no longer names it, and both sandboxes
-    are still in their lifecycles, on the worker too, with no new
-    snapshot."""
+    """Readiness is clean with a running resident and an unclaimed ready warm
+    slot. Preview leaves the slot available to claim on the same worker.
+    A stopped resident and a quarantined orphan make readiness not clean.
+    Preview still leaves the sandboxes in place and does not start a drain."""
 
     drain = test.drain_v2
 
