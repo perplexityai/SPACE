@@ -122,16 +122,25 @@ async fn the_warm_pool_set_names_each_release_under_its_cached_spelling() -> Tes
     let service = &fixture.service;
     let pairs = seed(&fixture, false).await?;
     for pair in &pairs {
-        sqlx::query(sql!(
-            "INSERT INTO kubernetes_pool_configs (
-                 template_release_id, vcpu, memory_mib, target_ready_slots,
-                 refill_per_tick, max_warming_slots, namespace, enabled, managed_by
-             )
-             VALUES ($1, 2, 4096, 1, 1, 1, 'space', TRUE, 'autoscaler')"
-        ))
-        .bind(pair.original)
-        .execute(pool)
+        let mut tx = pool.begin().await?;
+        pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
+            &mut *tx,
+            pair.original,
+            &pplx_space_cluster_pool::ManualPoolConfigSpec {
+                vcpu: 2,
+                memory_mib: 4096,
+                disk_mib: None,
+                reset_disk_to_template_default: false,
+                target_ready_slots: 1,
+                refill_per_tick: 1,
+                max_warming_slots: 1,
+                namespace: "space",
+                enabled: true,
+                encryptable: false,
+            },
+        )
         .await?;
+        tx.commit().await?;
     }
     let protected = service
         .list_warm_pool_template_releases(Request::new(ListWarmPoolTemplateReleasesRequest {}))
@@ -217,13 +226,13 @@ async fn a_registration_and_its_tag_land_on_the_digest_original(#[case] twins: b
             // The lookup reads a tag on either spelling as the digest's, so
             // check the stored row too: registration writes it on the
             // original.
-            let stored: Uuid = sqlx::query_scalar(sql!(
-                "SELECT template_release_id FROM template_release_tags
-                 WHERE template_name = $1 AND tag = 'latest'"
-            ))
-            .bind(TEMPLATE)
-            .fetch_one(pool)
-            .await?;
+            let mut tx = pool.begin().await?;
+            let stored = pplx_space_template_store::release_tags::current_release_locked(
+                &mut *tx, TEMPLATE, "latest",
+            )
+            .await?
+            .ok_or("no latest tag")?;
+            tx.commit().await?;
             assert_eq!(stored, pair.original, "{hash}");
         }
     }

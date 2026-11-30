@@ -54,34 +54,42 @@ async fn run(grant: Grant, expected: Code) -> TestResult {
     let builder = Uuid::now_v7();
     let other_builder = Uuid::now_v7();
     for (id, address) in [(builder, "127.0.0.1"), (other_builder, "192.0.2.40")] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, $2::INET, 'builder', $3, 'ready')"
-        ))
-        .bind(id)
-        .bind(address)
-        .bind(SubstrateKind::Space)
-        .execute(&db.pool)
+        pplx_space_node_registration_store::direct::registry::register_node(
+            &db.pool,
+            NodeId::from_uuid(id),
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some(address),
+                role: pplx_space_node_model::NodeRole::Builder,
+                managed_by: SubstrateKind::Space,
+                state: Some("ready"),
+                stamp_heartbeat: false,
+            },
+        )
         .await?;
     }
+    // Recorded at dispatch, then pinned to the builder the build started on.
     let grant_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_tenant_publication_grants (id, template_name, org_id, builder_node_id)
-         VALUES ($1, $2, $3, $4)"
-    ))
-    .bind(grant_id)
-    .bind(if matches!(grant, Grant::WrongTarget) {
-        "other-output"
-    } else {
-        "direct-output"
-    })
-    .bind(owner)
-    .bind(if matches!(grant, Grant::WrongBuilder) {
-        other_builder
-    } else {
-        builder
-    })
-    .execute(&db.pool)
+    let grant_ref = pplx_space_accounts::TenantPublicationGrantId::from_uuid(grant_id);
+    pplx_space_template_store::publication_grants::insert_tenant(
+        &db.pool,
+        grant_ref,
+        &pplx_space_template_model::TemplateName::parse(if matches!(grant, Grant::WrongTarget) {
+            "other-output"
+        } else {
+            "direct-output"
+        })?,
+        OrgId::from_uuid(owner),
+    )
+    .await?;
+    pplx_space_template_store::publication_grants::pin_tenant_to_builder(
+        &db.pool,
+        grant_ref,
+        NodeId::from_uuid(if matches!(grant, Grant::WrongBuilder) {
+            other_builder
+        } else {
+            builder
+        }),
+    )
     .await?;
     let outer = auth::NodeApiAuthLayer::from_config(auth::NodeApiAuthConfig::from_env(
         auth::NodeRole::Cluster,

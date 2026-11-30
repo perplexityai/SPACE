@@ -15,7 +15,9 @@ use super::*;
 use pplx_space_content_digest::Digest;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
-use pplx_space_template_release_store::registration::RegisteredRelease;
+use pplx_space_template_model::TemplateTag;
+use pplx_space_template_release_store::registration::{self, RegisteredRelease};
+use pplx_space_template_store::release_tags;
 
 const TEMPLATE: &str = "code-runtime";
 const HASH: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -89,6 +91,85 @@ async fn release_rows(pool: &sqlx::PgPool) -> TestResult<Vec<(Uuid, Option<Strin
     ))
     .fetch_all(pool)
     .await?)
+}
+
+/// Insert a release of [`TEMPLATE`] under `hash`, as registration inserts
+/// one.
+async fn seed_release(
+    pool: &sqlx::PgPool,
+    hash: &str,
+    metadata: Option<&ExecutionMetadata>,
+) -> TestResult<Uuid> {
+    let metadata = metadata.map(serde_json::to_value).transpose()?;
+    let mut tx = pool.begin().await?;
+    let release =
+        registration::insert_release(&mut *tx, TEMPLATE, "fc", hash, None, metadata.as_ref())
+            .await?
+            .ok_or("the release conflicts with one already stored, or there is no such template")?;
+    tx.commit().await?;
+    Ok(release.id)
+}
+
+/// Give release `id` the storage location `storage`, owned by `org_id` or,
+/// without one, by the release's owner.
+/// An existing location of `storage` is kept (its owner filled if missing), not refused.
+async fn seed_location(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    org_id: Option<OrgId>,
+    storage: &str,
+) -> TestResult {
+    registration::insert_storage_location(pool, id, org_id, storage)
+        .await?
+        .ok_or("no such release")?;
+    Ok(())
+}
+
+/// Tag release `id` of `template` with a new `tag`.
+async fn seed_tag(pool: &sqlx::PgPool, template: &str, id: Uuid, tag: &str) -> TestResult {
+    release_tags::insert_if_absent(pool, id, template, &TemplateTag::parse(tag)?)
+        .await?
+        .then_some(())
+        .ok_or("the tag already exists")?;
+    Ok(())
+}
+
+/// Release `id`'s stored execution metadata.
+async fn execution_metadata(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+) -> TestResult<Option<serde_json::Value>> {
+    Ok(pplx_space_template_release_store::release_subject(pool, id)
+        .await?
+        .ok_or("no such release")?
+        .execution_metadata)
+}
+
+/// Give template `name` the owner `org_id` and keep its visibility, as an
+/// admin visibility change that names an owner does.
+pub(super) async fn set_template_owner(
+    pool: &sqlx::PgPool,
+    name: &str,
+    org_id: Uuid,
+) -> TestResult {
+    let visibility = pplx_space_template_store::templates::access(pool, name)
+        .await?
+        .ok_or("no such template")?
+        .visibility;
+    pplx_space_template_store::templates::update_visibility(
+        pool,
+        name,
+        pplx_space_template_model::TemplateVisibility::parse(&visibility)?,
+        Some(OrgId::from_uuid(org_id)),
+    )
+    .await?;
+    let stored = pplx_space_template_store::templates::access(pool, name)
+        .await?
+        .ok_or("no such template")?;
+    (stored.org_id == Some(org_id) && stored.visibility == visibility)
+        .then_some(())
+        .ok_or("the template's owner or visibility didn't take")?;
+    Ok(())
 }
 
 /// Who asks: each find RPC has an unscoped statement and a scoped one, and
@@ -648,15 +729,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
         .await?
         .release
         .expect("release");
-    let twin: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('code-runtime', 'fc', $1, $2)
-         RETURNING id"
-    ))
-    .bind(HASH)
-    .bind(serde_json::to_value(initial_bound())?)
-    .fetch_one(pool)
-    .await?;
+    let twin = seed_release(pool, HASH, Some(&initial_bound())).await?;
 
     let attached = service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
@@ -687,12 +760,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
             (twin, Some(initial().to_string())),
         ]
     );
-    let unevidenced_metadata: Option<serde_json::Value> = sqlx::query_scalar(sql!(
-        "SELECT execution_metadata FROM template_releases WHERE id = $1"
-    ))
-    .bind(unevidenced.id.parse::<Uuid>()?)
-    .fetch_one(pool)
-    .await?;
+    let unevidenced_metadata = execution_metadata(pool, unevidenced.id.parse()?).await?;
     assert_eq!(unevidenced_metadata, None);
 
     let execution = crate::release_registration::validated_execution_metadata(Some(
@@ -732,13 +800,12 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
 }
 
 async fn tag_target(pool: &sqlx::PgPool, tag: &str) -> TestResult<Uuid> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT template_release_id FROM template_release_tags
-         WHERE template_name = 'code-runtime' AND tag = $1"
-    ))
-    .bind(tag)
-    .fetch_one(pool)
-    .await?)
+    let mut tx = pool.begin().await?;
+    let target = release_tags::current_release_locked(&mut *tx, TEMPLATE, tag)
+        .await?
+        .ok_or("no such tag")?;
+    tx.commit().await?;
+    Ok(target)
 }
 
 /// A twin shares its original's template and hash. The tags a registration
@@ -773,12 +840,16 @@ async fn tags_and_unbound_registrations_stay_on_the_original() -> TestResult {
         Some(twin.clone())
     );
 
-    sqlx::query(sql!(
-        "DELETE FROM template_release_storage_locations WHERE template_release_id = $1"
-    ))
-    .bind(original_id)
-    .execute(pool)
+    pplx_space_template_release_store::removal::delete_storage_locations_of_release(
+        pool,
+        original_id,
+    )
     .await?;
+    pplx_space_template_release_store::storage_locations(pool, original_id)
+        .await?
+        .is_empty()
+        .then_some(())
+        .ok_or("the original kept a storage location")?;
     let unbound = service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
             system_publication_grant_id: None,
@@ -848,14 +919,7 @@ async fn the_other_spelling_of_a_digest_is_no_way_around_the_old_index() -> Test
     ensure_old_index(pool).await?;
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('code-runtime', 'fc', $1, $2)"
-    ))
-    .bind(bare)
-    .bind(serde_json::to_value(bound(1))?)
-    .execute(pool)
-    .await?;
+    seed_release(pool, bare, Some(&bound(1))).await?;
 
     let error = register(service, Some(&bound(2)), &["other"])
         .await
@@ -933,46 +997,13 @@ async fn an_evidence_less_alias_never_takes_another_binding(
     }
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
-    let owner: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('code-runtime', 'fc', $1, $2)
-         RETURNING id"
-    ))
-    .bind(bare)
-    .bind(serde_json::to_value(bound(1))?)
-    .fetch_one(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-         VALUES ($1, $2)"
-    ))
-    .bind(owner)
-    .bind(STORAGE)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'code-runtime', 'stable')"
-    ))
-    .bind(owner)
-    .execute(pool)
-    .await?;
-    let alias: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash)
-         VALUES ('code-runtime', 'fc', $1)
-         RETURNING id"
-    ))
-    .bind(HASH)
-    .fetch_one(pool)
-    .await?;
+    let owner = seed_release(pool, bare, Some(&bound(1))).await?;
+    seed_location(pool, owner, None, STORAGE).await?;
+    seed_tag(pool, TEMPLATE, owner, "stable").await?;
+    let alias = seed_release(pool, HASH, None).await?;
 
     let registered = register(service, Some(&bound(2)), &["stable"]).await;
-    let alias_metadata: Option<serde_json::Value> = sqlx::query_scalar(sql!(
-        "SELECT execution_metadata FROM template_releases WHERE id = $1"
-    ))
-    .bind(alias)
-    .fetch_one(pool)
-    .await?;
+    let alias_metadata = execution_metadata(pool, alias).await?;
     assert_eq!(alias_metadata, None, "the alias is never filled");
     match dropped {
         // The old index refuses a twin under the original's spelling.
@@ -1083,35 +1114,16 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
     let mut originals = Vec::new();
     for (hash, metadata) in [(bare, bound(2)), (HASH, bound(1))] {
-        originals.push(
-            sqlx::query_scalar::<_, Uuid>(sql!(
-                "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-                 VALUES ('code-runtime', 'fc', $1, $2)
-                 RETURNING id"
-            ))
-            .bind(hash)
-            .bind(serde_json::to_value(metadata)?)
-            .fetch_one(pool)
-            .await?,
-        );
+        originals.push(seed_release(pool, hash, Some(&metadata)).await?);
     }
-    let add_location = |id: Uuid, storage: &'static str| {
-        sqlx::query(sql!(
-            "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-             VALUES ($1, $2)"
-        ))
-        .bind(id)
-        .bind(storage)
-        .execute(pool)
-    };
-    add_location(originals[1], "s3://bucket/prefixed?region=us-east-1").await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'code-runtime', 'stable')"
-    ))
-    .bind(originals[1])
-    .execute(pool)
+    seed_location(
+        pool,
+        originals[1],
+        None,
+        "s3://bucket/prefixed?region=us-east-1",
+    )
     .await?;
+    seed_tag(pool, TEMPLATE, originals[1], "stable").await?;
 
     let tag_moved_at = || {
         sqlx::query_scalar::<_, String>(sql!(
@@ -1122,13 +1134,12 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
     };
     let moved_at = tag_moved_at().await?;
     let first = register(service, Some(&bound(2)), &["stable"]).await;
-    let bare_locations = || {
-        sqlx::query_scalar::<_, i64>(sql!(
-            "SELECT count(*) FROM template_release_storage_locations
-             WHERE template_release_id = $1"
-        ))
-        .bind(originals[0])
-        .fetch_one(pool)
+    let bare_locations = || async {
+        TestResult::Ok(
+            pplx_space_template_release_store::storage_locations(pool, originals[0])
+                .await?
+                .len(),
+        )
     };
     let tag_unmoved = || async {
         assert_eq!(
@@ -1215,35 +1226,11 @@ async fn a_tag_moves_to_the_preferred_original_from_the_other_spelling(
         (bare, preferred, "s3://bucket/bare?region=us-east-1"),
         (HASH, other, "s3://bucket/prefixed?region=us-east-1"),
     ] {
-        let metadata = binding
-            .map(|n| serde_json::to_value(bound(n)))
-            .transpose()?;
-        let id: Uuid = sqlx::query_scalar(sql!(
-            "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-             VALUES ('code-runtime', 'fc', $1, $2)
-             RETURNING id"
-        ))
-        .bind(hash)
-        .bind(metadata)
-        .fetch_one(pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-             VALUES ($1, $2)"
-        ))
-        .bind(id)
-        .bind(storage)
-        .execute(pool)
-        .await?;
+        let id = seed_release(pool, hash, binding.map(bound).as_ref()).await?;
+        seed_location(pool, id, None, storage).await?;
         originals.push(id);
     }
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'code-runtime', 'stable')"
-    ))
-    .bind(originals[1])
-    .execute(pool)
-    .await?;
+    seed_tag(pool, TEMPLATE, originals[1], "stable").await?;
 
     let execution = preferred.filter(|_| with_metadata).map(bound);
     let release = register(service, execution.as_ref(), &["stable"])
@@ -1277,29 +1264,9 @@ async fn an_evidence_less_preferred_original_is_filled_before_the_other_spelling
     }
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
-    let preferred: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash)
-         VALUES ('code-runtime', 'fc', $1)
-         RETURNING id"
-    ))
-    .bind(bare)
-    .fetch_one(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-         VALUES ($1, 's3://bucket/bare?region=us-east-1')"
-    ))
-    .bind(preferred)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('code-runtime', 'fc', $1, $2)"
-    ))
-    .bind(HASH)
-    .bind(serde_json::to_value(unbound())?)
-    .execute(pool)
-    .await?;
+    let preferred = seed_release(pool, bare, None).await?;
+    seed_location(pool, preferred, None, "s3://bucket/bare?region=us-east-1").await?;
+    seed_release(pool, HASH, Some(&unbound())).await?;
 
     let registered = register(service, Some(&unbound()), &["latest"])
         .await?
@@ -1336,48 +1303,16 @@ async fn the_old_index_keeps_filling_an_evidence_less_preferred_original(
     }
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
-    let preferred: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash)
-         VALUES ('code-runtime', 'fc', $1)
-         RETURNING id"
-    ))
-    .bind(bare)
-    .fetch_one(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-         VALUES ($1, 's3://bucket/bare?region=us-east-1')"
-    ))
-    .bind(preferred)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'code-runtime', 'stable')"
-    ))
-    .bind(preferred)
-    .execute(pool)
-    .await?;
-    let other: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('code-runtime', 'fc', $1, $2)
-         RETURNING id"
-    ))
-    .bind(HASH)
-    .bind(serde_json::to_value(bound(2))?)
-    .fetch_one(pool)
-    .await?;
+    let preferred = seed_release(pool, bare, None).await?;
+    seed_location(pool, preferred, None, "s3://bucket/bare?region=us-east-1").await?;
+    seed_tag(pool, TEMPLATE, preferred, "stable").await?;
+    let other = seed_release(pool, HASH, Some(&bound(2))).await?;
 
     let registered = register(service, Some(&bound(2)), &["stable"])
         .await?
         .release
         .expect("release");
-    let preferred_metadata: Option<serde_json::Value> = sqlx::query_scalar(sql!(
-        "SELECT execution_metadata FROM template_releases WHERE id = $1"
-    ))
-    .bind(preferred)
-    .fetch_one(pool)
-    .await?;
+    let preferred_metadata = execution_metadata(pool, preferred).await?;
     match dropped {
         None => {
             assert_eq!(registered.id, preferred.to_string(), "filled, as before");
@@ -1426,35 +1361,16 @@ async fn a_retry_finds_its_twin_under_the_other_spelling(
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
     let mut originals = Vec::new();
     for (hash, metadata) in [(bare, bare_original.as_ref()), (HASH, Some(&bound(1)))] {
-        originals.push(
-            sqlx::query_scalar::<_, Uuid>(sql!(
-                "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-                 VALUES ('code-runtime', 'fc', $1, $2)
-                 RETURNING id"
-            ))
-            .bind(hash)
-            .bind(metadata.map(serde_json::to_value).transpose()?)
-            .fetch_one(pool)
-            .await?,
-        );
+        originals.push(seed_release(pool, hash, metadata).await?);
     }
-    let add_location = |id: Uuid, storage: &'static str| {
-        sqlx::query(sql!(
-            "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-             VALUES ($1, $2)"
-        ))
-        .bind(id)
-        .bind(storage)
-        .execute(pool)
-    };
-    add_location(originals[1], "s3://bucket/prefixed?region=us-east-1").await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'code-runtime', 'stable')"
-    ))
-    .bind(originals[1])
-    .execute(pool)
+    seed_location(
+        pool,
+        originals[1],
+        None,
+        "s3://bucket/prefixed?region=us-east-1",
+    )
     .await?;
+    seed_tag(pool, TEMPLATE, originals[1], "stable").await?;
 
     let first = register(service, Some(&twin), &["stable"])
         .await?
@@ -1464,19 +1380,20 @@ async fn a_retry_finds_its_twin_under_the_other_spelling(
         first.hash, HASH,
         "the twin lives under the preferred spelling"
     );
-    add_location(originals[0], "s3://bucket/bare?region=us-east-1").await?;
+    seed_location(
+        pool,
+        originals[0],
+        None,
+        "s3://bucket/bare?region=us-east-1",
+    )
+    .await?;
     let retry = register(service, Some(&twin), &["stable"])
         .await?
         .release
         .expect("release");
 
     assert_eq!(retry.id, first.id);
-    let bare_metadata: Option<serde_json::Value> = sqlx::query_scalar(sql!(
-        "SELECT execution_metadata FROM template_releases WHERE id = $1"
-    ))
-    .bind(originals[0])
-    .fetch_one(pool)
-    .await?;
+    let bare_metadata = execution_metadata(pool, originals[0]).await?;
     assert_eq!(
         bare_metadata,
         bare_original.map(serde_json::to_value).transpose()?,
@@ -1651,16 +1568,16 @@ async fn a_twin_registration_never_returns_a_tag_deleted_under_it() -> TestResul
     let service = &fixture.service;
     drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
-    register(service, Some(&bound(1)), &["stable"]).await?;
+    let original: Uuid = register(service, Some(&bound(1)), &["stable"])
+        .await?
+        .release
+        .expect("release")
+        .id
+        .parse()?;
 
     let twin = bound(2);
     let mut delete = pool.begin().await?;
-    sqlx::query(sql!(
-        "DELETE FROM template_release_tags
-         WHERE template_name = 'code-runtime' AND tag = 'stable'"
-    ))
-    .execute(&mut *delete)
-    .await?;
+    release_tags::delete(&mut *delete, original, &TemplateTag::parse("stable")?).await?;
     let (registration, committed) =
         tokio::join!(register(service, Some(&twin), &["stable"]), async {
             wait_until_a_session_waits_on_a_lock(pool).await?;
@@ -1724,23 +1641,8 @@ async fn a_selected_lookup_carries_only_its_bindings_locations(
         (bare, bare_metadata, BARE),
         (HASH, Some(prefixed_metadata), PREFIXED),
     ] {
-        let id: Uuid = sqlx::query_scalar(sql!(
-            "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-             VALUES ('code-runtime', 'fc', $1, $2)
-             RETURNING id"
-        ))
-        .bind(hash)
-        .bind(metadata.map(serde_json::to_value).transpose()?)
-        .fetch_one(pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-             VALUES ($1, $2)"
-        ))
-        .bind(id)
-        .bind(storage)
-        .execute(pool)
-        .await?;
+        let id = seed_release(pool, hash, metadata.as_ref()).await?;
+        seed_location(pool, id, None, storage).await?;
     }
 
     let found = by_hash(service, Some(selected)).await?;
@@ -1781,24 +1683,9 @@ async fn a_selected_listing_counts_each_digest_once() -> TestResult {
         (bare, None),
         (HASH, Some("s3://bucket/prefixed?region=us-east-1")),
     ] {
-        let id: Uuid = sqlx::query_scalar(sql!(
-            "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-             VALUES ('code-runtime', 'fc', $1, $2)
-             RETURNING id"
-        ))
-        .bind(hash)
-        .bind(serde_json::to_value(bound(2))?)
-        .fetch_one(pool)
-        .await?;
+        let id = seed_release(pool, hash, Some(&bound(2))).await?;
         if let Some(storage) = storage {
-            sqlx::query(sql!(
-                "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-                 VALUES ($1, $2)"
-            ))
-            .bind(id)
-            .bind(storage)
-            .execute(pool)
-            .await?;
+            seed_location(pool, id, None, storage).await?;
         }
         ids.push(id.to_string());
     }
@@ -1872,14 +1759,7 @@ async fn a_selected_listing_orders_a_digest_by_its_first_spelling() -> TestResul
         .fetch_one(pool)
         .await?;
         if let Some(storage) = storage {
-            sqlx::query(sql!(
-                "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-                 VALUES ($1, $2)"
-            ))
-            .bind(id)
-            .bind(storage)
-            .execute(pool)
-            .await?;
+            seed_location(pool, id, None, storage).await?;
         }
         ids.push(id.to_string());
     }
@@ -1920,35 +1800,12 @@ async fn an_unselected_lookup_merges_locations_only_within_a_partition() -> Test
         let pool = &fixture.db.pool;
         let service = &fixture.service;
         register_template(service, TEMPLATE).await?;
-        let bare_metadata = bare_bound
-            .then(|| serde_json::to_value(bound(2)))
-            .transpose()?;
+        let bare_metadata = bare_bound.then(|| bound(2));
         for (hash, metadata, storage) in [(bare, bare_metadata, BARE), (HASH, None, PREFIXED)] {
-            let id: Uuid = sqlx::query_scalar(sql!(
-                "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-                 VALUES ('code-runtime', 'fc', $1, $2)
-                 RETURNING id"
-            ))
-            .bind(hash)
-            .bind(metadata)
-            .fetch_one(pool)
-            .await?;
-            sqlx::query(sql!(
-                "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-                 VALUES ($1, $2)"
-            ))
-            .bind(id)
-            .bind(storage)
-            .execute(pool)
-            .await?;
+            let id = seed_release(pool, hash, metadata.as_ref()).await?;
+            seed_location(pool, id, None, storage).await?;
             if hash == bare {
-                sqlx::query(sql!(
-                    "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-                     VALUES ($1, 'code-runtime', 'latest')"
-                ))
-                .bind(id)
-                .execute(pool)
-                .await?;
+                seed_tag(pool, TEMPLATE, id, "latest").await?;
             }
         }
 
@@ -2052,11 +1909,7 @@ async fn a_twin_takes_its_original_s_owner() -> TestResult {
         .register_template_release(publisher_request(request(None, &bound(1))))
         .await?;
     let owner = Uuid::parse_str("00000000-0000-0000-0000-000000000002")?;
-    sqlx::query(sql!("UPDATE templates SET org_id = $2 WHERE name = $1"))
-        .bind(&name)
-        .bind(owner)
-        .execute(pool)
-        .await?;
+    set_template_owner(pool, &name, owner).await?;
 
     let error = service
         .register_template_release(publisher_request(request(Some(owner), &bound(2))))
@@ -2100,31 +1953,10 @@ async fn a_selected_tag_lookup_reaches_a_twin_under_the_other_spelling() -> Test
     .bind(serde_json::to_value(bound(1))?)
     .fetch_one(pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'code-runtime', 'latest')"
-    ))
-    .bind(tagged)
-    .execute(pool)
-    .await?;
+    seed_tag(pool, TEMPLATE, tagged, "latest").await?;
     // The `sha256:` release owns the storage location, so it's the original.
-    let original: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('code-runtime', 'fc', $1, $2)
-         RETURNING id"
-    ))
-    .bind(HASH)
-    .bind(serde_json::to_value(bound(1))?)
-    .fetch_one(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-         VALUES ($1, $2)"
-    ))
-    .bind(original)
-    .bind(STORAGE)
-    .execute(pool)
-    .await?;
+    let original = seed_release(pool, HASH, Some(&bound(1))).await?;
+    seed_location(pool, original, None, STORAGE).await?;
 
     let twin = register(service, Some(&bound(2)), &["latest"])
         .await?
@@ -2192,13 +2024,7 @@ async fn a_selected_tag_lookup_prefers_the_tagged_release() -> TestResult {
         .await?;
         ids.push(id);
     }
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'code-runtime', 'latest')"
-    ))
-    .bind(ids[1])
-    .execute(pool)
-    .await?;
+    seed_tag(pool, TEMPLATE, ids[1], "latest").await?;
 
     for scope in SCOPES {
         for environment in [None, Some(environment(1))] {
@@ -2255,14 +2081,7 @@ async fn an_unselected_lookup_never_answers_with_a_twin() -> TestResult {
             .await?,
         );
     }
-    sqlx::query(sql!(
-        "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-         VALUES ($1, $2)"
-    ))
-    .bind(ids[1])
-    .bind(STORAGE)
-    .execute(pool)
-    .await?;
+    seed_location(pool, ids[1], None, STORAGE).await?;
 
     for scope in SCOPES {
         let found = by_hash_as(service, scope, None).await?;
@@ -2300,12 +2119,20 @@ async fn a_private_twin_resolves_only_on_its_placed_node() -> TestResult {
     let owner = Uuid::parse_str("00000000-0000-0000-0000-000000000003")?;
     drop_index(pool, OLD_INDEX).await?;
     register_template_with_org(service, PRIVATE, Some(OrgId::from_uuid(owner))).await?;
-    sqlx::query(sql!(
-        "UPDATE templates SET visibility = 'org_specific' WHERE name = $1"
-    ))
-    .bind(PRIVATE)
-    .execute(pool)
+    pplx_space_template_store::templates::update_visibility(
+        pool,
+        PRIVATE,
+        pplx_space_template_model::TemplateVisibility::OrgSpecific,
+        None,
+    )
     .await?;
+    (pplx_space_template_store::templates::access(pool, PRIVATE)
+        .await?
+        .ok_or("no such template")?
+        .visibility
+        == pplx_space_template_model::TemplateVisibility::OrgSpecific.as_str())
+    .then_some(())
+    .ok_or("the template is not org-specific")?;
     let mut ids = Vec::new();
     for (seed, age) in [(1, "2 hours"), (2, "1 hour")] {
         let id = sqlx::query_scalar::<_, Uuid>(sql!(
@@ -2319,25 +2146,10 @@ async fn a_private_twin_resolves_only_on_its_placed_node() -> TestResult {
         .bind(age)
         .fetch_one(pool)
         .await?;
-        sqlx::query(sql!(
-            "INSERT INTO template_release_storage_locations
-                 (template_release_id, storage_connection_string, org_id)
-             VALUES ($1, $2, $3)"
-        ))
-        .bind(id)
-        .bind(STORAGE)
-        .bind(owner)
-        .execute(pool)
-        .await?;
+        seed_location(pool, id, Some(OrgId::from_uuid(owner)), STORAGE).await?;
         ids.push(id);
     }
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'private-base', 'latest')"
-    ))
-    .bind(ids[0])
-    .execute(pool)
-    .await?;
+    seed_tag(pool, PRIVATE, ids[0], "latest").await?;
     let placed_ip = std::net::Ipv4Addr::new(10, 0, 0, 30);
     let other_ip = std::net::Ipv4Addr::new(10, 0, 0, 31);
     let placed = insert_k8s_node(pool, placed_ip, "worker").await?;

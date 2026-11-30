@@ -7,6 +7,7 @@ use pplx_space_node_api_client::cluster::backup_execution_superseded_generation;
 use pplx_space_sandbox_model::{
     AbandonedRestoreRetirement, ExecutionGeneration, SandboxQuarantineReasonCode,
 };
+use pplx_space_sandbox_store::k8s_executions::{claim, retire};
 
 fn teardown_backup_request(
     sandbox_id: SandboxId,
@@ -97,6 +98,25 @@ async fn insert_execution(
     Ok(())
 }
 
+/// Claim `generation` as the sandbox's active `creating` execution, as the
+/// substrate's execution claim inserts it.
+async fn claim_execution(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+) -> TestResult {
+    claim::insert_creating_claim(
+        executor,
+        sandbox_id,
+        generation,
+        &format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple()),
+        "space",
+    )
+    .await?
+    .ok_or("the execution claim conflicted")?;
+    Ok(())
+}
+
 /// The suspended row a rolled-back restore leaves: the VM's source node is
 /// still `target_node_id`, so the node check alone admits it.
 async fn suspend_on_source_node(pool: &sqlx::PgPool, sandbox_id: SandboxId) -> TestResult {
@@ -112,19 +132,14 @@ async fn suspend_on_source_node(pool: &sqlx::PgPool, sandbox_id: SandboxId) -> T
 }
 
 async fn retire_execution(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
     sandbox_id: SandboxId,
     generation: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'replaced'
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .execute(executor)
-    .await?;
+    retire::finish_generation(executor, sandbox_id, generation, "replaced")
+        .await?
+        .then_some(())
+        .ok_or("no active execution at that generation")?;
     Ok(())
 }
 
@@ -240,7 +255,7 @@ async fn teardown_backup_racing_a_retire_sees_the_retired_execution() -> TestRes
     };
     let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 4, "creating", true).await?;
+    claim_execution(pool, sandbox_id, 4).await?;
 
     let mut retire = pool.begin().await?;
     retire_execution(&mut *retire, sandbox_id, 4).await?;
@@ -294,25 +309,21 @@ async fn teardown_backup_racing_a_newer_execution_sees_it() -> TestResult {
     };
     let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 4, "creating", true).await?;
+    claim_execution(pool, sandbox_id, 4).await?;
 
     // The substrate's claim of a newer execution: lock the sandbox row, retire
     // the current execution for a reason the own-row check doesn't refuse, and
     // insert its successor.
     let mut claim = pool.begin().await?;
-    sqlx::query(sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"))
-        .bind(sandbox_id)
-        .execute(&mut *claim)
-        .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'suspended'
-          WHERE sandbox_id = $1 AND generation = 4"
-    ))
-    .bind(sandbox_id)
-    .execute(&mut *claim)
-    .await?;
-    insert_execution(&mut *claim, sandbox_id, 5, "creating", true).await?;
+    pplx_space_sandbox_store::row_locks::lock_exists(&mut *claim, sandbox_id)
+        .await?
+        .then_some(())
+        .ok_or("no sandbox row to lock")?;
+    retire::finish_generation(&mut *claim, sandbox_id, 4, "suspended")
+        .await?
+        .then_some(())
+        .ok_or("no active execution at generation 4")?;
+    claim_execution(&mut *claim, sandbox_id, 5).await?;
 
     let backup_attempt_id = SnapshotId::new();
     let begin = begin_teardown_backup(
@@ -376,10 +387,9 @@ async fn retry_of_an_admitted_capture_registers_after_its_execution_is_supersede
         4,
     )
     .await?;
-    sqlx::query(sql!("UPDATE snapshots SET state = 'failed' WHERE id = $1"))
-        .bind(admitted)
-        .execute(pool)
-        .await?;
+    snapshot_store::upload::finalize_attempt(pool, admitted, SnapshotState::Failed, None, None)
+        .await?
+        .ok_or("the admitted attempt is not open")?;
     // Started recovery's handoff: the current execution is replaced and its
     // successor claimed.
     retire_execution(pool, sandbox_id, 4).await?;
@@ -659,7 +669,15 @@ async fn verdict_only_registration_persists_nothing() -> TestResult {
         "an admitted probe leaves no newer row"
     );
 
-    retire_execution(pool, sandbox_id, 1).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET active = FALSE, state = 'replaced'
+          WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(sandbox_id)
+    .bind(1_i64)
+    .execute(pool)
+    .await?;
     insert_execution(pool, sandbox_id, 2, "running", true).await?;
     let refused = SnapshotId::new();
     let error = fixture
@@ -800,7 +818,7 @@ async fn apply_rollback_of_a_restore_with_a_durable_source(
     .bind(sandbox_id)
     .execute(pool)
     .await?;
-    insert_execution(pool, sandbox_id, 3, "creating", true).await?;
+    claim_execution(pool, sandbox_id, 3).await?;
     let activation_attempt_id = Uuid::now_v7();
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
@@ -834,15 +852,16 @@ async fn apply_rollback_of_a_restore_with_a_durable_source(
         publish_sandbox_states_with_retirement(&mut tx, node_id, &[rollback], retirement).await?;
     tx.commit().await?;
     assert_eq!(outcome.post_commit_events.len(), 1, "the rollback applies");
-    let (lifecycle, state): (String, String) = sqlx::query_as(sql!(
-        "SELECT s.lifecycle, e.state
-           FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.generation = 3
-          WHERE s.id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let lifecycle = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?
+        .lifecycle;
+    let state = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 3)
+        .ok_or("no generation-3 execution")?
+        .state;
     assert_eq!(lifecycle, "suspended");
     Ok((sandbox_id, source_ip, state))
 }
@@ -946,10 +965,10 @@ async fn captures_order_by_the_generation_that_took_them() -> TestResult {
     insert_execution(pool, sandbox_id, 4, "running", true).await?;
     let (older, newer) = (LocalArtifactId::new(), LocalArtifactId::new());
     let ready = |attempt: SnapshotId| async move {
-        sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-            .bind(attempt)
-            .execute(pool)
-            .await
+        snapshot_store::upload::finalize_attempt(pool, attempt, SnapshotState::Ready, None, None)
+            .await?
+            .ok_or("the attempt is not open")?;
+        TestResult::Ok(())
     };
 
     let first = SnapshotId::new();
@@ -966,11 +985,11 @@ async fn captures_order_by_the_generation_that_took_them() -> TestResult {
     ready(again).await?;
 
     for (attempt, generation) in [(first, 4), (later, 5), (again, 4)] {
-        let recorded: Option<i64> =
-            sqlx::query_scalar(sql!("SELECT generation FROM snapshots WHERE id = $1"))
-                .bind(attempt)
-                .fetch_one(pool)
-                .await?;
+        let recorded = snapshot_store::get(pool, attempt)
+            .await?
+            .ok_or("no snapshot row")?
+            .generation()
+            .map(ExecutionGeneration::get);
         assert_eq!(recorded, Some(generation));
     }
     let full = pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32;
@@ -1044,11 +1063,16 @@ async fn an_unvouched_generation_fences_but_orders_nothing() -> TestResult {
                     source_ip,
                 ))
                 .await?;
-            sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-                .bind(attempt)
-                .execute(pool)
-                .await
-                .map_err(|error| tonic::Status::internal(error.to_string()))?;
+            snapshot_store::upload::finalize_attempt(
+                pool,
+                attempt,
+                SnapshotState::Ready,
+                None,
+                None,
+            )
+            .await
+            .map_err(|error| tonic::Status::internal(error.to_string()))?
+            .ok_or_else(|| tonic::Status::internal("the attempt is not open"))?;
             Ok::<_, tonic::Status>(attempt)
         }
     };
@@ -1058,11 +1082,11 @@ async fn an_unvouched_generation_fences_but_orders_nothing() -> TestResult {
     let unvouched = register(newer, 5, false).await?;
 
     for (attempt, recorded) in [(vouched, Some(4)), (unvouched, None)] {
-        let generation: Option<i64> =
-            sqlx::query_scalar(sql!("SELECT generation FROM snapshots WHERE id = $1"))
-                .bind(attempt)
-                .fetch_one(pool)
-                .await?;
+        let generation = snapshot_store::get(pool, attempt)
+            .await?
+            .ok_or("no snapshot row")?
+            .generation()
+            .map(ExecutionGeneration::get);
         assert_eq!(generation, recorded);
     }
     let full = pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32;

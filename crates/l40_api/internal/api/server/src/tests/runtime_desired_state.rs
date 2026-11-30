@@ -500,12 +500,14 @@ async fn a_canary_matches_by_kubernetes_node_name_or_node_id() -> TestResult {
         return Ok(());
     };
     let node_id = insert_worker(&fixture.db.pool).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, 'canary-worker-a', 'canary-worker-a-uid')"
-    ))
-    .bind(node_id)
-    .execute(&fixture.db.pool)
+    super::substrate_scope::name_k8s_node(
+        &fixture.db.pool,
+        node_id,
+        pplx_space_node_model::NodeRole::Worker,
+        "canary-worker-a",
+        "canary-worker-a-uid",
+        None,
+    )
     .await?;
     write_catalog(&fixture.db.pool).await?;
     fixture.service.runtime_provisioning_cohort = cohort(&["canary-worker-a"], 0);
@@ -611,19 +613,41 @@ async fn report_known(
     known: &[EnvironmentReference],
 ) -> TestResult {
     let known: Vec<String> = known.iter().map(ToString::to_string).collect();
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, updated_at, stale_after, reachable, services,
-             execution_inventory_status, execution_inventory_received_at,
-             usable_environment_refs, known_environment_refs, environment_refs_received_at
-         )
-         VALUES ($1, now(), now(), now() + interval '150 seconds', TRUE, '[]',
-                 'complete', now(), '{}', $2, now())"
-    ))
-    .bind(node_id)
-    .bind(known)
-    .execute(pool)
+    pplx_space_node_status_store::upsert_from_publish(
+        pool,
+        &pplx_space_node_status_store::NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(150.0),
+            scheduling_status: None,
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at:
+                pplx_space_node_status_store::LocalBackupReportedAt::Preserve,
+            execution_inventory_status: Some("complete"),
+            execution_policy: None,
+            default_window_secs: 150.0,
+            environment_refs: pplx_space_node_status_store::EnvironmentRefsWrite::Record {
+                usable: &[],
+                known: &known,
+            },
+        },
+    )
     .await?;
+    pplx_space_node_registration_store::direct::admin_node::<serde_json::Value, serde_json::Value>(
+        pool, node_id,
+    )
+    .await?
+    .ok_or("no nodes row")?
+    .status_observed_at
+    .ok_or("the publication wrote no snapshot")?;
     Ok(())
 }
 

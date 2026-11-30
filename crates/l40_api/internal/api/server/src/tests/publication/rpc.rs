@@ -1,5 +1,6 @@
 use super::*;
 use crate::proto::{cluster_api_client::ClusterApiClient, cluster_api_server::ClusterApiServer};
+use crate::tests::substrate_scope::name_k8s_node;
 use pplx_space_rpc_auth as auth;
 use pplx_space_rpc_auth::{
     build::BuildAuthLayer,
@@ -67,12 +68,11 @@ fn release(name: &str, org: Option<Uuid>) -> RegisterTemplateReleaseRequest {
 /// What the API records before it dispatches a system template build.
 async fn grant_system_publication(pool: &sqlx::PgPool, template: &str) -> TestResult<Uuid> {
     let grant = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_system_publication_grants (id, template_name) VALUES ($1, $2)"
-    ))
-    .bind(grant)
-    .bind(template)
-    .execute(pool)
+    pplx_space_template_store::publication_grants::insert_system(
+        pool,
+        pplx_space_accounts::SystemPublicationGrantId::from_uuid(grant),
+        &pplx_space_template_model::TemplateName::parse(template)?,
+    )
     .await?;
     Ok(grant)
 }
@@ -436,11 +436,10 @@ async fn run() -> TestResult {
             .code(),
         Code::PermissionDenied
     );
-    sqlx::query(sql!(
-        "DELETE FROM template_system_publication_grants WHERE id = $1"
-    ))
-    .bind(grant_a)
-    .execute(&db.pool)
+    pplx_space_template_store::publication_grants::delete_system(
+        &db.pool,
+        pplx_space_accounts::SystemPublicationGrantId::from_uuid(grant_a),
+    )
     .await?;
     assert_eq!(
         system_publication_grants(&db.pool, "code-runtime").await?,
@@ -511,11 +510,13 @@ async fn run() -> TestResult {
         .await?;
     // Registration derives launch scope from the owner: a tenant build must
     // not be usable by other orgs, while a system publication stays generic.
-    let visibilities: Vec<(String, String)> = sqlx::query_as(
-        "SELECT name, visibility FROM templates WHERE name IN ('seed', 'tenant-output') ORDER BY name",
-    )
-    .fetch_all(&db.pool)
-    .await?;
+    let mut visibilities = Vec::new();
+    for name in ["seed", "tenant-output"] {
+        let access = pplx_space_template_store::templates::access(&db.pool, name)
+            .await?
+            .ok_or("no such template")?;
+        visibilities.push((name.to_string(), access.visibility));
+    }
     assert_eq!(
         visibilities,
         vec![
@@ -586,14 +587,10 @@ async fn run() -> TestResult {
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(release_owner, None);
-    let managing_org: Uuid =
-        sqlx::query_scalar(sql!("SELECT managing_org_id FROM clusters WHERE singleton"))
-            .fetch_one(&db.pool)
-            .await?;
-    sqlx::query(sql!("UPDATE templates SET org_id=$1 WHERE name='seed'"))
-        .bind(managing_org)
-        .execute(&db.pool)
-        .await?;
+    let managing_org = pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool)
+        .await?
+        .as_uuid();
+    crate::tests::release_twins::set_template_owner(&db.pool, "seed", managing_org).await?;
     // Managing-org membership is not operator authority; authenticated operator
     // re-registration preserves this legacy association rather than adopting it.
     assert_eq!(
@@ -615,10 +612,7 @@ async fn run() -> TestResult {
         .await?;
     // Registering the template leaves the grant for the build's release.
     assert_eq!(system_publication_grants(&db.pool, "seed").await?, 1);
-    sqlx::query(sql!("UPDATE templates SET org_id=$1 WHERE name='seed'"))
-        .bind(foreign)
-        .execute(&db.pool)
-        .await?;
+    crate::tests::release_twins::set_template_owner(&db.pool, "seed", foreign).await?;
     assert_eq!(
         client
             .register_template(request(
@@ -742,12 +736,12 @@ fn tenant_publication_requires_a_registered_builder() -> TestResult {
             publish_as_build_manager(client, "undispatched", tenant, 'a', None).await,
             denied
         );
-        let created: i64 = sqlx::query_scalar(sql!(
-            "SELECT count(*) FROM templates WHERE name = 'undispatched'"
-        ))
-        .fetch_one(&pool)
+        let created = pplx_space_template_store::templates::owner(
+            &pool,
+            &pplx_space_template_model::TemplateName::parse("undispatched")?,
+        )
         .await?;
-        assert_eq!(created, 0);
+        assert_eq!(created, None);
 
         // The organization's existing template keeps its `latest` release.
         let service = ClusterApiService::new(pool.clone());
@@ -847,33 +841,51 @@ fn tenant_publication_rejects_invalid_grants(
         let grant = grant_tenant_publication(pool, name, owner, pinned, age).await?;
         match invalid {
             InvalidGrant::StaleNodeUid => {
-                sqlx::query(sql!(
-                    "UPDATE node_k8s SET k8s_node_uid = 'replacement-node-uid' WHERE node_id = $1"
-                ))
-                .bind(builder)
-                .execute(pool)
-                .await?;
-                // A matching transport address must not rescue stale reviewed identity.
-                sqlx::query(sql!(
-                    "UPDATE nodes SET address = '127.0.0.1'::INET WHERE id = $1"
-                ))
-                .bind(builder)
-                .execute(pool)
+                // Node sync re-registers the node under a new Node UID. A
+                // matching transport address must not rescue stale reviewed
+                // identity.
+                name_k8s_node(
+                    pool,
+                    NodeId::from_uuid(builder),
+                    pplx_space_node_model::NodeRole::Builder,
+                    "publication-builder",
+                    "replacement-node-uid",
+                    Some("127.0.0.1"),
+                )
                 .await?;
             }
             InvalidGrant::WrongNodeName => {
-                sqlx::query(sql!(
-                    "UPDATE node_k8s SET k8s_node_name = 'other-builder' WHERE node_id = $1"
-                ))
-                .bind(builder)
-                .execute(pool)
+                name_k8s_node(
+                    pool,
+                    NodeId::from_uuid(builder),
+                    pplx_space_node_model::NodeRole::Builder,
+                    "other-builder",
+                    "publication-node-uid",
+                    None,
+                )
                 .await?;
             }
             InvalidGrant::DeletedNode => {
-                sqlx::query(sql!("UPDATE nodes SET state = 'deleted' WHERE id = $1"))
-                    .bind(builder)
-                    .execute(pool)
-                    .await?;
+                let mut tx = pool.begin().await?;
+                let changed = pplx_space_node_registration_store::register_k8s_node(
+                    &mut *tx,
+                    pplx_space_node_registration_store::K8sNodeRegistration {
+                        node_id: NodeId::from_uuid(builder),
+                        name: "publication-builder",
+                        uid: "publication-node-uid",
+                        role: pplx_space_node_model::NodeRole::Builder,
+                        address: None,
+                        state: "deleted",
+                        manage_state: true,
+                        instance_id: None,
+                    },
+                    |_| {},
+                )
+                .await?;
+                tx.commit().await?;
+                changed
+                    .then_some(())
+                    .ok_or("the builder's state didn't change")?;
             }
             _ => {}
         }
@@ -890,10 +902,17 @@ fn tenant_publication_rejects_invalid_grants(
             InvalidGrant::Forged => Uuid::now_v7().to_string(),
             InvalidGrant::Malformed => "invalid".into(),
             InvalidGrant::DeletedBuilder => {
-                sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
-                    .bind(pinned)
-                    .execute(pool)
-                    .await?;
+                let pinned = NodeId::from_uuid(pinned.ok_or("the grant pins a builder")?);
+                let mut tx = pool.begin().await?;
+                let deleted = pplx_space_node_registration_store::guarded_delete::delete_unreferenced_stale_node(
+                    &mut *tx,
+                    pinned,
+                    pplx_space_node_model::SubstrateKind::Kubernetes,
+                    None,
+                )
+                .await?;
+                tx.commit().await?;
+                deleted.then_some(()).ok_or("the builder's row stayed")?;
                 assert!(!tenant_publication_grant_exists(pool, grant).await?);
                 grant.to_string()
             }
@@ -906,12 +925,12 @@ fn tenant_publication_rejects_invalid_grants(
 
         assert_eq!(responses, (code, code));
         assert_eq!(latest_hash(pool, "tenant-out").await?, None);
-        let created: i64 = sqlx::query_scalar(sql!(
-            "SELECT count(*) FROM templates WHERE name = 'tenant-out'"
-        ))
-        .fetch_one(pool)
+        let created = pplx_space_template_store::templates::owner(
+            pool,
+            &pplx_space_template_model::TemplateName::parse("tenant-out")?,
+        )
         .await?;
-        assert_eq!(created, 0);
+        assert_eq!(created, None);
         if let Some(control) = control {
             assert!(tenant_publication_grant_exists(pool, control).await?);
             assert_eq!(
@@ -987,12 +1006,13 @@ fn tenant_publication_consumes_the_grant_once(
             .await?;
 
         assert!(!tenant_publication_grant_exists(pool, grant).await?);
-        let owner: Option<Uuid> = sqlx::query_scalar(sql!(
-            "SELECT org_id FROM templates WHERE name = 'tenant-out'"
-        ))
-        .fetch_one(pool)
-        .await?;
-        assert_eq!(owner, Some(tenant));
+        let owner = pplx_space_template_store::templates::owner(
+            pool,
+            &pplx_space_template_model::TemplateName::parse("tenant-out")?,
+        )
+        .await?
+        .ok_or("no such template")?;
+        assert_eq!(owner, Some(OrgId::from_uuid(tenant)));
         assert_eq!(
             publish_as_build_manager(client, "tenant-out", tenant, 'b', Some(grant.to_string()))
                 .await,
@@ -1064,12 +1084,14 @@ fn reviewed_publisher(account: &str) -> TokenReviewStatus {
 async fn insert_publishing_builder(pool: &sqlx::PgPool) -> TestResult<Uuid> {
     // Pod traffic reaches this server from loopback; inventory records a different node IP.
     let id = insert_k8s_node(pool, std::net::Ipv4Addr::new(192, 0, 2, 40), "builder").await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, 'publication-builder', 'publication-node-uid')"
-    ))
-    .bind(id)
-    .execute(pool)
+    name_k8s_node(
+        pool,
+        NodeId::from_uuid(id),
+        pplx_space_node_model::NodeRole::Builder,
+        "publication-builder",
+        "publication-node-uid",
+        None,
+    )
     .await?;
     Ok(id)
 }
@@ -1166,19 +1188,21 @@ fn publisher_without_inventory_uid_waits_for_verified_inventory_uid() -> TestRes
                 .is_some()
         );
         assert!(tenant_publication_grant_exists(pool, grant).await?);
-        let exists: bool = sqlx::query_scalar(sql!(
-            "SELECT EXISTS (SELECT 1 FROM templates WHERE name = 'pending-uid-output')"
-        ))
-        .fetch_one(pool)
-        .await?;
+        let exists = pplx_space_template_store::templates::owner(
+            pool,
+            &pplx_space_template_model::TemplateName::parse("pending-uid-output")?,
+        )
+        .await?
+        .is_some();
         assert!(!exists);
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-            VALUES ($1, 'publication-builder', 'publication-node-uid')
-            ON CONFLICT (node_id) DO UPDATE SET k8s_node_uid = EXCLUDED.k8s_node_uid"
-        ))
-        .bind(builder)
-        .execute(pool)
+        name_k8s_node(
+            pool,
+            builder,
+            pplx_space_node_model::NodeRole::Builder,
+            "publication-builder",
+            "publication-node-uid",
+            None,
+        )
         .await?;
 
         fixture

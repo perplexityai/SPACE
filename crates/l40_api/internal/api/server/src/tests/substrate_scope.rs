@@ -4,22 +4,67 @@
 
 use super::*;
 use crate::template_releases_store::{TemplateReadScope, TemplateReleasesStore};
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+
+/// Register `node_id`'s existing Kubernetes `nodes` row as Kubernetes node
+/// `name` with UID `uid` through `register_k8s_node`, keeping the row's
+/// state, writing `role`, and moving its address to `address` when given.
+/// Fails when the row is missing or the registration changed nothing.
+pub(super) async fn name_k8s_node(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    role: pplx_space_node_model::NodeRole,
+    name: &str,
+    uid: &str,
+    address: Option<&str>,
+) -> TestResult {
+    pplx_space_node_registration_store::direct::admin_node::<serde_json::Value, serde_json::Value>(
+        pool, node_id,
+    )
+    .await?
+    .ok_or("no nodes row to register")?;
+    let mut tx = pool.begin().await?;
+    let changed = pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name,
+            uid,
+            role,
+            address,
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    tx.commit().await?;
+    changed
+        .then_some(())
+        .ok_or("the registration changed nothing")?;
+    Ok(())
+}
 
 async fn insert_node_with_both_registrations(
     pool: &sqlx::PgPool,
-    managed_by: &str,
+    managed_by: SubstrateKind,
     address: &str,
     k8s_node_name: &str,
 ) -> TestResult<NodeId> {
     let id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, $2::INET, 'worker', $3, 'ready')"
-    ))
-    .bind(id)
-    .bind(address)
-    .bind(managed_by)
-    .execute(pool)
+    register_node(
+        pool,
+        id,
+        &RegistryNodeWrite {
+            address: Some(address),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     insert_data_plane_direct_node_endpoint(pool, id, &format!("{k8s_node_name}:9802")).await?;
     sqlx::query(sql!(
@@ -39,12 +84,20 @@ async fn node_lookups_select_only_their_substrate() -> TestResult {
     };
     let pool = &fixture.db.pool;
     let address = "192.0.2.40";
-    let direct =
-        insert_node_with_both_registrations(pool, "space", address, "substrate-scope-direct")
-            .await?;
-    let kubernetes =
-        insert_node_with_both_registrations(pool, "k8s", address, "substrate-scope-kubernetes")
-            .await?;
+    let direct = insert_node_with_both_registrations(
+        pool,
+        SubstrateKind::Space,
+        address,
+        "substrate-scope-direct",
+    )
+    .await?;
+    let kubernetes = insert_node_with_both_registrations(
+        pool,
+        SubstrateKind::Kubernetes,
+        address,
+        "substrate-scope-kubernetes",
+    )
+    .await?;
     let listed = |rows: Vec<NodeRow>| -> Vec<String> {
         rows.into_iter()
             .map(|row| row.id)

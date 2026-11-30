@@ -98,24 +98,26 @@ async fn register(
     uid: &str,
 ) -> TestResult<NodeId> {
     let node = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, $2::INET, $3, 'k8s', $4)"
-    ))
-    .bind(node)
-    .bind(address)
-    .bind(role)
-    .bind(state)
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: node,
+            name,
+            uid,
+            role: pplx_space_node_model::NodeRole::parse(role)?,
+            address: Some(address),
+            state,
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-    ))
-    .bind(node)
-    .bind(name)
-    .bind(uid)
-    .execute(pool)
-    .await?;
+    tx.commit().await?;
+    registered
+        .then_some(())
+        .ok_or("the registration wrote nothing")?;
     Ok(node)
 }
 
@@ -330,10 +332,14 @@ async fn fetch_serves_only_node_ctl_on_its_own_enrolled_worker() -> TestResult {
     assert_eq!(fetch(client, Some(&node_ctl_a)).await?, Ok(a_work));
     assert_eq!(touched().await?, before);
     // A denied fetch didn't revive the deleted registration.
-    let state = sqlx::query_scalar::<_, String>(sql!("SELECT state FROM nodes WHERE id = $1"))
-        .bind(deleted)
-        .fetch_one(pool)
-        .await?;
+    let state = pplx_space_node_registration_store::direct::admin_node::<
+        serde_json::Value,
+        serde_json::Value,
+    >(pool, deleted)
+    .await?
+    .ok_or("no nodes row")?
+    .state
+    .ok_or("no state")?;
     assert_eq!(state, "deleted");
 
     // Same authorized caller; an unreadable revision is an RPC error, not no work.

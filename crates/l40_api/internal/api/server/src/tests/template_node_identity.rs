@@ -22,13 +22,14 @@ async fn pod_template_reads_follow_reviewed_node_identity() -> TestResult {
         ("transport-worker", "127.0.0.1", "peer-template"),
     ] {
         let node = insert_k8s_node(pool, address.parse()?, "worker").await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-        ))
-        .bind(node)
-        .bind(name)
-        .bind(&node_uid)
-        .execute(pool)
+        super::substrate_scope::name_k8s_node(
+            pool,
+            NodeId::from_uuid(node),
+            pplx_space_node_model::NodeRole::Worker,
+            name,
+            &node_uid,
+            None,
+        )
         .await?;
         sqlx::query(sql!(
             "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle,
