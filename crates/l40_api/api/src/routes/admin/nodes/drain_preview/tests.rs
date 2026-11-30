@@ -1410,7 +1410,7 @@ async fn a_reported_evacuation_without_its_durable_artifact_is_not_clean() -> Te
         .evacuated
         .push(DrainEvacuated {
             sandbox_id: id.to_string(),
-            artifact_id: uuid::Uuid::new_v4().to_string(),
+            artifact_id: uuid::Uuid::now_v7().to_string(),
             artifact_kind: ArtifactKind::Full as i32,
         });
     let Some(harness) = admin_router_harness_with(|state| {
