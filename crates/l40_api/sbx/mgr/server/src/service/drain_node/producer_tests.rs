@@ -27,12 +27,7 @@ use crate::service::*;
 fn sandbox_in(state: SandboxState) -> (crate::db::Connection, String) {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
-    crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, state);
-    conn.execute(
-        "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-        [&id],
-    )
-    .unwrap();
+    super::tests::insert_encrypted_sandbox(&conn, &id, state);
     (conn, id)
 }
 
@@ -258,21 +253,11 @@ async fn a_snapshot_in_flight_on_a_sealed_node_keeps_the_drain_pending() {
         {
             let db = service.db.lock().unwrap();
             db.execute(
-                "INSERT INTO local_artifacts (
-                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                     local_path, created_at, backup_completed_at, state
-                 ) VALUES (?1, ?2, 'full', 'suspend', '/tmp/a', '0', '1', 'ready')",
-                crate::db::fixture::params![pinned.to_string(), id],
+                "UPDATE sandboxes SET state = 'suspended' WHERE id = ?1",
+                crate::db::fixture::params![id],
             )
             .unwrap();
-            db.execute(
-                "UPDATE sandboxes SET state = 'suspended', current_local_artifact_id = ?2,
-                     current_local_artifact_kind = 'full',
-                     current_local_artifact_origin = 'suspend'
-                 WHERE id = ?1",
-                crate::db::fixture::params![id, pinned.to_string()],
-            )
-            .unwrap();
+            adopt_durable_suspend_artifact(&db, &id, pinned);
         }
         drop(wake);
         service.drain_actions.wait_idle().await;
@@ -305,24 +290,28 @@ async fn a_snapshot_in_flight_on_a_sealed_node_keeps_the_drain_pending() {
 /// Pin a durable full snapshot to suspended `sandbox_id`, so a drain finds
 /// it evacuated but for anything else it holds.
 fn pin_durable_snapshot(service: &SandboxManagerService, sandbox_id: &str) {
-    let pinned = pplx_space_snapshot_model::LocalArtifactId::new();
-    let db = service.db.lock().unwrap();
-    db.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             local_path, created_at, backup_completed_at, state
-         ) VALUES (?1, ?2, 'full', 'suspend', '/tmp/a', '0', '1', 'ready')",
-        crate::db::fixture::params![pinned.to_string(), sandbox_id],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE sandboxes SET current_local_artifact_id = ?2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = ?1",
-        crate::db::fixture::params![sandbox_id, pinned.to_string()],
-    )
-    .unwrap();
+    adopt_durable_suspend_artifact(
+        &service.db.lock().unwrap(),
+        sandbox_id,
+        pplx_space_snapshot_model::LocalArtifactId::new(),
+    );
+}
+
+/// Pin `artifact`, a full suspend checkpoint, to suspended `sandbox_id` and
+/// stamp its backup completed.
+fn adopt_durable_suspend_artifact(
+    db: &crate::db::Connection,
+    sandbox_id: &str,
+    artifact: pplx_space_snapshot_model::LocalArtifactId,
+) {
+    assert!(
+        crate::db::adopt_suspended_local_artifact_preserving_updated_at(
+            db, sandbox_id, artifact, "/tmp/a",
+        )
+        .unwrap(),
+        "suspended {sandbox_id} must take the pin"
+    );
+    crate::db::mark_local_artifact_backup_completed(db, &artifact.to_string()).unwrap();
 }
 
 /// The write gate's invariant, through a drain's pass: a producer admitted
@@ -575,11 +564,11 @@ fn root_owned_in(state: SandboxState) -> (crate::db::Connection, String) {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, state);
-    conn.execute(
-        "UPDATE sandboxes SET user = ?1 WHERE id = ?2",
-        crate::db::fixture::params![pplx_space_accounts::ROOT_SANDBOX_OWNER.as_str(), id],
-    )
-    .unwrap();
+    crate::db::update_user(&conn, &id, &pplx_space_accounts::ROOT_SANDBOX_OWNER).unwrap();
+    assert_eq!(
+        crate::db::read::sandbox(&conn, &id).unwrap().unwrap().user,
+        pplx_space_accounts::ROOT_SANDBOX_OWNER
+    );
     (conn, id)
 }
 
@@ -832,23 +821,7 @@ async fn an_idle_stop_holds_its_producer_token_until_its_write_commits() {
     );
     {
         let db = service.db.lock().unwrap();
-        db.execute(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = ?1,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = ?2",
-            crate::db::fixture::params![DURABLE_SNAPSHOT, id],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO local_artifacts (
-                 local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                 snapshot_name, local_path, created_at, backup_completed_at
-             ) VALUES (?1, ?2, 'full', 'suspend', NULL, '/tmp/a', '0', '1')",
-            crate::db::fixture::params![DURABLE_SNAPSHOT, id],
-        )
-        .unwrap();
+        adopt_durable_suspend_artifact(&db, &id, DURABLE_SNAPSHOT.parse().unwrap());
     }
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     *service

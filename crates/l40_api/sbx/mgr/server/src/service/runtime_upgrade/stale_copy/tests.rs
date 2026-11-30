@@ -273,17 +273,12 @@ impl Fixture {
     }
 
     fn local_artifact_exists(&self, id: &str) -> bool {
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM local_artifacts WHERE local_artifact_id = ?1",
-                crate::db::fixture::params![id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
-            == 1
+        crate::db::read::local_artifact(
+            &self.service.db.lock().unwrap(),
+            crate::db::read::LocalArtifactKey::Id(id.parse().unwrap()),
+        )
+        .unwrap()
+        .is_some()
     }
 
     /// The copy is exactly as seeded: suspended, pinning `pin`, and nothing
@@ -1088,17 +1083,13 @@ async fn a_backup_being_admitted_holds_off_the_eviction() {
     with_cluster_api(BACKS_ONLY_DECIDED, async || {
         let (f, cleanups) = stale_copy(false, Some(STALE));
         // The copy's bytes, which the admission checks before it persists.
-        let local_path: String = f
-            .service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT local_path FROM local_artifacts WHERE local_artifact_id = ?1",
-                crate::db::fixture::params![STALE],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let local_path: String = crate::db::read::local_artifact(
+            &f.service.db.lock().unwrap(),
+            crate::db::read::LocalArtifactKey::Id(artifact(STALE)),
+        )
+        .unwrap()
+        .unwrap()
+        .local_path;
         crate::service::suspend_snapshot_publication::write_full_suspend_artifact(
             std::path::Path::new(&local_path),
             &f.sandbox_id,
@@ -1328,18 +1319,15 @@ impl Fixture {
     /// Give the sandbox a named snapshot beside its copy, with no backup
     /// stamp: the eviction would delete it with the copy.
     fn add_unstamped_named_snapshot(&self) {
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO local_artifacts (
-                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                     snapshot_name, local_path, created_at
-                 ) VALUES (?1, ?2, 'disk', 'snapshot', 'd-named', '/space/cache/named', '0')",
-                crate::db::fixture::params![NAMED, self.sandbox_id],
-            )
-            .unwrap();
+        crate::db::publish_named_local_artifact(
+            &self.service.db.lock().unwrap(),
+            &self.sandbox_id,
+            artifact(NAMED),
+            pplx_space_snapshot_model::ArtifactKind::Disk,
+            &"d-named".parse().unwrap(),
+            "/space/cache/named",
+        )
+        .unwrap();
     }
 
     fn named_snapshot_stamped(&self) -> Option<bool> {

@@ -243,6 +243,21 @@ async fn publication_retirement_is_owned_by_the_sweep_in_any_lifecycle_state() {
     assert_eq!(std::fs::read(garbage.join("vmstate")).unwrap(), b"old");
 }
 
+/// Pin `artifact`, a full suspend checkpoint, to suspended `sandbox_id`; the
+/// adopt also records its catalog row at `/tmp/suspend`.
+fn adopt_suspend_pin(conn: &crate::db::Connection, sandbox_id: &str, artifact: LocalArtifactId) {
+    assert!(
+        crate::db::adopt_suspended_local_artifact_preserving_updated_at(
+            conn,
+            sandbox_id,
+            artifact,
+            "/tmp/suspend",
+        )
+        .unwrap(),
+        "suspended {sandbox_id} must take the pin"
+    );
+}
+
 /// A publication interrupted after moving the canonical snapshot aside may be
 /// rolled back by recovery without restoring the hold. Under the guards, with
 /// no canonical snapshot and a stable lifecycle state, the sweep gives the
@@ -259,15 +274,7 @@ async fn sweep_owns_the_hold_of_a_rolled_back_publication() {
     insert_test_sandbox(&conn, &pinned, SandboxState::Suspended);
     insert_test_sandbox(&conn, &unreadable, SandboxState::Suspended);
     let (old_id, new_id) = (LocalArtifactId::new(), LocalArtifactId::new());
-    conn.execute(
-        "UPDATE sandboxes
-         SET current_local_artifact_id = ?2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = ?1",
-        crate::db::fixture::params![pinned, old_id.to_string()],
-    )
-    .unwrap();
+    adopt_suspend_pin(&conn, &pinned, old_id);
 
     // Rolled back to a live VM: the held snapshot is superseded.
     let live_dir = cache.path().join(&live);
@@ -426,15 +433,7 @@ async fn sweep_leaves_holds_alone_while_a_publication_may_be_in_flight() {
     let sandbox_dir = cache.path().join(&id);
     let (old_id, new_id) = (LocalArtifactId::new(), LocalArtifactId::new());
     // The replacement committed durably: the suspended row pins it.
-    conn.execute(
-        "UPDATE sandboxes
-         SET current_local_artifact_id = ?2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = ?1",
-        crate::db::fixture::params![id, new_id.to_string()],
-    )
-    .unwrap();
+    adopt_suspend_pin(&conn, &id, new_id);
     suspend_snapshot_publication::write_full_suspend_artifact(
         &suspend_snapshot_publication::canonical_suspend_snapshot_dir(&sandbox_dir),
         &id,
@@ -491,15 +490,7 @@ async fn sweep_releases_holds_once_a_canonical_snapshot_exists() {
 
     // A -> B committed but B's release failed; then B -> C committed and
     // the suspended row pins C.
-    conn.execute(
-        "UPDATE sandboxes
-         SET current_local_artifact_id = ?2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = ?1",
-        crate::db::fixture::params![committed, c.to_string()],
-    )
-    .unwrap();
+    adopt_suspend_pin(&conn, &committed, c);
     let committed_dir = cache.path().join(&committed);
     suspend_snapshot_publication::write_full_suspend_artifact(
         &suspend_snapshot_publication::canonical_suspend_snapshot_dir(&committed_dir),

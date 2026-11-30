@@ -174,17 +174,12 @@ fn cross_node_restore_row_lifecycle_stays_restoring_until_rootfs_stage_succeeds(
 
     let row = crate::db::get_sandbox(&conn, sandbox_id).unwrap().unwrap();
     assert_eq!(row.state, SandboxStatus::from(SandboxState::Restoring));
-    let persisted_storage_uri = conn
-        .query_row(
-            "SELECT restore_storage_uri FROM sandboxes WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .unwrap();
-    assert_eq!(
-        persisted_storage_uri.as_deref(),
-        Some(restore_source.as_wire())
-    );
+    let persisted_storage_uri = row
+        .restore_operation
+        .as_ref()
+        .and_then(|operation| operation.remote_source())
+        .map(pplx_space_artifact_model::ExactStorageUri::as_wire);
+    assert_eq!(persisted_storage_uri, Some(restore_source.as_wire()));
     let operation = row
         .restore_operation
         .as_ref()
@@ -1747,16 +1742,7 @@ async fn a_validated_artifact_is_adopted_into_durable_cleanup() {
     // before: a quarantined sandbox with valid evidence actually recovers.
     {
         let db = service.db.lock().unwrap();
-        let state: String = db
-            .query_row(
-                &format!(
-                    "SELECT {} FROM sandboxes WHERE id = ?1",
-                    crate::db::fixture::STATUS_LABEL_SQL
-                ),
-                crate::db::fixture::params![sandbox_id.to_string()],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let state: String = status_label(&db, &sandbox_id.to_string()).unwrap();
         assert_eq!(
             state, "cleanup_required",
             "the recovered sandbox must be handed to durable cleanup"
@@ -2504,16 +2490,7 @@ async fn no_interleaving_in_any_named_window_lets_the_pass_write_under_a_moved_f
 
                 let case = format!("{fixture:?} + {window:?} + {adversary:?}");
                 let db = service.db.lock().expect("mutex poisoned");
-                let state: String = db
-                    .query_row(
-                        &format!(
-                            "SELECT {} FROM sandboxes WHERE id = ?1",
-                            crate::db::fixture::STATUS_LABEL_SQL
-                        ),
-                        crate::db::fixture::params![sandbox_id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
+                let state: String = status_label(&db, &sandbox_id.to_string()).unwrap();
                 let adopted = crate::db::cleanup_episode(&db, &sandbox_id.to_string())
                     .unwrap()
                     .is_some();
@@ -2628,6 +2605,25 @@ struct QuarantineRow {
     failure_reason: Option<String>,
 }
 
+/// The row's combined status label, `None` without a row: `cleanup_required`
+/// or `cleanup_failed` while a cleanup owns it, otherwise its lifecycle, and
+/// the stored columns spelled the same way when they name no status.
+pub(in crate::service) fn status_label(
+    conn: &crate::db::Connection,
+    sandbox_id: &str,
+) -> Option<String> {
+    let status = crate::db::read::sandbox_view(conn, sandbox_id)
+        .current_status()
+        .unwrap()?;
+    Some(match status {
+        Ok(status) => status.legacy_label().to_owned(),
+        Err(unknown) => match unknown.cleanup_state {
+            Some(cleanup) => format!("cleanup_{cleanup}"),
+            None => unknown.state,
+        },
+    })
+}
+
 fn quarantine_row(conn: &crate::db::Connection, sandbox_id: SandboxId) -> Option<QuarantineRow> {
     conn.query_row(
         "SELECT qs.claim_token, qs.claim_expires_at, qs.attempt_count, qs.next_action_after,
@@ -2717,16 +2713,7 @@ async fn the_interleaving_matrix_fixture_adopts_when_nobody_interferes() {
     let windows_seen = recorder.lock().unwrap().clone();
 
     let db = service.db.lock().expect("mutex poisoned");
-    let state: String = db
-        .query_row(
-            &format!(
-                "SELECT {} FROM sandboxes WHERE id = ?1",
-                crate::db::fixture::STATUS_LABEL_SQL
-            ),
-            crate::db::fixture::params![sandbox_id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let state: String = status_label(&db, &sandbox_id.to_string()).unwrap();
     assert_eq!(
         state, "cleanup_required",
         "the matrix fixture must reach adoption when no adversary interferes, or every \
@@ -3157,16 +3144,7 @@ async fn two_actors_in_two_windows_still_leave_every_fenced_write_missing() {
                 latest.lock().unwrap().clone(),
                 "{case}: a fenced write landed after the episode moved"
             );
-            let state: String = db
-                .query_row(
-                    &format!(
-                        "SELECT {} FROM sandboxes WHERE id = ?1",
-                        crate::db::fixture::STATUS_LABEL_SQL
-                    ),
-                    crate::db::fixture::params![sandbox_id.to_string()],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let state: String = status_label(&db, &sandbox_id.to_string()).unwrap();
             assert_ne!(
                 state, "cleanup_required",
                 "{case}: the sandbox must not be adopted once the episode moved"

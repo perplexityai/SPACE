@@ -215,18 +215,17 @@ impl Fixture {
     /// backup stamp.
     fn add_stamped_named_snapshot(&self) {
         let path = self.add_snapshot_dir("d-named");
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO local_artifacts (
-                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                     snapshot_name, local_path, created_at, backup_completed_at
-                 ) VALUES (?1, ?2, 'disk', 'snapshot', 'd-named', ?3, '0', '0')",
-                crate::db::fixture::params![NAMED, self.sandbox_id, path.to_string_lossy()],
-            )
-            .unwrap();
+        let db = self.service.db.lock().unwrap();
+        crate::db::publish_named_local_artifact(
+            &db,
+            &self.sandbox_id,
+            NAMED.parse().unwrap(),
+            pplx_space_snapshot_model::ArtifactKind::Disk,
+            &"d-named".parse().unwrap(),
+            &path.to_string_lossy(),
+        )
+        .unwrap();
+        crate::db::mark_local_artifact_backup_completed(&db, NAMED).unwrap();
     }
 }
 

@@ -817,6 +817,38 @@ async fn a_sealed_node_refuses_a_warm_start_before_it_restages_the_row() {
     assert_eq!(row.current_local_artifact_id, Some(pin));
 }
 
+/// A row in `state` as `insert_test_sandbox` writes it, without a template
+/// hash.
+fn insert_hashless_sandbox(conn: &crate::db::Connection, id: &str, state: SandboxState) {
+    let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap());
+    let user = pplx_space_accounts::SandboxOwner::parse("user").unwrap();
+    crate::db::insert_sandbox(
+        conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id,
+            uuid8: &uuid8,
+            state: state.into(),
+            template: "seed",
+            template_hash: None,
+            user: &user,
+            runtime: "fc",
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: false,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+    )
+    .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn start_refusals_before_activation_leave_the_row_state_unchanged() {
     use crate::service::tests::service_tests::insert_test_sandbox;
@@ -889,13 +921,10 @@ async fn start_refusals_before_activation_leave_the_row_state_unchanged() {
     for case in cases {
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
-        insert_test_sandbox(&conn, &id, case.state);
-        if !case.template_hash {
-            conn.execute(
-                "UPDATE sandboxes SET template_hash = NULL WHERE id = ?1",
-                [&id],
-            )
-            .unwrap();
+        if case.template_hash {
+            insert_test_sandbox(&conn, &id, case.state);
+        } else {
+            insert_hashless_sandbox(&conn, &id, case.state);
         }
         let service = SandboxManagerService::new_with_config(
             conn,
@@ -1356,6 +1385,24 @@ async fn the_second_stopped_boundary_sits_after_the_pending_cleanup() {
     );
 }
 
+/// Stop suspended `sandbox_id` and pin `pin`, a `stop`-origin disk artifact,
+/// as the auto-lifecycle Stop and the stopped publication write them.
+fn stop_pinning_disk_artifact(
+    conn: &crate::db::Connection,
+    sandbox_id: &str,
+    pin: pplx_space_snapshot_model::LocalArtifactId,
+) {
+    let outcome = crate::db::stop_suspended_for_auto_lifecycle(conn, sandbox_id).unwrap();
+    let crate::db::StateWriteOutcome::Applied { .. } = outcome else {
+        panic!("the suspended row must stop: {outcome:?}");
+    };
+    let execution = crate::db::read::sandbox(conn, sandbox_id)
+        .unwrap()
+        .unwrap()
+        .node_execution_id;
+    crate::db::publish_stopped_artifact(conn, sandbox_id, execution, pin, "/tmp/disk").unwrap();
+}
+
 /// What a resumed materialization returns once its retry has finished.
 ///
 /// The `ResumeRestoring` arm re-stages the disk artifact, finalizes the row,
@@ -1376,16 +1423,7 @@ async fn a_resumed_stopped_materialization_is_answered_before_the_launch() {
     let sandbox_id = SandboxId::new().to_string();
     insert_suspended_test_sandbox(&conn, &sandbox_id);
     let pin = pplx_space_snapshot_model::LocalArtifactId::new();
-    conn.execute(
-        "UPDATE sandboxes
-         SET state = 'stopped',
-             current_local_artifact_id = ?1,
-             current_local_artifact_kind = 'disk',
-             current_local_artifact_origin = 'stop'
-         WHERE id = ?2",
-        crate::db::fixture::params![pin.to_string(), &sandbox_id],
-    )
-    .unwrap();
+    stop_pinning_disk_artifact(&conn, &sandbox_id, pin);
     let service = recovery_test_service(conn);
     let mut request = materialize_stopped_request_for(&sandbox_id);
     // The resumed row pins what the retry staged, so the request has to expect
@@ -1649,16 +1687,7 @@ async fn a_stopped_row_is_reported_materialized_only_when_inert_and_present() {
         let sandbox_id = SandboxId::new().to_string();
         insert_suspended_test_sandbox(&conn, &sandbox_id);
         let pin = pplx_space_snapshot_model::LocalArtifactId::new();
-        conn.execute(
-            "UPDATE sandboxes
-             SET state = 'stopped',
-                 current_local_artifact_id = ?1,
-                 current_local_artifact_kind = 'disk',
-                 current_local_artifact_origin = 'stop'
-             WHERE id = ?2",
-            crate::db::fixture::params![pin.to_string(), &sandbox_id],
-        )
-        .unwrap();
+        stop_pinning_disk_artifact(&conn, &sandbox_id, pin);
         let service = SandboxManagerService::new_with_options(
             conn,
             crate::service::SandboxManagerServiceOptions {
@@ -1746,16 +1775,7 @@ async fn a_stopped_row_is_not_vouched_for_to_a_request_fenced_elsewhere() {
     let sandbox_id = SandboxId::new().to_string();
     insert_suspended_test_sandbox(&conn, &sandbox_id);
     let pin = pplx_space_snapshot_model::LocalArtifactId::new();
-    conn.execute(
-        "UPDATE sandboxes
-         SET state = 'stopped',
-             current_local_artifact_id = ?1,
-             current_local_artifact_kind = 'disk',
-             current_local_artifact_origin = 'stop'
-         WHERE id = ?2",
-        crate::db::fixture::params![pin.to_string(), &sandbox_id],
-    )
-    .unwrap();
+    stop_pinning_disk_artifact(&conn, &sandbox_id, pin);
     let service = recovery_test_service(conn);
     let mut request = materialize_stopped_request_for(&sandbox_id);
     request.expected_local_artifact_id = Some(pin.to_string());
@@ -1792,16 +1812,7 @@ async fn the_second_stopped_boundary_fences_the_request_too() {
     let sandbox_id = SandboxId::new().to_string();
     insert_suspended_test_sandbox(&conn, &sandbox_id);
     let pin = pplx_space_snapshot_model::LocalArtifactId::new();
-    conn.execute(
-        "UPDATE sandboxes
-         SET state = 'stopped',
-             current_local_artifact_id = ?1,
-             current_local_artifact_kind = 'disk',
-             current_local_artifact_origin = 'stop'
-         WHERE id = ?2",
-        crate::db::fixture::params![pin.to_string(), &sandbox_id],
-    )
-    .unwrap();
+    stop_pinning_disk_artifact(&conn, &sandbox_id, pin);
     let service = recovery_test_service(conn);
     let mut request = materialize_stopped_request_for(&sandbox_id);
     request.expected_local_artifact_id = Some(pin.to_string());

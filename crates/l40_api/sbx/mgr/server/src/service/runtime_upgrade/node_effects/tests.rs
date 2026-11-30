@@ -39,6 +39,38 @@ pub(in crate::service::runtime_upgrade) fn environments() -> (ExecutionMetadata,
     )
 }
 
+/// A sandbox in `state` as `insert_test_sandbox` writes it, on an encrypted
+/// volume.
+fn insert_encrypted_sandbox(conn: &crate::db::Connection, id: &str, state: SandboxStatus) {
+    let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap());
+    let user = pplx_space_accounts::SandboxOwner::parse("user").unwrap();
+    crate::db::insert_sandbox(
+        conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id,
+            uuid8: &uuid8,
+            state: crate::db::InsertedStatus::try_from(state).unwrap(),
+            template: "seed",
+            template_hash: Some("hash"),
+            user: &user,
+            runtime: "fc",
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: true,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+    )
+    .unwrap();
+}
+
 pub(in crate::service::runtime_upgrade) fn fixture(
     state: impl Into<SandboxStatus>,
     encrypted: bool,
@@ -50,13 +82,10 @@ pub(in crate::service::runtime_upgrade) fn fixture(
     let cache = directory.path().join("cache");
     let conn = crate::db::test_conn();
     let id = SandboxId::new();
-    crate::db::fixture::insert_test_sandbox(&conn, &id.to_string(), state);
     if encrypted {
-        conn.execute(
-            "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-            crate::db::fixture::params![id.to_string()],
-        )
-        .unwrap();
+        insert_encrypted_sandbox(&conn, &id.to_string(), state);
+    } else {
+        crate::db::fixture::insert_test_sandbox(&conn, &id.to_string(), state);
     }
     crate::db::upsert_sandbox_execution_metadata(&conn, &id.to_string(), &source).unwrap();
     let sandbox_dir = cache.join(id.to_string());
