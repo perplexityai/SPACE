@@ -2030,12 +2030,7 @@ async fn recovery_keeps_a_legacy_dir_bound_to_another_environment() {
     bind_manifest(&mut manifest, twin_partition());
     write_manifest_json(fixture.dir.path(), &manifest);
     let conn = crate::db::test_conn();
-    conn.raw().execute(
-        "INSERT INTO template_builds (name, content_hash, build_date, manifest_json, runtime, arch, created_at)
-         VALUES ('seed', ?1, 'd', ?2, 'fc', 'x86_64', '0')",
-        rusqlite::params![fixture.rootfs_hash, serde_json::to_string(&manifest).unwrap()],
-    )
-    .unwrap();
+    record_pre_partition_row(&conn, &fixture.rootfs_hash, &manifest);
     let service = TemplateManagerService::new_with_template_root(conn, root.path()).unwrap();
     let snapshot = root
         .path()
@@ -2633,6 +2628,27 @@ async fn a_held_invalid_build_is_checked_against_a_fresh_dependent_answer(
     assert!(!row_exists(&service, "seed", &scanned_hash));
 }
 
+/// The legacy-partition row a node that predates partitions recorded for a
+/// `seed` build of `manifest`: every release's upsert wrote it this way, and
+/// the partition migration filed it under the legacy key.
+fn record_pre_partition_row(conn: &crate::db::Connection, hash: &str, manifest: &TemplateManifest) {
+    crate::db::upsert_build(
+        conn,
+        &crate::db::BuildUpsert {
+            name: "seed",
+            content_hash: hash,
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
+            build_date: "d",
+            manifest_json: &serde_json::to_string(manifest).unwrap(),
+            runtime: "fc",
+            arch: "x86_64",
+            artifact_size_bytes: 0,
+            state: "ready",
+        },
+    )
+    .unwrap();
+}
+
 /// A real non-initial catalog environment: Firecracker 1.17.0 / Linux
 /// 6.1.155, the one nodes ran before partitions existed.
 fn e1_execution() -> pplx_space_execution_spec::ExecutionMetadata {
@@ -2670,15 +2686,7 @@ fn place_legacy_e1_builds(
             std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
             std::fs::rename(fixture.dir.path(), &dir).unwrap();
             if with_row.contains(&index) {
-                conn.raw().execute(
-                    "INSERT INTO template_builds (name, content_hash, build_date, manifest_json, runtime, arch, created_at)
-                     VALUES ('seed', ?1, 'd', ?2, 'fc', 'x86_64', '0')",
-                    rusqlite::params![
-                        fixture.rootfs_hash,
-                        serde_json::to_string(&manifest).unwrap()
-                    ],
-                )
-                .unwrap();
+                record_pre_partition_row(conn, &fixture.rootfs_hash, &manifest);
             }
             (fixture.rootfs_hash.clone(), dir)
         })

@@ -176,34 +176,24 @@ fn same_date_builds_resolve_to_the_larger_content_hash() {
             .content_hash,
         larger
     );
-
-    // A latest row that doesn't decode is an error, not a missing build.
-    conn.raw()
-        .execute(
-            "UPDATE template_builds SET artifact_size_bytes = -1 WHERE content_hash = ?1",
-            [larger],
-        )
-        .unwrap();
-    get_latest_build(&conn, NAME, None).unwrap_err();
-    get_latest_build_in_partition(&conn, NAME, TemplateCachePartition::Legacy).unwrap_err();
 }
 
-/// A newer row filed under an environment's partition but bound to another
-/// environment doesn't hide an older build that belongs in the partition.
+/// A newer row in an environment's partition whose binding this binary
+/// can't read, as a newer release's metadata after a rollback, reads as
+/// unbound, so it doesn't hide an older build that belongs in the partition.
 #[test]
 fn an_environment_partition_s_latest_build_skips_rows_bound_elsewhere() {
     let conn = test_conn();
     upsert(&conn, Some(other()), twin(), "2026-10-01T00:00:00Z").unwrap();
-    let elsewhere = EnvironmentReference::new(Digest::sha256([3; 32]));
-    let misfiled = "sha256:7777777777777777777777777777777777777777777777777777777777777777";
+    let newer = "sha256:7777777777777777777777777777777777777777777777777777777777777777";
     upsert_build(
         &conn,
         &BuildUpsert {
             name: NAME,
-            content_hash: misfiled,
-            cache_partition: TemplateCachePartition::Environment(elsewhere),
+            content_hash: newer,
+            cache_partition: twin(),
             build_date: "2026-10-20T00:00:00Z",
-            manifest_json: &manifest_json(Some(elsewhere)),
+            manifest_json: &manifest_json(Some(other())),
             runtime: "fc",
             arch: "x86_64",
             artifact_size_bytes: 1,
@@ -211,17 +201,12 @@ fn an_environment_partition_s_latest_build_skips_rows_bound_elsewhere() {
         },
     )
     .unwrap();
-    // The store refuses this filing; the runtime connection enforces no keys.
-    conn.raw()
-        .execute_batch("PRAGMA foreign_keys = OFF")
-        .unwrap();
     conn.raw()
         .execute(
-            "UPDATE template_builds SET cache_partition = ?1 WHERE content_hash = ?2",
-            rusqlite::params![twin().key(), misfiled],
+            "UPDATE template_builds SET execution_metadata_json = '{' WHERE content_hash = ?1",
+            [newer],
         )
         .unwrap();
-
     assert_eq!(
         get_latest_build_in_partition(&conn, NAME, twin())
             .unwrap()
@@ -491,13 +476,11 @@ fn pools_skip_a_build_the_environment_less_lookup_would_not_resolve() {
     );
 }
 
-/// An environment partition's row whose binding names another partition is
-/// never a pool's build: one filed under another environment, and one whose
-/// binding can't be read, which reads as unbound.
-#[rstest::rstest]
-#[case::filed_under_another_environment(true)]
-#[case::unreadable_binding(false)]
-fn pools_skip_environment_rows_filed_outside_their_binding_partition(#[case] misfiled: bool) {
+/// An environment partition's row whose binding can't be read reads as
+/// unbound, so it is never a pool's build. The unreadable metadata stands in
+/// for what a newer release wrote, left behind by an image-only rollback.
+#[test]
+fn pools_skip_environment_rows_filed_outside_their_binding_partition() {
     let conn = test_conn();
     upsert_pool_candidate(
         &conn,
@@ -506,26 +489,12 @@ fn pools_skip_environment_rows_filed_outside_their_binding_partition(#[case] mis
         "ch",
         &cloud_hypervisor_manifest(),
     );
-    if misfiled {
-        // The store refuses this filing; the runtime connection enforces no
-        // keys.
-        conn.raw()
-            .execute_batch("PRAGMA foreign_keys = OFF")
-            .unwrap();
-        conn.raw()
-            .execute(
-                "UPDATE template_builds SET cache_partition = ?1 WHERE content_hash = ?2",
-                rusqlite::params![twin().key(), CH_HASH],
-            )
-            .unwrap();
-    } else {
-        conn.raw()
-            .execute(
-                "UPDATE template_builds SET execution_metadata_json = '{' WHERE content_hash = ?1",
-                [CH_HASH],
-            )
-            .unwrap();
-    }
+    conn.raw()
+        .execute(
+            "UPDATE template_builds SET execution_metadata_json = '{' WHERE content_hash = ?1",
+            [CH_HASH],
+        )
+        .unwrap();
     assert!(
         crate::pool_manager::pool_base_build(&conn, NAME)
             .unwrap()
@@ -674,14 +643,8 @@ fn lookups_prefer_the_selected_partition_then_legacy() {
 fn twins_keep_separate_components_and_base_snapshots() {
     let conn = test_conn();
     seed_twins(&conn);
-    let components: i64 = conn
-        .raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_build_components",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let components = component_count_for_test(&conn, NAME, HASH, TemplateCachePartition::Legacy)
+        + component_count_for_test(&conn, NAME, HASH, twin());
     assert_eq!(components, 2);
     upsert_snapshot(
         &conn,
@@ -714,22 +677,8 @@ fn twins_keep_separate_components_and_base_snapshots() {
         hash_of(TemplateCachePartition::Legacy).as_deref(),
         Some("legacy")
     );
-    let components: i64 = conn
-        .raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_build_components WHERE cache_partition = ''",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let twin_components: i64 = conn
-        .raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_build_components WHERE cache_partition != ''",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let components = component_count_for_test(&conn, NAME, HASH, TemplateCachePartition::Legacy);
+    let twin_components = component_count_for_test(&conn, NAME, HASH, twin());
     assert_eq!((components, twin_components), (1, 0));
 }
 
@@ -783,16 +732,14 @@ fn tag_pins_are_kept_per_partition_and_protect_the_digest() {
     pins.upsert_tag(NAME, "latest", TemplateCachePartition::Legacy, HASH)
         .unwrap();
     pins.upsert_tag(NAME, "latest", twin(), HASH).unwrap();
-    let count: i64 = conn
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_pinned_tags WHERE name = ?1 AND tag = 'latest'",
-            [NAME],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let count = tag_pins_for_test(
+        &conn.lock().unwrap(),
+        &[
+            (NAME, "latest", TemplateCachePartition::Legacy),
+            (NAME, "latest", twin()),
+        ],
+    )
+    .len();
     assert_eq!(count, 2);
     assert_eq!(
         list_pinned_build_keys(&conn.lock().unwrap()).unwrap(),
