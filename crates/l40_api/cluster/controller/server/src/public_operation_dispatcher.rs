@@ -28,8 +28,8 @@ use pplx_space_api::public_sandbox_operations::{
     UpdateSandboxOperationExecutor,
 };
 use pplx_space_api::public_template_operations::DeleteTemplateOperationExecutor;
-use pplx_space_api::tls_interception_exemptions::TlsInterceptionExemptions;
 use pplx_space_feature_flags::FeatureFlagClient;
+use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
 use pplx_space_public_api::{OperationId, OperationKind, OperationState, PublicErrorCode};
 use sqlx::PgPool;
 use std::sync::Arc;

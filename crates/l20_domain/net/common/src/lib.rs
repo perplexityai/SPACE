@@ -20,6 +20,8 @@ pub mod condition;
 pub use condition::NetworkPolicyCondition;
 pub mod tls_interception;
 pub use tls_interception::{TlsInterception, TlsInterceptionParseError};
+#[cfg(feature = "serde")]
+pub mod tls_interception_exemptions;
 
 /// Host/sidecar transparent-proxy contract.
 pub mod proxy {

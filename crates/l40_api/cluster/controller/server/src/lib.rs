@@ -8,7 +8,7 @@
 
 use pplx_space_api::controllers::substrate::{Substrate, SubstrateAdapter};
 use pplx_space_api::egress_profiles::{EgressProfiles, EgressProfilesConfigError};
-use pplx_space_api::tls_interception_exemptions::{
+use pplx_space_net_common::tls_interception_exemptions::{
     TlsInterceptionExemptions, TlsInterceptionExemptionsConfigError,
 };
 use tokio_util::sync::CancellationToken;

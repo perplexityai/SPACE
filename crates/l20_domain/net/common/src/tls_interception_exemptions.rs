@@ -1,4 +1,4 @@
-use pplx_space_net_common::{EgressDestinationV1, NetworkPolicyV1};
+use crate::{EgressDestinationV1, NetworkPolicyV1};
 
 const ENV: &str = "SPACE_TLS_INTERCEPTION_EXEMPTIONS";
 
@@ -52,7 +52,7 @@ impl TlsInterceptionExemptions {
     }
 }
 
-pub(crate) fn compose(
+pub fn compose(
     configured: Option<&TlsInterceptionExemptions>,
     policy_override: Option<NetworkPolicyV1>,
     template_default: Option<&NetworkPolicyV1>,
