@@ -17,8 +17,8 @@ use pplx_space_sandbox_store::{
     },
 };
 use pplx_space_sbx_mgr_client::proto::{
-    ArtifactKind, DrainFindingCode, DrainLocalCleanup, DrainLocalLifecycle,
-    DrainOrphanResourceState, DrainPendingReason, DrainPreviewEvidence, DrainReport,
+    ArtifactKind, DrainFindingCode, DrainOrphanResourceState, DrainPendingReason,
+    DrainPreviewEvidence, DrainReport, SandboxCleanupState, SandboxLifecycleState,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -266,20 +266,20 @@ impl Readiness {
 }
 
 pub(super) struct LocalRow {
-    pub lifecycle: DrainLocalLifecycle,
-    pub cleanup: DrainLocalCleanup,
+    pub lifecycle: SandboxLifecycleState,
+    pub cleanup: SandboxCleanupState,
     pub pending: BTreeSet<DrainPendingReason>,
 }
 
 impl LocalRow {
     pub fn healthy(&self) -> bool {
-        self.cleanup == DrainLocalCleanup::None
+        self.cleanup == SandboxCleanupState::Unspecified
             && matches!(
                 self.lifecycle,
-                DrainLocalLifecycle::Started
-                    | DrainLocalLifecycle::Paused
-                    | DrainLocalLifecycle::Suspended
-                    | DrainLocalLifecycle::Created
+                SandboxLifecycleState::Started
+                    | SandboxLifecycleState::Paused
+                    | SandboxLifecycleState::Suspended
+                    | SandboxLifecycleState::Created
             )
             && self.pending.iter().all(|reason| {
                 matches!(
@@ -289,7 +289,7 @@ impl LocalRow {
                         | DrainPendingReason::Hold
                         | DrainPendingReason::WarmPoolEviction
                 ) || (*reason == DrainPendingReason::LifecycleSettling
-                    && self.lifecycle == DrainLocalLifecycle::Created)
+                    && self.lifecycle == SandboxLifecycleState::Created)
             })
     }
 
@@ -345,17 +345,17 @@ pub(super) fn read_node_evidence(
     }
     let mut invalid = false;
     for row in &evidence.rows {
+        // The non-optional wire field uses zero for no cleanup owner.
+        // Validate the raw number; the enum accessor defaults unknown values to zero too.
         let (Ok(id), Ok(lifecycle), Ok(cleanup)) = (
             row.sandbox_id.parse(),
-            DrainLocalLifecycle::try_from(row.lifecycle),
-            DrainLocalCleanup::try_from(row.cleanup),
+            SandboxLifecycleState::try_from(row.lifecycle),
+            SandboxCleanupState::try_from(row.cleanup),
         ) else {
             invalid = true;
             continue;
         };
-        if lifecycle == DrainLocalLifecycle::Unspecified
-            || cleanup == DrainLocalCleanup::Unspecified
-        {
+        if lifecycle == SandboxLifecycleState::Unspecified {
             invalid = true;
             continue;
         }
@@ -370,20 +370,20 @@ pub(super) fn read_node_evidence(
             )
             .is_some();
         let local_reason = match (lifecycle, cleanup) {
-            (DrainLocalLifecycle::Stopped, _) => Some(Code::Stopped),
-            (DrainLocalLifecycle::Quarantined, _) => Some(Code::Quarantined),
-            (_, DrainLocalCleanup::Failed) => Some(Code::CleanupFailed),
-            (_, DrainLocalCleanup::Required) => Some(Code::LifecycleSettling),
+            (SandboxLifecycleState::Stopped, _) => Some(Code::Stopped),
+            (SandboxLifecycleState::Quarantined, _) => Some(Code::Quarantined),
+            (_, SandboxCleanupState::Failed) => Some(Code::CleanupFailed),
+            (_, SandboxCleanupState::Required) => Some(Code::LifecycleSettling),
             (
-                DrainLocalLifecycle::Creating
-                | DrainLocalLifecycle::Starting
-                | DrainLocalLifecycle::Stopping
-                | DrainLocalLifecycle::Deleting
-                | DrainLocalLifecycle::Pausing
-                | DrainLocalLifecycle::Resuming
-                | DrainLocalLifecycle::Checkpointing
-                | DrainLocalLifecycle::Suspending
-                | DrainLocalLifecycle::Restoring,
+                SandboxLifecycleState::Creating
+                | SandboxLifecycleState::Starting
+                | SandboxLifecycleState::Stopping
+                | SandboxLifecycleState::Deleting
+                | SandboxLifecycleState::Pausing
+                | SandboxLifecycleState::Resuming
+                | SandboxLifecycleState::Checkpointing
+                | SandboxLifecycleState::Suspending
+                | SandboxLifecycleState::Restoring,
                 _,
             ) => Some(Code::LifecycleSettling),
             _ => None,
@@ -460,7 +460,7 @@ pub(super) fn read_node_evidence(
             DrainPendingReason::ArtifactInFlight => Code::ArtifactInFlight,
             DrainPendingReason::RecheckRequired => Code::RecheckRequired,
             DrainPendingReason::LifecycleSettling
-                if lifecycle == Some(DrainLocalLifecycle::Created) =>
+                if lifecycle == Some(SandboxLifecycleState::Created) =>
             {
                 continue;
             }
@@ -697,17 +697,17 @@ fn coherent_resident(node_id: NodeId, reference: &Reference, row: &LocalRow) -> 
     let matching_lifecycle = matches!(
         (row.lifecycle, pg_state),
         (
-            DrainLocalLifecycle::Started,
+            SandboxLifecycleState::Started,
             Some(StoredSandboxLifecycle::Live(SandboxLifecycle::Started))
         ) | (
-            DrainLocalLifecycle::Paused,
+            SandboxLifecycleState::Paused,
             Some(StoredSandboxLifecycle::Live(SandboxLifecycle::Paused))
         ) | (
-            DrainLocalLifecycle::Suspended,
+            SandboxLifecycleState::Suspended,
             Some(StoredSandboxLifecycle::Live(SandboxLifecycle::Suspended))
         )
     );
-    let suspended = row.lifecycle == DrainLocalLifecycle::Suspended;
+    let suspended = row.lifecycle == SandboxLifecycleState::Suspended;
     matching_lifecycle
         && row.normal_work()
         && reference.active_node_id == Some(node_id)
@@ -779,8 +779,8 @@ pub(super) fn cross_check(
         let locally_held = row.is_some_and(|row| {
             matches!(
                 row.lifecycle,
-                DrainLocalLifecycle::Stopped | DrainLocalLifecycle::Quarantined
-            ) || row.cleanup == DrainLocalCleanup::Failed
+                SandboxLifecycleState::Stopped | SandboxLifecycleState::Quarantined
+            ) || row.cleanup == SandboxCleanupState::Failed
         });
         if pg_blocker.is_some() || locally_held {
             continue;
@@ -796,7 +796,8 @@ pub(super) fn cross_check(
                         || (slot.state == PoolSlotState::Ready && slot.node_name.is_none())
                     {
                         push(readiness, Code::PlacementMismatch, Source::Postgres);
-                    } else if row.is_some_and(|row| row.lifecycle == DrainLocalLifecycle::Created) {
+                    } else if row.is_some_and(|row| row.lifecycle == SandboxLifecycleState::Created)
+                    {
                         push(readiness, Code::LifecycleSettling, Source::Node);
                     } else if row.is_some_and(LocalRow::healthy) {
                         warm_pool_evictions += 1;
@@ -817,7 +818,7 @@ pub(super) fn cross_check(
                     && row.is_none_or(|row| {
                         matches!(
                             row.lifecycle,
-                            DrainLocalLifecycle::Suspended | DrainLocalLifecycle::Failed
+                            SandboxLifecycleState::Suspended | SandboxLifecycleState::Failed
                         )
                     }))
             {
@@ -832,14 +833,14 @@ pub(super) fn cross_check(
             }
         } else if let Some(row) = row {
             match row.lifecycle {
-                DrainLocalLifecycle::Failed => {}
-                DrainLocalLifecycle::Suspended if evacuated.contains(&id) => {}
-                DrainLocalLifecycle::Created if row.healthy() => {
+                SandboxLifecycleState::Failed => {}
+                SandboxLifecycleState::Suspended if evacuated.contains(&id) => {}
+                SandboxLifecycleState::Created if row.healthy() => {
                     push(readiness, Code::ExternalWait, Source::Node)
                 }
-                DrainLocalLifecycle::Started
-                | DrainLocalLifecycle::Paused
-                | DrainLocalLifecycle::Suspended
+                SandboxLifecycleState::Started
+                | SandboxLifecycleState::Paused
+                | SandboxLifecycleState::Suspended
                     if row.healthy() =>
                 {
                     push(readiness, Code::PlacementMismatch, Source::Postgres)
@@ -859,7 +860,19 @@ mod tests {
     };
 
     fn evaluate(
-        lifecycle: DrainLocalLifecycle,
+        lifecycle: SandboxLifecycleState,
+        pending: Option<DrainPendingReason>,
+    ) -> (StatusCode, serde_json::Value) {
+        evaluate_wire(
+            lifecycle.into(),
+            SandboxCleanupState::Unspecified.into(),
+            pending,
+        )
+    }
+
+    fn evaluate_wire(
+        lifecycle: i32,
+        cleanup: i32,
         pending: Option<DrainPendingReason>,
     ) -> (StatusCode, serde_json::Value) {
         let sandbox_id = SandboxId::new().to_string();
@@ -870,9 +883,9 @@ mod tests {
             }),
             rows: vec![DrainPreviewRow {
                 sandbox_id: sandbox_id.clone(),
-                lifecycle: lifecycle.into(),
+                lifecycle,
                 pool_member: false,
-                cleanup: DrainLocalCleanup::None.into(),
+                cleanup,
             }],
             ..Default::default()
         };
@@ -898,8 +911,56 @@ mod tests {
     }
 
     #[test]
+    fn zero_cleanup_means_no_owner_but_unknown_enums_are_invalid() {
+        let started = SandboxLifecycleState::Started.into();
+        for (lifecycle, cleanup) in [(started, -1), (0, 0), (-1, 0)] {
+            let (status, body) = evaluate_wire(lifecycle, cleanup, None);
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(body["verdict"], "unknown");
+            assert_eq!(body["reasons"][0]["code"], "invalid_evidence");
+        }
+
+        let (status, body) = evaluate_wire(started, 0, None);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["verdict"], "clean");
+        assert_eq!(body["reasons"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn canonical_cleanup_and_quarantine_keep_their_readiness_meaning() {
+        for (lifecycle, cleanup, status, verdict, reason) in [
+            (
+                SandboxLifecycleState::Started,
+                SandboxCleanupState::Required,
+                StatusCode::CONFLICT,
+                "unknown",
+                "lifecycle_settling",
+            ),
+            (
+                SandboxLifecycleState::Started,
+                SandboxCleanupState::Failed,
+                StatusCode::OK,
+                "not_clean",
+                "cleanup_failed",
+            ),
+            (
+                SandboxLifecycleState::Quarantined,
+                SandboxCleanupState::Unspecified,
+                StatusCode::OK,
+                "not_clean",
+                "quarantined",
+            ),
+        ] {
+            let (actual, body) = evaluate_wire(lifecycle.into(), cleanup.into(), None);
+            assert_eq!(actual, status);
+            assert_eq!(body["verdict"], verdict);
+            assert_eq!(body["reasons"][0]["code"], reason);
+        }
+    }
+
+    #[test]
     fn a_node_only_stopped_row_blocks_and_projects_into_legacy_blocked() {
-        let (status, body) = evaluate(DrainLocalLifecycle::Stopped, None);
+        let (status, body) = evaluate(SandboxLifecycleState::Stopped, None);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["verdict"], "not_clean");
         assert_eq!(body["reasons"][0]["code"], "stopped");
@@ -909,7 +970,7 @@ mod tests {
     #[test]
     fn settling_is_unknown_even_with_a_known_blocker() {
         let (status, body) = evaluate(
-            DrainLocalLifecycle::Stopped,
+            SandboxLifecycleState::Stopped,
             Some(DrainPendingReason::ActivationInFlight),
         );
         assert_eq!(status, StatusCode::CONFLICT);
@@ -921,7 +982,7 @@ mod tests {
     #[test]
     fn an_unrecognized_pending_reason_is_not_complete_evidence() {
         let (status, body) = evaluate(
-            DrainLocalLifecycle::Started,
+            SandboxLifecycleState::Started,
             Some(DrainPendingReason::Unspecified),
         );
         assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -968,8 +1029,8 @@ mod tests {
         let local = BTreeMap::from([(
             id,
             LocalRow {
-                lifecycle: DrainLocalLifecycle::Started,
-                cleanup: DrainLocalCleanup::None,
+                lifecycle: SandboxLifecycleState::Started,
+                cleanup: SandboxCleanupState::Unspecified,
                 pending: BTreeSet::from([DrainPendingReason::DrainWork]),
             },
         )]);
@@ -1017,8 +1078,8 @@ mod tests {
             let settling = BTreeMap::from([(
                 id,
                 LocalRow {
-                    lifecycle: DrainLocalLifecycle::Created,
-                    cleanup: DrainLocalCleanup::None,
+                    lifecycle: SandboxLifecycleState::Created,
+                    cleanup: SandboxCleanupState::Unspecified,
                     pending: BTreeSet::from([DrainPendingReason::DrainWork]),
                 },
             )]);
