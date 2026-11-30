@@ -183,42 +183,50 @@ impl Readiness {
         } else {
             Verdict::NotClean
         };
+        let fields = body.as_object_mut().expect("preview body is an object");
         if verdict == Verdict::NotClean {
             // Old consoles only look at the legacy blocked array. Never let
             // a complete blocker look like a finishable empty report there.
-            body["blocked"] = serde_json::Value::Array(
-                self.reasons
-                    .iter()
-                    .map(|reason| {
-                        let code =
-                            serde_json::to_value(reason.code).expect("readiness code serializes");
-                        let text = reason
-                            .detail
-                            .clone()
-                            .unwrap_or_else(|| code.as_str().unwrap_or_default().replace('_', " "));
-                        serde_json::json!({ "reason": text })
-                    })
-                    .collect(),
+            let blocked = self
+                .reasons
+                .iter()
+                .map(|reason| {
+                    let code =
+                        serde_json::to_value(reason.code).expect("readiness code serializes");
+                    let text = reason
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| code.as_str().unwrap_or_default().replace('_', " "));
+                    serde_json::json!({ "reason": text })
+                })
+                .collect();
+            fields.insert("blocked".into(), serde_json::Value::Array(blocked));
+        } else if verdict == Verdict::Unknown && !fields.contains_key("error") {
+            fields.insert(
+                "error".into(),
+                serde_json::json!("could not verify v2 drain readiness"),
             );
-        } else if verdict == Verdict::Unknown && body.get("error").is_none() {
-            body["error"] = serde_json::json!("could not verify v2 drain readiness");
             if let Some(reason) = self
                 .reasons
                 .iter()
                 .find(|reason| reason.code.unknown_status() == Some(status))
             {
-                body["reason"] = if reason.code == Code::DrainInProgress {
+                let code = if reason.code == Code::DrainInProgress {
                     serde_json::json!(super::drain_preview::DRAIN_IN_PROGRESS_REASON)
                 } else {
                     serde_json::json!(reason.code)
                 };
+                fields.insert("reason".into(), code);
             }
         }
-        body["verdict"] = serde_json::to_value(verdict).expect("readiness verdict serializes");
-        body["checked_at"] = serde_json::json!(jiff::Timestamp::now().to_string());
-        body["reasons"] = serde_json::json!(self.reasons);
+        fields.insert("verdict".into(), serde_json::json!(verdict));
+        fields.insert(
+            "checked_at".into(),
+            serde_json::json!(jiff::Timestamp::now().to_string()),
+        );
+        fields.insert("reasons".into(), serde_json::json!(self.reasons));
         if let Some(count) = self.warm_pool_evictions {
-            body["warm_pool_evictions"] = serde_json::json!(count);
+            fields.insert("warm_pool_evictions".into(), serde_json::json!(count));
         }
         body
     }

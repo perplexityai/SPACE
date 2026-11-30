@@ -380,9 +380,16 @@ async fn preview_within(
             let mut readiness = Readiness::default();
             let Some(evidence) = response.full_evidence else {
                 readiness.push(Code::UnsupportedVersion, Source::Node, None, None);
-                body["error"] = serde_json::json!("the node did not return a full preview receipt");
-                body["reason"] = serde_json::json!("node_version_unsupported");
-                body["refusals"] = serde_json::json!(refusals);
+                let fields = body.as_object_mut().expect("preview body is an object");
+                fields.insert(
+                    "error".into(),
+                    serde_json::json!("the node did not return a full preview receipt"),
+                );
+                fields.insert(
+                    "reason".into(),
+                    serde_json::json!("node_version_unsupported"),
+                );
+                fields.insert("refusals".into(), serde_json::json!(refusals));
                 return finish(readiness, body);
             };
             let rows = drain_readiness::read_node_evidence(&evidence, &report, &mut readiness);
