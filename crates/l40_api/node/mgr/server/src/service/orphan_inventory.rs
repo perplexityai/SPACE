@@ -13,7 +13,10 @@ use tonic::Status;
 use uuid::Uuid;
 
 use super::{CACHE_DIR, RUN_DIR};
-use crate::proto::{ListOrphanCandidatesRequest, ListOrphanCandidatesResponse};
+use crate::proto::{
+    ListOrphanCandidatesRequest, ListOrphanCandidatesResponse, OrphanInventoryCoverage,
+    OrphanResourceState,
+};
 use crate::slot_pool::SlotRecord;
 
 const PAGE_ENTRIES: usize = 256;
@@ -69,6 +72,7 @@ struct Scan {
     touched: Instant,
     started_at: i64,
     failed: bool,
+    coverage: OrphanInventoryCoverage,
     source: Source,
     entries: Option<ReadDir>,
     nft: Option<std::vec::IntoIter<String>>,
@@ -82,6 +86,7 @@ impl Scan {
             touched: Instant::now(),
             started_at: jiff::Timestamp::now().as_millisecond(),
             failed: false,
+            coverage: OrphanInventoryCoverage::default(),
             source: Source::Namespaces,
             entries: None,
             nft: None,
@@ -100,11 +105,36 @@ impl Scan {
         self.source = self.source.next();
     }
 
+    fn walk_entry(
+        &mut self,
+        entry: Option<io::Result<std::fs::DirEntry>>,
+        evidence: &Evidence,
+        page: &mut ListOrphanCandidatesResponse,
+    ) {
+        match entry {
+            Some(Ok(entry)) => {
+                if let Err(error) = inspect_entry(self.source, entry, evidence, page) {
+                    self.warning(page, error);
+                }
+            }
+            Some(Err(error)) => {
+                self.warning(page, error);
+                self.advance();
+            }
+            None => {
+                if self.source == Source::GatewayRunDirs {
+                    self.coverage.gateway_run_dirs = OrphanResourceState::Enumerated.into();
+                }
+                self.advance();
+            }
+        }
+    }
+
     fn page(
         &mut self,
         evidence: &Evidence,
         roots: &[PathBuf; 6],
-        nft: impl FnOnce() -> Result<Vec<String>, Status>,
+        nft: impl FnOnce() -> Result<NftInventory, Status>,
     ) -> ListOrphanCandidatesResponse {
         let started = Instant::now();
         let mut page = ListOrphanCandidatesResponse {
@@ -122,30 +152,41 @@ impl Scan {
                     match std::fs::read_dir(root) {
                         Ok(entries) => self.entries = Some(entries),
                         Err(error) => {
-                            // Missing roots are incomplete evidence too: a
-                            // missing /proc or cache mount is not an empty host.
-                            self.warning(&mut page, error);
+                            if self.source == Source::GatewayRunDirs
+                                && gateway_absent(
+                                    root,
+                                    &error,
+                                    |parent| std::fs::read_dir(parent).map(drop),
+                                    |leaf| std::fs::symlink_metadata(leaf).map(drop),
+                                )
+                            {
+                                self.coverage.gateway_run_dirs = OrphanResourceState::Absent.into();
+                            } else {
+                                self.warning(&mut page, error);
+                            }
                             self.advance();
                             continue;
                         }
                     }
                 }
-                match self.entries.as_mut().and_then(Iterator::next) {
-                    Some(Ok(entry)) => {
-                        if let Err(error) = inspect_entry(self.source, entry, evidence, &mut page) {
-                            self.warning(&mut page, error);
-                        }
-                    }
-                    Some(Err(error)) => {
-                        self.warning(&mut page, error);
-                        self.advance();
-                    }
-                    None => self.advance(),
-                }
+                let entry = self.entries.as_mut().and_then(Iterator::next);
+                self.walk_entry(entry, evidence, &mut page);
             } else if self.source == Source::Nft {
                 if self.nft.is_none() {
                     match nft.take().expect("nft source initialized once per page")() {
-                        Ok(names) => {
+                        Ok(inventory) => {
+                            let names = match inventory {
+                                NftInventory::Absent => {
+                                    self.coverage.root_forward_chain =
+                                        OrphanResourceState::Absent.into();
+                                    Vec::new()
+                                }
+                                NftInventory::Enumerated(names) => {
+                                    self.coverage.root_forward_chain =
+                                        OrphanResourceState::Enumerated.into();
+                                    names
+                                }
+                            };
                             self.nft = Some(names.into_iter());
                             // Listing itself can consume the page's time budget.
                             continue;
@@ -170,6 +211,9 @@ impl Scan {
         self.touched = Instant::now();
         self.sequence += 1;
         page.complete = self.source == Source::Done && !self.failed;
+        if page.complete {
+            page.orphan_inventory_coverage = Some(self.coverage);
+        }
         page
     }
 }
@@ -328,7 +372,7 @@ impl OrphanInventory {
         request: ListOrphanCandidatesRequest,
         records: &[SlotRecord],
         roots: &[PathBuf; 6],
-        nft: impl FnOnce() -> Result<Vec<String>, Status>,
+        nft: impl FnOnce() -> Result<NftInventory, Status>,
     ) -> Result<ListOrphanCandidatesResponse, Status> {
         let mut scans = self
             .0
@@ -401,27 +445,161 @@ impl OrphanInventory {
     }
 }
 
-fn nft_candidates() -> Result<Vec<String>, Status> {
-    let output = crate::host_command::output(
-        crate::host_command::Command::new("nft")
-            .args(["list", "chain", "inet", "space", "forward"]),
-        crate::host_command::PROBE_BUDGET,
-        &[],
-    )
-    .map_err(|error| Status::unavailable(format!("nft inventory: {error}")))?;
-    if !output.status.success() {
-        return Err(Status::unavailable(format!(
-            "nft inventory command failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-                .chars()
-                .take(512)
-                .collect::<String>()
-        )));
+// Check the parent first: ENOENT on a leaf alone also describes missing ancestors.
+// lstat then excludes every existing symlink, including a dangling one.
+fn gateway_absent(
+    root: &Path,
+    error: &io::Error,
+    read_parent: impl FnOnce(&Path) -> io::Result<()>,
+    stat_leaf: impl FnOnce(&Path) -> io::Result<()>,
+) -> bool {
+    error.raw_os_error() == Some(libc::ENOENT)
+        && root
+            .parent()
+            .is_some_and(|parent| read_parent(parent).is_ok())
+        && stat_leaf(root).is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NftInventory {
+    Absent,
+    Enumerated(Vec<String>),
+}
+
+fn nft_candidates() -> Result<NftInventory, Status> {
+    nft_candidates_with(|args, budget| {
+        crate::host_command::output(
+            crate::host_command::Command::new("nft").args(args),
+            budget,
+            &[],
+        )
+    })
+}
+
+// Both reads share the existing host-command deadline and output cap. No netns
+// switch: this inventory covers only the root forward chain, not a firewall audit.
+fn nft_candidates_with(
+    mut run: impl FnMut(&[&str], Duration) -> io::Result<std::process::Output>,
+) -> Result<NftInventory, Status> {
+    let started = Instant::now();
+    let mut read = |args: &[&str]| -> Result<Vec<u8>, Status> {
+        let budget = crate::host_command::PROBE_BUDGET.saturating_sub(started.elapsed());
+        if budget.is_zero() {
+            return Err(Status::unavailable("nft inventory deadline exceeded"));
+        }
+        let output = run(args, budget)
+            .map_err(|error| Status::unavailable(format!("nft inventory: {error}")))?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(Status::unavailable(format!(
+                "nft inventory command failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+                    .chars()
+                    .take(512)
+                    .collect::<String>()
+            )));
+        }
+        Ok(output.stdout)
+    };
+    if !has_forward_chain(&read(&["-j", "list", "chains"])?)? {
+        return Ok(NftInventory::Absent);
     }
-    Ok(super::validation::concrete_sveth_names(
-        &String::from_utf8_lossy(&output.stdout),
+    // Disappearance between reads remains incomplete; never reinterpret errors.
+    let output = read(&["list", "chain", "inet", "space", "forward"])?;
+    let text = std::str::from_utf8(&output)
+        .map_err(|error| Status::unavailable(format!("nft inventory: {error}")))?;
+    if text.trim().is_empty() {
+        return Err(Status::unavailable(
+            "nft inventory returned empty chain output",
+        ));
+    }
+    Ok(NftInventory::Enumerated(
+        super::validation::concrete_sveth_names(text),
     ))
+}
+
+// libnftables-json(5): list output is an nftables array of metainfo and
+// ruleset objects. Validate every record, even after finding the target.
+fn has_forward_chain(output: &[u8]) -> Result<bool, Status> {
+    let invalid = || Status::unavailable("nft inventory malformed chain listing");
+    let value: serde_json::Value = serde_json::from_slice(output).map_err(|_| invalid())?;
+    let envelope = value.as_object().ok_or_else(invalid)?;
+    if envelope.len() != 1 {
+        return Err(invalid());
+    }
+    let records = envelope
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(invalid)?;
+    let mut present = false;
+    for record in records {
+        let record = record.as_object().ok_or_else(invalid)?;
+        if record.len() != 1 {
+            return Err(invalid());
+        }
+        let (kind, body) = record.iter().next().ok_or_else(invalid)?;
+        let body = body.as_object().ok_or_else(invalid)?;
+        let string = |key: &str| {
+            body.get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)
+        };
+        match kind.as_str() {
+            "metainfo" => {
+                string("version")?;
+                string("release_name")?;
+                if body
+                    .get("json_schema_version")
+                    .and_then(serde_json::Value::as_u64)
+                    != Some(1)
+                    || body.keys().any(|key| {
+                        !matches!(
+                            key.as_str(),
+                            "version" | "release_name" | "json_schema_version"
+                        )
+                    })
+                {
+                    return Err(invalid());
+                }
+            }
+            "table" | "chain" => {
+                let family = string("family")?;
+                if !matches!(family, "ip" | "ip6" | "inet" | "arp" | "bridge" | "netdev") {
+                    return Err(invalid());
+                }
+                let name = string("name")?;
+                if kind == "chain" {
+                    let table = string("table")?;
+                    present |= family == "inet" && table == "space" && name == "forward";
+                }
+                for (key, value) in body {
+                    let valid = match key.as_str() {
+                        "family" | "name" => value.is_string(),
+                        "table" | "type" | "hook" | "policy" | "dev" if kind == "chain" => {
+                            value.is_string()
+                        }
+                        "prio" if kind == "chain" => value.is_i64(),
+                        "handle" => value.is_u64(),
+                        "comment" => value.is_string(),
+                        "flags" if kind == "table" => {
+                            let flag = |value: &serde_json::Value| {
+                                matches!(value.as_str(), Some("dormant" | "owner" | "persist"))
+                            };
+                            flag(value)
+                                || value.as_array().is_some_and(|flags| flags.iter().all(flag))
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(invalid());
+                    }
+                }
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(present)
 }
 
 #[cfg(test)]

@@ -1298,7 +1298,16 @@ async fn preview_receipt_presence_survives_forwarding_and_old_decoders_drop_it()
             .unwrap()
             .include_orphan_inventory
     );
-    for full_evidence in [None, Some(proto::DrainPreviewEvidence::default())] {
+    for full_evidence in [
+        None,
+        Some(proto::DrainPreviewEvidence {
+            orphan_inventory_coverage: Some(proto::DrainOrphanInventoryCoverage {
+                gateway_run_dirs: proto::DrainOrphanResourceState::Enumerated.into(),
+                root_forward_chain: proto::DrainOrphanResourceState::Absent.into(),
+            }),
+            ..Default::default()
+        }),
+    ] {
         let answer = proto::PreviewDrainNodeResponse {
             report: Some(proto::DrainReport::default()),
             full_evidence,

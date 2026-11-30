@@ -327,6 +327,7 @@ impl SandboxManagerService {
         let evidence = DrainPreviewEvidence {
             rows: reads.rows.iter().map(DrainRow::evidence).collect(),
             findings,
+            orphan_inventory_coverage: orphans.coverage,
         };
         fold_scans(
             &mut plan,
@@ -671,6 +672,12 @@ impl SandboxManagerService {
                     {
                         return Err(Status::data_loss("malformed orphan inventory page"));
                     }
+                    if page.next_page_token.is_empty() {
+                        findings.coverage =
+                            Some(map_orphan_coverage(page.orphan_inventory_coverage)?);
+                    } else if page.orphan_inventory_coverage.is_some() {
+                        return Err(Status::data_loss("orphan coverage on nonterminal page"));
+                    }
                 }
                 classify_orphan_page(&page, gateway_run_root, &mut findings);
                 if page.next_page_token.is_empty() {
@@ -956,4 +963,23 @@ pub(super) fn report(
             .map(|reason| DrainBlocked { reason })
             .collect(),
     }
+}
+
+// Decode explicitly: default/forward-unknown states cannot certify a full preview.
+fn map_orphan_coverage(
+    coverage: Option<pplx_space_node_mgr_client::proto::OrphanInventoryCoverage>,
+) -> Result<crate::proto::DrainOrphanInventoryCoverage, Status> {
+    use crate::proto::{DrainOrphanInventoryCoverage, DrainOrphanResourceState as Drain};
+    use pplx_space_node_mgr_client::proto::OrphanResourceState as Node;
+    let invalid = || Status::unavailable("orphan inventory coverage missing or invalid");
+    let coverage = coverage.ok_or_else(invalid)?;
+    let state = |value| match Node::try_from(value) {
+        Ok(Node::Enumerated) => Ok(i32::from(Drain::Enumerated)),
+        Ok(Node::Absent) => Ok(i32::from(Drain::Absent)),
+        Ok(Node::Unspecified) | Err(_) => Err(invalid()),
+    };
+    Ok(DrainOrphanInventoryCoverage {
+        gateway_run_dirs: state(coverage.gateway_run_dirs)?,
+        root_forward_chain: state(coverage.root_forward_chain)?,
+    })
 }

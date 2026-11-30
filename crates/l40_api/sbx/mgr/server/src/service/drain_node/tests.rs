@@ -4677,6 +4677,7 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
                 }),
                 "opaque-next" => Ok(P {
                     complete: true,
+                    orphan_inventory_coverage: Some(valid_orphan_coverage()),
                     orphaned_processes: vec!["123:unknown".into(), format!("124:{owned}")],
                     ..P::default()
                 }),
@@ -4704,6 +4705,13 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
     assert_eq!(
         response.report.unwrap().blocked.last().unwrap().reason,
         rowless.detail
+    );
+    assert_eq!(
+        evidence.orphan_inventory_coverage,
+        Some(crate::proto::DrainOrphanInventoryCoverage {
+            gateway_run_dirs: crate::proto::DrainOrphanResourceState::Enumerated.into(),
+            root_forward_chain: crate::proto::DrainOrphanResourceState::Absent.into(),
+        })
     );
     assert_eq!(evidence.rows.len(), 1);
     assert_eq!(evidence.rows[0].sandbox_id, id);
@@ -4756,11 +4764,12 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
 #[tokio::test]
 async fn full_preview_requires_a_complete_warning_free_terminal_page() {
     use pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse as P;
-    for (page, expected) in [
+    let mut cases = vec![
         (P::default(), Some(tonic::Code::Unavailable)),
         (
             P {
                 complete: true,
+                orphan_inventory_coverage: Some(valid_orphan_coverage()),
                 warnings: vec!["Nft: unreadable".into()],
                 ..P::default()
             },
@@ -4769,6 +4778,7 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
         (
             P {
                 complete: true,
+                orphan_inventory_coverage: Some(valid_orphan_coverage()),
                 next_page_token: "unexpected".into(),
                 ..P::default()
             },
@@ -4777,11 +4787,55 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
         (
             P {
                 complete: true,
+                orphan_inventory_coverage: Some(valid_orphan_coverage()),
                 ..P::default()
             },
             None,
         ),
-    ] {
+    ];
+    // Old node-manager/decoding forwarders strip the additive coverage field.
+    use prost::Message;
+    #[derive(Clone, PartialEq, Message)]
+    struct OldPage {
+        #[prost(bool, tag = "8")]
+        complete: bool,
+    }
+    let current = P {
+        complete: true,
+        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+        ..Default::default()
+    };
+    let stripped = OldPage::decode(current.encode_to_vec().as_slice())
+        .unwrap()
+        .encode_to_vec();
+    cases.push((
+        P::decode(stripped.as_slice()).unwrap(),
+        Some(tonic::Code::Unavailable),
+    ));
+    for (gateway, chain) in [(0, 1), (1, 0), (99, 1), (1, 99)] {
+        cases.push((
+            P {
+                complete: true,
+                orphan_inventory_coverage: Some(
+                    pplx_space_node_mgr_client::proto::OrphanInventoryCoverage {
+                        gateway_run_dirs: gateway,
+                        root_forward_chain: chain,
+                    },
+                ),
+                ..Default::default()
+            },
+            Some(tonic::Code::Unavailable),
+        ));
+    }
+    cases.push((
+        P {
+            next_page_token: "later".into(),
+            orphan_inventory_coverage: Some(valid_orphan_coverage()),
+            ..Default::default()
+        },
+        Some(tonic::Code::DataLoss),
+    ));
+    for (page, expected) in cases {
         let inventory = orphan_inventory(page);
         let service = service_with_node_manager(crate::db::test_conn(), &inventory);
         let answer = service
@@ -4791,10 +4845,20 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
             )
             .await;
         match expected {
-            Some(code) => assert_eq!(answer.unwrap_err().code(), code),
+            Some(code) => {
+                let error = answer.unwrap_err();
+                assert_eq!(error.code(), code);
+                assert_eq!(error.metadata().get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA).unwrap(), "orphan_inventory_incomplete");
+            }
             None => assert_eq!(
                 answer.unwrap().into_inner().full_evidence.unwrap(),
-                crate::proto::DrainPreviewEvidence::default()
+                crate::proto::DrainPreviewEvidence {
+                    orphan_inventory_coverage: Some(crate::proto::DrainOrphanInventoryCoverage {
+                        gateway_run_dirs: 1,
+                        root_forward_chain: 2
+                    }),
+                    ..Default::default()
+                }
             ),
         }
     }
@@ -4997,4 +5061,12 @@ async fn full_preview_refuses_failed_enabled_disk_reads() {
             .unwrap(),
         None
     );
+}
+
+fn valid_orphan_coverage() -> pplx_space_node_mgr_client::proto::OrphanInventoryCoverage {
+    use pplx_space_node_mgr_client::proto::{OrphanInventoryCoverage, OrphanResourceState as S};
+    OrphanInventoryCoverage {
+        gateway_run_dirs: S::Enumerated.into(),
+        root_forward_chain: S::Absent.into(),
+    }
 }

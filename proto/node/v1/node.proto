@@ -1036,6 +1036,20 @@ message ListOrphanCandidatesResponse {
   int64 scan_started_at_unix_ms = 9;
   int64 observed_at_unix_ms = 10;
   repeated string warnings = 11;
+  // Present only on a complete terminal page; retained across the live walk.
+  OrphanInventoryCoverage orphan_inventory_coverage = 12;
+}
+
+message OrphanInventoryCoverage {
+  OrphanResourceState gateway_run_dirs = 1;
+  OrphanResourceState root_forward_chain = 2;
+}
+enum OrphanResourceState {
+  ORPHAN_RESOURCE_STATE_UNSPECIFIED = 0;
+  // The container was actually walked, and may contain findings.
+  ORPHAN_RESOURCE_STATE_ENUMERATED = 1;
+  // The container itself was proven absent, not inferred empty on error.
+  ORPHAN_RESOURCE_STATE_ABSENT = 2;
 }
 
 message PauseSandboxRequest {

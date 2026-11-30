@@ -2397,6 +2397,17 @@ message PreviewDrainNodeResponse {
 message DrainPreviewEvidence {
   repeated DrainPreviewRow rows = 1;
   repeated DrainFinding findings = 2;
+  // Required for a new full preview; old peers may omit this evidence.
+  DrainOrphanInventoryCoverage orphan_inventory_coverage = 3;
+}
+message DrainOrphanInventoryCoverage {
+  DrainOrphanResourceState gateway_run_dirs = 1;
+  DrainOrphanResourceState root_forward_chain = 2;
+}
+enum DrainOrphanResourceState {
+  DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED = 0;
+  DRAIN_ORPHAN_RESOURCE_STATE_ENUMERATED = 1;
+  DRAIN_ORPHAN_RESOURCE_STATE_ABSENT = 2;
 }
 message DrainPreviewRow {
   string sandbox_id = 1;

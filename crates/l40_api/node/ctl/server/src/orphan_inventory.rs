@@ -52,12 +52,14 @@ impl Observer {
                     || (page.next_page_token.is_empty() && !page.complete)
                 {
                     tracing::warn!(candidates, ?samples, warnings = ?page.warnings,
+                        orphan_inventory_coverage = ?page.orphan_inventory_coverage,
                         complete = page.complete,
                         scan_started_at_unix_ms = page.scan_started_at_unix_ms,
                         observed_at_unix_ms = page.observed_at_unix_ms,
                         "read-only orphan inventory; inspect candidates before any manual cleanup");
                 } else {
                     tracing::debug!(
+                        orphan_inventory_coverage = ?page.orphan_inventory_coverage,
                         complete = page.complete,
                         observed_at_unix_ms = page.observed_at_unix_ms,
                         "read-only orphan inventory page observed"

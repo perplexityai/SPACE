@@ -1207,6 +1207,7 @@ pub(super) struct DrainScans {
 pub(super) struct OrphanFindings {
     /// Only diagnostic previews materialize typed evidence.
     pub(super) evidence: Option<Vec<crate::proto::DrainFinding>>,
+    pub(super) coverage: Option<crate::proto::DrainOrphanInventoryCoverage>,
     pub(super) blocked: Vec<String>,
     /// Cache and run directories, by the sandbox they're named for.
     pub(super) dirs: Vec<(String, String)>,
