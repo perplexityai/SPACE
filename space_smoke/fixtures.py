@@ -101,6 +101,7 @@ from space_smoke.capabilities import (
 )
 from space_smoke.adapters import (
     BTRFS_SEND_V1,
+    EcwSdk,
     NODE_MANAGER,
     NODE_TEMPLATE_MANAGER,
     RESTORE_STORAGE_URI_ANNOTATION,
@@ -989,6 +990,24 @@ class ScenarioFixture:
         self._context.warn(message, **evidence)
 
 
+def create_owned_ecw_sandbox(
+    scope: ResourceScope, creator: EcwSdk, template: str, metadata: Mapping[str, str]
+) -> tuple[str, Compensation]:
+    """Arm cleanup by unique metadata before create, then switch ownership to its returned ID."""
+
+    label = {"space_smoke_ecw_create": uuid.uuid4().hex}
+    by_metadata = scope.defer(
+        "kill the ECW sandbox", lambda: creator.kill_matching(label), critical=True
+    )
+    sandbox = creator.create(template=template, timeout=600, metadata={**metadata, **label})
+    sandbox_id = str(sandbox.sandbox_id)
+    cleanup = scope.defer(
+        f"kill ECW sandbox {sandbox_id}", lambda: creator.kill_sandbox(sandbox_id), critical=True
+    )
+    by_metadata.disarm()
+    return sandbox_id, cleanup
+
+
 @dataclass(frozen=True)
 class CommandSandboxFixture(ScenarioFixture):
     """Shared scenario behavior over a command-capable sandbox."""
@@ -1005,6 +1024,7 @@ class CommandSandboxFixture(ScenarioFixture):
     _drain_v2_control: DrainV2Control | None = None
     _create_sandbox: Callable[..., DurableLifecycleSandbox] | None = None
     _processes: ProcessSandbox | None = None
+    _create_ecw_pool_claim: Callable[[str, Mapping[str, str]], tuple[str, Compensation]] | None = None
 
     fixture_name: ClassVar[str] = "command_sandbox"
     timeout_minutes: ClassVar[int] = 30
@@ -1069,6 +1089,18 @@ class CommandSandboxFixture(ScenarioFixture):
         return DrainV2Assertions(
             self, self._drain_v2_control, self._create_sandbox, self._context.scope
         )
+
+    @contextmanager
+    def ecw_pool_claim(self, template: str, metadata: Mapping[str, str]) -> Iterator[str]:
+        """Claim through ECW on Kind, deleting the sandbox before its pool fixture is restored."""
+
+        if self._create_ecw_pool_claim is None:
+            raise SmokeConfigurationError("ECW pool claims require the local Kind backend")
+        sandbox_id, cleanup = self._create_ecw_pool_claim(template, metadata)
+        try:
+            yield sandbox_id
+        finally:
+            cleanup.release()
 
     def delete_sandbox(self, sandbox: CommandSandbox | None = None) -> int:
         """Delete a run-owned sandbox through the selected API adapter."""
@@ -2966,7 +2998,7 @@ class KindAdmin(ScenarioFixture):
             )
         return self._environment_placement_gate
 
-    _ecw_creator: Any = None
+    _ecw_creator: EcwSdk | None = None
 
     def create_ecw_sandbox(self) -> str:
         """A sandbox of this scenario's template created through the ECW API; its bare id.
@@ -2980,17 +3012,9 @@ class KindAdmin(ScenarioFixture):
 
         if self._ecw_creator is None:
             raise SmokeConfigurationError("ECW creates need the ECW SDK surface")
-        creator = self._ecw_creator
-        metadata = {"space_smoke_ecw_create": uuid.uuid4().hex}
-        by_metadata = self._context.scope.defer(
-            "kill the ECW sandbox", lambda: creator.kill_matching(metadata), critical=True
+        sandbox_id, _ = create_owned_ecw_sandbox(
+            self._context.scope, self._ecw_creator, self.sandbox_template_name(), {}
         )
-        sandbox = creator.create(template=self.sandbox_template_name(), timeout=600, metadata=metadata)
-        sandbox_id = str(sandbox.sandbox_id)
-        self._context.scope.defer(
-            f"kill ECW sandbox {sandbox_id}", lambda: creator.kill_sandbox(sandbox_id), critical=True
-        )
-        by_metadata.disarm()
         return sandbox_id
 
     _campaign_control: CampaignControl | None = None

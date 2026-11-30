@@ -104,6 +104,7 @@ from space_smoke.capabilities import (
     SandboxRowState,
     SnapshotRecord,
     WarmPoolCandidate,
+    WarmPoolSelection,
 )
 from space_smoke.runtime import (
     Compensation,
@@ -1538,12 +1539,14 @@ class DrainV2Assertions:
         return self._control.drain_v2_preview(self.node_id)
 
     @contextmanager
-    def readiness_warm_slot(self) -> Iterator[tuple[str, WarmPoolCandidate]]:
+    def readiness_warm_slot(
+        self, shape: KindWarmPoolConfig
+    ) -> Iterator[tuple[WarmPoolSelection, WarmPoolCandidate]]:
         """One real, receipt-owned Kind pool slot on the pinned worker."""
         release = self._control.acquire_cold_create_setup()
         lease = self._scope.defer("release the warm-pool setup lease", release, critical=True)
         try:
-            selection = self._control.prepare_warm_pool("seed", KindWarmPoolConfig(2, 1024))
+            selection = self._control.prepare_warm_pool("seed", shape)
             restore = self._scope.defer(
                 "restore the readiness test's warm-pool configuration",
                 selection.restore,
@@ -1556,7 +1559,7 @@ class DrainV2Assertions:
                     "the ready pool slot is not a running VM on the pinned worker",
                     candidate=asdict(candidate),
                 )
-                yield selection.config_id, candidate
+                yield selection, candidate
             finally:
                 restore.release()
         finally:
@@ -1566,13 +1569,17 @@ class DrainV2Assertions:
         return self._control.warm_pool_candidate(config_id)
 
     def expect_slot_claim(
-        self, sandbox: DurableLifecycleSandbox, candidate: WarmPoolCandidate
+        self, sandbox_id: str, candidate: WarmPoolCandidate
     ) -> None:
-        claimed = self._control.warm_pool_claim_pod(self.bare_id(sandbox.sandbox_id))
+        claimed = self._control.warm_pool_claim_pod(self.bare_id(sandbox_id))
         self._fixture.verify(
-            candidate.sandbox_id == self.bare_id(claimed.sandbox_id)
+            candidate.sandbox_id == self.bare_id(sandbox_id) == claimed.sandbox_id
+            and candidate.pod_name == claimed.pod_name
             and candidate.pod_uid == claimed.pod_uid
-            and candidate.slot_id == claimed.slot_id,
+            and candidate.slot_id == claimed.slot_id
+            and candidate.config_id == claimed.config_id
+            and candidate.node_name == claimed.node_name
+            and claimed.state == "started",
             "the create did not adopt the ready VM",
             candidate=asdict(candidate),
             claimed=asdict(claimed),

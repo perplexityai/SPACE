@@ -1,5 +1,6 @@
 """A v2 drain preview reports what a drain would find on a worker, and changes nothing there."""
 
+import json
 import time
 from dataclasses import asdict
 from typing import Any, cast
@@ -46,8 +47,9 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
         running = drain.create_resident()
         drain.expect_lifecycles({running.sandbox_id: "started"})
 
-    with test.phase("a real unclaimed warm-pool VM is clean and not evicted by the check"):
-        with drain.readiness_warm_slot() as (config_id, candidate):
+    shape = smoke.KindWarmPoolConfig(vcpu=2, memory_mib=1024)
+    with drain.readiness_warm_slot(shape) as (selection, candidate):
+        with test.phase("a real unclaimed warm-pool VM is clean and not evicted by the check"):
             report = drain.preview()
             test.verify(
                 report.get("verdict") == "clean" and report.get("warm_pool_evictions") == 1,
@@ -55,23 +57,26 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
                 report=report,
             )
             test.verify(
-                drain.warm_slot(config_id) == candidate
+                drain.warm_slot(selection.config_id) == candidate
                 and not drain.unschedulable()
                 and drain.drain_phase() is None,
                 "the readiness check changed the pool VM or worker",
                 candidate=asdict(candidate),
             )
-            claimed = drain.create_resident()
-            drain.expect_slot_claim(claimed, candidate)
-            drain.expect_lifecycles({claimed.sandbox_id: "started"})
-            report = drain.preview()
-            claimed_entry = drain.pending_entries(report).get(drain.bare_id(claimed.sandbox_id))
-            test.verify(
-                report.get("verdict") == "clean"
-                and claimed_entry is not None and claimed_entry.get(PENDING_RUNNING_FIELD) is True,
-                "a bound pool claim did not become normal running evacuation work",
-                report=report,
-            )
+        with test.phase("ECW create claims that exact warm VM"):
+            # Default Kind does not enable pool claims on the Native create route.
+            metadata = {"space.resources": json.dumps(asdict(shape))}
+            with test.ecw_pool_claim(selection.template, metadata) as claimed:
+                drain.expect_slot_claim(claimed, candidate)
+                drain.expect_lifecycles({claimed: "started"})
+                report = drain.preview()
+                claimed_entry = drain.pending_entries(report).get(drain.bare_id(claimed))
+                test.verify(
+                    report.get("verdict") == "clean"
+                    and claimed_entry is not None and claimed_entry.get(PENDING_RUNNING_FIELD) is True,
+                    "a bound pool claim did not become normal running evacuation work",
+                    report=report,
+                )
 
     with test.phase("stop a second sandbox on the pinned worker"):
         stopped = cast(StoppableLifecycleSandbox, drain.create_resident())
