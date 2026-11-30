@@ -199,11 +199,8 @@ impl Fixture {
         crate::db::get_sandbox(&self.service.db_conn().unwrap(), id).unwrap()
     }
 
-    pub(super) fn row_count(&self) -> i64 {
-        self.service
-            .db_conn()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM sandboxes", [], |row| row.get(0))
+    pub(super) fn row_count(&self) -> usize {
+        crate::db::read::counts(&self.service.db_conn().unwrap(), crate::db::read::Resident)
             .unwrap()
     }
 

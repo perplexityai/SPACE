@@ -2,6 +2,10 @@ use pplx_space_accounts::JobId;
 
 use tonic::Status;
 
+// Suspend admission skips its plaintext-COW probe, which inspects the host
+// cache directory, for a sandbox with an encrypted volume.
+use crate::service::reconcile::tests::insert_encrypted_test_sandbox;
+
 use super::backup_submission::{
     artifact_backup_execution, captured_suspend_snapshot_metadata, suspend_artifact_metadata,
     suspend_snapshot_metadata,
@@ -166,25 +170,31 @@ async fn set_auto_lifecycle_policy_rejects_local_authority_from_forwarded_servic
 #[tokio::test]
 async fn template_notification_matches_inherited_sandboxes_of_both_authorities() {
     use crate::service::activation_support::internal_request;
-    use crate::service::tests::service_tests::insert_test_sandbox;
     let conn = crate::db::test_conn();
-    let override_json =
-        serde_json::to_string(&pplx_space_net_common::NetworkPolicy::default()).unwrap();
-    for authority in ["cluster", "local"] {
-        for (template, pool, override_policy) in [
+    let override_policy = pplx_space_net_common::NetworkPolicy::default();
+    for authority in [
+        crate::db::PolicyAuthority::Cluster,
+        crate::db::PolicyAuthority::Local,
+    ] {
+        for (template, pool_template, network_policy_override) in [
             ("seed", None, None),
             ("other", None, None),
             ("seed", Some("seed"), None),
-            ("seed", None, Some(override_json.as_str())),
+            ("seed", None, Some(&override_policy)),
         ] {
             let id = uuid::Uuid::now_v7().to_string();
-            insert_test_sandbox(&conn, &id, crate::state::SandboxState::Stopped);
-            conn.execute(
-                "UPDATE sandboxes SET template = ?1, pool_template = ?2,
-                    network_policy_override_json = ?3, network_policy_authority = ?4 WHERE id = ?5",
-                crate::db::fixture::params![template, pool, override_policy, authority, id],
-            )
-            .unwrap();
+            crate::service::reconcile::tests::insert_created_test_sandbox(
+                &conn,
+                &id,
+                SandboxState::Stopped,
+                &crate::service::reconcile::tests::TestCreate {
+                    template: Some(template),
+                    pool_template,
+                    network_policy_override,
+                    network_policy_authority: Some(authority),
+                    ..Default::default()
+                },
+            );
         }
     }
     let service = crate::service::SandboxManagerService::for_test(conn);
@@ -2129,21 +2139,6 @@ use crate::service::tests::service_tests::service_with_runtime_liveness_and_abse
 fn stored_sandbox(service: &SandboxManagerService, id: &str) -> Option<crate::db::SandboxRow> {
     let db = service.db.lock().unwrap();
     crate::db::get_sandbox(&db, id).unwrap()
-}
-
-/// Suspend admission skips its plaintext-COW probe, which inspects the host
-/// cache directory, for a sandbox with an encrypted volume.
-fn insert_encrypted_test_sandbox(
-    conn: &crate::db::Connection,
-    id: &str,
-    state: impl Into<SandboxStatus>,
-) {
-    crate::service::tests::service_tests::insert_test_sandbox(conn, id, state);
-    conn.execute(
-        "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-        [id],
-    )
-    .unwrap();
 }
 
 async fn drain_service_tasks(service: &SandboxManagerService) {

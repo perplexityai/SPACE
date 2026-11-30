@@ -233,17 +233,12 @@ async fn a_completed_operation_snapshot_is_replayed_on_a_sealed_node() {
     let scratch = tempfile::tempdir().unwrap();
     let conn = crate::db::test_conn();
     let sandbox_id = pplx_space_sandbox_model::SandboxId::new().to_string();
-    crate::service::tests::service_tests::insert_test_sandbox(
+    // An encrypted volume skips the plaintext-COW probe of the host cache.
+    crate::service::reconcile::tests::insert_encrypted_test_sandbox(
         &conn,
         &sandbox_id,
         SandboxState::Started,
     );
-    // An encrypted volume skips the plaintext-COW probe of the host cache.
-    conn.execute(
-        "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-        [&sandbox_id],
-    )
-    .unwrap();
     let service = SandboxManagerService::new_with_options(
         conn,
         crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),

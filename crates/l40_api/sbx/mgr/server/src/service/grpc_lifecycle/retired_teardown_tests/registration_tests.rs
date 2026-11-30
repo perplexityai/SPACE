@@ -470,16 +470,12 @@ async fn backup_rerequested_by_artifact_keeps_its_execution_generation() {
                     let db = service.db.lock().unwrap();
                     // The teardown failed and waits for its next drive, so the
                     // running-teardown fallback can't supply the generation.
-                    let teardown_job: JobId = db
-                            .query_row(
-                                "SELECT job_id FROM jobs WHERE kind = ?1 AND subject_id = ?2",
-                                crate::db::fixture::params![
-                                    crate::db::TEARDOWN_SUSPEND_JOB_KIND,
-                                    sandbox_id
-                                ],
-                                |row| row.get(0),
-                            )
-                            .unwrap();
+                    let teardown_job = crate::db::read::sandbox_view(&db, &sandbox_id)
+                        .teardown()
+                        .latest()
+                        .unwrap()
+                        .unwrap()
+                        .job_id;
                         pplx_space_common_jobs::db::fail_job_permanent(
                             db.raw(),
                             &teardown_job,

@@ -230,22 +230,15 @@ fn insert_unstamped_checkpoint(
 ) -> LocalArtifactId {
     let named = LocalArtifactId::new();
     let sandbox_id_string = sandbox_id.to_string();
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO local_artifacts (
-                 local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                 snapshot_name, local_path, created_at
-             ) VALUES (?1, ?2, 'full', 'snapshot', 'checkpoint', ?3, '0')",
-            crate::db::fixture::params![
-                named.to_string(),
-                sandbox_id_string,
-                format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
-            ],
-        )
-        .unwrap();
+    crate::db::publish_named_local_artifact(
+        &service.db.lock().unwrap(),
+        &sandbox_id_string,
+        named,
+        ArtifactKind::Full,
+        &"checkpoint".parse().unwrap(),
+        &format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
+    )
+    .unwrap();
     named
 }
 
@@ -574,16 +567,13 @@ fn release_claim_waits_for_other_local_artifacts_to_back_up() {
     let staged =
         insert_stranded_teardown_suspend_sandbox(&conn, sandbox_id, generation(GENERATION));
     let named = LocalArtifactId::new();
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at
-         ) VALUES (?1, ?2, 'full', 'snapshot', 'checkpoint', ?3, '0')",
-        crate::db::fixture::params![
-            named.to_string(),
-            sandbox_id_string,
-            format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
-        ],
+    crate::db::publish_named_local_artifact(
+        &conn,
+        &sandbox_id_string,
+        named,
+        ArtifactKind::Full,
+        &"checkpoint".parse().unwrap(),
+        &format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
     )
     .unwrap();
 
