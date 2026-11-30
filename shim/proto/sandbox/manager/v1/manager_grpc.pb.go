@@ -101,7 +101,6 @@ const (
 	SandboxManager_SpacedCloseLoopbackBridge_FullMethodName              = "/space.sandbox.manager.v1.SandboxManager/SpacedCloseLoopbackBridge"
 	SandboxManager_ServicePortIngress_FullMethodName                     = "/space.sandbox.manager.v1.SandboxManager/ServicePortIngress"
 	SandboxManager_AdoptPoolSandbox_FullMethodName                       = "/space.sandbox.manager.v1.SandboxManager/AdoptPoolSandbox"
-	SandboxManager_Wait_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Wait"
 	SandboxManager_CloneFromDonor_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/CloneFromDonor"
 	SandboxManager_ExportSnapshot_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/ExportSnapshot"
 	SandboxManager_ImportSnapshot_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/ImportSnapshot"
@@ -380,9 +379,6 @@ type SandboxManagerClient interface {
 	ServicePortIngress(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[v11.ServicePortIngressFrame, v11.ServicePortIngressFrame], error)
 	// Internal: find a paused pool sandbox, reassign to user, resume it.
 	AdoptPoolSandbox(ctx context.Context, in *AdoptPoolSandboxRequest, opts ...grpc.CallOption) (*AdoptPoolSandboxResponse, error)
-	// Wait for stopped, failed, suspended, quarantined, or a failed cleanup, or time out.
-	// Quarantine completes the wait without implying that runtime or files were removed.
-	Wait(ctx context.Context, in *WaitRequest, opts ...grpc.CallOption) (*WaitResponse, error)
 	// Clone a paused donor sandbox to create a new sandbox (for pool cloning).
 	CloneFromDonor(ctx context.Context, in *CloneFromDonorRequest, opts ...grpc.CallOption) (*CloneFromDonorResponse, error)
 	// Export a sandbox snapshot for cross-node resume or external persistence.
@@ -1265,16 +1261,6 @@ func (c *sandboxManagerClient) AdoptPoolSandbox(ctx context.Context, in *AdoptPo
 	return out, nil
 }
 
-func (c *sandboxManagerClient) Wait(ctx context.Context, in *WaitRequest, opts ...grpc.CallOption) (*WaitResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(WaitResponse)
-	err := c.cc.Invoke(ctx, SandboxManager_Wait_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *sandboxManagerClient) CloneFromDonor(ctx context.Context, in *CloneFromDonorRequest, opts ...grpc.CallOption) (*CloneFromDonorResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CloneFromDonorResponse)
@@ -1629,9 +1615,6 @@ type SandboxManagerServer interface {
 	ServicePortIngress(grpc.BidiStreamingServer[v11.ServicePortIngressFrame, v11.ServicePortIngressFrame]) error
 	// Internal: find a paused pool sandbox, reassign to user, resume it.
 	AdoptPoolSandbox(context.Context, *AdoptPoolSandboxRequest) (*AdoptPoolSandboxResponse, error)
-	// Wait for stopped, failed, suspended, quarantined, or a failed cleanup, or time out.
-	// Quarantine completes the wait without implying that runtime or files were removed.
-	Wait(context.Context, *WaitRequest) (*WaitResponse, error)
 	// Clone a paused donor sandbox to create a new sandbox (for pool cloning).
 	CloneFromDonor(context.Context, *CloneFromDonorRequest) (*CloneFromDonorResponse, error)
 	// Export a sandbox snapshot for cross-node resume or external persistence.
@@ -1893,9 +1876,6 @@ func (UnimplementedSandboxManagerServer) ServicePortIngress(grpc.BidiStreamingSe
 }
 func (UnimplementedSandboxManagerServer) AdoptPoolSandbox(context.Context, *AdoptPoolSandboxRequest) (*AdoptPoolSandboxResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AdoptPoolSandbox not implemented")
-}
-func (UnimplementedSandboxManagerServer) Wait(context.Context, *WaitRequest) (*WaitResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method Wait not implemented")
 }
 func (UnimplementedSandboxManagerServer) CloneFromDonor(context.Context, *CloneFromDonorRequest) (*CloneFromDonorResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CloneFromDonor not implemented")
@@ -3312,24 +3292,6 @@ func _SandboxManager_AdoptPoolSandbox_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
-func _SandboxManager_Wait_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(WaitRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(SandboxManagerServer).Wait(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: SandboxManager_Wait_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(SandboxManagerServer).Wait(ctx, req.(*WaitRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _SandboxManager_CloneFromDonor_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CloneFromDonorRequest)
 	if err := dec(in); err != nil {
@@ -3696,10 +3658,6 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AdoptPoolSandbox",
 			Handler:    _SandboxManager_AdoptPoolSandbox_Handler,
-		},
-		{
-			MethodName: "Wait",
-			Handler:    _SandboxManager_Wait_Handler,
 		},
 		{
 			MethodName: "CloneFromDonor",

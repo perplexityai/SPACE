@@ -25,7 +25,7 @@ use pplx_space_sbx_mgr_client::proto::{
     ListSnapshotsRequest, ListTemplatesRequest, PauseRequest, ResumeRequest, RollbackRequest,
     SandboxInfo, SandboxListElement, SetAutoLifecyclePolicyRequest, SetNetworkPolicyRequest,
     SnapshotType, SpacedStartProcessRequest, StartRequest, StateRequest, StatsRequest, StopRequest,
-    SuspendRequest, SuspendSnapshotFormat, UpdateRequest, WaitRequest, WakeRequest,
+    SuspendRequest, SuspendSnapshotFormat, UpdateRequest, WakeRequest,
 };
 
 const FACET_NETWORK_POLICY: &str = "network-policies";

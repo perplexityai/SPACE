@@ -484,8 +484,8 @@ fn boot_activity(
     boot: SandboxActivationAttemptId,
 ) -> BootActivity {
     let state = state.into();
-    // Quarantine completes a wait but can recover to started on the same
-    // execution.
+    // `completes_wait` holds for quarantine, but a quarantined row can recover
+    // to started on the same execution.
     if current != Some(boot)
         || (state.completes_wait() && !state.is_unowned(SandboxState::Quarantined))
     {

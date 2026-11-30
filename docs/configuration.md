@@ -152,10 +152,8 @@ because disabling it by mistake would leave every create queued forever.
 
 A node-local cleanup that owns a sandbox is not a lifecycle state. Sandbox
 manager publishes it as `cleanup.state` (`REQUIRED` or `FAILED`) on `State`,
-`Wait`, `List` and `ListBuildReferencingSandboxes`, beside the lifecycle the
-cleanup is over (`STOPPING`, `DELETING` or `SUSPENDING`). `Wait` answers only
-once the wait completes, which a cleanup does only when it has failed, so it
-reports `FAILED` and never `REQUIRED`. The retired `CLEANUP_REQUIRED` and
+`List` and `ListBuildReferencingSandboxes`, beside the lifecycle the cleanup is
+over (`STOPPING`, `DELETING` or `SUSPENDING`). The retired `CLEANUP_REQUIRED` and
 `CLEANUP_FAILED` lifecycle values are reserved, and readers, the shim included,
 treat them as unknown, so don't roll sandbox manager back to a release that can
 publish them. Rolling sandbox manager back past the release that adds

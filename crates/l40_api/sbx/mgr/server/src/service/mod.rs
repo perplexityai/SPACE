@@ -164,7 +164,7 @@ use crate::proto::{
     SuspendRequest, SuspendResponse, TeardownSuspendAction, TeardownSuspendOutcome, TemplateInfo,
     TemplateNetworkPolicyUpdatedRequest, TemplateNetworkPolicyUpdatedResponse,
     TouchAutoLifecycleRequest, TouchAutoLifecycleResponse, UpdateRequest, UpdateResponse,
-    WaitRequest, WaitResponse, WakeRequest, WakeResponse, WakeTransition, spaced_write_request,
+    WakeRequest, WakeResponse, WakeTransition, spaced_write_request,
 };
 use crate::runtime_reconciliation::{mark_quarantined_best_effort, observe_vm_state};
 use crate::state::{CleanupState, SandboxState, SandboxStatus, SandboxStatusEventDetails};

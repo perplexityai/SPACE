@@ -2,7 +2,6 @@
 
 use crate::proto::{
     SandboxCleanup, SandboxCleanupState, SandboxInfo, SandboxLifecycleState, SandboxListElement,
-    WaitResponse,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -208,12 +207,6 @@ impl SandboxInfo {
 }
 
 impl SandboxListElement {
-    pub fn observed_status(&self) -> Result<ObservedStatus, LifecycleObservationError> {
-        decode_status(self.lifecycle, self.cleanup.as_ref())
-    }
-}
-
-impl WaitResponse {
     pub fn observed_status(&self) -> Result<ObservedStatus, LifecycleObservationError> {
         decode_status(self.lifecycle, self.cleanup.as_ref())
     }

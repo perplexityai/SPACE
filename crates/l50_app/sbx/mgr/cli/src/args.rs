@@ -644,12 +644,4 @@ pub(super) enum Commands {
         #[arg(long)]
         blocking: bool,
     },
-    /// Wait for a sandbox to reach a terminal state (stopped, failed, suspended)
-    Wait {
-        /// Sandbox ID, long UUID prefix, or short label
-        sandbox_id: SandboxSelector,
-        /// Timeout in seconds
-        #[arg(long)]
-        timeout: Option<u32>,
-    },
 }
