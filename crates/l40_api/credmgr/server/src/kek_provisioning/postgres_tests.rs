@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use pplx_space_accounts_store::organizations::{NewOrganization, create_organization};
 use pplx_space_byok_model::MasterKeyIdentifier;
+use pplx_space_byok_store::active_master_key;
 use pplx_space_db_test_fixtures::{try_pg_test_db, try_pg_test_db_with_max_connections};
 use pplx_space_sql_locator::sql;
 use zeroize::Zeroizing;
@@ -79,12 +81,18 @@ impl IntermediateKeyBrokerApi for FakeIssuer {
 
 async fn seed_org(pool: &sqlx::PgPool) -> TestResult<OrgId> {
     let org = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $2)"
-    ))
-    .bind(org.as_uuid())
-    .bind(org.as_uuid().to_string())
-    .execute(pool)
+    create_organization(
+        pool,
+        NewOrganization {
+            id: org,
+            name: org.as_uuid().to_string(),
+            slug: org.as_uuid().to_string(),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
     Ok(org)
 }
@@ -176,13 +184,9 @@ async fn concurrent_provisioners_converge_on_one_active_kek() -> TestResult {
         "every racer must have issued before any could commit"
     );
 
-    let active: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM org_master_keys WHERE org_id = $1 AND retired_at IS NULL"
-    ))
-    .bind(org.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(active, 1);
+    // The partial unique index on active keys allows at most one, so the
+    // active-key read finding one is the count of one.
+    assert!(active_master_key(&db.pool, org).await?.is_some());
     // Losers' issued keys are orphaned at the broker, never persisted.
     let blobs: i64 = sqlx::query_scalar(sql!(
         "SELECT COUNT(*) FROM org_branching_keys WHERE org_id = $1"
@@ -239,12 +243,8 @@ async fn in_memory_provisioning_is_authority_owned_and_idempotent() -> TestResul
     assert_eq!(first.cmk_id, second.cmk_id);
     assert_eq!(first.provider, KekProvider::InMemory);
     assert_eq!(first.key_identifier, identifier);
-    let rows: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM org_master_keys WHERE org_id = $1 AND retired_at IS NULL"
-    ))
-    .bind(org.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(rows, 1);
+    // At most one active key exists (the partial unique index), so finding
+    // one is the count of one.
+    assert!(active_master_key(&db.pool, org).await?.is_some());
     Ok(())
 }

@@ -3,6 +3,8 @@ use pplx_space_accounts::NodeId;
 use super::*;
 use pplx_space_cluster_trigger_queue::{enqueue_triggers, queued_triggers};
 use pplx_space_db_test_fixtures::{TestDb, TestDbResult, pg_test_db};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use rstest::{fixture, rstest};
 
 #[test]
@@ -57,6 +59,24 @@ struct GhostFanoutFixture {
     db: TestDb,
 }
 
+/// Insert `node_id`'s `nodes` row only, with no `node_k8s` row: a Kubernetes
+/// worker in its initial `registered` state, with no address.
+async fn register_worker(db: &TestDb, node_id: NodeId) -> TestDbResult<()> {
+    register_node(
+        &db.pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: None,
+            role: SpaceNodeRole::Worker,
+            managed_by: NodeManagedBy::Kubernetes,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// Two enqueued-and-claimed Kubernetes worker triggers: `live-node` is present
 /// in the resolver's reflector snapshot, `ghost-node` is absent from it.
 #[fixture]
@@ -65,21 +85,22 @@ async fn ghost_fanout_fixture() -> TestDbResult<GhostFanoutFixture> {
     let live_node_id = NodeId::new();
     let ghost_node_id = NodeId::new();
     for (node_id, node_name) in [(live_node_id, "live-node"), (ghost_node_id, "ghost-node")] {
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO nodes (id, role, managed_by, state)
-             VALUES ($1, $2, $3, 'registered')"
-        ))
-        .bind(node_id)
-        .bind(SpaceNodeRole::Worker)
-        .bind(NodeManagedBy::Kubernetes)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-        ))
-        .bind(node_id)
-        .bind(node_name)
-        .execute(&db.pool)
+        // The fanout resolves a node by its Kubernetes name alone.
+        let mut conn = db.pool.acquire().await?;
+        register_k8s_node(
+            &mut *conn,
+            K8sNodeRegistration {
+                node_id,
+                name: node_name,
+                uid: &format!("{node_name}-uid"),
+                role: SpaceNodeRole::Worker,
+                address: None,
+                state: "registered",
+                manage_state: false,
+                instance_id: None,
+            },
+            |_| {},
+        )
         .await?;
     }
     enqueue_triggers(
@@ -145,17 +166,19 @@ async fn fanout_resolves_live_nodes_once_and_dead_letters_ghosts_without_resolvi
         *resolver.resolved_node_names.lock().await,
         vec!["live-node".to_string()]
     );
-    let states = sqlx::query_as::<_, (NodeId, bool, String)>(pplx_space_sql_locator::sql!(
-        "SELECT node_id, dead_at IS NOT NULL, dead_reason
-         FROM node_reconcile_triggers
-         WHERE node_id = ANY($1)"
-    ))
-    .bind([*live_node_id, *ghost_node_id])
-    .fetch_all(&db.pool)
-    .await?
-    .into_iter()
-    .map(|(node_id, dead, reason)| (node_id, (dead, reason)))
-    .collect::<BTreeMap<_, _>>();
+    let states = queued_triggers(&db.pool, &[*live_node_id, *ghost_node_id])
+        .await?
+        .into_iter()
+        .map(|trigger| {
+            (
+                trigger.node_id,
+                (
+                    trigger.dead_at.is_some(),
+                    trigger.dead_reason.unwrap_or_default(),
+                ),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     assert!(states[live_node_id].0);
     assert!(states[live_node_id].1.contains("invalid node-api endpoint"));
     assert!(states[ghost_node_id].0);
@@ -223,15 +246,7 @@ async fn a_claimed_firewall_rules_trigger_requests_only_a_wakeup() -> TestDbResu
     let firewall_rules_only = NodeId::new();
     let mixed = NodeId::new();
     for node_id in [firewall_rules_only, mixed] {
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO nodes (id, role, managed_by, state)
-             VALUES ($1, $2, $3, 'registered')"
-        ))
-        .bind(node_id)
-        .bind(SpaceNodeRole::Worker)
-        .bind(NodeManagedBy::Kubernetes)
-        .execute(&db.pool)
-        .await?;
+        register_worker(&db, node_id).await?;
     }
     enqueue_triggers(&db.pool, [mixed], ReconcileReason::NodeUpdated).await?;
     enqueue_triggers(

@@ -5,6 +5,8 @@ use k8s_openapi::api::authentication::v1::UserInfo;
 use kube::client::{Body, ClientBuilder};
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{TestDb, TestDbResult, insert_ready_worker_node, pg_test_db};
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sql_locator::sql;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -17,14 +19,23 @@ pub(crate) async fn registered_node_db() -> TestDbResult<(TestDb, NodeId)> {
     let db = pg_test_db().await?;
     let id = NodeId::new();
     insert_ready_worker_node(&db.pool, id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-    ))
-    .bind(id)
-    .bind(TEST_NODE_NAME)
-    .bind(TEST_NODE_UID)
-    .execute(&db.pool)
+    let mut conn = db.pool.acquire().await?;
+    register_k8s_node(
+        &mut *conn,
+        K8sNodeRegistration {
+            node_id: id,
+            name: TEST_NODE_NAME,
+            uid: TEST_NODE_UID,
+            role: NodeRole::Worker,
+            address: None,
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    drop(conn);
     Ok((db, id))
 }
 
