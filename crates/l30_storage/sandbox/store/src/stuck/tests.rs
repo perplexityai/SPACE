@@ -266,12 +266,27 @@ async fn refuses_unordered_bounds() -> TestResult {
 /// production, and every row has its own `lifecycle_changed_at`, the census
 /// reads one of the indexes on `lifecycle` rather than scanning the table.
 /// Either index is fine; which one the planner picks is not pinned.
+///
+/// 5,000 settled rows are enough. The table is smaller than the sample
+/// `ANALYZE` takes, so it reads every row and the statistics and the plan
+/// come out the same on every run, and a scan of the whole table still costs
+/// the planner several times the index read.
+///
+/// The settled rows go in with `session_replication_role = replica`, which
+/// skips the two foreign-key checks Postgres runs per inserted row, on
+/// `user_id` and `org_id`; they were about half of the insert. The seed user
+/// and org exist, which the test checks after the insert. The setting also
+/// skips ordinary triggers, and `sandboxes` has none that fire on insert.
 #[tokio::test(flavor = "current_thread")]
 async fn census_reads_a_lifecycle_index_not_the_table() -> TestResult {
     Box::pin(async {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
+        let mut tx = db.pool.begin().await?;
+        sqlx::query(sql!("SET LOCAL session_replication_role = replica"))
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(sql!(
             "INSERT INTO sandboxes
                 (id, user_id, org_id, managed_by, lifecycle, template_id,
@@ -279,13 +294,22 @@ async fn census_reads_a_lifecycle_index_not_the_table() -> TestResult {
              SELECT space_uuid_v7(), $1, $2, $3,
                     (ARRAY['started', 'suspended', 'stopped', 'failed'])[1 + n % 4],
                     'tmpl-stuck-test', 1, NOW() - n * INTERVAL '1 second'
-               FROM generate_series(1, 20000) AS n"
+               FROM generate_series(1, 5000) AS n"
         ))
         .bind(SEED_USER_ID)
         .bind(SEED_ORG_ID)
         .bind(SubstrateKind::Kubernetes)
-        .execute(&db.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        let dangling: i64 = sqlx::query_scalar(sql!(
+            "SELECT COUNT(*) FROM sandboxes s
+              WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id)
+                 OR NOT EXISTS (SELECT 1 FROM organizations o WHERE o.id = s.org_id)"
+        ))
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(dangling, 0, "seeded rows reference a missing user or org");
         for lifecycle in ["restoring", "creating", "deleting"] {
             for _ in 0..5 {
                 insert_aged(&db.pool, lifecycle, 2 * HOUR).await?;
