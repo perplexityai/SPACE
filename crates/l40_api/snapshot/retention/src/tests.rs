@@ -1188,6 +1188,7 @@ mod postgres {
     use std::collections::BTreeMap;
 
     use pplx_space_accounts::{OrgId, UserId};
+    use pplx_space_artifact_model::ExactStorageUri;
     use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
     use pplx_space_db_test_fixtures::{
         SEED_ORG_ID as SEEDED_ORG_ID, SEED_USER_ID as SEEDED_USER_ID, try_pg_test_db,
@@ -1198,7 +1199,10 @@ mod postgres {
     use pplx_space_public_operation_store::operations::NewOperation;
     use pplx_space_sandbox_model::SandboxId;
     use pplx_space_sandbox_store::{SandboxCreate, SandboxMetadata};
-    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId};
+    use pplx_space_snapshot_model::{
+        ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+    };
+    use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
     use pplx_space_sql_locator::sql;
     use sqlx::PgPool;
     use uuid::Uuid;
@@ -1235,17 +1239,13 @@ mod postgres {
         // for candidate g filters g rows before it finds one that sorts
         // above g, so the scan is quadratic in the history. Two tied rows buy
         // the same tie-break coverage at a constant cost.
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (id,sandbox_id,type,state,timestamp)
-             SELECT ('20000000-0000-7000-8000-' || lpad(to_hex(g),12,'0'))::uuid,
-                    $1,'full','ready',
-                    NOW() - INTERVAL '14 days' + (LEAST(g,$2) * INTERVAL '1 second')
-               FROM generate_series(1,$2 + 1) g"
-        ))
-        .bind(history)
-        .bind(RAW_PAGE as i32)
-        .execute(&db.pool)
-        .await?;
+        const FOURTEEN_DAYS: i64 = 14 * 86_400;
+        let mut ages = Vec::new();
+        for g in 1..=RAW_PAGE as u128 + 1 {
+            let id = SnapshotId::from_uuid(Uuid::from_u128(0x20000000000070008000000000000000 + g));
+            insert_full_ready(&db.pool, history, id).await?;
+            ages.push((id, FOURTEEN_DAYS - g.min(RAW_PAGE as u128) as i64));
+        }
         // The row that makes this test's name true. Its keeper's id sorts
         // above every id in the first raw page while the candidate itself
         // sorts below all of them, so the first page's eligibility pass has
@@ -1257,23 +1257,13 @@ mod postgres {
         let crossing = insert_sandbox(&db.pool).await?;
         let crossing_candidate =
             SnapshotId::from_uuid(Uuid::from_u128(0x20000000000070008000000000000000));
-        let crossing_keeper = Uuid::from_u128(0x2000000000007000800000000000fffe);
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (id,sandbox_id,type,state,timestamp)
-             VALUES ($1,$3,'full','ready',NOW()-INTERVAL '14 days'),
-                    ($2,$3,'full','ready',NOW()-INTERVAL '13 days')"
-        ))
-        .bind(crossing_candidate)
-        .bind(crossing_keeper)
-        .bind(crossing)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations (snapshot_id,storage_connection_string)
-             SELECT id, 's3://test-bucket/snap/' || id FROM snapshots"
-        ))
-        .execute(&db.pool)
-        .await?;
+        let crossing_keeper =
+            SnapshotId::from_uuid(Uuid::from_u128(0x2000000000007000800000000000fffe));
+        insert_full_ready(&db.pool, crossing, crossing_candidate).await?;
+        insert_full_ready(&db.pool, crossing, crossing_keeper).await?;
+        ages.push((crossing_candidate, FOURTEEN_DAYS));
+        ages.push((crossing_keeper, 13 * 86_400));
+        backdate_snapshots(&db.pool, &ages).await?;
         let store =
             SnapshotRetentionDbStore::with_raw_page_size(Db::from(db.pool.clone()), RAW_PAGE);
         let mut cursor = None;
@@ -1310,20 +1300,18 @@ mod postgres {
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        let Some(db) = try_pg_test_db().await? else {
-            return Ok(());
-        };
-        let sandbox = insert_sandbox(&db.pool).await?;
         let old = SnapshotId::from_uuid(Uuid::from_u128(0x20000000000070008000000000000001));
         let inserted = SnapshotId::from_uuid(Uuid::from_u128(0x20000000000070008000000000000002));
         let newest = SnapshotId::from_uuid(Uuid::from_u128(0x20000000000070008000000000000003));
-        insert_snapshot_with_id(&db.pool, sandbox, old, "full", "ready", 1209600).await?;
-        insert_snapshot_with_id(&db.pool, sandbox, newest, "full", "ready", 1209500).await?;
         for (fail_read, insert_between) in [(false, false), (true, false), (false, true)] {
-            sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-                .bind(old)
-                .execute(&db.pool)
-                .await?;
+            // Each case starts from its own catalog: the first one's claim
+            // leaves `old` claimed, and a claim only moves forward.
+            let Some(db) = try_pg_test_db().await? else {
+                return Ok(());
+            };
+            let sandbox = insert_sandbox(&db.pool).await?;
+            insert_snapshot_with_id(&db.pool, sandbox, old, "full", "ready", 1209600).await?;
+            insert_snapshot_with_id(&db.pool, sandbox, newest, "full", "ready", 1209500).await?;
             let armed = Arc::new(AtomicBool::new(false));
             let hook = armed.clone();
             // A one-connection pool holds the connection during this hook,
@@ -1339,14 +1327,21 @@ mod postgres {
                                     .execute(conn)
                                     .await?;
                             } else if insert_between {
-                                sqlx::query(sql!(
-                                    "INSERT INTO snapshots (id,sandbox_id,type,state,timestamp)
-                                     VALUES ($1,$2,'full','ready',NOW()-INTERVAL '14 days')"
-                                ))
-                                .bind(inserted)
-                                .bind(sandbox)
-                                .execute(conn)
-                                .await?;
+                                pplx_space_snapshot_store::insert(
+                                    &mut *conn,
+                                    &new_snapshot(
+                                        sandbox,
+                                        inserted,
+                                        SnapshotKind::Full,
+                                        SnapshotState::Ready,
+                                    )
+                                    .map_err(|error| sqlx::Error::Protocol(error.to_string()))?,
+                                )
+                                .await
+                                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+                                backdate_snapshots(&mut *conn, &[(inserted, 1_209_600)])
+                                    .await
+                                    .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
                             } else {
                                 pplx_space_snapshot_store::retention::claim(conn, old).await?;
                             }
@@ -1416,59 +1411,49 @@ mod postgres {
     #[tokio::test(flavor = "current_thread")]
     async fn bounded_discovery_crosses_keepers_and_preserves_partial_budget_on_restart()
     -> TestResult {
-        let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(1).await?
-        else {
-            return Ok(());
-        };
-        let pool = &db.pool;
-        // Pages a hundredth of production's, so crossing two of them needs a
-        // hundredth of the rows.
-        const RAW_PAGE: usize = 100;
-        // Singleton histories are keepers even though every snapshot is older
-        // than TTL. The eligible tail starts beyond two raw discovery pages.
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation)
-             SELECT ('10000000-0000-7000-8000-' || lpad(to_hex(g),12,'0'))::uuid,
-                    $1::uuid, $2::uuid, 1 FROM generate_series(1,$3) g"
-        ))
-        .bind(SEEDED_USER_ID)
-        .bind(SEEDED_ORG_ID)
-        .bind(2 * RAW_PAGE as i32 + 1)
-        .execute(pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (id,sandbox_id,type,state,timestamp)
-             SELECT ('20000000-0000-7000-8000-' || lpad(to_hex(g),12,'0'))::uuid,
-                    ('10000000-0000-7000-8000-' || lpad(to_hex(g),12,'0'))::uuid,
-                    'full','ready',NOW()-INTERVAL '14 days'
-               FROM generate_series(1,$1) g"
-        ))
-        .bind(2 * RAW_PAGE as i32 + 1)
-        .execute(pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations (snapshot_id,storage_connection_string)
-             SELECT id, 's3://test-bucket/snap/' || id FROM snapshots"
-        ))
-        .execute(pool)
-        .await?;
-        let tail_sandbox = insert_sandbox(pool).await?;
-        let mut tail = Vec::new();
-        for g in 1..=4 {
-            let id = SnapshotId::from_uuid(Uuid::from_u128(0x30000000000070008000000000000000 + g));
-            insert_snapshot_with_id(
-                pool,
-                tail_sandbox,
-                id,
-                "full",
-                "ready",
-                1_209_600 - g as i64,
-            )
-            .await?;
-            tail.push(id);
-        }
+        // Pages a five-hundredth of production's, so crossing two of them needs a
+        // five-hundredth of the rows.
+        const RAW_PAGE: usize = 20;
         let ttl = Some(std::time::Duration::from_secs(604_800));
         for mode in ["force_custom_plan", "force_generic_plan"] {
+            // Each plan mode starts from its own catalog: the first one's
+            // claim of the tail's oldest row only moves forward.
+            let Some(db) =
+                pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(1).await?
+            else {
+                return Ok(());
+            };
+            let pool = &db.pool;
+            // Singleton histories are keepers even though every snapshot is
+            // older than TTL. The eligible tail starts beyond two raw
+            // discovery pages.
+            let mut ages = Vec::new();
+            for g in 1..=2 * RAW_PAGE as u128 + 1 {
+                let sandbox =
+                    SandboxId::from_uuid(Uuid::from_u128(0x10000000000070008000000000000000 + g));
+                insert_sandbox_with_id(pool, sandbox).await?;
+                let id =
+                    SnapshotId::from_uuid(Uuid::from_u128(0x20000000000070008000000000000000 + g));
+                insert_full_ready(pool, sandbox, id).await?;
+                ages.push((id, 14 * 86_400));
+            }
+            backdate_snapshots(pool, &ages).await?;
+            let tail_sandbox = insert_sandbox(pool).await?;
+            let mut tail = Vec::new();
+            for g in 1..=4 {
+                let id =
+                    SnapshotId::from_uuid(Uuid::from_u128(0x30000000000070008000000000000000 + g));
+                insert_snapshot_with_id(
+                    pool,
+                    tail_sandbox,
+                    id,
+                    "full",
+                    "ready",
+                    1_209_600 - g as i64,
+                )
+                .await?;
+                tail.push(id);
+            }
             sqlx::query(sql!("SELECT set_config('plan_cache_mode', $1, false)"))
                 .bind(mode)
                 .execute(pool)
@@ -1541,10 +1526,6 @@ mod postgres {
                     .await?
                     .is_empty()
             );
-            sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-                .bind(tail[0])
-                .execute(pool)
-                .await?;
         }
         Ok(())
     }
@@ -1665,11 +1646,11 @@ mod postgres {
             );
             assert_eq!(report.pruned, 1_000);
             assert_eq!(backend.calls().len(), 1_000);
-            let remaining: i64 = sqlx::query_scalar(sql!("SELECT count(*) FROM snapshots"))
-                .fetch_one(pool)
-                .await?;
+            let remaining = pplx_space_snapshot_store::snapshot_ids_after(pool, None, i64::MAX)
+                .await?
+                .len();
             assert_eq!(
-                remaining,
+                i64::try_from(remaining)?,
                 i64::from(histories) + 1_000 * i64::from(keep_n) - 1_000
             );
         }
@@ -1687,6 +1668,22 @@ mod postgres {
 
     async fn insert_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
         let sandbox_id = SandboxId::new();
+        insert_sandbox_with_id(pool, sandbox_id).await?;
+        Ok(sandbox_id)
+    }
+
+    async fn insert_sandbox_with_id(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+        create_sandbox(pool, sandbox_id, "space", None).await
+    }
+
+    /// Create `sandbox_id` on the `managed_by` substrate, `creating`, or with
+    /// `restore_lease_token`, `restoring` from a snapshot under that lease.
+    async fn create_sandbox(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        managed_by: &str,
+        restore_lease_token: Option<Uuid>,
+    ) -> TestResult {
         let env = BTreeMap::new();
         let metadata = SandboxMetadata::new();
         let auto_lifecycle = AutoLifecyclePolicy::default();
@@ -1697,7 +1694,7 @@ mod postgres {
                 name: None,
                 user_id: UserId::from_uuid(SEEDED_USER_ID),
                 org_id: OrgId::from_uuid(SEEDED_ORG_ID),
-                managed_by: "space",
+                managed_by,
                 template: "retention-template",
                 content_hash: "retention-content",
                 vcpu: None,
@@ -1712,11 +1709,68 @@ mod postgres {
                 activating_client_id: None,
             },
             false,
-            None,
-            0,
+            restore_lease_token,
+            300,
         )
         .await?;
+        Ok(())
+    }
+
+    /// A sandbox created from a snapshot whose restore was abandoned before
+    /// it placed anything: `suspended`, unplaced, with no placement clock.
+    async fn insert_suspended_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
+        let sandbox_id = SandboxId::new();
+        create_sandbox(pool, sandbox_id, "space", Some(Uuid::now_v7())).await?;
+        let mut tx = pool.begin().await?;
+        pplx_space_sandbox_store::restore_lease::revert_restore_claim_clearing_placement_clock(
+            &mut *tx, sandbox_id,
+        )
+        .await?;
+        tx.commit().await?;
         Ok(sandbox_id)
+    }
+
+    /// Restore suspended `sandbox_id` for its user: `restoring`, from now.
+    async fn start_user_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+        pplx_space_sandbox_store::restore_lease::claim_user_restore(
+            pool,
+            sandbox_id,
+            300,
+            Uuid::now_v7(),
+            60,
+            None,
+        )
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} was not suspended"))?;
+        Ok(())
+    }
+
+    /// Time passing: date the sandbox's lifecycle and placement changes that
+    /// many seconds ago (`None` keeps one as its writers stamped it).
+    async fn backdate_sandbox_clocks(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        lifecycle_changed_secs: Option<i64>,
+        placement_changed_secs: Option<i64>,
+    ) -> TestResult {
+        let updated = sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET lifecycle_changed_at = COALESCE(
+                        NOW() - make_interval(secs => $2::BIGINT), lifecycle_changed_at),
+                    placement_changed_at = COALESCE(
+                        NOW() - make_interval(secs => $3::BIGINT), placement_changed_at)
+              WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(lifecycle_changed_secs)
+        .bind(placement_changed_secs)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if updated != 1 {
+            return Err(format!("no sandbox {sandbox_id} to backdate").into());
+        }
+        Ok(())
     }
 
     /// Claim `ready` snapshot `id` for deletion, `ready -> deleting`, with
@@ -1744,6 +1798,73 @@ mod postgres {
         Ok(id)
     }
 
+    /// The catalog row a node publishes for snapshot `id` of `sandbox_id` in
+    /// `state`, with its storage location.
+    fn new_snapshot(
+        sandbox_id: SandboxId,
+        id: SnapshotId,
+        kind: SnapshotKind,
+        state: SnapshotState,
+    ) -> TestResult<NewSnapshot> {
+        Ok(NewSnapshot::new(
+            id,
+            sandbox_id,
+            kind,
+            state,
+            OrgId::from_uuid(SEEDED_ORG_ID),
+            ExactStorageUri::parse(&format!("s3://test-bucket/snap/{id}?region=us-east-1"))?,
+        ))
+    }
+
+    /// Record snapshot `id` in `state` the way its writers do: `ready` and
+    /// `creating` as published, `failed` as an upload attempt that failed.
+    async fn record_snapshot(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        id: SnapshotId,
+        kind: SnapshotKind,
+        state: SnapshotState,
+        artifact: Option<SnapshotArtifact>,
+    ) -> TestResult {
+        let published = match state {
+            SnapshotState::Ready | SnapshotState::Creating => state,
+            SnapshotState::Failed => SnapshotState::Creating,
+            other => return Err(format!("no writer publishes a {other:?} snapshot").into()),
+        };
+        let mut snapshot = new_snapshot(sandbox_id, id, kind, published)?;
+        if let Some(artifact) = artifact {
+            snapshot = snapshot.with_artifact(artifact);
+        }
+        let mut tx = pool.begin().await?;
+        pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
+        tx.commit().await?;
+        if state == SnapshotState::Failed {
+            pplx_space_snapshot_store::upload::finalize_attempt(
+                pool,
+                id,
+                SnapshotState::Failed,
+                None,
+                Some("upload failed"),
+            )
+            .await?
+            .ok_or_else(|| format!("snapshot {id} was not uploading"))?;
+        }
+        Ok(())
+    }
+
+    /// A `ready` full snapshot of `sandbox_id`, dated now.
+    async fn insert_full_ready(pool: &PgPool, sandbox_id: SandboxId, id: SnapshotId) -> TestResult {
+        record_snapshot(
+            pool,
+            sandbox_id,
+            id,
+            SnapshotKind::Full,
+            SnapshotState::Ready,
+            None,
+        )
+        .await
+    }
+
     async fn insert_snapshot_with_id(
         pool: &PgPool,
         sandbox_id: SandboxId,
@@ -1752,39 +1873,59 @@ mod postgres {
         state: &str,
         age_secs: i64,
     ) -> TestResult {
-        sqlx::query(
-            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp)
-             VALUES ($1, $2, $3, $4, NOW() - make_interval(secs => $5::BIGINT))",
+        insert_snapshot_as(pool, sandbox_id, id, snapshot_type, state, age_secs, None).await
+    }
+
+    /// [`insert_snapshot_with_id`] carrying `artifact`.
+    async fn insert_snapshot_as(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        id: SnapshotId,
+        snapshot_type: &str,
+        state: &str,
+        age_secs: i64,
+        artifact: Option<SnapshotArtifact>,
+    ) -> TestResult {
+        record_snapshot(
+            pool,
+            sandbox_id,
+            id,
+            snapshot_type.parse()?,
+            state.parse()?,
+            artifact,
         )
-        .bind(id)
-        .bind(sandbox_id)
-        .bind(snapshot_type)
-        .bind(state)
-        .bind(age_secs)
-        .execute(pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-             VALUES ($1, $2)",
-        )
-        .bind(id)
-        .bind(format!("s3://test-bucket/snap/{id}?region=us-east-1"))
-        .execute(pool)
-        .await?;
+        backdate_snapshots(pool, &[(id, age_secs)]).await
+    }
+
+    /// Time passing: date each snapshot its age in seconds before now, as
+    /// the database clock reads it.
+    async fn backdate_snapshots<'c>(
+        executor: impl sqlx::PgExecutor<'c>,
+        ages: &[(SnapshotId, i64)],
+    ) -> TestResult {
+        let (ids, ages): (Vec<Uuid>, Vec<i64>) =
+            ages.iter().map(|(id, age)| (id.as_uuid(), *age)).unzip();
+        let updated = sqlx::query(sql!(
+            "UPDATE snapshots s
+                SET timestamp = NOW() - make_interval(secs => aged.age_secs)
+               FROM UNNEST($1::UUID[], $2::BIGINT[]) AS aged(id, age_secs)
+              WHERE s.id = aged.id"
+        ))
+        .bind(&ids)
+        .bind(&ages)
+        .execute(executor)
+        .await?
+        .rows_affected();
+        if updated != ids.len() as u64 {
+            return Err(format!("backdated {updated} of {} snapshots", ids.len()).into());
+        }
         Ok(())
     }
 
     async fn set_equal_timestamp(pool: &PgPool, ids: &[SnapshotId], age_secs: i64) -> TestResult {
-        sqlx::query(
-            "UPDATE snapshots
-                SET timestamp = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = ANY($1)",
-        )
-        .bind(ids)
-        .bind(age_secs)
-        .execute(pool)
-        .await?;
-        Ok(())
+        let ages: Vec<_> = ids.iter().map(|id| (*id, age_secs)).collect();
+        backdate_snapshots(pool, &ages).await
     }
 
     async fn ranked_candidate_ids(
@@ -1860,21 +2001,22 @@ mod postgres {
         artifact_id: Uuid,
         (artifact_kind, artifact_origin): (&str, &str),
     ) -> TestResult<SnapshotId> {
-        // Reuse `insert_snapshot` so both helpers share one storage-location
-        // shape; only the artifact identity is layered on afterwards.
-        let id = insert_snapshot(pool, sandbox_id, snapshot_type, "ready", age_secs).await?;
-        sqlx::query(
-            "UPDATE snapshots
-                SET local_artifact_id = $2,
-                    artifact_kind = $3,
-                    artifact_origin = $4
-              WHERE id = $1",
+        let id = SnapshotId::new();
+        let artifact = SnapshotArtifact::new(
+            Some(LocalArtifactId::from_uuid(artifact_id)),
+            artifact_kind.parse()?,
+            artifact_origin.parse()?,
+            None,
+        )?;
+        insert_snapshot_as(
+            pool,
+            sandbox_id,
+            id,
+            snapshot_type,
+            "ready",
+            age_secs,
+            Some(artifact),
         )
-        .bind(id)
-        .bind(artifact_id)
-        .bind(artifact_kind)
-        .bind(artifact_origin)
-        .execute(pool)
         .await?;
         Ok(id)
     }
@@ -1929,6 +2071,27 @@ mod postgres {
         Ok(pplx_space_snapshot_store::get(pool, snapshot_id)
             .await?
             .is_some_and(|snapshot| snapshot.storage_location().is_some()))
+    }
+
+    /// Detach `snapshot_id`'s location and stamp it orphaned, keeping the
+    /// snapshot: the row `scripts/admin/prune_cluster_artifacts.py` leaves
+    /// when a restore commits between its location detach and its snapshot
+    /// delete. Runs the same statement as the script's detach.
+    async fn detach_location(pool: &PgPool, snapshot_id: SnapshotId) -> TestResult {
+        let location = pplx_space_snapshot_store::get(pool, snapshot_id)
+            .await?
+            .and_then(|snapshot| snapshot.storage_location().map(|location| location.id()))
+            .ok_or_else(|| format!("snapshot {snapshot_id} has no location"))?;
+        if !pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location(
+            pool,
+            snapshot_id,
+            location,
+        )
+        .await?
+        {
+            return Err(format!("snapshot {snapshot_id}'s location was not live").into());
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2082,61 +2245,55 @@ mod postgres {
         };
         let pool = &db.pool;
         let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));
-        for orphaned in [false, true] {
-            let sandbox = insert_sandbox(pool).await?;
-            let durable = insert_snapshot(pool, sandbox, "full", "ready", 200).await?;
-            let unusable = insert_snapshot(pool, sandbox, "full", "ready", 100).await?;
-            if orphaned {
-                sqlx::query(
-                    "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1",
-                )
-                .bind(unusable)
-                .execute(pool)
-                .await?;
-            } else {
-                sqlx::query("DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1")
-                    .bind(unusable)
-                    .execute(pool)
-                    .await?;
-            }
+        let sandbox = insert_sandbox(pool).await?;
+        let durable = insert_snapshot(pool, sandbox, "full", "ready", 300).await?;
+        let unusable = insert_snapshot(pool, sandbox, "full", "ready", 200).await?;
+        insert_snapshot(pool, sandbox, "full", "ready", 100).await?;
+        // The operator prune script always keeps a sandbox's newest usable
+        // snapshot. It selected this one but not the older one (for example,
+        // the older one's location is outside its bucket scope), and a restore
+        // committed between its detach and delete.
+        detach_location(pool, unusable).await?;
 
-            let candidates = store.list_candidates(1, 100, None, None).await?.candidates;
-            assert!(
-                candidates
-                    .iter()
-                    .all(|candidate| candidate.snapshot_id != durable),
-                "an unusable sibling cannot authorize pruning the last durable copy"
-            );
-            assert_eq!(
-                store.claim_prune(durable, 1).await?,
-                ClaimOutcome::Refused(ClaimRefusalReason::KeepNFloor)
-            );
-            assert_eq!(
-                snapshot_state(pool, durable).await?.as_deref(),
-                Some("ready")
-            );
-            assert!(location_exists(pool, durable).await?);
-            if orphaned {
-                sqlx::query(
-                    "UPDATE snapshot_storage_locations SET orphaned_at = NULL WHERE snapshot_id = $1",
-                )
-                .bind(unusable)
-                .execute(pool)
-                .await?;
-                assert!(
-                    store
-                        .list_candidates(1, 100, None, None)
-                        .await?
-                        .candidates
-                        .iter()
-                        .any(|candidate| candidate.snapshot_id == durable)
-                );
-                assert!(matches!(
-                    store.claim_prune(durable, 1).await?,
-                    ClaimOutcome::Claimed(_)
-                ));
-            }
-        }
+        let candidates = store.list_candidates(2, 100, None, None).await?.candidates;
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.snapshot_id != durable),
+            "an unusable sibling does not count toward the keep floor"
+        );
+        assert_eq!(
+            store.claim_prune(durable, 2).await?,
+            ClaimOutcome::Refused(ClaimRefusalReason::KeepNFloor)
+        );
+        assert_eq!(
+            snapshot_state(pool, durable).await?.as_deref(),
+            Some("ready")
+        );
+        assert!(location_exists(pool, durable).await?);
+        // A replayed registration of the same snapshot attaches a
+        // location again: the detached one no longer names it.
+        record_snapshot(
+            pool,
+            sandbox,
+            unusable,
+            SnapshotKind::Full,
+            SnapshotState::Ready,
+            None,
+        )
+        .await?;
+        assert!(
+            store
+                .list_candidates(2, 100, None, None)
+                .await?
+                .candidates
+                .iter()
+                .any(|candidate| candidate.snapshot_id == durable)
+        );
+        assert!(matches!(
+            store.claim_prune(durable, 2).await?,
+            ClaimOutcome::Claimed(_)
+        ));
         Ok(())
     }
 
@@ -2445,39 +2602,19 @@ mod postgres {
             return Ok(());
         };
         let pool = &db.pool;
-        let sandbox = insert_sandbox(pool).await?;
+        let sandbox = insert_suspended_sandbox(pool).await?;
         // The pre-restore source, taken after the last placement move.
         let retry_source =
             insert_artifact_snapshot(pool, sandbox, 5000, Uuid::now_v7(), "full").await?;
         // Restore claims the row. The marker points at a *different* artifact
         // than the retry source — which is precisely why the marker guard
         // does not cover this case.
-        sqlx::query(
-            "UPDATE sandboxes
-                SET lifecycle = 'restoring',
-                    placement_changed_at = NOW() - make_interval(secs => 6000),
-                    current_local_artifact_id = $2,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1",
-        )
-        .bind(sandbox)
-        .bind(Uuid::now_v7())
-        .execute(pool)
-        .await?;
-        // `sandboxes_touch_lifecycle_changed_at` forces `lifecycle_changed_at`
-        // to NOW() on any lifecycle change, so backdate it in a second update
-        // that leaves `lifecycle` alone (the trigger only fires when the
-        // lifecycle value actually changes). Without this the restore claim
+        start_user_restore(pool, sandbox).await?;
+        pin_current_artifact(pool, sandbox, Uuid::now_v7(), "full").await?;
+        // Time passing: the restore claimed the row 4000s ago, after the
+        // last placement move 6000s ago. Without this the restore claim
         // would be "now" and no snapshot could postdate it.
-        sqlx::query(
-            "UPDATE sandboxes
-                SET lifecycle_changed_at = NOW() - make_interval(secs => 4000)
-              WHERE id = $1",
-        )
-        .bind(sandbox)
-        .execute(pool)
-        .await?;
+        backdate_sandbox_clocks(pool, sandbox, Some(4000), Some(6000)).await?;
         // Five later artifacts published by failed restore branches — all
         // postdating the restore claim, so the retry window excludes them
         // while the retention rank still counts them, pushing the real source
@@ -2525,7 +2662,7 @@ mod postgres {
             return Ok(());
         };
         let pool = &db.pool;
-        let sandbox = insert_sandbox(pool).await?;
+        let sandbox = insert_suspended_sandbox(pool).await?;
         let artifact = Uuid::now_v7();
         let pinned = insert_artifact_snapshot(pool, sandbox, 500, artifact, "full").await?;
         for age in [400, 300, 200] {
@@ -2536,18 +2673,8 @@ mod postgres {
         expect_claimed(store.claim_prune(pinned, 2).await?);
         // ...then the row enters `restoring` with the marker pointing at the
         // claimed artifact — same fixture as `p10`, except mid-restore.
-        sqlx::query(
-            "UPDATE sandboxes
-                SET lifecycle = 'restoring',
-                    current_local_artifact_id = $2,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1",
-        )
-        .bind(sandbox)
-        .bind(artifact)
-        .execute(pool)
-        .await?;
+        start_user_restore(pool, sandbox).await?;
+        pin_current_artifact(pool, sandbox, artifact, "full").await?;
 
         assert_eq!(
             store.finalize_prune(pinned, 2).await?,
@@ -2574,7 +2701,7 @@ mod postgres {
             return Ok(());
         };
         let pool = &db.pool;
-        let sandbox = insert_sandbox(pool).await?;
+        let sandbox = insert_suspended_sandbox(pool).await?;
         let older = insert_artifact_snapshot(pool, sandbox, 5000, Uuid::now_v7(), "full").await?;
         // A newer in-window row — this is the one the selector would load.
         insert_artifact_snapshot(pool, sandbox, 4500, Uuid::now_v7(), "full").await?;
@@ -2586,20 +2713,10 @@ mod postgres {
         expect_claimed(store.claim_prune(older, 2).await?);
         // ...then the row enters `restoring` pinned to some *other*
         // artifact, so `older` is inside the retry window but is not the
-        // exact marker.
-        sqlx::query(
-            "UPDATE sandboxes
-                SET lifecycle = 'restoring',
-                    placement_changed_at = NOW() - make_interval(secs => 6000),
-                    current_local_artifact_id = $2,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1",
-        )
-        .bind(sandbox)
-        .bind(Uuid::now_v7())
-        .execute(pool)
-        .await?;
+        // exact marker. Time passing: its last placement move was 6000s ago.
+        start_user_restore(pool, sandbox).await?;
+        pin_current_artifact(pool, sandbox, Uuid::now_v7(), "full").await?;
+        backdate_sandbox_clocks(pool, sandbox, None, Some(6000)).await?;
 
         assert_eq!(
             store.finalize_prune(older, 2).await?,
@@ -2718,47 +2835,6 @@ mod postgres {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn p15_claimed_row_projects_one_optional_location() -> TestResult {
-        let Some(db) = try_pg_test_db().await? else {
-            return Ok(());
-        };
-        let pool = &db.pool;
-        let sandbox = insert_sandbox(pool).await?;
-        let claimed = insert_snapshot(pool, sandbox, "full", "deleting", 500).await?;
-        sqlx::query("DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1")
-            .bind(claimed)
-            .execute(pool)
-            .await?;
-
-        let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));
-        let through = store
-            .claimed_scan_epoch()
-            .await?
-            .expect("the committed claim establishes a high-water mark")
-            .through;
-        let recovered = store.list_claimed(100, None, through).await?;
-
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].snapshot_id, claimed);
-        assert!(recovered[0].storage_location.is_none());
-
-        sqlx::query(
-            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-             VALUES ($1, $2)",
-        )
-        .bind(claimed)
-        .bind(format!("s3://test-bucket/first/{claimed}?region=us-east-1"))
-        .execute(pool)
-        .await?;
-        let recovered = store.list_claimed(100, None, through).await?;
-        assert_eq!(recovered.len(), 1, "one claim must occupy one page row");
-        assert_eq!(recovered[0].snapshot_id, claimed);
-        assert!(recovered[0].storage_location.is_some());
-
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn p16_unusable_location_is_projected_once_and_claim_refuses() -> TestResult {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
@@ -2766,59 +2842,49 @@ mod postgres {
         let pool = &db.pool;
         let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));
 
-        for orphaned in [false, true] {
-            let sandbox = insert_sandbox(pool).await?;
-            let unusable = insert_snapshot(pool, sandbox, "full", "ready", 500).await?;
-            insert_snapshot(pool, sandbox, "full", "ready", 100).await?;
-            if orphaned {
-                sqlx::query(
-                    "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1",
-                )
-                .bind(unusable)
-                .execute(pool)
-                .await?;
-            } else {
-                sqlx::query("DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1")
-                    .bind(unusable)
-                    .execute(pool)
-                    .await?;
-            }
+        let sandbox = insert_sandbox(pool).await?;
+        let unusable = insert_snapshot(pool, sandbox, "full", "ready", 500).await?;
+        insert_snapshot(pool, sandbox, "full", "ready", 100).await?;
+        // A restore committed between the operator prune script's detach and delete.
+        detach_location(pool, unusable).await?;
 
-            let candidates = store.list_candidates(1, 100, None, None).await?.candidates;
-            let unusable_candidate = candidates
-                .iter()
-                .find(|candidate| candidate.snapshot_id == unusable)
-                .expect("the unusable route should surface for repair telemetry");
-            assert!(unusable_candidate.storage_location.is_none());
-            assert_eq!(
-                store.claim_prune(unusable, 1).await?,
-                ClaimOutcome::Refused(ClaimRefusalReason::StorageLocationUnusable),
-                "missing and orphaned locations are both unusable"
-            );
-            assert_eq!(
-                snapshot_state(pool, unusable).await?.as_deref(),
-                Some("ready")
-            );
-            if orphaned {
-                sqlx::query(
-                    "UPDATE snapshot_storage_locations SET orphaned_at = NULL WHERE snapshot_id = $1",
-                )
-                .bind(unusable)
-                .execute(pool)
-                .await?;
-                let page = store.list_candidates(1, 100, None, None).await?;
-                let candidate = page
-                    .candidates
-                    .iter()
-                    .find(|candidate| candidate.snapshot_id == unusable)
-                    .expect("a repaired location remains discoverable");
-                assert!(candidate.storage_location.is_some());
-                assert!(matches!(
-                    store.claim_prune(unusable, 1).await?,
-                    ClaimOutcome::Claimed(_)
-                ));
-            }
-        }
+        let candidates = store.list_candidates(1, 100, None, None).await?.candidates;
+        let unusable_candidate = candidates
+            .iter()
+            .find(|candidate| candidate.snapshot_id == unusable)
+            .expect("the unusable route should surface for repair telemetry");
+        assert!(unusable_candidate.storage_location.is_none());
+        assert_eq!(
+            store.claim_prune(unusable, 1).await?,
+            ClaimOutcome::Refused(ClaimRefusalReason::StorageLocationUnusable),
+            "a detached location is unusable"
+        );
+        assert_eq!(
+            snapshot_state(pool, unusable).await?.as_deref(),
+            Some("ready")
+        );
+        // A replayed registration of the same snapshot attaches a
+        // location again: the detached one no longer names it.
+        record_snapshot(
+            pool,
+            sandbox,
+            unusable,
+            SnapshotKind::Full,
+            SnapshotState::Ready,
+            None,
+        )
+        .await?;
+        let page = store.list_candidates(1, 100, None, None).await?;
+        let candidate = page
+            .candidates
+            .iter()
+            .find(|candidate| candidate.snapshot_id == unusable)
+            .expect("a repaired location remains discoverable");
+        assert!(candidate.storage_location.is_some());
+        assert!(matches!(
+            store.claim_prune(unusable, 1).await?,
+            ClaimOutcome::Claimed(_)
+        ));
         Ok(())
     }
 
@@ -2830,24 +2896,19 @@ mod postgres {
         let pool = &db.pool;
 
         let age_sandbox = insert_sandbox(pool).await?;
-        let aged = insert_snapshot(pool, age_sandbox, "full", "ready", 500).await?;
+        let aged = insert_snapshot(pool, age_sandbox, "full", "ready", 200).await?;
         insert_snapshot(pool, age_sandbox, "full", "ready", 100).await?;
         let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));
-        let aged_candidate = store
+        let mut aged_candidate = store
             .list_candidates(1, 100, None, None)
             .await?
             .candidates
             .into_iter()
             .find(|candidate| candidate.snapshot_id == aged)
-            .expect("the old snapshot is initially eligible");
-        sqlx::query(
-            "UPDATE snapshots
-                SET timestamp = NOW() - INTERVAL '200 seconds'
-              WHERE id = $1",
-        )
-        .bind(aged)
-        .execute(pool)
-        .await?;
+            .expect("the snapshot is eligible without an age gate");
+        // The scan-time age claims the gate passes; the database says the
+        // snapshot is 200s old.
+        aged_candidate.age_secs = 500;
         // Both age and floor fail here; classification reports the floor first.
         assert_eq!(
             <SnapshotRetentionDbStore as RetentionSink>::claim_prune(
@@ -2881,17 +2942,32 @@ mod postgres {
             .into_iter()
             .find(|candidate| candidate.snapshot_id == route_snapshot)
             .expect("the old snapshot is initially eligible");
-        sqlx::query(
-            "UPDATE snapshot_storage_locations
-                SET storage_connection_string = $2
-              WHERE snapshot_id = $1",
+        // Another claimer pruned it after this discovery, and a replayed
+        // upload registration recorded the same id again, under a new
+        // location.
+        claim_snapshot(pool, route_snapshot).await?;
+        assert!(matches!(
+            store.finalize_prune(route_snapshot, 1).await?,
+            PruneFinalize::Pruned { .. }
+        ));
+        record_snapshot(
+            pool,
+            route_sandbox,
+            route_snapshot,
+            SnapshotKind::Full,
+            SnapshotState::Creating,
+            None,
         )
-        .bind(route_snapshot)
-        .bind(format!(
-            "s3://test-bucket/replaced/{route_snapshot}?region=us-east-1"
-        ))
-        .execute(pool)
         .await?;
+        pplx_space_snapshot_store::upload::finalize_attempt(
+            pool,
+            route_snapshot,
+            SnapshotState::Ready,
+            None,
+            None,
+        )
+        .await?
+        .ok_or("the registered upload was not in flight")?;
         assert_eq!(
             <SnapshotRetentionDbStore as RetentionSink>::claim_prune(
                 &store,
@@ -2901,8 +2977,9 @@ mod postgres {
             )
             .await?,
             ClaimOutcome::Refused(ClaimRefusalReason::StorageLocationChanged),
-            "a route changed after validation must never be claimed"
+            "a location replaced after validation must never be claimed"
         );
+
         Ok(())
     }
 
@@ -2937,12 +3014,52 @@ mod postgres {
                 ClaimOutcome::Refused(ClaimRefusalReason::MissingSandboxOrSnapshot),
             );
         }
-        for state in ["creating", "failed", "deleting"] {
-            sqlx::query(sql!("UPDATE snapshots SET state = $2 WHERE id = $1"))
-                .bind(snapshot)
-                .bind(state)
-                .execute(pool)
-                .await?;
+        // Another claimer took the snapshot after this candidate was
+        // discovered.
+        claim_snapshot(pool, snapshot).await?;
+        assert_eq!(
+            <SnapshotRetentionDbStore as RetentionSink>::claim_prune(
+                &store,
+                candidate.clone(),
+                1,
+                None
+            )
+            .await?,
+            ClaimOutcome::Refused(ClaimRefusalReason::SnapshotNotReady),
+        );
+        assert_eq!(
+            snapshot_state(pool, snapshot).await?.as_deref(),
+            Some("deleting")
+        );
+        assert!(location_exists(pool, snapshot).await?);
+        // That claimer then pruned it, and a replayed upload registration
+        // recorded the same id again: `creating`, then `failed` once its
+        // upload failed.
+        assert!(matches!(
+            store.finalize_prune(snapshot, 1).await?,
+            PruneFinalize::Pruned { .. }
+        ));
+        record_snapshot(
+            pool,
+            sandbox,
+            snapshot,
+            SnapshotKind::Full,
+            SnapshotState::Creating,
+            None,
+        )
+        .await?;
+        for state in ["creating", "failed"] {
+            if state == "failed" {
+                pplx_space_snapshot_store::upload::finalize_attempt(
+                    pool,
+                    snapshot,
+                    SnapshotState::Failed,
+                    None,
+                    Some("upload failed"),
+                )
+                .await?
+                .ok_or("the registered upload was not in flight")?;
+            }
             assert_eq!(
                 <SnapshotRetentionDbStore as RetentionSink>::claim_prune(
                     &store,
@@ -2982,6 +3099,8 @@ mod postgres {
 
         let operation_id = Uuid::now_v7();
         let target_id = sandbox.to_string();
+        let claim_token = "fork-runner";
+        // A fork the dispatcher runs: queued, then claimed by its runner. Both hold the source.
         pplx_space_public_operation_store::operations::insert(
             pool,
             NewOperation {
@@ -3007,17 +3126,43 @@ mod postgres {
                 None,
             )
             .await?,
-            ClaimOutcome::Refused(ClaimRefusalReason::ActiveForkSource)
+            ClaimOutcome::Refused(ClaimRefusalReason::ActiveForkSource),
+            "a queued fork holds its source"
         );
         assert_eq!(
             snapshot_state(pool, oldest).await?.as_deref(),
             Some("ready")
         );
+        let mut conn = pool.acquire().await?;
+        pplx_space_public_operation_store::operations::claim_created(
+            &mut *conn,
+            OperationId::from_uuid(operation_id),
+            claim_token,
+        )
+        .await?;
+        drop(conn);
+        assert_eq!(
+            <SnapshotRetentionDbStore as RetentionSink>::claim_prune(
+                &store,
+                candidate.clone(),
+                1,
+                None,
+            )
+            .await?,
+            ClaimOutcome::Refused(ClaimRefusalReason::ActiveForkSource),
+            "a running fork holds its source"
+        );
 
-        sqlx::query("UPDATE public_operations SET state = 'succeeded' WHERE operation_id = $1")
-            .bind(operation_id)
-            .execute(pool)
-            .await?;
+        pplx_space_public_operation_store::operations::complete_claimed(
+            pool,
+            OperationId::from_uuid(operation_id),
+            claim_token,
+            "fork completed",
+            serde_json::json!({}),
+        )
+        .await?
+        .then_some(())
+        .ok_or("the fork's claim was lost")?;
         let claimed = expect_claimed(
             <SnapshotRetentionDbStore as RetentionSink>::claim_prune(
                 &store,

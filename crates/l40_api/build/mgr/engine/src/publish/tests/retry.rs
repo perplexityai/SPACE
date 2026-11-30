@@ -8,6 +8,7 @@ use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, re
 use pplx_space_rpc_auth::build::BuildAuthenticatedCaller;
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
+use pplx_space_template_release_store::lookup::releases_unowned_or_owned_by;
 use pplx_space_template_release_store::release_subject;
 use pplx_space_template_store::publication_grants::{insert_tenant, pin_tenant_to_builder};
 use pplx_space_template_store::release_tags::current_release_locked;
@@ -142,14 +143,19 @@ fn builder_completes_same_publication_after_database_lock_releases(
         .await??;
 
         assert!(attempts.load(Ordering::SeqCst) >= 2);
-        let (releases, grants): (i64, i64) = sqlx::query_as(sql!(
-            "SELECT (SELECT count(*) FROM template_releases WHERE template_name = 'retry-output'),
-                (SELECT count(*) FROM template_tenant_publication_grants WHERE id = $1)"
-        ))
-        .bind(grant)
-        .fetch_one(&db.pool)
-        .await?;
-        assert_eq!((releases, grants), (1, 0));
+        // The template is the owner's and present, so its owner's visible
+        // releases are every release of it.
+        let releases = releases_unowned_or_owned_by(&db.pool, &[owner])
+            .await?
+            .into_iter()
+            .filter(|release| release.template_name == template.as_str())
+            .count();
+        // Grant ids are the table's primary key, so recording the same id
+        // again succeeds only once the publication consumed the grant.
+        let grant_consumed = insert_tenant(&db.pool, grant, &template, owner)
+            .await
+            .is_ok();
+        assert_eq!((releases, grant_consumed), (1, true));
         let mut tx = db.pool.begin().await?;
         let latest_release = current_release_locked(&mut *tx, "retry-output", "latest")
             .await?

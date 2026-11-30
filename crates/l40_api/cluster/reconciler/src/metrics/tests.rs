@@ -2,12 +2,13 @@ use pplx_space_accounts::NodeId;
 
 use std::collections::BTreeMap;
 
-use pplx_space_cluster_trigger_queue::{QueuedRefConflict, queue_node_reconcile_refs};
-use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
-use pplx_space_node_model::SubstrateKind;
-use pplx_space_node_registration_store::direct::registry::{
-    RegistryNodeUpdate, update_registered_node,
+use pplx_space_cluster_trigger_queue::ref_claims::{
+    claim_node_refs, dead_letter_claimed_ref, retry_claimed_ref,
 };
+use pplx_space_cluster_trigger_queue::{QueuedRefConflict, queue_node_reconcile_refs};
+use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{
     FACET_NETWORK_POLICY, FACET_NODE_STATUS, FACET_SANDBOX_DESIRED_STATE, FACET_TEMPLATE_INVENTORY,
@@ -19,54 +20,165 @@ use super::*;
 
 use pplx_space_test_env::TestResult;
 
+/// Register `node_id` as a ready Kubernetes worker, with its `node_k8s` row.
 async fn insert_node(pool: &PgPool, node_id: NodeId) -> TestResult {
-    insert_ready_worker_node(pool, node_id).await
+    let name = format!("worker-{node_id}");
+    let mut conn = pool.acquire().await?;
+    register_k8s_node(
+        &mut *conn,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &format!("{name}-uid"),
+            role: NodeRole::Worker,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    drop(conn);
+    Ok(())
 }
 
+/// What a queued ref has been through when a test reads the queue.
+#[derive(Clone, Copy)]
+enum QueuedRef {
+    /// Queued by a writer.
+    Ready,
+    /// Claimed by the node's reconciler.
+    Claimed,
+    /// Claimed, then failed once and released to retry in this many seconds.
+    Backoff(i64),
+    /// Claimed, then failed and dead-lettered.
+    Dead,
+    /// Claimed longer ago than the stale-claim cutoff.
+    Stale,
+}
+
+const CLAIM_TOKEN: &str = "claim-token";
+
+/// Queue `element` on `node_id` and take it to `state` through the queue's
+/// own writers. A claim takes the oldest claimable ref, so every ref the node
+/// already has must be claimed, backing off or dead: the helper fails when
+/// its claim picks another ref or a transition matches no row.
 async fn insert_queue_row(
     pool: &PgPool,
     node_id: NodeId,
     facet: &str,
     element: &str,
-    state: &str,
+    state: QueuedRef,
 ) -> TestResult {
-    // A ready ref is what a writer queues; the other states are forced.
-    if state == "ready" {
-        queue_node_reconcile_refs(
-            pool,
-            &[node_id],
-            &[(facet.to_owned(), element.to_owned())],
-            QueuedRefConflict::KeepProgress,
-        )
-        .await?;
+    queue_node_reconcile_refs(
+        pool,
+        &[node_id],
+        &[(facet.to_owned(), element.to_owned())],
+        QueuedRefConflict::KeepProgress,
+    )
+    .await?;
+    if matches!(state, QueuedRef::Ready) {
         return Ok(());
     }
-    sqlx::query(sql!(
-        "INSERT INTO node_reconcile_queue (
-             node_id, facet, element, claim_token, claimed_at,
-             next_attempt_at, dead_at, requested_at, updated_at
-         )
-         VALUES (
-             $1, $2, $3,
-             CASE WHEN $4 IN ('claimed', 'stale') THEN 'claim-token' ELSE '' END,
-             CASE
-                 WHEN $4 = 'claimed' THEN NOW()
-                 WHEN $4 = 'stale' THEN NOW() - (($5 + 1) * INTERVAL '1 second')
-                 ELSE NULL
-             END,
-             CASE WHEN $4 = 'backoff' THEN NOW() + INTERVAL '60 seconds' ELSE NOW() END,
-             CASE WHEN $4 = 'dead' THEN NOW() ELSE NULL END,
-             NOW(),
-             NOW()
-         )"
+    let claimed = claim_node_refs(
+        pool,
+        node_id,
+        1,
+        NODE_RECONCILE_CLAIM_STALE_SECS,
+        CLAIM_TOKEN,
+    )
+    .await?;
+    if claimed.len() != 1
+        || claimed[0].facet != facet
+        || claimed[0].element.as_deref() != Some(element)
+    {
+        return Err(format!("the claim took {claimed:?}, not {facet}/{element}").into());
+    }
+    let transitioned = match state {
+        QueuedRef::Ready | QueuedRef::Claimed => 1,
+        QueuedRef::Backoff(delay_secs) => {
+            retry_claimed_ref(
+                pool,
+                node_id,
+                facet,
+                Some(element),
+                CLAIM_TOKEN,
+                "apply failed",
+                delay_secs,
+            )
+            .await?
+        }
+        QueuedRef::Dead => {
+            dead_letter_claimed_ref(
+                pool,
+                node_id,
+                facet,
+                Some(element),
+                CLAIM_TOKEN,
+                "apply failed",
+            )
+            .await?
+        }
+        // Time passing: the claim was taken more than the stale cutoff ago.
+        QueuedRef::Stale => {
+            backdate_queue_row(
+                pool,
+                node_id,
+                element,
+                Backdate {
+                    claimed_secs: Some(NODE_RECONCILE_CLAIM_STALE_SECS + 1),
+                    ..Backdate::default()
+                },
+            )
+            .await?;
+            1
+        }
+    };
+    if transitioned != 1 {
+        return Err(format!("{facet}/{element} did not reach its state").into());
+    }
+    Ok(())
+}
+
+/// How long ago, in seconds, a queued ref's clocks read; `None` leaves one
+/// as its writers stamped it.
+#[derive(Clone, Copy, Default)]
+struct Backdate {
+    requested_secs: Option<i64>,
+    next_attempt_secs: Option<i64>,
+    claimed_secs: Option<i64>,
+}
+
+/// Time passing: move `element`'s ref on `node_id` back by `backdate`, as if
+/// it had been queued, become due or been claimed that long ago.
+async fn backdate_queue_row(
+    pool: &PgPool,
+    node_id: NodeId,
+    element: &str,
+    backdate: Backdate,
+) -> TestResult {
+    let updated = sqlx::query(sql!(
+        "UPDATE node_reconcile_queue
+         SET requested_at = COALESCE(
+                 NOW() - make_interval(secs => $3::BIGINT), requested_at),
+             next_attempt_at = COALESCE(
+                 NOW() - make_interval(secs => $4::BIGINT), next_attempt_at),
+             claimed_at = COALESCE(
+                 NOW() - make_interval(secs => $5::BIGINT), claimed_at)
+         WHERE node_id = $1 AND element = $2"
     ))
     .bind(node_id)
-    .bind(facet)
     .bind(element)
-    .bind(state)
-    .bind(NODE_RECONCILE_CLAIM_STALE_SECS)
+    .bind(backdate.requested_secs)
+    .bind(backdate.next_attempt_secs)
+    .bind(backdate.claimed_secs)
     .execute(pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(format!("no queued ref {element} to backdate").into());
+    }
     Ok(())
 }
 
@@ -77,14 +189,13 @@ async fn node_queue_metrics_cover_depth_and_stale_claim_counts() -> TestResult {
     };
     let node_id = NodeId::new();
     insert_node(&db.pool, node_id).await?;
-    insert_queue_row(&db.pool, node_id, FACET_NETWORK_POLICY, "ready", "ready").await?;
-    insert_queue_row(&db.pool, node_id, FACET_NETWORK_POLICY, "stale", "stale").await?;
+    // Claims first: a claim takes the oldest claimable ref.
     insert_queue_row(
         &db.pool,
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "claimed",
-        "claimed",
+        QueuedRef::Claimed,
     )
     .await?;
     insert_queue_row(
@@ -92,10 +203,33 @@ async fn node_queue_metrics_cover_depth_and_stale_claim_counts() -> TestResult {
         node_id,
         FACET_TEMPLATE_INVENTORY,
         "backoff",
-        "backoff",
+        QueuedRef::Backoff(60),
     )
     .await?;
-    insert_queue_row(&db.pool, node_id, FACET_NODE_STATUS, "dead", "dead").await?;
+    insert_queue_row(
+        &db.pool,
+        node_id,
+        FACET_NODE_STATUS,
+        "dead",
+        QueuedRef::Dead,
+    )
+    .await?;
+    insert_queue_row(
+        &db.pool,
+        node_id,
+        FACET_NETWORK_POLICY,
+        "stale",
+        QueuedRef::Stale,
+    )
+    .await?;
+    insert_queue_row(
+        &db.pool,
+        node_id,
+        FACET_NETWORK_POLICY,
+        "ready",
+        QueuedRef::Ready,
+    )
+    .await?;
 
     let depth = pplx_space_cluster_trigger_queue::reconcile_queue_depth(&db.pool)
         .await?
@@ -149,25 +283,32 @@ async fn node_queue_lag_only_includes_ready_nodes() -> TestResult {
     let inactive_node_id = NodeId::new();
     insert_node(&db.pool, ready_node_id).await?;
     insert_node(&db.pool, inactive_node_id).await?;
-    update_registered_node(
-        &db.pool,
-        inactive_node_id,
-        SubstrateKind::Kubernetes,
-        &RegistryNodeUpdate {
+    // Kubernetes node sync, the node's lifecycle owner, moves a Node that
+    // is not Ready back to `registered`.
+    let name = format!("worker-{inactive_node_id}");
+    let mut conn = db.pool.acquire().await?;
+    register_k8s_node(
+        &mut *conn,
+        K8sNodeRegistration {
+            node_id: inactive_node_id,
+            name: &name,
+            uid: &format!("{name}-uid"),
+            role: NodeRole::Worker,
             address: None,
-            role: None,
-            state: Some("offline"),
-            stamp_heartbeat: false,
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
         },
+        |_| {},
     )
-    .await?
-    .expect("the worker node exists");
+    .await?;
+    drop(conn);
     insert_queue_row(
         &db.pool,
         ready_node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "ready",
-        "ready",
+        QueuedRef::Ready,
     )
     .await?;
     insert_queue_row(
@@ -175,16 +316,18 @@ async fn node_queue_lag_only_includes_ready_nodes() -> TestResult {
         inactive_node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "inactive",
-        "ready",
+        QueuedRef::Ready,
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE node_reconcile_queue
-         SET requested_at = NOW() - INTERVAL '6 hours'
-         WHERE node_id = $1"
-    ))
-    .bind(inactive_node_id)
-    .execute(&db.pool)
+    backdate_queue_row(
+        &db.pool,
+        inactive_node_id,
+        "inactive",
+        Backdate {
+            requested_secs: Some(6 * 3600),
+            ..Backdate::default()
+        },
+    )
     .await?;
 
     let claim_lag = lag_for(&db.pool, FACET_SANDBOX_DESIRED_STATE, QueueLagStage::Claim).await?;
@@ -210,18 +353,18 @@ async fn retrying_ref_does_not_inflate_claim_stage_lag() -> TestResult {
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "retrying",
-        "backoff",
+        QueuedRef::Backoff(60),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE node_reconcile_queue
-         SET attempts = 12,
-             requested_at = NOW() - INTERVAL '40 minutes'
-         WHERE node_id = $1
-           AND element = 'retrying'"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    backdate_queue_row(
+        &db.pool,
+        node_id,
+        "retrying",
+        Backdate {
+            requested_secs: Some(40 * 60),
+            ..Backdate::default()
+        },
+    )
     .await?;
     // A freshly enqueued ref on the same facet: this is the one whose age
     // answers "is cluster intent reaching nodes?".
@@ -230,7 +373,7 @@ async fn retrying_ref_does_not_inflate_claim_stage_lag() -> TestResult {
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "fresh",
-        "ready",
+        QueuedRef::Ready,
     )
     .await?;
 
@@ -264,19 +407,19 @@ async fn retry_ref_past_its_backoff_window_surfaces_as_claim_lag() -> TestResult
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "stalled-retry",
-        "ready",
+        QueuedRef::Backoff(60),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE node_reconcile_queue
-         SET attempts = 1,
-             requested_at = NOW() - INTERVAL '25 minutes',
-             next_attempt_at = NOW() - INTERVAL '20 minutes'
-         WHERE node_id = $1
-           AND element = 'stalled-retry'"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    backdate_queue_row(
+        &db.pool,
+        node_id,
+        "stalled-retry",
+        Backdate {
+            requested_secs: Some(25 * 60),
+            next_attempt_secs: Some(20 * 60),
+            ..Backdate::default()
+        },
+    )
     .await?;
 
     let claim_lag = lag_for(&db.pool, FACET_SANDBOX_DESIRED_STATE, QueueLagStage::Claim).await?;
@@ -307,19 +450,18 @@ async fn ref_inside_its_backoff_window_is_not_claim_lag() -> TestResult {
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "backing-off",
-        "backoff",
+        QueuedRef::Backoff(4 * 60),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE node_reconcile_queue
-         SET attempts = 9,
-             requested_at = NOW() - INTERVAL '30 minutes',
-             next_attempt_at = NOW() + INTERVAL '4 minutes'
-         WHERE node_id = $1
-           AND element = 'backing-off'"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    backdate_queue_row(
+        &db.pool,
+        node_id,
+        "backing-off",
+        Backdate {
+            requested_secs: Some(30 * 60),
+            ..Backdate::default()
+        },
+    )
     .await?;
 
     let claim_lag = lag_for(&db.pool, FACET_SANDBOX_DESIRED_STATE, QueueLagStage::Claim).await?;
@@ -351,19 +493,27 @@ async fn re_enqueueing_an_unclaimed_ref_does_not_restart_claim_lag() -> TestResu
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "republished",
-        "ready",
+        QueuedRef::Ready,
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE node_reconcile_queue
-         SET requested_at = NOW() - INTERVAL '10 minutes',
-             next_attempt_at = NOW(),
-             attempts = 0
-         WHERE node_id = $1
-           AND element = 'republished'"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    backdate_queue_row(
+        &db.pool,
+        node_id,
+        "republished",
+        Backdate {
+            requested_secs: Some(10 * 60),
+            next_attempt_secs: Some(10 * 60),
+            ..Backdate::default()
+        },
+    )
+    .await?;
+    insert_queue_row(
+        &db.pool,
+        node_id,
+        FACET_SANDBOX_DESIRED_STATE,
+        "republished",
+        QueuedRef::Ready,
+    )
     .await?;
 
     let claim_lag = lag_for(&db.pool, FACET_SANDBOX_DESIRED_STATE, QueueLagStage::Claim).await?;
@@ -390,18 +540,19 @@ async fn actively_claimed_ref_is_not_claim_lag() -> TestResult {
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "in-flight",
-        "claimed",
+        QueuedRef::Claimed,
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE node_reconcile_queue
-         SET requested_at = NOW() - INTERVAL '30 minutes',
-             next_attempt_at = NOW() - INTERVAL '30 minutes'
-         WHERE node_id = $1
-           AND element = 'in-flight'"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    backdate_queue_row(
+        &db.pool,
+        node_id,
+        "in-flight",
+        Backdate {
+            requested_secs: Some(30 * 60),
+            next_attempt_secs: Some(30 * 60),
+            ..Backdate::default()
+        },
+    )
     .await?;
 
     let claim_lag = lag_for(&db.pool, FACET_SANDBOX_DESIRED_STATE, QueueLagStage::Claim).await?;
@@ -428,18 +579,19 @@ async fn stale_claim_counts_as_claim_lag_from_when_it_went_stale() -> TestResult
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "stale-claim",
-        "claimed",
+        QueuedRef::Claimed,
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE node_reconcile_queue
-         SET requested_at = NOW() - INTERVAL '60 minutes',
-             claimed_at = NOW() - INTERVAL '10 minutes'
-         WHERE node_id = $1
-           AND element = 'stale-claim'"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    backdate_queue_row(
+        &db.pool,
+        node_id,
+        "stale-claim",
+        Backdate {
+            requested_secs: Some(60 * 60),
+            claimed_secs: Some(10 * 60),
+            ..Backdate::default()
+        },
+    )
     .await?;
 
     let claim_lag = lag_for(&db.pool, FACET_SANDBOX_DESIRED_STATE, QueueLagStage::Claim).await?;

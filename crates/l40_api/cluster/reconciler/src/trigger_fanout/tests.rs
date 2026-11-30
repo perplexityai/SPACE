@@ -3,7 +3,6 @@ use pplx_space_accounts::NodeId;
 use super::*;
 use pplx_space_cluster_trigger_queue::{enqueue_triggers, queued_triggers};
 use pplx_space_db_test_fixtures::{TestDb, TestDbResult, pg_test_db};
-use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use rstest::{fixture, rstest};
 
@@ -59,19 +58,24 @@ struct GhostFanoutFixture {
     db: TestDb,
 }
 
-/// Insert `node_id`'s `nodes` row only, with no `node_k8s` row: a Kubernetes
-/// worker in its initial `registered` state, with no address.
+/// Register `node_id` as a Kubernetes worker in its initial `registered`
+/// state, with no address.
 async fn register_worker(db: &TestDb, node_id: NodeId) -> TestDbResult<()> {
-    register_node(
-        &db.pool,
-        node_id,
-        &RegistryNodeWrite {
-            address: None,
+    let name = format!("worker-{node_id}");
+    let mut conn = db.pool.acquire().await?;
+    register_k8s_node(
+        &mut *conn,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &format!("{name}-uid"),
             role: SpaceNodeRole::Worker,
-            managed_by: NodeManagedBy::Kubernetes,
-            state: Some("registered"),
-            stamp_heartbeat: false,
+            address: None,
+            state: "registered",
+            manage_state: false,
+            instance_id: None,
         },
+        |_| {},
     )
     .await?;
     Ok(())
@@ -291,22 +295,23 @@ async fn a_claimed_firewall_rules_trigger_requests_only_a_wakeup() -> TestDbResu
 
 async fn seed_enqueued_k8s_worker(pool: &sqlx::PgPool, node_name: &str) -> TestDbResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO nodes (id, role, managed_by, state)
-         VALUES ($1, $2, $3, 'registered')"
-    ))
-    .bind(node_id)
-    .bind(SpaceNodeRole::Worker)
-    .bind(NodeManagedBy::Kubernetes)
-    .execute(pool)
+    let mut conn = pool.acquire().await?;
+    register_k8s_node(
+        &mut *conn,
+        K8sNodeRegistration {
+            node_id,
+            name: node_name,
+            uid: &format!("{node_name}-uid"),
+            role: SpaceNodeRole::Worker,
+            address: None,
+            state: "registered",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(node_name)
-    .execute(pool)
-    .await?;
+    drop(conn);
     enqueue_triggers(pool, [node_id], ReconcileReason::ManualNodeReconcile).await?;
     Ok(node_id)
 }

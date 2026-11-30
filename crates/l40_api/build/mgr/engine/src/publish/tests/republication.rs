@@ -19,8 +19,8 @@ use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db};
 use pplx_space_internal_api_server::ClusterApiService;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_api_client::proto::cluster_api_server::ClusterApiServer;
-use pplx_space_node_model::{NodeRole, SubstrateKind};
-use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_rpc_auth::{NodeApiAuthenticatedCaller, build::BuildAuthenticatedCaller};
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
 use pplx_space_template_release_store::lookup::{named_release, releases_unowned_or_owned_by};
@@ -81,18 +81,23 @@ async fn private_republication() -> TestResult {
     let template = TemplateName::parse("private-output")?;
     let hash = sample_hash();
     let node_id = NodeId::from_uuid(Uuid::now_v7());
-    register_node(
-        &db.pool,
-        node_id,
-        &RegistryNodeWrite {
-            address: Some("127.0.0.1"),
+    let mut conn = db.pool.acquire().await?;
+    register_k8s_node(
+        &mut *conn,
+        K8sNodeRegistration {
+            node_id,
+            name: "republication-builder",
+            uid: "republication-builder-uid",
             role: NodeRole::Builder,
-            managed_by: SubstrateKind::Kubernetes,
-            state: Some("ready"),
-            stamp_heartbeat: false,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
         },
+        |_| {},
     )
     .await?;
+    drop(conn);
     let mut output_release = None;
     for name in [template.as_str(), "private-base", "unrelated-private"] {
         insert_if_absent(
