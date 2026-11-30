@@ -134,6 +134,31 @@ fn describe_rejects_incomplete_or_ambiguous_evidence() {
             ))),
         ),
         (
+            "state split by a comment",
+            describe_response(&instances(
+                &MEMBER.replace("InService", "InService<!-- x -->Extra"),
+            )),
+        ),
+        (
+            "ID split by a comment",
+            describe_response(&instances(
+                &MEMBER.replace(INSTANCE, "i-1234567890abcdef0<!-- x -->9"),
+            )),
+        ),
+        (
+            "page token in CDATA",
+            describe_response(&format!(
+                "{}<NextToken><![CDATA[next]]></NextToken>",
+                instances(MEMBER)
+            )),
+        ),
+        (
+            "state behind CDATA",
+            describe_response(&instances(
+                &MEMBER.replace("InService", "<![CDATA[Not]]>InService"),
+            )),
+        ),
+        (
             "next page",
             describe_response("<AutoScalingInstances/><NextToken>next</NextToken>"),
         ),

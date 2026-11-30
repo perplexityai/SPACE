@@ -120,7 +120,8 @@ fn parse_instance_lifecycle(
             continue;
         }
         while let Some(mut tag) = result.next_tag() {
-            if tag.start_el().matches("NextToken") && !try_data(&mut tag)?.is_empty() {
+            // Any token inside the element, text or not, is a page token.
+            if tag.start_el().matches("NextToken") && tag.next().is_some() {
                 return Err(invalid_lifecycle_evidence());
             }
             if !tag.start_el().matches("AutoScalingInstances") {
@@ -152,13 +153,13 @@ fn parse_lifecycle_member(
     while let Some(mut tag) = decoder.next_tag() {
         match tag.start_el().local() {
             "InstanceId" => {
-                if found_id || try_data(&mut tag)? != instance_id {
+                if found_id || whole_text(&mut tag)? != instance_id {
                     return Err(invalid_lifecycle_evidence());
                 }
                 found_id = true;
             }
             "LifecycleState" => {
-                let state = try_data(&mut tag)?;
+                let state = whole_text(&mut tag)?;
                 if lifecycle.is_some() || state.is_empty() {
                     return Err(invalid_lifecycle_evidence());
                 }
@@ -195,6 +196,20 @@ fn require_closed_root(body: &str) -> Result<(), XmlDecodeError> {
 
 fn invalid_lifecycle_evidence() -> AwsClientError {
     AwsClientError::Xml("incomplete or ambiguous Auto Scaling instance response".into())
+}
+
+/// The whole text of a decision field: its element's only token. `try_data`
+/// skips comments, CDATA and processing instructions before the first text
+/// token and leaves the rest unread, so it sees only the first token here, and
+/// anything after that token refuses the field.
+fn whole_text<'inp>(
+    tag: &mut ScopedDecoder<'inp, '_>,
+) -> Result<std::borrow::Cow<'inp, str>, AwsClientError> {
+    let text = try_data(&mut tag.by_ref().take(1))?;
+    if tag.next().is_some() {
+        return Err(invalid_lifecycle_evidence());
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
