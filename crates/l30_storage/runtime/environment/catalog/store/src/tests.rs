@@ -700,3 +700,266 @@ async fn an_upgrade_edge_is_certified_only_from_an_unretired_source_that_lists_i
     );
     Ok(())
 }
+
+async fn wait_for_pg_blocker(
+    pool: &PgPool,
+    blocked_pid: i32,
+    blocker_pid: i32,
+    label: &str,
+) -> TestResult {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let blockers: Vec<i32> = sqlx::query_scalar(sql!("SELECT unnest(pg_blocking_pids($1))"))
+            .bind(blocked_pid)
+            .fetch_all(pool)
+            .await?;
+        if blockers.contains(&blocker_pid) {
+            return Ok(());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for backend {blocker_pid} to block {blocked_pid} ({label}); saw {blockers:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn set_local_lock_timeout(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(sql!("SET LOCAL lock_timeout = '10s'"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn join_contending_task<T>(
+    mut task: tokio::task::JoinHandle<Result<T, pplx_space_postgres_pool::DbError>>,
+    label: &'static str,
+) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
+    match tokio::time::timeout(std::time::Duration::from_secs(5), &mut task).await {
+        Ok(joined) => Ok(joined??),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            Err(format!("timed out joining {label} after blocker released").into())
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn withdrawing_an_earlier_certification_locks_catalog_rows_in_completion_order() -> TestResult
+{
+    let Some(db) = try_pg_test_db_with_max_connections(8).await? else {
+        return Ok(());
+    };
+    let (env_a, env_b) = (environment(1), environment(2));
+    assert!(env_a.to_string() < env_b.to_string());
+    let (node_keep, node_withdraw) = (node(&db.pool).await?, node(&db.pool).await?);
+
+    // `node_keep` certifies `env_a -> env_b`, while `node_withdraw` initially
+    // certifies both environments without that edge, holding `env_a`'s
+    // aggregate `upgrade_edges` empty.
+    assert_eq!(
+        record(
+            &db.pool,
+            node_keep,
+            &[certified(env_a, &[env_b], &[]), certified(env_b, &[], &[]),],
+        )
+        .await?,
+        CertificationOutcome::Recorded
+    );
+    assert_eq!(
+        record(
+            &db.pool,
+            node_withdraw,
+            &[certified(env_a, &[], &[]), certified(env_b, &[], &[])],
+        )
+        .await?,
+        CertificationOutcome::Recorded
+    );
+    assert_eq!(edges(&db.pool, env_a).await?, (set(&[]), set(&[])));
+
+    // Order A: a reader mid-way through `unretired_environments_locked`
+    // already holds `FOR SHARE` on `env_a` (before reaching `env_b`) when
+    // `node_withdraw` drops `env_a` while still reporting `env_b`. Pre-locking
+    // the sorted affected union makes `record_node_certifications` wait on
+    // `env_a` before touching `env_b`, so the reader finishes locking `env_b`
+    // without a `40P01` deadlock.
+    let mut reader_tx = db.pool.begin().await?;
+    set_local_lock_timeout(&mut reader_tx).await?;
+    let reader_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *reader_tx)
+        .await?;
+    sqlx::query(sql!(
+        "SELECT 1 FROM runtime_environments WHERE environment_ref = $1 FOR SHARE"
+    ))
+    .bind(env_a.to_string())
+    .execute(&mut *reader_tx)
+    .await?;
+
+    let mut pub_tx = db.pool.begin().await?;
+    set_local_lock_timeout(&mut pub_tx).await?;
+    let pub_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *pub_tx)
+        .await?;
+    let withdraw_report = vec![certified(env_b, &[], &[])];
+    let pub_task = tokio::spawn(async move {
+        let outcome =
+            record_node_certifications(&mut *pub_tx, node_withdraw, &withdraw_report).await?;
+        pub_tx.commit().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(outcome)
+    });
+    wait_for_pg_blocker(
+        &db.pool,
+        pub_pid,
+        reader_pid,
+        "Order A publication waiting on env_a share lock",
+    )
+    .await?;
+
+    let locked_before = unretired_environments_locked(&mut *reader_tx).await?;
+    let before_a = locked_before
+        .iter()
+        .find(|row| row.environment_ref == env_a.to_string())
+        .expect("env_a present");
+    assert!(before_a.upgrade_edges.is_empty());
+    reader_tx.commit().await?;
+
+    assert_eq!(
+        join_contending_task(pub_task, "Order A publication task").await?,
+        CertificationOutcome::Recorded
+    );
+    assert_eq!(edges(&db.pool, env_a).await?, (set(&[env_b]), set(&[])));
+
+    // Order B: an uncommitted withdrawal holds `FOR NO KEY UPDATE` on `env_a`
+    // and `env_b`; `unretired_environments_locked` waits on that publication
+    // transaction and observes the updated edge set once it commits.
+    let mut pub_tx_b = db.pool.begin().await?;
+    set_local_lock_timeout(&mut pub_tx_b).await?;
+    let pub_pid_b: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *pub_tx_b)
+        .await?;
+    assert_eq!(
+        record_node_certifications(
+            &mut *pub_tx_b,
+            node_withdraw,
+            &[certified(env_a, &[], &[]), certified(env_b, &[], &[])],
+        )
+        .await?,
+        CertificationOutcome::Recorded
+    );
+
+    let mut reader_tx_b = db.pool.begin().await?;
+    set_local_lock_timeout(&mut reader_tx_b).await?;
+    let reader_pid_b: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *reader_tx_b)
+        .await?;
+    let reader_task_b = tokio::spawn(async move {
+        let rows = unretired_environments_locked(&mut *reader_tx_b).await?;
+        reader_tx_b.commit().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(rows)
+    });
+    wait_for_pg_blocker(
+        &db.pool,
+        reader_pid_b,
+        pub_pid_b,
+        "Order B completion reader waiting on uncommitted publication",
+    )
+    .await?;
+
+    pub_tx_b.commit().await?;
+    let locked_after = join_contending_task(reader_task_b, "Order B reader task").await?;
+    let after_a = locked_after
+        .iter()
+        .find(|row| row.environment_ref == env_a.to_string())
+        .expect("env_a present after re-veto");
+    assert!(after_a.upgrade_edges.is_empty());
+
+    // Order C: an insert-only publisher introducing brand-new `env_c` (whose
+    // row does not exist yet for `FOR SHARE`) waits on an open
+    // `unretired_environments_locked` transaction via the shared/exclusive
+    // publication advisory fence rather than slipping past the reader.
+    let (env_c, env_d) = (environment(3), environment(4));
+    let (node_insert_c, node_insert_d) = (node(&db.pool).await?, node(&db.pool).await?);
+
+    let mut reader_tx_c = db.pool.begin().await?;
+    set_local_lock_timeout(&mut reader_tx_c).await?;
+    let reader_pid_c: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *reader_tx_c)
+        .await?;
+    let locked_c = unretired_environments_locked(&mut *reader_tx_c).await?;
+    assert!(
+        locked_c
+            .iter()
+            .all(|row| row.environment_ref != env_c.to_string()),
+        "env_c is not published yet"
+    );
+
+    let mut pub_tx_c = db.pool.begin().await?;
+    set_local_lock_timeout(&mut pub_tx_c).await?;
+    let pub_pid_c: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *pub_tx_c)
+        .await?;
+    let insert_c_report = vec![certified(env_c, &[], &[])];
+    let pub_task_c = tokio::spawn(async move {
+        let outcome =
+            record_node_certifications(&mut *pub_tx_c, node_insert_c, &insert_c_report).await?;
+        pub_tx_c.commit().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(outcome)
+    });
+    wait_for_pg_blocker(
+        &db.pool,
+        pub_pid_c,
+        reader_pid_c,
+        "Order C insert-only publication waiting on completion reader fence",
+    )
+    .await?;
+    reader_tx_c.commit().await?;
+    assert_eq!(
+        join_contending_task(pub_task_c, "Order C publication task").await?,
+        CertificationOutcome::Recorded
+    );
+
+    // Order D: an uncommitted insert-only publication of brand-new `env_d`
+    // holds the exclusive publication fence, forcing
+    // `unretired_environments_locked` to wait until commit and then observe
+    // `env_d` in its returned catalog snapshot.
+    let mut pub_tx_d = db.pool.begin().await?;
+    set_local_lock_timeout(&mut pub_tx_d).await?;
+    let pub_pid_d: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *pub_tx_d)
+        .await?;
+    assert_eq!(
+        record_node_certifications(&mut *pub_tx_d, node_insert_d, &[certified(env_d, &[], &[])])
+            .await?,
+        CertificationOutcome::Recorded
+    );
+
+    let mut reader_tx_d = db.pool.begin().await?;
+    set_local_lock_timeout(&mut reader_tx_d).await?;
+    let reader_pid_d: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *reader_tx_d)
+        .await?;
+    let reader_task_d = tokio::spawn(async move {
+        let rows = unretired_environments_locked(&mut *reader_tx_d).await?;
+        reader_tx_d.commit().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(rows)
+    });
+    wait_for_pg_blocker(
+        &db.pool,
+        reader_pid_d,
+        pub_pid_d,
+        "Order D completion reader waiting on uncommitted insert-only publication",
+    )
+    .await?;
+    pub_tx_d.commit().await?;
+    let locked_d = join_contending_task(reader_task_d, "Order D reader task").await?;
+    assert!(
+        locked_d
+            .iter()
+            .any(|row| row.environment_ref == env_d.to_string()),
+        "reader observes newly inserted env_d once insert-only publication commits"
+    );
+    Ok(())
+}

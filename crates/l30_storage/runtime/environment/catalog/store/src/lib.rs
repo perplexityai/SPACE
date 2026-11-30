@@ -221,5 +221,42 @@ pub async fn unretired_environments(
     .await?)
 }
 
+/// [`unretired_environments`] under a shared publication advisory fence plus a
+/// `FOR SHARE` row lock on every unretired `runtime_environments` row in
+/// `environment_ref` order, both held until the caller's transaction ends.
+/// Catalog publications that insert a new unretired `runtime_environments` row
+/// acquire the matching exclusive publication fence before row locks, and every
+/// catalog publication, edge recomputation, or retirement locks
+/// `runtime_environments` rows in `environment_ref` order before updating them,
+/// so uncommitted insertions or edge changes force this read to wait and
+/// re-evaluate against the committed catalog, while later insertions or edge
+/// writes wait until the caller's transaction ends. Two callers holding the
+/// shared locks don't block each other. The caller must pass its open
+/// transaction.
+pub async fn unretired_environments_locked<C>(
+    tx: &mut C,
+) -> Result<Vec<CatalogEnvironmentRow>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    sqlx::query(sql!(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1::text, $2))"
+    ))
+    .bind(certifications::CATALOG_PUBLICATION_FENCE_KEY)
+    .bind(certifications::CATALOG_AGGREGATE_LOCK_SEED)
+    .execute((&mut *tx).into_sqlx())
+    .await?;
+    Ok(sqlx::query_as::<_, CatalogEnvironmentRow>(sql!(
+        "SELECT environment_ref, runtime, runtime_version, kernel_version,
+                state_format_name, state_format_version, upgrade_edges, memory_edges
+           FROM runtime_environments
+          WHERE retired_at IS NULL
+          ORDER BY environment_ref
+            FOR SHARE"
+    ))
+    .fetch_all((&mut *tx).into_sqlx())
+    .await?)
+}
+
 #[cfg(test)]
 mod tests;
