@@ -79,7 +79,13 @@ reviews:
           - ".coderabbit.config.ts"
           # Workflows hold CI's secrets and permissions, the required checks,
           # and the workflow that dismisses CodeRabbit's stale approvals.
+          # kind-ci.yml is left out: no caller passes it secrets, pull requests
+          # call it read-only, and on main only its two Rust artifact jobs
+          # inherit packages: write, to publish and prune the Kind Rust
+          # artifact image through infra/space/kind/scripts, which is already
+          # approved on its rating.
           - ".github/**"
+          - "!.github/workflows/kind-ci.yml"
           # What workflows run with publishing, deployment, or notification
           # credentials, so a defect is published or applied before a revert:
           # the scripts that publish the CI image, mirrored images, bundles
