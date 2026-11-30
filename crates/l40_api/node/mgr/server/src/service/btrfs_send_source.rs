@@ -420,7 +420,7 @@ impl NodeManagerService {
             .source_id
             .parse::<Uuid>()
             .map_err(|_| Status::invalid_argument("invalid send source identity"))?;
-        // Read-only opens and info ioctls: their own small lane, neither the
+        // Read-only opens and info ioctls: their own lane, neither the
         // filesystem permits that suspend and restore receive share nor the
         // diagnostic lane. The closure owns admission, so an abandoned call
         // still counts until its filesystem work returns.
