@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request};
@@ -506,6 +508,7 @@ async fn a_failed_read_is_retryable_only_when_it_lost_a_race() -> TestResult {
 
 struct Harness {
     db: Fixture,
+    state: AppState,
     app: Router,
     token: String,
     user_id: UserId,
@@ -562,11 +565,28 @@ async fn harness_on(db: Fixture) -> TestResult<Option<Harness>> {
 /// Kubernetes substrate with the environment placement gate `on`.
 #[cfg(feature = "kubernetes")]
 async fn harness_booting_twins() -> TestResult<Option<Harness>> {
-    use crate::controllers::substrate::kubernetes::tests::{
-        mock_kubernetes_client, substrate_with_store_and_client,
-    };
     let Some(db) = postgres_fixture().await? else {
         return Ok(None);
+    };
+    harness_booting_twins_on(db).await
+}
+
+#[cfg(feature = "kubernetes")]
+async fn harness_booting_twins_with_connections(
+    max_connections: u32,
+) -> TestResult<Option<Harness>> {
+    let Some(db) =
+        pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(max_connections).await?
+    else {
+        return Ok(None);
+    };
+    harness_booting_twins_on(db).await
+}
+
+#[cfg(feature = "kubernetes")]
+async fn harness_booting_twins_on(db: Fixture) -> TestResult<Option<Harness>> {
+    use crate::controllers::substrate::kubernetes::tests::{
+        mock_kubernetes_client, substrate_with_store_and_client,
     };
     let mut kubernetes = substrate_with_store_and_client(
         db.pool.clone(),
@@ -583,9 +603,10 @@ async fn harness_booting_twins() -> TestResult<Option<Harness>> {
 
 async fn harness_with_state(db: Fixture, state: AppState) -> TestResult<Option<Harness>> {
     let (user_id, token) = insert_session_user(&db.pool, "organization_admin").await?;
-    let app = crate::routes::admin::shared_host_router(state.clone()).with_state(state);
+    let app = crate::routes::admin::shared_host_router(state.clone()).with_state(state.clone());
     Ok(Some(Harness {
         db,
+        state,
         app,
         token,
         user_id,
@@ -909,6 +930,7 @@ fn published(observation: &ExecutionPolicyObservation) -> Value {
     serde_json::to_value(observation).unwrap()
 }
 
+mod concurrency;
 mod nodes;
 mod population;
 mod reconcile;

@@ -7,7 +7,7 @@
 //! Every read here is observational. Nothing takes a lock, and a count can be
 //! stale by the time the caller acts on it.
 
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{DbError, Tx};
 use sqlx::FromRow;
 
 /// Sandboxes grouped by their environment binding and lifecycle.
@@ -37,13 +37,15 @@ pub(super) struct SandboxPopulationRow {
 }
 
 /// Count every sandbox that isn't a deletion tombstone by environment binding
-/// and lifecycle, as [`pplx_space_sandbox_store::runtime_population::sandbox_population`]
-/// reads them.
+/// and lifecycle inside the caller's snapshot transaction `tx`, applying
+/// `statement_timeout` as the transaction-local statement bound via
+/// [`pplx_space_sandbox_store::runtime_population::sandbox_population`].
 pub(super) async fn sandbox_population(
-    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    tx: &mut Tx<'_>,
+    statement_timeout: std::time::Duration,
 ) -> Result<Vec<SandboxPopulationRow>, DbError> {
     Ok(
-        pplx_space_sandbox_store::runtime_population::sandbox_population(executor)
+        pplx_space_sandbox_store::runtime_population::sandbox_population(tx, statement_timeout)
             .await?
             .into_iter()
             .map(SandboxPopulationRow::from)
