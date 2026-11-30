@@ -2876,6 +2876,7 @@ mod activation_owner;
 mod crashed_create;
 mod episode_deadline;
 mod failed_cleanup_stop_route;
+mod pinnable_restoring;
 mod shutdown_cancel;
 
 mod postgres_backed {
