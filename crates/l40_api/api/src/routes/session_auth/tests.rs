@@ -1,4 +1,8 @@
 use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts_store::{
+    FederatedOrganization, NewOrganization, NewSession, NewUser, UserRole, organizations, sessions,
+    users,
+};
 
 use axum::{Router, routing::get};
 use pplx_space_db_test_fixtures::pg_test_db;
@@ -119,11 +123,7 @@ async fn disabled_password_markers_reject_login_and_existing_sessions() -> TestR
         )
         .await?;
 
-        sqlx::query(sql!("UPDATE users SET password_hash = $2 WHERE id = $1"))
-            .bind(user_id)
-            .bind(marker)
-            .execute(&db.pool)
-            .await?;
+        users::set_user_password_hash(&db.pool, user_id, marker).await?;
 
         let result = create_session_for_password(
             &Db::from(db.pool.clone()),
@@ -149,20 +149,20 @@ async fn disabled_password_markers_reject_login_and_existing_sessions() -> TestR
 #[tokio::test]
 async fn federated_user_rejects_password_login_and_existing_sessions() -> TestResult {
     let db = pg_test_db().await?;
-    let org_id = OrgId::new();
+    let proposed_org_id = OrgId::new();
     let user_id = UserId::new();
     let email = "federated-login@example.invalid";
     let password = Uuid::now_v7().to_string();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (
-             id, name, slug, owner_source, upstream_issuer, upstream_org_id
-         ) VALUES ($1, 'Federated Auth Org', $2, 'federated_identity', $3, $4)"
-    ))
-    .bind(org_id)
-    .bind(format!("federated-auth-{org_id}"))
-    .bind("https://identity.example.invalid")
-    .bind(format!("org-{org_id}"))
-    .execute(&db.pool)
+    let org_id = organizations::upsert_federated_organization(
+        &db.pool,
+        FederatedOrganization {
+            proposed_id: proposed_org_id,
+            name: "Federated Auth Org",
+            slug: &format!("federated-auth-{proposed_org_id}"),
+            upstream_issuer: "https://identity.example.invalid",
+            upstream_org_id: &format!("org-{proposed_org_id}"),
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO users (
@@ -194,14 +194,15 @@ async fn federated_user_rejects_password_login_and_existing_sessions() -> TestRe
     ));
 
     let (raw_token, token_hash) = crate::auth::generate_session_token();
-    sqlx::query(sql!(
-        "INSERT INTO sessions (id, user_id, token_hash, expires_at)
-         VALUES ($1, $2, $3, NOW() + INTERVAL '1 hour')"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(user_id)
-    .bind(token_hash)
-    .execute(&db.pool)
+    sessions::create_session(
+        &db.pool,
+        NewSession {
+            id: Uuid::now_v7(),
+            user_id,
+            token_hash: &token_hash,
+            ttl_seconds: 3600,
+        },
+    )
     .await?;
     assert!(
         crate::auth::get_session_user(
@@ -246,15 +247,8 @@ async fn concurrent_password_reset_rejects_old_password_login() -> TestResult {
         .bind(user_id)
         .fetch_one(&mut *reset)
         .await?;
-    sqlx::query(sql!("UPDATE users SET password_hash = $1 WHERE id = $2"))
-        .bind(new_hash)
-        .bind(user_id)
-        .execute(&mut *reset)
-        .await?;
-    sqlx::query(sql!("DELETE FROM sessions WHERE user_id = $1"))
-        .bind(user_id)
-        .execute(&mut *reset)
-        .await?;
+    users::set_user_password_hash(&mut *reset, user_id, &new_hash).await?;
+    sessions::delete_user_sessions(&mut *reset, user_id).await?;
 
     let login_db = Db::from(db.pool.clone());
     let login = create_session_for_password(
@@ -315,28 +309,33 @@ async fn concurrent_password_reset_rejects_old_password_login() -> TestResult {
 
 async fn seed_user(pool: &PgPool, email: &str, password: &str) -> TestResult<(OrgId, UserId)> {
     let org_id = OrgId::new();
-    let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Auth Org', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("auth-{}", org_id))
-    .execute(pool)
+    let org = organizations::create_organization(
+        pool,
+        NewOrganization {
+            id: org_id,
+            name: "Auth Org".to_owned(),
+            slug: format!("auth-{org_id}"),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
+    .await?;
+    let user = users::create_user(
+        pool,
+        NewUser {
+            id: UserId::new(),
+            email: email.to_owned(),
+            password_hash: hash_password(password)?,
+            display_name: "Auth User".to_owned(),
+            org_id: org.id,
+            role: UserRole::Member,
+        },
+    )
     .await?;
 
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, $3, 'Auth User', $4, 'member')"
-    ))
-    .bind(user_id)
-    .bind(email)
-    .bind(hash_password(password)?)
-    .bind(org_id)
-    .execute(pool)
-    .await?;
-
-    Ok((org_id, user_id))
+    Ok((org.id, user.id))
 }
 
 /// Console login must answer a lost lock race with a paced retryable 503, not

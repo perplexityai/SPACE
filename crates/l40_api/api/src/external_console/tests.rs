@@ -9,7 +9,10 @@ use axum::{
     body::Body,
     http::{HeaderMap, Method, Request, StatusCode},
 };
-use pplx_space_accounts::UserId;
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts_store::{
+    FederatedOrganization, NewSession, NewUser, UserRole, organizations, sessions, users,
+};
 use pplx_space_db_test_fixtures::{TestDb, pg_test_db};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -503,7 +506,7 @@ async fn fixture() -> TestResult<Fixture> {
         &admin_email,
         Some(&admin_password),
         org_id,
-        "organization_admin",
+        UserRole::OrganizationAdmin,
     )
     .await?;
     let admin_session = seed_session(&pool, admin_id).await?;
@@ -515,13 +518,13 @@ async fn fixture() -> TestResult<Fixture> {
         &member_email,
         Some(&member_password),
         org_id,
-        "member",
+        UserRole::Member,
     )
     .await?;
     let member_session = seed_session(&pool, member_id).await?;
 
     let locked_member_email = format!("locked-{suffix}@example.test");
-    seed_local_user(&pool, &locked_member_email, None, org_id, "member").await?;
+    seed_local_user(&pool, &locked_member_email, None, org_id, UserRole::Member).await?;
 
     let disabled_service_email = format!("service-{suffix}@example.test");
     seed_local_user_with_hash(
@@ -529,7 +532,7 @@ async fn fixture() -> TestResult<Fixture> {
         &disabled_service_email,
         "disabled-service-account",
         org_id,
-        "member",
+        UserRole::Member,
     )
     .await?;
 
@@ -577,7 +580,7 @@ async fn seed_local_user(
     email: &str,
     password: Option<&str>,
     org_id: Uuid,
-    role: &str,
+    role: UserRole,
 ) -> TestResult<UserId> {
     let hash = match password {
         Some(password) => crate::auth::hash_password(password)?,
@@ -591,34 +594,34 @@ async fn seed_local_user_with_hash(
     email: &str,
     password_hash: &str,
     org_id: Uuid,
-    role: &str,
+    role: UserRole,
 ) -> TestResult<UserId> {
-    let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, $3, 'Console User', $4, $5)"
-    ))
-    .bind(user_id)
-    .bind(email)
-    .bind(password_hash)
-    .bind(org_id)
-    .bind(role)
-    .execute(pool)
+    let user = users::create_user(
+        pool,
+        NewUser {
+            id: UserId::new(),
+            email: email.to_owned(),
+            password_hash: password_hash.to_owned(),
+            display_name: "Console User".to_owned(),
+            org_id: OrgId::from_uuid(org_id),
+            role,
+        },
+    )
     .await?;
-    Ok(user_id)
+    Ok(user.id)
 }
 
 async fn seed_federated_user(pool: &PgPool, email: &str, suffix: &str) -> TestResult {
-    let org_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug, owner_source, upstream_issuer, upstream_org_id)
-         VALUES ($1, $2, $3, 'federated_identity', 'https://issuer.example.test', $4)"
-    ))
-    .bind(org_id)
-    .bind(format!("Federated {suffix}"))
-    .bind(format!("federated-{suffix}"))
-    .bind(format!("org-{suffix}"))
-    .execute(pool)
+    let org_id = organizations::upsert_federated_organization(
+        pool,
+        FederatedOrganization {
+            proposed_id: OrgId::new(),
+            name: &format!("Federated {suffix}"),
+            slug: &format!("federated-{suffix}"),
+            upstream_issuer: "https://issuer.example.test",
+            upstream_org_id: &format!("org-{suffix}"),
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO users (id, email, password_hash, display_name, org_id, role,
@@ -637,13 +640,15 @@ async fn seed_federated_user(pool: &PgPool, email: &str, suffix: &str) -> TestRe
 
 async fn seed_session(pool: &PgPool, user_id: UserId) -> TestResult<String> {
     let token = format!("session-{}", Uuid::now_v7().simple());
-    sqlx::query(sql!(
-        "INSERT INTO sessions (user_id, token_hash, expires_at)
-         VALUES ($1, $2, NOW() + INTERVAL '1 hour')"
-    ))
-    .bind(user_id)
-    .bind(crate::auth::hash_token(&token))
-    .execute(pool)
+    sessions::create_session(
+        pool,
+        NewSession {
+            id: Uuid::now_v7(),
+            user_id,
+            token_hash: &crate::auth::hash_token(&token),
+            ttl_seconds: 3600,
+        },
+    )
     .await?;
     Ok(token)
 }
@@ -935,12 +940,13 @@ async fn admin_writes_through_external_sign_in_are_audited_and_csrf_protected() 
 
     // Only the admitted write is audited, attributed to the SPACE user the
     // identity mapped to; the refused attempts never reached the handler.
-    let audited: Vec<(String, String, i32)> = sqlx::query_as(sql!(
-        "SELECT method, path, status_code FROM admin_audit_events WHERE actor_user_id = $1"
-    ))
-    .bind(seeded.admin_id)
-    .fetch_all(&fixture.external_state.pool)
-    .await?;
+    let audited: Vec<(String, String, i32)> =
+        pplx_space_admin_audit_store::list_newest(&fixture.external_state.pool, i64::MAX)
+            .await?
+            .into_iter()
+            .filter(|event| event.actor_user_id == seeded.admin_id)
+            .map(|event| (event.method, event.path, event.status_code))
+            .collect();
     assert_eq!(audited.len(), 1, "{audited:?}");
     assert_eq!(audited[0].0, "POST");
     assert!(audited[0].1.ends_with("/orgs"), "{audited:?}");

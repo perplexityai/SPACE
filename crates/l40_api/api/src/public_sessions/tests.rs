@@ -1,4 +1,6 @@
 use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts_store::{NewOrganization, NewUser, UserRole, organizations, users};
+use pplx_space_data_plane_session_store::direct::SessionRoute;
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_public_api::PublicOperationEventType;
@@ -116,29 +118,22 @@ async fn create_terminal_session_persists_scoped_token_and_operation() -> TestRe
         ]
     );
 
-    let stored: (String, Vec<String>, i64) = sqlx::query_as(sql!(
-        "SELECT token_hash, scopes, COUNT(o.operation_id)
-         FROM data_plane_sessions d
-         JOIN public_operations o ON o.target_id = d.session_id
-         WHERE d.session_id = $1
-         GROUP BY d.token_hash, d.scopes"
-    ))
-    .bind(session.id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let route = session_route(&db.pool, session.id).await?;
+    let stored: (String, Vec<String>, i64) = (
+        route.token_hash.ok_or("the session keeps its token hash")?,
+        route.scopes,
+        i64::try_from(operations_on(&db.pool, None, session.id).await?.len())?,
+    );
     assert_ne!(stored.0, attach.token);
     assert_eq!(stored.1, vec!["terminal:connect".to_string()]);
     assert_eq!(stored.2, 1);
 
-    let operation_id = sqlx::query_scalar::<_, Uuid>(sql!(
-        "SELECT operation_id
-         FROM public_operations
-         WHERE org_id = $1 AND target_id = $2"
-    ))
-    .bind(org_id)
-    .bind(session.id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let operation_id = operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), session.id)
+        .await?
+        .first()
+        .ok_or("the session has an operation")?
+        .operation
+        .operation_id;
     let operation = crate::public_operations::PublicOperationStore::new(db.pool.clone())
         .fetch_operation(
             OrgId::from_uuid(org_id),
@@ -424,13 +419,12 @@ async fn create_session_sends_one_statement_per_write() -> TestResult {
     assert_eq!(fetched.expires_at, first.expires_at);
 
     // The folded event is still the operation's first and only one.
-    let operation_id = sqlx::query_scalar::<_, Uuid>(sql!(
-        "SELECT operation_id FROM public_operations WHERE org_id = $1 AND target_id = $2"
-    ))
-    .bind(org_id)
-    .bind(first.id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let operation_id = operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), first.id)
+        .await?
+        .first()
+        .ok_or("the session has an operation")?
+        .operation
+        .operation_id;
     let events = crate::public_operations::PublicOperationStore::new(db.pool.clone())
         .fetch_operation_events(
             OrgId::from_uuid(org_id),
@@ -552,15 +546,9 @@ async fn concurrent_idempotent_create_replays_one_session() -> TestResult {
     .await?;
     assert_eq!(session_count, 1);
 
-    let operation_count = sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT COUNT(*)
-         FROM public_operations
-         WHERE org_id = $1 AND target_id = $2"
-    ))
-    .bind(org_id)
-    .bind(first_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let operation_count = operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), first_id)
+        .await?
+        .len();
     assert_eq!(operation_count, 1);
     Ok(())
 }
@@ -918,16 +906,14 @@ async fn revoke_session_marks_revoked_and_is_idempotent() -> TestResult {
         .expect("second revoke should return the session");
     assert_eq!(revoked_again.state, SessionState::Revoked);
 
-    let (session_epoch, org_epoch): (i64, i64) = sqlx::query_as(sql!(
-        "SELECT d.revocation_epoch,
-                COALESCE(o.epoch, 0)
-         FROM data_plane_sessions d
-         LEFT JOIN data_plane_org_revocation_epochs o ON o.org_id = d.org_id
-         WHERE d.session_id = $1"
-    ))
-    .bind(session.id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let revocation = pplx_space_data_plane_session_store::live_session_revocation(
+        &db.pool,
+        &session.id.to_string(),
+        None,
+    )
+    .await?
+    .ok_or("the revoked session is still stored")?;
+    let (session_epoch, org_epoch) = (revocation.revocation_epoch, revocation.org_revocation_epoch);
     assert_eq!(session_epoch, 1);
     assert_eq!(org_epoch, 1);
     Ok(())
@@ -981,12 +967,11 @@ async fn command_session_persists_the_requested_guest_user() -> TestResult {
         .await
         .expect("command session is created");
 
-        let adapter_state = sqlx::query_scalar::<_, serde_json::Value>(sql!(
-            "SELECT adapter_state FROM data_plane_sessions WHERE session_id = $1"
-        ))
-        .bind(command.session_id.to_string())
-        .fetch_one(&db.pool)
-        .await?;
+        let adapter_state = serde_json::from_str::<serde_json::Value>(
+            &session_route(&db.pool, command.session_id)
+                .await?
+                .adapter_state_json,
+        )?;
 
         // Absent rather than null when unset: this value feeds the
         // idempotency fingerprint, so a null would change the hash of a
@@ -1070,67 +1055,65 @@ async fn command_session_runs_under_sandbox_org_for_cross_org_caller() -> TestRe
     );
 
     // The data-plane session is scoped to the sandbox's org, not the caller's.
-    let session_org = sqlx::query_scalar::<_, Uuid>(sql!(
-        "SELECT org_id FROM data_plane_sessions WHERE session_id = $1"
-    ))
-    .bind(command.session_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let session_org = session_route(&db.pool, command.session_id)
+        .await?
+        .org_id
+        .as_uuid();
     assert_eq!(session_org, owner_org);
     assert_ne!(session_org, managing_org);
 
     // The operation is recorded under the sandbox's org and attributed to
     // the operator who issued the command.
-    let op_actor = sqlx::query_scalar::<_, Option<Uuid>>(sql!(
-        "SELECT actor_user_id FROM public_operations WHERE org_id = $1 AND target_id = $2"
-    ))
-    .bind(owner_org)
-    .bind(command.session_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let op_actor = operations_on(
+        &db.pool,
+        Some(OrgId::from_uuid(owner_org)),
+        command.session_id,
+    )
+    .await?
+    .first()
+    .ok_or("the command has an operation")?
+    .operation
+    .actor_user_id
+    .map(UserId::as_uuid);
     assert_eq!(op_actor, Some(managing_admin));
 
     Ok(())
 }
 
-async fn seed_org(pool: &PgPool) -> Result<Uuid, sqlx::Error> {
+/// A local organization, BYOK off as every new one starts.
+async fn seed_org(pool: &PgPool) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (
-             id,
-             name,
-             slug,
-             byok_enabled
-         )
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(id)
-    .bind(format!("Org {id}"))
-    .bind(format!("org-{}", id.simple()))
-    .execute(pool)
+    let org = organizations::create_organization(
+        pool,
+        NewOrganization {
+            id: OrgId::from_uuid(id),
+            name: format!("Org {id}"),
+            slug: format!("org-{}", id.simple()),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
-    Ok(id)
+    Ok(org.id.as_uuid())
 }
 
-async fn seed_user(pool: &PgPool, org_id: OrgId) -> Result<Uuid, sqlx::Error> {
+async fn seed_user(pool: &PgPool, org_id: OrgId) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO users (
-             id,
-             email,
-             password_hash,
-             display_name,
-             org_id,
-             role
-         )
-         VALUES ($1, $2, 'hash', 'Test User', $3, 'member')"
-    ))
-    .bind(id)
-    .bind(format!("{id}@example.test"))
-    .bind(org_id)
-    .execute(pool)
+    let user = users::create_user(
+        pool,
+        NewUser {
+            id: UserId::from_uuid(id),
+            email: format!("{id}@example.test"),
+            password_hash: "hash".to_owned(),
+            display_name: "Test User".to_owned(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
     .await?;
-    Ok(id)
+    Ok(user.id.as_uuid())
 }
 
 async fn seed_sandbox(pool: &PgPool, org_id: OrgId, user_id: UserId) -> Result<Uuid, sqlx::Error> {
@@ -1222,6 +1205,40 @@ async fn stored_token_hash(
     .bind(session_id.to_string())
     .fetch_one(pool)
     .await
+}
+
+/// The session's route as the data plane reads it; the session must not have
+/// expired.
+async fn session_route(pool: &PgPool, session_id: DataPlaneSessionId) -> TestResult<SessionRoute> {
+    Ok(
+        pplx_space_data_plane_session_store::direct::live_session_route(
+            pool,
+            &session_id.to_string(),
+            None,
+        )
+        .await?
+        .ok_or("the session is stored and live")?,
+    )
+}
+
+/// Every operation whose target is the session, in `org_id` when one is given.
+async fn operations_on(
+    pool: &PgPool,
+    org_id: Option<OrgId>,
+    session_id: DataPlaneSessionId,
+) -> TestResult<Vec<operation_store::operations::AdminPublicOperationRow>> {
+    Ok(operation_store::operations::list_admin(
+        pool,
+        operation_store::operations::AdminOperationFilter {
+            org_id,
+            state: None,
+            kind: None,
+            target_type: None,
+            target_ids: Some(vec![session_id.to_string()]),
+            limit: i64::MAX,
+        },
+    )
+    .await?)
 }
 
 #[tokio::test]
@@ -1338,12 +1355,12 @@ async fn replay_of_a_revoked_session_is_refused_after_its_row_is_swept() -> Test
         })
         .await?
         .expect("session should be revoked");
-    sqlx::query(sql!(
-        "DELETE FROM data_plane_sessions WHERE session_id = $1"
-    ))
-    .bind(first.id.to_string())
-    .execute(&db.pool)
-    .await?;
+    // Retention sweeps it: revoked, and last updated before this statement.
+    let swept =
+        pplx_space_data_plane_session_store::delete_ended_sessions(&db.pool, 0, 100).await?;
+    if swept != 1 {
+        return Err(format!("retention swept {swept} sessions, not the revoked one").into());
+    }
 
     let replay = create
         .create()

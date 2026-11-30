@@ -2,6 +2,7 @@ use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
+use pplx_space_accounts_store::{FederatedOrganization, FederatedUser, organizations, users};
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID as LOCAL_ORG_ID, SEED_USER_ID as LOCAL_USER_ID, pg_test_db,
 };
@@ -21,6 +22,8 @@ use pplx_space_test_env::TestResult;
 const UPSTREAM_ORG_ID: &str = "example-org-not-a-space-uuid";
 const UPSTREAM_SUBJECT_ID: &str = "123";
 
+/// A plain insert, for the unique-index tests: the upsert verbs resolve a
+/// conflict rather than violate the index.
 async fn insert_federated_org(pool: &PgPool, upstream_org_id: &str) -> TestResult<OrgId> {
     let org_id = OrgId::new();
     sqlx::query(
@@ -38,6 +41,8 @@ async fn insert_federated_org(pool: &PgPool, upstream_org_id: &str) -> TestResul
     Ok(org_id)
 }
 
+/// A plain insert, for the unique-index tests: the upsert verbs resolve a
+/// conflict rather than violate the index.
 async fn insert_federated_user(
     pool: &PgPool,
     org_id: OrgId,
@@ -66,21 +71,92 @@ async fn insert_federated_user(
     Ok(user_id)
 }
 
+/// The federated organization `upstream_org_id` maps to, created through the
+/// upsert verb owner materialization uses.
+async fn seed_federated_org(pool: &PgPool, upstream_org_id: &str) -> TestResult<OrgId> {
+    let proposed_id = OrgId::new();
+    Ok(organizations::upsert_federated_organization(
+        pool,
+        FederatedOrganization {
+            proposed_id,
+            name: &format!("Federated Org {upstream_org_id}"),
+            slug: &format!("federated-{proposed_id}"),
+            upstream_issuer: "example-issuer",
+            upstream_org_id,
+        },
+    )
+    .await?)
+}
+
+/// The federated user `upstream_subject_id` maps to in `org_id`, created
+/// through the upsert verb owner materialization uses.
+async fn seed_federated_user(
+    pool: &PgPool,
+    org_id: OrgId,
+    upstream_subject_id: &str,
+) -> TestResult<UserId> {
+    let proposed_id = UserId::new();
+    let user = users::upsert_federated_user(
+        pool,
+        FederatedUser {
+            proposed_id,
+            proposed_email: &format!(
+                "federated-{org_id}-{upstream_subject_id}-{proposed_id}@space.invalid"
+            ),
+            display_name: &format!("Federated User {upstream_subject_id}"),
+            org_id,
+            upstream_issuer: "example-issuer",
+            upstream_subject_id,
+        },
+    )
+    .await?;
+    Ok(user.id)
+}
+
+/// An unplaced `creating` sandbox owned by `user_id` in `org_id`, inserted as
+/// a create inserts one.
+async fn seed_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    user_id: UserId,
+    org_id: OrgId,
+) -> TestResult {
+    pplx_space_sandbox_store::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id,
+            org_id,
+            managed_by: "space",
+            template: "base",
+            content_hash: "synthetic-content-hash",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: Default::default(),
+            env: &Default::default(),
+            metadata: &Default::default(),
+            auto_lifecycle: &Default::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn insert_federated_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<(UserId, OrgId)> {
-    let org_id = insert_federated_org(pool, UPSTREAM_ORG_ID).await?;
-    let user_id = insert_federated_user(pool, org_id, UPSTREAM_SUBJECT_ID).await?;
-    sqlx::query(
-        "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation)
-         VALUES ($1, $2, $3, 1)",
-    )
-    .bind(sandbox_id)
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
-    .await?;
+    let org_id = seed_federated_org(pool, UPSTREAM_ORG_ID).await?;
+    let user_id = seed_federated_user(pool, org_id, UPSTREAM_SUBJECT_ID).await?;
+    seed_sandbox(pool, sandbox_id, user_id, org_id).await?;
     Ok((user_id, org_id))
 }
 
@@ -128,8 +204,8 @@ async fn local_org_and_user_owner_identity_defaults_to_local() -> TestResult {
 async fn federated_org_and_user_persist_opaque_upstream_ids() -> TestResult {
     let db = pg_test_db().await?;
 
-    let org_id = insert_federated_org(&db.pool, UPSTREAM_ORG_ID).await?;
-    let user_id = insert_federated_user(&db.pool, org_id, UPSTREAM_SUBJECT_ID).await?;
+    let org_id = seed_federated_org(&db.pool, UPSTREAM_ORG_ID).await?;
+    let user_id = seed_federated_user(&db.pool, org_id, UPSTREAM_SUBJECT_ID).await?;
 
     let (org_source, org_issuer, stored_upstream_org_id): (String, String, String) =
         sqlx::query_as(
@@ -162,38 +238,25 @@ async fn federated_org_and_user_persist_opaque_upstream_ids() -> TestResult {
 #[tokio::test]
 async fn federated_org_and_user_can_own_normal_sandbox_row() -> TestResult {
     let db = pg_test_db().await?;
-    let org_id = insert_federated_org(&db.pool, UPSTREAM_ORG_ID).await?;
-    let user_id = insert_federated_user(&db.pool, org_id, UPSTREAM_SUBJECT_ID).await?;
+    let org_id = seed_federated_org(&db.pool, UPSTREAM_ORG_ID).await?;
+    let user_id = seed_federated_user(&db.pool, org_id, UPSTREAM_SUBJECT_ID).await?;
     let sandbox_id = SandboxId::new();
 
-    sqlx::query(
-        "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation)
-         VALUES ($1, $2, $3, 1)",
-    )
-    .bind(sandbox_id)
-    .bind(user_id)
-    .bind(org_id)
-    .execute(&db.pool)
-    .await?;
+    seed_sandbox(&db.pool, sandbox_id, user_id, org_id).await?;
 
-    let (stored_user_id, stored_org_id): (UserId, OrgId) = sqlx::query_as(
-        "SELECT user_id, org_id
-         FROM sandboxes
-         WHERE id = $1",
-    )
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(stored_user_id, user_id);
-    assert_eq!(stored_org_id, org_id);
+    let stored = pplx_space_sandbox_store::debug_reads::record(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row is stored")?;
+    assert_eq!(stored.user_id, Some(user_id));
+    assert_eq!(stored.org_id, Some(org_id));
     Ok(())
 }
 
 #[tokio::test]
 async fn owner_identity_mapping_fields_are_immutable() -> TestResult {
     let db = pg_test_db().await?;
-    let org_id = insert_federated_org(&db.pool, UPSTREAM_ORG_ID).await?;
-    let user_id = insert_federated_user(&db.pool, org_id, UPSTREAM_SUBJECT_ID).await?;
+    let org_id = seed_federated_org(&db.pool, UPSTREAM_ORG_ID).await?;
+    let user_id = seed_federated_user(&db.pool, org_id, UPSTREAM_SUBJECT_ID).await?;
 
     let org_err = sqlx::query("UPDATE organizations SET upstream_org_id = 'other' WHERE id = $1")
         .bind(org_id)
@@ -293,7 +356,7 @@ async fn federated_org_rejects_empty_upstream_org() -> TestResult {
 #[tokio::test]
 async fn federated_user_rejects_empty_upstream_subject() -> TestResult {
     let db = pg_test_db().await?;
-    let org_id = insert_federated_org(&db.pool, UPSTREAM_ORG_ID).await?;
+    let org_id = seed_federated_org(&db.pool, UPSTREAM_ORG_ID).await?;
 
     let err = sqlx::query(
         "INSERT INTO users (
@@ -335,7 +398,7 @@ async fn federated_org_mapping_is_unique() -> TestResult {
 #[tokio::test]
 async fn federated_user_mapping_is_unique_per_org() -> TestResult {
     let db = pg_test_db().await?;
-    let org_id = insert_federated_org(&db.pool, UPSTREAM_ORG_ID).await?;
+    let org_id = seed_federated_org(&db.pool, UPSTREAM_ORG_ID).await?;
     insert_federated_user(&db.pool, org_id, UPSTREAM_SUBJECT_ID).await?;
 
     let err = insert_federated_user(&db.pool, org_id, UPSTREAM_SUBJECT_ID)

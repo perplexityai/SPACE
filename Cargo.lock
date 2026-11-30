@@ -6306,6 +6306,7 @@ dependencies = [
  "pplx-space-federated-identity",
  "pplx-space-postgres-pool",
  "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
  "sqlx",

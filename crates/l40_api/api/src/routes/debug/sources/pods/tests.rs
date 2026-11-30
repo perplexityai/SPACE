@@ -1,35 +1,42 @@
+use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_db_test_fixtures::pg_test_db;
-use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
 
 use super::*;
 
 use pplx_space_test_env::TestResult;
 
+/// A sandbox row for the executions' foreign key; `fetch` reads only
+/// `sandbox_k8s_executions`, so the row's lifecycle reaches no assertion.
 async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             network_policy_override_json, network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'started',
-             'unplaced',
-             'k8s',
-             $2,
-             1
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(sqlx::types::Json(
-        &pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(pool)
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    pplx_space_sandbox_store::insert_unplaced(
+        &Db::from(pool.clone()),
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+            org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "synthetic-content-hash",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: Default::default(),
+            env: &Default::default(),
+            metadata: &Default::default(),
+            auto_lifecycle: &Default::default(),
+            network_policy_override_json: Some(&network_policy),
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
     .await?;
     Ok(())
 }
@@ -39,17 +46,23 @@ async fn fetch_treats_blank_pod_uid_as_absent() -> TestResult {
     let db = pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     insert_sandbox(&db.pool, sandbox_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-             pod_ip, k8s_node_name, state, active
-         )
-         VALUES ($1, 1, $2, 'space', '   ', '10.90.0.8'::inet, 'worker-1', 'running', TRUE)"
-    ))
-    .bind(sandbox_id)
-    .bind(format!("space-sbx-{sandbox_id}-g1"))
-    .execute(&db.pool)
+    // Generation 1, active and running, as a warm-pool claim records it; the
+    // blank UID leaves the pod unmaterialized.
+    let mut tx = db.pool.begin().await?;
+    pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation(
+        &mut *tx,
+        sandbox_id,
+        &pplx_space_cluster_pool::ClaimedSlotBindSource {
+            pod_name: format!("space-sbx-{sandbox_id}-g1"),
+            pod_namespace: "space".to_owned(),
+            pod_uid: Some("   ".to_owned()),
+            pod_ip: Some("10.90.0.8".to_owned()),
+            k8s_node_name: Some("worker-1".to_owned()),
+        },
+        uuid::Uuid::now_v7(),
+    )
     .await?;
+    tx.commit().await?;
 
     let pods = fetch(&Db::from(db.pool.clone()), sandbox_id).await?;
 
