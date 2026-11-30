@@ -6,7 +6,10 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_direct_coordinator::DirectNodeRegistration;
 use pplx_space_feature_flags::FeatureFlagClient;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_postgres_pool::Db;
 use pplx_space_test_env::TestResult;
 
 use crate::cluster_admission::{ClusterActivationClass, ClusterSandboxAdmission};
@@ -21,19 +24,20 @@ async fn stale_heartbeat_direct_worker_is_not_empty_cluster() -> TestResult {
     // placement-eligible via direct placement's last-known fallback, so the
     // empty-cluster guard must count it rather than reject as `empty_cluster`.
     let node_id = NodeId::new();
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')",
+    pplx_space_direct_coordinator::create_node(
+        &Db::from(db.pool.clone()),
+        &DirectNodeRegistration {
+            node_id,
+            name: Some("stale-worker"),
+            address: Some("127.0.0.1"),
+            node_api_endpoint: "127.0.0.1:9802",
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: None,
+            metadata: &serde_json::json!({}),
+            stamp_heartbeat: false,
+        },
     )
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO node_direct (node_id, name, node_api_endpoint)
-         VALUES ($1, 'stale-worker', '127.0.0.1:9802')",
-    )
-    .bind(node_id)
-    .execute(&db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO node_status_snapshots (

@@ -8,11 +8,19 @@ use pplx_space_db_test_fixtures::{
     TestDb, pg_test_db_with_max_connections, try_pg_test_db_with_max_connections,
 };
 use pplx_space_node_api_sim::{SandboxRecord, SimState, SimWorkerHarness};
-use pplx_space_node_model::{NodeManagedBy, NodePoolName};
+use pplx_space_node_execution_inventory_store::{
+    self as execution_inventory, ArtifactComponent, RuntimeGuest, RuntimeInstallation,
+    RuntimeStateFormat,
+};
+use pplx_space_node_model::{NodeManagedBy, NodePoolName, NodeRole};
+use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_model::{ExecutionGeneration, RouteGeneration};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 use pplx_space_sql_locator::sql;
-use pplx_space_template_model::TemplateName;
+use pplx_space_template_model::{
+    TemplateDesiredState, TemplateId, TemplateName, TemplateVisibility,
+};
 use sqlx::PgPool;
 
 mod activating_client;
@@ -655,12 +663,9 @@ async fn deleting_snapshot_blocks_artifact_without_non_orphaned_ready_copy() -> 
     .expect_err("a deleting snapshot must not become the current artifact");
 
     assert!(matches!(error, SubstrateError::Unavailable { .. }));
-    let current: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT current_local_artifact_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let current = stored_sandbox(&fixture.pool, sandbox_id)
+        .await?
+        .current_local_artifact_id;
     assert_eq!(current, None);
 
     let ready_snapshot_id = SnapshotId::new();
@@ -718,13 +723,10 @@ async fn deleting_snapshot_blocks_artifact_without_non_orphaned_ready_copy() -> 
         ArtifactOrigin::Suspend,
     )
     .await?;
-    let current: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT current_local_artifact_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(current, Some(artifact.id.as_uuid()));
+    let current = stored_sandbox(&fixture.pool, sandbox_id)
+        .await?
+        .current_local_artifact_id;
+    assert_eq!(current, Some(artifact.id));
     Ok(())
 }
 
@@ -1025,6 +1027,114 @@ async fn direct_create_rejects_node_pool_placement() -> TestResult {
     Ok(())
 }
 
+/// The sandbox's `sandboxes` row; an error when it has none.
+async fn stored_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<pplx_space_sandbox_store::SandboxRecord> {
+    pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no row").into())
+}
+
+/// The sandbox's row as `debug_reads::record` (the admin debug view's read)
+/// returns it, with `vcpu` and `memory_mib`, which [`stored_sandbox`] lacks; an
+/// error when it has none.
+async fn sandbox_record(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<pplx_space_sandbox_store::debug_reads::SandboxDebugRecord> {
+    pplx_space_sandbox_store::debug_reads::record(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no row").into())
+}
+
+/// The sandbox's stored Direct route identity, or `None` when it has none.
+async fn route_identity(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<Option<pplx_space_direct_store::route_identities::RouteIdentityRow>> {
+    Ok(pplx_space_direct_store::route_identities::get(pool, sandbox_id).await?)
+}
+
+/// The sandbox's stored Direct route identity; an error when it has none.
+async fn stored_route_identity(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<pplx_space_direct_store::route_identities::RouteIdentityRow> {
+    route_identity(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no route identity").into())
+}
+
+/// Store a Direct route identity (substrate `space`, no pod UID) on `node_id`
+/// for a sandbox that has none, through the guarded write owned restores and
+/// pooled claims use. Unlike them it writes no route provenance:
+/// `direct_receipt_clear_backfills_missing_provenance_before_delete` needs
+/// none.
+async fn seed_route_identity(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    route_generation: u64,
+    execution_generation: i64,
+    activation_attempt_id: Uuid,
+) -> TestResult {
+    if route_identity(pool, sandbox_id).await?.is_some() {
+        return Err(format!("{sandbox_id} already has a route identity").into());
+    }
+    let identity = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+        sandbox_id,
+        RouteGeneration::new(route_generation)?,
+        node_id,
+        SubstrateKind::Space,
+        ExecutionGeneration::new(execution_generation)?,
+        pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(activation_attempt_id),
+        None,
+    )?;
+    if !pplx_space_direct_store::route_identities::store_unless_newer(
+        &mut *pool.acquire().await?,
+        &identity,
+    )
+    .await?
+    {
+        return Err(format!("route identity of {sandbox_id} was not stored").into());
+    }
+    Ok(())
+}
+
+/// Record `artifact_id` as the sandbox's current local artifact, published
+/// by a suspend.
+async fn set_current_local_artifact(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    artifact_id: Uuid,
+    kind: ArtifactKind,
+) -> TestResult {
+    pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        Some((LocalArtifactId::from_uuid(artifact_id), kind)),
+        ArtifactOrigin::Suspend,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Replace the sandbox's desired auto-lifecycle policy and reset its published
+/// observation (`auto_lifecycle_state_json` to `{}`, `next_auto_event_at` to
+/// NULL); an error when it has no row.
+async fn set_auto_lifecycle_policy(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    policy: &AutoLifecyclePolicy,
+) -> TestResult {
+    if !pplx_space_sandbox_store::set_auto_lifecycle_policy(pool, sandbox_id, policy).await? {
+        return Err(format!("sandbox {sandbox_id} has no row").into());
+    }
+    Ok(())
+}
+
 async fn insert_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -1063,10 +1173,29 @@ async fn insert_ready_worker(
     endpoint: &str,
     state_format_version: &str,
 ) -> TestResult {
-    insert_ready_worker_for_runtime(
+    insert_ready_worker_managed_by(
         pool,
         node_id,
         endpoint,
+        state_format_version,
+        SubstrateKind::Space,
+    )
+    .await
+}
+
+/// [`insert_ready_worker`] for a node that `managed_by` manages.
+async fn insert_ready_worker_managed_by(
+    pool: &PgPool,
+    node_id: NodeId,
+    endpoint: &str,
+    state_format_version: &str,
+    managed_by: SubstrateKind,
+) -> TestResult {
+    insert_ready_node(
+        pool,
+        node_id,
+        endpoint,
+        managed_by,
         "fc",
         "1.15.1",
         "firecracker-snapshot",
@@ -1084,67 +1213,103 @@ async fn insert_ready_worker_for_runtime(
     state_format: &str,
     state_format_version: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    insert_ready_node(
+        pool,
+        node_id,
+        endpoint,
+        SubstrateKind::Space,
+        runtime,
+        version,
+        state_format,
+        state_format_version,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_ready_node(
+    pool: &PgPool,
+    node_id: NodeId,
+    endpoint: &str,
+    managed_by: SubstrateKind,
+    runtime: &str,
+    version: &str,
+    state_format: &str,
+    state_format_version: &str,
+) -> TestResult {
+    register_direct_node(pool, node_id, endpoint, NodeRole::Worker, managed_by).await?;
+    pplx_space_node_status_store::upsert_from_publish(
+        pool,
+        &pplx_space_node_status_store::NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(Duration::from_secs(60 * 60).as_secs_f64()),
+            scheduling_status: Some("ready"),
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            // A node-ctl status is what makes the snapshot healthy.
+            node_ctl: Some(&serde_json::json!({})),
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at:
+                pplx_space_node_status_store::LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: Duration::from_secs(60 * 60).as_secs_f64(),
+            environment_refs: pplx_space_node_status_store::EnvironmentRefsWrite::Clear,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint)
-         VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(endpoint)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, role,
-             scheduling_status, health_healthy, services, updated_at
-         )
-         VALUES (
-             $1, NOW(), NOW() + INTERVAL '1 hour', TRUE, 'worker',
-             'ready', TRUE, '[]'::JSONB, NOW()
-         )"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_runtime_installations
-             (node_id, runtime, runtime_version)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(node_id)
-    .bind(runtime)
-    .bind(version)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_runtime_guests
-             (node_id, runtime, runtime_version, guest_os, guest_arch)
-         VALUES ($1, $2, $3, 'linux', 'aarch64')"
-    ))
-    .bind(node_id)
-    .bind(runtime)
-    .bind(version)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_runtime_state_formats (
-             node_id, runtime, runtime_version, state_format_name,
-             state_format_version, can_create, can_load
-         )
-         VALUES ($1, $2, $3, $4, $5, TRUE, TRUE)"
-    ))
-    .bind(node_id)
-    .bind(runtime)
-    .bind(version)
-    .bind(state_format)
-    .bind(state_format_version)
-    .execute(pool)
+    let installations = [RuntimeInstallation {
+        runtime: runtime.to_owned(),
+        runtime_version: version.to_owned(),
+        guests: vec![RuntimeGuest {
+            guest_os: "linux".to_owned(),
+            guest_arch: "aarch64".to_owned(),
+        }],
+        state_formats: vec![RuntimeStateFormat {
+            state_format_name: state_format.to_owned(),
+            state_format_version: state_format_version.to_owned(),
+            can_create: true,
+            can_load: true,
+        }],
+    }];
+    let mut tx = pool.begin().await?;
+    execution_inventory::insert_runtime_installations(&mut *tx, node_id, &installations).await?;
+    execution_inventory::insert_runtime_guests(&mut *tx, node_id, &installations).await?;
+    execution_inventory::upsert_runtime_state_formats(&mut *tx, node_id, &installations).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Register `node_id` through the Direct coordinator's `create_node`, managed
+/// by `managed_by`: its `nodes` and `node_direct` rows, in state `registered`
+/// with no heartbeat.
+async fn register_direct_node(
+    pool: &PgPool,
+    node_id: NodeId,
+    endpoint: &str,
+    role: NodeRole,
+    managed_by: SubstrateKind,
+) -> TestResult {
+    pplx_space_direct_coordinator::create_node(
+        &Db::from(pool.clone()),
+        &pplx_space_direct_coordinator::DirectNodeRegistration {
+            node_id,
+            name: None,
+            address: Some("127.0.0.1"),
+            node_api_endpoint: endpoint,
+            role,
+            managed_by,
+            state: None,
+            metadata: &serde_json::json!({}),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     Ok(())
 }
@@ -1156,34 +1321,79 @@ async fn insert_template_inventory(
     content_hash: &str,
     state_format_version: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id)
-         VALUES ($1, $2, NULL, '00000000-0000-0000-0000-000000000001')
-         ON CONFLICT (name) DO NOTHING"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(template)
-    .execute(pool)
+    publish_template_inventory(
+        pool,
+        node_id,
+        template,
+        content_hash,
+        state_format_version,
+        0,
+        None,
+    )
+    .await
+}
+
+/// [`insert_template_inventory`] with `pool_current` warm pool members and,
+/// when given, the build bound to `environment`; a build the node already
+/// has is published again with them.
+async fn publish_template_inventory(
+    pool: &PgPool,
+    node_id: NodeId,
+    template: &str,
+    content_hash: &str,
+    state_format_version: &str,
+    pool_current: i32,
+    environment: Option<&str>,
+) -> TestResult {
+    insert_template_if_absent(pool, template).await?;
+    let accepted = pplx_space_node_template_inventory_store::upsert_published_templates(
+        pool,
+        node_id,
+        &serde_json::json!([{
+            "template_name": template,
+            "content_hash": content_hash,
+            "runtime": "fc",
+            "arch": "aarch64",
+            "has_base_snapshot": true,
+            "vcpu": 1,
+            "memory_mib": 512,
+            "guest_os": "linux",
+            "state_format_name": "firecracker-snapshot",
+            "state_format_version": state_format_version,
+            "pool_current": pool_current,
+            "execution_metadata": environment
+                .map(|environment| serde_json::json!({ "environment": environment })),
+        }]),
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_template_inventory (
-             node_id, template_name, content_hash, runtime, arch,
-             has_base_snapshot, vcpu, memory_mib, guest_os,
-             state_format_name, state_format_version
-         )
-         VALUES (
-             $1, $2, $3, 'fc', 'aarch64',
-             TRUE, 1, 512, 'linux',
-             'firecracker-snapshot', $4
-         )"
-    ))
-    .bind(node_id)
-    .bind(template)
-    .bind(content_hash)
-    .bind(state_format_version)
-    .execute(pool)
+    if accepted.is_empty() {
+        return Err(format!("inventory of {template} on {node_id} was not accepted").into());
+    }
+    Ok(())
+}
+
+/// Insert a generic `template` owned by the baseline organization, unless a
+/// template of that name exists.
+async fn insert_template_if_absent(pool: &PgPool, template: &str) -> TestResult {
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: TemplateId::new(),
+            name: template,
+            description: None,
+            org_id: Some(baseline_org_id()),
+            visibility: TemplateVisibility::Generic,
+            network_policy: &NetworkPolicyV1::deny_all(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
     .await?;
     Ok(())
+}
+
+/// The organization the baseline migration seeds.
+fn baseline_org_id() -> OrgId {
+    OrgId::from_uuid(Uuid::from_u128(1))
 }
 
 async fn insert_installed_component(
@@ -1195,25 +1405,25 @@ async fn insert_installed_component(
     version: Option<&str>,
     format: Option<&str>,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_artifact_components (
-             node_id, kind, role_key, version_key, digest_key, format_key,
-             version, digest, format, default_for_new, legacy_default
-         )
-         VALUES (
-             $1, $2, $3,
-             COALESCE($4, ''), COALESCE($5, ''), COALESCE($6, ''),
-             $4, $5, $6, TRUE, TRUE
-         )"
-    ))
-    .bind(node_id)
-    .bind(kind)
-    .bind(role_key)
-    .bind(version)
-    .bind(digest)
-    .bind(format)
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    execution_inventory::upsert_artifact_components(
+        &mut *tx,
+        node_id,
+        &[ArtifactComponent {
+            kind: kind.to_owned(),
+            role_key: role_key.to_owned(),
+            version_key: version.unwrap_or_default().to_owned(),
+            digest_key: digest.unwrap_or_default().to_owned(),
+            format_key: format.unwrap_or_default().to_owned(),
+            version: version.map(str::to_owned),
+            digest: digest.map(str::to_owned),
+            format: format.map(str::to_owned),
+            default_for_new: true,
+            legacy_default: true,
+        }],
+    )
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1242,18 +1452,12 @@ async fn insert_direct_route_provenance(
     sandbox_id: SandboxId,
     generation: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_provenance (
-             sandbox_id,
-             last_route_generation,
-             last_execution_generation,
-             updated_at
-         )
-         VALUES ($1, $2, $2, NOW())"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .execute(pool)
+    pplx_space_direct_store::route_provenance::retain_generations(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        RouteGeneration::new(u64::try_from(generation)?)?,
+        ExecutionGeneration::new(generation)?,
+    )
     .await?;
     Ok(())
 }
@@ -1332,17 +1536,31 @@ async fn insert_ready_snapshot(
     )
     .await?;
     if let Some(storage_uri) = storage_uri {
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations
-                 (snapshot_id, storage_connection_string, org_id)
-             VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
-        ))
-        .bind(snapshot_id)
-        .bind(storage_uri)
-        .execute(pool)
-        .await?;
+        attach_storage_location(pool, snapshot_id, storage_uri).await?;
     }
     Ok(snapshot_id)
+}
+
+/// Give `snapshot_id` a live storage location at `storage_uri`, owned by the
+/// baseline organization, through the fork-copy verb, the store's only
+/// standalone location insert; its statement doesn't check the snapshot's kind.
+async fn attach_storage_location(
+    pool: &PgPool,
+    snapshot_id: SnapshotId,
+    storage_uri: &str,
+) -> TestResult {
+    if !pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location(
+        pool,
+        Uuid::now_v7(),
+        snapshot_id,
+        storage_uri,
+        baseline_org_id(),
+    )
+    .await?
+    {
+        return Err(format!("storage location of {snapshot_id} was not attached").into());
+    }
+    Ok(())
 }
 
 async fn insert_snapshot_component(
@@ -1631,17 +1849,12 @@ async fn fresh_restore_claim_preserves_suspended_source_semantics() -> TestResul
             .bind(artifact_kind)
             .execute(&fixture.pool)
             .await?;
-            sqlx::query(sql!(
-                "UPDATE sandboxes
-                    SET current_local_artifact_id = $2,
-                        current_local_artifact_kind = $3,
-                        current_local_artifact_origin = 'suspend'
-                  WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .bind(artifact_id)
-            .bind(artifact_kind)
-            .execute(&fixture.pool)
+            set_current_local_artifact(
+                &fixture.pool,
+                sandbox_id,
+                artifact_id,
+                artifact_kind.parse()?,
+            )
             .await?;
         }
 
@@ -2595,16 +2808,12 @@ async fn failed_restore_retry_preserves_the_restore_boundary() -> TestResult {
         Some("s3://bucket/snapshots/sandbox/retry"),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'disk',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
+    set_current_local_artifact(
+        &fixture.pool,
+        sandbox_id,
+        Uuid::now_v7(),
+        ArtifactKind::Disk,
+    )
     .await?;
 
     let first_lease = fixture
@@ -2893,14 +3102,9 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
         .await?;
 
     assert_eq!(outcome.binding.unwrap().execution_generation, 2);
-    let persisted_generation = sqlx::query_scalar::<_, i64>(
-        "SELECT execution_generation
-           FROM sandbox_direct_route_identities
-          WHERE sandbox_id = $1",
-    )
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let persisted_generation = stored_route_identity(&fixture.pool, sandbox_id)
+        .await?
+        .execution_generation;
     assert_eq!(persisted_generation, 2);
     drop(server);
     Ok(())
@@ -2939,22 +3143,23 @@ async fn direct_create_fixture_with(
     .bind(release_id)
     .execute(&postgres.pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'seed', 'latest')"
-    ))
-    .bind(release_id)
-    .execute(&postgres.pool)
-    .await?;
+    if !pplx_space_template_store::release_tags::insert_if_absent(
+        &postgres.pool,
+        release_id,
+        "seed",
+        &pplx_space_template_model::TemplateTag::parse("latest")?,
+    )
+    .await?
+    {
+        return Err("seed already has a latest tag".into());
+    }
     // The baseline's seeded user, which `insert_sandbox` also owns rows as.
-    let actor = sqlx::query_as::<_, crate::models::User>(sql!(
-        "SELECT id, email, password_hash, display_name, org_id, role, owner_source,
-                created_at, updated_at
-           FROM users
-          WHERE id = '00000000-0000-0000-0000-000000000010'"
-    ))
-    .fetch_one(&postgres.pool)
-    .await?;
+    let actor = pplx_space_accounts_store::users::get_user(
+        &postgres.pool,
+        UserId::from_uuid(Uuid::from_u128(0x10)),
+    )
+    .await?
+    .ok_or("the baseline seeds its root user")?;
     let controller =
         crate::controllers::sandbox::SandboxController::new(super::super::Substrate::from_direct(
             DirectSubstrate::new(postgres.pool.clone())
@@ -3105,12 +3310,8 @@ async fn ready_direct_create_boots_custom_shapes_on_the_worker() -> TestResult {
                 fixture.worker.get(&response.id.to_string()).await?.status,
                 "running"
             );
-            let stored = sqlx::query_as::<_, (Option<i32>, Option<i32>)>(sql!(
-                "SELECT vcpu, memory_mib FROM sandboxes WHERE id = $1"
-            ))
-            .bind(response.id.as_uuid())
-            .fetch_one(&fixture.postgres.pool)
-            .await?;
+            let record = sandbox_record(&fixture.postgres.pool, response.id).await?;
+            let stored = (record.vcpu, record.memory_mib);
             assert_eq!(
                 stored,
                 (vcpu.map(|v| v as i32), memory_mib.map(|v| v as i32))
@@ -3273,13 +3474,7 @@ async fn direct_start_persists_complete_route_identity_receipt() -> TestResult {
     .await?;
 
     let current_policy = crate::e2b::auto_lifecycle_policy(60, true, true);
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET auto_lifecycle_json = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(sqlx::types::Json(&current_policy))
-    .execute(&fixture.pool)
-    .await?;
+    set_auto_lifecycle_policy(&fixture.pool, sandbox_id, &current_policy).await?;
 
     fixture
         .substrate
@@ -3294,25 +3489,13 @@ async fn direct_start_persists_complete_route_identity_receipt() -> TestResult {
         )
         .await?;
 
-    let identity: (i64, NodeId, String, i64, Uuid, Option<String>) = sqlx::query_as(sql!(
-        "SELECT route_generation,
-                    current_node_id,
-                    substrate_kind,
-                    execution_generation,
-                    activation_attempt_id,
-                    pod_uid
-             FROM sandbox_direct_route_identities
-             WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(identity.0, 2);
-    assert_eq!(identity.1, node_id);
-    assert_eq!(identity.2, "space");
-    assert_eq!(identity.3, 2);
-    assert_ne!(identity.4, Uuid::nil());
-    assert_eq!(identity.5, None);
+    let identity = stored_route_identity(&fixture.pool, sandbox_id).await?;
+    assert_eq!(identity.route_generation, 2);
+    assert_eq!(identity.current_node_id, node_id.as_uuid());
+    assert_eq!(identity.substrate_kind, "space");
+    assert_eq!(identity.execution_generation, 2);
+    assert_ne!(identity.activation_attempt_id, Uuid::nil());
+    assert_eq!(identity.pod_uid, None);
     let installed = state.get(&sandbox_id.to_string()).await?;
     let installed =
         <pplx_space_sbx_mgr_client::proto::AutoLifecyclePolicy as prost::Message>::decode(
@@ -3343,22 +3526,7 @@ async fn stale_direct_route_receipt_cannot_replace_newer_execution_identity() ->
     .bind(node_id)
     .execute(&fixture.pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id,
-             route_generation,
-             current_node_id,
-             substrate_kind,
-             execution_generation,
-             activation_attempt_id
-         )
-         VALUES ($1, 2, $2, 'space', 2, $3)"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(node_id)
-    .bind(current_attempt_id)
-    .execute(&fixture.pool)
-    .await?;
+    seed_route_identity(&fixture.pool, sandbox_id, node_id, 2, 2, current_attempt_id).await?;
     fixture
         .substrate
         .persist_route_identity_receipt(
@@ -3380,14 +3548,12 @@ async fn stale_direct_route_receipt_cannot_replace_newer_execution_identity() ->
         .await
         .expect_err("a stale route receipt must not replace a newer execution identity");
 
-    let persisted: (i64, i64, Uuid) = sqlx::query_as(sql!(
-        "SELECT route_generation, execution_generation, activation_attempt_id
-         FROM sandbox_direct_route_identities
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let identity = stored_route_identity(&fixture.pool, sandbox_id).await?;
+    let persisted = (
+        identity.route_generation,
+        identity.execution_generation,
+        identity.activation_attempt_id,
+    );
     assert_eq!(persisted, (2, 2, current_attempt_id));
     Ok(())
 }
@@ -3412,22 +3578,7 @@ async fn newer_direct_activation_attempt_replaces_equal_generation_identity() ->
     .bind(node_id)
     .execute(&fixture.pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id,
-             route_generation,
-             current_node_id,
-             substrate_kind,
-             execution_generation,
-             activation_attempt_id
-         )
-         VALUES ($1, 1, $2, 'space', 1, $3)"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(node_id)
-    .bind(older_attempt_id)
-    .execute(&fixture.pool)
-    .await?;
+    seed_route_identity(&fixture.pool, sandbox_id, node_id, 1, 1, older_attempt_id).await?;
 
     fixture
         .substrate
@@ -3449,14 +3600,9 @@ async fn newer_direct_activation_attempt_replaces_equal_generation_identity() ->
         )
         .await?;
 
-    let persisted_attempt_id: Uuid = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id
-         FROM sandbox_direct_route_identities
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let persisted_attempt_id = stored_route_identity(&fixture.pool, sandbox_id)
+        .await?
+        .activation_attempt_id;
     assert_eq!(persisted_attempt_id, newer_attempt_id);
 
     fixture
@@ -3479,14 +3625,9 @@ async fn newer_direct_activation_attempt_replaces_equal_generation_identity() ->
         )
         .await
         .expect_err("an older equal-generation attempt must remain stale");
-    let persisted_attempt_id: Uuid = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id
-         FROM sandbox_direct_route_identities
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let persisted_attempt_id = stored_route_identity(&fixture.pool, sandbox_id)
+        .await?
+        .activation_attempt_id;
     assert_eq!(persisted_attempt_id, newer_attempt_id);
     Ok(())
 }
@@ -3557,21 +3698,14 @@ async fn direct_receipt_clear_backfills_missing_provenance_before_delete() -> Te
     let node_id = NodeId::new();
     let activation_attempt_id = Uuid::now_v7();
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id,
-             route_generation,
-             current_node_id,
-             substrate_kind,
-             execution_generation,
-             activation_attempt_id
-         )
-         VALUES ($1, 7, $2, 'space', 9, $3)"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(node_id)
-    .bind(activation_attempt_id)
-    .execute(&fixture.pool)
+    seed_route_identity(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        7,
+        9,
+        activation_attempt_id,
+    )
     .await?;
 
     fixture
@@ -3579,15 +3713,10 @@ async fn direct_receipt_clear_backfills_missing_provenance_before_delete() -> Te
         .clear_direct_route_identity(sandbox_id)
         .await?;
 
-    let active_receipt_count: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*)
-         FROM sandbox_direct_route_identities
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(active_receipt_count, 0);
+    assert!(
+        route_identity(&fixture.pool, sandbox_id).await?.is_none(),
+        "the clear must delete the active receipt"
+    );
     let retained: (i64, i64) = sqlx::query_as(sql!(
         "SELECT last_route_generation, last_execution_generation
          FROM sandbox_direct_route_provenance
@@ -3609,21 +3738,14 @@ async fn wake_noop_without_receipt_preserves_current_direct_identity() -> TestRe
     let node_id = NodeId::new();
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
     let activation_attempt_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id,
-             route_generation,
-             current_node_id,
-             substrate_kind,
-             execution_generation,
-             activation_attempt_id
-         )
-         VALUES ($1, 7, $2, 'space', 7, $3)"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(node_id.as_uuid())
-    .bind(activation_attempt_id)
-    .execute(&fixture.pool)
+    seed_route_identity(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        7,
+        7,
+        activation_attempt_id,
+    )
     .await?;
 
     let preserved = fixture
@@ -3643,14 +3765,9 @@ async fn wake_noop_without_receipt_preserves_current_direct_identity() -> TestRe
         .expect("a no-op wake must retain the current identity");
 
     assert_eq!(preserved.route_generation().get(), 7);
-    let persisted: i64 = sqlx::query_scalar(sql!(
-        "SELECT route_generation
-           FROM sandbox_direct_route_identities
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let persisted = stored_route_identity(&fixture.pool, sandbox_id)
+        .await?
+        .route_generation;
     assert_eq!(persisted, 7);
     Ok(())
 }
@@ -3715,16 +3832,9 @@ async fn direct_reservation_reconciles_a_seeded_floor_with_source_node_provenanc
         .await?;
     insert_ready_worker(&fixture.pool, source_node_id, server.endpoint(), "9.0.0").await?;
     insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_provenance (
-             sandbox_id,
-             last_route_generation,
-             last_execution_generation
-         ) VALUES ($1, 1, 1)"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .execute(&fixture.pool)
-    .await?;
+    if !pplx_space_direct_store::route_provenance::initialize(&fixture.pool, sandbox_id).await? {
+        return Err(format!("{sandbox_id} already has route provenance").into());
+    }
 
     let reserved = fixture
         .substrate
@@ -3831,21 +3941,14 @@ async fn direct_start_rejects_wrong_worker_receipt_and_clears_stale_identity() -
     .bind(registered_node_id)
     .execute(&fixture.pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id,
-             route_generation,
-             current_node_id,
-             substrate_kind,
-             execution_generation,
-             activation_attempt_id
-         )
-         VALUES ($1, 1, $2, 'space', 1, $3)"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(registered_node_id)
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
+    seed_route_identity(
+        &fixture.pool,
+        sandbox_id,
+        registered_node_id,
+        1,
+        1,
+        Uuid::now_v7(),
+    )
     .await?;
     insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
 
@@ -3863,16 +3966,7 @@ async fn direct_start_rejects_wrong_worker_receipt_and_clears_stale_identity() -
         .await
         .expect_err("a receipt for another worker must fail closed");
 
-    let identity_exists: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1
-             FROM sandbox_direct_route_identities
-             WHERE sandbox_id = $1
-         )"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let identity_exists = route_identity(&fixture.pool, sandbox_id).await?.is_some();
     assert!(
         !identity_exists,
         "invalid receipt must clear stale authority"
@@ -3899,22 +3993,7 @@ async fn pooled_claim_rollback_clears_direct_route_identity() -> TestResult {
         .map_err(|error| format!("seed pooled direct sandbox: {error}"))?;
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id,
-             route_generation,
-             current_node_id,
-             substrate_kind,
-             execution_generation,
-             activation_attempt_id
-         )
-         VALUES ($1, 1, $2, 'space', 1, $3)"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(node_id)
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
-    .await?;
+    seed_route_identity(&fixture.pool, sandbox_id, node_id, 1, 1, Uuid::now_v7()).await?;
 
     fixture
         .substrate
@@ -3937,16 +4016,7 @@ async fn pooled_claim_rollback_clears_direct_route_identity() -> TestResult {
         })
         .await?;
 
-    let identity_exists: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1
-             FROM sandbox_direct_route_identities
-             WHERE sandbox_id = $1
-         )"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let identity_exists = route_identity(&fixture.pool, sandbox_id).await?.is_some();
     assert!(!identity_exists, "rollback must clear the strict receipt");
     drop(server);
     Ok(())
@@ -4022,14 +4092,8 @@ async fn pooled_claim_persists_route_receipt_after_api_sandbox_insert() -> TestR
         .await?;
     transaction.commit().await?;
 
-    let persisted: (i64, i64) = sqlx::query_as(sql!(
-        "SELECT route_generation, execution_generation
-           FROM sandbox_direct_route_identities
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let identity = stored_route_identity(&fixture.pool, sandbox_id).await?;
+    let persisted = (identity.route_generation, identity.execution_generation);
     assert_eq!(persisted, (3, 3));
     Ok(())
 }
@@ -4197,19 +4261,13 @@ async fn cross_node_restore_handles_candidate_failures(
     }
     result?;
 
-    let (active_node_id, target_node_id, placement, lifecycle): (
-        Option<NodeId>,
-        Option<NodeId>,
-        String,
-        String,
-    ) = sqlx::query_as(sql!(
-        "SELECT active_node_id, target_node_id, placement, lifecycle
-         FROM sandboxes
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let record = stored_sandbox(&fixture.pool, sandbox_id).await?;
+    let (active_node_id, target_node_id, placement, lifecycle) = (
+        record.active_node_id,
+        record.target_node_id,
+        record.placement,
+        record.lifecycle,
+    );
     assert_eq!(active_node_id, Some(alternate_node_id));
     assert_eq!(target_node_id, Some(alternate_node_id));
     assert_eq!(placement, "on_node");
@@ -4219,28 +4277,24 @@ async fn cross_node_restore_handles_candidate_failures(
         recorded.as_ref().map(|id| id.as_str()),
         Some("restore-client")
     );
-    let persisted_identity: Option<(i64, NodeId, String, i64, Uuid, Option<String>)> =
-        sqlx::query_as(sql!(
-            "SELECT route_generation,
-                    current_node_id,
-                    substrate_kind,
-                    execution_generation,
-                    activation_attempt_id,
-                    pod_uid
-             FROM sandbox_direct_route_identities
-             WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .fetch_optional(&fixture.pool)
-        .await?;
+    let persisted_identity = route_identity(&fixture.pool, sandbox_id).await?;
     let persisted_identity =
         persisted_identity.expect("successful direct restore persists route identity");
-    assert_eq!(persisted_identity.0, if source_support { 3 } else { 2 });
-    assert_eq!(persisted_identity.1, alternate_node_id);
-    assert_eq!(persisted_identity.2, "space");
-    assert_eq!(persisted_identity.3, if source_support { 3 } else { 2 });
-    assert_ne!(persisted_identity.4, Uuid::nil());
-    assert_eq!(persisted_identity.5, None);
+    assert_eq!(
+        persisted_identity.route_generation,
+        if source_support { 3 } else { 2 }
+    );
+    assert_eq!(
+        persisted_identity.current_node_id,
+        alternate_node_id.as_uuid()
+    );
+    assert_eq!(persisted_identity.substrate_kind, "space");
+    assert_eq!(
+        persisted_identity.execution_generation,
+        if source_support { 3 } else { 2 }
+    );
+    assert_ne!(persisted_identity.activation_attempt_id, Uuid::nil());
+    assert_eq!(persisted_identity.pod_uid, None);
     drop(source_server);
     drop(alternate_server);
     Ok(())
@@ -4346,15 +4400,12 @@ async fn cross_node_restore_retains_source_after_receipt_persistence_failure() -
         alternate_state.get(&sandbox_id.to_string()).await.is_err(),
         "receipt persistence failure must clean the untracked destination"
     );
-    let (active_node_id, target_node_id, placement): (Option<NodeId>, Option<NodeId>, String) =
-        sqlx::query_as(sql!(
-            "SELECT active_node_id, target_node_id, placement
-             FROM sandboxes
-             WHERE id = $1"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .fetch_one(&fixture.pool)
-        .await?;
+    let record = stored_sandbox(&fixture.pool, sandbox_id).await?;
+    let (active_node_id, target_node_id, placement) = (
+        record.active_node_id,
+        record.target_node_id,
+        record.placement,
+    );
     assert_eq!(active_node_id, None);
     assert_eq!(target_node_id, Some(source_node_id));
     assert_eq!(placement, "unplaced");
@@ -4428,14 +4479,8 @@ async fn stale_cross_node_restore_receipt_cannot_overwrite_newer_placement() -> 
         .expect_err("an expired restore owner must not publish placement or provenance");
     assert!(matches!(error, SubstrateError::RestoreInFlight { .. }));
 
-    let (active_node_id, target_node_id): (Option<NodeId>, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT active_node_id, target_node_id
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let record = stored_sandbox(&fixture.pool, sandbox_id).await?;
+    let (active_node_id, target_node_id) = (record.active_node_id, record.target_node_id);
     assert_eq!(active_node_id, Some(newer_attempt_node_id));
     assert_eq!(target_node_id, Some(newer_attempt_node_id));
     fixture
@@ -4486,14 +4531,8 @@ async fn owned_restore_persists_the_supplied_identity_when_legacy_manager_omits_
         .expect("the supplied identity must be retained during rolling skew");
 
     assert_eq!(persisted.current_node_id(), destination_node_id);
-    let (active_node_id, target_node_id): (Option<NodeId>, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT active_node_id, target_node_id
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let record = stored_sandbox(&fixture.pool, sandbox_id).await?;
+    let (active_node_id, target_node_id) = (record.active_node_id, record.target_node_id);
     assert_eq!(active_node_id, Some(destination_node_id));
     assert_eq!(target_node_id, Some(destination_node_id));
     fixture
@@ -4640,14 +4679,11 @@ async fn implicit_access_wake_refuses_when_the_cluster_policy_denies_it() -> Tes
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET auto_lifecycle_json = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(sqlx::types::Json(crate::e2b::auto_lifecycle_policy(
-        300, true, false,
-    )))
-    .execute(&fixture.pool)
+    set_auto_lifecycle_policy(
+        &fixture.pool,
+        sandbox_id,
+        &crate::e2b::auto_lifecycle_policy(300, true, false),
+    )
     .await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
@@ -4718,13 +4754,8 @@ async fn pooled_claim_checks_capability_before_adopting_and_retains_its_generati
         .start()
         .await?;
         insert_ready_worker(&fixture.pool, node, worker.endpoint(), "9.0.0").await?;
-        insert_template_inventory(&fixture.pool, node, "seed", "hash-seed", "9.0.0").await?;
-        sqlx::query(sql!(
-            "UPDATE node_template_inventory SET pool_current = 1 WHERE node_id = $1"
-        ))
-        .bind(node)
-        .execute(&fixture.pool)
-        .await?;
+        publish_template_inventory(&fixture.pool, node, "seed", "hash-seed", "9.0.0", 1, None)
+            .await?;
         let mut donor = creating_record(id).with_pool_template(Some("seed".to_owned()));
         donor.status = "paused".to_owned();
         donor.content_hash = Some("hash-seed".to_owned());
@@ -4750,12 +4781,8 @@ async fn pooled_claim_checks_capability_before_adopting_and_retains_its_generati
             assert_eq!(resident.status, "paused");
         }
         // This worker is gone before the next case; keep its inventory out of selection.
-        sqlx::query(sql!(
-            "UPDATE node_template_inventory SET pool_current = 0 WHERE node_id = $1"
-        ))
-        .bind(node)
-        .execute(&fixture.pool)
-        .await?;
+        publish_template_inventory(&fixture.pool, node, "seed", "hash-seed", "9.0.0", 0, None)
+            .await?;
     }
     Ok(())
 }
@@ -4777,16 +4804,14 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
     let policy = crate::e2b::auto_lifecycle_policy(60, true, true);
     place_suspended_sandbox(&fixture.pool, sandbox_id, node_id, &policy).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities
-         (sandbox_id, route_generation, current_node_id, substrate_kind,
-          execution_generation, activation_attempt_id)
-         VALUES ($1, 1, $2, 'space', 1, $3)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(SandboxActivationAttemptId::new())
-    .execute(&fixture.pool)
+    seed_route_identity(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        1,
+        1,
+        SandboxActivationAttemptId::new().as_uuid(),
+    )
     .await?;
     let mut resident = creating_record(sandbox_id).with_route_identity_provenance(
         1,
@@ -4842,13 +4867,12 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
         running.access_idle_policy,
         policy_to_proto(&policy).encode_to_vec()
     );
-    let receipt: (i64,) = sqlx::query_as(sql!(
-        "SELECT execution_generation FROM sandbox_direct_route_identities WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(receipt.0, 2);
+    assert_eq!(
+        stored_route_identity(&fixture.pool, sandbox_id)
+            .await?
+            .execution_generation,
+        2
+    );
     Ok(())
 }
 

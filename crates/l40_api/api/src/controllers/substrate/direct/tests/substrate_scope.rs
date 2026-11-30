@@ -10,22 +10,20 @@ use std::collections::HashSet;
 
 use super::*;
 
-async fn relabel_as_kubernetes(pool: &PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!("UPDATE nodes SET managed_by = 'k8s' WHERE id = $1"))
-        .bind(node_id)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-/// Two ready workers with the same runtime facts; the second is relabelled
+/// Two ready workers with the same runtime facts; the second is registered
 /// as a Kubernetes node.
 async fn insert_worker_twins(pool: &PgPool) -> TestResult<(NodeId, NodeId)> {
     let direct = NodeId::new();
     let kubernetes = NodeId::new();
     insert_ready_worker(pool, direct, "127.0.0.1:1", "9.0.0").await?;
-    insert_ready_worker(pool, kubernetes, "127.0.0.1:2", "9.0.0").await?;
-    relabel_as_kubernetes(pool, kubernetes).await?;
+    insert_ready_worker_managed_by(
+        pool,
+        kubernetes,
+        "127.0.0.1:2",
+        "9.0.0",
+        SubstrateKind::Kubernetes,
+    )
+    .await?;
     Ok((direct, kubernetes))
 }
 
@@ -40,13 +38,17 @@ async fn worker_selection_reads_only_direct_nodes() -> TestResult {
     };
     let (direct, kubernetes) = insert_worker_twins(&fixture.pool).await?;
     for node_id in [direct, kubernetes] {
-        insert_template_inventory(&fixture.pool, node_id, "seed", "hash-seed", "9.0.0").await?;
+        publish_template_inventory(
+            &fixture.pool,
+            node_id,
+            "seed",
+            "hash-seed",
+            "9.0.0",
+            1,
+            None,
+        )
+        .await?;
     }
-    sqlx::query(sql!(
-        "UPDATE node_template_inventory SET pool_current = 1 WHERE template_name = 'seed'"
-    ))
-    .execute(&fixture.pool)
-    .await?;
     let only_direct = HashSet::from([direct]);
 
     let ready = fixture
@@ -236,23 +238,16 @@ async fn builder_lookup_reads_only_direct_nodes() -> TestResult {
     let direct = NodeId::new();
     let kubernetes = NodeId::new();
     for (node_id, managed_by, endpoint) in [
-        (direct, "space", direct_endpoint.as_str()),
-        (kubernetes, "k8s", "127.0.0.1:1"),
+        (direct, SubstrateKind::Space, direct_endpoint.as_str()),
+        (kubernetes, SubstrateKind::Kubernetes, "127.0.0.1:1"),
     ] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '127.0.0.1', 'builder', $2, 'registered')"
-        ))
-        .bind(node_id)
-        .bind(managed_by)
-        .execute(&fixture.pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-        ))
-        .bind(node_id)
-        .bind(endpoint)
-        .execute(&fixture.pool)
+        register_direct_node(
+            &fixture.pool,
+            node_id,
+            endpoint,
+            NodeRole::Builder,
+            managed_by,
+        )
         .await?;
     }
 

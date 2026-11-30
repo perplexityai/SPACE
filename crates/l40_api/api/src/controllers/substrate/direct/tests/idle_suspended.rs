@@ -15,7 +15,8 @@ async fn seed_idle_suspended(
     endpoint: &str,
 ) -> TestResult {
     seed_worker(pool, node_id, endpoint).await?;
-    seed_idle_suspended_sandbox(pool, state, sandbox_id, node_id, None).await
+    seed_idle_suspended_sandbox(pool, state, sandbox_id, node_id, None).await?;
+    Ok(())
 }
 
 async fn seed_worker(pool: &PgPool, node_id: NodeId, endpoint: &str) -> TestResult {
@@ -34,27 +35,26 @@ async fn seed_worker(pool: &PgPool, node_id: NodeId, endpoint: &str) -> TestResu
 }
 
 /// [`seed_idle_suspended`] on an already seeded worker. `local_policy` is an
-/// on-node override the resident holds with Local authority.
+/// on-node override the resident holds with Local authority. Returns the
+/// sandbox's ready checkpoint.
 async fn seed_idle_suspended_sandbox(
     pool: &PgPool,
     state: &SimState,
     sandbox_id: SandboxId,
     node_id: NodeId,
     local_policy: Option<&AutoLifecyclePolicy>,
-) -> TestResult {
+) -> TestResult<SnapshotId> {
     insert_sandbox(pool, sandbox_id, Some(node_id)).await?;
     insert_direct_route_provenance(pool, sandbox_id, 1).await?;
     let activation_attempt_id = SandboxActivationAttemptId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities
-         (sandbox_id, route_generation, current_node_id, substrate_kind,
-          execution_generation, activation_attempt_id)
-         VALUES ($1, 1, $2, 'space', 1, $3)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(activation_attempt_id)
-    .execute(pool)
+    seed_route_identity(
+        pool,
+        sandbox_id,
+        node_id,
+        1,
+        1,
+        activation_attempt_id.as_uuid(),
+    )
     .await?;
     insert_observed_source(pool, sandbox_id, node_id).await?;
     let snapshot_id = insert_full_snapshot(pool, sandbox_id, node_id, "9.0.0", "ready").await?;
@@ -92,7 +92,7 @@ async fn seed_idle_suspended_sandbox(
             .await?;
     }
     state.suspend_to_shared_dir(&sandbox_id.to_string()).await?;
-    Ok(())
+    Ok(snapshot_id)
 }
 
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -326,19 +326,8 @@ async fn implicit_access_wake_of_a_target_only_row_honors_the_local_override() -
             Some(local_policy),
         )
         .await?;
-        sqlx::query(sql!(
-            "DELETE FROM sandbox_direct_route_identities WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&fixture.pool)
-        .await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET auto_lifecycle_json = $2 WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(sqlx::types::Json(&wake_on_access))
-        .execute(&fixture.pool)
-        .await?;
+        pplx_space_direct_store::route_identities::delete(&fixture.pool, sandbox_id).await?;
+        set_auto_lifecycle_policy(&fixture.pool, sandbox_id, &wake_on_access).await?;
         let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
             .await?
             .expect("sandbox row");
@@ -387,28 +376,30 @@ async fn set_route_and_provenance(
     route_generation: i64,
     last_generation: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandbox_direct_route_identities
-            SET current_node_id = $2,
-                route_generation = $3,
-                execution_generation = $3
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(route_node)
-    .bind(route_generation)
-    .execute(pool)
+    // The seeded identity and provenance sit at generation 1, which every
+    // caller's generations reach, so both writes land as given.
+    let seeded = stored_route_identity(pool, sandbox_id).await?;
+    let identity = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+        sandbox_id,
+        RouteGeneration::new(u64::try_from(route_generation)?)?,
+        route_node,
+        SubstrateKind::Space,
+        ExecutionGeneration::new(route_generation)?,
+        SandboxActivationAttemptId::from_uuid(seeded.activation_attempt_id),
+        None,
+    )?;
+    let mut tx = pool.begin().await?;
+    if !pplx_space_direct_store::route_identities::store_unless_newer(&mut *tx, &identity).await? {
+        return Err(format!("route identity of {sandbox_id} was not moved").into());
+    }
+    pplx_space_direct_store::route_provenance::retain_generations(
+        &mut *tx,
+        sandbox_id,
+        RouteGeneration::new(u64::try_from(last_generation)?)?,
+        ExecutionGeneration::new(last_generation)?,
+    )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_direct_route_provenance
-            SET last_route_generation = $2,
-                last_execution_generation = $2
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(last_generation)
-    .execute(pool)
-    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -608,17 +599,9 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
 
     let label = case.label;
     let sandbox_id = SandboxId::new();
-    seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         SELECT id, 's3://bucket/snapshots/sandbox', org_id
-           FROM snapshots
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    let checkpoint =
+        seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None).await?;
+    attach_storage_location(&fixture.pool, checkpoint, "s3://bucket/snapshots/sandbox").await?;
     let (route_on, route_generation) = case.route;
     let route_node = match route_on {
         RouteOn::Source => source_id,
@@ -646,12 +629,7 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
             .await?;
     }
     if !case.source_is_candidate {
-        sqlx::query(sql!(
-            "DELETE FROM sandbox_observed_states WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&fixture.pool)
-        .await?;
+        pplx_space_sandbox_teardown::observed_states::delete(&fixture.pool, sandbox_id).await?;
     }
     let lease_token = Uuid::now_v7();
     let lease_expires = match case.row {
@@ -852,24 +830,11 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
         ("access", Entry::Access, false),
     ] {
         let sandbox_id = SandboxId::new();
-        seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None).await?;
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations
-                 (snapshot_id, storage_connection_string, org_id)
-             SELECT id, 's3://bucket/snapshots/sandbox', org_id
-               FROM snapshots
-              WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&fixture.pool)
-        .await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET auto_lifecycle_json = $2 WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(sqlx::types::Json(&wake_on_access))
-        .execute(&fixture.pool)
-        .await?;
+        let checkpoint =
+            seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None)
+                .await?;
+        attach_storage_location(&fixture.pool, checkpoint, "s3://bucket/snapshots/sandbox").await?;
+        set_auto_lifecycle_policy(&fixture.pool, sandbox_id, &wake_on_access).await?;
         set_route_and_provenance(&fixture.pool, sandbox_id, source_id, 1, 2).await?;
         source
             .set_route_identity_provenance(&sandbox_id.to_string(), Some(2), Some(2), None)
@@ -1178,14 +1143,11 @@ async fn an_access_wake_the_sandbox_policy_refuses_names_the_sandbox_at_rest() -
         server.endpoint(),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET auto_lifecycle_json = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(sqlx::types::Json(crate::e2b::auto_lifecycle_policy(
-        60, true, false,
-    )))
-    .execute(&fixture.pool)
+    set_auto_lifecycle_policy(
+        &fixture.pool,
+        sandbox_id,
+        &crate::e2b::auto_lifecycle_policy(60, true, false),
+    )
     .await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?

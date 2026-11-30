@@ -241,20 +241,16 @@ async fn inventory(
     environment: Option<&str>,
     state_format_version: &str,
 ) -> TestResult {
-    insert_template_inventory(pool, node, template, HASH, state_format_version).await?;
-    sqlx::query(sql!(
-        "UPDATE node_template_inventory
-         SET execution_metadata = CASE WHEN $3::TEXT IS NULL THEN NULL
-                 ELSE jsonb_build_object('environment', $3::TEXT) END,
-             pool_current = 1
-         WHERE node_id = $1 AND template_name = $2"
-    ))
-    .bind(node)
-    .bind(template)
-    .bind(environment)
-    .execute(pool)
-    .await?;
-    Ok(())
+    publish_template_inventory(
+        pool,
+        node,
+        template,
+        HASH,
+        state_format_version,
+        1,
+        environment,
+    )
+    .await
 }
 
 /// The three templates on every one of `nodes`, and their releases.
@@ -278,6 +274,43 @@ async fn inventory_templates(
         .execute(pool)
         .await?;
     }
+    Ok(())
+}
+
+/// Publish `node`'s build of `template` at [`HASH`] as holding `components`,
+/// each `(kind, version)` with no role, digest or format. Writes nothing for a
+/// build `node` has no inventory row for.
+async fn publish_template_components(
+    pool: &PgPool,
+    node: NodeId,
+    template: &str,
+    components: &[(&str, &str)],
+) -> TestResult {
+    let components: Vec<_> = components
+        .iter()
+        .map(|(kind, version)| serde_json::json!({ "kind": kind, "role_key": "", "version": version }))
+        .collect();
+    pplx_space_node_template_inventory_store::upsert_published_template_components(
+        pool,
+        node,
+        &serde_json::json!([{
+            "template_name": template,
+            "content_hash": HASH,
+            "execution_components": components,
+        }]),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Forget every build `inventory_templates` gave `node`.
+async fn forget_templates(pool: &PgPool, node: NodeId) -> TestResult {
+    pplx_space_node_template_inventory_store::delete_node_templates(
+        pool,
+        node,
+        &TEMPLATES.map(|(template, _)| template.to_owned()),
+    )
+    .await?;
     Ok(())
 }
 
