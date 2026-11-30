@@ -397,7 +397,11 @@ async fn require_admin_auth(
     let console_principal = if let Some(external_console) = &state.external_console {
         let method = request.method().clone();
         match external_console
-            .resolve(&state.pool, &method, request.headers())
+            .resolve(
+                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                &method,
+                request.headers(),
+            )
             .await
         {
             ExternalConsoleAuth::Principal(principal) => Some(*principal),

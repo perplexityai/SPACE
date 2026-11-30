@@ -3,6 +3,7 @@ use pplx_space_sandbox_teardown::sandbox_reconcile_cleanup_refs;
 use pplx_space_sql_locator::sql;
 
 use super::*;
+use sqlx::PgPool;
 
 mod postgres_tests {
 
@@ -207,7 +208,7 @@ mod postgres_tests {
             let enqueue = async {
                 match operation {
                     PortOperation::Enqueue => enqueue_sandbox_reconcile_and_trigger(
-                        pool,
+                        &pplx_space_postgres_pool::Db::from(pool.clone()),
                         sandbox_id,
                         &[ReconcileRef::sandbox_desired_state(sandbox_id)],
                         ReconcileReason::SandboxPortExposureUpdated,
@@ -336,7 +337,11 @@ mod postgres_tests {
         let storage_location_id =
             insert_snapshot_with_storage_location(&db.pool, sandbox_id, snapshot_id).await?;
 
-        finalize_sandbox_db_delete(&db.pool, sandbox_id).await?;
+        finalize_sandbox_db_delete(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            sandbox_id,
+        )
+        .await?;
 
         assert!(!sandbox_exists(&db.pool, sandbox_id).await?);
         assert_eq!(snapshot_rows_for_sandbox(&db.pool, sandbox_id).await?, 0);
@@ -369,7 +374,11 @@ mod postgres_tests {
         insert_sandbox(&db.pool, sandbox_id, "stopped").await?;
         insert_pool_slot_receipt(&db.pool, sandbox_id, "bound").await?;
 
-        finalize_sandbox_db_delete(&db.pool, sandbox_id).await?;
+        finalize_sandbox_db_delete(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            sandbox_id,
+        )
+        .await?;
 
         assert!(!sandbox_exists(&db.pool, sandbox_id).await?);
         assert_eq!(pool_slot_receipt_state(&db.pool, sandbox_id).await?, None);
@@ -383,7 +392,11 @@ mod postgres_tests {
 
         insert_sandbox(&db.pool, sandbox_id, "started").await?;
 
-        finalize_sandbox_db_delete(&db.pool, sandbox_id).await?;
+        finalize_sandbox_db_delete(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            sandbox_id,
+        )
+        .await?;
 
         assert!(!sandbox_exists(&db.pool, sandbox_id).await?);
         Ok(())
@@ -409,7 +422,11 @@ mod postgres_tests {
         )
         .await?;
 
-        let result = finalize_sandbox_db_delete_user_initiated(&db.pool, sandbox_id).await;
+        let result = finalize_sandbox_db_delete_user_initiated(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            sandbox_id,
+        )
+        .await;
         assert!(
             matches!(
                 result,
@@ -442,7 +459,11 @@ mod postgres_tests {
         let storage_location_id =
             insert_snapshot_with_storage_location(&db.pool, sandbox_id, snapshot_id).await?;
 
-        finalize_sandbox_db_delete_user_initiated(&db.pool, sandbox_id).await?;
+        finalize_sandbox_db_delete_user_initiated(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            sandbox_id,
+        )
+        .await?;
 
         assert!(!sandbox_exists(&db.pool, sandbox_id).await?);
         assert_eq!(snapshot_rows_for_sandbox(&db.pool, sandbox_id).await?, 0);
@@ -562,7 +583,11 @@ mod postgres_tests {
 
         let pool = db.pool.clone();
         let delete = tokio::spawn(async move {
-            finalize_sandbox_db_delete_user_initiated(&pool, sandbox_id).await
+            finalize_sandbox_db_delete_user_initiated(
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
+                sandbox_id,
+            )
+            .await
         });
         wait_for_writers(1).await?;
 

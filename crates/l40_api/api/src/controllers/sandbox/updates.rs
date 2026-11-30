@@ -468,7 +468,11 @@ impl SandboxController {
         } else {
             "inherit_template_default"
         };
-        let profiles = crate::egress_profiles::load(pool, sandbox.id).await?;
+        let profiles = crate::egress_profiles::load(
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            sandbox.id,
+        )
+        .await?;
         let policy_override = self
             .egress_profiles
             .resolve(&profiles)?
@@ -560,7 +564,7 @@ impl SandboxController {
             sandbox.id,
         ))];
         enqueue_sandbox_reconcile_and_trigger_tx(
-            &mut tx,
+            &mut *tx,
             sandbox.id,
             &refs,
             ReconcileReason::SandboxNetworkPolicyUpdated,
@@ -633,7 +637,7 @@ impl SandboxController {
 
         let refs = [ReconcileRef::sandbox_desired_state(sandbox.id)];
         let reconcile_queued = enqueue_sandbox_reconcile_and_trigger_tx(
-            &mut tx,
+            &mut *tx,
             sandbox.id,
             &refs,
             ReconcileReason::SandboxDesiredStateUpdated,
@@ -693,7 +697,7 @@ impl SandboxController {
 
         let refs = [ReconcileRef::sandbox_desired_state(sandbox_id)];
         enqueue_sandbox_reconcile_and_trigger_tx(
-            tx,
+            &mut **tx,
             sandbox_id,
             &refs,
             ReconcileReason::SandboxDesiredStateUpdated,

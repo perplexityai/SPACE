@@ -9,6 +9,7 @@ use super::*;
 use crate::public_operations::{
     ApiProduct, CreatePublicOperation, CreatePublicOperationResult, PublicOperationStore,
 };
+use sqlx::PgPool;
 
 use pplx_space_test_env::TestResult;
 
@@ -60,7 +61,11 @@ async fn template_delete_inventory_query_returns_kubernetes_and_live_direct_hold
         insert_inventory(&db.pool, node_id, &template).await?;
     }
 
-    let mut nodes = nodes_with_template_inventory(&db.pool, &template).await?;
+    let mut nodes = nodes_with_template_inventory(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &template,
+    )
+    .await?;
     nodes.sort_unstable();
     let mut expected = vec![direct_node, k8s_node];
     expected.sort_unstable();
@@ -124,7 +129,11 @@ async fn delete_removes_disabled_empty_pool_configs_and_policies() -> TestResult
         result.progress_message
     );
     assert_eq!(
-        fetch_template_desired_state(&db.pool, &template).await?,
+        fetch_template_desired_state(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            &template
+        )
+        .await?,
         Some(TemplateDesiredState::Deleted)
     );
     let configs = pool_configs_present(&db.pool, &[manual, autoscaler]).await?;
@@ -204,7 +213,11 @@ async fn a_slot_committed_while_the_delete_runs_fails_it_terminally() -> TestRes
             result.progress_message
         );
         assert_eq!(
-            fetch_template_desired_state(&db.pool, &template).await?,
+            fetch_template_desired_state(
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                &template
+            )
+            .await?,
             Some(TemplateDesiredState::Deleting)
         );
         // The refused delete left the config's only slot.
@@ -287,7 +300,11 @@ async fn an_unmarked_delete_of_a_template_in_use_leaves_it_present() -> TestResu
         result.progress_message
     );
     assert_eq!(
-        fetch_template_desired_state(&db.pool, &template).await?,
+        fetch_template_desired_state(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            &template
+        )
+        .await?,
         Some(TemplateDesiredState::Present)
     );
     let error = result.terminal_error_json.ok_or("no terminal error")?;

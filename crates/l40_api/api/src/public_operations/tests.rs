@@ -8,6 +8,7 @@ use pplx_space_public_api::{
 
 use super::*;
 use pplx_space_sql_locator::sql;
+use sqlx::PgPool;
 
 use pplx_space_test_env::TestResult;
 
@@ -526,7 +527,9 @@ async fn operation_sorts_after_one_committed_during_its_idempotency_lock_wait() 
     let fingerprint = RequestFingerprint::parse("e".repeat(64))?;
     let path_template = OperationPathTemplate::new("/v1/sandboxes/{sandbox_id}:suspend");
 
-    let mut lock_tx = db.pool.begin().await?;
+    let mut lock_tx = pplx_space_postgres_pool::Db::from(db.pool.clone())
+        .begin()
+        .await?;
     lock_idempotency_key(
         &mut lock_tx,
         org_id,
@@ -594,7 +597,7 @@ async fn inserts_for_one_sandbox_commit_in_request_order() -> TestResult {
 
     let mut first = db.pool.begin().await?;
     let (created, superseded) = create_operation_tx(
-        &mut first,
+        &mut *first,
         CreatePublicOperation {
             org_id,
             actor_user_id: None,
@@ -679,7 +682,9 @@ async fn the_sandbox_queue_lock_is_taken_before_row_locks_and_never_by_claims() 
 
     // While an insert for the sandbox holds its queue, a claim and a
     // release of its create go ahead.
-    let mut inserting = db.pool.begin().await?;
+    let mut inserting = pplx_space_postgres_pool::Db::from(db.pool.clone())
+        .begin()
+        .await?;
     lock_sandbox_queue(&mut inserting, org_id, &target_id).await?;
     let claim = tokio::time::timeout(Duration::from_secs(5), claim_create()).await??;
     assert_eq!(claim.operations.len(), 1);
@@ -999,7 +1004,9 @@ async fn an_admission_claim_is_stamped_when_taken_not_when_its_transaction_began
     let claim_stale_after = Duration::from_secs(1);
 
     // Another insert for the sandbox holds its queue past the window.
-    let mut holding = db.pool.begin().await?;
+    let mut holding = pplx_space_postgres_pool::Db::from(db.pool.clone())
+        .begin()
+        .await?;
     lock_sandbox_queue(&mut holding, org_id, &target_id).await?;
     let admission = tokio::spawn({
         let store = store.clone();

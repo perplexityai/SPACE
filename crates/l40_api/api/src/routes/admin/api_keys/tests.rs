@@ -71,9 +71,13 @@ async fn an_operator_creates_uses_and_revokes_a_key_for_another_organization() -
     assert_eq!(key["last_used_at"], Value::Null);
     assert_eq!(key["revoked_at"], Value::Null);
 
-    let context = crate::auth::get_api_key_org(&harness.db.pool, &secret, ApiSurface::Native)
-        .await?
-        .expect("the key authenticates on its surface");
+    let context = crate::auth::get_api_key_org(
+        &pplx_space_postgres_pool::Db::from(harness.db.pool.clone()),
+        &secret,
+        ApiSurface::Native,
+    )
+    .await?
+    .expect("the key authenticates on its surface");
     assert_eq!(context.org.id, org);
     assert_eq!(
         context.actor.map(|actor| (actor.id, actor.org_id)),
@@ -81,9 +85,13 @@ async fn an_operator_creates_uses_and_revokes_a_key_for_another_organization() -
         "an operator's key acts as its recorded user of the tenant organization"
     );
     assert!(
-        crate::auth::get_api_key_org(&harness.db.pool, &secret, ApiSurface::Ecw)
-            .await?
-            .is_none(),
+        crate::auth::get_api_key_org(
+            &pplx_space_postgres_pool::Db::from(harness.db.pool.clone()),
+            &secret,
+            ApiSurface::Ecw
+        )
+        .await?
+        .is_none(),
         "the key calls only the APIs it was created for"
     );
 
@@ -101,9 +109,13 @@ async fn an_operator_creates_uses_and_revokes_a_key_for_another_organization() -
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(
-        crate::auth::get_api_key_org(&harness.db.pool, &secret, ApiSurface::Native)
-            .await?
-            .is_none(),
+        crate::auth::get_api_key_org(
+            &pplx_space_postgres_pool::Db::from(harness.db.pool.clone()),
+            &secret,
+            ApiSurface::Native
+        )
+        .await?
+        .is_none(),
         "a revoked key stops authenticating"
     );
     let (_, listed) = harness
@@ -257,9 +269,13 @@ async fn a_new_key_acts_as_its_chosen_user_under_the_released_lookup() -> TestRe
         assert_eq!(created["api_key"]["created_by"], expected.to_string());
         let secret = created["secret"].as_str().expect("secret");
         for surface in [ApiSurface::Native, ApiSurface::Ecw] {
-            let context = crate::auth::get_api_key_org(pool, secret, surface)
-                .await?
-                .expect("the key authenticates");
+            let context = crate::auth::get_api_key_org(
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
+                secret,
+                surface,
+            )
+            .await?
+            .expect("the key authenticates");
             assert_eq!(
                 context.actor.map(|actor| (actor.id, actor.org_id)),
                 Some((expected, org)),
@@ -305,10 +321,14 @@ async fn a_key_without_user_id_acts_as_the_caller_only_in_the_callers_organizati
         harness.operator.id.to_string()
     );
     let secret = created["secret"].as_str().expect("secret");
-    let actor = crate::auth::get_api_key_org(&harness.db.pool, secret, ApiSurface::Native)
-        .await?
-        .and_then(|context| context.actor)
-        .map(|actor| actor.id);
+    let actor = crate::auth::get_api_key_org(
+        &pplx_space_postgres_pool::Db::from(harness.db.pool.clone()),
+        secret,
+        ApiSurface::Native,
+    )
+    .await?
+    .and_then(|context| context.actor)
+    .map(|actor| actor.id);
     assert_eq!(actor, Some(harness.operator.id));
 
     let tenant_keys = format!("/orgs/{}/api-keys", harness.tenant_org);

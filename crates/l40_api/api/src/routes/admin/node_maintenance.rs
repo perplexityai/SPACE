@@ -320,9 +320,13 @@ async fn enqueue_default_node_publish(
     if !node_supports_state_reconciliation(node.role) {
         return;
     }
-    if let Err(error) =
-        enqueue_node_reconcile_refs_and_trigger(pool, node.id, &default_node_publish_refs(), reason)
-            .await
+    if let Err(error) = enqueue_node_reconcile_refs_and_trigger(
+        &Db::from(pool.clone()),
+        node.id,
+        &default_node_publish_refs(),
+        reason,
+    )
+    .await
     {
         tracing::warn!(
             node_id = %node.id,

@@ -9,6 +9,7 @@ use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
 use pplx_space_node_model::NodePoolName;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     OperationKind, OperationState, PublicErrorCode, PublicOperationResult, PublicSandboxId,
     PublicSandboxOperationResult, RollbackSandboxRequest, SandboxLifecycleAction,
@@ -569,7 +570,12 @@ impl CreateSandboxOperationExecutor {
         let actor_user_id = operation
             .actor_user_id
             .ok_or(CreateSandboxExecutionError::MissingActor)?;
-        let actor = fetch_actor(&self.pool, actor_user_id, operation.org_id).await?;
+        let actor = fetch_actor(
+            &Db::from(self.pool.clone()),
+            actor_user_id,
+            operation.org_id,
+        )
+        .await?;
         let federated = payload
             .federated_create
             .as_ref()
@@ -577,9 +583,10 @@ impl CreateSandboxOperationExecutor {
             .transpose()
             .map_err(CreateSandboxExecutionError::InvalidFederatedContext)?;
         if let Some((owner, _)) = &federated {
-            let effective = crate::federated_identity::materialize_owner(&self.pool, owner)
-                .await
-                .map_err(ControllerError::from)?;
+            let effective =
+                crate::federated_identity::materialize_owner(&Db::from(self.pool.clone()), owner)
+                    .await
+                    .map_err(ControllerError::from)?;
             if effective.org_id != operation.org_id || effective.user_id != actor.id {
                 return Err(CreateSandboxExecutionError::TargetOrgMismatch);
             }
@@ -1043,11 +1050,11 @@ fn controller_metadata(metadata: pplx_space_public_api::PublicSandboxMetadata) -
 }
 
 async fn fetch_actor(
-    pool: &PgPool,
+    db: &Db,
     user_id: UserId,
     org_id: OrgId,
 ) -> Result<User, CreateSandboxExecutionError> {
-    let actor = pplx_space_accounts_store::users::organization_user(pool, org_id, user_id).await?;
+    let actor = pplx_space_accounts_store::users::organization_user(db, org_id, user_id).await?;
     actor.ok_or(CreateSandboxExecutionError::ActorNotFound)
 }
 

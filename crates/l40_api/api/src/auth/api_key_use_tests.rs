@@ -58,16 +58,24 @@ async fn a_use_records_last_used_at_once_per_window() -> TestResult {
     .await?;
     assert_eq!(last_used_at(pool, id).await?, None);
 
-    get_api_key_org(pool, raw_key, ApiSurface::Native)
-        .await?
-        .expect("key resolves");
+    get_api_key_org(
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        raw_key,
+        ApiSurface::Native,
+    )
+    .await?
+    .expect("key resolves");
     let first = last_used_at(pool, id)
         .await?
         .expect("the first use is recorded");
 
-    get_api_key_org(pool, raw_key, ApiSurface::Native)
-        .await?
-        .expect("key resolves");
+    get_api_key_org(
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        raw_key,
+        ApiSurface::Native,
+    )
+    .await?
+    .expect("key resolves");
     assert_eq!(
         last_used_at(pool, id).await?,
         Some(first),
@@ -80,16 +88,24 @@ async fn a_use_records_last_used_at_once_per_window() -> TestResult {
         .bind(stale)
         .execute(pool)
         .await?;
-    get_api_key_org(pool, raw_key, ApiSurface::Native)
-        .await?
-        .expect("key resolves");
+    get_api_key_org(
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        raw_key,
+        ApiSurface::Native,
+    )
+    .await?
+    .expect("key resolves");
     let advanced = last_used_at(pool, id).await?.expect("still recorded");
     assert!(advanced > stale, "a use after the window advances the time");
 
     assert!(
-        get_api_key_org(pool, raw_key, ApiSurface::Ecw)
-            .await?
-            .is_none()
+        get_api_key_org(
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            raw_key,
+            ApiSurface::Ecw
+        )
+        .await?
+        .is_none()
     );
     Ok(())
 }
@@ -124,7 +140,11 @@ async fn a_key_revoked_after_its_lookup_keeps_its_last_used_at() -> TestResult {
     .execute(pool)
     .await?;
 
-    record_api_key_use(pool, &looked_up).await;
+    record_api_key_use(
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        &looked_up,
+    )
+    .await;
     assert_eq!(last_used_at(pool, id).await?, None);
     Ok(())
 }

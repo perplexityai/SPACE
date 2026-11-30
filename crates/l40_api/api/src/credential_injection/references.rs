@@ -5,6 +5,7 @@ use pplx_space_credential_injection::validation::{
 };
 use pplx_space_credential_injection_store::references::{self as store, ReferenceState};
 use pplx_space_guest_process::IdempotencyKey;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::credential_references as wire;
 
 #[derive(Debug, thiserror::Error)]
@@ -36,33 +37,33 @@ pub(crate) fn definition(
 }
 
 pub(crate) async fn register(
-    pool: &sqlx::PgPool,
+    db: &Db,
     organization: OrgId,
     request_id: &IdempotencyKey,
     definition: &ValidatedCredentialReference,
 ) -> Result<wire::CredentialReference, ReferenceError> {
     let scope = idempotency::Scope::register(organization, request_id, definition);
     let fingerprint = scope.fingerprint();
-    let mut tx = pool.begin().await?;
-    if let Some(reply) = idempotency::get::<wire::CredentialReference>(&mut *tx, &scope).await? {
+    let mut tx = db.begin().await?;
+    if let Some(reply) = idempotency::get::<wire::CredentialReference>(&mut tx, &scope).await? {
         return if reply.fingerprint == fingerprint.as_str() {
             Ok(reply.response)
         } else {
             Err(ReferenceError::IdempotencyConflict)
         };
     }
-    let id = store::create(&mut *tx, organization, definition).await?;
+    let id = store::create(&mut tx, organization, definition).await?;
     let response = wire::CredentialReference {
         credential_reference_id: id.to_string(),
     };
-    if idempotency::insert(&mut *tx, &scope, &fingerprint, &response).await? {
+    if idempotency::insert(&mut tx, &scope, &fingerprint, &response).await? {
         tx.commit().await?;
         return Ok(response);
     }
     // A concurrent registration won the unique idempotency key. Roll back this
     // attempt's new identity before replaying that writer's committed result.
     tx.rollback().await?;
-    let reply = idempotency::get::<wire::CredentialReference>(pool, &scope)
+    let reply = idempotency::get::<wire::CredentialReference>(db, &scope)
         .await?
         .ok_or(ReferenceError::IdempotencyConflict)?;
     if reply.fingerprint != fingerprint.as_str() {
@@ -72,17 +73,17 @@ pub(crate) async fn register(
 }
 
 pub(crate) async fn retire(
-    pool: &sqlx::PgPool,
+    db: &Db,
     organization: OrgId,
     id: CredentialReferenceId,
 ) -> Result<(), ReferenceError> {
-    let mut tx = pool.begin().await?;
-    let reference = store::lock(&mut *tx, organization, &[id])
+    let mut tx = db.begin().await?;
+    let reference = store::lock(&mut tx, organization, &[id])
         .await?
         .pop()
         .ok_or(ReferenceError::NotFound)?;
     if reference.state == ReferenceState::Active {
-        store::retire(&mut *tx, organization, id).await?;
+        store::retire(&mut tx, organization, id).await?;
     }
     tx.commit().await?;
     Ok(())

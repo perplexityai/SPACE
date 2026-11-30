@@ -309,7 +309,7 @@ pub async fn refresh_node_status(
 
     let node_ids = nodes.iter().map(|node| node.id).collect::<Vec<_>>();
     let enqueued = match enqueue_node_reconcile_refs_for_nodes(
-        &state.pool,
+        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
         node_ids,
         &default_node_publish_refs(),
     )
@@ -372,17 +372,22 @@ pub async fn reconcile_nodes(
     nodes.sort_by(|a, b| a.role.cmp(&b.role).then_with(|| a.name.cmp(&b.name)));
 
     let node_ids = nodes.iter().map(|node| node.id).collect::<Vec<_>>();
-    let queued_node_ids =
-        match enqueue_node_reconcile_refs_for_nodes(&state.pool, node_ids, &refs).await {
-            Ok(enqueued) => enqueued
-                .into_iter()
-                .map(|enqueued| enqueued.node_id)
-                .collect::<HashSet<_>>(),
-            Err(error) => {
-                tracing::warn!(%error, "failed to enqueue manual node reconciliation");
-                HashSet::new()
-            }
-        };
+    let queued_node_ids = match enqueue_node_reconcile_refs_for_nodes(
+        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+        node_ids,
+        &refs,
+    )
+    .await
+    {
+        Ok(enqueued) => enqueued
+            .into_iter()
+            .map(|enqueued| enqueued.node_id)
+            .collect::<HashSet<_>>(),
+        Err(error) => {
+            tracing::warn!(%error, "failed to enqueue manual node reconciliation");
+            HashSet::new()
+        }
+    };
     let enqueue_error = if queued_node_ids.is_empty() && !nodes.is_empty() {
         Some("enqueue reconcile refs failed".to_string())
     } else {
@@ -473,7 +478,7 @@ pub async fn reconcile_node_network_policy(
 
     let refs = [ReconcileRef::full(ReconcileFacet::NetworkPolicy)];
     match enqueue_node_reconcile_refs_and_trigger(
-        &state.pool,
+        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
         node.id,
         &refs,
         ReconcileReason::ManualNodeNetworkPolicyReconcile,

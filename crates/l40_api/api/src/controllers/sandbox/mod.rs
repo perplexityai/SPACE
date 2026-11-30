@@ -44,7 +44,7 @@ use pplx_space_state_reconciliation::{NetworkPolicyTarget, ReconcileFacet};
 use pplx_space_template_model::{
     TemplateDesiredState, TemplateName, TemplateReference, TemplateTag, TemplateVisibility,
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 

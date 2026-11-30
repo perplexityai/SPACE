@@ -50,8 +50,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, Method};
+use pplx_space_postgres_pool::Db;
 use serde::Serialize;
-use sqlx::PgPool;
 
 use crate::models::{Organization, User};
 use crate::routes::public::error::PublicApiError;
@@ -485,7 +485,7 @@ impl ExternalConsole {
     /// existing local SPACE user.
     pub(crate) async fn resolve(
         &self,
-        pool: &PgPool,
+        db: &Db,
         method: &Method,
         headers: &HeaderMap,
     ) -> ExternalConsoleAuth {
@@ -518,7 +518,7 @@ impl ExternalConsole {
             ));
         }
 
-        match crate::auth::get_external_console_user(pool, identity.email()).await {
+        match crate::auth::get_external_console_user(db, identity.email()).await {
             Ok(Some(principal)) => {
                 ConsoleDecision::Accepted.record();
                 ExternalConsoleAuth::Principal(Box::new(principal))

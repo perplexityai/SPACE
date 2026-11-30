@@ -318,10 +318,13 @@ async fn prepare_fork_owner(
     let owner_org_id = match (replay_org_id, federated_owner) {
         (Some(org_id), _) => org_id,
         (None, Some(owner)) => {
-            crate::federated_identity::materialize_owner(pool, owner)
-                .await
-                .map_err(fork_owner_error)?
-                .org_id
+            crate::federated_identity::materialize_owner(
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
+                owner,
+            )
+            .await
+            .map_err(fork_owner_error)?
+            .org_id
         }
         (None, None) => local_org_id,
     };

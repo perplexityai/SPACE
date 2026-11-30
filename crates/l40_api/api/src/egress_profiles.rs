@@ -334,11 +334,11 @@ pub(crate) fn invalid_request() -> EgressProfileSelectionError {
 mod tests;
 
 pub(crate) async fn load(
-    pool: &sqlx::PgPool,
+    db: &pplx_space_postgres_pool::Db,
     sandbox_id: pplx_space_sandbox_model::SandboxId,
 ) -> Result<EgressProfileSelection, crate::controllers::ControllerError> {
     use crate::controllers::ControllerError;
-    let value = pplx_space_sandbox_store::egress_profiles(pool, sandbox_id)
+    let value = pplx_space_sandbox_store::egress_profiles(db, sandbox_id)
         .await
         .map_err(|error| {
             let pplx_space_sandbox_store::SandboxStoreError::Database(error) = error;

@@ -419,7 +419,7 @@ async fn enqueue_template_refs_for_nodes_tx(
     if node_ids.is_empty() {
         return Ok(());
     }
-    enqueue_node_reconcile_refs_for_nodes_tx(tx, node_ids.clone(), refs).await?;
+    enqueue_node_reconcile_refs_for_nodes_tx(&mut **tx, node_ids.clone(), refs).await?;
     enqueue_triggers_tx(&mut **tx, node_ids, reason).await?;
     Ok(())
 }
@@ -461,7 +461,7 @@ pub(super) async fn requeue_reconcile_targets_tx(
     if node_ids.is_empty() {
         return Ok(());
     }
-    requeue_node_reconcile_refs_for_nodes_tx(tx, node_ids.clone(), refs).await?;
+    requeue_node_reconcile_refs_for_nodes_tx(&mut **tx, node_ids.clone(), refs).await?;
     enqueue_triggers_tx(&mut **tx, node_ids, reason).await?;
     Ok(())
 }

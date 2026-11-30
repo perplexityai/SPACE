@@ -2,12 +2,11 @@ use pplx_space_accounts::OrgId;
 
 use crate::api_surface::ApiSurface;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use sqlx::types::time::OffsetDateTime;
 
 use crate::models::{ApiKey, ConsoleSignIn, Organization, User};
 use pplx_space_accounts_store::{api_keys, organizations, users};
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 
 pub struct ApiKeyAuthContext {
     pub api_key: ApiKey,
@@ -138,12 +137,12 @@ impl crate::controllers::DbErrorLike for AuthLookupError {
 }
 
 pub async fn get_session_user(
-    pool: &PgPool,
+    db: &Db,
     raw_token: &str,
 ) -> Result<Option<(User, Organization)>, AuthLookupError> {
     let token_hash = hash_token(raw_token);
 
-    let row = users::user_by_session_token_hash(pool, &token_hash).await?;
+    let row = users::user_by_session_token_hash(db, &token_hash).await?;
 
     let Some(user) = row else {
         return Ok(None);
@@ -152,7 +151,7 @@ pub async fn get_session_user(
         return Ok(None);
     }
 
-    let org = organizations::get_organization(pool, user.org_id)
+    let org = organizations::get_organization(db, user.org_id)
         .await?
         .ok_or(AuthLookupError::MissingOrganization)?;
 
@@ -167,10 +166,10 @@ pub async fn get_session_user(
 /// organization authorize the request afterwards, exactly as for a password
 /// session.
 pub async fn get_external_console_user(
-    pool: &PgPool,
+    db: &Db,
     email: &str,
 ) -> Result<Option<(User, Organization)>, AuthLookupError> {
-    let row = users::user_by_email(pool, email).await?;
+    let row = users::user_by_email(db, email).await?;
 
     let Some(user) = row else {
         return Ok(None);
@@ -179,7 +178,7 @@ pub async fn get_external_console_user(
         return Ok(None);
     }
 
-    let org = organizations::get_organization(pool, user.org_id)
+    let org = organizations::get_organization(db, user.org_id)
         .await?
         .ok_or(AuthLookupError::MissingOrganization)?;
 
@@ -203,13 +202,13 @@ pub(crate) const API_KEY_LAST_USED_GRANULARITY: std::time::Duration =
 ///
 /// A successful lookup records the key's use; see [`record_api_key_use`].
 pub async fn get_api_key_org(
-    pool: &PgPool,
+    db: &Db,
     raw_api_key: &str,
     surface: ApiSurface,
 ) -> Result<Option<ApiKeyAuthContext>, DbError> {
     let key_hash = hash_token(raw_api_key);
 
-    let Some(auth) = api_keys::api_key_auth_by_hash(pool, &key_hash, surface).await? else {
+    let Some(auth) = api_keys::api_key_auth_by_hash(db, &key_hash, surface).await? else {
         return Ok(None);
     };
     let context = ApiKeyAuthContext {
@@ -217,7 +216,7 @@ pub async fn get_api_key_org(
         org: auth.org,
         actor: auth.actor,
     };
-    record_api_key_use(pool, &context.api_key).await;
+    record_api_key_use(db, &context.api_key).await;
     Ok(Some(context))
 }
 
@@ -234,7 +233,7 @@ pub async fn get_api_key_org(
 /// database clock and skips a row another request is already updating, so
 /// concurrent uses of one key neither wait on each other nor write twice. It
 /// also skips a key revoked since the lookup read it.
-async fn record_api_key_use(pool: &PgPool, api_key: &ApiKey) {
+async fn record_api_key_use(db: &Db, api_key: &ApiKey) {
     let fresh = api_key.last_used_at.is_some_and(|last_used_at| {
         OffsetDateTime::now_utc() - last_used_at < API_KEY_LAST_USED_GRANULARITY
     });
@@ -242,19 +241,18 @@ async fn record_api_key_use(pool: &PgPool, api_key: &ApiKey) {
         return;
     }
     let result =
-        api_keys::advance_api_key_last_used_at(pool, api_key.id, API_KEY_LAST_USED_GRANULARITY)
-            .await;
+        api_keys::advance_api_key_last_used_at(db, api_key.id, API_KEY_LAST_USED_GRANULARITY).await;
     if let Err(error) = result {
         tracing::warn!(%error, api_key_id = %api_key.id, "failed to record api key use");
     }
 }
 
 pub async fn api_key_belongs_to_org(
-    pool: &PgPool,
+    db: &Db,
     raw_api_key: &str,
     org_id: OrgId,
 ) -> Result<bool, sqlx::Error> {
-    Ok(get_api_key_org(pool, raw_api_key, ApiSurface::Ecw)
+    Ok(get_api_key_org(db, raw_api_key, ApiSurface::Ecw)
         .await?
         .is_some_and(|context| context.org.id == org_id))
 }

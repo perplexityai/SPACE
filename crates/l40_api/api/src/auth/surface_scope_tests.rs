@@ -42,7 +42,13 @@ async fn a_key_resolves_only_on_a_surface_it_is_scoped_to() -> TestResult {
         ("key_both", ApiSurface::Ecw, true),
         ("key_both", ApiSurface::Native, true),
     ] {
-        let resolved = get_api_key_org(pool, raw_key, surface).await?.is_some();
+        let resolved = get_api_key_org(
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            raw_key,
+            surface,
+        )
+        .await?
+        .is_some();
         assert_eq!(
             resolved, expected,
             "{raw_key} on {surface} should resolve={expected}"
@@ -70,14 +76,22 @@ async fn a_key_written_without_surfaces_is_ecw_only() -> TestResult {
     .await?;
 
     assert!(
-        get_api_key_org(pool, raw_key, ApiSurface::Ecw)
-            .await?
-            .is_some()
+        get_api_key_org(
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            raw_key,
+            ApiSurface::Ecw
+        )
+        .await?
+        .is_some()
     );
     assert!(
-        get_api_key_org(pool, raw_key, ApiSurface::Native)
-            .await?
-            .is_none()
+        get_api_key_org(
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            raw_key,
+            ApiSurface::Native
+        )
+        .await?
+        .is_none()
     );
     Ok(())
 }

@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections;
 use pplx_space_guest_process::IdempotencyKey;
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_public_api::{
     OperationKind, OperationTargetType, PublicSandboxId, RequestFingerprint,
 };
@@ -243,10 +244,10 @@ async fn a_create_is_matched_to_its_row_only_by_its_public_sandbox_id() -> TestR
             i64::from(counted),
         );
         for plan_cache_mode in ["force_custom_plan", "force_generic_plan"] {
-            let mut tx = pool.begin().await?;
+            let mut tx = Db::from(pool.clone()).begin().await?;
             let set_mode = format!("SET LOCAL plan_cache_mode = {plan_cache_mode}");
             sqlx::query(sqlx::AssertSqlSafe(sql!(set_mode.as_str())))
-                .execute(&mut *tx)
+                .execute((&mut tx).into_sqlx())
                 .await?;
             let held = sandboxes_held_tx(&mut tx, org_id, Some(requester)).await?;
             tx.rollback().await?;
@@ -295,7 +296,7 @@ async fn an_exclusive_create_waits_for_a_racing_create_and_counts_it() -> TestRe
             )
         };
 
-        let mut racing = db.pool.begin().await?;
+        let mut racing = Db::from(db.pool.clone()).begin().await?;
         lock_tx(&mut racing, lock_id, seed, LockMode::Exclusive).await?;
         let racing_target = PublicSandboxId::new().to_string();
         let (_created, _superseded) = create_operation_tx(
@@ -393,7 +394,7 @@ async fn a_shared_count_that_moved_near_the_limit_is_contended() -> TestResult {
     let mut shared = begin(&store, org_id, "planned-shared").await?;
     let plan = planned(&mut shared, quota).await?;
 
-    let mut racing = db.pool.begin().await?;
+    let mut racing = Db::from(db.pool.clone()).begin().await?;
     lock_tx(
         &mut racing,
         org_id.as_uuid(),
@@ -439,7 +440,7 @@ async fn shared_creates_do_not_wait_for_each_other_and_refusals_take_no_lock() -
             Err(SandboxQuotaRefusal::Org { limit: 2 }),
         ),
     ] {
-        let mut holder = db.pool.begin().await?;
+        let mut holder = Db::from(db.pool.clone()).begin().await?;
         lock_tx(&mut holder, org_id.as_uuid(), ORG_LOCK_SEED, held_mode).await?;
         let quota = org_quota(org_id, limit);
         let check = async {
@@ -484,7 +485,7 @@ async fn a_long_quota_lock_wait_ends_contended() -> TestResult {
         TestResult::Ok(admission)
     };
 
-    let mut holder = db.pool.begin().await?;
+    let mut holder = Db::from(db.pool.clone()).begin().await?;
     lock_tx(
         &mut holder,
         org_id.as_uuid(),
@@ -504,7 +505,7 @@ async fn a_long_quota_lock_wait_ends_contended() -> TestResult {
 
     let mut waiting = bounded("statement-timeout").await?;
     sqlx::query(sql!("SET LOCAL statement_timeout = '50ms'"))
-        .execute(&mut *waiting.tx)
+        .execute((&mut waiting.tx).into_sqlx())
         .await?;
     let outcome = tokio::time::timeout(BOUND / 2, waiting.admit_new_create(quota))
         .await
@@ -515,7 +516,7 @@ async fn a_long_quota_lock_wait_ends_contended() -> TestResult {
     // A shorter bound already in force is kept, not raised.
     let mut waiting = bounded("shorter-lock-timeout").await?;
     sqlx::query(sql!("SET LOCAL lock_timeout = '50ms'"))
-        .execute(&mut *waiting.tx)
+        .execute((&mut waiting.tx).into_sqlx())
         .await?;
     let outcome = tokio::time::timeout(BOUND / 2, waiting.admit_new_create(quota))
         .await
@@ -527,14 +528,14 @@ async fn a_long_quota_lock_wait_ends_contended() -> TestResult {
     let mut admitted = begin(&store, org_id, "admitted").await?;
     let show = sql!("SHOW lock_timeout");
     let session_default: String = sqlx::query_scalar(show)
-        .fetch_one(&mut *admitted.tx)
+        .fetch_one((&mut admitted.tx).into_sqlx())
         .await?;
     assert_eq!(
         admitted.admit_new_create(quota).await?,
         SandboxQuotaOutcome::Admit
     );
     let after: String = sqlx::query_scalar(show)
-        .fetch_one(&mut *admitted.tx)
+        .fetch_one((&mut admitted.tx).into_sqlx())
         .await?;
     assert_eq!(after, session_default);
     drop(admitted);
@@ -545,14 +546,14 @@ async fn a_long_quota_lock_wait_ends_contended() -> TestResult {
         let mut admitted = begin(&store, org_id, "earlier-lock-timeout").await?;
         sqlx::query(sql!("SELECT set_config('lock_timeout', $1, TRUE)"))
             .bind(earlier)
-            .execute(&mut *admitted.tx)
+            .execute((&mut admitted.tx).into_sqlx())
             .await?;
         assert_eq!(
             admitted.admit_new_create(quota).await?,
             SandboxQuotaOutcome::Admit
         );
         let after: String = sqlx::query_scalar(show)
-            .fetch_one(&mut *admitted.tx)
+            .fetch_one((&mut admitted.tx).into_sqlx())
             .await?;
         assert_eq!(after, earlier);
     }
@@ -731,7 +732,7 @@ async fn seed_sandboxes(pool: &PgPool, org_id: OrgId, user_id: UserId, count: i3
     let mut tx = pool.begin().await?;
     for _ in 0..count {
         crate::test_support::seed_sandbox_in(
-            &mut tx,
+            &mut *tx,
             started_k8s_sandbox(SandboxId::new(), user_id, org_id),
         )
         .await?;

@@ -714,7 +714,7 @@ impl KubernetesSubstrate {
 
     pub(super) async fn execute_claim_admission_pool_slot(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut pplx_space_postgres_pool::Tx<'_>,
         template_release_id: Uuid,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
         pool::claim_admission_pool_slot(tx, template_release_id, &self.k8s.sandbox_namespace).await

@@ -1,6 +1,6 @@
 use pplx_space_sandbox_model::SandboxId;
 
-use sqlx::{PgPool, Postgres};
+use pplx_space_postgres_pool::{Db, Executor};
 
 use super::{FederatedOwner, FederatedServiceGrant};
 
@@ -11,7 +11,7 @@ pub use pplx_space_federated_identity::{
 };
 
 pub(crate) async fn upsert_sandbox_federated_service_grant(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     owner: &FederatedOwner,
     grant: &FederatedServiceGrant,
@@ -19,7 +19,7 @@ pub(crate) async fn upsert_sandbox_federated_service_grant(
     grant_purpose: &str,
 ) -> Result<(), FederatedGrantStoreError> {
     pplx_space_federated_grant_store::upsert_sandbox_federated_service_grant(
-        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        db,
         sandbox_id,
         owner_ref(owner),
         grant_ref(grant),
@@ -29,16 +29,21 @@ pub(crate) async fn upsert_sandbox_federated_service_grant(
     .await
 }
 
-pub(crate) async fn upsert_sandbox_federated_service_grant_tx(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+/// The caller must pass its open transaction: a `Tx`, or a driver transaction's
+/// connection as `&mut *tx`.
+pub(crate) async fn upsert_sandbox_federated_service_grant_tx<C>(
+    tx: &mut C,
     sandbox_id: SandboxId,
     owner: &FederatedOwner,
     grant: &FederatedServiceGrant,
     grant_audience: &str,
     grant_purpose: &str,
-) -> Result<(), FederatedGrantStoreError> {
+) -> Result<(), FederatedGrantStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     pplx_space_federated_grant_store::upsert_sandbox_federated_service_grant_tx(
-        &mut **tx,
+        &mut *tx,
         sandbox_id,
         owner_ref(owner),
         grant_ref(grant),

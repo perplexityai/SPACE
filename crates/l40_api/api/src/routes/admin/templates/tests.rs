@@ -2163,7 +2163,7 @@ async fn deleting_a_digest_original_waits_for_a_tag_on_the_other_spelling() -> T
             .into_response()
             .status()
     });
-    crate::test_support::wait_until_blocked_by(&mut writer).await?;
+    crate::test_support::wait_until_blocked_by(&mut *writer).await?;
     assert!(!delete.is_finished(), "the delete waits for the tag insert");
     writer.commit().await?;
     assert_eq!(delete.await?, StatusCode::CONFLICT);
@@ -2210,7 +2210,7 @@ async fn deleting_a_release_waits_for_a_registration_holding_the_template() -> T
             .into_response()
             .status()
     });
-    crate::test_support::wait_until_blocked_by(&mut registration).await?;
+    crate::test_support::wait_until_blocked_by(&mut *registration).await?;
     assert!(
         !delete.is_finished(),
         "the delete waits for the template lock"
@@ -2256,7 +2256,7 @@ async fn tagging_a_release_locks_the_template_before_the_release() -> TestResult
         .into_response()
         .status()
     });
-    crate::test_support::wait_until_blocked_by(&mut holder).await?;
+    crate::test_support::wait_until_blocked_by(&mut *holder).await?;
     assert!(!tag.is_finished(), "the tag waits for the release row");
     let mut probe = db.pool.begin().await?;
     let template_lock = sqlx::query(sql!(
@@ -2330,7 +2330,7 @@ async fn an_admin_release_delete_and_the_template_mark_queue_rather_than_deadloc
         let template = template.clone();
         async move {
             crate::public_template_operations::mark_template_deleted(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 &template,
                 operation.id.as_uuid(),
             )

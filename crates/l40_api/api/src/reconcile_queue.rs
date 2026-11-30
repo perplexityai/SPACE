@@ -4,8 +4,7 @@ use pplx_space_sandbox_model::SandboxId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use pplx_space_postgres_pool::Executor;
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, Executor};
 
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 use pplx_space_sandbox_store::fork_source_lifecycle::{
@@ -108,54 +107,51 @@ impl From<pplx_space_postgres_pool::DbError> for FinalizeSandboxDbDeleteError {
 /// between the snapshot scan and `delete_with_dependents`
 /// would slip a fresh `state='creating'` row past the gate.
 pub async fn finalize_sandbox_db_delete_user_initiated(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
 ) -> Result<(), FinalizeSandboxDbDeleteError> {
-    let mut tx = pool.begin().await?;
-    lock_orphan_observation(&mut *tx, sandbox_id).await?;
-    lock_fork_source_lifecycle(&mut *tx, sandbox_id).await?;
+    let mut tx = db.begin().await?;
+    lock_orphan_observation(&mut tx, sandbox_id).await?;
+    lock_fork_source_lifecycle(&mut tx, sandbox_id).await?;
     // Lock the parent sandbox row to serialize against any
     // concurrent BeginArtifactBackup INSERT (which acquires the
     // implicit FK FOR KEY SHARE on this row). Result is discarded —
     // if the sandbox doesn't exist (already deleted), the
     // subsequent delete_with_dependents deletes no `sandboxes` row
     // and only clears any dependent rows left for this id.
-    pplx_space_sandbox_store::row_locks::lock_exists(&mut *tx, sandbox_id).await?;
+    pplx_space_sandbox_store::row_locks::lock_exists(&mut tx, sandbox_id).await?;
     // Under the parent-row lock above, no new `creating` row can
     // appear between this SELECT and the orphan UPDATE inside
     // `delete_with_dependents`. A plain SELECT (no row lock)
     // is enough.
     if let Some(idle_for) =
-        pplx_space_snapshot_store::upload::in_flight_idle_for(&mut *tx, sandbox_id).await?
+        pplx_space_snapshot_store::upload::in_flight_idle_for(&mut tx, sandbox_id).await?
     {
         // Drop tx without commit; abandoning the transaction
         // releases the FOR UPDATE lock immediately. Don't issue
         // ROLLBACK explicitly — sqlx will roll back on drop.
         return Err(FinalizeSandboxDbDeleteError::InFlightSuspendUpload { idle_for });
     }
-    if active_fork_source_operation_exists(&mut *tx, sandbox_id).await? {
+    if active_fork_source_operation_exists(&mut tx, sandbox_id).await? {
         return Err(FinalizeSandboxDbDeleteError::ForkInProgress);
     }
-    delete_with_dependents(&mut *tx, sandbox_id).await?;
+    delete_with_dependents(&mut tx, sandbox_id).await?;
     tx.commit().await?;
     Ok(())
 }
 
-pub async fn finalize_sandbox_db_delete(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    delete_with_dependents(&mut *tx, sandbox_id).await?;
-    tx.commit().await
+pub async fn finalize_sandbox_db_delete(db: &Db, sandbox_id: SandboxId) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    delete_with_dependents(&mut tx, sandbox_id).await?;
+    Ok(tx.commit().await?)
 }
 
 pub async fn enqueue_node_reconcile_refs(
-    pool: &PgPool,
+    db: &Db,
     node_id: NodeId,
     refs: &[ReconcileRef],
 ) -> Result<EnqueuedNodeReconcile, sqlx::Error> {
-    enqueue_node_reconcile_refs_for_nodes(pool, [node_id], refs)
+    enqueue_node_reconcile_refs_for_nodes(db, [node_id], refs)
         .await
         .map(|mut enqueued| {
             enqueued
@@ -164,11 +160,16 @@ pub async fn enqueue_node_reconcile_refs(
         })
 }
 
-pub async fn enqueue_node_reconcile_refs_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+/// The caller must pass its open transaction: a `Tx`, or a driver transaction's
+/// connection as `&mut *tx`.
+pub async fn enqueue_node_reconcile_refs_tx<C>(
+    tx: &mut C,
     node_id: NodeId,
     refs: &[ReconcileRef],
-) -> Result<EnqueuedNodeReconcile, sqlx::Error> {
+) -> Result<EnqueuedNodeReconcile, sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     enqueue_node_reconcile_refs_for_nodes_tx(tx, [node_id], refs)
         .await
         .map(|mut enqueued| {
@@ -179,7 +180,7 @@ pub async fn enqueue_node_reconcile_refs_tx(
 }
 
 pub async fn enqueue_node_reconcile_refs_for_nodes(
-    pool: &PgPool,
+    db: &Db,
     node_ids: impl IntoIterator<Item = NodeId>,
     refs: &[ReconcileRef],
 ) -> Result<Vec<EnqueuedNodeReconcile>, sqlx::Error> {
@@ -188,27 +189,27 @@ pub async fn enqueue_node_reconcile_refs_for_nodes(
     if node_ids.is_empty() || refs.is_empty() {
         return Ok(Vec::new());
     }
-    enqueue_node_reconcile_refs_for_nodes_on(
-        pool,
-        &node_ids,
-        &refs,
-        QueuedRefConflict::KeepProgress,
-    )
-    .await
+    enqueue_node_reconcile_refs_for_nodes_on(db, &node_ids, &refs, QueuedRefConflict::KeepProgress)
+        .await
 }
 
-pub async fn enqueue_node_reconcile_refs_for_nodes_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+/// The caller must pass its open transaction: a `Tx`, or a driver transaction's
+/// connection as `&mut *tx`.
+pub async fn enqueue_node_reconcile_refs_for_nodes_tx<C>(
+    tx: &mut C,
     node_ids: impl IntoIterator<Item = NodeId>,
     refs: &[ReconcileRef],
-) -> Result<Vec<EnqueuedNodeReconcile>, sqlx::Error> {
+) -> Result<Vec<EnqueuedNodeReconcile>, sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let node_ids = normalized_node_ids(node_ids);
     let refs = normalized_refs(refs);
     if node_ids.is_empty() || refs.is_empty() {
         return Ok(Vec::new());
     }
     enqueue_node_reconcile_refs_for_nodes_on(
-        &mut **tx,
+        &mut *tx,
         &node_ids,
         &refs,
         QueuedRefConflict::KeepProgress,
@@ -221,19 +222,23 @@ pub async fn enqueue_node_reconcile_refs_for_nodes_tx(
 /// once even while it backs off, with its attempts and last error reset; a
 /// claimed ref keeps its claim and runs again once it's released. For
 /// a writer whose change replaces the desired state a failing ref was
-/// retrying.
-pub async fn requeue_node_reconcile_refs_for_nodes_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+/// retrying. The caller must pass its open transaction: a `Tx`, or a driver
+/// transaction's connection as `&mut *tx`.
+pub async fn requeue_node_reconcile_refs_for_nodes_tx<C>(
+    tx: &mut C,
     node_ids: impl IntoIterator<Item = NodeId>,
     refs: &[ReconcileRef],
-) -> Result<Vec<EnqueuedNodeReconcile>, sqlx::Error> {
+) -> Result<Vec<EnqueuedNodeReconcile>, sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let node_ids = normalized_node_ids(node_ids);
     let refs = normalized_refs(refs);
     if node_ids.is_empty() || refs.is_empty() {
         return Ok(Vec::new());
     }
     enqueue_node_reconcile_refs_for_nodes_on(
-        &mut **tx,
+        &mut *tx,
         &node_ids,
         &refs,
         QueuedRefConflict::RetryNow,
@@ -302,48 +307,59 @@ async fn enqueue_node_reconcile_refs_for_nodes_on(
 }
 
 pub async fn enqueue_node_reconcile_refs_and_trigger(
-    pool: &PgPool,
+    db: &Db,
     node_id: NodeId,
     refs: &[ReconcileRef],
     reason: ReconcileReason,
 ) -> Result<EnqueuedNodeReconcile, sqlx::Error> {
-    let enqueued = enqueue_node_reconcile_refs(pool, node_id, refs).await?;
-    enqueue_triggers(pool, [enqueued.node_id], reason).await?;
+    let enqueued = enqueue_node_reconcile_refs(db, node_id, refs).await?;
+    enqueue_triggers(db, [enqueued.node_id], reason).await?;
     Ok(enqueued)
 }
 
-pub async fn enqueue_node_reconcile_refs_and_trigger_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+/// The caller must pass its open transaction: a `Tx`, or a driver transaction's
+/// connection as `&mut *tx`.
+pub async fn enqueue_node_reconcile_refs_and_trigger_tx<C>(
+    tx: &mut C,
     node_id: NodeId,
     refs: &[ReconcileRef],
     reason: ReconcileReason,
-) -> Result<EnqueuedNodeReconcile, sqlx::Error> {
+) -> Result<EnqueuedNodeReconcile, sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let enqueued = enqueue_node_reconcile_refs_tx(tx, node_id, refs).await?;
-    enqueue_triggers_tx(&mut **tx, [enqueued.node_id], reason).await?;
+    enqueue_triggers_tx(&mut *tx, [enqueued.node_id], reason).await?;
     Ok(enqueued)
 }
 
 pub async fn enqueue_sandbox_reconcile(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     refs: &[ReconcileRef],
 ) -> Result<Option<EnqueuedNodeReconcile>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     let enqueued = enqueue_sandbox_reconcile_tx(&mut tx, sandbox_id, refs).await?;
     tx.commit().await?;
     Ok(enqueued)
 }
 
-pub async fn enqueue_sandbox_reconcile_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+/// The caller must pass its open transaction: a `Tx`, or a driver transaction's
+/// connection as `&mut *tx`. When the sandbox row exists, its row lock lasts
+/// until the caller's transaction ends.
+pub async fn enqueue_sandbox_reconcile_tx<C>(
+    tx: &mut C,
     sandbox_id: SandboxId,
     refs: &[ReconcileRef],
-) -> Result<Option<EnqueuedNodeReconcile>, sqlx::Error> {
+) -> Result<Option<EnqueuedNodeReconcile>, sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     // Keep placement stable through enqueue without blocking foreign-key
     // checks in a node publication that already holds its reconcile trigger.
     let node_id: Option<NodeId> =
         pplx_space_sandbox_store::row_locks::lock_active_node_id_no_key_update(
-            &mut **tx, sandbox_id,
+            &mut *tx, sandbox_id,
         )
         .await?
         .flatten();
@@ -356,27 +372,33 @@ pub async fn enqueue_sandbox_reconcile_tx(
 }
 
 pub async fn enqueue_sandbox_reconcile_and_trigger(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     refs: &[ReconcileRef],
     reason: ReconcileReason,
 ) -> Result<Option<EnqueuedNodeReconcile>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     let enqueued =
         enqueue_sandbox_reconcile_and_trigger_tx(&mut tx, sandbox_id, refs, reason).await?;
     tx.commit().await?;
     Ok(enqueued)
 }
 
-pub async fn enqueue_sandbox_reconcile_and_trigger_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+/// The caller must pass its open transaction: a `Tx`, or a driver transaction's
+/// connection as `&mut *tx`. When the sandbox row exists, its row lock lasts
+/// until the caller's transaction ends.
+pub async fn enqueue_sandbox_reconcile_and_trigger_tx<C>(
+    tx: &mut C,
     sandbox_id: SandboxId,
     refs: &[ReconcileRef],
     reason: ReconcileReason,
-) -> Result<Option<EnqueuedNodeReconcile>, sqlx::Error> {
+) -> Result<Option<EnqueuedNodeReconcile>, sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let enqueued = enqueue_sandbox_reconcile_tx(tx, sandbox_id, refs).await?;
     if let Some(enqueued) = enqueued {
-        enqueue_triggers_tx(&mut **tx, [enqueued.node_id], reason).await?;
+        enqueue_triggers_tx(&mut *tx, [enqueued.node_id], reason).await?;
         return Ok(Some(enqueued));
     }
     Ok(None)

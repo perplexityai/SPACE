@@ -155,8 +155,11 @@ impl AppState {
         Option<(crate::models::User, crate::models::Organization)>,
         crate::auth::AuthLookupError,
     > {
-        let Some((user, organization)) =
-            crate::auth::get_session_user(&self.pool, raw_token).await?
+        let Some((user, organization)) = crate::auth::get_session_user(
+            &pplx_space_postgres_pool::Db::from(self.pool.clone()),
+            raw_token,
+        )
+        .await?
         else {
             return Ok(None);
         };

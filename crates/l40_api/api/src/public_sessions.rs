@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use pplx_space_guest_process::IdempotencyKey;
+use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_public_api::{
     DataPlaneAttachInfo, DataPlaneScope, DataPlaneSessionId, DataPlaneTokenTransport,
     OperationKind, OperationState, OperationTargetType, PublicOperationResult, PublicSandboxId,
@@ -15,7 +16,6 @@ use pplx_space_public_api::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -88,18 +88,21 @@ impl From<InvalidStoredEnum> for PublicSessionStoreError {
 
 #[derive(Clone)]
 pub struct PublicSessionStore {
-    pool: PgPool,
+    db: Db,
     data_plane_base_url: String,
 }
 
 impl PublicSessionStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_data_plane_base_url(pool, data_plane_base_url_from_env())
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self::with_data_plane_base_url(db, data_plane_base_url_from_env())
     }
 
-    pub fn with_data_plane_base_url(pool: PgPool, data_plane_base_url: impl Into<String>) -> Self {
+    pub fn with_data_plane_base_url(
+        db: impl Into<Db>,
+        data_plane_base_url: impl Into<String>,
+    ) -> Self {
         Self {
-            pool,
+            db: db.into(),
             data_plane_base_url: data_plane_base_url.into(),
         }
     }
@@ -116,7 +119,7 @@ impl PublicSessionStore {
         admit: impl FnOnce() -> Result<(), E>,
     ) -> Result<Result<PublicSession, E>, PublicSessionStoreError> {
         let fingerprint = request_fingerprint(input.fingerprint_payload)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
 
         lock_idempotency_key(&mut tx, input.org_id, input.idempotency.clone()).await?;
         if let Some(existing) =
@@ -161,7 +164,7 @@ impl PublicSessionStore {
 
         let scopes = vec![scope.as_str().to_string()];
         let row = data_plane_session_store::insert_session(
-            &mut *tx,
+            &mut tx,
             &data_plane_session_store::NewSession {
                 session_id: &session_id_string,
                 org_id: input.org_id,
@@ -224,7 +227,7 @@ impl PublicSessionStore {
     ) -> Result<Option<PublicSession>, PublicSessionStoreError> {
         let session_id_string = session_id.to_string();
         let row = data_plane_session_store::live_session(
-            &self.pool,
+            &self.db,
             org_id,
             sandbox_id.into(),
             &session_id_string,
@@ -256,7 +259,7 @@ impl PublicSessionStore {
                     },
                 );
         let rows = data_plane_session_store::list_live_sessions(
-            &self.pool,
+            &self.db,
             input.org_id,
             input.sandbox_id.into(),
             kind,
@@ -274,10 +277,10 @@ impl PublicSessionStore {
         &self,
         input: RevokePublicSession<'_>,
     ) -> Result<Option<PublicSession>, PublicSessionStoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
         let session_id = input.session_id.to_string();
         let prior_status = data_plane_session_store::lock_live_revocation_status(
-            &mut *tx,
+            &mut tx,
             input.org_id,
             input.sandbox_id.into(),
             &session_id,
@@ -292,7 +295,7 @@ impl PublicSessionStore {
         // transaction ends, and `NOW()` is the transaction's start in both
         // statements, so the revoke matches the row the lock read.
         let row = data_plane_session_store::revoke_live_session(
-            &mut *tx,
+            &mut tx,
             input.org_id,
             input.sandbox_id.into(),
             &session_id,
@@ -303,7 +306,7 @@ impl PublicSessionStore {
         .ok_or(PublicSessionStoreError::RevokeLostRow)?;
 
         if transitioned {
-            data_plane_session_store::advance_org_revocation_epoch(&mut *tx, input.org_id).await?;
+            data_plane_session_store::advance_org_revocation_epoch(&mut tx, input.org_id).await?;
         }
 
         tx.commit().await?;
@@ -325,7 +328,7 @@ impl PublicSessionStore {
         session_id: DataPlaneSessionId,
     ) -> Result<Option<String>, PublicSessionStoreError> {
         Ok(data_plane_session_store::bound_process_id(
-            &self.pool,
+            &self.db,
             org_id,
             sandbox_id.into(),
             &session_id.to_string(),
@@ -344,7 +347,7 @@ impl PublicSessionStore {
         process_ids: &[String],
     ) -> Result<HashMap<String, DataPlaneSessionId>, PublicSessionStoreError> {
         let rows = data_plane_session_store::sessions_bound_to_processes(
-            &self.pool,
+            &self.db,
             org_id,
             sandbox_id.into(),
             process_ids,
@@ -429,7 +432,7 @@ struct PublicSessionIdempotencyRecord {
 }
 
 async fn find_idempotency_record(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     org_id: OrgId,
     idempotency: CreatePublicSessionIdempotency<'_>,
 ) -> Result<Option<PublicSessionIdempotencyRecord>, PublicSessionStoreError> {
@@ -440,7 +443,7 @@ async fn find_idempotency_record(
     // only when the lookup comes back empty. `NOW()` is the transaction's
     // start, so the two predicates partition the record exactly.
     let row = operation_store::idempotency::delete_expired_and_lock_live(
-        &mut **tx,
+        &mut *tx,
         API_PRODUCT_NATIVE.as_str(),
         operation_store::idempotency::IdempotencyKeyRef {
             org_id,
@@ -455,11 +458,11 @@ async fn find_idempotency_record(
 }
 
 async fn lock_idempotency_key(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     org_id: OrgId,
     idempotency: CreatePublicSessionIdempotency<'_>,
 ) -> Result<(), PublicSessionStoreError> {
-    operation_store::idempotency::lock_key(&mut **tx, idempotency_lock_key(org_id, idempotency))
+    operation_store::idempotency::lock_key(&mut *tx, idempotency_lock_key(org_id, idempotency))
         .await?;
     Ok(())
 }
@@ -486,11 +489,11 @@ fn idempotency_lock_key(org_id: OrgId, idempotency: CreatePublicSessionIdempoten
 }
 
 async fn fetch_operation_target_session(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     operation_id: Uuid,
 ) -> Result<Option<DataPlaneSessionId>, PublicSessionStoreError> {
     let value = pplx_space_public_operation_store::operations::target_id(
-        &mut **tx,
+        &mut *tx,
         operation_id,
         OperationKind::CreateSession,
         OperationTargetType::Session,
@@ -510,14 +513,14 @@ async fn fetch_operation_target_session(
 /// has expired or no longer exists. The row lock this takes orders the replay
 /// against a concurrent revoke.
 async fn refresh_attach_token_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     session_id: DataPlaneSessionId,
 ) -> Result<Option<DataPlaneToken>, sqlx::Error> {
     let token = DataPlaneToken::new();
     let now = OffsetDateTime::now_utc();
     let session_id_string = session_id.to_string();
     let refreshed = data_plane_session_store::refresh_live_attach_token(
-        &mut **tx,
+        &mut *tx,
         &session_id_string,
         token.hash.as_str(),
         now + DEFAULT_ATTACH_TOKEN_TTL,
@@ -528,19 +531,19 @@ async fn refresh_attach_token_tx(
 }
 
 async fn fetch_session_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
     session_id: DataPlaneSessionId,
 ) -> Result<Option<PublicSessionRow>, sqlx::Error> {
     let session_id_string = session_id.to_string();
-    data_plane_session_store::live_session(&mut **tx, org_id, sandbox_id.into(), &session_id_string)
+    data_plane_session_store::live_session(&mut *tx, org_id, sandbox_id.into(), &session_id_string)
         .await
         .map_err(sqlx::Error::from)
 }
 
 async fn insert_completed_session_operation_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     operation_id: Uuid,
     org_id: OrgId,
     actor_user_id: Option<UserId>,
@@ -558,7 +561,7 @@ async fn insert_completed_session_operation_tx(
     // The operation is new, so its completion is its first event: sequence 1
     // is what `operation_store::events::append` would compute.
     pplx_space_public_operation_store::operations::insert_completed_session_create(
-        &mut **tx,
+        &mut *tx,
         pplx_space_public_operation_store::operations::CompletedSessionCreate {
             operation_id,
             org_id,
@@ -578,14 +581,14 @@ async fn insert_completed_session_operation_tx(
 }
 
 async fn insert_idempotency_record_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     org_id: OrgId,
     idempotency: CreatePublicSessionIdempotency<'_>,
     request_fingerprint: &RequestFingerprint,
     operation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     pplx_space_public_operation_store::idempotency::insert_for_operation(
-        &mut **tx,
+        &mut *tx,
         Uuid::now_v7(),
         API_PRODUCT_NATIVE.as_str(),
         pplx_space_public_operation_store::idempotency::IdempotencyKeyRef {

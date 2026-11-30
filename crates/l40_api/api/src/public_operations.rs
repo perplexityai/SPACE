@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::metrics::operations::ClaimAttempt;
 use pplx_space_guest_process::IdempotencyKey;
+use pplx_space_postgres_pool::{Db, Executor, Tx};
 use pplx_space_public_api::{
     OperationId, OperationKind, OperationState, OperationTargetType, PublicErrorCode,
     PublicOperationEvent, PublicOperationEventType, PublicOperationRecord, PublicOperationResult,
@@ -16,7 +17,6 @@ use pplx_space_public_operation_store::operations::{ClaimedPublicOperationRow, J
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store as sandbox_store;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -154,7 +154,7 @@ impl From<InvalidStoredEnum> for PublicOperationStoreError {
 
 #[derive(Clone)]
 pub struct PublicOperationStore {
-    pool: PgPool,
+    db: Db,
 }
 
 #[derive(Clone, Debug)]
@@ -165,12 +165,12 @@ pub struct SandboxOperationEventCursor {
 }
 
 impl PublicOperationStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 
-    pub(crate) fn pool(&self) -> &PgPool {
-        &self.pool
+    pub(crate) fn db(&self) -> &Db {
+        &self.db
     }
 
     pub async fn remaining_deadline(
@@ -179,7 +179,7 @@ impl PublicOperationStore {
         hard_deadline: Duration,
     ) -> Result<Option<Duration>, PublicOperationStoreError> {
         let seconds = operation_store::operations::remaining_deadline_secs(
-            &self.pool,
+            &self.db,
             operation_id,
             i64::try_from(hard_deadline.as_secs()).unwrap_or(i64::MAX),
         )
@@ -193,7 +193,7 @@ impl PublicOperationStore {
         operation_id: OperationId,
     ) -> Result<Option<Duration>, PublicOperationStoreError> {
         let seconds =
-            operation_store::operations::secs_since_first_claim(&self.pool, operation_id).await?;
+            operation_store::operations::secs_since_first_claim(&self.db, operation_id).await?;
         Ok(seconds.map(|seconds| Duration::from_secs_f64(seconds.max(0.0))))
     }
 
@@ -202,7 +202,7 @@ impl PublicOperationStore {
         org_id: OrgId,
         operation_id: OperationId,
     ) -> Result<Option<PublicOperationRecord>, PublicOperationStoreError> {
-        let row = operation_store::operations::fetch(&self.pool, org_id, operation_id).await?;
+        let row = operation_store::operations::fetch(&self.db, org_id, operation_id).await?;
         row.map(public_operation_record).transpose()
     }
 
@@ -214,13 +214,10 @@ impl PublicOperationStore {
         subject_id: Option<UserId>,
         operation_id: OperationId,
     ) -> Result<bool, PublicOperationStoreError> {
-        Ok(operation_store::operations::in_owner_scope(
-            &self.pool,
-            org_id,
-            subject_id,
-            operation_id,
+        Ok(
+            operation_store::operations::in_owner_scope(&self.db, org_id, subject_id, operation_id)
+                .await?,
         )
-        .await?)
     }
 
     /// Whether a create of `target` still queued or running is one the
@@ -232,7 +229,7 @@ impl PublicOperationStore {
         subject_id: Option<UserId>,
         target: pplx_space_public_api::PublicSandboxId,
     ) -> Result<bool, PublicOperationStoreError> {
-        for create in sandbox_creates_in_flight(&self.pool, org_id, target).await? {
+        for create in sandbox_creates_in_flight(&self.db, org_id, target).await? {
             if self
                 .operation_in_owner_scope(org_id, subject_id, create)
                 .await?
@@ -249,7 +246,7 @@ impl PublicOperationStore {
         org_id: OrgId,
         target: pplx_space_public_api::PublicSandboxId,
     ) -> Result<Vec<OperationId>, sqlx::Error> {
-        sandbox_creates_in_flight(&self.pool, org_id, target).await
+        sandbox_creates_in_flight(&self.db, org_id, target).await
     }
 
     /// A create retried while waiting for capacity can carry a newer grant.
@@ -264,7 +261,7 @@ impl PublicOperationStore {
     ) -> Result<(), PublicOperationStoreError> {
         let context = serde_json::to_value(context).expect("federated create context serializes");
         operation_store::operations::renew_queued_native_create_grant(
-            &self.pool,
+            &self.db,
             org_id,
             actor_user_id,
             operation_id,
@@ -279,8 +276,7 @@ impl PublicOperationStore {
         org_id: OrgId,
         operation_id: OperationId,
     ) -> Result<Option<ForkOperationOutcome>, PublicOperationStoreError> {
-        let row =
-            operation_store::operations::fork_outcome(&self.pool, org_id, operation_id).await?;
+        let row = operation_store::operations::fork_outcome(&self.db, org_id, operation_id).await?;
         row.map(|row| {
             let operation_store::operations::ForkOutcomeRow {
                 state,
@@ -336,7 +332,7 @@ impl PublicOperationStore {
         operation_id: OperationId,
     ) -> Result<Option<Duration>, PublicOperationStoreError> {
         let payload =
-            operation_store::operations::fork_payload(&self.pool, org_id, operation_id).await?;
+            operation_store::operations::fork_payload(&self.db, org_id, operation_id).await?;
 
         payload
             .map(|payload| {
@@ -356,7 +352,7 @@ impl PublicOperationStore {
         &self,
         operation_id: OperationId,
     ) -> Result<Option<AdminPublicOperationRecord>, PublicOperationStoreError> {
-        let row = operation_store::operations::fetch_admin(&self.pool, operation_id).await?;
+        let row = operation_store::operations::fetch_admin(&self.db, operation_id).await?;
 
         row.map(admin_public_operation_record).transpose()
     }
@@ -369,7 +365,7 @@ impl PublicOperationStore {
         let kind = input.kind;
         let target_type = input.target_type.as_ref();
         let rows = operation_store::operations::list_admin(
-            &self.pool,
+            &self.db,
             operation_store::operations::AdminOperationFilter {
                 org_id: input.org_id,
                 state,
@@ -394,13 +390,13 @@ impl PublicOperationStore {
         limit: i64,
     ) -> Result<Option<Vec<PublicOperationEvent>>, PublicOperationStoreError> {
         let exists =
-            operation_store::operations::exists_in_org(&self.pool, org_id, operation_id).await?;
+            operation_store::operations::exists_in_org(&self.db, org_id, operation_id).await?;
         if !exists {
             return Ok(None);
         }
 
         let rows = operation_store::events::list_after_sequence(
-            &self.pool,
+            &self.db,
             operation_id,
             after_sequence,
             limit,
@@ -425,7 +421,7 @@ impl PublicOperationStore {
         let target_ids = sandbox_target_id_forms(sandbox_id);
         let rows = if let Some(after) = after {
             operation_store::events::list_for_targets_after(
-                &self.pool,
+                &self.db,
                 org_id,
                 &target_ids[..],
                 operation_store::events::EventCursor {
@@ -438,7 +434,7 @@ impl PublicOperationStore {
             .await?
         } else {
             operation_store::events::list_recent_for_targets(
-                &self.pool,
+                &self.db,
                 org_id,
                 &target_ids[..],
                 limit,
@@ -458,7 +454,7 @@ impl PublicOperationStore {
         let api_product = input.api_product;
         let kind = input.kind;
         let target_type = input.target_type.clone();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
         let (result, superseded) = create_operation_tx(&mut tx, input).await?;
         tx.commit().await?;
         superseded.record();
@@ -630,11 +626,11 @@ impl PublicOperationStore {
         payload_json: serde_json::Value,
         traceparent: Option<String>,
     ) -> Result<JoinedOrInserted, PublicOperationStoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
         lock_active_sandbox_operation(&mut tx, org_id, kind, target_id).await?;
         let existing = if kind == OperationKind::DeleteSandbox {
             operation_store::operations::earliest_active_on_sandbox(
-                &mut *tx, org_id, kind, target_id,
+                &mut tx, org_id, kind, target_id,
             )
             .await?
         } else {
@@ -678,7 +674,7 @@ impl PublicOperationStore {
         api_product: ApiProduct,
         idempotency: &CreatePublicOperationIdempotency<'_>,
     ) -> Result<PublicOperationAdmission, PublicOperationStoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
         lock_idempotency_key(&mut tx, org_id, api_product, idempotency).await?;
         let observation = classify_idempotency_record(
             find_idempotency_record(&mut tx, org_id, api_product, idempotency).await?,
@@ -698,7 +694,7 @@ impl PublicOperationStore {
         idempotency: &CreatePublicOperationIdempotency<'_>,
     ) -> Result<ObservePublicOperationIdempotency, PublicOperationStoreError> {
         let row = operation_store::idempotency::find_live(
-            &self.pool,
+            &self.db,
             api_product.as_str(),
             idempotency.store_key(org_id),
         )
@@ -725,7 +721,7 @@ impl PublicOperationStore {
         let kind = input.kind;
         let target_type = input.target_type.clone();
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
         let (created, superseded) = create_operation_tx(&mut tx, input).await?;
         let operation_id = match created {
             CreatePublicOperationResult::Created(operation_id) => operation_id,
@@ -771,7 +767,7 @@ impl PublicOperationStore {
         &self,
         input: ClaimPublicOperations<'_>,
     ) -> Result<PublicOperationClaim, PublicOperationStoreError> {
-        claim_operations(&self.pool, input, ClaimMode::Keyed).await
+        claim_operations(&self.db, input, ClaimMode::Keyed).await
     }
 
     /// The claim before per-sandbox keying: plain request order with no
@@ -780,14 +776,14 @@ impl PublicOperationStore {
         &self,
         input: ClaimPublicOperations<'_>,
     ) -> Result<PublicOperationClaim, PublicOperationStoreError> {
-        claim_operations(&self.pool, input, ClaimMode::Unkeyed).await
+        claim_operations(&self.db, input, ClaimMode::Unkeyed).await
     }
 
     pub async fn complete_claimed_operation(
         &self,
         input: CompleteClaimedPublicOperation,
     ) -> Result<bool, PublicOperationStoreError> {
-        complete_claimed_operation(&self.pool, input).await
+        complete_claimed_operation(&self.db, input).await
     }
 
     pub async fn renew_claimed_operation(
@@ -796,7 +792,7 @@ impl PublicOperationStore {
         operation: &ClaimedPublicOperation,
     ) -> Result<bool, PublicOperationStoreError> {
         Ok(operation_store::operations::renew_claim(
-            &self.pool,
+            &self.db,
             operation.id,
             claim_token,
             operation.claim_generation,
@@ -808,7 +804,7 @@ impl PublicOperationStore {
         &self,
         input: FailClaimedPublicOperation,
     ) -> Result<bool, PublicOperationStoreError> {
-        fail_claimed_operation(&self.pool, input).await
+        fail_claimed_operation(&self.db, input).await
     }
 
     /// Record an operation claimed for the first time as `expired` rather
@@ -822,7 +818,7 @@ impl PublicOperationStore {
         input: ExpirePublicOperation,
         claim_token: &str,
     ) -> Result<bool, PublicOperationStoreError> {
-        expire_claimed_operation(&self.pool, input, claim_token).await
+        expire_claimed_operation(&self.db, input, claim_token).await
     }
 
     /// Expire up to `input.limit` of the oldest queued operations of
@@ -834,7 +830,7 @@ impl PublicOperationStore {
         input: OverdueQueuedPublicOperations<'_>,
         expiry: impl Fn(&OverdueQueuedPublicOperation) -> ExpirePublicOperation,
     ) -> Result<Vec<OverdueQueuedPublicOperation>, PublicOperationStoreError> {
-        expire_overdue_queued_operations(&self.pool, input, expiry).await
+        expire_overdue_queued_operations(&self.db, input, expiry).await
     }
 
     /// Requeue a claimed operation, or with `input.cancel_if_superseded`,
@@ -845,7 +841,7 @@ impl PublicOperationStore {
         &self,
         input: ReleaseClaimedPublicOperation,
     ) -> Result<ReleasedClaim, PublicOperationStoreError> {
-        release_claimed_operation(&self.pool, input).await
+        release_claimed_operation(&self.db, input).await
     }
 
     pub async fn update_claimed_payload(
@@ -853,7 +849,7 @@ impl PublicOperationStore {
         input: UpdateClaimedPublicOperationPayload,
     ) -> Result<bool, PublicOperationStoreError> {
         Ok(operation_store::operations::set_claimed_payload(
-            &self.pool,
+            &self.db,
             input.operation_id,
             &input.claim_token,
             input.claim_generation,
@@ -864,11 +860,11 @@ impl PublicOperationStore {
 
     pub async fn update_claimed_payload_in_transaction(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         input: UpdateClaimedPublicOperationPayload,
     ) -> Result<bool, PublicOperationStoreError> {
         Ok(operation_store::operations::set_claimed_payload(
-            &mut **tx,
+            &mut *tx,
             input.operation_id,
             &input.claim_token,
             input.claim_generation,
@@ -883,7 +879,7 @@ impl PublicOperationStore {
         operation: &ClaimedPublicOperation,
     ) -> Result<bool, PublicOperationStoreError> {
         Ok(operation_store::operations::scrub_claimed_payload_path(
-            &self.pool,
+            &self.db,
             operation.id,
             claim_token,
             operation.claim_generation,
@@ -896,14 +892,14 @@ impl PublicOperationStore {
         &self,
         input: PublicOperationGcRequest,
     ) -> Result<PublicOperationGcReport, PublicOperationStoreError> {
-        gc_expired(&self.pool, input).await
+        gc_expired(&self.db, input).await
     }
 
     /// The operations queued or running, by product, kind and state.
     pub async fn backlog(
         &self,
     ) -> Result<Vec<PublicOperationBacklogGroup>, PublicOperationStoreError> {
-        let rows = operation_store::operations::backlog(&self.pool).await?;
+        let rows = operation_store::operations::backlog(&self.db).await?;
         Ok(rows
             .into_iter()
             .map(|row| PublicOperationBacklogGroup {
@@ -1030,15 +1026,15 @@ pub enum ObservePublicOperationIdempotency {
 /// locks first, and a claim stamped before that wait could already be stale
 /// to the dispatcher when it commits.
 async fn claim_created_operation_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     operation_id: OperationId,
 ) -> Result<(String, ClaimedPublicOperation), PublicOperationStoreError> {
     let claim_token = new_admission_claim_token();
     let row =
-        operation_store::operations::claim_created(&mut **tx, operation_id, &claim_token).await?;
+        operation_store::operations::claim_created(&mut *tx, operation_id, &claim_token).await?;
     let operation = ClaimedPublicOperation::try_from(row)?;
     operation_store::events::append(
-        &mut **tx,
+        &mut *tx,
         operation.id,
         PublicOperationEventType::Claimed,
         serde_json::json!({
@@ -1079,14 +1075,14 @@ async fn claim_created_operation_tx(
 /// The organization limit is applied as [`claim_created_within_org_limit_tx`]
 /// applies it.
 async fn claim_created_if_sole_active_tx<P>(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     org_id: OrgId,
     target_id: &str,
     operation_id: OperationId,
     offer: InlineClaimOffer<impl FnOnce() -> Option<P>>,
 ) -> Result<InlineClaimDecision<P>, PublicOperationStoreError> {
     let others_active = operation_store::operations::other_active_on_sandbox(
-        &mut **tx,
+        &mut *tx,
         org_id,
         target_id,
         OUTSIDE_SANDBOX_QUEUE_KINDS,
@@ -1109,7 +1105,7 @@ async fn claim_created_if_sole_active_tx<P>(
 /// The limit is soft: it counts claims committed before this statement's
 /// snapshot (see [`inline_org_at_limit_tx`]).
 async fn claim_created_within_org_limit_tx<P>(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     org_id: OrgId,
     operation_id: OperationId,
     offer: InlineClaimOffer<impl FnOnce() -> Option<P>>,
@@ -1154,7 +1150,7 @@ impl<P> InlineClaimDecision<P> {
     /// commit one left queued, and count its creation.
     async fn record(
         self,
-        tx: Transaction<'static, Postgres>,
+        tx: Tx<'static>,
         operation_id: OperationId,
         creation: CreationRecord,
     ) -> Result<CreateInlinePublicOperationResult<P>, PublicOperationStoreError> {
@@ -1185,7 +1181,7 @@ enum JoinedOrInserted {
     Joined(OperationId),
     /// Recorded `result` in `tx`, not yet committed.
     Inserted {
-        tx: Transaction<'static, Postgres>,
+        tx: Tx<'static>,
         result: CreatePublicOperationResult,
         superseded: SupersededCreates,
     },
@@ -1224,7 +1220,7 @@ impl CreationRecord {
 pub struct InlineClaim<P>(Box<InlineClaimParts<P>>);
 
 struct InlineClaimParts<P> {
-    tx: Transaction<'static, Postgres>,
+    tx: Tx<'static>,
     claimed: InlineClaimed<P>,
     creation: CreationRecord,
 }
@@ -1291,12 +1287,12 @@ pub struct InlineOrgLimit {
 ///
 /// Counted with `operation_store::operations::INLINE_ORG_AT_LIMIT`; see there for what it reads.
 async fn inline_org_at_limit_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     org_id: OrgId,
     org_limit: InlineOrgLimit,
 ) -> Result<bool, sqlx::Error> {
     operation_store::operations::inline_org_at_limit(
-        &mut **tx,
+        &mut *tx,
         org_id,
         i64::from(org_limit.limit.get()),
         ADMISSION_CLAIM_TOKEN_PREFIX,
@@ -1333,7 +1329,7 @@ pub enum CreateInlinePublicOperationResult<P = ()> {
 }
 
 pub struct PublicOperationAdmission {
-    tx: Transaction<'static, Postgres>,
+    tx: Tx<'static>,
     observation: ObservePublicOperationIdempotency,
     /// The longest a create waits for one quota lock:
     /// [`sandbox_quota::QUOTA_LOCK_TIMEOUT`]. Tests wait less.
@@ -1350,7 +1346,7 @@ impl PublicOperationAdmission {
         sandbox_id: SandboxId,
         org_id: OrgId,
     ) -> Result<bool, PublicOperationStoreError> {
-        Ok(sandbox_store::get(&mut *self.tx, sandbox_id)
+        Ok(sandbox_store::get(&mut self.tx, sandbox_id)
             .await
             .map_err(sqlx::Error::from)?
             .is_some_and(|sandbox| sandbox.org_id == org_id))
@@ -1372,7 +1368,7 @@ impl PublicOperationAdmission {
         if self.sandbox_belongs_to_org(row, org_id).await? {
             return Ok(true);
         }
-        if !sandbox_creates_in_flight(&mut *self.tx, org_id, sandbox_id)
+        if !sandbox_creates_in_flight(&mut self.tx, org_id, sandbox_id)
             .await?
             .is_empty()
         {
@@ -1385,8 +1381,8 @@ impl PublicOperationAdmission {
         &mut self,
         target_id: SandboxId,
     ) -> Result<bool, PublicOperationStoreError> {
-        lock_fork_source_lifecycle(&mut *self.tx, target_id).await?;
-        let exists = sandbox_store::get(&mut *self.tx, target_id)
+        lock_fork_source_lifecycle(&mut self.tx, target_id).await?;
+        let exists = sandbox_store::get(&mut self.tx, target_id)
             .await
             .map_err(sqlx::Error::from)?
             .is_some_and(|record| record.lifecycle != SandboxLifecycle::Deleting.as_str());
@@ -1563,7 +1559,7 @@ impl PublicOperationAdmission {
         };
         if joinable.system {
             let handed_over = operation_store::operations::hand_over_queued_system_operation(
-                &mut *self.tx,
+                &mut self.tx,
                 joinable.operation_id,
                 actor_user_id,
             )
@@ -1601,7 +1597,7 @@ impl PublicOperationAdmission {
     /// The admission's transaction, for work that must commit only with a
     /// newly created operation (an admission-time warm-pool claim). Use with
     /// [`Self::create_or_roll_back`].
-    pub(crate) fn transaction(&mut self) -> &mut Transaction<'static, Postgres> {
+    pub(crate) fn transaction(&mut self) -> &mut Tx<'static> {
         &mut self.tx
     }
 
@@ -2007,10 +2003,15 @@ impl SupersededCreates {
     }
 }
 
-pub async fn create_operation_tx(
-    tx: &mut Transaction<'_, Postgres>,
+/// The caller must pass its open transaction: a `Tx`, or a driver transaction's
+/// connection as `&mut *tx`.
+pub async fn create_operation_tx<C>(
+    tx: &mut C,
     input: CreatePublicOperation<'_>,
-) -> Result<(CreatePublicOperationResult, SupersededCreates), PublicOperationStoreError> {
+) -> Result<(CreatePublicOperationResult, SupersededCreates), PublicOperationStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     if let Some(idempotency) = input.idempotency.as_ref() {
         lock_idempotency_key(tx, input.org_id, input.api_product, idempotency).await?;
         if let Some(existing) =
@@ -2054,7 +2055,7 @@ pub async fn create_operation_tx(
     // this stamp and this transaction's commit, so its operations' request
     // order is their commit order.
     operation_store::operations::insert(
-        &mut **tx,
+        &mut *tx,
         operation_store::operations::NewOperation {
             operation_id,
             org_id: input.org_id,
@@ -2073,7 +2074,7 @@ pub async fn create_operation_tx(
     .await?;
 
     operation_store::events::append(
-        &mut **tx,
+        &mut *tx,
         operation_id,
         PublicOperationEventType::Created,
         serde_json::json!({
@@ -2148,15 +2149,18 @@ fn superseded_create(
 
 /// Record `create_id`, whose row this transaction has locked, `canceled` as
 /// superseded by `delete_id`.
-async fn cancel_superseded_create_tx(
-    tx: &mut Transaction<'_, Postgres>,
+async fn cancel_superseded_create_tx<C>(
+    tx: &mut C,
     create_id: OperationId,
     delete_id: OperationId,
     carried_error: Option<serde_json::Value>,
-) -> Result<(), PublicOperationStoreError> {
+) -> Result<(), PublicOperationStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let (progress_message, code, error) = superseded_create(create_id, delete_id, carried_error);
     operation_store::operations::cancel_superseded_create(
-        &mut **tx,
+        &mut *tx,
         create_id,
         &progress_message,
         code.as_str(),
@@ -2164,7 +2168,7 @@ async fn cancel_superseded_create_tx(
     )
     .await?;
     operation_store::events::append(
-        &mut **tx,
+        &mut *tx,
         create_id,
         PublicOperationEventType::Canceled,
         serde_json::json!({
@@ -2188,14 +2192,17 @@ async fn cancel_superseded_create_tx(
 /// that holds one, so none slips past both cancels: a release that requeues
 /// a create without seeing this delete has locked the row first, and this
 /// then sees the requeued create once the release commits.
-async fn cancel_creates_superseded_by_delete_tx(
-    tx: &mut Transaction<'_, Postgres>,
+async fn cancel_creates_superseded_by_delete_tx<C>(
+    tx: &mut C,
     org_id: OrgId,
     target_id: &str,
     delete_id: OperationId,
-) -> Result<SupersededCreates, PublicOperationStoreError> {
+) -> Result<SupersededCreates, PublicOperationStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let active =
-        operation_store::operations::lock_active_creates_on_sandbox(&mut **tx, org_id, target_id)
+        operation_store::operations::lock_active_creates_on_sandbox(&mut *tx, org_id, target_id)
             .await?;
     let creates = active
         .into_iter()
@@ -2214,22 +2221,25 @@ async fn cancel_creates_superseded_by_delete_tx(
 /// The earliest delete of `create_id`'s sandbox requested after it that is
 /// still active, if `create_id` is a sandbox create.
 async fn superseding_delete_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     create_id: OperationId,
 ) -> Result<Option<OperationId>, PublicOperationStoreError> {
-    let delete = operation_store::operations::superseding_delete(&mut **tx, create_id).await?;
+    let delete = operation_store::operations::superseding_delete(&mut *tx, create_id).await?;
     Ok(delete.map(OperationId::from_uuid))
 }
 
-async fn insert_idempotency_record_tx(
-    tx: &mut Transaction<'_, Postgres>,
+async fn insert_idempotency_record_tx<C>(
+    tx: &mut C,
     org_id: OrgId,
     api_product: ApiProduct,
     idempotency: &CreatePublicOperationIdempotency<'_>,
     operation_id: OperationId,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     operation_store::idempotency::insert_for_operation(
-        &mut **tx,
+        &mut *tx,
         Uuid::now_v7(),
         api_product.as_str(),
         idempotency.store_key(org_id),
@@ -2242,19 +2252,24 @@ async fn insert_idempotency_record_tx(
 }
 
 /// Serialize creating or joining the active `kind` operation for one sandbox.
-/// Deletes keep the lock key they always had.
-pub(crate) async fn lock_active_sandbox_operation(
-    tx: &mut Transaction<'_, Postgres>,
+/// Deletes keep the lock key they always had. The caller must pass its open
+/// transaction: a `Tx`, or a driver transaction's connection as `&mut *tx`. The
+/// lock lasts until the caller's transaction ends.
+pub(crate) async fn lock_active_sandbox_operation<C>(
+    tx: &mut C,
     org_id: OrgId,
     kind: OperationKind,
     target_id: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let lock_key = if kind == OperationKind::DeleteSandbox {
         format!("{org_id}:{target_id}")
     } else {
         format!("{org_id}:{target_id}:{}", kind.as_str())
     };
-    operation_store::operations::lock_sandbox_key(&mut **tx, &lock_key)
+    operation_store::operations::lock_sandbox_key(&mut *tx, &lock_key)
         .await
         .map_err(sqlx::Error::from)
 }
@@ -2314,12 +2329,15 @@ fn sandbox_queue_target<'a>(input: &CreatePublicOperation<'a>) -> Option<&'a str
 /// sandbox's active creates to cancel them. Claims, renewals, releases and
 /// completions take row locks and never this lock, so no transaction waits
 /// for it while holding a row an insert waits for.
-async fn lock_sandbox_queue(
-    tx: &mut Transaction<'_, Postgres>,
+async fn lock_sandbox_queue<C>(
+    tx: &mut C,
     org_id: OrgId,
     target_id: &str,
-) -> Result<(), sqlx::Error> {
-    operation_store::operations::lock_sandbox_key(&mut **tx, &format!("{org_id}:{target_id}:queue"))
+) -> Result<(), sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    operation_store::operations::lock_sandbox_key(&mut *tx, &format!("{org_id}:{target_id}:queue"))
         .await
         .map_err(sqlx::Error::from)
 }
@@ -2337,14 +2355,14 @@ async fn lock_sandbox_queue(
 /// system's while it is still queued (see
 /// [`PublicOperationAdmission::create_or_join_active_wake`]).
 async fn joinable_active_sandbox_operation(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     org_id: OrgId,
     kind: OperationKind,
     target_id: &str,
     joiner: Option<UserId>,
 ) -> Result<Option<JoinableOperation>, sqlx::Error> {
     operation_store::operations::joinable_on_sandbox(
-        &mut **tx,
+        &mut *tx,
         org_id,
         kind,
         target_id,
@@ -2375,7 +2393,7 @@ enum ClaimMode {
 }
 
 async fn claim_operations(
-    pool: &PgPool,
+    db: &Db,
     input: ClaimPublicOperations<'_>,
     mode: ClaimMode,
 ) -> Result<PublicOperationClaim, PublicOperationStoreError> {
@@ -2388,7 +2406,7 @@ async fn claim_operations(
     }
 
     let claim_token = new_claim_token();
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     let keyed = mode == ClaimMode::Keyed;
     if keyed {
         // The key rule reads other rows' claim state from this statement's
@@ -2399,11 +2417,9 @@ async fn claim_operations(
         // busy lock makes this tick claim nothing rather than wait. The same
         // round trip turns off JIT, which the keyed claim's cost estimate can
         // trigger and which costs more than the query.
-        let claim_lock_held = operation_store::claim_queue::try_lock_claims(
-            &mut *tx,
-            PUBLIC_OPERATION_CLAIM_LOCK_KEY,
-        )
-        .await?;
+        let claim_lock_held =
+            operation_store::claim_queue::try_lock_claims(&mut tx, PUBLIC_OPERATION_CLAIM_LOCK_KEY)
+                .await?;
         if !claim_lock_held {
             tx.rollback().await?;
             return Ok(PublicOperationClaim {
@@ -2416,7 +2432,7 @@ async fn claim_operations(
     // The claim's rules, and which rows it leaves locked, are
     // `claim_queue::claim_due`'s.
     let claimed = operation_store::claim_queue::claim_due(
-        &mut *tx,
+        &mut tx,
         operation_store::claim_queue::DueClaim {
             total: i64::from(input.limits.total),
             claim_stale_after_secs: duration_secs_i64(input.claim_stale_after),
@@ -2454,7 +2470,7 @@ async fn claim_operations(
         // A stale reclaim was already running, so its wait is not queue time.
         queue_waits.push((!row.reclaimed).then_some(row.queue_wait_ms));
         operation_store::events::append(
-            &mut *tx,
+            &mut tx,
             operation.id,
             PublicOperationEventType::Claimed,
             serde_json::json!({
@@ -2490,12 +2506,12 @@ async fn claim_operations(
 }
 
 async fn complete_claimed_operation(
-    pool: &PgPool,
+    db: &Db,
     input: CompleteClaimedPublicOperation,
 ) -> Result<bool, PublicOperationStoreError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     let updated = operation_store::operations::complete_claimed(
-        &mut *tx,
+        &mut tx,
         input.operation_id,
         &input.claim_token,
         &input.progress_message,
@@ -2505,7 +2521,7 @@ async fn complete_claimed_operation(
 
     if updated {
         operation_store::events::append(
-            &mut *tx,
+            &mut tx,
             input.operation_id,
             PublicOperationEventType::Completed,
             serde_json::json!({
@@ -2520,12 +2536,12 @@ async fn complete_claimed_operation(
 }
 
 async fn fail_claimed_operation(
-    pool: &PgPool,
+    db: &Db,
     input: FailClaimedPublicOperation,
 ) -> Result<bool, PublicOperationStoreError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     let updated = operation_store::operations::fail_claimed(
-        &mut *tx,
+        &mut tx,
         input.operation_id,
         &input.claim_token,
         operation_store::operations::TerminalError {
@@ -2538,7 +2554,7 @@ async fn fail_claimed_operation(
 
     if updated {
         operation_store::events::append(
-            &mut *tx,
+            &mut tx,
             input.operation_id,
             PublicOperationEventType::Failed,
             serde_json::json!({
@@ -2554,13 +2570,13 @@ async fn fail_claimed_operation(
 }
 
 async fn expire_claimed_operation(
-    pool: &PgPool,
+    db: &Db,
     input: ExpirePublicOperation,
     claim_token: &str,
 ) -> Result<bool, PublicOperationStoreError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     let updated = operation_store::operations::expire_claimed(
-        &mut *tx,
+        &mut tx,
         input.operation_id,
         claim_token,
         operation_store::operations::TerminalError {
@@ -2573,7 +2589,7 @@ async fn expire_claimed_operation(
 
     if updated {
         operation_store::events::append(
-            &mut *tx,
+            &mut tx,
             input.operation_id,
             PublicOperationEventType::Expired,
             expired_event(&input),
@@ -2593,14 +2609,14 @@ fn expired_event(input: &ExpirePublicOperation) -> serde_json::Value {
 }
 
 async fn expire_overdue_queued_operations(
-    pool: &PgPool,
+    db: &Db,
     input: OverdueQueuedPublicOperations<'_>,
     expiry: impl Fn(&OverdueQueuedPublicOperation) -> ExpirePublicOperation,
 ) -> Result<Vec<OverdueQueuedPublicOperation>, PublicOperationStoreError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     // Locked, so nothing claims them between this read and the write below.
     let rows = operation_store::operations::lock_overdue_queued(
-        &mut *tx,
+        &mut tx,
         input.api_product.as_str(),
         input.kinds,
         duration_secs_i64(input.max_age),
@@ -2641,7 +2657,7 @@ async fn expire_overdue_queued_operations(
         .collect::<Vec<_>>();
     let events = expiries.iter().map(expired_event).collect::<Vec<_>>();
     operation_store::operations::expire_each(
-        &mut *tx,
+        &mut tx,
         operation_store::operations::Expiries {
             operation_ids: &ids,
             progress_messages: &messages,
@@ -2651,7 +2667,7 @@ async fn expire_overdue_queued_operations(
     )
     .await?;
     operation_store::events::append_to_each(
-        &mut *tx,
+        &mut tx,
         &ids,
         &events,
         PublicOperationEventType::Expired,
@@ -2662,15 +2678,15 @@ async fn expire_overdue_queued_operations(
 }
 
 async fn release_claimed_operation(
-    pool: &PgPool,
+    db: &Db,
     input: ReleaseClaimedPublicOperation,
 ) -> Result<ReleasedClaim, PublicOperationStoreError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     // Locked before looking for a delete, so one committing meanwhile is
     // either seen below or, waiting on this row, sees the requeued create
     // and cancels it itself.
     let kind = operation_store::operations::claimed_kind_locked(
-        &mut *tx,
+        &mut tx,
         input.operation_id,
         &input.claim_token,
     )
@@ -2689,7 +2705,7 @@ async fn release_claimed_operation(
         return Ok(ReleasedClaim::Superseded { delete_id });
     }
     let updated = operation_store::operations::requeue_claimed(
-        &mut *tx,
+        &mut tx,
         input.operation_id,
         &input.claim_token,
         operation_store::operations::Requeue {
@@ -2703,7 +2719,7 @@ async fn release_claimed_operation(
 
     if updated {
         operation_store::events::append(
-            &mut *tx,
+            &mut tx,
             input.operation_id,
             PublicOperationEventType::Requeued,
             serde_json::json!({
@@ -2722,7 +2738,7 @@ async fn release_claimed_operation(
 }
 
 async fn gc_expired(
-    pool: &PgPool,
+    db: &Db,
     input: PublicOperationGcRequest,
 ) -> Result<PublicOperationGcReport, PublicOperationStoreError> {
     if input.max_records == 0 {
@@ -2730,14 +2746,14 @@ async fn gc_expired(
     }
 
     let max_records = i64::from(input.max_records);
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
 
     // Cancellation and expiry can happen without an active executor claim.
     // Operation owners register sensitive payload paths so terminal rows can
     // be scrubbed independently of row-retention expiry.
     for rule in input.payload_scrub_rules {
         operation_store::operations::scrub_finished_payload_path(
-            &mut *tx,
+            &mut tx,
             rule.kind,
             rule.json_path,
             max_records,
@@ -2745,16 +2761,16 @@ async fn gc_expired(
         .await?;
     }
 
-    let operation_ids = operation_store::operations::due_for_gc(&mut *tx, max_records).await?;
+    let operation_ids = operation_store::operations::due_for_gc(&mut tx, max_records).await?;
 
     let idempotency_rows =
-        operation_store::idempotency::delete_expired_batch(&mut *tx, max_records).await?;
+        operation_store::idempotency::delete_expired_batch(&mut tx, max_records).await?;
 
     let dependent_idempotency_rows =
-        operation_store::idempotency::delete_for_operations(&mut *tx, &operation_ids).await?;
+        operation_store::idempotency::delete_for_operations(&mut tx, &operation_ids).await?;
 
     let operation_rows =
-        operation_store::operations::delete_by_ids(&mut *tx, &operation_ids).await?;
+        operation_store::operations::delete_by_ids(&mut tx, &operation_ids).await?;
 
     tx.commit().await?;
 
@@ -2769,14 +2785,17 @@ async fn gc_expired(
     })
 }
 
-async fn find_idempotency_record(
-    tx: &mut Transaction<'_, Postgres>,
+async fn find_idempotency_record<C>(
+    tx: &mut C,
     org_id: OrgId,
     api_product: ApiProduct,
     idempotency: &CreatePublicOperationIdempotency<'_>,
-) -> Result<Option<PublicIdempotencyRecord>, PublicOperationStoreError> {
+) -> Result<Option<PublicIdempotencyRecord>, PublicOperationStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let row = operation_store::idempotency::lock_live(
-        &mut **tx,
+        &mut *tx,
         api_product.as_str(),
         idempotency.store_key(org_id),
     )
@@ -2785,14 +2804,19 @@ async fn find_idempotency_record(
     row.map(PublicIdempotencyRecord::try_from).transpose()
 }
 
-pub(crate) async fn delete_expired_idempotency_record_tx(
-    tx: &mut Transaction<'_, Postgres>,
+/// The caller must pass its open transaction: a `Tx`, or a driver transaction's
+/// connection as `&mut *tx`.
+pub(crate) async fn delete_expired_idempotency_record_tx<C>(
+    tx: &mut C,
     org_id: OrgId,
     api_product: ApiProduct,
     method: HttpOperationMethod,
     path_template: OperationPathTemplate,
     key: &IdempotencyKey,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     // Lookup intentionally ignores expired reservations. Remove the matching
     // row in the transaction that inserts its successor, so retention cleanup
     // timing cannot turn a valid post-expiry request into a uniqueness
@@ -2800,7 +2824,7 @@ pub(crate) async fn delete_expired_idempotency_record_tx(
     // either hold the per-key advisory lock or treat a concurrently inserted
     // live record as the winner.
     operation_store::idempotency::delete_expired(
-        &mut **tx,
+        &mut *tx,
         api_product.as_str(),
         operation_store::idempotency::IdempotencyKeyRef {
             org_id,
@@ -2835,14 +2859,17 @@ fn classify_idempotency_record(
     }
 }
 
-async fn lock_idempotency_key(
-    tx: &mut Transaction<'_, Postgres>,
+async fn lock_idempotency_key<C>(
+    tx: &mut C,
     org_id: OrgId,
     api_product: ApiProduct,
     idempotency: &CreatePublicOperationIdempotency<'_>,
-) -> Result<(), PublicOperationStoreError> {
+) -> Result<(), PublicOperationStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     operation_store::idempotency::lock_key(
-        &mut **tx,
+        &mut *tx,
         idempotency_lock_key(org_id, api_product, idempotency),
     )
     .await?;

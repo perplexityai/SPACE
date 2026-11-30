@@ -290,7 +290,7 @@ async fn record_idempotent_port_response(
     })?;
     let mut tx = state.pool.begin().await.map_err(database_error)?;
     delete_expired_idempotency_record_tx(
-        &mut tx,
+        &mut *tx,
         org_id,
         ApiProduct::Native,
         HttpOperationMethod::Post,

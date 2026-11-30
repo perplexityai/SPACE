@@ -157,7 +157,11 @@ async fn first_federated_fork_materializes_the_owner_namespace() -> TestResult {
         resolve_fork_replay_org_id(&db.pool, OrgId::new(), Some(&owner)).await?,
         None
     );
-    let materialized = crate::federated_identity::materialize_owner(&db.pool, &owner).await?;
+    let materialized = crate::federated_identity::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &owner,
+    )
+    .await?;
 
     assert_eq!(
         resolve_fork_replay_org_id(&db.pool, OrgId::new(), Some(&owner)).await?,

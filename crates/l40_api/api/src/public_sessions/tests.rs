@@ -5,6 +5,7 @@ use pplx_space_public_api::PublicOperationEventType;
 use pplx_space_sql_locator::sql;
 
 use super::*;
+use sqlx::PgPool;
 
 use pplx_space_test_env::TestResult;
 

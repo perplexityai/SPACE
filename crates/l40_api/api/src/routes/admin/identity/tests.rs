@@ -37,9 +37,12 @@ async fn password_update_revokes_existing_sessions_but_profile_update_does_not()
     .await?;
     for raw_token in &raw_tokens {
         assert!(
-            crate::auth::get_session_user(&db.pool, raw_token)
-                .await?
-                .is_some(),
+            crate::auth::get_session_user(
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                raw_token
+            )
+            .await?
+            .is_some(),
             "a profile-only update must preserve every active session"
         );
     }
@@ -57,9 +60,12 @@ async fn password_update_revokes_existing_sessions_but_profile_update_does_not()
     .await?;
     for raw_token in &raw_tokens {
         assert!(
-            crate::auth::get_session_user(&db.pool, raw_token)
-                .await?
-                .is_none(),
+            crate::auth::get_session_user(
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                raw_token
+            )
+            .await?
+            .is_none(),
             "a password update must revoke every existing session"
         );
     }
@@ -494,7 +500,7 @@ async fn delete_template(
     }
     tx.commit().await?;
     match crate::public_template_operations::mark_template_deleted(
-        pool,
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
         &name,
         operation.id.as_uuid(),
     )

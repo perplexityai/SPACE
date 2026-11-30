@@ -924,7 +924,7 @@ mod key_binding {
                 .body(Body::from(serde_json::to_vec(&write(b"first"))?))?;
             tokio::spawn(app.oneshot(request))
         };
-        crate::test_support::wait_until_blocked_by(&mut held).await?;
+        crate::test_support::wait_until_blocked_by(&mut *held).await?;
         assert!(
             !retry.is_finished(),
             "the bound write did not wait on runtime acquisition, so the lock proves nothing"

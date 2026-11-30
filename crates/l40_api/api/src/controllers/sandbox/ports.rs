@@ -130,7 +130,7 @@ impl SandboxController {
         })?;
 
         enqueue_sandbox_reconcile_and_trigger_tx(
-            &mut tx,
+            &mut *tx,
             sandbox.id,
             &[ReconcileRef::sandbox_desired_state(sandbox.id)],
             ReconcileReason::SandboxPortExposureUpdated,
@@ -408,7 +408,7 @@ impl SandboxController {
         }
 
         if let Err(error) = enqueue_sandbox_reconcile_and_trigger(
-            &pool,
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
             sandbox_id,
             &[ReconcileRef::sandbox_desired_state(sandbox_id)],
             ReconcileReason::SandboxPortExposureUpdated,
@@ -741,7 +741,7 @@ impl SandboxController {
         })?;
 
         enqueue_sandbox_reconcile_and_trigger_tx(
-            &mut tx,
+            &mut *tx,
             sandbox.id,
             &[ReconcileRef::sandbox_desired_state(sandbox.id)],
             ReconcileReason::SandboxPortExposureUpdated,
@@ -806,7 +806,7 @@ impl SandboxController {
         exposure: SandboxPortExposure,
     ) -> Result<SandboxPortExposure, ControllerError> {
         enqueue_sandbox_reconcile_and_trigger(
-            pool,
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
             exposure.sandbox_id,
             &[ReconcileRef::sandbox_desired_state(exposure.sandbox_id)],
             ReconcileReason::SandboxPortExposureUpdated,

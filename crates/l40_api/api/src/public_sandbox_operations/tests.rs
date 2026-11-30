@@ -152,7 +152,11 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
         org_id: UpstreamOrgId::parse("profile-org")?,
         subject_id: UpstreamSubjectId::parse("profile-subject")?,
     };
-    let effective_owner = crate::federated_identity::materialize_owner(&db.pool, &owner).await?;
+    let effective_owner = crate::federated_identity::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &owner,
+    )
+    .await?;
     let grant = crate::federated_identity::FederatedServiceGrant::new(
         b"test-profile-grant".to_vec(),
         time::OffsetDateTime::now_utc() + time::Duration::hours(1),
@@ -229,9 +233,12 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
         let result = Box::pin(executor.execute(&operation)).await;
         assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
         assert_eq!(
-            crate::egress_profiles::load(&db.pool, sandbox_id)
-                .await?
-                .as_names(),
+            crate::egress_profiles::load(
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                sandbox_id
+            )
+            .await?
+            .as_names(),
             if selected { vec!["sensor"] } else { vec![] },
         );
         let persisted: Option<NetworkPolicyV1> =
@@ -478,7 +485,11 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
         org_id: UpstreamOrgId::parse("renewal-org")?,
         subject_id: UpstreamSubjectId::parse("renewal-subject")?,
     };
-    let effective = crate::federated_identity::materialize_owner(&db.pool, &owner).await?;
+    let effective = crate::federated_identity::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &owner,
+    )
+    .await?;
     let org_id = effective.org_id;
     let user_id = effective.user_id;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
