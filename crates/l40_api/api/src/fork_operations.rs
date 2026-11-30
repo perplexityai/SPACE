@@ -233,6 +233,12 @@ pub struct ForkRequest {
     disk_storage_class: Option<pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BenchmarkForkAccess {
+    pub(crate) org_id: OrgId,
+    pub(crate) api_key_id: Uuid,
+}
+
 impl ForkRequest {
     pub fn from_wire(timeout: Option<u32>, count: Option<u32>) -> Result<Self, ForkRequestError> {
         Ok(Self {
@@ -242,7 +248,6 @@ impl ForkRequest {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn with_disk_storage_class(
         mut self,
         class: pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass,
