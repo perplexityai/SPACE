@@ -1513,19 +1513,31 @@ impl<S: SweepSink> Reconciler<S> {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     pub async fn tick(&self) -> TickReport {
+        self.tick_until(&CancellationToken::new()).await
+    }
+
+    pub async fn tick_until(&self, shutdown_token: &CancellationToken) -> TickReport {
         let mut report = TickReport::default();
-        if self.config.enabled {
-            self.sweep_transient_lifecycles(&mut report).await;
+        if self.config.enabled && !shutdown_token.is_cancelled() {
+            self.sweep_transient_lifecycles(&mut report, shutdown_token)
+                .await;
         }
-        if self.config.enabled && self.config.unrestorable_restoring_enabled {
-            self.sweep_unrestorable_restoring(&mut report).await;
+        if self.config.enabled
+            && self.config.unrestorable_restoring_enabled
+            && !shutdown_token.is_cancelled()
+        {
+            self.sweep_unrestorable_restoring(&mut report, shutdown_token)
+                .await;
         }
-        if self.config.failed_cleanup_enabled {
-            self.cleanup_failed_active_executions(&mut report).await;
+        if self.config.failed_cleanup_enabled && !shutdown_token.is_cancelled() {
+            self.cleanup_failed_active_executions(&mut report, shutdown_token)
+                .await;
         }
-        if self.config.command_ready_pending_enabled {
-            self.sweep_command_ready_pending(&mut report).await;
+        if self.config.command_ready_pending_enabled && !shutdown_token.is_cancelled() {
+            self.sweep_command_ready_pending(&mut report, shutdown_token)
+                .await;
         }
         report
     }
@@ -1534,16 +1546,29 @@ impl<S: SweepSink> Reconciler<S> {
     /// flipping, probe their nodes (one `SandboxState` call per node,
     /// sequential), classify each row, and apply the one provably-safe
     /// action per row. See the module docs for the decision table.
-    async fn sweep_transient_lifecycles(&self, report: &mut TickReport) {
+    async fn sweep_transient_lifecycles(
+        &self,
+        report: &mut TickReport,
+        shutdown_token: &CancellationToken,
+    ) {
         // SELECT. Track each lifecycle's resolved threshold so the act-phase
         // CASes re-check the same age window the select used.
         let mut ages: HashMap<SandboxLifecycle, PositiveDuration> = HashMap::new();
         let mut candidates: Vec<SweepCandidate> = Vec::new();
         for lifecycle in SWEEPABLE_LIFECYCLES.iter().copied() {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
             let Some(age) = self.config.resolve_age(lifecycle) else {
                 continue;
             };
-            match self.sink.list_aged_transient(lifecycle, age).await {
+            let Some(listed) = shutdown_token
+                .run_until_cancelled(self.sink.list_aged_transient(lifecycle, age))
+                .await
+            else {
+                return;
+            };
+            match listed {
                 Ok(mut rows) => {
                     ages.insert(lifecycle, age);
                     candidates.append(&mut rows);
@@ -1576,11 +1601,18 @@ impl<S: SweepSink> Reconciler<S> {
             &targets,
             self.config.probe_timeout,
             self.config.tick / 2,
+            shutdown_token,
         )
         .await;
+        if shutdown_token.is_cancelled() {
+            return;
+        }
 
         // CLASSIFY + ACT.
         for candidate in candidates {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
             let Some(age) = ages.get(&candidate.lifecycle).copied() else {
                 // A candidate only exists because its lifecycle resolved an
                 // age above; this arm is unreachable but cheap to keep total.
@@ -2289,9 +2321,19 @@ impl<S: SweepSink> Reconciler<S> {
     /// predicate requires no active execution, so there is no pod or
     /// execution row to retire. Drift between select and act is handled by
     /// the fail CAS re-checking the full predicate atomically.
-    async fn sweep_unrestorable_restoring(&self, report: &mut TickReport) {
+    async fn sweep_unrestorable_restoring(
+        &self,
+        report: &mut TickReport,
+        shutdown_token: &CancellationToken,
+    ) {
         let age = self.config.unrestorable_restoring_min_placement_age;
-        let candidates = match self.sink.list_unrestorable_restoring(age).await {
+        let Some(listed) = shutdown_token
+            .run_until_cancelled(self.sink.list_unrestorable_restoring(age))
+            .await
+        else {
+            return;
+        };
+        let candidates = match listed {
             Ok(candidates) => candidates,
             Err(err) => {
                 tracing::warn!(
@@ -2303,6 +2345,9 @@ impl<S: SweepSink> Reconciler<S> {
             }
         };
         for (sandbox_id, placement_age) in candidates {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
             let claimed = match self.sink.fail_unrestorable_restoring(sandbox_id, age).await {
                 Ok(claimed) => claimed,
                 Err(err) => {
@@ -2365,10 +2410,20 @@ impl<S: SweepSink> Reconciler<S> {
     /// shared sweeper loop (the transient age-out and failed-cleanup run in the
     /// same task); unprobed candidates roll to the next tick, and the
     /// `random()` candidate ordering keeps that fair.
-    async fn sweep_command_ready_pending(&self, report: &mut TickReport) {
+    async fn sweep_command_ready_pending(
+        &self,
+        report: &mut TickReport,
+        shutdown_token: &CancellationToken,
+    ) {
         let age = self.config.command_ready_pending_age;
         let terminal_age = self.config.command_ready_pending_terminal_age.get();
-        let candidates = match self.sink.list_command_ready_pending(age).await {
+        let Some(listed) = shutdown_token
+            .run_until_cancelled(self.sink.list_command_ready_pending(age))
+            .await
+        else {
+            return;
+        };
+        let candidates = match listed {
             Ok(ids) => ids,
             Err(err) => {
                 tracing::warn!(
@@ -2387,6 +2442,9 @@ impl<S: SweepSink> Reconciler<S> {
         let budget = self.config.tick / 2;
         let total = candidates.len();
         for (probed, candidate) in candidates.into_iter().enumerate() {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
             let CommandReadyPendingCandidate {
                 sandbox_id,
                 pending_age,
@@ -2402,11 +2460,16 @@ impl<S: SweepSink> Reconciler<S> {
                 );
                 break;
             }
-            match self
-                .sink
-                .probe_command_ready(sandbox_id, self.config.command_ready_pending_probe_timeout)
+            let Some(probe) = shutdown_token
+                .run_until_cancelled(self.sink.probe_command_ready(
+                    sandbox_id,
+                    self.config.command_ready_pending_probe_timeout,
+                ))
                 .await
-            {
+            else {
+                return;
+            };
+            match probe {
                 CommandReadyProbe::Ready => {
                     if let Err(err) = self.sink.heal_command_ready_pending(sandbox_id).await {
                         OutcomeEvent::command_ready_pending(CommandReadyOutcome::Error)
@@ -2738,13 +2801,22 @@ impl<S: SweepSink> Reconciler<S> {
         }
     }
 
-    async fn cleanup_failed_active_executions(&self, report: &mut TickReport) {
+    async fn cleanup_failed_active_executions(
+        &self,
+        report: &mut TickReport,
+        shutdown_token: &CancellationToken,
+    ) {
         self.failed_cleanup_backoff().start_tick();
-        let candidates = match self
-            .sink
-            .list_failed_active_executions(self.config.failed_cleanup_batch_size)
+        let Some(listed) = shutdown_token
+            .run_until_cancelled(
+                self.sink
+                    .list_failed_active_executions(self.config.failed_cleanup_batch_size),
+            )
             .await
-        {
+        else {
+            return;
+        };
+        let candidates = match listed {
             Ok(candidates) => candidates,
             Err(error) => {
                 tracing::warn!(
@@ -2805,10 +2877,17 @@ impl<S: SweepSink> Reconciler<S> {
             &targets,
             self.config.probe_timeout,
             self.config.tick / 2,
+            shutdown_token,
         )
         .await;
+        if shutdown_token.is_cancelled() {
+            return;
+        }
 
         for candidate in candidates {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
             let sandbox_id = candidate.sandbox_id;
             let observation = observations
                 .get(&sandbox_id)
@@ -3031,14 +3110,15 @@ pub async fn run<S: SweepSink>(
     interval.tick().await;
     loop {
         tokio::select! {
-            _ = interval.tick() => {
-                let started = Instant::now();
-                let _ = reconciler.tick().await;
-                metrics::loop_latency(Loop::TransientLifecycleSweeper, started);
-            }
+            biased;
             _ = shutdown_token.cancelled() => {
                 tracing::info!("transient_lifecycle_sweeper stopping");
                 return;
+            }
+            _ = interval.tick() => {
+                let started = Instant::now();
+                let _ = reconciler.tick_until(&shutdown_token).await;
+                metrics::loop_latency(Loop::TransientLifecycleSweeper, started);
             }
         }
     }

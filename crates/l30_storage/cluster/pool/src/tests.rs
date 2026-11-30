@@ -91,6 +91,14 @@ fn slot_state_transitions_produce_target_states() {
         PoolSlotState::Ready.claim().unwrap(),
         PoolSlotState::Claimed
     );
+    assert_eq!(
+        PoolSlotState::Warming.fence().unwrap(),
+        PoolSlotState::Claimed
+    );
+    assert_eq!(
+        PoolSlotState::Ready.fence().unwrap(),
+        PoolSlotState::Claimed
+    );
     assert_eq!(PoolSlotState::Claimed.bind().unwrap(), PoolSlotState::Bound);
     assert_eq!(
         PoolSlotState::Claimed.release().unwrap(),
@@ -3377,6 +3385,38 @@ async fn store_reserved_sandbox_delete_lock_deletes_ready_slot() -> TestResult {
     .await?;
     assert_eq!(remaining, 0);
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn store_fence_open_slot_fences_open_states_and_leaves_claimed_untouched() -> TestResult {
+    let f = postgres_fixture().await?;
+    let tmpl = TemplateName::parse("seed")?;
+    let (rel, cfg, hash) = seed_pool_config(&f.pool, 0x56).await?;
+    let (vcpu, mem) = default_shape()?;
+    let w_spec = new_slot(cfg, rel, &tmpl, hash, vcpu, mem, "space-sbx-fence-w");
+    let r_spec = new_slot(cfg, rel, &tmpl, hash, vcpu, mem, "space-sbx-fence-r");
+    let warming = f.store.insert_warming_slot(w_spec).await?;
+    let ready = insert_ready_slot(&f, r_spec, "10.90.0.9").await?;
+
+    let mut tx = f.pool.begin().await?;
+    let claim_id = Uuid::now_v7();
+    let claimed =
+        WarmPoolStore::claim_ready_slot(&mut *tx, rel, vcpu, mem, "space", claim_id, false)
+            .await?
+            .expect("ready slot claimed");
+    assert_eq!(claimed.id, ready.id);
+    assert!(WarmPoolStore::fence_open_slot(&mut *tx, warming.id).await?);
+    assert!(!WarmPoolStore::fence_open_slot(&mut *tx, warming.id).await?);
+    assert!(!WarmPoolStore::fence_open_slot(&mut *tx, ready.id).await?);
+    tx.commit().await?;
+
+    let q = "SELECT claim_id FROM kubernetes_pool_slots WHERE id = $1";
+    let stored: Option<Uuid> = sqlx::query_scalar(q)
+        .bind(ready.id)
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(stored, Some(claim_id));
     Ok(())
 }
 

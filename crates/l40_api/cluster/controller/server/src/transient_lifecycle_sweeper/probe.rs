@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use pplx_space_api::controllers::substrate::{RetireFence, SubstrateError};
 use pplx_space_sandbox_model::SandboxLifecycle;
+use tokio_util::sync::CancellationToken;
 
 use super::SweepSink;
 use super::classify::{ProbeObservation, ProbeVerdict};
@@ -123,6 +124,7 @@ pub(super) async fn probe_targets<S: SweepSink>(
     targets: &[(SandboxId, Option<String>)],
     probe_timeout: Duration,
     budget: Duration,
+    shutdown_token: &CancellationToken,
 ) -> HashMap<SandboxId, ProbeObservation> {
     let mut observations = HashMap::with_capacity(targets.len());
     let mut by_node: HashMap<&str, Vec<SandboxId>> = HashMap::new();
@@ -142,6 +144,12 @@ pub(super) async fn probe_targets<S: SweepSink>(
     let total_nodes = by_node.len();
     let mut budget_exhausted = false;
     for (probed_nodes, (node_name, sandbox_ids)) in by_node.into_iter().enumerate() {
+        if shutdown_token.is_cancelled() {
+            for sandbox_id in sandbox_ids {
+                observations.insert(sandbox_id, ProbeObservation::inconclusive());
+            }
+            continue;
+        }
         if !budget_exhausted && started.elapsed() >= budget {
             budget_exhausted = true;
             tracing::warn!(
@@ -158,10 +166,17 @@ pub(super) async fn probe_targets<S: SweepSink>(
             }
             continue;
         }
-        match sink
-            .probe_node(node_name, &sandbox_ids, probe_timeout)
-            .await
-        {
+        let probe_result = tokio::select! {
+            biased;
+            () = shutdown_token.cancelled() => {
+                for sandbox_id in sandbox_ids {
+                    observations.insert(sandbox_id, ProbeObservation::inconclusive());
+                }
+                continue;
+            }
+            result = sink.probe_node(node_name, &sandbox_ids, probe_timeout) => result,
+        };
+        match probe_result {
             Ok(observed) => {
                 for sandbox_id in sandbox_ids {
                     observations.insert(

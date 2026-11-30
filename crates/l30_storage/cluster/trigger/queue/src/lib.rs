@@ -462,12 +462,28 @@ pub async fn sweep_dead_triggers(
     Ok(result.rows_affected())
 }
 
+pub async fn release_claim(
+    executor: impl Executor<'_>,
+    claim_token: &str,
+    node_ids: &[NodeId],
+) -> Result<(), DbError> {
+    release_trigger_claims(executor, node_ids, claim_token).await
+}
+
 async fn release_refreshed_trigger_claims(
     tx: &mut Tx<'_>,
     node_ids: &[NodeId],
     claim_token: &str,
 ) -> Result<(), DbError> {
-    if node_ids.is_empty() {
+    release_trigger_claims(&mut *tx, node_ids, claim_token).await
+}
+
+async fn release_trigger_claims(
+    executor: impl Executor<'_>,
+    node_ids: &[NodeId],
+    claim_token: &str,
+) -> Result<(), DbError> {
+    if node_ids.is_empty() || claim_token.is_empty() {
         return Ok(());
     }
 
@@ -483,7 +499,7 @@ async fn release_refreshed_trigger_claims(
     ))
     .bind(node_ids)
     .bind(claim_token)
-    .execute(tx.into_sqlx())
+    .execute(executor.into_sqlx())
     .await?;
     Ok(())
 }

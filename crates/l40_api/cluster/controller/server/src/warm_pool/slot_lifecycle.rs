@@ -4,8 +4,11 @@ use std::future::Future;
 
 use futures_util::stream::{self, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
-use kube::{Api, Error as KubeError, api::PostParams};
-use pplx_space_cluster_pool::{NewPoolSlot, PoolConfig, PoolSlot, PoolSlotState};
+use kube::{
+    Api, Error as KubeError,
+    api::{DeleteParams, PostParams},
+};
+use pplx_space_cluster_pool::{NewPoolSlot, PoolConfig, PoolSlot, PoolSlotState, WarmPoolStore};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::{NodeGroupPlacement, PodEnvironment};
 
@@ -14,8 +17,9 @@ use super::probe::{
     ready_slot_matches_pod,
 };
 use super::{
-    ReconcileSummary, Reconciler, TimedIoError, WarmPoolError, cached_warm_pods_by_name,
-    should_delete_unready_warming_pod, warming_slot_timed_out, with_create_permit,
+    FINALIZE_AFTER_K8S_MUTATION_TIMEOUT, ReconcileSummary, Reconciler, TimedIoError, WarmPoolError,
+    cached_warm_pods_by_name, is_not_found_error, should_delete_unready_warming_pod,
+    timed_io_uncancelled, warming_slot_timed_out, with_create_permit_cancellable,
 };
 use crate::metrics::warm_pool::PromoteOutcome;
 use crate::pod::{build_pool_pod, pool_pod_name};
@@ -45,6 +49,9 @@ impl Reconciler {
         let warm_pods_by_name = cached_warm_pods_by_name(&self.pod_cache.store, config);
 
         for slot in warming_slots {
+            if self.shutdown_token.is_cancelled() {
+                return Err(WarmPoolError::Shutdown);
+            }
             let Some(pod) = warm_pods_by_name.get(&slot.pod_name) else {
                 if warming_slot_timed_out(slot.created_at, self.warming_slot_timeout)
                     && self.delete_slot_pod(&slot).await?
@@ -55,7 +62,16 @@ impl Reconciler {
             };
             let pod = pod.as_ref();
 
-            match claimable_slot_metadata(&slot, pod, &self.ready_probe, &content_hash).await {
+            match claimable_slot_metadata(
+                &slot,
+                pod,
+                &self.ready_probe,
+                &content_hash,
+                &self.shutdown_token,
+            )
+            .await
+            {
+                ClaimableSlotMetadata::Cancelled => return Err(WarmPoolError::Shutdown),
                 ClaimableSlotMetadata::Ready(metadata) => {
                     self.timed_postgres(
                         "mark-slot-ready",
@@ -138,6 +154,9 @@ impl Reconciler {
         let warm_pods_by_name = cached_warm_pods_by_name(&self.pod_cache.store, config);
 
         for slot in ready_slots {
+            if self.shutdown_token.is_cancelled() {
+                return Err(WarmPoolError::Shutdown);
+            }
             let Some(pod) = warm_pods_by_name.get(&slot.pod_name) else {
                 if self.delete_slot_pod(&slot).await? {
                     summary.deleted_missing_pods += 1;
@@ -164,45 +183,128 @@ impl Reconciler {
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<PodEnvironment>,
     ) -> Result<PoolSlot, WarmPoolError> {
-        with_create_permit(&self.create_permits, async {
+        with_create_permit_cancellable(&self.create_permits, &self.shutdown_token, async {
+            if self.shutdown_token.is_cancelled() {
+                return Err(WarmPoolError::Shutdown);
+            }
             let reserved_sandbox_id = SandboxId::new();
             let pod_name = pool_pod_name(reserved_sandbox_id);
+            let mut tx = self
+                .timed_postgres("insert-warming-slot-begin", self.pool.begin())
+                .await?;
             let slot = self
                 .timed_postgres(
                     "insert-warming-slot",
-                    self.store.insert_warming_slot(NewPoolSlot {
-                        config_id: config.id,
-                        template_release_id: config.template_release_id,
-                        reserved_sandbox_id,
-                        template_name: &config.template_name,
-                        content_hash: config.content_hash,
-                        vcpu: config.vcpu,
-                        memory: config.memory,
-                        pod_name: &pod_name,
-                        pod_namespace: &self.namespace,
-                    }),
+                    WarmPoolStore::insert_warming_slot_tx(
+                        &mut *tx,
+                        NewPoolSlot {
+                            config_id: config.id,
+                            template_release_id: config.template_release_id,
+                            reserved_sandbox_id,
+                            template_name: &config.template_name,
+                            content_hash: config.content_hash,
+                            vcpu: config.vcpu,
+                            memory: config.memory,
+                            pod_name: &pod_name,
+                            pod_namespace: &self.namespace,
+                        },
+                    ),
                 )
                 .await?;
-
-            let pod = build_pool_pod(&self.pod_config, &slot, node_group_placement, environment);
-            if let Err(err) = self
-                .timed_k8s(
-                    "create-warming-slot-pod",
-                    pods.create(&PostParams::default(), &pod),
-                )
-                .await
-            {
-                if should_cleanup_warming_slot_after_create_error(&err) {
-                    self.timed_postgres(
-                        "create-warming-slot-cleanup-row",
-                        self.store.delete_open_slot(slot.id),
-                    )
-                    .await?;
+            if self.shutdown_token.is_cancelled() {
+                return Err(WarmPoolError::Shutdown);
+            }
+            let commit_res = self
+                .timed_postgres_finalize("insert-warming-slot-commit", tx.commit())
+                .await;
+            match commit_res {
+                Ok(()) if !self.shutdown_token.is_cancelled() => {}
+                Err(err) if !self.shutdown_token.is_cancelled() => return Err(err),
+                _ => {
+                    if let Err(error) = self
+                        .timed_postgres_finalize(
+                            "create-warming-slot-pre-pod-shutdown-cleanup",
+                            self.store.delete_open_slot(slot.id),
+                        )
+                        .await
+                    {
+                        tracing::warn!(slot_id = %slot.id, %error, "warm pool: failed to delete pre-pod warming slot on shutdown");
+                    }
+                    return Err(WarmPoolError::Shutdown);
                 }
-                return Err(err.into());
             }
 
-            Ok(slot)
+            let pod = build_pool_pod(&self.pod_config, &slot, node_group_placement, environment);
+            let post_params = PostParams::default();
+            let create_fut = timed_io_uncancelled(
+                "create-warming-slot-pod",
+                self.io_timeouts.k8s(),
+                pods.create(&post_params, &pod),
+            );
+            tokio::pin!(create_fut);
+            let post_sigterm_grace = self
+                .io_timeouts
+                .k8s()
+                .min(self.post_sigterm_grace(std::time::Duration::from_millis(500)));
+            let create_result = tokio::select! {
+                biased;
+                result = &mut create_fut => result,
+                () = self.shutdown_token.cancelled() => {
+                    match tokio::time::timeout(post_sigterm_grace, &mut create_fut).await {
+                        Ok(result) => result,
+                        Err(_) => Err(TimedIoError::Shutdown),
+                    }
+                }
+            };
+            match create_result {
+                Ok(_) => Ok(slot),
+                Err(TimedIoError::Shutdown) => {
+                    // Fence and commit into unbound `claimed` before `DELETE /pods/<name>`
+                    // so neither promotion nor claims can touch the slot if cleanup fails.
+                    let fence = self.fence_open_slot_tx(slot.id);
+                    match self.timed_postgres_finalize("fence-shutdown-warming-slot", fence).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(WarmPoolError::Shutdown),
+                        Err(error) => {
+                            tracing::warn!(slot_id = %slot.id, %error, "warm pool: failed to fence warming slot before shutdown cleanup");
+                            return Err(WarmPoolError::Shutdown);
+                        }
+                    }
+                    let k8s_budget = self
+                        .io_timeouts
+                        .k8s()
+                        .min(self.post_sigterm_grace(FINALIZE_AFTER_K8S_MUTATION_TIMEOUT));
+                    let reap = self.reap_fenced_tx(slot.id);
+                    if timed_io_uncancelled(
+                        "cleanup-shutdown-warming-pod",
+                        k8s_budget,
+                        pods.delete(&pod_name, &DeleteParams::default()),
+                    )
+                    .await
+                    .map_or_else(|e| is_not_found_error(&e), |_| true)
+                        && let Err(fence_err) = self
+                            .timed_postgres_finalize("delete-shutdown-warming-slot", reap)
+                            .await
+                    {
+                        tracing::warn!(
+                            slot_id = %slot.id,
+                            error = %fence_err,
+                            "warm pool: failed to finalize warming slot after shutdown cleanup"
+                        );
+                    }
+                    Err(WarmPoolError::Shutdown)
+                }
+                Err(err) => {
+                    if should_cleanup_warming_slot_after_create_error(&err) {
+                        self.timed_postgres_finalize(
+                            "create-warming-slot-cleanup-row",
+                            self.store.delete_open_slot(slot.id),
+                        )
+                        .await?;
+                    }
+                    Err(err.into())
+                }
+            }
         })
         .await
     }
@@ -251,8 +353,16 @@ where
         .await
 }
 
+/// Clean up the `warming` row only on structured pre-commit `4xx` API rejections.
 pub(super) fn should_cleanup_warming_slot_after_create_error(
     err: &TimedIoError<KubeError>,
 ) -> bool {
-    !matches!(err, TimedIoError::Timeout(_))
+    matches!(
+        err,
+        TimedIoError::Operation(KubeError::Api(response))
+            if (400..500).contains(&response.code)
+                && !matches!(response.code, 408 | 409)
+                && response.reason != "Failed to parse error data"
+                && !matches!(response.reason.as_str(), "Timeout" | "ServerTimeout")
+    )
 }

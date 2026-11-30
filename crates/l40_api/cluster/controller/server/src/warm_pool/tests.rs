@@ -53,20 +53,21 @@ use tower::Service;
 
 use super::probe::{
     ClaimableSlotMetadata, WARM_SLOT_STARTED_PROBE_TIMEOUT, WarmSlotProbeAttemptError,
-    WarmSlotProbeError, WarmSlotReadyProbe, WarmSlotRuntimeEndpointError, claimable_slot_metadata,
-    is_retryable_warm_slot_probe_error, ready_slot_matches_pod, warm_slot_probe_failure_reason,
-    warm_slot_probe_outcome, warm_slot_probe_retry_delay,
+    WarmSlotProbeError, WarmSlotProbeResult, WarmSlotReadyProbe, WarmSlotRuntimeEndpointError,
+    claimable_slot_metadata, is_retryable_warm_slot_probe_error, ready_slot_matches_pod,
+    warm_slot_probe_failure_reason, warm_slot_probe_outcome, warm_slot_probe_retry_delay,
 };
 use super::sweeps::BackstopLap;
 use super::template_annotations::{
     TemplateWriteTarget, needs_template_write_annotation, template_write_node_list_params,
     template_write_request, template_write_target,
 };
+
 use super::*;
 use crate::metrics::warm_pool::{ProbeOutcome, SlotDeleteReason};
 
-type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
-type TestResult<T = ()> = std::result::Result<T, BoxError>;
+pub(super) type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub(super) type TestResult<T = ()> = std::result::Result<T, BoxError>;
 
 const POD_CONFIG_ENV_VARS: &[&str] = &[
     SANDBOX_POD_IMAGE_ENV,
@@ -138,7 +139,7 @@ impl Drop for TestWorkerApi {
 /// assert warm-slot lifecycle, not placement, and a closed gate issues no
 /// query — so the lazily-connected pool is never dialed. Placement rendering is
 /// covered by the pod-builder snapshots and by `build_pool_pod`'s own tests.
-fn disabled_node_group_placement() -> NodeGroupPlacementResolver {
+pub(super) fn disabled_node_group_placement() -> NodeGroupPlacementResolver {
     NodeGroupPlacementResolver::new(
         sqlx::PgPool::connect_lazy("postgresql://localhost/unused").unwrap(),
         false,
@@ -193,6 +194,8 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     }
 }
 
@@ -210,7 +213,7 @@ fn reconcile_test_reconciler_with_placement(
     }
 }
 
-fn reconcile_test_reconciler(
+pub(super) fn reconcile_test_reconciler(
     kube: Client,
     store: WarmPoolStore,
     postgres: sqlx::PgPool,
@@ -246,10 +249,12 @@ fn reconcile_test_reconciler(
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     }
 }
 
-async fn seeded_pool_config(store: &WarmPoolStore, config_id: Uuid) -> PoolConfig {
+pub(super) async fn seeded_pool_config(store: &WarmPoolStore, config_id: Uuid) -> PoolConfig {
     store
         .reconcilable_configs()
         .await
@@ -328,7 +333,7 @@ fn grpc_ok_response() -> Response<GrpcBody> {
         .unwrap()
 }
 
-async fn seed_pool_config(
+pub(super) async fn seed_pool_config(
     pool: &sqlx::PgPool,
     template_name: &TemplateName,
     template_release_id: Uuid,
@@ -533,7 +538,7 @@ fn mock_kubernetes_client_for_pool_creation() -> Client {
     ClientBuilder::new(service, "space").build()
 }
 
-fn kubernetes_json_response<T: serde::Serialize>(
+pub(super) fn kubernetes_json_response<T: serde::Serialize>(
     status: StatusCode,
     value: &T,
 ) -> Result<Response<KubeBody>, BoxError> {
@@ -594,6 +599,23 @@ async fn pod_create_timeout_keeps_warming_slot_row_for_later_observation() {
     let err = result.expect_err("pod create should time out");
 
     assert!(!super::should_cleanup_warming_slot_after_create_error(&err));
+    for (code, rsn, clean, nf) in [
+        (422, "Invalid", true, false),
+        (409, "AlreadyExists", false, false),
+        (500, "InternalError", false, false),
+        (400, "Failed to parse error data", false, false),
+        (404, "NotFound", true, true),
+        (404, "Failed to parse error data", false, false),
+    ] {
+        let s = kube::core::Status::failure("", rsn).with_code(code).boxed();
+        let e = KubeError::Api(s);
+        assert_eq!(super::is_not_found(&e), nf);
+        let io_err = TimedIoError::Operation(e);
+        assert_eq!(
+            super::should_cleanup_warming_slot_after_create_error(&io_err),
+            clean
+        );
+    }
 }
 
 #[test]
@@ -796,6 +818,7 @@ async fn claimable_slot_metadata_rejects_running_pod_until_sandbox_started() {
         &SandboxPodView::from(pod.clone()),
         &FakeReadyProbe { started: false },
         "sha256:test",
+        &CancellationToken::new(),
     )
     .await;
 
@@ -812,6 +835,7 @@ async fn claimable_slot_metadata_accepts_started_sandbox() {
         &SandboxPodView::from(pod.clone()),
         &FakeReadyProbe { started: true },
         "sha256:test",
+        &CancellationToken::new(),
     )
     .await;
 
@@ -929,6 +953,8 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     };
     let config = store
         .reconcilable_configs()
@@ -1022,6 +1048,8 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     };
     let config = store
         .reconcilable_configs()
@@ -1091,7 +1119,12 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
     assert_eq!(summary.failed_required_operations, 1);
     assert!(!summary.completed_required_operations());
     let counts = store.slot_counts(config_id).await?;
-    assert_eq!(counts.ready, 1);
+    assert_eq!(counts.ready, 0);
+    assert!(
+        store
+            .stale_unbound_claimed_slot_exists(ready_slot.id, Duration::ZERO)
+            .await?
+    );
     assert_eq!(counts.warming, 1);
     let warming_slots = store.warming_slots(config_id).await?;
     assert_eq!(warming_slots[0].template_release_id, template_release_id);
@@ -1390,6 +1423,8 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     }
 }
 
@@ -2141,15 +2176,17 @@ fn reconcile_config_stage_or_continue_marks_failure_and_returns_empty_work() {
         .unwrap();
     let reconciler = reconcile_stage_test_reconciler(&runtime);
 
-    let summary = runtime.block_on(reconciler.reconcile_config_stage_or_continue(
-        &config,
-        super::ConfigStage::ObserveWarmingSlots,
-        async {
-            Err(super::WarmPoolError::io(std::io::Error::other(
-                "transient stage failure",
-            )))
-        },
-    ));
+    let summary = runtime
+        .block_on(reconciler.reconcile_config_stage_or_continue(
+            &config,
+            super::ConfigStage::ObserveWarmingSlots,
+            async {
+                Err(super::WarmPoolError::io(std::io::Error::other(
+                    "transient stage failure",
+                )))
+            },
+        ))
+        .expect("non-shutdown stage error should degrade to failed_required_operations");
 
     assert_eq!(
         summary,
@@ -2220,7 +2257,7 @@ fn target_open_slots_is_zero_for_encryptable_configs() {
     assert_eq!(target_open_slots(&config), 0);
 }
 
-fn pool_pod_config() -> SandboxPodConfigValues {
+pub(super) fn pool_pod_config() -> SandboxPodConfigValues {
     SandboxPodConfigValues {
         sandbox_image: DEFAULT_SANDBOX_POD_IMAGE.to_string(),
         runtime_class_name: DEFAULT_SANDBOX_RUNTIME_CLASS.to_string(),
@@ -2275,7 +2312,7 @@ fn pod_with_labels<'a>(name: &str, labels: impl IntoIterator<Item = (&'a str, &'
     }
 }
 
-fn pool_slot_created_at(created_at: OffsetDateTime) -> PoolSlot {
+pub(super) fn pool_slot_created_at(created_at: OffsetDateTime) -> PoolSlot {
     PoolSlot {
         id: Uuid::from_str("019e5f46-5374-7e42-b1e3-a604b80a4a62").unwrap(),
         config_id: Uuid::from_str("019e5f46-5889-76d1-af26-815258e35f40").unwrap(),
@@ -2369,8 +2406,13 @@ impl WarmSlotReadyProbe for FakeReadyProbe {
         _slot: &PoolSlot,
         _metadata: &crate::pod::ReadyPodMetadata,
         _content_hash: &str,
-    ) -> bool {
-        self.started
+        _shutdown_token: &CancellationToken,
+    ) -> WarmSlotProbeResult {
+        if self.started {
+            WarmSlotProbeResult::Started
+        } else {
+            WarmSlotProbeResult::NotReady
+        }
     }
 }
 
