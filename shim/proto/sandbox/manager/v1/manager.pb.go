@@ -14914,7 +14914,11 @@ type DrainPreviewRow struct {
 	// Node-local pool_template presence only; no control-plane membership inference.
 	PoolMember bool `protobuf:"varint,3,opt,name=pool_member,json=poolMember,proto3" json:"pool_member,omitempty"`
 	// The cleanup that owns the row, as in `SandboxCleanup.state`:
-	// SANDBOX_CLEANUP_STATE_UNSPECIFIED means no cleanup owns it.
+	// SANDBOX_CLEANUP_STATE_UNSPECIFIED means no cleanup owns it; an unknown value
+	// is unsupported evidence. The field has no presence on the wire, so a row
+	// that omits it reads exactly like one no cleanup owns. That is sound only
+	// because every sandbox-manager that sends rows fills it: an older one sends
+	// no receipt at all.
 	Cleanup       SandboxCleanupState `protobuf:"varint,4,opt,name=cleanup,proto3,enum=space.sandbox.manager.v1.SandboxCleanupState" json:"cleanup,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -2415,7 +2415,11 @@ message DrainPreviewRow {
   // Node-local pool_template presence only; no control-plane membership inference.
   bool pool_member = 3;
   // The cleanup that owns the row, as in `SandboxCleanup.state`:
-  // SANDBOX_CLEANUP_STATE_UNSPECIFIED means no cleanup owns it.
+  // SANDBOX_CLEANUP_STATE_UNSPECIFIED means no cleanup owns it; an unknown value
+  // is unsupported evidence. The field has no presence on the wire, so a row
+  // that omits it reads exactly like one no cleanup owns. That is sound only
+  // because every sandbox-manager that sends rows fills it: an older one sends
+  // no receipt at all.
   SandboxCleanupState cleanup = 4;
 }
 message DrainFinding {

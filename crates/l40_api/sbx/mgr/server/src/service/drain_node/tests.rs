@@ -4089,6 +4089,7 @@ async fn a_preview_on_a_sealed_node_is_refused() {
             service.activation_seal.status(),
             OrphanFindings::default(),
             work_of(&service),
+            Ok(None),
         )
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
@@ -4724,6 +4725,7 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
         .preview_drain_node_with_work(
             full_preview_request(),
             std::future::ready(work_of(&service)),
+            std::future::ready(Ok(None)),
         )
         .await
         .unwrap()
@@ -4874,6 +4876,7 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
             .preview_drain_node_with_work(
                 full_preview_request(),
                 std::future::ready(work_of(&service)),
+                std::future::ready(Ok(None)),
             )
             .await;
         match expected {
@@ -4922,6 +4925,7 @@ async fn full_preview_rpc_failure_and_timeout_never_become_empty_receipts() {
             .preview_drain_node_with_work(
                 full_preview_request(),
                 std::future::ready(work_of(&service)),
+                std::future::ready(Ok(None)),
             )
             .await
             .unwrap_err();
@@ -4967,7 +4971,8 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
         service
             .preview_drain_node_with_work(
                 full_preview_request(),
-                std::future::ready(work_of(&service))
+                std::future::ready(work_of(&service)),
+                std::future::ready(Ok(None)),
             )
             .await
             .unwrap_err()
@@ -4988,7 +4993,8 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
                 first,
                 service.activation_seal.status(),
                 OrphanFindings::default(),
-                work_of(&service)
+                work_of(&service),
+                Ok(None),
             )
             .unwrap_err()
             .code(),
@@ -5004,6 +5010,7 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
         .preview_drain_node_with_work(
             full_preview_request(),
             std::future::ready(work_of(&service)),
+            std::future::ready(Ok(None)),
         )
         .await
         .unwrap_err();
@@ -5020,6 +5027,7 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
         .preview_drain_node_with_work(
             full_preview_request(),
             std::future::ready(work_of(&service)),
+            std::future::ready(Ok(None)),
         )
         .await
         .unwrap_err();
@@ -5050,8 +5058,9 @@ async fn full_preview_refuses_failed_enabled_disk_reads() {
         .await;
         assert!(disk.is_err());
         let service = SandboxManagerService::for_test(crate::db::test_conn());
+        let disk = disk.map_err(Arc::new);
         let mut work = work_of(&service);
-        work.disk_headroom = disk.map_err(Arc::new);
+        work.disk_headroom = disk.clone();
         let cheap = service
             .finish_preview(DrainScans::default(), work.clone())
             .unwrap();
@@ -5060,17 +5069,19 @@ async fn full_preview_refuses_failed_enabled_disk_reads() {
             service
                 .read_plan_reads()
                 .unwrap()
-                .with_work(work.clone())
+                .with_work(work)
                 .inputs
                 .disk_headroom,
             Some(0)
         );
+        // The confirm's own reading failed, whatever the first one read.
         let error = service
             .finish_full_preview(
                 service.read_plan_reads().unwrap(),
                 service.activation_seal.status(),
                 OrphanFindings::default(),
-                work,
+                work_of(&service),
+                disk,
             )
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Internal);
@@ -5093,6 +5104,109 @@ async fn full_preview_refuses_failed_enabled_disk_reads() {
             .unwrap(),
         None
     );
+}
+
+/// A full preview plans its receipt with the cache disk as read after the
+/// orphan inventory walk, not as read before it: a started sandbox is
+/// reported waiting for its suspend when the second reading has room for
+/// its snapshot, and for disk room when only the first one had.
+#[tokio::test]
+async fn full_preview_plans_with_the_disk_read_after_the_orphan_walk() {
+    use crate::proto::DrainPendingReason as R;
+    let conn = crate::db::test_conn();
+    let id = started_sandbox(&conn);
+    let inventory = orphan_inventory(
+        pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse {
+            complete: true,
+            orphan_inventory_coverage: Some(valid_orphan_coverage()),
+            ..Default::default()
+        },
+    );
+    let service = service_with_node_manager(conn, &inventory);
+    let snapshot = service.read_plan_reads().unwrap().rows[0].snapshot_bytes;
+    assert!(snapshot > 0);
+    for (first, fresh, reason) in [
+        (snapshot, snapshot, R::DrainWork),
+        (snapshot, snapshot - 1, R::DiskSpace),
+        (snapshot - 1, snapshot, R::DrainWork),
+    ] {
+        let mut work = work_of(&service);
+        work.disk_headroom = Ok(Some(first));
+        let response = service
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work),
+                std::future::ready(Ok(Some(fresh))),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(response.full_evidence.is_some());
+        let report = response.report.unwrap();
+        assert!(report.blocked.is_empty(), "{report:?}");
+        assert_eq!(
+            report
+                .pending
+                .iter()
+                .map(|entry| (entry.sandbox_id.as_str(), entry.reason_code()))
+                .collect::<Vec<_>>(),
+            [(id.as_str(), reason)],
+            "first {first}, fresh {fresh}: {report:?}"
+        );
+    }
+}
+
+/// With disk admission enabled, a full preview whose cache disk read after
+/// the orphan walk fails is refused as one whose first read failed: with
+/// `Internal`, the failure as its source and the node-read evidence mark.
+/// The first failure refuses it before the walk.
+#[tokio::test]
+async fn full_preview_refuses_a_failed_disk_read_after_the_orphan_walk() {
+    use super::rpc::read_disk_headroom;
+    use pplx_space_node_disk_admission::{CacheDiskAdmissionConfig, CacheDiskProbeError};
+    let failed = || async {
+        read_disk_headroom(CacheDiskAdmissionConfig::default(), || {
+            Err(CacheDiskProbeError::Statvfs)
+        })
+        .await
+        .map_err(Arc::new)
+    };
+    for (first_fails, walks) in [(false, 1), (true, 0)] {
+        let inventory = orphan_inventory(
+            pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse {
+                complete: true,
+                orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                ..Default::default()
+            },
+        );
+        let conn = crate::db::test_conn();
+        started_sandbox(&conn);
+        let service = service_with_node_manager(conn, &inventory);
+        let mut work = work_of(&service);
+        work.disk_headroom = if first_fails {
+            failed().await
+        } else {
+            Ok(Some(u64::MAX))
+        };
+        let error = service
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work),
+                failed(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal, "{error:?}");
+        assert_eq!(
+            error
+                .metadata()
+                .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+                .unwrap(),
+            "node_read_failed"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+        assert_eq!(inventory.calls().len(), walks);
+    }
 }
 
 fn valid_orphan_coverage() -> pplx_space_node_mgr_client::proto::OrphanInventoryCoverage {

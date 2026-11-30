@@ -110,9 +110,18 @@
 //! drain would start for it, never held, and answers the report a drain call
 //! would. Cheap requests omit node-manager's orphan inventory. Requests for
 //! full evidence use a lower-priority diagnostic scan, refuse incomplete
-//! evidence and confirm stable planner reads before returning a receipt.
-//! Consumers must treat UNSPECIFIED and unknown lifecycle, cleanup, finding,
-//! and pending-reason enum values as unsupported evidence, never as safe.
+//! evidence, measure the cache disk again after the scan, and confirm stable
+//! planner reads before returning a receipt planned with that second
+//! measurement; the confirm reads the rows after it, so its reads keep the
+//! order above. A failed second measurement, with disk admission enabled,
+//! fails the preview as a failed first one does.
+//! Consumers must treat UNSPECIFIED and unknown lifecycle, finding and
+//! pending-reason enum values as unsupported evidence, never as safe. A row's
+//! cleanup of UNSPECIFIED means no cleanup owns the row; an unknown cleanup
+//! value is unsupported evidence. The cleanup field has no presence on the
+//! wire, so a row that omits it reads exactly like one no cleanup owns. That
+//! is sound only because every sandbox-manager that sends rows fills it: an
+//! older one sends no receipt at all.
 //! `reason_code` is populated in cheap previews and live reports too; it does
 //! not imply the presence of a full-evidence receipt.
 //! A sealed node refuses it with `FailedPrecondition`, naming the

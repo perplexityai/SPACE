@@ -81,7 +81,10 @@ pub(super) struct PlanReads {
 }
 
 impl PlanReads {
-    /// The reads with the drain's `work`, read before them, to plan from.
+    /// The reads with the drain's `work` to plan from. A pass reads the work
+    /// before the rows; a full preview's confirm pairs the first rows with a
+    /// disk reading taken after them, then re-reads the rows and requires
+    /// them unchanged ([`SandboxManagerService::finish_full_preview`]).
     pub(super) fn with_work(mut self, work: DrainWork) -> Self {
         self.inputs.running = work.running;
         // Full previews require a successful read before reaching this fallback.
@@ -91,8 +94,9 @@ impl PlanReads {
 }
 
 /// The drain's own work in flight and the cache disk's headroom, read before
-/// a pass reads the rows ([`SandboxManagerService::read_drain_work`]). It has
-/// no default, so a pass can't plan without it.
+/// a pass reads the rows ([`SandboxManagerService::read_drain_work`]); a full
+/// preview's confirm replaces the headroom with a reading taken after its
+/// orphan walk. It has no default, so a pass can't plan without it.
 #[derive(Clone, Debug)]
 pub(super) struct DrainWork {
     /// The drain's work in flight in this process, with what each action
@@ -197,14 +201,23 @@ impl SandboxManagerService {
         &self,
         request: Request<PreviewDrainNodeRequest>,
     ) -> Result<Response<PreviewDrainNodeResponse>, Status> {
-        self.preview_drain_node_with_work(request, self.read_drain_work())
-            .await
+        self.preview_drain_node_with_work(
+            request,
+            self.read_drain_work(),
+            read_cache_disk_headroom(),
+        )
+        .await
     }
 
+    /// A preview from `work`, read first. A full preview awaits
+    /// `confirm_disk` only after the orphan inventory walk, and plans its
+    /// receipt with that reading of the cache disk, not `work`'s; a cheap
+    /// preview never awaits it.
     pub(super) async fn preview_drain_node_with_work(
         &self,
         request: Request<PreviewDrainNodeRequest>,
         work: impl std::future::Future<Output = DrainWork>,
+        confirm_disk: impl std::future::Future<Output = Result<Option<u64>, Arc<DiskReadError>>>,
     ) -> Result<Response<PreviewDrainNodeResponse>, Status> {
         // It changes nothing, but answers what a drain would find on the
         // whole node, so it takes the drain's authority.
@@ -242,7 +255,11 @@ impl SandboxManagerService {
                     .read_orphan_inventory_mode(InventoryMode::Diagnostic)
                     .await
                     .map_err(|status| EvidenceError::OrphanInventoryIncomplete.mark(status))?;
-                self.finish_full_preview(first, seal, orphans, work)
+                // The walk can take long enough for cache allocations to
+                // change the disk, so the receipt plans with a reading taken
+                // after it.
+                let disk = confirm_disk.instrument(span.clone()).await;
+                self.finish_full_preview(first, seal, orphans, work, disk)
                     .map_err(EvidenceError::node_status)
             } else {
                 let report = span.in_scope(|| self.finish_preview(DrainScans::default(), work))?;
@@ -267,17 +284,27 @@ impl SandboxManagerService {
         Ok(Response::new(response))
     }
 
-    /// Confirm the same local planner evidence under artifact read locks. The
-    /// orphan inventory remains a bounded live walk, never an atomic host snapshot.
+    /// Confirm the same local planner evidence under artifact read locks, and
+    /// plan the receipt with `disk`, the cache disk read again after the
+    /// orphan inventory walk in place of `work`'s reading: a failed reading
+    /// fails the preview. The rows are read again after it, under the locks,
+    /// so the confirmed reads keep the drain's order: work, then disk, then
+    /// rows. The orphan inventory remains a bounded live walk, never an
+    /// atomic host snapshot.
     pub(super) fn finish_full_preview(
         &self,
         first: PlanReads,
         seal: ActivationSealStatus,
         orphans: OrphanFindings,
         work: DrainWork,
+        disk: Result<Option<u64>, Arc<DiskReadError>>,
     ) -> Result<PreviewDrainNodeResponse, Status> {
         use crate::proto::{DrainFindingCode, DrainPreviewEvidence};
         self.refuse_preview_while_sealed()?;
+        let work = DrainWork {
+            disk_headroom: disk,
+            ..work
+        };
         work.require_disk_read()?;
         let guards = first
             .rows
@@ -359,18 +386,14 @@ impl SandboxManagerService {
     /// the rows: work that ends between the reads is never missed. The disk
     /// may count it twice, by the action's reservation and by the snapshot
     /// it left on the disk; the window counts its sandbox once, by the
-    /// action or by the upload it left in the rows. The only builder of a
-    /// [`DrainWork`] outside tests, so no pass plans without it.
+    /// action or by the upload it left in the rows. Outside tests, every
+    /// [`DrainWork`] starts here; a full preview's confirm only replaces its
+    /// headroom with a fresh reading.
     pub(super) async fn read_drain_work(&self) -> DrainWork {
         let running = self.drain_actions.running();
         DrainWork {
             running,
-            disk_headroom: read_disk_headroom(
-                pplx_space_node_disk_admission::CacheDiskAdmissionConfig::from_env(),
-                pplx_space_node_disk_admission::read_cache_disk_measurement,
-            )
-            .await
-            .map_err(Arc::new),
+            disk_headroom: read_cache_disk_headroom().await,
         }
     }
 
@@ -825,6 +848,17 @@ impl DrainWork {
         }
         Ok(())
     }
+}
+
+/// The cache disk's headroom as the node's disk admission measures it
+/// ([`read_disk_headroom`]).
+async fn read_cache_disk_headroom() -> Result<Option<u64>, Arc<DiskReadError>> {
+    read_disk_headroom(
+        pplx_space_node_disk_admission::CacheDiskAdmissionConfig::from_env(),
+        pplx_space_node_disk_admission::read_cache_disk_measurement,
+    )
+    .await
+    .map_err(Arc::new)
 }
 
 /// `None` means explicitly disabled admission; an enabled failed probe is not
