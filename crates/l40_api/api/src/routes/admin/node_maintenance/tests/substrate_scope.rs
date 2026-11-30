@@ -5,7 +5,10 @@
 //! `managed_by` is `'k8s'`. Both keep a `node_direct` row, so only the
 //! `managed_by` predicates decide which one a registry statement acts on.
 
-use pplx_space_node_registration_store::direct::delete_direct_node;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::direct::{admin_node, delete_direct_node};
+use pplx_space_sql_locator::sql;
 
 use super::*;
 
@@ -16,13 +19,17 @@ async fn insert_registered_node(
     endpoint: &str,
     retired_age_secs: Option<i64>,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.70'::INET, 'worker', $2, 'registered')"
-    ))
-    .bind(node_id)
-    .bind(managed_by)
-    .execute(pool)
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.70"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::parse(managed_by)?,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO node_direct (node_id, name, node_api_endpoint, updated_at, deleted_at)
@@ -40,19 +47,25 @@ async fn insert_registered_node(
     Ok(())
 }
 
+/// The node's substrate, Direct name and whether its Direct registration is
+/// deleted. A node with no `node_direct` row is an error.
 async fn registration(
     pool: &sqlx::PgPool,
     node_id: NodeId,
-) -> Result<(String, Option<String>, bool), sqlx::Error> {
-    sqlx::query_as(sql!(
-        "SELECT n.managed_by, nd.name, nd.deleted_at IS NOT NULL
-         FROM nodes n
-         JOIN node_direct nd ON nd.node_id = n.id
-         WHERE n.id = $1"
+) -> TestResult<(String, Option<String>, bool)> {
+    let node = admin_node::<serde_json::Value, serde_json::Value>(pool, node_id)
+        .await?
+        .ok_or("no nodes row")?;
+    // `node_api_endpoint` is NOT NULL in `node_direct`: absent only when the
+    // row is.
+    node.node_api_endpoint
+        .as_ref()
+        .ok_or("no node_direct row")?;
+    Ok((
+        node.managed_by.as_str().to_owned(),
+        node.name,
+        node.deleted_at.is_some(),
     ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await
 }
 
 async fn response_json(
@@ -77,17 +90,7 @@ async fn node_registry_writes_only_direct_nodes() -> TestResult {
         return Ok(());
     };
     let pool = &db.pool;
-    let actor = sqlx::query_as::<_, crate::models::User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(pool)
-    .await?;
+    let actor = managing_org_admin(pool).await?;
     let state = AppState::from_pool(pool.clone()).await?;
     let create = |request: serde_json::Value| {
         let state = state.clone();

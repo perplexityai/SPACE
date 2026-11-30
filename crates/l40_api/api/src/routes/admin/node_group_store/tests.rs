@@ -1,7 +1,10 @@
 use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_node_model::NodeGroupId;
 
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::{NodeGroupName, NodeGroupTemplatePolicy};
+use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
+use pplx_space_template_store::templates::NewTemplate;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -49,13 +52,21 @@ async fn insert_template(
     visibility: &str,
     org_id: Option<OrgId>,
 ) -> TestResult {
-    sqlx::query("INSERT INTO templates (id, name, org_id, visibility) VALUES ($1, $2, $3, $4)")
-        .bind(Uuid::now_v7())
-        .bind(name)
-        .bind(org_id)
-        .bind(visibility)
-        .execute(pool)
-        .await?;
+    // Deny-all egress and `present`, as the column defaults mean them; the stored JSON also lists empty `allow` and `deny`.
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name,
+            description: None,
+            org_id,
+            visibility: TemplateVisibility::parse(visibility)?,
+            network_policy: &NetworkPolicyV1::deny_all(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("a template with that name exists")?;
     Ok(())
 }
 

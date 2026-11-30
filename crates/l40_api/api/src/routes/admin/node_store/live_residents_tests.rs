@@ -9,6 +9,8 @@
 //! drains on that reading terminates a host with running sandboxes on it.
 
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
@@ -51,12 +53,17 @@ enum Heartbeat {
 
 async fn insert_node(pool: &PgPool, heartbeat: Heartbeat) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.12'::INET, 'worker', 'space', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.12"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     let (stale_after, reachable) = match heartbeat {
         Heartbeat::Fresh => ("NOW() + INTERVAL '1 hour'", true),

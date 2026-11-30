@@ -17,6 +17,8 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_sandbox_portability::{
     drain_gate_blockers_for_node, inflight_suspend_upload_from_node_exists,
     snapshot_durable_for_source_release,
@@ -48,12 +50,17 @@ fn pre_change_guard_query() -> String {
 
 async fn insert_node(pool: &PgPool) -> TestResult<Uuid> {
     let node_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.71'::inet, 'worker', 'k8s', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    register_node(
+        pool,
+        NodeId::from_uuid(node_id),
+        &RegistryNodeWrite {
+            address: Some("10.0.0.71"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Kubernetes,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     Ok(node_id)
 }

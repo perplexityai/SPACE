@@ -1,4 +1,9 @@
 use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts_store::users::NewUser;
+use pplx_space_accounts_store::{NewOrganization, UserRole};
+use pplx_space_public_operation_store::operations::{
+    AdminOperationFilter, PublicOperationRow, fetch_admin, list_admin,
+};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
@@ -264,12 +269,11 @@ async fn admin_update_enqueues_under_sandbox_org_for_cross_org_caller() -> TestR
     // the "sandbox not found" the console used to surface.
     let managing_org = seed_org(&db.pool).await?;
     let managing_admin = seed_user(&db.pool, OrgId::from_uuid(managing_org)).await?;
-    let owned_by_operator_org: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1 AND org_id = $2)"
-    ))
-    .bind(sandbox_id)
-    .bind(managing_org)
-    .fetch_one(&db.pool)
+    let owned_by_operator_org = pplx_space_sandbox_store::row_reads::org_owns(
+        &db.pool,
+        SandboxId::from_uuid(sandbox_id),
+        OrgId::from_uuid(managing_org),
+    )
     .await?;
     assert!(!owned_by_operator_org);
 
@@ -294,16 +298,18 @@ async fn admin_update_enqueues_under_sandbox_org_for_cross_org_caller() -> TestR
     .map_err(|err| format!("enqueue failed: {}", err.message))?;
     assert_eq!(response.sandbox_id, public_sandbox_id);
 
-    let (op_org, op_actor, op_kind, op_target): (Uuid, Option<Uuid>, String, Option<String>) =
-        sqlx::query_as(sql!(
-            "SELECT org_id, actor_user_id, kind, target_id
-             FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(response.operation_id.as_uuid())
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(op_org, owner_org);
-    assert_eq!(op_actor, Some(managing_admin));
+    let operation = fetch_admin(&db.pool, response.operation_id)
+        .await?
+        .ok_or("no public_operations row")?
+        .operation;
+    let (op_org, op_actor, op_kind, op_target) = (
+        operation.org_id,
+        operation.actor_user_id,
+        operation.kind,
+        operation.target_id,
+    );
+    assert_eq!(op_org, OrgId::from_uuid(owner_org));
+    assert_eq!(op_actor, Some(UserId::from_uuid(managing_admin)));
     assert_eq!(op_kind, OperationKind::UpdateSandbox.as_str());
     assert_eq!(
         op_target.as_deref(),
@@ -312,32 +318,75 @@ async fn admin_update_enqueues_under_sandbox_org_for_cross_org_caller() -> TestR
     Ok(())
 }
 
-async fn seed_org(pool: &sqlx::PgPool) -> Result<Uuid, sqlx::Error> {
+/// An organization without BYOK, the column's default.
+async fn seed_org(pool: &sqlx::PgPool) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug, byok_enabled)
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(id)
-    .bind(format!("Org {id}"))
-    .bind(format!("org-{}", id.simple()))
-    .execute(pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        NewOrganization {
+            id: OrgId::from_uuid(id),
+            name: format!("Org {id}"),
+            slug: format!("org-{}", id.simple()),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
     Ok(id)
 }
 
-async fn seed_user(pool: &sqlx::PgPool, org_id: OrgId) -> Result<Uuid, sqlx::Error> {
+async fn seed_user(pool: &sqlx::PgPool, org_id: OrgId) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'hash', 'Test User', $3, 'member')"
-    ))
-    .bind(id)
-    .bind(format!("{id}@example.test"))
-    .bind(org_id)
-    .execute(pool)
+    pplx_space_accounts_store::users::create_user(
+        pool,
+        NewUser {
+            id: UserId::from_uuid(id),
+            email: format!("{id}@example.test"),
+            password_hash: "hash".to_owned(),
+            display_name: "Test User".to_owned(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
     .await?;
     Ok(id)
+}
+
+/// The managing organization's administrator with the lowest id.
+async fn managing_org_admin(pool: &sqlx::PgPool) -> TestResult<crate::models::User> {
+    let org_id = pplx_space_accounts_store::clusters::cluster_managing_org_id(pool).await?;
+    pplx_space_accounts_store::users::list_organization_users(pool, org_id)
+        .await?
+        .into_iter()
+        .filter(|user| user.role == UserRole::OrganizationAdmin)
+        .min_by_key(|user| user.id.as_uuid())
+        .ok_or_else(|| "the managing organization has no administrator".into())
+}
+
+/// The operations `list_admin` returns for `org_id`, `kind` and `target_id` (`None` matches any), with no limit.
+async fn admin_operations(
+    pool: &sqlx::PgPool,
+    org_id: Option<OrgId>,
+    kind: Option<OperationKind>,
+    target_id: Option<String>,
+) -> TestResult<Vec<PublicOperationRow>> {
+    Ok(list_admin(
+        pool,
+        AdminOperationFilter {
+            org_id,
+            state: None,
+            kind,
+            target_type: None,
+            target_ids: target_id.map(|target_id| vec![target_id]),
+            limit: i64::MAX,
+        },
+    )
+    .await?
+    .into_iter()
+    .map(|row| row.operation)
+    .collect())
 }
 
 async fn seed_sandbox(
@@ -574,17 +623,7 @@ async fn admin_pinned_create_follows_the_running_substrate() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let actor = sqlx::query_as::<_, crate::models::User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let direct = AppState::from_pool(db.pool.clone()).await?;
     assert_eq!(direct.sandbox_controller.managed_by(), "space");
 
@@ -715,17 +754,7 @@ async fn admin_create_through_handler(
     org_id: OrgId,
     owner: UserId,
 ) -> TestResult<(crate::models::User, SandboxOperationResponse)> {
-    let admin = sqlx::query_as::<_, crate::models::User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(pool)
-    .await?;
+    let admin = managing_org_admin(pool).await?;
     let mut headers = HeaderMap::new();
     headers.insert(IDEMPOTENCY_KEY_HEADER, Uuid::now_v7().to_string().parse()?);
     let response = create_sandbox(
@@ -1402,13 +1431,9 @@ mod cross_org_routes {
                 .contains("rollback is not enabled"),
             "{error}"
         );
-        let operations: i64 = sqlx::query_scalar(sql!(
-            "SELECT count(*) FROM public_operations WHERE target_id = $1"
-        ))
-        .bind(sandbox.to_string())
-        .fetch_one(&harness.db.pool)
-        .await?;
-        assert_eq!(operations, 0);
+        let operations =
+            admin_operations(&harness.db.pool, None, None, Some(sandbox.to_string())).await?;
+        assert_eq!(operations.len(), 0);
         let events = harness.audit_events(&path).await;
         assert_eq!(events.len(), 1, "{events:?}");
         assert_names_sandbox(&events[0], &harness, sandbox);
@@ -1623,13 +1648,16 @@ mod cross_org_routes {
                 "every form's page names the seeded snapshot"
             ),
             MirrorRoute::ForceRollback => {
-                let targets: Vec<Option<String>> = sqlx::query_scalar(sql!(
-                    "SELECT target_id FROM public_operations WHERE org_id = $1 AND kind = $2"
-                ))
-                .bind(harness.tenant_org.as_uuid())
-                .bind(OperationKind::RollbackSandbox.as_str())
-                .fetch_all(&harness.db.pool)
-                .await?;
+                let targets: Vec<Option<String>> = admin_operations(
+                    &harness.db.pool,
+                    Some(harness.tenant_org),
+                    Some(OperationKind::RollbackSandbox),
+                    None,
+                )
+                .await?
+                .into_iter()
+                .map(|operation| operation.target_id)
+                .collect();
                 assert_eq!(targets, vec![Some(sandbox.to_string())]);
             }
             MirrorRoute::TerminalSessions | MirrorRoute::Commands => {}
@@ -1693,14 +1721,18 @@ mod cross_org_routes {
             error.to_string().contains("resources.memory_mib"),
             "{error}"
         );
-        let enqueued: i64 = sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM public_operations WHERE org_id = $1 AND kind = $2"
-        ))
-        .bind(harness.tenant_org.as_uuid())
-        .bind(OperationKind::CreateSandbox.as_str())
-        .fetch_one(&harness.db.pool)
+        let enqueued = admin_operations(
+            &harness.db.pool,
+            Some(harness.tenant_org),
+            Some(OperationKind::CreateSandbox),
+            None,
+        )
         .await?;
-        assert_eq!(enqueued, 0, "rejected create must not enqueue an operation");
+        assert_eq!(
+            enqueued.len(),
+            0,
+            "rejected create must not enqueue an operation"
+        );
 
         let (status, accepted) = harness
             .as_operator(

@@ -11,7 +11,12 @@ use pplx_space_test_env::TestResult;
 use tower::ServiceExt;
 
 use pplx_space_accounts::NodeId;
-use pplx_space_node_model::{NodeAddress, NodeDrainMode, NodeManagedBy, NodeRole};
+use pplx_space_node_model::{NodeAddress, NodeDrainMode, NodeManagedBy, NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
 use pplx_space_sandbox_store::node_holds;
 
 use super::holds::{NODE_HOLDS_LIMIT, holds_response};
@@ -1657,13 +1662,9 @@ async fn fleet_http_inventory_preserves_legacy_counts_and_explicit_opt_out() -> 
         return Ok(());
     };
     let nodes = [Uuid::now_v7(), Uuid::now_v7()];
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role)
-         SELECT id, '127.0.0.1'::INET, 'worker' FROM UNNEST($1::UUID[]) id"
-    ))
-    .bind(nodes.as_slice())
-    .execute(&db.pool)
-    .await?;
+    for node in nodes {
+        register_worker(&db.pool, NodeId::from_uuid(node), "127.0.0.1").await?;
+    }
     sqlx::query(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
                                active_node_id, target_node_id, network_policy_generation)
@@ -1747,13 +1748,8 @@ async fn inventory_reads_skip_locked_sandbox_accounting_but_diagnostics_do_not()
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.1', 'worker'),
-         (space_uuid_v7(), '127.0.0.2', 'worker')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    register_worker(&db.pool, node_id, "127.0.0.1").await?;
+    register_worker(&db.pool, NodeId::new(), "127.0.0.2").await?;
     let mut lock = db.pool.begin().await?;
     sqlx::query(sql!("LOCK TABLE sandboxes IN ACCESS EXCLUSIVE MODE"))
         .execute(&mut *lock)
@@ -1893,8 +1889,8 @@ async fn node_sandbox_pages_are_scoped_deduplicated_and_complete() -> TestResult
     );
     let node_id = NodeId::new();
     let other_node = Uuid::now_v7();
-    sqlx::query(sql!("INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.1', 'worker'), ($2, '127.0.0.2', 'worker')"))
-        .bind(node_id).bind(other_node).execute(&db.pool).await?;
+    register_worker(&db.pool, node_id, "127.0.0.1").await?;
+    register_worker(&db.pool, NodeId::from_uuid(other_node), "127.0.0.2").await?;
     sqlx::query(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
             active_node_id, target_node_id, network_policy_generation)
@@ -2016,8 +2012,8 @@ async fn node_sandbox_history_filters_orders_and_pages_by_change() -> TestResult
     );
     let node_id = NodeId::new();
     let other_node = NodeId::new();
-    sqlx::query(sql!("INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.3', 'worker'), ($2, '127.0.0.4', 'worker')"))
-        .bind(node_id).bind(other_node).execute(&db.pool).await?;
+    register_worker(&db.pool, node_id, "127.0.0.3").await?;
+    register_worker(&db.pool, other_node, "127.0.0.4").await?;
     let drain_started = "2026-01-01T00:00:00.123456Z";
     // 120 failures in one microsecond, so a page boundary falls inside a tie.
     insert_history_rows(&db.pool, node_id, "failed", true, drain_started, 70).await?;
@@ -2159,12 +2155,7 @@ async fn node_sandbox_history_filters_orders_and_pages_by_change() -> TestResult
     // unification decides per build, so the bytes are compared with that
     // serialization rather than a literal.
     let small = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.5', 'worker')"
-    ))
-    .bind(small)
-    .execute(&db.pool)
-    .await?;
+    register_worker(&db.pool, small, "127.0.0.5").await?;
     insert_history_rows(&db.pool, small, "failed", true, drain_started, 1).await?;
     let id: Uuid = sqlx::query_scalar(sql!("SELECT id FROM sandboxes WHERE active_node_id = $1"))
         .bind(small)
@@ -2203,12 +2194,7 @@ async fn node_placements_list_only_the_exact_stored_form_as_recognized() -> Test
         return Ok(());
     };
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.6', 'worker')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    register_worker(&db.pool, node_id, "127.0.0.6").await?;
     insert_history_rows(
         &db.pool,
         node_id,
@@ -2297,12 +2283,7 @@ async fn node_placements_list_an_unrecognized_lifecycle_as_stored() -> TestResul
         return Ok(());
     };
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.7', 'worker')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    register_worker(&db.pool, node_id, "127.0.0.7").await?;
     insert_history_rows(&db.pool, node_id, "failed", true, "2026-01-01T00:00:00Z", 2).await?;
     insert_history_rows(
         &db.pool,
@@ -2342,6 +2323,48 @@ async fn node_placements_list_an_unrecognized_lifecycle_as_stored() -> TestResul
     assert_eq!(by_change, expected);
     assert_eq!(by_id[2].as_str(), "not-a-lifecycle");
     Ok(())
+}
+
+/// Register a Direct worker at `address`, with no heartbeat yet.
+async fn register_worker(pool: &sqlx::PgPool, node_id: NodeId, address: &str) -> TestResult {
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some(address),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: None,
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// A node-state publication that leaves the node reachable, fresh for an
+/// hour and just past an inventory census, and reports nothing else.
+pub(super) fn fresh_publication(node_id: NodeId) -> NodeStatusPublication<'static> {
+    NodeStatusPublication {
+        node_id,
+        reported_window_secs: Some(3600.0),
+        scheduling_status: None,
+        scheduling_reason: None,
+        network_slots_ready: None,
+        network_pool_min_ready: None,
+        network_slots_degraded: None,
+        network_slots_quarantined: None,
+        network_slots_total: None,
+        network_slots_leased: None,
+        network_pool_max_slots: None,
+        node_ctl: None,
+        stamps_sandbox_inventory_pruned_at: true,
+        local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+        execution_inventory_status: None,
+        execution_policy: None,
+        default_window_secs: 3600.0,
+        environment_refs: EnvironmentRefsWrite::Preserve,
+    }
 }
 
 /// `AppState::from_pool` picks its substrate from the process environment, so
@@ -2387,15 +2410,16 @@ async fn insert_drain_test_node(
 }
 
 async fn drain_columns(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult<DrainColumns> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT drain_phase, drain_mode, drain_started_at, drain_last_error,
-                terminate_decrement_capacity
-           FROM nodes
-          WHERE id = $1"
+    let node = admin_node::<serde_json::Value, serde_json::Value>(pool, node_id)
+        .await?
+        .ok_or("no nodes row")?;
+    Ok((
+        node.drain_phase,
+        node.drain_mode,
+        node.drain_started_at,
+        node.drain_last_error,
+        node.terminate_decrement_capacity,
     ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 async fn post_node_action(
@@ -2806,6 +2830,11 @@ fn the_terminate_conflict_body_keeps_the_key_the_rollout_tool_reads() {
 #[tokio::test(flavor = "current_thread")]
 async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
     use crate::controllers::substrate::{Substrate, kubernetes::tests as k8s};
+    use pplx_space_node_execution_inventory_store::{
+        RuntimeGuest, RuntimeInstallation, insert_runtime_guests, insert_runtime_installations,
+    };
+    use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeGroupTemplatePolicy};
+    use pplx_space_node_registration_store::node_group::mirror_worker_node_groups;
 
     if !enter_direct_test_process() {
         return Ok(());
@@ -2814,11 +2843,16 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
         return Ok(());
     };
     let group_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO node_groups (id, name) VALUES ($1, 'synthetic-group')"
-    ))
-    .bind(group_id)
-    .execute(&db.pool)
+    pplx_space_node_group_store::insert_node_group(
+        &db.pool,
+        pplx_space_node_group_store::NewNodeGroup {
+            id: NodeGroupId::from_uuid(group_id),
+            name: &NodeGroupName::parse("synthetic-group")?,
+            org_id: None,
+            template_policy: NodeGroupTemplatePolicy::Default,
+            is_default: false,
+        },
+    )
     .await?;
     let busy = insert_drain_test_node(&db.pool, NodeManagedBy::Kubernetes, None).await?;
     let idle = insert_drain_test_node(&db.pool, NodeManagedBy::Kubernetes, None).await?;
@@ -2830,25 +2864,38 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
     .bind(idle)
     .execute(&db.pool)
     .await?;
-    sqlx::query(sql!("UPDATE nodes SET node_group_id = $2 WHERE id = $1"))
-        .bind(busy)
-        .bind(group_id)
-        .execute(&db.pool)
-        .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_runtime_installations (node_id, runtime, runtime_version)
-         VALUES ($1, 'fc', '1.15.1'), ($1, 'fc', '1.16.0')"
-    ))
-    .bind(busy)
-    .execute(&db.pool)
+    let mirrored = mirror_worker_node_groups(
+        &db.pool,
+        &["synthetic-busy".to_owned()],
+        &[Some(NodeGroupId::from_uuid(group_id))],
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_runtime_guests (node_id, runtime, runtime_version, guest_os, guest_arch)
-         VALUES ($1, 'fc', '1.15.1', 'linux', 'aarch64'), ($1, 'fc', '1.15.1', 'linux', 'x86_64')"
-    ))
-    .bind(busy)
-    .execute(&db.pool)
-    .await?;
+    (mirrored == 1)
+        .then_some(())
+        .ok_or("the busy worker's group was not mirrored")?;
+    let installations = [
+        RuntimeInstallation {
+            runtime: "fc".to_owned(),
+            runtime_version: "1.15.1".to_owned(),
+            guests: ["aarch64", "x86_64"]
+                .map(|guest_arch| RuntimeGuest {
+                    guest_os: "linux".to_owned(),
+                    guest_arch: guest_arch.to_owned(),
+                })
+                .to_vec(),
+            state_formats: Vec::new(),
+        },
+        RuntimeInstallation {
+            runtime: "fc".to_owned(),
+            runtime_version: "1.16.0".to_owned(),
+            guests: Vec::new(),
+            state_formats: Vec::new(),
+        },
+    ];
+    let mut tx = db.pool.begin().await?;
+    insert_runtime_installations(&mut *tx, busy, &installations).await?;
+    insert_runtime_guests(&mut *tx, busy, &installations).await?;
+    tx.commit().await?;
     pplx_space_cluster_trigger_queue::enqueue_triggers(
         &db.pool,
         [busy],
@@ -3076,21 +3123,8 @@ async fn node_holds_reports_each_row_with_its_gates_and_refuses_as_its_siblings(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.6', 'worker')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, services,
-             sandbox_inventory_pruned_at, updated_at
-         ) VALUES ($1, NOW(), NOW() + INTERVAL '1 hour', TRUE, '[]'::JSONB, NOW(), NOW())"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    register_worker(&db.pool, node_id, "127.0.0.6").await?;
+    upsert_from_publish(&db.pool, &fresh_publication(node_id)).await?;
     let sandbox: Uuid = sqlx::query_scalar(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
             active_node_id, placement_changed_at, lifecycle_changed_at, network_policy_generation)
