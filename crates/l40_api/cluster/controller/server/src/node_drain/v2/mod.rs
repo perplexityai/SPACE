@@ -151,11 +151,13 @@
 //!    a state other than `shutting-down` or `terminated` and no dispatch has
 //!    been recorded, reads Auto Scaling's lifecycle for exactly that instance.
 //!    `InService` or `Standby` permits termination; a terminating or terminated
-//!    lifecycle confirms it without another send. If another actor started the
-//!    termination, the drain records it as dispatched without applying the
-//!    drain's decrement intent, as when it previously observed termination.
-//!    Either records `dispatched_at`
-//!    through the dispatch CAS. Missing, unknown or failed lifecycle evidence
+//!    lifecycle confirms it without another send. Either records
+//!    `dispatched_at` through the dispatch CAS. A confirmation sends nothing,
+//!    so it adds no decrement, and the loop can't tell whose termination it
+//!    confirms: an earlier request of this drain (accepted, its answer lost)
+//!    carried the drain's `decrement_capacity`; Auto Scaling's own
+//!    termination or another caller's did not, and the group keeps its
+//!    desired capacity. Missing, unknown or failed lifecycle evidence
 //!    waits out the backoff. It never dispatches after that record, and an
 //!    instance EC2 doesn't list is never dispatched. Once the instance reads
 //!    terminated and a direct GET of the Kubernetes Node answers 404, the
@@ -907,9 +909,10 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         node_id: NodeId,
         generation: u64,
     ) -> impl std::future::Future<Output = Result<Fence, String>> + Send;
-    /// Record that Auto Scaling accepted the termination of the fenced
-    /// `instance_id`; false when the row no longer carries that fence
-    /// without a dispatch.
+    /// Record the dispatch for the fenced `instance_id`: Auto Scaling
+    /// accepted its termination, or already reports it terminating or
+    /// terminated; false when the row no longer carries that fence without
+    /// a dispatch.
     fn record_dispatched(
         &self,
         node_id: NodeId,

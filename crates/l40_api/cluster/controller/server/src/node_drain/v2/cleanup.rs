@@ -99,7 +99,8 @@ pub enum TerminatedDelete {
 }
 
 impl V2Node {
-    /// Auto Scaling accepted the fenced instance's termination.
+    /// A dispatch is recorded: Auto Scaling accepted the fenced instance's
+    /// termination, or already reported it terminating or terminated.
     pub(super) const fn dispatched(&self) -> bool {
         self.dispatched_at.is_some()
     }
@@ -207,9 +208,11 @@ pub(super) async fn return_drained<S: DrainV2Sink>(
 /// A fenced node, with EC2's answer for its fenced instance. The first
 /// `terminated` answer is recorded; after it, an instance EC2 no longer
 /// lists reads as terminated, since EC2 stops listing a terminated instance
-/// after a while. Dispatch the termination while none is confirmed and EC2
-/// lists the instance in a state other than `shutting-down` or
-/// `terminated`; an instance it doesn't list, or no answer, dispatches
+/// after a while. While none is confirmed and EC2 lists the instance in a
+/// state other than `shutting-down` or `terminated`, read its Auto Scaling
+/// lifecycle: send the termination on `InService` or `Standby`, record the
+/// dispatch without sending on a terminating or terminated one, and wait on
+/// anything else; an instance EC2 doesn't list, or no answer, dispatches
 /// nothing. Once the instance reads terminated, delete the row if the
 /// termination was confirmed and the Node is gone, or let the node go if it
 /// wasn't, the node's heartbeat is stale and the machine EC2 answered about
