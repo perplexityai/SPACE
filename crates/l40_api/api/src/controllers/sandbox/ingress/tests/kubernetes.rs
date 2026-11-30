@@ -6,6 +6,7 @@ use crate::test_support::kubernetes::{
     LiveExecution, RouteIdentity, insert_kubernetes_worker_node, insert_live_execution, kubernetes,
     substrate_over_pods,
 };
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
 
 /// Same outcome as on direct. The paused execution is an active
 /// `sandbox_k8s_executions` row whose `route_activation_id` is the attempt
@@ -91,12 +92,9 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         let observed = backend.observe(id).await?;
         if pause_after_observation {
             assert_eq!(observed.lifecycle, SandboxLifecycle::Started);
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle = 'paused' WHERE id = $1"
-            ))
-            .bind(id.as_uuid())
-            .execute(&db.pool)
-            .await?;
+            if !stamp_action_lifecycle(&db.pool, id, ActionStamp::Pause).await? {
+                return Err("the started row takes the pause stamp".into());
+            }
         }
         let outcome = backend.access(id).await;
         if wake_enabled && worker_allows_access {
@@ -168,17 +166,19 @@ async fn stored_ingress_access_joins_a_restore_whose_lease_lapsed()
     let owner_pool = db.pool.clone();
     let owner = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-        ))
-        .bind(id.as_uuid())
-        .execute(&owner_pool)
+        stamp_action_lifecycle(
+            &owner_pool,
+            id,
+            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+        )
         .await
     });
 
     let outcome = backend.access(id).await;
     let lifecycle_at_return = fetch_sandbox(&db.pool, id).await?.unwrap().lifecycle;
-    owner.await??;
+    if !owner.await?? {
+        return Err("the restoring row takes the start stamp".into());
+    }
 
     assert_eq!(outcome?, AccessOutcome::Ready);
     assert_eq!(

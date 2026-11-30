@@ -1,11 +1,19 @@
 use std::collections::BTreeMap;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_accounts_store::{NewOrganization, NewUser, UserRole, organizations, users};
 use pplx_space_db_test_fixtures::{
     TestDbResult, insert_pool_slot_receipt, insert_ready_worker_node, pg_test_db,
 };
-use pplx_space_node_model::SubstrateKind;
+use pplx_space_direct_store::route_identities;
+use pplx_space_net_common::NetworkPolicyV1;
+use pplx_space_node_model::{NodeManagedBy, SubstrateKind};
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxRouteIdentity,
+};
 use pplx_space_sql_locator::sql;
+use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
+use pplx_space_template_store::templates::{self, NewTemplate};
 use time::Duration;
 
 use super::*;
@@ -21,28 +29,35 @@ pub(crate) struct Owner {
 
 pub(crate) async fn seed_org(pool: &PgPool) -> TestDbResult<OrgId> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug, byok_enabled)
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(id)
-    .bind(format!("Org {id}"))
-    .bind(format!("org-{}", id.simple()))
-    .execute(pool)
+    let org = organizations::create_organization(
+        pool,
+        NewOrganization {
+            id: OrgId::from_uuid(id),
+            name: format!("Org {id}"),
+            slug: format!("org-{}", id.simple()),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
-    Ok(OrgId::from_uuid(id))
+    Ok(org.id)
 }
 
 pub(crate) async fn seed_user(pool: &PgPool, org_id: OrgId) -> TestDbResult<Owner> {
     let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'synthetic-password-hash', 'Sandbox list tests', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("{user_id}@example.invalid"))
-    .bind(org_id)
-    .execute(pool)
+    users::create_user(
+        pool,
+        NewUser {
+            id: user_id,
+            email: format!("{user_id}@example.invalid"),
+            password_hash: "synthetic-password-hash".to_owned(),
+            display_name: "Sandbox list tests".to_owned(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
     .await?;
     Ok(Owner { org_id, user_id })
 }
@@ -161,20 +176,21 @@ async fn unpaged_ids(pool: &PgPool, filter: &AdminSandboxFilter) -> TestDbResult
 
 /// A current Direct route for `sandbox_id`, on `node_id`.
 async fn seed_route(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestDbResult<()> {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id, route_generation, current_node_id, substrate_kind,
-             execution_generation, activation_attempt_id
-         )
-         VALUES ($1, 1, $2, $3, 1, $4)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(SubstrateKind::Space)
-    .bind(Uuid::now_v7())
-    .execute(pool)
-    .await?;
-    Ok(())
+    let identity = SandboxRouteIdentity::try_new(
+        sandbox_id,
+        RouteGeneration::INITIAL,
+        node_id,
+        NodeManagedBy::Space,
+        ExecutionGeneration::new(1).expect("first execution generation"),
+        SandboxActivationAttemptId::new(),
+        None,
+    )?;
+    let mut conn = pool.acquire().await?;
+    if route_identities::accept_receipt(&mut *conn, &identity).await? {
+        Ok(())
+    } else {
+        Err("a sandbox with no stored route accepts its first".into())
+    }
 }
 
 fn base_time() -> OffsetDateTime {
@@ -1137,19 +1153,32 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
     let other = seed_owner(&db.pool).await?;
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name) VALUES ($1, 'inventoried')"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
+    templates::insert_if_absent(
+        &db.pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name: "inventoried",
+            description: None,
+            org_id: None,
+            visibility: TemplateVisibility::Generic,
+            network_policy: &NetworkPolicyV1::default(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("the template name is free")?;
+    let published = pplx_space_node_template_inventory_store::upsert_published_templates(
+        &db.pool,
+        node_id,
+        &serde_json::json!([{
+            "template_name": "inventoried",
+            "content_hash": "sha256:inventoried",
+        }]),
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_template_inventory (node_id, template_name, content_hash)
-         VALUES ($1, 'inventoried', 'sha256:inventoried')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    if published.len() != 1 {
+        return Err("the inventory takes the template's build".into());
+    }
     let started = |spaced_version| SeedObservation {
         status: Some("started"),
         spaced_version,

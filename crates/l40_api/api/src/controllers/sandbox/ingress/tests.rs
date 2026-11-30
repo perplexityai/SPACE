@@ -272,10 +272,16 @@ async fn lifecycle_change_during_probe_enters_the_cancellation_independent_owner
 #[tokio::test(flavor = "current_thread")]
 async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
 -> pplx_space_test_env::TestResult {
+    use pplx_space_accounts::NodeId;
     use pplx_space_auto_lifecycle::AutoLifecycleWakeSource;
     use pplx_space_db_test_fixtures::try_pg_test_db;
+    use pplx_space_direct_store::nodes::NodeDirectWrite;
     use pplx_space_node_api_sim::{SandboxRecord, SimWorkerHarness};
-    use pplx_space_node_model::NodeManagedBy;
+    use pplx_space_node_model::{NodeManagedBy, NodeRole};
+    use pplx_space_node_registration_store::direct::registry::RegistryNodeWrite;
+    use pplx_space_sandbox_model::{
+        ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxRouteIdentity,
+    };
     use prost::Message;
     use uuid::Uuid;
     if !crate::test_support::enter_sim_worker_process() {
@@ -289,14 +295,27 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         .with_internal_api()
         .start()
         .await?;
-    sqlx::query(sql!("INSERT INTO nodes (id, address, role, managed_by, state) VALUES ($1, '127.0.0.1', 'worker', 'space', 'ready')"))
-        .bind(node).execute(&db.pool).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node)
-    .bind(worker.endpoint())
-    .execute(&db.pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        NodeId::from_uuid(node),
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: NodeManagedBy::Space,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    pplx_space_direct_store::nodes::register(
+        &db.pool,
+        NodeId::from_uuid(node),
+        &NodeDirectWrite {
+            name: None,
+            node_api_endpoint: worker.endpoint(),
+            metadata: &serde_json::json!({}),
+        },
+    )
     .await?;
     let backend = StoredAccess {
         pool: db.pool.clone(),
@@ -327,8 +346,23 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         sqlx::query(sql!("INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id, template_id, content_hash, auto_lifecycle_json, network_policy_generation)
             VALUES ($1, '00000000-0000-0000-0000-000000000010', '00000000-0000-0000-0000-000000000001', 'space', $2, 'on_node', $3, 'seed', 'hash-seed', $4, 1)"))
             .bind(id.as_uuid()).bind(lifecycle).bind(node).bind(sqlx::types::Json(&policy)).execute(&db.pool).await?;
-        sqlx::query(sql!("INSERT INTO sandbox_direct_route_identities (sandbox_id, route_generation, current_node_id, substrate_kind, execution_generation, activation_attempt_id) VALUES ($1, 1, $2, 'space', 1, $3)"))
-            .bind(id.as_uuid()).bind(node).bind(attempt).execute(&db.pool).await?;
+        let route = SandboxRouteIdentity::try_new(
+            id,
+            RouteGeneration::new(1)?,
+            NodeId::from_uuid(node),
+            NodeManagedBy::Space,
+            ExecutionGeneration::new(1)?,
+            SandboxActivationAttemptId::from_uuid(attempt),
+            None,
+        )?;
+        if !pplx_space_direct_store::route_identities::accept_receipt(
+            &mut *db.pool.acquire().await?,
+            &route,
+        )
+        .await?
+        {
+            return Err("a sandbox with no stored route accepts its first".into());
+        }
         let mut record = SandboxRecord::new_creating(
             id.to_string(),
             "seed".into(),
@@ -358,12 +392,15 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         let observed = backend.observe(id).await?;
         if pause_after_observation {
             assert_eq!(observed.lifecycle, SandboxLifecycle::Started);
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle = 'paused' WHERE id = $1"
-            ))
-            .bind(id.as_uuid())
-            .execute(&db.pool)
-            .await?;
+            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+                &db.pool,
+                id,
+                pplx_space_sandbox_store::action_stamp::ActionStamp::Pause,
+            )
+            .await?
+            {
+                return Err("the started row takes the pause stamp".into());
+            }
         }
         let outcome = backend.access(id).await;
         if wake_enabled && worker_allows_access {

@@ -4,36 +4,102 @@ use pplx_space_sandbox_model::SandboxId;
 use super::*;
 use axum::{http::StatusCode, response::IntoResponse};
 use pplx_space_db_test_fixtures::pg_test_db;
-use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase};
+use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::drain_v2::finish_v2_cancel;
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 
 use pplx_space_test_env::TestResult;
 
-/// Insert (or re-phase) a node draining in **forced** mode, which is the mode
-/// every gate assertion in this file is about: the 409s exist to stop users
-/// racing the evacuation pipeline, and only a forced drain has one. The gentle
-/// and NULL cases state their mode through [`insert_node_with_mode`].
-async fn insert_node(pool: &PgPool, node_id: NodeId, drain_phase: Option<&str>) -> TestResult {
+/// Insert a node draining in **forced** mode, which is the mode every gate
+/// assertion in this file is about: the 409s exist to stop users racing the
+/// evacuation pipeline, and only a forced drain has one. The gentle and NULL
+/// cases state their mode through [`insert_node_with_mode`], and
+/// [`set_drain`] re-phases a node already inserted.
+async fn insert_node(
+    pool: &PgPool,
+    node_id: NodeId,
+    drain_phase: Option<&'static str>,
+) -> TestResult {
     insert_node_with_mode(pool, node_id, drain_phase, Some(NodeDrainMode::Forced)).await
 }
 
 async fn insert_node_with_mode(
     pool: &PgPool,
     node_id: NodeId,
-    drain_phase: Option<&str>,
+    drain_phase: Option<&'static str>,
     drain_mode: Option<NodeDrainMode>,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_mode)
-         VALUES ($1, '10.0.0.1'::INET, 'worker', 'k8s', 'registered', $2, $3)
-         ON CONFLICT (id) DO UPDATE
-         SET drain_phase = EXCLUDED.drain_phase,
-             drain_mode = EXCLUDED.drain_mode"
-    ))
-    .bind(node_id)
-    .bind(drain_phase)
-    .bind(drain_mode)
-    .execute(pool)
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Kubernetes,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
+    set_drain(pool, node_id, drain_phase, drain_mode).await
+}
+
+/// Write `node_id`'s drain phase and mode, a NULL mode included. No node here
+/// records a drain start, so clearing it, which a NULL mode needs, changes
+/// nothing else.
+async fn set_drain(
+    pool: &PgPool,
+    node_id: NodeId,
+    drain_phase: Option<&'static str>,
+    drain_mode: Option<NodeDrainMode>,
+) -> TestResult {
+    let written = update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: drain_phase,
+            set_started_at: false,
+            clear_started_at: drain_mode.is_none(),
+            terminate_decrement_capacity: None,
+            drain_mode,
+        },
+    )
+    .await?;
+    if !written {
+        return Err(format!("node {node_id} has no row to drain").into());
+    }
+    Ok(())
+}
+
+/// The Kubernetes Node UID [`map_k8s_node`] registers `node_id` under.
+fn k8s_node_uid(node_id: NodeId) -> String {
+    format!("uid-{node_id}")
+}
+
+/// Map `node_id`, already inserted, to the Kubernetes node `k8s_node_name`.
+async fn map_k8s_node(pool: &PgPool, node_id: NodeId, k8s_node_name: &str) -> TestResult {
+    let uid = k8s_node_uid(node_id);
+    let mut conn = pool.acquire().await?;
+    let registered = register_k8s_node(
+        &mut *conn,
+        K8sNodeRegistration {
+            node_id,
+            name: k8s_node_name,
+            uid: &uid,
+            role: NodeRole::Worker,
+            address: None,
+            state: "registered",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    if !registered {
+        return Err(format!("node {node_id} takes the mapping to {k8s_node_name}").into());
+    }
     Ok(())
 }
 
@@ -205,13 +271,7 @@ async fn gentle_primary_does_not_mask_a_forced_fallback() -> TestResult {
         Some(NodeDrainMode::Forced),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(fallback_id)
-    .bind(&fallback_k8s_name)
-    .execute(&db.pool)
-    .await?;
+    map_k8s_node(&db.pool, fallback_id, &fallback_k8s_name).await?;
     insert_sandbox(
         &db.pool,
         sandbox_id,
@@ -270,13 +330,7 @@ async fn mapped_gentle_primary_ignores_a_stale_blocking_execution() -> TestResul
     )
     .await?;
     // The primary IS mapped — that is what makes the fallback unreachable.
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(primary_id)
-    .bind(&primary_k8s_name)
-    .execute(&db.pool)
-    .await?;
+    map_k8s_node(&db.pool, primary_id, &primary_k8s_name).await?;
     // A node the sandbox used to run on, now terminating.
     insert_node_with_mode(
         &db.pool,
@@ -285,13 +339,7 @@ async fn mapped_gentle_primary_ignores_a_stale_blocking_execution() -> TestResul
         Some(NodeDrainMode::Forced),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(stale_id)
-    .bind(&stale_k8s_name)
-    .execute(&db.pool)
-    .await?;
+    map_k8s_node(&db.pool, stale_id, &stale_k8s_name).await?;
     insert_sandbox(
         &db.pool,
         sandbox_id,
@@ -348,13 +396,7 @@ async fn forced_sibling_wins_over_gentle_sibling_on_the_same_k8s_node() -> TestR
     )
     .await?;
     for node_id in [gentle_id, forced_id] {
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-        ))
-        .bind(node_id)
-        .bind(&shared_k8s_name)
-        .execute(&db.pool)
-        .await?;
+        map_k8s_node(&db.pool, node_id, &shared_k8s_name).await?;
     }
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, None).await?;
     sqlx::query(sql!(
@@ -452,13 +494,15 @@ async fn gentle_drain_still_blocks_once_the_node_is_drained() -> TestResult {
 // ago starts 409ing with no api-server state to invalidate and no coordination
 // with whoever wrote the column.
 //
-// The mode is moved here with a direct UPDATE rather than through the admin
-// endpoint: this file's subject is the gate, and driving `:drain` would need the
-// whole handler. The endpoint-to-column wiring is covered elsewhere rather than
-// here — `node_store::in_flight_drain_tests` covers the write,
+// The mode is moved here through `set_drain` (the store's
+// `update_drain_columns`) rather than through the admin endpoint: this file's
+// subject is the gate, and driving `:drain` would need the whole handler. The
+// endpoint-to-column wiring is covered elsewhere rather than here —
+// `node_store::in_flight_drain_tests` covers the write,
 // `routes::admin::nodes::tests` covers the transition table, and
 // `routes::admin::nodes::drain_handler_tests` drives a real `:drain` against an
-// already-draining row. So the direct UPDATE is a scoping choice, not a gap.
+// already-draining row. So writing the column without the endpoint is a
+// scoping choice, not a gap.
 #[tokio::test(flavor = "current_thread")]
 async fn escalating_a_gentle_drain_to_forced_closes_the_gate() -> TestResult {
     let db = pg_test_db().await?;
@@ -481,11 +525,13 @@ async fn escalating_a_gentle_drain_to_forced_closes_the_gate() -> TestResult {
     .await?;
     ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake).await?;
 
-    sqlx::query(sql!("UPDATE nodes SET drain_mode = $2 WHERE id = $1"))
-        .bind(node_id)
-        .bind(NodeDrainMode::Forced)
-        .execute(&db.pool)
-        .await?;
+    set_drain(
+        &db.pool,
+        node_id,
+        Some("draining"),
+        Some(NodeDrainMode::Forced),
+    )
+    .await?;
 
     let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake)
         .await
@@ -552,13 +598,7 @@ async fn drain_gate_blocks_when_primary_node_lacks_k8s_mapping_and_fallback_is_d
     // pod's affinity, so it falls back to the executions table.
     insert_node(&db.pool, primary_id, None).await?;
     insert_node(&db.pool, fallback_id, Some("draining")).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(fallback_id)
-    .bind(&fallback_k8s_name)
-    .execute(&db.pool)
-    .await?;
+    map_k8s_node(&db.pool, fallback_id, &fallback_k8s_name).await?;
     // Sandbox placement points at the unmapped primary; the executions
     // fallback row points at a different, draining node.
     insert_sandbox(
@@ -613,20 +653,8 @@ async fn drain_gate_fallback_finds_draining_row_among_multi_role_node_k8s_siblin
     // Two `node_k8s` rows pointing at the same physical k8s node name —
     // the same shape worker + builder duplication produces. The healthy
     // row would be picked first by the old `LIMIT 1`-before-filter SQL.
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(healthy_id)
-    .bind(&shared_k8s_name)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(draining_id)
-    .bind(&shared_k8s_name)
-    .execute(&db.pool)
-    .await?;
+    map_k8s_node(&db.pool, healthy_id, &shared_k8s_name).await?;
+    map_k8s_node(&db.pool, draining_id, &shared_k8s_name).await?;
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, None).await?;
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions (
@@ -668,13 +696,7 @@ async fn drain_gate_blocks_via_sandbox_k8s_executions_fallback() -> TestResult {
     let sandbox_id = SandboxId::new();
     let k8s_node_name = format!("draining-node-{}", sandbox_id.as_uuid().simple());
     insert_node(&db.pool, node_id, Some("draining")).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(&k8s_node_name)
-    .execute(&db.pool)
-    .await?;
+    map_k8s_node(&db.pool, node_id, &k8s_node_name).await?;
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, None).await?;
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions (
@@ -797,12 +819,17 @@ async fn portable_suspended_sandbox_bypasses_a_forced_drain_in_one_read() -> Tes
 
     // The same snapshot does not release a live sandbox: its VM memory on the
     // node, not the snapshot, is canonical.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    let started = sandbox_store::action_stamp::stamp_action_lifecycle(
+        &db.pool,
+        sandbox_id,
+        sandbox_store::action_stamp::ActionStamp::Start(
+            sandbox_store::action_stamp::StartSubstrate::LeavesSuspended,
+        ),
+    )
     .await?;
+    if !started {
+        return Err("the suspended row takes a start's stamp".into());
+    }
     let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake)
         .await
         .expect_err("a live sandbox on a terminating node is blocked");
@@ -816,19 +843,20 @@ async fn mapped_primary_drain_state_is_one_read() -> TestResult {
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     insert_node(&db.pool, node_id, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, 'worker-a')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    map_k8s_node(&db.pool, node_id, "worker-a").await?;
     insert_sandbox(&db.pool, sandbox_id, "started", Some(node_id), None).await?;
 
     let (state, statements) = drain_gate_statements(&db.pool, sandbox_id).await?;
     assert_eq!(state, None);
     assert_eq!(statements.len(), 1, "{statements:#?}");
 
-    insert_node(&db.pool, node_id, Some("drained")).await?;
+    set_drain(
+        &db.pool,
+        node_id,
+        Some("drained"),
+        Some(NodeDrainMode::Forced),
+    )
+    .await?;
     let (state, statements) = drain_gate_statements(&db.pool, sandbox_id).await?;
     assert_eq!(
         state.and_then(NodeDrain::phase),
@@ -980,12 +1008,9 @@ async fn a_draining_v2_drain_refuses_only_activations_with_a_503() -> TestResult
             assert_retryable(err, &format!("{case}: {action:?} on {sandbox_id}"));
         }
     }
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_engine = NULL, drain_status = NULL WHERE id = $1"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    if !finish_v2_cancel(&db.pool, node_id, 1, None).await? {
+        return Err("the pending cancel of generation 1 finishes".into());
+    }
     for (sandbox_id, action) in refused {
         ensure_resolved_node_not_draining(&db.pool, sandbox_id, action).await?;
     }
@@ -1072,12 +1097,7 @@ async fn a_v1_drains_refusal_stays_a_409() -> TestResult {
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     insert_node(&db.pool, node_id, Some("draining")).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, 'worker-v1')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    map_k8s_node(&db.pool, node_id, "worker-v1").await?;
     insert_sandbox(
         &db.pool,
         sandbox_id,
@@ -1231,14 +1251,7 @@ async fn insert_fallback_execution(
     node_id: NodeId,
 ) -> TestResult {
     let k8s_node_name = format!("fallback-node-{node_id}");
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)
-         ON CONFLICT DO NOTHING"
-    ))
-    .bind(node_id)
-    .bind(&k8s_node_name)
-    .execute(pool)
-    .await?;
+    map_k8s_node(pool, node_id, &k8s_node_name).await?;
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions (
              sandbox_id, generation, pod_name, pod_namespace,
@@ -1333,13 +1346,7 @@ async fn a_stop_is_refused_when_any_fallback_sibling_has_a_v2_drain() -> TestRes
     insert_node(pool, forced, Some("draining")).await?;
     insert_node_with_mode(pool, sibling, None, None).await?;
     for node_id in [forced, sibling] {
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-        ))
-        .bind(node_id)
-        .bind(&shared_k8s_name)
-        .execute(pool)
-        .await?;
+        map_k8s_node(pool, node_id, &shared_k8s_name).await?;
     }
     insert_sandbox(pool, sandbox_id, "started", None, None).await?;
     sqlx::query(sql!(
@@ -1391,7 +1398,7 @@ async fn a_stop_is_refused_when_any_fallback_sibling_has_a_v2_drain() -> TestRes
     .bind(sibling)
     .execute(pool)
     .await?;
-    insert_node_with_mode(pool, sibling, Some("draining"), Some(NodeDrainMode::Gentle)).await?;
+    set_drain(pool, sibling, Some("draining"), Some(NodeDrainMode::Gentle)).await?;
     for action in [SandboxAction::Stop, SandboxAction::Kill] {
         ensure_stop_admitted_by_v2_drain(pool, sandbox_id, action)
             .await
@@ -1445,7 +1452,7 @@ async fn a_stop_off_a_v2_drain_passes_the_stop_gate() -> TestResult {
         }
     }
     for (case, phase, mode) in cases {
-        insert_node_with_mode(pool, node_id, phase, mode).await?;
+        set_drain(pool, node_id, phase, mode).await?;
         for sandbox_id in [
             residents.running,
             residents.paused,
@@ -1462,12 +1469,9 @@ async fn a_stop_off_a_v2_drain_passes_the_stop_gate() -> TestResult {
     }
     // A v2 drain whose cancel finished leaves no engine.
     set_v2_drain(pool, node_id, None, -60, &[]).await?;
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_engine = NULL, drain_status = NULL WHERE id = $1"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    if !finish_v2_cancel(pool, node_id, 1, Some(&k8s_node_uid(node_id))).await? {
+        return Err("the pending cancel of generation 1 finishes".into());
+    }
     for answer in stop_gate(pool, residents.running).await? {
         answer.unwrap_or_else(|err| panic!("cancel finished: {err:?}"));
     }
@@ -1486,12 +1490,7 @@ async fn the_stop_gate_adds_no_statement() -> TestResult {
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     insert_node(pool, node_id, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, 'worker-a')"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    map_k8s_node(pool, node_id, "worker-a").await?;
     insert_sandbox(pool, sandbox_id, "started", Some(node_id), None).await?;
 
     let (_, arm_statements) = drain_gate_statements(pool, sandbox_id).await?;

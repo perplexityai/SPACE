@@ -11,22 +11,7 @@ use crate::test_support::kubernetes::{
 use super::*;
 
 async fn insert_stopped_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation
-             ) VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 $2,
-                 'k8s', 'stopped', 'on_node', 1
-             )"
-    ))
-    .bind(sandbox_id)
-    .bind(SEED_ORG_ID)
-    .execute(pool)
-    .await?;
-    Ok(())
+    insert_pooled_sandbox(pool, sandbox_id, "k8s", None, None, Some(ActionStamp::Stop)).await
 }
 
 /// Same outcome as on direct. The Kubernetes teardown before the finalize

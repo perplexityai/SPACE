@@ -17,11 +17,16 @@ use axum::http::StatusCode;
 use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_db_test_fixtures::pg_test_db_with_max_connections;
 use pplx_space_node_api_sim::{SandboxRecord, SimState, SimWorkerHarness};
-use pplx_space_node_model::NodeManagedBy;
+use pplx_space_node_model::{NodeDrainMode, NodeManagedBy, NodeRole};
+use pplx_space_node_registration_store::direct::registry;
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
 use pplx_space_sandbox_store::test_support::{known_defects, stored_lifecycle_matrix};
+use pplx_space_sandbox_teardown::direct::observed_publication::{
+    DegradedObservedState, write_degraded_observed_states,
+};
 use pplx_space_test_env::TestResult;
 
 use super::*;
@@ -112,16 +117,12 @@ async fn set_lifecycle(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) ->
 }
 
 async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<Row>> {
-    Ok(sqlx::query_as::<_, (String, String)>(sql!(
-        "SELECT lifecycle, placement FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(pool)
-    .await?
-    .map(|(lifecycle, placement)| Row {
-        lifecycle,
-        placement,
-    }))
+    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .map(|record| Row {
+            lifecycle: record.lifecycle,
+            placement: record.placement,
+        }))
 }
 
 async fn tracked(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Sandbox> {
@@ -184,19 +185,37 @@ async fn start_sim_worker(pool: &PgPool) -> TestResult<(SimWorkerHarness, NodeId
 }
 
 async fn register_direct_worker(pool: &PgPool, node_id: NodeId, endpoint: &str) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'ready')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    register_worker_node(pool, node_id, "127.0.0.1", "ready").await?;
+    pplx_space_direct_store::nodes::register(
+        pool,
+        node_id,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: None,
+            node_api_endpoint: endpoint,
+            metadata: &serde_json::json!({}),
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(endpoint)
-    .execute(pool)
+    Ok(())
+}
+
+async fn register_worker_node(
+    pool: &PgPool,
+    node_id: NodeId,
+    address: &str,
+    state: &str,
+) -> TestResult {
+    registry::register_node(
+        pool,
+        node_id,
+        &registry::RegistryNodeWrite {
+            address: Some(address),
+            role: NodeRole::Worker,
+            managed_by: NodeManagedBy::Space,
+            state: Some(state),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     Ok(())
 }
@@ -216,14 +235,22 @@ async fn insert_resident(state: &SimState, sandbox_id: SandboxId, status: &str) 
     Ok(())
 }
 
-async fn set_drain_phase(pool: &PgPool, node_id: NodeId, phase: &str) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_phase = $2, drain_mode = 'forced' WHERE id = $1"
-    ))
-    .bind(node_id)
-    .bind(phase)
-    .execute(pool)
+async fn set_drain_phase(pool: &PgPool, node_id: NodeId, phase: &'static str) -> TestResult {
+    let written = update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some(phase),
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(NodeDrainMode::Forced),
+        },
+    )
     .await?;
+    if !written {
+        return Err(format!("node {node_id} has no row to drain").into());
+    }
     Ok(())
 }
 
@@ -375,13 +402,8 @@ async fn drain_gated_actions_conflict_and_leave_the_row() -> TestResult {
     // Direct is only a placeholder here: this test never reaches the substrate.
     let controller = direct_controller(pool);
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_mode)
-         VALUES ($1, '10.0.0.1'::INET, 'worker', 'space', 'registered', 'draining', 'forced')"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    register_worker_node(pool, node_id, "10.0.0.1", "registered").await?;
+    set_drain_phase(pool, node_id, "draining").await?;
 
     for (action, lifecycle) in [
         (SandboxAction::Start, "stopped"),
@@ -1357,13 +1379,10 @@ async fn a_system_wake_operation_runs_only_while_the_policy_allows_its_activity(
     place_on_node(pool, sandbox_id, node_id).await?;
     insert_resident(worker.state(), sandbox_id, "paused").await?;
     if let Some(wake_on) = wake_on {
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET auto_lifecycle_json = $2 WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(serde_json::json!({ "wake": { "on": wake_on } }))
-        .execute(pool)
-        .await?;
+        let policy = serde_json::from_value(serde_json::json!({ "wake": { "on": wake_on } }))?;
+        if !pplx_space_sandbox_store::set_auto_lifecycle_policy(pool, sandbox_id, &policy).await? {
+            return Err(format!("sandbox {sandbox_id} takes the policy").into());
+        }
     }
     let payload = SandboxLifecycleOperationPayload {
         sandbox_id: PublicSandboxId::from(sandbox_id),
@@ -1642,14 +1661,18 @@ async fn insert_observed_state(
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
-         VALUES ($1, $2, 'running')"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
+    let written = write_degraded_observed_states(
+        pool,
+        node_id,
+        &[DegradedObservedState {
+            sandbox_id,
+            status: Some("running".to_owned()),
+        }],
+    )
     .await?;
+    if written != [sandbox_id] {
+        return Err(format!("node {node_id} records its observation of {sandbox_id}").into());
+    }
     Ok(())
 }
 

@@ -73,7 +73,7 @@ async fn start_fake_reconnect_node_api() -> TestResult<FakeReconnectNodeApi> {
 async fn insert_direct_sandbox_on_node(
     pool: &PgPool,
     node_api_addr: SocketAddr,
-    drain_phase: Option<&str>,
+    drain_phase: Option<&'static str>,
 ) -> TestResult<Sandbox> {
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
@@ -84,22 +84,43 @@ async fn insert_direct_sandbox_on_node(
     // supposed to keep serving traffic. A NULL mode resolves to gentle
     // (`NodeDrainMode::from_column_str`), which would leave the gate open.
     let drain_mode = drain_phase.map(|_| NodeDrainMode::Forced);
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_mode)
-         VALUES ($1, '127.0.0.1'::INET, 'worker', 'space', 'registered', $2, $3)"
-    ))
-    .bind(node_id)
-    .bind(drain_phase)
-    .bind(drain_mode)
-    .execute(pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node_id,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, name, node_api_endpoint)
-         VALUES ($1, 'reconnect test node', $2)"
-    ))
-    .bind(node_id)
-    .bind(node_api_addr.to_string())
-    .execute(pool)
+    if drain_phase.is_some()
+        && !pplx_space_node_registration_store::drain_write::update_drain_columns(
+            pool,
+            node_id,
+            pplx_space_node_registration_store::drain_write::DrainColumnsUpdate {
+                phase: drain_phase,
+                set_started_at: false,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode,
+            },
+        )
+        .await?
+    {
+        return Err(format!("node {node_id} has no row to drain").into());
+    }
+    pplx_space_direct_store::nodes::register(
+        pool,
+        node_id,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: Some("reconnect test node"),
+            node_api_endpoint: &node_api_addr.to_string(),
+            metadata: &serde_json::json!({}),
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO sandboxes (
@@ -332,12 +353,15 @@ async fn a_runtime_grant_to_a_suspended_sandbox_admits_the_wake_its_activity_imp
         // Each node needs an endpoint of its own; nothing listens on these.
         let node_api = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let sandbox = insert_direct_sandbox_on_node(&db.pool, node_api, None).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1"
-        ))
-        .bind(sandbox.id)
-        .execute(&db.pool)
-        .await?;
+        if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            &db.pool,
+            sandbox.id,
+            pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+        )
+        .await?
+        {
+            return Err("the started row takes the suspend stamp".into());
+        }
         let sandbox = fetch_sandbox(&db.pool, sandbox.id)
             .await?
             .ok_or("suspended sandbox")?;

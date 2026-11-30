@@ -32,18 +32,7 @@ async fn postgres_failed_pooled_create_defers_cleanup_to_the_reconciler() -> Tes
     );
     let claim = pooled_claim(sandbox_id, node_id);
     let release_id = insert_template_release(&db.pool, "seed", &claim.content_hash).await?;
-    let pool_config_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled
-         )
-         VALUES ($1, $2, 4, 2048, 3, 1, 1, 'space', true)"
-    ))
-    .bind(pool_config_id)
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
+    let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
     let mut tx = db.pool.begin().await?;
     insert_pooled_sandbox(&mut tx, &input, &create_owner, &claim, "k8s").await?;
     tx.commit().await?;
@@ -76,16 +65,7 @@ async fn postgres_failed_pooled_create_defers_cleanup_to_the_reconciler() -> Tes
     )
     .await?;
 
-    let sandbox_exists: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1
-             FROM sandboxes
-             WHERE id = $1
-         )"
-    ))
-    .bind(claim.sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let sandbox_exists = sandbox_exists(&db.pool, claim.sandbox_id).await?;
 
     assert_eq!(cleanup, PooledPrepareFailureCleanup::DeferredToReconciler);
     assert!(sandbox_exists);
