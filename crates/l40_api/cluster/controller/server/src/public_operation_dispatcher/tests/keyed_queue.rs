@@ -392,16 +392,23 @@ async fn one_sandboxs_operations_never_overlap_across_two_dispatchers() -> TestR
     assert_eq!(claimed, 0);
     recorded.extend(queued);
 
+    // Each sandbox's operations run one after another, and a dispatcher claims
+    // only on its tick, so each one waits for a dispatcher's next tick after
+    // the one before it ends; a short tick keeps that wait small.
+    let config = || ReconcilerConfig {
+        tick: Duration::from_millis(5),
+        ..fast_loop_config(4)
+    };
     let shutdown = CancellationToken::new();
     let dispatchers = [
         tokio::spawn(run(
-            fast_loop_config(4),
+            config(),
             store.clone(),
             executor.clone(),
             shutdown.clone(),
         )),
         tokio::spawn(run(
-            fast_loop_config(4),
+            config(),
             store.clone(),
             executor.clone(),
             shutdown.clone(),
