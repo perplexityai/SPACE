@@ -10,11 +10,13 @@ entry point), so we import it via importlib rather than a normal module path.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import importlib.util
 import json
 import pathlib
 import sys
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -52,6 +54,7 @@ def make_admin_node(
     sandboxes_active: int = 0,
     sandboxes_local_snapshots: int = 0,
     terminate_decrement_capacity: bool = True,
+    role: str = "worker",
 ) -> Any:
     return rollout.AdminNode(
         id=node_id,
@@ -63,6 +66,10 @@ def make_admin_node(
         sandboxes_active=sandboxes_active,
         sandboxes_local_snapshots=sandboxes_local_snapshots,
         terminate_decrement_capacity=terminate_decrement_capacity,
+        role=role,
+        drain_engine="v2" if drain_phase else None,
+        drain_generation=1 if drain_phase else None,
+        drain_fenced=False if drain_phase else None,
     )
 
 
@@ -261,55 +268,21 @@ class TestPickDrainCandidates:
         picked = rollout.pick_drain_candidates(source, max_concurrent_node_drains=2)
         assert [p.instance_id for p in picked] == ["i-1"]
 
-    def test_stuck_node_does_not_consume_drain_slot(self) -> None:
-        """A node stuck in draining past --stuck-threshold must not deadlock
-        the wave at concurrency caps of 1."""
-
-        stuck = self._node(0, rollout.DrainPhase.DRAINING)
-        fresh = self._node(1, None)
-        source = [stuck, fresh]
-        stuck_ids = frozenset({stuck.admin.id})
-        picked = rollout.pick_drain_candidates(
-            source, max_concurrent_node_drains=1, stuck_node_ids=stuck_ids
+    def test_cancel_pending_keeps_its_slot_and_cannot_be_started(self) -> None:
+        cancelling = self._node(0, None)
+        cancelling = dataclasses.replace(
+            cancelling, admin=dataclasses.replace(cancelling.admin, drain_engine="v2")
         )
-        assert [p.instance_id for p in picked] == ["i-1"]
-
-    def test_recovered_stuck_node_counts_toward_concurrency_cap(self) -> None:
-        """The stuck-node exclusion is scoped to phase=DRAINING. Once a
-        previously-stuck node progresses to drained/terminating, its
-        evacuated sandboxes are running on target nodes and still occupying
-        target capacity, so it must count against the cap again — otherwise
-        a sticky `stuck_logged` set would let the picker overrun `H` once
-        the stuck node recovered.
-        """
-
-        recovered = self._node(0, rollout.DrainPhase.DRAINED)
         fresh = self._node(1, None)
-        source = [recovered, fresh]
-        # stuck_logged is sticky — `recovered.admin.id` is still in the set
-        # even though the node has progressed past DRAINING.
-        stuck_ids = frozenset({recovered.admin.id})
-        picked = rollout.pick_drain_candidates(
-            source, max_concurrent_node_drains=1, stuck_node_ids=stuck_ids
-        )
-        # `recovered` consumes the slot; `fresh` is gated.
-        assert picked == []
+        assert rollout.pick_drain_candidates([cancelling, fresh], 1) == []
+        assert rollout.pick_drain_candidates([cancelling, fresh], 2) == [fresh]
 
-    def test_recovered_stuck_terminating_counts_toward_concurrency_cap(
-        self,
-    ) -> None:
-        """Same as above but with the recovered node in `terminating` —
-        the ASG decrement hasn't landed yet, so target capacity is still
-        held."""
-
-        recovered = self._node(0, rollout.DrainPhase.TERMINATING)
-        fresh = self._node(1, None)
-        source = [recovered, fresh]
-        stuck_ids = frozenset({recovered.admin.id})
-        picked = rollout.pick_drain_candidates(
-            source, max_concurrent_node_drains=1, stuck_node_ids=stuck_ids
-        )
-        assert picked == []
+    def test_skips_builders_and_blocked_workers(self) -> None:
+        builder = make_node_status(admin=make_admin_node(role="builder"))
+        blocked, fresh = self._node(1, None), self._node(2, None)
+        assert rollout.pick_drain_candidates(
+            [builder, blocked, fresh], 1, unavailable_ids=frozenset({blocked.admin.id})
+        ) == [fresh]
 
     def test_already_drained_node_counts_toward_concurrency_cap(self) -> None:
         """Until the admin API reflects a freshly-issued drain, the node we
@@ -623,6 +596,16 @@ class TestPickTerminateCandidates:
             already_terminated_ids=frozenset({a.admin.id}),
         )
         assert [p.instance_id for p in picked] == ["i-1"]
+
+    @pytest.mark.parametrize("change", [
+        {"drain_engine": None}, {"drain_fenced": None}, {"drain_fenced": True},
+        {"role": "builder"},
+    ])
+    def test_requires_an_unfenced_v2_worker(self, change: dict) -> None:
+        drained = self._node(0, rollout.DrainPhase.DRAINED)
+        assert rollout.pick_terminate_candidates([
+            dataclasses.replace(drained, admin=dataclasses.replace(drained.admin, **change))
+        ]) == []
 
     def test_deterministic_order(self) -> None:
         source_a = [self._node(2, rollout.DrainPhase.DRAINED), self._node(0, rollout.DrainPhase.DRAINED), self._node(1, rollout.DrainPhase.DRAINED)]
@@ -2159,6 +2142,7 @@ class TestAdminApiDrainBody:
         get_body: Any = _KEEP,
         post_status: int = 200,
         post_body: Any = None,
+        post_headers: dict[str, str] | None = None,
     ) -> tuple[Any, dict[str, Any]]:
         """An `AdminApi` whose session captures the POST.
 
@@ -2215,6 +2199,7 @@ class TestAdminApiDrainBody:
 
                 class Resp:
                     status_code = post_status
+                    headers = post_headers or {}
 
                     @staticmethod
                     def raise_for_status() -> None:
@@ -2231,13 +2216,52 @@ class TestAdminApiDrainBody:
         api.session = FakeSession()
         return api, captured
 
-    def test_drain_requests_forced_mode(self) -> None:
+    def test_drain_requests_immediate_v2_evacuation(self) -> None:
         api, captured = self._api_with_capture()
         api.drain("11111111-1111-1111-1111-111111111111", replace_after_terminate=False)
-        assert captured["json"]["mode"] == "forced", (
-            "the rollout must ask for a forced drain; the endpoint's default is "
-            "gentle, which would never evacuate the incumbent's sandboxes"
+        assert captured["json"] == {
+            "engine": "v2",
+            "hold_seconds": 0,
+            "replace_after_terminate": False,
+            "require_undrained": True,
+        }
+
+    @pytest.mark.parametrize(("body", "action"), [
+        ({"code": "drain_v2_stopped_sandboxes"}, "skip"),
+        ({"code": "drain_v2_evacuation_cap"}, "cap"),
+        ({"code": "drain_v2_node_heartbeat_stale"}, "defer"),
+        ({"error": "undrain still finishing: the previous v2 drain's cancel hasn't reached the node yet"}, "defer"),
+        ({"error": "drain engine v2 needs the node's EC2 instance recorded: missing instance"}, "skip"),
+    ])
+    def test_v2_refusals_do_not_book_a_drain(self, body, action) -> None:
+        api, captured = self._api_with_capture(
+            post_status=409, post_body=body, post_headers={"Retry-After": "75"},
         )
+        state = rollout.DrainAdmission()
+        node = make_node_status(admin=make_admin_node())
+        issued = set()
+        assert rollout.issue_drain_wave(
+            api, [node], cohort="test", drain_issued=issued, last_phase={},
+            admission=state, clock=lambda: 100,
+        ) == 0
+        assert captured["json"]["engine"] == "v2"
+        assert issued == set()
+        assert state.skipped == ({node.admin.id} if action == "skip" else set())
+        assert state.capped_until == (175 if action == "cap" else 0)
+        assert state.deferred == ({node.admin.id: 175} if action == "defer" else {})
+
+    def test_v2_disabled_aborts_the_wave(self) -> None:
+        api, _ = self._api_with_capture(
+            post_status=400, post_body={"error": "drain engine v2 is not enabled on this cluster"},
+        )
+        issued = set()
+        with pytest.raises(rollout.DrainV2Disabled):
+            rollout.issue_drain_wave(
+                api, [make_node_status(admin=make_admin_node())], cohort="test",
+                drain_issued=issued, last_phase={}, admission=rollout.DrainAdmission(),
+            )
+        assert not issued
+
 
     def test_drain_carries_replace_after_terminate(self) -> None:
         api, captured = self._api_with_capture()
@@ -2367,7 +2391,7 @@ class TestAdminApiDrainBody:
         assert api.drain(
             "55555555-5555-5555-5555-555555555555", replace_after_terminate=False
         )
-        assert captured["json"]["mode"] == "forced"
+        assert captured["json"]["engine"] == "v2"
 
 
 class TestAdminApiDrainGuardFailsClosed:
@@ -2462,7 +2486,7 @@ class TestAdminApiDrainGuardFailsClosed:
         assert api.drain(
             "77777777-7777-7777-7777-777777777777", replace_after_terminate=False
         )
-        assert captured["json"]["mode"] == "forced"
+        assert captured["json"]["engine"] == "v2"
 
 
 class TestDrainCommitOrdering:
@@ -2497,7 +2521,7 @@ class TestDrainCommitOrdering:
         assert api.drain(
             "cccccccc-cccc-cccc-cccc-cccccccccccc", replace_after_terminate=False
         ), "the drain committed, so the wave must book it"
-        assert captured["json"]["mode"] == "forced", "and the POST still went out"
+        assert captured["json"]["engine"] == "v2", "and the POST still went out"
         event = json.loads(capsys.readouterr().out.strip())
         assert event["event"] == "drain_committed_substrate_patch_failed"
         assert event["reconciler_will_retry"] is True, (
@@ -2542,91 +2566,6 @@ class TestDrainCommitOrdering:
             "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", replace_after_terminate=False
         )
         assert capsys.readouterr().out.strip() == ""
-
-
-class TestResolvedDrainMode:
-    """The refusal event must name the destructive case, not print `null` for it.
-
-    `AdminNodeResponse.drain_mode` is `skip_serializing_if = "Option::is_none"`,
-    so a node draining with `drain_mode IS NULL` omits the key and the raw value
-    is `None`. NULL resolves to **gentle** in the control plane, and an inherited
-    gentle drain is exactly the one whose escalation destroys sandboxes. So the
-    single most important refusal to recognize in the JSONL was the one that
-    printed as unreported, while a routine explicit `"gentle"` printed normally.
-    """
-
-    def test_null_and_unrecognized_both_resolve_to_gentle(self) -> None:
-        """The non-evacuating mode is what a missing or unparseable value means.
-
-        Mirrors `NodeDrainMode::from_column_str`. `"gently"` stands in for a
-        value a newer service could write during a rollout: the column carries
-        no `CHECK`, so it is reachable rather than hypothetical.
-        """
-        assert rollout.resolved_drain_mode(None) == "gentle"
-        assert rollout.resolved_drain_mode("gently") == "gentle"
-        assert rollout.resolved_drain_mode("") == "gentle"
-        # And the two it must pass through unchanged, so the resolution cannot
-        # be satisfied by a function that answers "gentle" to everything.
-        assert rollout.resolved_drain_mode("gentle") == "gentle"
-        assert rollout.resolved_drain_mode("forced") == "forced"
-
-    def test_a_null_mode_is_reported_as_gentle_on_the_refusal(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """End to end: a NULL column reaches the event as a named mode.
-
-        The body omits `drain_mode` entirely, which is what the API sends for a
-        NULL column — not `"drain_mode": null`. Both fields are asserted: the
-        raw one stays `None` so "nobody set a mode" is still distinguishable
-        from "someone chose gentle", and the resolved one names the risk.
-        """
-        api, captured = TestAdminApiDrainBody._api_with_capture(
-            get_body={
-                "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-                "drain_phase": "draining",
-                "sandboxes_active": 0,
-                "sandboxes_local_snapshots": 0,
-                "terminate_decrement_capacity": False,
-            }
-        )
-        assert not api.drain(
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", replace_after_terminate=False
-        )
-        assert "url" not in captured, "no POST may reach the escalation edge"
-        event = json.loads(capsys.readouterr().out.strip())
-        assert event["event"] == "drain_skipped_already_draining"
-        assert event["drain_mode"] is None, (
-            "the raw column stays unset, so an operator can still tell "
-            "'nobody set a mode' from 'someone chose gentle'"
-        )
-        assert event["drain_mode_resolved"] == "gentle", (
-            "and the resolution names it as the destructive case"
-        )
-
-    def test_an_explicit_forced_mode_is_reported_as_itself(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """The routine case must stay distinguishable from the one above.
-
-        Re-reading our own forced drain after a restart is not worth paging on.
-        If both resolved to the same string the field would carry nothing.
-        """
-        api, _ = TestAdminApiDrainBody._api_with_capture(
-            get_body={
-                "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-                "drain_phase": "draining",
-                "drain_mode": "forced",
-                "sandboxes_active": 0,
-                "sandboxes_local_snapshots": 0,
-                "terminate_decrement_capacity": False,
-            }
-        )
-        assert not api.drain(
-            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", replace_after_terminate=False
-        )
-        event = json.loads(capsys.readouterr().out.strip())
-        assert event["drain_mode"] == "forced"
-        assert event["drain_mode_resolved"] == "forced"
 
 
 class TestAdminApiPrefix:
@@ -2822,6 +2761,23 @@ class TestIssueDrainWave:
         assert issued == 1
         assert drain_issued == {"dddd4444"}
 
+    @pytest.mark.parametrize(("code", "expected"), [
+        ("drain_v2_evacuation_cap", []),
+        ("drain_v2_stopped_sandboxes", ["bbbb2222"]),
+        ("drain_v2_node_heartbeat_stale", ["bbbb2222"]),
+        ("drain_v2_in_progress", ["bbbb2222"]),
+    ])
+    def test_only_cluster_cap_pauses_the_rest_of_the_wave(self, code, expected) -> None:
+        api = self._Api([rollout.DrainRefused(code, code, 60), True])
+        issued = set()
+        rollout.issue_drain_wave(
+            api, [self._node("aaaa1111"), self._node("bbbb2222")],
+            cohort="c", drain_issued=issued, last_phase={},
+            admission=rollout.DrainAdmission(),
+        )
+        assert api.calls == ["aaaa1111", *expected]
+        assert issued == set(expected)
+
     def test_a_wave_that_declines_every_candidate_says_so(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -2926,6 +2882,108 @@ class _RowBackedAdminApi:
             "sandboxes_drain_blockers": blockers,
             "sandboxes_local_snapshots": blockers,
         }
+
+
+class TestV2Termination:
+    @staticmethod
+    def _node(phase: str, error: str | None = None, fenced: bool = False) -> Any:
+        return make_node_status(admin=dataclasses.replace(
+            make_admin_node(drain_phase=phase), drain_last_error=error, drain_fenced=fenced,
+        ))
+
+    @staticmethod
+    def _tick(api: Any, state: Any, node: Any, now: float) -> None:
+        rollout.observe_terminations([node], state, cohort="test", now=now)
+        rollout.run_terminate_pass(
+            api, rollout.pick_terminate_candidates([node], frozenset(state.issued)),
+            cohort="test", state=state, now=now,
+        )
+
+    def test_async_refusal_gets_one_unfenced_redrive(self) -> None:
+        state, api = rollout.TerminateState(), _RowBackedAdminApi([])
+        drained = self._node("drained")
+        refused = self._node("drained", "terminate refused: report not empty")
+        self._tick(api, state, drained, 0)
+        self._tick(api, state, drained, 10)  # stale listing after acceptance
+        self._tick(api, state, refused, 20)
+        self._tick(api, state, refused, 139)
+        assert api.posts == [drained.admin.id]
+        self._tick(api, state, refused, 140)
+        self._tick(api, state, self._node("drained", "terminate refused: another report"), 300)
+        assert api.posts == [drained.admin.id] * 2
+
+    def test_restart_waits_on_held_and_fenced_rows_and_does_not_replay_a_refusal(
+        self, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        api = _RowBackedAdminApi([])
+        for node in [
+            self._node("terminating", "terminate held: references remain"),
+            self._node("terminating", fenced=True),
+            self._node("drained", "terminate refused: report not empty"),
+            self._node("drained", "terminate refused: report not empty", fenced=True),
+        ]:
+            self._tick(api, rollout.TerminateState(), node, 0)
+        assert api.posts == []
+        assert "terminate held: references remain" in capsys.readouterr().out
+
+        # A fresh drained generation, with no prior refusal or fence, may be
+        # resumed. Its acceptance alone doesn't free a slot or grow the target.
+        drained = self._node("drained")
+        self._tick(api, rollout.TerminateState(), drained, 0)
+        assert api.posts == [drained.admin.id]
+        fresh = make_node_status(instance_id="i-next", admin=make_admin_node(node_id="next"))
+        assert rollout.pick_drain_candidates([drained, fresh], 1) == []
+        terminating_aws = dataclasses.replace(drained, admin=None, lifecycle_state="Terminating")
+        assert rollout.pick_drain_candidates([terminating_aws, fresh], 1) == []
+        assert rollout.pick_drain_candidates([fresh], 1) == [fresh]
+
+    def test_refusal_retry_does_not_transfer_to_a_new_generation(self) -> None:
+        state, api = rollout.TerminateState(), _RowBackedAdminApi([])
+        drained = self._node("drained")
+        refused = self._node("drained", "terminate refused: report not empty")
+        self._tick(api, state, drained, 0)
+        self._tick(api, state, refused, 20)
+        newer = dataclasses.replace(
+            drained, admin=dataclasses.replace(drained.admin, drain_generation=2),
+        )
+        self._tick(api, state, newer, 140)
+        assert api.posts == [drained.admin.id]
+
+    def test_transient_redrive_refusal_keeps_one_accepted_redrive_available(self) -> None:
+        state = rollout.TerminateState()
+        drained = self._node("drained")
+        refused = self._node("drained", "terminate refused: report not empty")
+        answers = iter([None, {"current_drain_phase": "terminating"}, None])
+        calls = []
+
+        def terminate(node_id):
+            calls.append(node_id)
+            return next(answers)
+
+        api = SimpleNamespace(terminate=terminate)
+        for node, now in [(drained, 0), (refused, 20), (refused, 140),
+                          (refused, 141), (refused, 260), (refused, 500)]:
+            self._tick(api, state, node, now)
+        assert calls == [drained.admin.id] * 3
+
+
+def test_rollout_exits_incomplete_after_a_no_progress_timeout(monkeypatch, capsys) -> None:
+    cfg = rollout.parse_args([
+        "--eks-cluster-name", "example", "--source-mng", "source",
+        "--target-mng", "target", "--cohort", "new", "--space-api", "https://example.invalid",
+        "--aws-region", "us-east-1", "--max-concurrent-node-drains", "1",
+        "--initial-source-desired-size", "1", "--rollout-kind", "lt",
+        "--no-progress-timeout", "10",
+    ])
+    mng = TestComputeTargetDesired()._mng(desired=1, max_size=1)
+    monkeypatch.setattr(rollout, "describe_mng", lambda *_: mng)
+    monkeypatch.setattr(rollout, "kubectl_target_nodes_by_taint", lambda *_: ({"new"}, set(), set()))
+    clock = iter([0, 11])
+    monkeypatch.setattr(rollout.time, "monotonic", lambda: next(clock))
+    assert rollout.run_loop(cfg, SimpleNamespace(eks=None), None) == 2
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert events[-1]["event"] == "evacuation_incomplete"
+    assert "no source capacity decrement" in events[-1]["reason"]
 
 
 class TestTerminateWaveDefersToTheGuard:

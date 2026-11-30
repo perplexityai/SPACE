@@ -19,13 +19,11 @@ migration. This script does the per-node sequencing:
     `min` just before issuing terminates, then re-reconcile on the next
     iteration.
   * Issues `POST /admin/api/v1/nodes/{id}:drain
-    {"replace_after_terminate": false, "mode": "forced",
+    {"replace_after_terminate": false, "engine": "v2", "hold_seconds": 0,
     "require_undrained": true}` against the SPACE admin API for up to
     `--max-concurrent-node-drains` source nodes at a time.
-    `mode` is explicit because the API default is `gentle`, which waits for
-    residents to leave on their own and would stall a wave on any long-lived
-    sandbox. ASG terminate-with-decrement decrements source
-    `desired`; the next loop iteration pulls `min` and `max` to match.
+    The API checks stopped-sandbox admission. ASG terminate-with-decrement
+    decrements source `desired`; the next iteration pulls `min` and `max` to match.
   * Polls AWS + the SPACE admin API for drain progress and emits structured
     JSON-line telemetry on stdout.
   * Idempotent: re-running mid-rollout reads current state from AWS and the
@@ -34,7 +32,8 @@ migration. This script does the per-node sequencing:
 Inputs:
     --eks-cluster-name, --source-mng, --target-mng, --cohort,
     --max-concurrent-node-drains, --headroom-count, --space-api, --aws-region,
-    --k8s-context, --stuck-threshold, --poll-interval, --dry-run.
+    --k8s-context, --stuck-threshold, --no-progress-timeout, --poll-interval,
+    --dry-run.
 
 Authentication:
     AWS via the standard env / SSO chain (use the project `aws-sso-*` shell
@@ -53,7 +52,7 @@ import os
 import subprocess
 import sys
 import time
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import boto3
 import botocore.exceptions
@@ -98,12 +97,15 @@ class Event(enum.StrEnum):
     WAITING_TARGET_READY = "waiting_target_ready"
     WAITING_SOURCE_DESIRED_ZERO = "waiting_source_desired_zero"
     EVACUATION_COMPLETE = "evacuation_complete"
+    EVACUATION_INCOMPLETE = "evacuation_incomplete"
     DRAIN_STARTED = "drain_started"
+    DRAIN_REFUSED = "drain_refused"
     DRAIN_SKIPPED_ALREADY_DRAINING = "drain_skipped_already_draining"
     DRAIN_SKIPPED_PHASE_UNREADABLE = "drain_skipped_phase_unreadable"
     DRAIN_COMMITTED_SUBSTRATE_PATCH_FAILED = "drain_committed_substrate_patch_failed"
     DRAIN_WAVE_MADE_NO_PROGRESS = "drain_wave_made_no_progress"
     TERMINATE_STARTED = "terminate_started"
+    TERMINATE_CONTROLLER_BLOCKED = "terminate_controller_blocked"
     TERMINATE_BLOCKED_ACTIVE_SANDBOXES = "terminate_blocked_active_sandboxes"
     TERMINATE_BLOCKED_PHASE_DRIFT = "terminate_blocked_phase_drift"
     TERMINATE_REFUSED_UNKNOWN = "terminate_refused_unknown"
@@ -272,22 +274,6 @@ class Ec2Instance:
 ADMIN_API_PREFIX = "/admin/api/v1"
 
 
-def resolved_drain_mode(raw: str | None) -> str:
-    """Resolve a raw `drain_mode` the way the control plane does.
-
-    Mirrors `NodeDrainMode::from_column_str`: NULL and any unrecognized value
-    read as `gentle`, so a mode nobody set — or one this build cannot parse —
-    never selects the evacuating branch. Mirrored rather than referenced because
-    this process has no access to that code, and kept to a single function so
-    there is one place to correct if the closed set ever grows.
-
-    Used only for reporting. Nothing here decides anything on a mode; the
-    endpoint owns that, and duplicating a safety rule for a decision would be
-    the wrong trade.
-    """
-    return raw if raw in ("gentle", "forced") else "gentle"
-
-
 @dataclasses.dataclass(frozen=True)
 class NodeDrainRead:
     """The drain columns of one node, as the pre-POST re-read in
@@ -295,7 +281,7 @@ class NodeDrainRead:
     endpoint not to compute them."""
 
     drain_phase: str | None
-    drain_mode: str | None
+    drain_engine: str | None
     terminate_decrement_capacity: bool
 
 
@@ -309,6 +295,17 @@ class MalformedAdminResponse(Exception):
     elsewhere, a future response shape — because `dict.get` turns every one of
     those into a plausible-looking default.
     """
+
+
+class DrainRefused(Exception):
+    def __init__(self, code: str, reason: str, retry_after: int = 0):
+        super().__init__(reason)
+        self.code = code
+        self.retry_after = retry_after
+
+
+class DrainV2Disabled(Exception):
+    pass
 
 
 @dataclasses.dataclass(frozen=True)
@@ -327,12 +324,11 @@ class AdminNode:
     # `replace_after_terminate=false`) means the ASG would auto-replace the
     # terminated node, breaking the rollout invariant.
     terminate_decrement_capacity: bool
-    # The mode of the drain in flight, as the admin API reports it. Carried so a
-    # refusal can name *which* kind of drain it declined to escalate: an
-    # inherited `gentle` one is the destructive case, a `forced` one is our own
-    # after a restart. Last, with a default, so the many fixtures that build this
-    # struct without it keep working — nothing but the skip event reads it.
-    drain_mode: str | None = None
+    role: str | None = None
+    drain_engine: str | None = None
+    drain_generation: int | None = None
+    drain_fenced: bool | None = None
+    drain_last_error: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -553,7 +549,7 @@ class AdminApi:
             )
         return NodeDrainRead(
             drain_phase=row.get("drain_phase"),
-            drain_mode=row.get("drain_mode"),
+            drain_engine=row.get("drain_engine"),
             terminate_decrement_capacity=bool(
                 row.get("terminate_decrement_capacity", False)
             ),
@@ -561,19 +557,14 @@ class AdminApi:
 
     def drain(self, node_id: str, replace_after_terminate: bool) -> bool:
         url = f"{self.base_url}{ADMIN_API_PREFIX}/nodes/{node_id}:drain"
-        # `mode` is explicit because the API default is `gentle` — cordon and
-        # wait for residents to leave on their own. A blue/green MNG rollout
-        # replaces the node, so waiting on a long-lived sandbox would stall the
-        # wave indefinitely; the rollout accepts the per-node evacuation
-        # disruption in exchange for bounded progress.
-        #
         # `require_undrained` makes the POST start-only: the endpoint refuses
         # it with a 409 if the node already has any drain phase, checked under
         # the same row lock as the write. That is what keeps this request from
         # ever escalating a drain somebody else started.
         body = {
             "replace_after_terminate": replace_after_terminate,
-            "mode": "forced",
+            "engine": "v2",
+            "hold_seconds": 0,
             "require_undrained": True,
         }
 
@@ -582,10 +573,8 @@ class AdminApi:
         #
         # `pick_drain_candidates` filters on the tick's `list_nodes()` snapshot,
         # so a drain someone else started inside the snapshot window still looks
-        # like `DrainPhase.NONE` here. The admin `:drain` endpoint accepts a
-        # forced request against a gentle-draining node and escalates it in
-        # place, so posting on that stale read could escalate a human's gentle
-        # drain and arm the stale-transient sweep, with no operator in the loop.
+        # like `DrainPhase.NONE` here. A repeat against a v2 drain can shorten
+        # its hold; this job must not shorten a drain it didn't start.
         #
         # Safety doesn't rest on this read: `require_undrained` in the body
         # makes the endpoint refuse the POST under its row lock, which also
@@ -615,23 +604,12 @@ class AdminApi:
                 reason="admin row not found",
             )
             return False
-        if current.drain_phase is not None:
+        if current.drain_phase is not None or current.drain_engine == "v2":
             emit_event(
                 Event.DRAIN_SKIPPED_ALREADY_DRAINING,
                 node_id=node_id,
                 drain_phase=current.drain_phase,
-                # Both the raw column and its resolution, because for this
-                # field they carry different information and the operator
-                # needs both. `AdminNodeResponse.drain_mode` is
-                # `skip_serializing_if = "Option::is_none"`, so a node
-                # draining with `drain_mode IS NULL` omits the key entirely
-                # and the raw value here is `None` — and NULL resolves to
-                # *gentle*, which is the destructive case this refusal exists
-                # to name. Reporting only the raw value would print `null` for
-                # exactly the drain worth paging on, while an explicit
-                # `"gentle"` printed normally.
-                drain_mode=current.drain_mode,
-                drain_mode_resolved=resolved_drain_mode(current.drain_mode),
+                drain_engine=current.drain_engine,
                 terminate_decrement_capacity=current.terminate_decrement_capacity,
             )
             return False
@@ -644,6 +622,31 @@ class AdminApi:
             )
             return True
         resp = self.session.post(url, json=body, timeout=self.timeout)
+        message = self._response_field(resp, "error") if resp.status_code in (400, 409) else None
+        if resp.status_code == 400 and message == "drain engine v2 is not enabled on this cluster":
+            raise DrainV2Disabled(message)
+        if resp.status_code == 409:
+            code = self._response_field(resp, "code")
+            if isinstance(message, str) and message.startswith("undrain still finishing:"):
+                code = "drain_v2_in_progress"
+            if code in (
+                "drain_v2_stopped_sandboxes",
+                "drain_v2_evacuation_cap",
+                "drain_v2_node_heartbeat_stale",
+                "drain_v2_in_progress",
+            ):
+                delay = resp.headers.get("Retry-After", "")
+                raise DrainRefused(
+                    code, message or code,
+                    int(delay) if delay.isascii() and delay.isdecimal() else 60,
+                )
+            # These node-local endpoint refusals have no machine-readable code.
+            if isinstance(message, str) and message.startswith((
+                "drain engine v2 drains Kubernetes nodes only",
+                "drain engine v2 drains worker nodes only",
+                "drain engine v2 needs the node's EC2 instance recorded",
+            )):
+                raise DrainRefused("node_ineligible", message)
         if (
             resp.status_code == 409
             and self._response_field(resp, "current_drain_phase") is not None
@@ -765,17 +768,24 @@ class AdminApi:
 
 
 def parse_admin_node(row: dict[str, Any]) -> AdminNode:
+    drain = row.get("drain")
+    if not isinstance(drain, dict):
+        drain = {}
     return AdminNode(
         id=row["id"],
         k8s_node_name=row.get("k8s_node_name"),
         address=row.get("address"),
         drain_phase=row.get("drain_phase"),
-        drain_mode=row.get("drain_mode"),
         drain_started_at=parse_rfc3339(row.get("drain_started_at")),
         state=row.get("state"),
         sandboxes_active=int(row.get("sandboxes_active", 0)),
         sandboxes_local_snapshots=int(row.get("sandboxes_local_snapshots", 0)),
         terminate_decrement_capacity=bool(row.get("terminate_decrement_capacity", False)),
+        role=row.get("role"),
+        drain_engine=row.get("drain_engine"),
+        drain_generation=drain.get("generation"),
+        drain_fenced=drain.get("fenced"),
+        drain_last_error=row.get("drain_last_error"),
     )
 
 
@@ -1047,8 +1057,8 @@ def correlate_nodes(
 def pick_drain_candidates(
     source: list[NodeStatus],
     max_concurrent_node_drains: int,
-    stuck_node_ids: frozenset[str] = frozenset(),
     already_drained_ids: frozenset[str] = frozenset(),
+    unavailable_ids: frozenset[str] = frozenset(),
 ) -> list[NodeStatus]:
     """Return source nodes to issue `:drain` against on this tick.
 
@@ -1061,21 +1071,14 @@ def pick_drain_candidates(
     them toward the cap keeps `1 <= k <= H` honored across the
     drain → drained → terminate → ASG decrement → target grow cycle.
 
-    Stuck nodes (already flagged via the `--stuck-threshold` guard) do not
-    consume a drain slot — without this exclusion a single stuck node would
-    deadlock the rest of the wave at concurrency caps of 1.
+    Stuck drains still consume local headroom. The API independently enforces
+    its cluster-wide evacuation cap; a refusal there cannot consume a local slot.
 
     `already_drained_ids` lists node IDs the orchestrator has POSTed `:drain`
     to in this process, so a stale `list_nodes()` read between drain commit
     and the next tick does not re-POST.
 
-    The admin `:drain` endpoint accepts a forced request against a
-    gentle-draining node and escalates it in place, so a POST reaching an
-    inherited drain would be destructive: evacuation plus the stale-transient
-    sweep. This orchestrator never sends one. Every POST carries
-    `require_undrained: true`, which the endpoint checks under its row lock,
-    so a node that has any drain phase by the time the POST is served is a 409
-    and nothing is written.
+    Every POST is start-only, so a stale listing cannot shorten another hold.
 
     `pick_drain_candidates` only ever offers `DrainPhase.NONE` nodes, so a node
     already draining is excluded on any tick that sees it as such. Two windows
@@ -1121,15 +1124,6 @@ def pick_drain_candidates(
     # counting all three, the picker would start a new wave before the
     # prior wave's target slot was freed by the next-tick
     # `compute_target_desired` grow.
-    # The stuck-node exclusion is scoped to `DRAINING` only. A node flagged
-    # stuck while in `draining` is excluded from the in-progress count so the
-    # rest of the wave isn't deadlocked at `k=1`. But if that node later
-    # progresses to `drained` or `terminating`, its evacuated sandboxes are
-    # still occupying target capacity — counting it normally from that point
-    # on keeps `1 <= k <= H` honored. Without this scope, a recovered stuck
-    # node would stay excluded permanently (its ID is sticky in
-    # `stuck_logged`) and the next tick could start an extra drain wave,
-    # overrunning `H`.
     in_progress = sum(
         1
         for n in source
@@ -1138,17 +1132,12 @@ def pick_drain_candidates(
             or (
                 n.rollout_phase == DrainPhase.NONE
                 and n.admin is not None
-                and n.admin.id in already_drained_ids
+                and (n.admin.id in already_drained_ids or n.admin.drain_engine == "v2")
             )
             or (
                 n.rollout_phase == DrainPhase.GONE
                 and n.lifecycle_state in ASG_TERMINATING_STATES
             )
-        )
-        and not (
-            n.admin is not None
-            and n.admin.id in stuck_node_ids
-            and n.rollout_phase == DrainPhase.DRAINING
         )
     )
     slots = max(0, max_concurrent_node_drains - in_progress)
@@ -1159,7 +1148,11 @@ def pick_drain_candidates(
         for n in source
         if n.rollout_phase == DrainPhase.NONE
         and n.admin is not None
+        and n.admin.role == "worker"
+        and n.admin.drain_phase is None
+        and n.admin.drain_engine is None
         and n.admin.id not in already_drained_ids
+        and n.admin.id not in unavailable_ids
     ]
     return _distribute_picks_across_azs(candidates, slots)
 
@@ -1252,6 +1245,11 @@ def pick_terminate_candidates(
             for n in source
             if n.rollout_phase == DrainPhase.DRAINED
             and n.admin is not None
+            and n.admin.role == "worker"
+            and n.admin.drain_engine == "v2"
+            and n.admin.drain_generation is not None
+            and n.admin.drain_fenced is False
+            and n.lifecycle_state not in ASG_TERMINATING_STATES
             and n.admin.id not in already_terminated_ids
             and n.admin.terminate_decrement_capacity
         ),
@@ -1263,12 +1261,58 @@ def pick_terminate_candidates(
 class TerminateState:
     """What the terminate wave remembers between ticks."""
 
-    # Nodes whose `:terminate` POST was accepted; never re-POSTed.
+    # Accepted by the API, not necessarily fenced or dispatched.
     issued: set[str] = dataclasses.field(default_factory=set)
+    accepted: dict[str, tuple[str, int | None, str | None]] = dataclasses.field(default_factory=dict)
+    redriven: set[str] = dataclasses.field(default_factory=set)
+    controller_error: dict[str, str] = dataclasses.field(default_factory=dict)
     # Node id -> monotonic time before which a refused node isn't re-POSTed.
     retry_after: dict[str, float] = dataclasses.field(default_factory=dict)
     # Node id -> the event its refusal was last reported under, and when.
     reported: dict[str, tuple[Event, float]] = dataclasses.field(default_factory=dict)
+
+
+def observe_terminations(
+    source: list[NodeStatus], state: TerminateState, *, cohort: str, now: float
+) -> None:
+    for ns in source:
+        node = ns.admin
+        if node is None or node.drain_engine != "v2":
+            continue
+        node_id = node.id
+        error = node.drain_last_error or ""
+        refused = ns.rollout_phase == DrainPhase.DRAINED and error.startswith("terminate refused:")
+        if ns.rollout_phase == DrainPhase.DRAINED and (
+            node.drain_generation is None or node.drain_fenced is None
+        ):
+            error = error or "cannot read the v2 drain generation or fence"
+        elif not refused and ns.rollout_phase != DrainPhase.TERMINATING:
+            error = ""
+        if not error:
+            state.controller_error.pop(node_id, None)
+            continue
+        if state.controller_error.get(node_id) != error:
+            state.controller_error[node_id] = error
+            emit_event(
+                Event.TERMINATE_CONTROLLER_BLOCKED, cohort=cohort, node_id=node_id,
+                instance_id=ns.instance_id, drain_phase=node.drain_phase, error=error,
+            )
+        if not refused or node.drain_fenced is not False:
+            continue
+        accepted = state.accepted.get(node_id)
+        if (
+            accepted is not None
+            and accepted[:2] == (ns.instance_id, node.drain_generation)
+            and accepted[2] != error
+            and node_id not in state.redriven
+        ):
+            # Only re-drive a refusal of our own accepted request, once. A
+            # restart cannot prove that an existing refusal has retry budget.
+            state.redriven.add(node_id)
+            state.issued.discard(node_id)
+            state.retry_after[node_id] = now + TERMINATE_BLOCKED_RETRY_SEC
+        elif node_id not in state.redriven:
+            state.issued.add(node_id)
 
 
 def run_terminate_pass(
@@ -1311,9 +1355,18 @@ def run_terminate_pass(
         node_id = ns.admin.id
         if state.retry_after.get(node_id, float("-inf")) > now:
             continue
+        if node_id in state.redriven:
+            accepted = state.accepted[node_id]
+            if accepted[:2] != (ns.instance_id, ns.admin.drain_generation):
+                state.issued.add(node_id)
+                continue
+            state.retry_after[node_id] = now + TERMINATE_BLOCKED_RETRY_SEC
         refusal = api.terminate(node_id)
         if refusal is None:
             state.issued.add(node_id)
+            state.accepted[node_id] = (
+                ns.instance_id, ns.admin.drain_generation, ns.admin.drain_last_error,
+            )
             state.retry_after.pop(node_id, None)
             emit_event(
                 Event.TERMINATE_STARTED,
@@ -1321,6 +1374,7 @@ def run_terminate_pass(
                 node_id=node_id,
                 k8s_node_name=ns.admin.k8s_node_name,
                 instance_id=ns.instance_id,
+                stage="request_accepted",
             )
             continue
         if "current_drain_phase" in refusal:
@@ -1579,6 +1633,7 @@ class Config:
     # operator step of remembering to `read -s` / `read "VAR?…"` in the
     # right shell dialect before launching the script.
     prompt_login: bool
+    no_progress_timeout_sec: int
 
 
 def reconcile_mng_xxx(
@@ -1759,6 +1814,7 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
     last_phase: dict[str, str] = {}
     stuck_logged: set[str] = set()
     drain_issued: set[str] = set()
+    admission = DrainAdmission()
     untainted_target_nodes: set[str] = set()
     terminate_state = TerminateState()
     snapshot_blocked_logged: set[str] = set()
@@ -1860,7 +1916,19 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
         dry_run=cfg.dry_run,
     )
 
+    last_decrement = time.monotonic()
+    lowest_source_desired = initial_source.desired_size
+    remaining = []
     while True:
+        now = time.monotonic()
+        if now - last_decrement >= cfg.no_progress_timeout_sec:
+            emit_event(
+                Event.EVACUATION_INCOMPLETE, cohort=cfg.cohort,
+                reason="no source capacity decrement within the no-progress timeout",
+                drains_may_still_be_in_flight=True,
+                remaining=remaining,
+            )
+            return 2
         try:
             source_mng = describe_mng(aws.eks, cfg.cluster, cfg.source_mng)
             target_mng = describe_mng(aws.eks, cfg.cluster, cfg.target_mng)
@@ -1874,6 +1942,22 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
             source = correlate_nodes(source_asg_inst, ec2_by_id, admin_nodes, ready)
             target = correlate_nodes(target_asg_inst, ec2_by_id, admin_nodes, ready)
 
+            observe_terminations(source, terminate_state, cohort=cfg.cohort, now=now)
+            remaining = [
+                {
+                    "instance_id": n.instance_id,
+                    "node_id": n.admin.id if n.admin else None,
+                    "phase": n.rollout_phase,
+                    "reason": (
+                        n.admin.drain_last_error or admission.reasons.get(n.admin.id)
+                        if n.admin else None
+                    ),
+                }
+                for n in source
+            ]
+            if source_mng.desired_size < lowest_source_desired:
+                lowest_source_desired = source_mng.desired_size
+                last_decrement = now
             emit_phase_transitions(source, last_phase, mng="source", cohort=cfg.cohort)
             detect_stuck(source, cfg.stuck_threshold_sec, stuck_logged, cohort=cfg.cohort)
 
@@ -2384,6 +2468,19 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
             # always >= the in-memory pre-grow value, which preserves
             # the gate's behavior on ticks where no grow was needed.
             needed_target = want_desired
+            all_skipped = bool(source) and all(
+                n.admin and n.admin.id in admission.skipped and n.rollout_phase == DrainPhase.NONE
+                for n in source
+            )
+            if (
+                all_skipped and target_mng.status == "ACTIVE"
+                and target_mng.desired_size >= needed_target and tgt_ready >= needed_target
+            ):
+                emit_event(
+                    Event.EVACUATION_INCOMPLETE, cohort=cfg.cohort,
+                    reason="remaining source nodes refused drain admission", remaining=remaining,
+                )
+                return 2
             if tgt_ready < needed_target:
                 emit_event(
                     Event.WAITING_TARGET_READY,
@@ -2391,12 +2488,14 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                     target_ready=tgt_ready,
                     needed=needed_target,
                 )
-            else:
+            elif now >= admission.capped_until:
                 to_drain = pick_drain_candidates(
                     source,
                     cfg.max_concurrent_node_drains,
-                    stuck_node_ids=frozenset(stuck_logged),
                     already_drained_ids=frozenset(drain_issued),
+                    unavailable_ids=frozenset(admission.skipped) | frozenset(
+                        node_id for node_id, until in admission.deferred.items() if now < until
+                    ),
                 )
                 # x/x/x shrink prep: lower source `min` so ASG's
                 # terminate-with-decrement is allowed to run on every node
@@ -2418,6 +2517,7 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                     cohort=cfg.cohort,
                     drain_issued=drain_issued,
                     last_phase=last_phase,
+                    admission=admission,
                 )
 
             # Drive `drained -> terminating` from the orchestrator regardless
@@ -2496,6 +2596,12 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                 )
 
             time.sleep(cfg.poll_interval_sec)
+        except DrainV2Disabled as exc:
+            emit_event(
+                Event.EVACUATION_INCOMPLETE, cohort=cfg.cohort,
+                reason=str(exc), drains_may_still_be_in_flight=True, remaining=remaining,
+            )
+            return 2
         except KeyboardInterrupt:
             emit_event(Event.INTERRUPTED, cohort=cfg.cohort)
             return 130
@@ -2586,6 +2692,14 @@ PHASE_TO_EVENT: dict[DrainPhase, Event] = {
 }
 
 
+@dataclasses.dataclass
+class DrainAdmission:
+    skipped: set[str] = dataclasses.field(default_factory=set)
+    deferred: dict[str, float] = dataclasses.field(default_factory=dict)
+    reasons: dict[str, str] = dataclasses.field(default_factory=dict)
+    capped_until: float = 0
+
+
 def issue_drain_wave(
     api: AdminApi,
     to_drain: list[NodeStatus],
@@ -2598,6 +2712,8 @@ def issue_drain_wave(
     # parameter as `dict[str, DrainPhase]` made mypy reject the call outright,
     # because `dict` is invariant in its value type.
     last_phase: dict[str, str],
+    admission: DrainAdmission | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
     """POST `:drain` for each candidate. Returns how many were actually issued.
 
@@ -2623,12 +2739,34 @@ def issue_drain_wave(
     and the count issued. Deciding it from the return value alone conflated an
     all-refused wave with an empty one, since both give zero.
     """
+    if admission is None:
+        admission = DrainAdmission()
     issued_count = 0
     for ns in to_drain:
         assert ns.admin is not None
         try:
             issued = api.drain(ns.admin.id, replace_after_terminate=False)
+        except DrainRefused as refusal:
+            node_id = ns.admin.id
+            admission.reasons[node_id] = str(refusal)
+            emit_event(
+                Event.DRAIN_REFUSED, cohort=cohort, node_id=node_id,
+                instance_id=ns.instance_id, code=refusal.code, reason=str(refusal),
+                retry_after=refusal.retry_after,
+            )
+            if refusal.code == "drain_v2_evacuation_cap":
+                admission.capped_until = clock() + refusal.retry_after
+                break
+            if refusal.code in ("drain_v2_stopped_sandboxes", "node_ineligible"):
+                admission.skipped.add(node_id)
+            else:
+                admission.deferred[node_id] = clock() + refusal.retry_after
+            continue
+        except DrainV2Disabled:
+            raise
         except Exception as err:  # noqa: BLE001 - per-node containment
+            admission.reasons[ns.admin.id] = str(err)
+            admission.deferred[ns.admin.id] = clock() + 60
             emit_event(
                 Event.TICK_ERROR,
                 cohort=cohort,
@@ -2639,6 +2777,7 @@ def issue_drain_wave(
             continue
         if not issued:
             continue
+        admission.reasons.pop(ns.admin.id, None)
         drain_issued.add(ns.admin.id)
         issued_count += 1
         emit_event(
@@ -2753,6 +2892,12 @@ def parse_args(argv: list[str] | None = None) -> Config:
         help=f"Seconds before flagging a node as stuck in draining (default: {DEFAULT_STUCK_THRESHOLD_SEC})",
     )
     p.add_argument(
+        "--no-progress-timeout",
+        type=int,
+        default=7200,
+        help="Seconds without a source capacity decrement before exiting incomplete (default: 7200)",
+    )
+    p.add_argument(
         "--poll-interval",
         type=int,
         default=DEFAULT_POLL_INTERVAL_SEC,
@@ -2831,6 +2976,8 @@ def parse_args(argv: list[str] | None = None) -> Config:
     )
     if args.max_concurrent_node_drains < 1:
         p.error("--max-concurrent-node-drains must be >= 1")
+    if args.no_progress_timeout < 1:
+        p.error("--no-progress-timeout must be >= 1")
     if headroom < args.max_concurrent_node_drains:
         # `k > H` would leave each drain wave with fewer free target slots
         # than migrating sandboxes; the script would block waiting for
@@ -2858,6 +3005,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
         aws_region=args.aws_region,
         kubectl_context=args.k8s_context,
         stuck_threshold_sec=args.stuck_threshold,
+        no_progress_timeout_sec=args.no_progress_timeout,
         poll_interval_sec=args.poll_interval,
         dry_run=args.dry_run,
         token_env=args.token_env,

@@ -137,20 +137,11 @@ first real rollout.
   MNG (its `cohort_taint_key` must be the default). Without this, evacuation pods
   schedule against the incumbent pool (or stay `Pending`), defeating
   the rollout.
-- **Per-drain `replace_after_terminate` flag**. The
-  orchestration script posts `:drain` with `mode: forced`,
-  `replace_after_terminate: false` and `require_undrained: true`, so the
-  incumbent MNG shrinks monotonically (`forced` because the default drain
-  mode is gentle, which waits for residents instead of evacuating them) and
-  the request can never escalate a drain somebody else started. A hand
-  drain with `space-admin-cli drain-node` has no start-only precondition.
-  Against a node already gentle-draining, `--forced` alone escalates the
-  drain in place on its existing terms; adding
-  `--no-replace-after-terminate` escalates only if the drain in flight was
-  started with `replace_after_terminate: false` (by that flag or the
-  API), and is a 409 otherwise, because a drain's replacement intent
-  is fixed when it starts. The `nodes.terminate_decrement_capacity` column and
-  the corresponding `Ec2InstanceTerminator` path are already on `main`.
+- **Drain v2 must be enabled.** The script starts worker drains with
+  `engine: v2`, `hold_seconds: 0`,
+  `replace_after_terminate: false` and `require_undrained: true`.
+  The incumbent MNG shrinks on termination and the request can't shorten
+  someone else's drain. The script will not fall back to v1.
 
 **Still pending — wire up before the first real rollout:**
 
@@ -179,12 +170,13 @@ monotonically increasing `workers-N` index.
    the steady-state pool's instance types, capacity type and subnets.
 2. **Drive the rollout.** The operator runs the rollout script. It
    ratchets the new MNG's `desired_size` up wave-by-wave, calls the
-   admin `:drain` endpoint on incumbent nodes with
-   `replace_after_terminate=false` and `mode=forced`, and waits for the
-   cluster-controller to evacuate sandboxes onto the new MNG. The mode
-   is explicit because the endpoint's default is `gentle`, which cordons
-   and waits for residents to leave on their own — a rollout replacing
-   the node cannot wait on a long-lived sandbox.
+   admin `:drain` endpoint on eligible incumbent workers, and waits for
+   durability and then the controller's AWS termination. The target ratchets
+   on the observed source capacity decrement, not on the `:terminate` HTTP
+   response. Watch `drain_refused` and `terminate_controller_blocked`;
+   `evacuation_incomplete` means the rollout did not finish, including when
+   no source capacity decrement is observed for `--no-progress-timeout`
+   seconds (default: 7200). Don't run cleanup on that result.
 3. **Cleanup PR.** Once `workers-N` (the incumbent) has reached zero
    nodes, a follow-up Terraform PR
    - holds `workers-N` in Terraform at `desired_size = 0` as the
