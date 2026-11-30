@@ -240,11 +240,11 @@ pub async fn lease_items(
 /// Like [`lease_items`], but scans from `after` around the pending ring
 /// (wrapping back to the start when fewer than `scan_limit` pending items
 /// follow `after`) and advances `after` across the scanned window so items
-/// released back to `pending` or parked on a saturated node don't starve
-/// unsaturated nodes behind `scan_limit`. When an item is claimed before a
-/// saturated-node skip in the same window, `after` stops at that last pre-skip
-/// claim so the skipped node item is reconsidered ahead of later claims once a
-/// slot opens.
+/// released back to `pending` or parked on an unreachable node don't starve
+/// eligible items behind `scan_limit`. When a candidate is skipped on a
+/// saturated node, `after` stops at the last item claimed before that skip (or
+/// stays unchanged when the first candidate was skipped); when leasing is
+/// refused by the cluster cap or failure budget, `after` stays unchanged.
 ///
 /// For [`CampaignKind::Templates`], the ring is newest-first by each release's
 /// `version_created_at` (matching `template_release_store::catalog::list_latest`
@@ -347,39 +347,25 @@ async fn lease_in(
         only_subjects,
         after,
         ring_cursor,
+        per_cluster: 0,
+        failure_budget: 0,
+        in_cluster: 0,
+        can_advance_cursor: false,
         last_scanned: None,
         skipped_on_saturated_node: false,
         cursor_before_saturated_skip: None,
     };
     let leased = pplx_space_rollout_queue::claim(&mut claiming, lease, scan_limit).await;
     let next_cursor = match &leased {
-        Ok(items) if claiming.skipped_on_saturated_node => claiming
-            .cursor_before_saturated_skip
-            .or_else(|| items.first().map(|item| item.subject_id))
-            .or(claiming.last_scanned),
-        Ok(items) => items
-            .last()
-            .map(|item| item.subject_id)
-            .or(claiming.last_scanned),
+        Ok(_) if claiming.skipped_on_saturated_node => claiming.cursor_before_saturated_skip,
+        Ok(items) => items.last().map(|item| item.subject_id).or(claiming
+            .can_advance_cursor
+            .then_some(claiming.last_scanned)
+            .flatten()),
         Err(_) => None,
     };
     let leased = end_transaction(tx, leased).await?;
     Ok((leased, next_cursor))
-}
-
-/// Like [`lease_items`], restricted to `subject_ids` in caller order.
-pub async fn lease_selected_items(
-    db: &Db,
-    campaign_id: CampaignId,
-    subject_ids: &[uuid::Uuid],
-    lease: Duration,
-    scan_limit: u32,
-) -> Result<Vec<LeasedItem>, LeaseError> {
-    if subject_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (leased, _) = lease_in(db, campaign_id, Some(subject_ids), None, lease, scan_limit).await?;
-    Ok(leased)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -401,6 +387,10 @@ struct Claiming<'c, 't, 's> {
     only_subjects: Option<&'s [uuid::Uuid]>,
     after: Option<uuid::Uuid>,
     ring_cursor: bool,
+    per_cluster: u64,
+    failure_budget: u64,
+    in_cluster: u64,
+    can_advance_cursor: bool,
     last_scanned: Option<uuid::Uuid>,
     skipped_on_saturated_node: bool,
     cursor_before_saturated_skip: Option<uuid::Uuid>,
@@ -422,7 +412,10 @@ impl FailedItems for Claiming<'_, '_, '_> {
     type Error = LeaseError;
 
     async fn failed(&mut self) -> Result<u64, LeaseError> {
-        Ok(crate::phase::count_failed(self.tx, self.campaign_id).await?)
+        let failed = crate::phase::count_failed(self.tx, self.campaign_id).await?;
+        self.can_advance_cursor =
+            failed < self.failure_budget && self.in_cluster < self.per_cluster;
+        Ok(failed)
     }
 }
 
@@ -466,6 +459,9 @@ impl ClaimStore for Claiming<'_, '_, '_> {
             per_cluster_u64
         };
         let effective_per_cluster = i64::try_from(effective_u64).unwrap_or(i64::MAX);
+        let failure_budget = u64::try_from(failure_budget).unwrap_or(0);
+        self.per_cluster = effective_u64;
+        self.failure_budget = failure_budget;
         Ok(Some((
             LeaseHeader {
                 kind,
@@ -479,7 +475,7 @@ impl ClaimStore for Claiming<'_, '_, '_> {
             Pacing {
                 canary,
                 per_header: per_cluster_u64,
-                failure_budget: u64::try_from(failure_budget).unwrap_or(0),
+                failure_budget,
             },
         )))
     }
@@ -540,7 +536,6 @@ impl ClaimStore for Claiming<'_, '_, '_> {
             )
             .await?
         };
-        self.last_scanned = last_scanned;
         let mut in_cluster = 0_u64;
         for (node_id, count) in in_flight {
             // count(*) is never negative.
@@ -549,6 +544,10 @@ impl ClaimStore for Claiming<'_, '_, '_> {
             if let Some(node_id) = node_id {
                 *self.on_node.entry(node_id).or_default() += count;
             }
+        }
+        self.in_cluster = in_cluster;
+        if in_cluster < self.per_cluster {
+            self.last_scanned = last_scanned;
         }
         Ok(Candidates {
             in_flight: in_cluster,

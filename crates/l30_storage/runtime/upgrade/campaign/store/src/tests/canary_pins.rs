@@ -194,11 +194,61 @@ async fn ring_cursor_selected_order_and_saturated_node_skip_across_kinds() -> Te
     reset_all(pool, s_cid).await?;
     assert_eq!(after_ids(&db, s_cid, &mut ring, 4).await?, [s[1], s[3]]);
     reset_all(pool, s_cid).await?;
+    assert_eq!(sel_ids(&db, s_cid, &[s[0]], 1).await?, [s[0]]);
+    let mut none_cur = None;
+    assert!(after_ids(&db, s_cid, &mut none_cur, 2).await?.is_empty() && none_cur.is_none());
+    assert_eq!(
+        (after_ids(&db, s_cid, &mut none_cur, 3).await?, none_cur),
+        (vec![s[3]], None)
+    );
+    reset_all(pool, s_cid).await?;
     let mut live = None;
-    let first = after_ids(&db, s_cid, &mut live, 1).await?;
-    assert_eq!((first, live), (vec![s[0]], Some(s[0])));
-    assert!(after_ids(&db, s_cid, &mut live, 2).await?.is_empty() && live == Some(s[2]));
-    assert_eq!(after_ids(&db, s_cid, &mut live, 2).await?, [s[3]]);
+    let first = lease_items_after(&db, s_cid, &mut live, LEASE, 1).await?;
+    assert_eq!((first[0].subject_id, live), (s[0], Some(s[0])));
+    assert!(after_ids(&db, s_cid, &mut live, 2).await?.is_empty() && live == Some(s[0]));
+    assert_eq!(
+        (after_ids(&db, s_cid, &mut live, 3).await?, live),
+        (vec![s[3]], Some(s[0]))
+    );
+    assert!(after_ids(&db, s_cid, &mut live, 2).await?.is_empty() && live == Some(s[0]));
+    assert!(after_ids(&db, s_cid, &mut none_cur, 2).await?.is_empty() && none_cur.is_none());
+    assert!(finish_item(pool, &first[0], &ItemOutcome::Done).await?);
+    assert_eq!(
+        (after_ids(&db, s_cid, &mut live, 1).await?, live),
+        (vec![s[1]], Some(s[1]))
+    );
+
+    for (cid, ids) in [(tpl_cid, &t[..]), (s_cid, &s[..])] {
+        reset_all(pool, cid).await?;
+        let fb_q = sql!("UPDATE runtime_upgrade_campaigns SET failure_budget = $2 WHERE id = $1");
+        sqlx::query(fb_q)
+            .bind(cid)
+            .bind(1_i64)
+            .execute(pool)
+            .await?;
+        let fl_q = sql!(
+            "UPDATE runtime_upgrade_items SET phase = 'failed' WHERE campaign_id = $1 AND subject_id = $2"
+        );
+        sqlx::query(fl_q)
+            .bind(cid)
+            .bind(ids[0])
+            .execute(pool)
+            .await?;
+        for start in [None, Some(ids[0])] {
+            let mut cur = start;
+            assert!(after_ids(&db, cid, &mut cur, 1).await?.is_empty() && cur == start);
+        }
+        sqlx::query(fb_q)
+            .bind(cid)
+            .bind(2_i64)
+            .execute(pool)
+            .await?;
+        let mut cur = Some(ids[0]);
+        assert_eq!(
+            (after_ids(&db, cid, &mut cur, 1).await?, cur),
+            (vec![ids[1]], Some(ids[1]))
+        );
+    }
     Ok(())
 }
 
