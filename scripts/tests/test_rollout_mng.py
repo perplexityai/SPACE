@@ -1443,15 +1443,14 @@ class _FakeProc:
         self.stderr = stderr
 
 
-class TestKubectlTargetNodesByTaint:
-    def test_partitions_nodes_into_three_sets(
+class TestKubectlReadyTaintedTargetNodes:
+    def test_returns_only_ready_nodes_with_the_cohort_taint(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         blob = _kubectl_node_blob([
             _node_item("ready-tainted", ready=True, taints=[_cohort_taint()]),
             _node_item("ready-untainted", ready=True, taints=[]),
             _node_item("notready-tainted", ready=False, taints=[_cohort_taint()]),
-            _node_item("notready-untainted", ready=False, taints=[]),
             _node_item("ready-other-taint", ready=True, taints=[
                 {"key": "other.key/foo", "value": "bar", "effect": "NoSchedule"},
             ]),
@@ -1464,20 +1463,9 @@ class TestKubectlTargetNodesByTaint:
             return _FakeProc(stdout=json.dumps(blob))
 
         monkeypatch.setattr(rollout.subprocess, "run", fake_run)
-        ready_tainted, ready_untainted, not_ready_untainted = (
-            rollout.kubectl_target_nodes_by_taint("ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY)
-        )
-
-        assert ready_tainted == {"ready-tainted"}
-        # `ready-other-taint` has a non-cohort taint, treated as
-        # untainted-from-the-cohort's-perspective.
-        assert ready_untainted == {"ready-untainted", "ready-other-taint"}
-        # NotReady untainted goes into its own bucket so the resume seed
-        # can include it even though the per-tick untaint skips it.
-        assert not_ready_untainted == {"notready-untainted"}
-        # NotReady+tainted is dropped entirely: the per-tick loop only
-        # operates on Ready+tainted, and the resume seed only cares about
-        # untainted nodes.
+        assert rollout.kubectl_ready_tainted_target_nodes(
+            "ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY
+        ) == {"ready-tainted"}
         # Confirms the kubectl call scoped to the target MNG via label selector.
         assert "-l" in captured["cmd"]
         idx = captured["cmd"].index("-l")
@@ -1492,11 +1480,9 @@ class TestKubectlTargetNodesByTaint:
             return _FakeProc(stdout=json.dumps(blob))
 
         monkeypatch.setattr(rollout.subprocess, "run", fake_run)
-        assert rollout.kubectl_target_nodes_by_taint("ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY) == (
-            set(),
-            set(),
-            set(),
-        )
+        assert rollout.kubectl_ready_tainted_target_nodes(
+            "ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY
+        ) == set()
 
     def test_missing_taints_field_is_treated_as_untainted(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1518,37 +1504,9 @@ class TestKubectlTargetNodesByTaint:
             return _FakeProc(stdout=json.dumps(blob))
 
         monkeypatch.setattr(rollout.subprocess, "run", fake_run)
-        ready_tainted, ready_untainted, not_ready_untainted = (
-            rollout.kubectl_target_nodes_by_taint("ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY)
-        )
-        assert ready_tainted == set()
-        assert ready_untainted == {"n1"}
-        assert not_ready_untainted == set()
-
-    def test_not_ready_untainted_separated_from_ready(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Resume seed must include NotReady untainted nodes — otherwise a
-        node that was untainted by a prior tick but is currently NotReady
-        is missed, the budget under-counts, and the next tick over-untaints
-        once the node returns to Ready."""
-
-        blob = _kubectl_node_blob([
-            _node_item("ready-untainted", ready=True, taints=[]),
-            _node_item("notready-untainted", ready=False, taints=[]),
-        ])
-
-        def fake_run(cmd: list[str], **kwargs: Any) -> _FakeProc:
-            return _FakeProc(stdout=json.dumps(blob))
-
-        monkeypatch.setattr(rollout.subprocess, "run", fake_run)
-        ready_tainted, ready_untainted, not_ready_untainted = (
-            rollout.kubectl_target_nodes_by_taint("ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY)
-        )
-        # Resume seed = ready_untainted | not_ready_untainted, two nodes.
-        assert ready_tainted == set()
-        assert ready_untainted == {"ready-untainted"}
-        assert not_ready_untainted == {"notready-untainted"}
+        assert rollout.kubectl_ready_tainted_target_nodes(
+            "ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY
+        ) == set()
 
 
 class TestKubectlRemoveCohortTaint:
@@ -1633,257 +1591,6 @@ class TestKubectlRemoveCohortTaint:
         monkeypatch.setattr(rollout.subprocess, "run", fake_run)
         with pytest.raises(_subprocess.CalledProcessError):
             rollout.kubectl_remove_cohort_taint("ctx", "ip-10-0-0-1", rollout.DEFAULT_COHORT_TAINT_KEY)
-
-
-class TestUntaintBudgetCap:
-    """Regression coverage for the per-tick untaint budget.
-
-    The script's main loop takes the minimum of two independent caps:
-
-      (A) headroom-preserving:    tainted_ready_count - headroom
-      (B) terminate-driven:       source_terminated_total - already_untainted
-
-    Both must hold simultaneously. (A) closes the mid-wave-terminate and
-    target-provisioning-lag windows where (B) alone would over-untaint;
-    (B) closes the oversized-prewarm window (notably mirror rollback,
-    where the rollback target is scaled up to `ROLLBACK_N >> H` tainted
-    Ready nodes before any source terminate) where (A) alone would
-    over-untaint.
-    """
-
-    @staticmethod
-    def _budget(
-        tainted_ready_count: int,
-        headroom: int,
-        source_terminated_total: int = 0,
-        already_untainted: int = 0,
-    ) -> int:
-        # Mirror the inline expression in `run_loop`.
-        headroom_cap = tainted_ready_count - headroom
-        terminate_cap = source_terminated_total - already_untainted
-        return max(0, min(headroom_cap, terminate_cap))
-
-    def test_no_budget_when_tainted_equals_headroom(self) -> None:
-        # Steady prewarm or any state where `tainted_ready == H`: no
-        # untaints allowed — that would dip below the H reservation.
-        assert (
-            self._budget(tainted_ready_count=2, headroom=2, source_terminated_total=0)
-            == 0
-        )
-
-    def test_one_extra_tainted_releases_one_untaint(self) -> None:
-        # After the first terminate landed AND the replacement target
-        # node reached Ready: tainted = H + 1, T = 1, U = 0.
-        # Both caps say 1.
-        assert (
-            self._budget(
-                tainted_ready_count=3,
-                headroom=2,
-                source_terminated_total=1,
-                already_untainted=0,
-            )
-            == 1
-        )
-
-    def test_provisioning_lag_blocks_untaint(self) -> None:
-        # One source terminated, replacement target node still
-        # provisioning so tainted_ready is still at H. Headroom cap = 0
-        # tightens the budget below the terminate cap of 1.
-        H = 4
-        assert (
-            self._budget(
-                tainted_ready_count=H,
-                headroom=H,
-                source_terminated_total=1,
-                already_untainted=0,
-            )
-            == 0
-        )
-        # Once the replacement reaches Ready, headroom cap = 1 and the
-        # terminate cap = 1 agree → 1 untaint allowed.
-        assert (
-            self._budget(
-                tainted_ready_count=H + 1,
-                headroom=H,
-                source_terminated_total=1,
-                already_untainted=0,
-            )
-            == 1
-        )
-
-    def test_mid_wave_concurrent_drain_keeps_headroom(self) -> None:
-        # k=4, H=4: one drain in a 4-wide wave finishes early.
-        # `source_terminated_total = 1`, three drains still in flight.
-        # Once the replacement target reaches Ready, tainted = H + 1.
-        # Headroom cap = 1, terminate cap = 1 → 1 untaint, leaving H
-        # tainted slots fenced for the 3 in-flight drains.
-        H = 4
-        assert (
-            self._budget(
-                tainted_ready_count=H + 1,
-                headroom=H,
-                source_terminated_total=1,
-                already_untainted=0,
-            )
-            == 1
-        )
-
-    def test_oversized_prewarm_blocked_by_terminate_cap(self) -> None:
-        # Mirror rollback: operator pre-scaled the rollback target up
-        # to ROLLBACK_N (e.g. 105) tainted Ready nodes before invoking
-        # the script. T = 0, U = 0, tainted = ROLLBACK_N >> H.
-        # Headroom cap alone would say ROLLBACK_N - H = 101 — wrong.
-        # Terminate cap = 0 dominates and the budget collapses to 0.
-        ROLLBACK_N = 105
-        H = 4
-        assert (
-            self._budget(
-                tainted_ready_count=ROLLBACK_N,
-                headroom=H,
-                source_terminated_total=0,
-                already_untainted=0,
-            )
-            == 0
-        )
-
-    def test_oversized_prewarm_after_first_terminate_releases_one(self) -> None:
-        # Same rollback scenario, after the first source terminate
-        # lands. T = 1, U = 0. Tainted is now ROLLBACK_N + 1 (ratchet
-        # grew target by 1). Headroom cap = ROLLBACK_N + 1 - H = 102,
-        # terminate cap = 1 → 1 untaint. Each subsequent terminate
-        # releases exactly one more untaint, keeping the script in
-        # lockstep with source drains.
-        ROLLBACK_N = 105
-        H = 4
-        assert (
-            self._budget(
-                tainted_ready_count=ROLLBACK_N + 1,
-                headroom=H,
-                source_terminated_total=1,
-                already_untainted=0,
-            )
-            == 1
-        )
-
-    def test_final_state_caps_at_h(self) -> None:
-        # End of rollout: target Ready = N + H, of which N have already
-        # been untainted by prior ticks (so tainted_ready = H). Budget
-        # = 0; the remaining H Ready+tainted nodes are dropped by the
-        # EVACUATION_COMPLETE final-headroom-untaint block and then by
-        # the post-rollout Terraform MNG-level untaint PR.
-        N = 10
-        H = 2
-        assert (
-            self._budget(
-                tainted_ready_count=H,
-                headroom=H,
-                source_terminated_total=N,
-                already_untainted=N,
-            )
-            == 0
-        )
-
-
-class TestValidateInitialTaintState:
-    """Fail-fast cohort-taint sanity check covered as a pure function so we
-    don't need to spin up the full `run_loop` integration harness.
-
-    The two real failure modes the check catches: wrong
-    `--cohort-taint-key` (kubectl matches no tainted nodes, seed adds
-    everything to the untainted set) and mirror rollback where the
-    rollback target was scaled up before its cohort taint was re-applied.
-    """
-
-    def test_fresh_rollout_all_tainted_passes(self) -> None:
-        # Target prewarm with H = 3 Ready tainted nodes; nothing
-        # untainted yet; no source terminates done. Healthy fresh start.
-        assert (
-            rollout.validate_initial_taint_state(
-                target_mng_name="workers-1",
-                cohort_taint_key="space.pplx.net/rollout-cohort",
-                ready_untainted=0,
-                not_ready_untainted=0,
-                source_terminated_at_start=0,
-            )
-            is None
-        )
-
-    def test_fresh_rollout_wrong_taint_key_fails(self) -> None:
-        # Operator typo'd `--cohort-taint-key`. kubectl reads target
-        # nodes as all untainted (per the wrong key). Without this
-        # guard the rollout proceeds with no fencing and the cleanup
-        # sweep is a no-op against the real key.
-        err = rollout.validate_initial_taint_state(
-            target_mng_name="workers-1",
-            cohort_taint_key="space.pplx.net/wrong-key",
-            ready_untainted=3,
-            not_ready_untainted=0,
-            source_terminated_at_start=0,
-        )
-        assert err is not None
-        assert "wrong-key" in err
-        assert "Refusing to proceed" in err
-
-    def test_mirror_rollback_unfenced_target_fails(self) -> None:
-        # Mirror rollback where the operator forgot to re-apply the
-        # cohort taint to the rollback target before scaling it up.
-        # All `ROLLBACK_N` rollback target nodes are genuinely
-        # untainted; no source terminate has landed in the rollback
-        # direction yet.
-        err = rollout.validate_initial_taint_state(
-            target_mng_name="workers-cgnat",
-            cohort_taint_key="space.pplx.net/rollout-cohort",
-            ready_untainted=105,
-            not_ready_untainted=0,
-            source_terminated_at_start=0,
-        )
-        assert err is not None
-        assert "105 nodes without the cohort taint" in err
-        assert "Mirror rollback" in err
-
-    def test_resume_matching_terminate_count_passes(self) -> None:
-        # Mid-rollout resume: 4 source nodes have terminated, 4 target
-        # nodes were correctly untainted by prior ticks. Resume is
-        # healthy.
-        assert (
-            rollout.validate_initial_taint_state(
-                target_mng_name="workers-1",
-                cohort_taint_key="space.pplx.net/rollout-cohort",
-                ready_untainted=4,
-                not_ready_untainted=0,
-                source_terminated_at_start=4,
-            )
-            is None
-        )
-
-    def test_resume_exceeding_terminate_count_fails(self) -> None:
-        # Operator passed a wrong taint key on resume: the seed reads
-        # ALL target nodes as untainted, including the H still-fenced
-        # nodes. Untainted count >> source_terminated.
-        err = rollout.validate_initial_taint_state(
-            target_mng_name="workers-1",
-            cohort_taint_key="space.pplx.net/wrong-key",
-            ready_untainted=10,
-            not_ready_untainted=0,
-            source_terminated_at_start=4,
-        )
-        assert err is not None
-        assert "wrong-key" in err
-
-    def test_not_ready_untainted_counts_toward_seed(self) -> None:
-        # NotReady+untainted nodes are part of the seed too — they
-        # could become Ready before the next tick and would over-grant
-        # the untaint budget. The validator must catch them on a fresh
-        # start.
-        err = rollout.validate_initial_taint_state(
-            target_mng_name="workers-1",
-            cohort_taint_key="space.pplx.net/rollout-cohort",
-            ready_untainted=0,
-            not_ready_untainted=3,
-            source_terminated_at_start=0,
-        )
-        assert err is not None
-        assert "NotReady: 3" in err
 
 
 def _pod_with_tolerations(name: str, tolerations: list[dict]) -> dict:
@@ -2977,7 +2684,6 @@ def test_rollout_exits_incomplete_after_a_no_progress_timeout(monkeypatch, capsy
     ])
     mng = TestComputeTargetDesired()._mng(desired=1, max_size=1)
     monkeypatch.setattr(rollout, "describe_mng", lambda *_: mng)
-    monkeypatch.setattr(rollout, "kubectl_target_nodes_by_taint", lambda *_: ({"new"}, set(), set()))
     clock = iter([0, 11])
     monkeypatch.setattr(rollout.time, "monotonic", lambda: next(clock))
     assert rollout.run_loop(cfg, SimpleNamespace(eks=None), None) == 2
@@ -3296,7 +3002,12 @@ class _RolloutWorld:
     reads `drained`; an accepted `:terminate` drops the admin row and the
     Kubernetes node, and the next poll removes the instance with a capacity
     decrement, which Auto Scaling refuses below `min`. Raising a target
-    `desired` joins Ready nodes carrying the cohort taint.
+    `desired` joins Ready nodes carrying the cohort taint, whose admin rows
+    appear `register_delay` polls later. The target group declares the taints
+    in `target_taint_keys`; `k8s_only_target` adds a Ready, tainted node to the
+    target group's Kubernetes listing that neither the group's instances nor
+    SPACE include. `target_untainted` starts the target with that many
+    registered, untainted nodes, as a run that untainted them leaves it.
     """
 
     BASE = "https://example.invalid"
@@ -3308,14 +3019,21 @@ class _RolloutWorld:
         *,
         ineligible: frozenset[str] = frozenset(),
         v2_off_after: int | None = None,
+        target_taint_keys: tuple[str, ...] = (rollout.DEFAULT_COHORT_TAINT_KEY,),
+        register_delay: int = 0,
+        k8s_only_target: str | None = None,
+        target_untainted: int = 0,
     ) -> None:
         self.now = 0.0
         self.polls = 0
         self.ineligible = ineligible
         self.v2_off_after = v2_off_after
+        self.target_taint_keys = target_taint_keys
+        self.register_delay = register_delay
+        self.k8s_only_target = k8s_only_target
         self.mng = {
             "source": {"min": len(source_azs), "desired": len(source_azs), "max": len(source_azs)},
-            "target": {"min": 0, "desired": 0, "max": 0},
+            "target": {"min": target_untainted, "desired": target_untainted, "max": target_untainted},
         }
         # instance id -> {group, az, dns, lifecycle}
         self.instances: dict[str, dict[str, Any]] = {}
@@ -3326,22 +3044,48 @@ class _RolloutWorld:
         self.drain_posts: list[str] = []
         self.accepted_drains: list[str] = []
         self.in_flight_at_post: list[int] = []
+        # Rows of joined nodes SPACE has not registered yet: node id -> poll due.
+        self.unregistered: dict[str, tuple[dict[str, Any], int]] = {}
+        self.registered_at: dict[str, int] = {}
+        # Each taint removal: (node, poll, source desired, source instances).
+        self.untaints: list[tuple[str, int, int, int]] = []
         for iid, az in source_azs.items():
             self._join("source", iid, az, tainted=False)
+        for n in range(target_untainted):
+            self._join("target", f"i-t{n:02d}", "zone-a", tainted=False)
+        if k8s_only_target is not None:
+            self.k8s_ready.add(k8s_only_target)
+            self.tainted.add(k8s_only_target)
 
     # -- world mechanics ------------------------------------------------
     def _join(self, group: str, iid: str, az: str, *, tainted: bool) -> None:
         dns = f"{iid}.internal"
         self.instances[iid] = {"group": group, "az": az, "dns": dns, "lifecycle": "InService"}
-        self.rows[f"node-{iid}"] = {
+        row = {
             "id": f"node-{iid}", "k8s_node_name": dns, "role": "worker", "state": "ready",
             "drain_phase": None, "drain_engine": None, "terminate_decrement_capacity": False,
             "sandboxes_active": 0, "sandboxes_local_snapshots": 0, "drain": None,
             "drain_last_error": None,
         }
+        if tainted and self.register_delay:
+            self.unregistered[row["id"]] = (row, self.polls + self.register_delay)
+        else:
+            self._register(row)
         self.k8s_ready.add(dns)
         if tainted:
             self.tainted.add(dns)
+
+    def _register(self, row: dict[str, Any]) -> None:
+        self.rows[row["id"]] = row
+        self.registered_at[row["k8s_node_name"]] = self.polls
+
+    def _untaint(self, name: str) -> None:
+        source = [i for i in self.instances.values() if i["group"] == "source"]
+        self.untaints.append((name, self.polls, self.mng["source"]["desired"], len(source)))
+        self.tainted.discard(name)
+
+    def untainted_at(self, name: str) -> list[int]:
+        return [poll for node, poll, _, _ in self.untaints if node == name]
 
     def source_in_flight(self) -> int:
         """Source nodes a drain is still occupying: drain phase or mid-termination."""
@@ -3373,6 +3117,10 @@ class _RolloutWorld:
                 self.instances[iid]["lifecycle"] = "Terminating"
                 self.k8s_ready.discard(row["k8s_node_name"])
                 del self.rows[node_id]
+        for node_id, (row, due) in list(self.unregistered.items()):
+            if self.polls >= due:
+                del self.unregistered[node_id]
+                self._register(row)
         target = [i for i in self.instances if self.instances[i]["group"] == "target"]
         for n in range(len(target), self.mng["target"]["desired"]):
             self._join("target", f"i-t{n:02d}", "zone-a", tainted=True)
@@ -3403,10 +3151,12 @@ class _RolloutWorld:
 
     def describe_nodegroup(self, clusterName: str, nodegroupName: str) -> dict[str, Any]:
         m = self.mng[nodegroupName]
+        keys = self.target_taint_keys if nodegroupName == "target" else ()
         return {"nodegroup": {
             "status": "ACTIVE",
             "scalingConfig": {"minSize": m["min"], "desiredSize": m["desired"], "maxSize": m["max"]},
             "resources": {"autoScalingGroups": [{"name": f"asg-{nodegroupName}"}]},
+            "taints": [{"key": k, "value": "1", "effect": "NO_SCHEDULE"} for k in keys],
         }}
 
     def update_nodegroup_config(self, clusterName: str, nodegroupName: str, scalingConfig: dict[str, int]) -> None:
@@ -3425,16 +3175,17 @@ class _RolloutWorld:
         )
 
     # -- kubectl --------------------------------------------------------
-    def target_nodes_by_taint(self, *_: Any) -> tuple[set[str], set[str], set[str]]:
+    def ready_tainted_target_nodes(self, *_: Any) -> set[str]:
         target = {i["dns"] for i in self.instances.values() if i["group"] == "target"}
-        ready = target & self.k8s_ready
-        return ready & self.tainted, ready - self.tainted, (target - self.k8s_ready) - self.tainted
+        if self.k8s_only_target is not None:
+            target.add(self.k8s_only_target)
+        return target & self.k8s_ready & self.tainted
 
     def install(self, monkeypatch: Any) -> None:
         monkeypatch.setattr(rollout, "kubectl_ready_node_names", lambda *_: set(self.k8s_ready))
-        monkeypatch.setattr(rollout, "kubectl_target_nodes_by_taint", self.target_nodes_by_taint)
+        monkeypatch.setattr(rollout, "kubectl_ready_tainted_target_nodes", self.ready_tainted_target_nodes)
         monkeypatch.setattr(
-            rollout, "kubectl_remove_cohort_taint", lambda _ctx, name, _key: self.tainted.discard(name)
+            rollout, "kubectl_remove_cohort_taint", lambda _ctx, name, _key: self._untaint(name)
         )
         monkeypatch.setattr(rollout, "kubectl_pending_evacuation_pod_count", lambda *_: 0)
         monkeypatch.setattr(rollout.time, "monotonic", lambda: self.now)
@@ -3519,14 +3270,15 @@ class TestRunLoopDrivesAMultiNodeSourceGroup:
 
     @staticmethod
     def _run(
-        world: _RolloutWorld, monkeypatch: Any, capsys: Any, *, max_drains: int = 1
+        world: _RolloutWorld, monkeypatch: Any, capsys: Any, *, max_drains: int = 1,
+        initial_source: int = 4,
     ) -> tuple[int, list[dict[str, Any]]]:
         world.install(monkeypatch)
         cfg = rollout.parse_args([
             "--eks-cluster-name", "example", "--source-mng", "source",
             "--target-mng", "target", "--cohort", "new", "--space-api", world.BASE,
             "--aws-region", "us-east-1", "--max-concurrent-node-drains", str(max_drains),
-            "--initial-source-desired-size", "4", "--rollout-kind", "lt",
+            "--initial-source-desired-size", str(initial_source), "--rollout-kind", "lt",
             "--poll-interval", "5", "--no-progress-timeout", "3600",
         ])
         code = rollout.run_loop(cfg, world.aws(), world.api())
@@ -3576,3 +3328,70 @@ class TestRunLoopDrivesAMultiNodeSourceGroup:
         assert sorted(i for i, v in world.instances.items() if v["group"] == "source") == [
             "i-01", "i-02", "i-03", "i-04"
         ]
+
+
+class TestRunLoopUntaintsUsableTargets:
+    """Under drain v2 nothing restores into a fenced target pool, so `run_loop`
+    removes the cohort taint from each target node once it is Ready and
+    registered with SPACE, whatever the source side has done."""
+
+    SOURCE: ClassVar[dict[str, str]] = TestRunLoopDrivesAMultiNodeSourceGroup.SOURCE
+    _run = staticmethod(TestRunLoopDrivesAMultiNodeSourceGroup._run)
+
+    def test_a_registered_target_is_untainted_before_any_source_node_terminates(
+        self, monkeypatch, capsys
+    ) -> None:
+        world = _RolloutWorld(self.SOURCE)
+        code, _ = self._run(world, monkeypatch, capsys)
+        assert code == 0
+        first_node, _, source_desired, source_instances = world.untaints[0]
+        assert first_node == "i-t00.internal"
+        assert (source_desired, source_instances) == (4, 4)
+
+    def test_a_target_is_untainted_only_once_space_registers_it(self, monkeypatch, capsys) -> None:
+        world = _RolloutWorld(self.SOURCE, register_delay=3)
+        code, _ = self._run(world, monkeypatch, capsys)
+        assert code == 0
+        target = sorted(i["dns"] for i in world.instances.values() if i["group"] == "target")
+        assert len(target) == 5 and not world.tainted
+        for node in target:
+            assert min(world.untainted_at(node)) >= world.registered_at[node] > 0
+
+    def test_the_final_sweep_untaints_a_ready_target_space_never_registered(
+        self, monkeypatch, capsys
+    ) -> None:
+        world = _RolloutWorld(self.SOURCE, k8s_only_target="i-tx.internal")
+        code, _ = self._run(world, monkeypatch, capsys)
+        assert code == 0
+        assert not world.tainted
+        removals = [u for u in world.untaints if u[0] == "i-tx.internal"]
+        # Removed once, after the source group is empty.
+        assert [(desired, instances) for _, _, desired, instances in removals] == [(0, 0)]
+
+    @pytest.mark.parametrize(
+        ("declared", "code"),
+        [
+            pytest.param(("example.com/isolation",), 2, id="taints-without-the-key"),
+            pytest.param(("example.com/isolation", rollout.DEFAULT_COHORT_TAINT_KEY), 0, id="key-declared"),
+            pytest.param((), 0, id="no-taints"),
+        ],
+    )
+    def test_startup_checks_the_key_against_the_target_groups_taints(
+        self, monkeypatch, capsys, declared, code
+    ) -> None:
+        world = _RolloutWorld(self.SOURCE, target_taint_keys=declared)
+        assert self._run(world, monkeypatch, capsys)[0] == code
+        if code == 2:
+            assert world.drain_posts == [] and world.untaints == []
+            assert world.mng["target"]["desired"] == 0
+
+    def test_a_restarted_run_with_every_target_untainted_proceeds(self, monkeypatch, capsys) -> None:
+        # Two of four source nodes already terminated; the earlier run grew the
+        # target to H + 2 and untainted all of it.
+        world = _RolloutWorld({"i-03": "zone-b", "i-04": "zone-b"}, target_untainted=3)
+        code, events = self._run(world, monkeypatch, capsys)
+        assert code == 0
+        assert events[-1]["event"] == "evacuation_complete"
+        assert world.drain_posts == ["node-i-03", "node-i-04"]
+        target = [i["dns"] for i in world.instances.values() if i["group"] == "target"]
+        assert len(target) == 5 and not world.tainted

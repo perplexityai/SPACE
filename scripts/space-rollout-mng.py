@@ -8,9 +8,11 @@
 # ///
 """Two-MNG node rollout orchestration.
 
-Operator-driven loop that drains a source EKS managed node group (MNG) onto a
-target MNG. The cluster-controller's drain reconciler does the per-sandbox
-migration. This script does the per-node sequencing:
+Operator-driven loop that replaces a source EKS managed node group (MNG) with
+a target MNG. Each source node gets a v2 drain, which the node and the
+cluster controller's v2 loop carry out: the node suspends its residents and
+makes them durable, the drain restores none of them, and the controller
+terminates the node. This script does the per-node sequencing:
 
   * Maintains the x/x/x invariant (min == desired == max) on both MNGs at
     every observation point between waves. Source shrinks `x/x/x` →
@@ -24,6 +26,11 @@ migration. This script does the per-node sequencing:
     `--max-concurrent-node-drains` source nodes at a time.
     The API checks stopped-sandbox admission. ASG terminate-with-decrement
     decrements source `desired`; the next iteration pulls `min` and `max` to match.
+  * Removes the target MNG's cohort taint from each target node once it is
+    K8s Ready and the admin API lists it. A v2 drain restores nothing, so no
+    evacuation needs the fenced pool: a resident stays suspended until a call
+    wakes it, and the wake restores it on any schedulable worker. The taint
+    only keeps a joining node closed to sandbox pods until the API lists it.
   * Polls AWS + the SPACE admin API for drain progress and emits structured
     JSON-line telemetry on stdout.
   * Idempotent: re-running mid-rollout reads current state from AWS and the
@@ -171,10 +178,11 @@ ASG_REGISTERED_STATES = frozenset({"InService", "Standby"})
 KUBECTL_TIMEOUT_SEC = 30
 
 # Default cohort taint key the rollout-mng module declares on the target MNG
-# and that evacuation pods tolerate. Operators who
+# (and that v1 drain evacuation pods tolerate). Operators who
 # override `cohort_taint_key` on the TF module (or who run the script against
 # a cluster with a different convention) must pass `--cohort-taint-key` with
-# the matching value so the script's untaint loop targets the right key.
+# the matching value so the script's untaint loop targets the right key; the
+# startup check refuses a target MNG that declares taints but not this key.
 DEFAULT_COHORT_TAINT_KEY = "space.pplx.net/rollout-cohort"
 
 # Closed set of rollout dimensions per RFC §Observability. Carried on
@@ -235,6 +243,9 @@ class MngState:
     max_size: int
     status: str
     asg_names: tuple[str, ...]
+    # Keys of the Kubernetes taints the node group declares (the `taints`
+    # list of `DescribeNodegroup`), which EKS puts on every node it joins.
+    taint_keys: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -391,6 +402,7 @@ def describe_mng(eks: Any, cluster: str, name: str) -> MngState:
         max_size=int(scaling.get("maxSize", 0)),
         status=ng.get("status", "UNKNOWN"),
         asg_names=asgs,
+        taint_keys=tuple(t["key"] for t in ng.get("taints") or [] if t.get("key")),
     )
 
 
@@ -845,30 +857,16 @@ def kubectl_ready_node_names(context: str) -> set[str]:
     return ready
 
 
-def kubectl_target_nodes_by_taint(
+def kubectl_ready_tainted_target_nodes(
     context: str, target_mng: str, taint_key: str
-) -> tuple[set[str], set[str], set[str]]:
-    """Return `(ready_tainted, ready_untainted, not_ready_untainted)` target
-    nodes from one kubectl call.
+) -> set[str]:
+    """Return the K8s Ready target nodes that still carry the cohort taint.
 
     `taint_key` is the cohort taint key declared by the `rollout-mng`
     Terraform module on the target MNG — operators override the TF default
-    by passing `--cohort-taint-key` to the script.
-
-    Three filters serve three callers:
-
-    * `ready_tainted` — candidate pool for the per-tick untaint loop. Only
-      Ready nodes are eligible (the kubectl taint command on a NotReady
-      node would race kubelet recovery, and we'd rather wait).
-    * `ready_untainted` — resume signal: a prior tick already untainted
-      this node, which only happens after a source termination. Used as
-      the "rollout has made progress past prewarm" hard-fail check.
-    * `not_ready_untainted` — included in the resume seed for
-      `untainted_target_nodes` so the budget accounting counts these
-      against future untaints. Without this, a NotReady-during-restart
-      untainted node would be missed by the seed, the budget would
-      over-grant on the next tick, and the H reserved tainted slots could
-      shrink below the headroom invariant once the node returns to Ready.
+    by passing `--cohort-taint-key` to the script. NotReady nodes are left
+    out: a `kubectl taint` on one would race kubelet recovery, and the next
+    tick sees it again once it is Ready.
     """
 
     cmd = [
@@ -885,8 +883,6 @@ def kubectl_target_nodes_by_taint(
     )
     blob = json.loads(proc.stdout)
     ready_tainted: set[str] = set()
-    ready_untainted: set[str] = set()
-    not_ready_untainted: set[str] = set()
     for item in blob.get("items", []):
         name = item.get("metadata", {}).get("name")
         if not name:
@@ -896,18 +892,9 @@ def kubectl_target_nodes_by_taint(
             for cond in item.get("status", {}).get("conditions", [])
         )
         taints = item.get("spec", {}).get("taints") or []
-        has_cohort = any(t.get("key") == taint_key for t in taints)
-        if has_cohort:
-            if is_ready:
-                ready_tainted.add(name)
-            # NotReady+tainted: skip. The per-tick untaint loop wants
-            # Ready+tainted only; the seed cares about untainted only.
-        else:
-            if is_ready:
-                ready_untainted.add(name)
-            else:
-                not_ready_untainted.add(name)
-    return ready_tainted, ready_untainted, not_ready_untainted
+        if is_ready and any(t.get("key") == taint_key for t in taints):
+            ready_tainted.add(name)
+    return ready_tainted
 
 
 def kubectl_remove_cohort_taint(
@@ -951,14 +938,18 @@ def kubectl_pending_evacuation_pod_count(
     applies to this rollout's cohort.
 
     Source for the RFC-specified `node_drain.evacuation_pods_pending`
-    gauge. The Linear issue suggests filtering
+    gauge. Filtering
     `kubectl get pods -l app.kubernetes.io/name=space-sandbox
-    --field-selector status.phase=Pending` to the target MNG, but a Pending
-    pod has no `nodeName` yet — that's why it's Pending — so per-node
-    filtering is impossible at the kube-apiserver. Instead we look at the
-    pod spec: only evacuation pods carry a rollout-cohort toleration
+    --field-selector status.phase=Pending` to the target MNG doesn't work:
+    a Pending pod has no `nodeName` yet — that's why it's Pending — so
+    per-node filtering is impossible at the kube-apiserver. Instead we look
+    at the pod spec: only evacuation pods carry a rollout-cohort toleration
     (cluster-controller's `drain_evacuation_tolerations`, RFC §Steering
     Mechanism). User-create / restore / pooled pods never get one.
+
+    Only a v1 drain creates evacuation pods. The v2 drains this script
+    starts restore nothing, and a wake's restore pod carries no cohort
+    toleration, so under drain v2 the count reads 0.
 
     A toleration matches this rollout when its `key` is `cohort_taint_key`
     **and** either (a) the toleration's `value` is empty / absent (the
@@ -1065,10 +1056,10 @@ def pick_drain_candidates(
     Honors the cluster-capacity invariant: at most
     `max_concurrent_node_drains` source nodes should be in flight at once
     (`drain_phase IN {draining, drained, terminating}`). Drained and
-    terminating nodes still occupy target capacity until the ASG decrement
-    lands (because their migrated sandboxes are running on target nodes,
-    and source `desired` only drops on terminate completion); counting
-    them toward the cap keeps `1 <= k <= H` honored across the
+    terminating nodes still hold source capacity out of service until the
+    ASG decrement lands (source `desired` only drops on terminate
+    completion, and only then does the target grow); counting them toward
+    the cap keeps `1 <= k <= H` honored across the
     drain → drained → terminate → ASG decrement → target grow cycle.
 
     Stuck drains still consume local headroom. The API independently enforces
@@ -1570,12 +1561,13 @@ def compute_target_desired(
 
 
 def target_ready_count(target: list[NodeStatus]) -> int:
-    """Count target nodes usable as a landing pad for migrated sandboxes.
+    """Count target nodes ready to take sandbox pods: creates, and the
+    restores of residents the drains suspended when a call wakes them.
 
-    A target node must be K8s Ready, registered with SPACE, AND not itself
+    A target node must be K8s Ready, listed by the admin API, AND not itself
     draining. A target node carrying any `drain_phase` is cordoned and the
-    scheduler will not place migrated pods on it; counting it would
-    over-report usable capacity and let the readiness gate open prematurely.
+    scheduler will not place pods on it; counting it would over-report
+    usable capacity and let the readiness gate open prematurely.
     """
 
     return sum(
@@ -1618,9 +1610,9 @@ class Config:
     initial_source_desired_size: int
     # Kubernetes taint key declared by the `rollout-mng` Terraform module on
     # the target MNG. Defaults to the SPACE convention; must match the TF
-    # module's `cohort_taint_key` input or the script's untaint loop will
-    # find no matching taint and the target pool stays fenced from user
-    # workloads.
+    # module's `cohort_taint_key` input, or the untaint loop would find no
+    # matching taint and leave the target pool fenced from user workloads
+    # (`validate_target_taint_key` refuses that at startup).
     cohort_taint_key: str
     # Which dimension of the MNG spec is changing. Carried on telemetry
     # events as the `rollout_kind` tag for the RFC-specified derived gauges
@@ -1747,66 +1739,37 @@ def prepare_source_for_wave(
     )
 
 
-def validate_initial_taint_state(
+def validate_target_taint_key(
     *,
     target_mng_name: str,
     cohort_taint_key: str,
-    ready_untainted: int,
-    not_ready_untainted: int,
-    source_terminated_at_start: int,
+    declared_taint_keys: tuple[str, ...],
 ) -> str | None:
-    """Fail-fast cohort-taint sanity check, called once at startup.
+    """Refuse a `--cohort-taint-key` the target MNG doesn't declare.
 
-    Two failure modes this is designed to catch:
+    With a wrong key (a typo, or a TF module that overrode
+    `cohort_taint_key`), kubectl finds no target node carrying it, the
+    untaint loop removes nothing, and the rollout ends "successfully" with
+    the real cohort taint still fencing the new pool from user workloads.
+    The node group's declared taints are what EKS puts on every node it
+    joins, so they are readable before any target node exists. A group that
+    declares no taint has nothing to fence and passes.
 
-      1. **Wrong `--cohort-taint-key`** (typo, or stale value if the TF
-         module overrode `cohort_taint_key`). kubectl matches no nodes
-         with the configured key, the seed adds every Ready target
-         node to `untainted_target_nodes`, and the rollout proceeds
-         with no real fencing. The post-roll cleanup sweep then issues
-         `kubectl taint <node> <wrong-key>-` which is a no-op against
-         the actual taint — the script exits "successfully" but the
-         real cohort taint stays in place, fencing the new worker
-         pool from user workloads indefinitely.
-      2. **Mirror rollback with the rollback target not re-tainted.**
-         Re-apply the cohort taint to the rollback target before scale-up.
-         If skipped, all rollback target nodes are
-         genuinely untainted and the rollout drains the new source
-         with zero fenced headroom, racing user pods for evacuation
-         slots.
-
-    Detection: the count of seed-untainted target nodes (Ready or
-    NotReady) must not exceed how many source nodes have already
-    terminated. On a fresh rollout (`source_terminated_at_start == 0`)
-    any untainted target node is a violation. On a resume, the
-    untainted count should be roughly equal to the source-terminated
-    count — anything materially higher means the seed is being fed by
-    a wrong-key kubectl read.
-
-    Returns the error message string when the check fails, else None.
+    Returns the error message when the check fails, else None.
     """
 
-    untainted_seed_count = ready_untainted + not_ready_untainted
-    if untainted_seed_count <= source_terminated_at_start:
+    if not declared_taint_keys or cohort_taint_key in declared_taint_keys:
         return None
+    declared = ", ".join(f"`{k}`" for k in declared_taint_keys)
     return (
-        f"error: target MNG `{target_mng_name}` has {untainted_seed_count} "
-        f"nodes without the cohort taint `{cohort_taint_key}` "
-        f"(Ready: {ready_untainted}, NotReady: {not_ready_untainted}), "
-        f"but only {source_terminated_at_start} source node(s) have "
-        "terminated. The rollout fencing invariant requires at least "
-        f"{untainted_seed_count - source_terminated_at_start} more "
-        "target nodes to carry the cohort taint than are currently seen "
-        "by kubectl. Likely causes:\n"
-        "  (1) --cohort-taint-key does not match the TF module's "
-        "`cohort_taint_key` input. Pass the value the rollout PR "
-        "actually set.\n"
-        "  (2) Mirror rollback: the rollback target MNG was scaled up "
-        "before its cohort taint was re-applied. Re-apply the cohort taint "
-        "before scaling up the rollback target.\n"
-        "Refusing to proceed; running without fencing would let "
-        "user-create / user-restore traffic race evacuating sandboxes "
-        "for target capacity."
+        f"error: target MNG `{target_mng_name}` declares the taints "
+        f"{declared} but none with the cohort taint key "
+        f"`{cohort_taint_key}`. If one of them is the group's cohort taint "
+        "under another key (the `rollout-mng` module's `cohort_taint_key` "
+        "input), pass that key as --cohort-taint-key. If the group declares "
+        "no cohort taint, declare one on it before running the rollout. "
+        "Never pass the key of a taint that must stay: the script removes "
+        "the taint with that key from every target node."
     )
 
 
@@ -1815,7 +1778,9 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
     stuck_logged: set[str] = set()
     drain_issued: set[str] = set()
     admission = DrainAdmission()
-    untainted_target_nodes: set[str] = set()
+    # A dry run removes no taint, so every tick would see the same nodes
+    # again: report each one once.
+    dry_run_untaint_reported: set[str] = set()
     terminate_state = TerminateState()
     snapshot_blocked_logged: set[str] = set()
     replace_blocked_logged: set[str] = set()
@@ -1834,35 +1799,14 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
     initial_source = describe_mng(aws.eks, cfg.cluster, cfg.source_mng)
     initial_target = describe_mng(aws.eks, cfg.cluster, cfg.target_mng)
 
-    # Read kubectl's current view of target taints for two startup-time
-    # uses: the cohort-taint validator (immediately below) and the
-    # `seen_tainted_target` initial value (further below). The in-memory
-    # `untainted_target_nodes` bookkeeping is NOT seeded from this read:
-    # the per-tick loop rebuilds it from kubectl at the top of every
-    # tick (see the rebuild call inside `run_loop`'s while True). The
-    # rebuild is load-bearing because kubectl is the source of truth —
-    # an external `kubectl taint <node> <key>-` or a partial-success
-    # taint mutation (API server accepts but the client times out
-    # before adding to the set) would otherwise leave the in-memory set
-    # stale and the terminate-driven budget cap would silently over-
-    # grant on a later tick, dropping below the `H` reserved tainted
-    # Ready nodes.
-    (
-        _initial_ready_tainted,
-        initial_ready_untainted_target,
-        initial_not_ready_untainted_target,
-    ) = kubectl_target_nodes_by_taint(
-        cfg.kubectl_context, cfg.target_mng, cfg.cohort_taint_key
-    )
-
     # Validate operator-supplied N. The only invariant the script can
     # check unambiguously is `N >= source.desired_size` — N is the
     # source's pre-rollout `desired_size`, and source only shrinks
     # (terminate-with-decrement) over the course of the rollout.
     # An N below source.desired implies the operator passed a wrong
     # value (typo, confused with current size); accepting it would
-    # silently under-grow target and risk drain waves with no
-    # landing slots.
+    # silently under-grow target and risk drain waves with too little
+    # capacity left for creates and wakes.
     if cfg.initial_source_desired_size < initial_source.desired_size:
         print(
             f"error: --initial-source-desired-size "
@@ -1877,29 +1821,18 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
         )
         return 2
 
-    # Validate the cohort taint is actually on the target before any
-    # drain starts. See `validate_initial_taint_state` for the failure
-    # modes this catches. Startup is the first chance to catch it, but
-    # the check is repeated per-tick (below, inside the loop) until we
-    # observe at least one tainted Ready target node — that observation
-    # is the definitive signal that `--cohort-taint-key` matches the
-    # MNG-declared taint. The startup call alone is insufficient when
-    # the operator launches the script before target nodes have
-    # registered (kubectl returns empty sets and the check vacuously
-    # passes).
-    err = validate_initial_taint_state(
+    # Check `--cohort-taint-key` against the taints the target MNG declares
+    # before any drain starts. Untainted target nodes say nothing about the
+    # key: every registered target is untainted after the first tick, and a
+    # restarted run sees them that way.
+    err = validate_target_taint_key(
         target_mng_name=cfg.target_mng,
         cohort_taint_key=cfg.cohort_taint_key,
-        ready_untainted=len(initial_ready_untainted_target),
-        not_ready_untainted=len(initial_not_ready_untainted_target),
-        source_terminated_at_start=(
-            cfg.initial_source_desired_size - initial_source.desired_size
-        ),
+        declared_taint_keys=initial_target.taint_keys,
     )
     if err is not None:
         print(err, file=sys.stderr)
         return 2
-    seen_tainted_target = len(_initial_ready_tainted) > 0
 
     emit_event(
         Event.ROLLOUT_STARTED,
@@ -2088,120 +2021,26 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                     error=str(e),
                 )
 
-            # Per-target-node untaint. Each terminated source node releases
-            # exactly one target slot for user traffic: the target node that
-            # absorbed its sandboxes has done its migration job and can drop
-            # the cohort taint. Cap the running untaint count at the running
-            # source-terminated count so the `H` headroom slots stay
-            # cohort-tainted across the rollout — user-create / user-restore
-            # pods would otherwise crowd into freshly-launched target nodes
-            # before the next wave's evacuation pods get a chance to land
-            # there, violating the `k <= H` capacity invariant. The MNG-level
-            # taint covering the final `H` Ready+tainted nodes is dropped in
-            # the post-rollout Terraform cleanup PR.
-            # Untaint budget: minimum of two independent constraints.
+            # Per-target-node untaint: remove the cohort taint from every
+            # target node that is K8s Ready and listed by the admin API, with
+            # no count to keep fenced. A v2 drain restores nothing, so no
+            # evacuation pod needs fenced target capacity; a resident stays
+            # suspended until a call wakes it, and the wake's restore pod
+            # carries no cohort toleration, so a target node left tainted
+            # would only turn wakes and creates away (onto source nodes still
+            # to be drained, or Pending). This pass runs before the wave
+            # gate, so a tick that sends a `:drain` has already removed it.
             #
-            #  (A) **Headroom-preserving cap** — `tainted_ready - H`.
-            #      Never dip below H tainted Ready target nodes. Closes
-            #      two transient over-untaint windows:
-            #        * Mid-wave terminate with `k > 1`: one drain in a
-            #          wave finishes before the others. The old
-            #          terminate-driven formula would untaint one of the
-            #          H fenced slots while `k-1` evacuations are still
-            #          landing pods there, racing user pods for the
-            #          same slot.
-            #        * Target provisioning lag: target `desired_size`
-            #          grows on terminate, but the new EC2 instance
-            #          takes ~60–120s to reach Ready. During that
-            #          window `tainted_ready` is still at `H + T - 1`
-            #          while the terminate-driven formula would already
-            #          permit an untaint.
+            # Listed, not just Ready: the node must also be one of the
+            # group's instances, and the admin API must list it (its
+            # inventory sync creates the row from the Kubernetes Node's
+            # labels) with no drain phase. That doesn't show the node's
+            # services are up, as for any node that joins an untainted pool.
+            # `target_ready_count` counts the same nodes for the wave gate.
             #
-            #  (B) **Terminate-driven cap** — `source_terminated_total -
-            #      len(untainted_target_nodes)`. One untaint per landed
-            #      source terminate. Closes the *oversized-target*
-            #      window that (A) alone misses: in a mirror rollback,
-            #      the operator scales the rollback target up to its
-            #      pre-rollback size before invoking the script, so
-            #      tick 0 sees `tainted_ready = ROLLBACK_N >> H` with
-            #      zero source terminates done. (A) alone would
-            #      immediately untaint `ROLLBACK_N - H` nodes before any
-            #      source drain landed, violating the
-            #      `target_desired = H + (N_initial - source.desired)`
-            #      capacity invariant the rollback wave is supposed to
-            #      enforce. (B) prevents that — `source_terminated_total
-            #      = 0 → budget = 0`.
-            #
-            # Taking the **min** of (A) and (B) (clipped to 0) makes the
-            # budget honor both invariants simultaneously. At steady
-            # observation points in a forward rollout, (A) and (B) are
-            # numerically equal; in the transient and rollback cases,
-            # one of them tightens the cap to the correct value.
-            (
-                tainted_ready,
-                tick_ready_untainted,
-                tick_not_ready_untainted,
-            ) = kubectl_target_nodes_by_taint(
-                cfg.kubectl_context, cfg.target_mng, cfg.cohort_taint_key
-            )
-            # Re-run the cohort-taint sanity check per tick until we've
-            # confirmed at least one tainted Ready target node exists.
-            # The startup snapshot is empty if the operator launched
-            # the script before target nodes registered, so a wrong
-            # `--cohort-taint-key` or a mirror rollback without a
-            # re-applied taint wouldn't surface until target nodes
-            # appeared. Once we see one tainted Ready node the key is
-            # proven correct and we stop re-checking — past that point,
-            # `untainted > source_terminated` is the legitimate steady
-            # state and would false-positive.
-            if not seen_tainted_target:
-                if len(tainted_ready) > 0:
-                    seen_tainted_target = True
-                else:
-                    source_terminated_now = (
-                        cfg.initial_source_desired_size - source_mng.desired_size
-                    )
-                    err = validate_initial_taint_state(
-                        target_mng_name=cfg.target_mng,
-                        cohort_taint_key=cfg.cohort_taint_key,
-                        ready_untainted=len(tick_ready_untainted),
-                        not_ready_untainted=len(tick_not_ready_untainted),
-                        source_terminated_at_start=source_terminated_now,
-                    )
-                    if err is not None:
-                        print(err, file=sys.stderr)
-                        return 2
-            # Rebuild `untainted_target_nodes` from kubectl every tick.
-            # kubectl is the source of truth; the in-memory set would
-            # drift if an external `kubectl taint <node> <key>-` runs
-            # outside our happy path, or if our own `kubectl taint`
-            # mutation lands on the API server but the client request
-            # times out before reaching the `add()` below — leaving a
-            # node untainted on the cluster but absent from our set.
-            # A stale (under-counting) set would let the terminate cap
-            # `T - len(set)` silently over-grant on a later tick,
-            # dropping below the H reserved tainted Ready nodes. The
-            # within-tick `add()` after each successful
-            # `kubectl_remove_cohort_taint` keeps the set consistent
-            # for the rest of this tick.
-            untainted_target_nodes = (
-                set(tick_ready_untainted) | set(tick_not_ready_untainted)
-            )
-            # Intersect with admin-registered Ready target nodes. K8s
-            # `Ready` flips when the kubelet first heartbeats, but the
-            # SPACE node-local DaemonSets (`space-node-api`,
-            # `space-sandbox-manager`, …) take additional seconds to
-            # start, register, and create the admin row this script
-            # treats as the "node is SPACE-manageable" signal. During
-            # that bootstrap window a target node would be tainted +
-            # K8s-Ready but unable to host SPACE sandboxes — untainting
-            # it now exposes it to user-create/restore scheduling
-            # against capacity the control plane can't actually manage.
-            # `target_ready_count` already uses this stricter notion;
-            # the untaint loop must too. Same correlation rule for both
-            # the budget calc and the candidate list, so the H slots
-            # the budget formula reserves are the same H slots
-            # evacuation pods can actually land on.
+            # kubectl is read every tick rather than remembered, so a node
+            # whose untaint didn't land (or that something re-tainted) is
+            # retried on the next tick.
             admin_registered_target_names = {
                 n.private_dns for n in target
                 if n.k8s_ready
@@ -2209,70 +2048,31 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                 and n.admin.drain_phase is None
                 and n.private_dns is not None
             }
-            tainted_ready &= admin_registered_target_names
-            source_terminated_total = (
-                cfg.initial_source_desired_size - source_mng.desired_size
-            )
-            headroom_cap = len(tainted_ready) - cfg.headroom_count
-            terminate_cap = source_terminated_total - len(untainted_target_nodes)
-            untaint_budget = max(0, min(headroom_cap, terminate_cap))
-            if untaint_budget > 0:
-                # Prefer occupied target nodes for untainting. An
-                # already-filled target node (sandboxes migrated into
-                # it by completed drains) is using its target capacity
-                # for evacuation; untainting it lets user pods land on
-                # the same node without contending for *new* fenced
-                # headroom. Untainting an empty target node instead
-                # opens up headroom that the next drain wave was
-                # counting on — the `H` tainted invariant would still
-                # be numerically intact, but the actual free
-                # evacuation capacity would shrink as user pods bin-
-                # packed onto the just-released empty node.
-                #
-                # Fill is `sandboxes_active + sandboxes_local_snapshots`
-                # from the admin row. Sort fill descending, name
-                # ascending on ties so the pick stays deterministic.
-                # Nodes without an admin row are treated as fill=0 and
-                # picked last — they shouldn't end up here at all
-                # because `tainted_ready` is already intersected with
-                # `admin_registered_target_names`, but the guard is
-                # cheap and defends against future refactors.
-                target_by_name = {
-                    n.private_dns: n for n in target if n.private_dns
-                }
-
-                def _fill_score(node_name: str) -> int:
-                    ns = target_by_name.get(node_name)
-                    if ns is None or ns.admin is None:
-                        return 0
-                    return (
-                        ns.admin.sandboxes_active
-                        + ns.admin.sandboxes_local_snapshots
-                    )
-
-                candidates = sorted(
-                    tainted_ready - untainted_target_nodes,
-                    key=lambda n: (-_fill_score(n), n),
+            untaint_candidates = (
+                kubectl_ready_tainted_target_nodes(
+                    cfg.kubectl_context, cfg.target_mng, cfg.cohort_taint_key
                 )
-                for node_name in candidates[:untaint_budget]:
-                    if cfg.dry_run:
-                        emit_event(
-                            Event.DRY_RUN_UNTAINT,
-                            cohort=cfg.cohort,
-                            node=node_name,
-                            taint_key=cfg.cohort_taint_key,
-                        )
-                    else:
-                        kubectl_remove_cohort_taint(
-                            cfg.kubectl_context, node_name, cfg.cohort_taint_key
-                        )
-                        emit_event(
-                            Event.TARGET_NODE_UNTAINTED,
-                            cohort=cfg.cohort,
-                            node=node_name,
-                            taint_key=cfg.cohort_taint_key,
-                        )
-                    untainted_target_nodes.add(node_name)
+                & admin_registered_target_names
+            ) - dry_run_untaint_reported
+            for node_name in sorted(untaint_candidates):
+                if cfg.dry_run:
+                    emit_event(
+                        Event.DRY_RUN_UNTAINT,
+                        cohort=cfg.cohort,
+                        node=node_name,
+                        taint_key=cfg.cohort_taint_key,
+                    )
+                    dry_run_untaint_reported.add(node_name)
+                else:
+                    kubectl_remove_cohort_taint(
+                        cfg.kubectl_context, node_name, cfg.cohort_taint_key
+                    )
+                    emit_event(
+                        Event.TARGET_NODE_UNTAINTED,
+                        cohort=cfg.cohort,
+                        node=node_name,
+                        taint_key=cfg.cohort_taint_key,
+                    )
 
             # Completion needs both: no live source instances AND source MNG
             # `desiredSize == 0`. Otherwise ASG can launch fresh source nodes
@@ -2358,19 +2158,17 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                     )
                     time.sleep(cfg.poll_interval_sec)
                     continue
-                # Final headroom untaint. The per-tick budget caps untaints
-                # at `source_terminated_total` (= N at rollout end), leaving
-                # the last `H` Ready target nodes — the ratcheted-in
-                # headroom from the final grow — still carrying the cohort
-                # taint. Drop the taint on every remaining Ready+tainted
-                # target node before signaling completion so the operator
-                # ends with a uniformly untainted pool. The MNG-level
-                # Terraform untaint (cleanup Step 2) is still required to
-                # cover future scale-out / replacement nodes.
-                final_tainted_ready, _, _ = kubectl_target_nodes_by_taint(
+                # Final untaint. The per-tick pass skips a Ready target node
+                # SPACE hasn't registered (or whose admin row reads a drain);
+                # drop the taint on every remaining Ready+tainted target node
+                # before signaling completion so the operator ends with a
+                # uniformly untainted pool. The MNG-level Terraform untaint
+                # (cleanup Step 2) is still required to cover future
+                # scale-out / replacement nodes, which join tainted.
+                final_tainted_ready = kubectl_ready_tainted_target_nodes(
                     cfg.kubectl_context, cfg.target_mng, cfg.cohort_taint_key
                 )
-                for node_name in sorted(final_tainted_ready - untainted_target_nodes):
+                for node_name in sorted(final_tainted_ready - dry_run_untaint_reported):
                     if cfg.dry_run:
                         emit_event(
                             Event.DRY_RUN_UNTAINT,
@@ -2390,7 +2188,6 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                             taint_key=cfg.cohort_taint_key,
                             final_headroom=True,
                         )
-                    untainted_target_nodes.add(node_name)
 
                 emit_event(
                     Event.EVACUATION_COMPLETE,
@@ -2922,7 +2719,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
             "`target_desired = headroom + (N - source.desired)` formula. "
             "Required (no auto-derive): if a previous run terminated a "
             "source node and crashed before the next tick's target "
-            "ratchet / per-node untaint, the cluster state is "
+            "ratchet, the cluster state is "
             "indistinguishable from a fresh `0/H/H` prewarm except that "
             "`source.desired` has already shrunk. Auto-deriving N from "
             "current source.desired in that window would under-grow "
@@ -2942,7 +2739,11 @@ def parse_args(argv: list[str] | None = None) -> Config:
             f"module on the target MNG. Default: `{DEFAULT_COHORT_TAINT_KEY}` "
             "(matches the TF module's default). If the rollout PR overrode "
             "`cohort_taint_key` on the module, pass the same value here so "
-            "the script's untaint loop can find the taint to remove."
+            "the script's untaint loop can find the taint to remove. The "
+            "script removes it from each target node once the node is Ready "
+            "and the SPACE admin API lists it, and refuses to start when the "
+            "target MNG declares taints but none with this key. Never pass the "
+            "key of a taint that must stay."
         ),
     )
     p.add_argument(
@@ -2979,9 +2780,10 @@ def parse_args(argv: list[str] | None = None) -> Config:
     if args.no_progress_timeout < 1:
         p.error("--no-progress-timeout must be >= 1")
     if headroom < args.max_concurrent_node_drains:
-        # `k > H` would leave each drain wave with fewer free target slots
-        # than migrating sandboxes; the script would block waiting for
-        # target capacity that the wave itself is supposed to fill. The
+        # Up to `k` source nodes are out of service at once (draining,
+        # drained or terminating), and total capacity stays at `N + H`, so
+        # `k <= H` keeps the capacity open to creates and wakes at the
+        # source's starting size `N` or more while the drains run. The
         # cluster-capacity invariant requires `1 <= k <= H`.
         p.error(
             f"--headroom-count ({headroom}) must be >= --max-concurrent-node-drains "
