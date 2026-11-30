@@ -96,7 +96,7 @@ const RELEASE_EXPECTED: &[&str] = &[
 ];
 
 /// The `sandboxes` columns both writes set.
-#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq)]
 struct PlacementColumns {
     placement: String,
     active_node_id: Option<NodeId>,
@@ -105,14 +105,15 @@ struct PlacementColumns {
 }
 
 async fn placement_columns(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<PlacementColumns> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT placement, active_node_id, target_node_id, placement_changed_at
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let sandbox = pplx_space_sandbox_store::debug_reads::record(pool, sandbox_id)
+        .await?
+        .ok_or("the seeded sandbox row exists")?;
+    Ok(PlacementColumns {
+        placement: sandbox.placement,
+        active_node_id: sandbox.active_node_id,
+        target_node_id: sandbox.target_node_id,
+        placement_changed_at: sandbox.placement_changed_at,
+    })
 }
 
 /// A placed row in `stored`, with an hour-old placement clock, in `shape`.

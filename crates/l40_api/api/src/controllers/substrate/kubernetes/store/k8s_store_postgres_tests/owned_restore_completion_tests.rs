@@ -6,8 +6,15 @@
 //! fixture.
 
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::SandboxRecord;
 
 use super::*;
+
+async fn sandbox_row(fixture: &PostgresStore, sandbox_id: SandboxId) -> TestResult<SandboxRecord> {
+    Ok(pplx_space_sandbox_store::get(&fixture.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row exists")?)
+}
 
 /// What stands between the owner's wake and its commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,20 +73,19 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
                 .await?;
             }
             Shape::RolledBack => {
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(&fixture.pool)
+                let mut tx = fixture.pool.begin().await?;
+                pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
+                    &mut *tx, sandbox_id,
+                )
                 .await?;
+                tx.commit().await?;
             }
             Shape::Routable | Shape::Unroutable => {}
         }
-        let lifecycle_before: String =
-            sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-                .bind(sandbox_id)
-                .fetch_one(&fixture.pool)
-                .await?;
+        let lifecycle_before = sandbox_row(fixture, sandbox_id).await?.lifecycle;
+        if shape == Shape::RolledBack && lifecycle_before != "suspended" {
+            return Err(format!("{shape:?}: the rollback left the row {lifecycle_before}").into());
+        }
 
         let completed = fixture
             .store
@@ -94,12 +100,11 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
                 crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
             )
             .await?;
-        let (lifecycle, placement): (String, String) = sqlx::query_as(sql!(
-            "SELECT lifecycle, placement FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
-        .await?;
+        let SandboxRecord {
+            lifecycle,
+            placement,
+            ..
+        } = sandbox_row(fixture, sandbox_id).await?;
 
         let expected_completed = shape == Shape::Routable;
         if completed != expected_completed {

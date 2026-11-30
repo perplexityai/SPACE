@@ -6,6 +6,7 @@
 
 use pplx_space_accounts::ClientId;
 use pplx_space_k8s_ids::PodName;
+use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
 
 use super::*;
 use crate::controllers::substrate::{ObservedPod, RecordedExecution};
@@ -256,14 +257,9 @@ async fn materialization_and_uid_fill_attribute_the_new_pod() -> TestResult {
     let pod_name = K8sStore::execution_pod_name(backfilled, 1);
     insert_sandbox(&fixture.pool, backfilled, "started").await?;
     set_record(&fixture.pool, backfilled, Some("previous")).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace)
-         VALUES ($1, 1, $2, 'space')"
-    ))
-    .bind(backfilled)
-    .bind(&pod_name)
-    .execute(&fixture.pool)
-    .await?;
+    insert_creating_claim(&fixture.pool, backfilled, 1, &pod_name, "space")
+        .await?
+        .ok_or("the generation-1 claim inserts")?;
     let identity = ExecutionIdentity {
         pod_name: PodName::parse(&pod_name)?,
         generation: Some(1),
@@ -316,10 +312,9 @@ async fn a_write_that_waited_on_the_row_lock_reads_the_committed_record() -> Tes
 
     // The concurrent writer, holding both locks in the established order.
     let mut writer = fixture.pool.begin().await?;
-    sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
-        .bind(sandbox_id)
-        .execute(&mut *writer)
-        .await?;
+    pplx_space_sandbox_store::row_locks::lock_id(&mut *writer, sandbox_id)
+        .await?
+        .ok_or("the sandbox row locks")?;
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions SET pod_uid = 'pod-2'
           WHERE sandbox_id = $1 AND generation = $2"
@@ -395,14 +390,9 @@ async fn with_attribution_off_the_uid_fill_leaves_the_record_and_its_lock_alone(
     let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
     insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
     set_record(&fixture.pool, sandbox_id, Some("previous")).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace)
-         VALUES ($1, 1, $2, 'space')"
-    ))
-    .bind(sandbox_id)
-    .bind(&pod_name)
-    .execute(&fixture.pool)
-    .await?;
+    insert_creating_claim(&fixture.pool, sandbox_id, 1, &pod_name, "space")
+        .await?
+        .ok_or("the generation-1 claim inserts")?;
     let identity = ExecutionIdentity {
         pod_name: PodName::parse(&pod_name)?,
         generation: Some(1),
@@ -415,10 +405,9 @@ async fn with_attribution_off_the_uid_fill_leaves_the_record_and_its_lock_alone(
     };
     // Another transaction holds the sandbox row lock throughout.
     let mut holder = fixture.pool.begin().await?;
-    sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
-        .bind(sandbox_id)
-        .execute(&mut *holder)
-        .await?;
+    pplx_space_sandbox_store::row_locks::lock_id(&mut *holder, sandbox_id)
+        .await?
+        .ok_or("the sandbox row locks")?;
 
     let beta = client("beta");
     let filled = tokio::time::timeout(

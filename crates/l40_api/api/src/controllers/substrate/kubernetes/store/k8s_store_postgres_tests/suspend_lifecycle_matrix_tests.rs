@@ -84,12 +84,10 @@ async fn lifecycle_and_artifact(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<(String, Option<LocalArtifactId>)> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT lifecycle, current_local_artifact_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let sandbox = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the seeded sandbox row exists")?;
+    Ok((sandbox.lifecycle, sandbox.current_local_artifact_id))
 }
 
 #[tokio::test(flavor = "current_thread")]

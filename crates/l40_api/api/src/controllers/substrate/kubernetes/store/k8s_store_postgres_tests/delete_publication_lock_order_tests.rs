@@ -1,3 +1,6 @@
+use pplx_space_node_model::SubstrateKind;
+
+use super::node_registration_tests::insert_node_row;
 use super::*;
 use pplx_space_internal_api_server::{proto::PublishedSandboxState, publish_sandbox_states};
 
@@ -9,12 +12,13 @@ async fn unfenced_teardown_and_activation_completion_do_not_deadlock() -> TestRe
     let node_id = NodeId::new();
     let attempt = Uuid::now_v7();
     insert_sandbox(pool, sandbox_id, "paused").await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.99', 'worker', 'k8s', 'ready')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    insert_node_row(
+        pool,
+        node_id,
+        "10.0.0.99",
+        SubstrateKind::Kubernetes,
+        "ready",
+    )
     .await?;
     sqlx::query(sql!(
         "UPDATE sandboxes SET active_node_id = $2, placement = 'on_node' WHERE id = $1"

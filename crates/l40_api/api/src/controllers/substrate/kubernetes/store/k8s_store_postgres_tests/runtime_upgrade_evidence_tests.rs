@@ -5,8 +5,10 @@ use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
+use super::stopped_restore_selector_tests::set_artifact_pin;
 use super::*;
 use pplx_space_db_test_fixtures::SEED_ORG_ID;
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
 
 const E0: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
@@ -128,16 +130,11 @@ async fn a_restore_reads_the_checkpoint_it_loads() -> TestResult {
             .await?,
         None
     );
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(pinned)
-    .execute(&fixture.pool)
+    set_artifact_pin(
+        &fixture.pool,
+        sandbox_id,
+        Some((pinned, ArtifactKind::Full)),
+    )
     .await?;
     // A disk artifact holds no checkpoint, even one claiming the same
     // identity.
@@ -253,12 +250,13 @@ async fn a_start_reads_the_published_execution_and_names_it_by_what_it_records()
     // A later stop names a new upgrade even with the same execution, so a
     // sandbox that returns to an execution it was once upgraded from isn't
     // taken for a replay of that upgrade.
-    for lifecycle in ["started", "stopped"] {
-        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-            .bind(sandbox_id)
-            .bind(lifecycle)
-            .execute(&fixture.pool)
-            .await?;
+    for stamp in [
+        ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+        ActionStamp::Stop,
+    ] {
+        if !stamp_action_lifecycle(&fixture.pool, sandbox_id, stamp).await? {
+            return Err(format!("the {stamp:?} stamp must move the row").into());
+        }
     }
     let restopped = fixture
         .store

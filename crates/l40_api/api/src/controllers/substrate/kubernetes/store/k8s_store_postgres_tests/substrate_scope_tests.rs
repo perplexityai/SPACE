@@ -5,8 +5,10 @@
 //! which one the inventory statements act on.
 
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::node_registration_tests::{insert_node_row, node_row};
 use super::*;
 
 async fn relabel_node(pool: &PgPool, node_id: NodeId, managed_by: &str) -> TestResult {
@@ -58,12 +60,13 @@ async fn insert_stale_ready_k8s_node(
 }
 
 async fn node_state(pool: &PgPool, node_id: NodeId) -> TestResult<(String, String)> {
-    Ok(
-        sqlx::query_as(sql!("SELECT managed_by, state FROM nodes WHERE id = $1"))
-            .bind(node_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    let node = node_row(pool, node_id)
+        .await?
+        .ok_or("the node row exists")?;
+    Ok((
+        node.managed_by.as_str().to_owned(),
+        node.state.ok_or("the node has a state")?,
+    ))
 }
 
 /// A Direct node that still has a `node_k8s` row is never a demotion
@@ -208,14 +211,17 @@ async fn inventory_upsert_writes_only_kubernetes_rows() -> TestResult {
     let fresh = NodeId::new();
     let kubernetes = NodeId::new();
     let direct = NodeId::new();
-    for (node_id, managed_by) in [(kubernetes, "k8s"), (direct, "space")] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '10.0.0.61'::INET, 'worker', $2, 'registered')"
-        ))
-        .bind(node_id)
-        .bind(managed_by)
-        .execute(&fixture.pool)
+    for (node_id, managed_by) in [
+        (kubernetes, SubstrateKind::Kubernetes),
+        (direct, SubstrateKind::Space),
+    ] {
+        insert_node_row(
+            &fixture.pool,
+            node_id,
+            "10.0.0.61",
+            managed_by,
+            "registered",
+        )
         .await?;
     }
     let persist = |node_id: NodeId| {
@@ -237,21 +243,23 @@ async fn inventory_upsert_writes_only_kubernetes_rows() -> TestResult {
     let row = |node_id: NodeId| {
         let pool = fixture.pool.clone();
         async move {
-            sqlx::query_as::<_, (String, String, String)>(sql!(
-                "SELECT managed_by, host(address), state FROM nodes WHERE id = $1"
+            let node = node_row(&pool, node_id)
+                .await?
+                .ok_or("the node row exists")?;
+            TestResult::Ok((
+                node.managed_by.as_str().to_owned(),
+                node.address.ok_or("the node has an address")?.to_string(),
+                node.state.ok_or("the node has a state")?,
             ))
-            .bind(node_id)
-            .fetch_one(&pool)
-            .await
         }
     };
     let k8s_registrations = |node_id: NodeId| {
         let pool = fixture.pool.clone();
         async move {
-            sqlx::query_scalar::<_, i64>(sql!("SELECT COUNT(*) FROM node_k8s WHERE node_id = $1"))
-                .bind(node_id)
-                .fetch_one(&pool)
-                .await
+            let registration =
+                pplx_space_node_registration_store::lookup::k8s_node_identity(&pool, node_id)
+                    .await?;
+            TestResult::Ok(i64::from(registration.is_some()))
         }
     };
 

@@ -55,12 +55,8 @@ const CASES: [(&str, Option<&str>, Option<&str>, bool); 8] = [
 ];
 
 async fn executions(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let executions = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id).await?;
+    Ok(i64::try_from(executions.len())?)
 }
 
 /// Both claims of a started sandbox refuse under a v2 drain of its node,
