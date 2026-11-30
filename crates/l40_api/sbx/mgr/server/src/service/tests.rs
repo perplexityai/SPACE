@@ -1,4 +1,4 @@
-use pplx_space_accounts::{JobId, UserId};
+use pplx_space_accounts::UserId;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::SnapshotId;
 
@@ -3564,11 +3564,9 @@ pub(crate) mod service_tests {
                     target,
                 )
                 .unwrap();
-                let retained: String = service.db.lock().unwrap().query_row(
-                    "SELECT transition_receipt_activation_attempt_id FROM sandboxes WHERE id = ?1",
-                    [&id], |row| row.get(0),
-                ).unwrap();
-                assert_eq!(retained, operation.to_string());
+                let retained = state_publication_metadata(&service.db.lock().unwrap(), &id)
+                    .and_then(|metadata| metadata.transition_receipt_activation_attempt_id);
+                assert_eq!(retained, Some(operation.to_string()));
             }
         }
     }
@@ -4012,17 +4010,15 @@ pub(crate) mod service_tests {
             .adopt_authoritative_route_identity(sandbox_id, &identity)
             .expect("an identical wake must remain an inert success");
 
-        {
-            let db = service.db.lock().unwrap();
-            db.execute(
-                "UPDATE sandboxes
-                    SET cleanup_completion = 'delete_row',
-                        cleanup_keep_filesystem = 0
-                  WHERE id = ?1",
-                [sandbox_id.to_string()],
-            )
-            .unwrap();
-        }
+        crate::db::set_cleanup_intent(
+            &service.db.lock().unwrap(),
+            &sandbox_id.to_string(),
+            false,
+            crate::db::CleanupCompletion::DeleteRow,
+        )
+        .unwrap()
+        .then_some(())
+        .expect("the delete intent is armed");
         service
             .adopt_authoritative_route_identity(sandbox_id, &identity)
             .expect("an identical wake must not disturb an armed cleanup intent");
@@ -4324,34 +4320,22 @@ pub(crate) mod service_tests {
     async fn paged_list_covers_every_sandbox_once_and_filters_without_ending_early() {
         let conn = crate::db::test_conn();
         let mut ids = (0..5)
-            .map(|_| {
-                let id = SandboxId::new().to_string();
-                insert_test_sandbox(&conn, &id, SandboxState::Started);
-                id
-            })
+            .map(|_| SandboxId::new().to_string())
             .collect::<Vec<_>>();
         ids.sort();
         // Only the third and last sandboxes are template-manager-owned, so the
         // first page is empty for a template-manager peer yet must continue
-        // the scan.
-        for id in [&ids[2], &ids[4]] {
-            conn.execute(
-                "UPDATE sandboxes SET user = ?2 WHERE id = ?1",
-                crate::db::fixture::params![
-                    id,
-                    pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER.as_str()
-                ],
-            )
-            .unwrap();
-        }
-        // Two warm-pool members, only the last of them template-manager-owned.
-        // The unfiltered listings below must still return every sandbox.
-        for id in [&ids[1], &ids[4]] {
-            conn.execute(
-                "UPDATE sandboxes SET pool_template = 'seed' WHERE id = ?1",
-                [id],
-            )
-            .unwrap();
+        // the scan. Two warm-pool members, only the last of them
+        // template-manager-owned. The unfiltered listings below must still
+        // return every sandbox.
+        for (index, id) in ids.iter().enumerate() {
+            let owner = if matches!(index, 2 | 4) {
+                pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER.clone()
+            } else {
+                fixture_owner()
+            };
+            let pool_template = matches!(index, 1 | 4).then_some("seed");
+            insert_listed_test_sandbox(&conn, id, "seed", &owner, pool_template);
         }
         let service = service_for_teardown_test(conn);
 
@@ -4419,22 +4403,20 @@ pub(crate) mod service_tests {
         let window = crate::db::inventory_read::POOL_MEMBER_WINDOW_ROWS;
         let conn = crate::db::test_conn();
         let mut ids = (0..=window)
-            .map(|_| {
-                let id = SandboxId::new().to_string();
-                insert_test_sandbox(&conn, &id, SandboxState::Started);
-                id
-            })
+            .map(|_| SandboxId::new().to_string())
             .collect::<Vec<_>>();
         ids.sort();
         // Only the row past the first window is a template-manager pool member.
-        conn.execute(
-            "UPDATE sandboxes SET user = ?2, pool_template = 'seed' WHERE id = ?1",
-            crate::db::fixture::params![
-                &ids[window],
-                pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER.as_str()
-            ],
-        )
-        .unwrap();
+        for id in &ids[..window] {
+            insert_test_sandbox(&conn, id, SandboxState::Started);
+        }
+        insert_listed_test_sandbox(
+            &conn,
+            &ids[window],
+            "seed",
+            &pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER,
+            Some("seed"),
+        );
         let service = service_for_teardown_test(conn);
 
         let first = service
@@ -4469,22 +4451,15 @@ pub(crate) mod service_tests {
         use pplx_space_rpc_contracts::inventory::MAX_ENCODED_BYTES;
         let conn = crate::db::test_conn();
         let mut ids = (0..3)
-            .map(|_| {
-                let id = SandboxId::new().to_string();
-                insert_test_sandbox(&conn, &id, SandboxState::Started);
-                id
-            })
+            .map(|_| SandboxId::new().to_string())
             .collect::<Vec<_>>();
         ids.sort();
         // Two listed templates fit the raw budget but not one encoded page.
         let template = "t".repeat(MAX_ENCODED_BYTES / 2 + 1);
         for id in &ids[..2] {
-            conn.execute(
-                "UPDATE sandboxes SET template = ?2 WHERE id = ?1",
-                crate::db::fixture::params![id, template],
-            )
-            .unwrap();
+            insert_listed_test_sandbox(&conn, id, &template, &fixture_owner(), None);
         }
+        insert_test_sandbox(&conn, &ids[2], SandboxState::Started);
         conn.execute("UPDATE sandboxes SET user = '' WHERE id = ?1", [&ids[2]])
             .unwrap();
         let service = service_for_teardown_test(conn);
@@ -4537,11 +4512,7 @@ pub(crate) mod service_tests {
         let window = crate::db::inventory_read::POOL_MEMBER_WINDOW_ROWS;
         let conn = crate::db::test_conn();
         let mut ids = (0..=window)
-            .map(|_| {
-                let id = SandboxId::new().to_string();
-                insert_test_sandbox(&conn, &id, SandboxState::Started);
-                id
-            })
+            .map(|_| SandboxId::new().to_string())
             .collect::<Vec<_>>();
         ids.sort();
         // Two template-manager pool members in the first window that fit the
@@ -4550,15 +4521,16 @@ pub(crate) mod service_tests {
         // first member.
         let template = "t".repeat(MAX_ENCODED_BYTES / 2 + 1);
         for id in &ids[..2] {
-            conn.execute(
-                "UPDATE sandboxes SET template = ?2, user = ?3, pool_template = 'seed' WHERE id = ?1",
-                crate::db::fixture::params![
-                    id,
-                    template,
-                    pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER.as_str()
-                ],
-            )
-            .unwrap();
+            insert_listed_test_sandbox(
+                &conn,
+                id,
+                &template,
+                &pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER,
+                Some("seed"),
+            );
+        }
+        for id in &ids[2..] {
+            insert_test_sandbox(&conn, id, SandboxState::Started);
         }
         let service = service_for_teardown_test(conn);
 
@@ -4593,11 +4565,9 @@ pub(crate) mod service_tests {
         use pplx_space_rpc_contracts::inventory::MAX_RAW_BYTES;
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
-        insert_test_sandbox(&conn, &id, SandboxState::Started);
         // A listed field past both the raw and the encoded budgets.
         let template = "t".repeat(MAX_RAW_BYTES + 1);
-        conn.execute("UPDATE sandboxes SET template = ?1", [template])
-            .unwrap();
+        insert_listed_test_sandbox(&conn, &id, &template, &fixture_owner(), None);
         let service = service_for_teardown_test(conn);
         // Paged List rejects a single row it cannot fit on any page.
         assert_eq!(
@@ -5588,11 +5558,11 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         insert_test_sandbox_with_runtime(&conn, &sandbox_id, SandboxState::Started);
-        conn.execute(
-            "UPDATE sandboxes SET pool_template = 'seed' WHERE id = ?1",
-            [&sandbox_id],
-        )
-        .unwrap();
+        crate::db::set_pool_template(&conn, &sandbox_id, Some("seed")).unwrap();
+        crate::db::read::sandbox(&conn, &sandbox_id)
+            .unwrap()
+            .filter(|row| row.pool_template.as_deref() == Some("seed"))
+            .expect("the started row is a pool donor");
         let service = SandboxManagerService::for_test(conn);
 
         let error = service
@@ -7639,6 +7609,63 @@ pub(crate) mod service_tests {
         .unwrap();
     }
 
+    /// Insert a `started` row as the fixture's [`insert_test_sandbox`] does,
+    /// with the listed fields a list test varies.
+    fn insert_listed_test_sandbox(
+        conn: &crate::db::Connection,
+        id: &str,
+        template: &str,
+        user: &SandboxOwner,
+        pool_template: Option<&str>,
+    ) {
+        let sandbox_id = SandboxId::from_str(id).unwrap();
+        let uuid8 = SandboxRuntimeLabel::from_sandbox_id(sandbox_id);
+        crate::db::insert_sandbox(
+            conn,
+            crate::db::InsertSandboxParams {
+                guest_image: Default::default(),
+                id,
+                uuid8: &uuid8,
+                state: SandboxState::Started.into(),
+                template,
+                template_hash: Some("hash"),
+                user,
+                runtime: "fc",
+                snapshots_enabled: false,
+                rootfs_size_mb: None,
+                disk_io_limits: Default::default(),
+                pool_template,
+                volume_encryption: false,
+                process_env: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+                network_policy_override: None,
+                network_policy_generation: 0,
+                network_policy_authority: crate::db::PolicyAuthority::Cluster,
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+            },
+        )
+        .unwrap();
+    }
+
+    /// The fixture's owner, which [`insert_test_sandbox`] writes.
+    fn fixture_owner() -> SandboxOwner {
+        SandboxOwner::parse("user").unwrap()
+    }
+
+    /// The row's quarantine and transition-receipt columns as the State RPC
+    /// reads them; `None` for a missing row or one that is neither quarantined
+    /// nor holding a receipt, so it cannot back a negative check.
+    fn state_publication_metadata(
+        conn: &crate::db::Connection,
+        id: &str,
+    ) -> Option<crate::db::RawSandboxStatePublicationMetadata> {
+        crate::db::sandbox_state_publication_metadata(conn, &[id.to_owned()])
+            .unwrap()
+            .remove(id)
+            .transpose()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn worker_auto_lifecycle_delete_claims_cleanup_and_receipt_atomically() {
         let conn = crate::db::test_conn();
@@ -7899,12 +7926,13 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Suspended, None);
-        conn.execute(
-            "INSERT INTO local_artifacts (
-                 local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                 snapshot_name, local_path, created_at
-             ) VALUES (?1, ?2, 'disk', 'snapshot', 'd-named', '/space/cache/named', '0')",
-            crate::db::fixture::params![LocalArtifactId::new().to_string(), sandbox_id],
+        crate::db::publish_named_local_artifact(
+            &conn,
+            &sandbox_id,
+            LocalArtifactId::new(),
+            pplx_space_snapshot_model::ArtifactKind::Disk,
+            &pplx_space_snapshot_model::SnapshotName::parse("d-named").unwrap(),
+            "/space/cache/named",
         )
         .unwrap();
         conn.execute(
@@ -8956,16 +8984,11 @@ pub(crate) mod service_tests {
             )
             .await;
             assert!(
-                service
-                    .db
-                    .lock()
+                crate::db::read::sandbox(&service.db.lock().unwrap(), &sandbox_id_string)
                     .unwrap()
-                    .query_row(
-                        "SELECT current_local_artifact_id IS NOT NULL FROM sandboxes WHERE id = ?1",
-                        crate::db::fixture::params![sandbox_id_string],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .unwrap(),
+                    .unwrap()
+                    .current_local_artifact_id
+                    .is_some(),
                 "{label}: the staged artifact must survive the refusal"
             );
         }
@@ -9122,12 +9145,12 @@ pub(crate) mod service_tests {
             "a re-staged artifact means the suspend moved on"
         );
         assert!(
-            !claim_after(&|conn, id, _| {
-                conn.execute(
-                    "UPDATE sandboxes SET failure_reason = NULL WHERE id = ?1",
-                    crate::db::fixture::params![id],
-                )
-                .unwrap();
+            !claim_after(&|conn, id, staged| {
+                (crate::db::clear_teardown_suspend_backup_permanently_failed(conn, id, staged)
+                    .unwrap()
+                    == crate::db::TeardownBackupMarkerClear::Cleared)
+                    .then_some(())
+                    .expect("the marker for the staged artifact is cleared");
             }),
             "a cleared marker means the row is no longer terminal"
         );
@@ -9537,14 +9560,15 @@ pub(crate) mod service_tests {
         let sandbox_id = SandboxId::new().to_string();
         let cleanup_id = SandboxCleanupEpisodeId::new();
         insert_test_sandbox(&conn, &sandbox_id, SandboxStatus::CLEANUP_REQUIRED);
-        conn.execute(
-            "UPDATE sandboxes
-                SET cleanup_completion = 'mark_failed',
-                    cleanup_keep_filesystem = TRUE
-              WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
+        crate::db::set_cleanup_intent(
+            &conn,
+            &sandbox_id,
+            true,
+            crate::db::CleanupCompletion::Quarantine,
         )
-        .unwrap();
+        .unwrap()
+        .then_some(())
+        .expect("the quarantine intent is armed before its episode");
         conn.execute(
             "INSERT INTO sandbox_cleanup_episodes (
                  sandbox_id, cleanup_id, completion, keep_filesystem, phase,
@@ -11900,20 +11924,13 @@ pub(crate) mod service_tests {
             .expect("ordinary stop admission only depends on lifecycle state");
         drop(admission);
 
-        let state = service
-            .db
-            .lock()
-            .expect("mutex poisoned")
-            .query_row(
-                &format!(
-                    "SELECT {} FROM sandboxes WHERE id = ?1",
-                    crate::db::fixture::STATUS_LABEL_SQL
-                ),
-                [&sandbox_id_string],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap();
-        assert_eq!(state, SandboxState::Stopping.as_str());
+        let state = crate::db::read::sandbox_view(
+            &service.db.lock().expect("mutex poisoned"),
+            &sandbox_id_string,
+        )
+        .current_status()
+        .unwrap();
+        assert_eq!(state, Some(Ok(SandboxStatus::from(SandboxState::Stopping))));
     }
 
     #[tokio::test]
@@ -12495,14 +12512,11 @@ pub(crate) mod service_tests {
         );
         let conn = service.db.lock().unwrap();
         for (artifact_id, completed) in artifact_ids.into_iter().zip([true, false]) {
-            let stamped: bool = conn
-                .query_row(
-                    "SELECT backup_completed_at IS NOT NULL FROM local_artifacts
-                     WHERE local_artifact_id = ?1",
-                    [artifact_id.to_string()],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let (_, _, stamped) = crate::db::read::sandbox_view(&conn, "bookkeeping-test")
+                .pinned_artifact()
+                .owned_evidence(&artifact_id.to_string())
+                .unwrap()
+                .expect("the artifact row is kept under its sandbox");
             assert_eq!(stamped, completed);
         }
         pplx_space_common_jobs::db::prune_terminal_jobs(
@@ -14611,11 +14625,8 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, &sandbox_id, SandboxState::Suspending);
-        conn.execute(
-            "UPDATE sandboxes SET uid = ?1, spaced_host_pid = ?2, netgtw_pid = ?3 WHERE id = ?4",
-            crate::db::fixture::params![20_001, 30_001, 30_002, sandbox_id],
-        )
-        .unwrap();
+        crate::db::update_netgtw_pid(&conn, &sandbox_id, 20_001, 30_002).unwrap();
+        crate::db::update_spaced_host_pid(&conn, &sandbox_id, 20_001, None, 30_001).unwrap();
 
         let service = service_with_runtime_probe(conn, true);
         let stale_row = {
@@ -14628,11 +14639,9 @@ pub(crate) mod service_tests {
         // its older lifecycle snapshot.
         {
             let db = service.db.lock().expect("mutex poisoned");
-            db.execute(
-                "UPDATE sandboxes SET spaced_host_pid = ?1, netgtw_pid = ?2 WHERE id = ?3",
-                crate::db::fixture::params![40_001, 40_002, sandbox_id],
-            )
-            .unwrap();
+            crate::db::update_spaced_host_pid(&db, &sandbox_id, 20_001, Some(30_001), 40_001)
+                .unwrap();
+            crate::db::replace_netgtw_pid(&db, &sandbox_id, 20_001, Some(30_002), 40_002).unwrap();
         }
         service.drop_armed_suspend_monitoring_guard_for_test(&stale_row);
 
@@ -14907,7 +14916,6 @@ pub(crate) mod service_tests {
 
     #[tokio::test]
     async fn dependency_drain_after_cleanup_commit_releases_rpc_and_recovers_job() {
-        use crate::db::OptionalExtension as _;
         use pplx_space_common_jobs::db as jobs;
 
         let conn = crate::db::test_conn();
@@ -14944,17 +14952,11 @@ pub(crate) mod service_tests {
         });
         let job_id = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let id = service
-                    .db
-                    .lock()
+                let id = jobs::list_jobs(service.db.lock().unwrap().raw(), None, None, u32::MAX)
                     .unwrap()
-                    .query_row(
-                        "SELECT job_id FROM jobs WHERE kind = 'sandbox_cleanup' LIMIT 1",
-                        [],
-                        |row| row.get::<_, JobId>(0),
-                    )
-                    .optional()
-                    .unwrap();
+                    .into_iter()
+                    .find(|job| job.kind == "sandbox_cleanup")
+                    .map(|job| job.job_id);
                 if let Some(id) = id {
                     break id;
                 }
@@ -15225,13 +15227,12 @@ pub(crate) mod service_tests {
         // An empty runner set is only an end state if nothing is left for
         // recovery to start again.
         let db = service.db.lock().expect("mutex poisoned");
-        let statuses = db
-            .prepare("SELECT status FROM jobs WHERE kind = 'sandbox_cleanup'")
+        let statuses = pplx_space_common_jobs::db::list_jobs(db.raw(), None, None, u32::MAX)
             .unwrap()
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+            .into_iter()
+            .filter(|job| job.kind == "sandbox_cleanup")
+            .map(|job| job.status)
+            .collect::<Vec<_>>();
         assert_eq!(
             statuses,
             ["cancelled"],
@@ -21010,11 +21011,10 @@ pub(crate) mod service_tests {
         insert_test_sandbox(&conn, &sandbox_id, SandboxState::Restoring);
         mark_test_remote_restore_artifact_staging(&conn, &sandbox_id);
         let staging_failure = "cross-node restore artifact staging failed: test";
-        conn.execute(
-            "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
-            crate::db::fixture::params![staging_failure, sandbox_id],
-        )
-        .unwrap();
+        crate::db::mark_cross_node_restore_staging_failed(&conn, &sandbox_id, staging_failure)
+            .unwrap()
+            .then_some(())
+            .expect("the restoring row records its staging failure");
         let restoring = crate::db::get_sandbox(&conn, &sandbox_id)
             .unwrap()
             .expect("sandbox row");
@@ -21026,13 +21026,15 @@ pub(crate) mod service_tests {
             CheckpointRestoreRetryAction::ResumeRestoring
         ));
 
-        conn.execute(
-            "UPDATE sandboxes
-             SET cleanup_completion = 'delete_row', cleanup_keep_filesystem = 0
-             WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
+        crate::db::set_cleanup_intent(
+            &conn,
+            &sandbox_id,
+            false,
+            crate::db::CleanupCompletion::DeleteRow,
         )
-        .unwrap();
+        .unwrap()
+        .then_some(())
+        .expect("the delete intent is armed");
         let pending_delete = crate::db::get_sandbox(&conn, &sandbox_id)
             .unwrap()
             .expect("sandbox row");
@@ -22466,13 +22468,8 @@ pub(crate) mod service_tests {
             assert_eq!(stop.current_local_artifact_id, None);
             assert_eq!(stop.current_local_artifact_kind, None);
             assert_eq!(stop.current_local_artifact_origin, None);
-            let retained_receipt = db
-                .query_row(
-                    "SELECT transition_receipt_id FROM sandboxes WHERE id = ?1",
-                    crate::db::fixture::params![&stop_id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .unwrap();
+            let retained_receipt = state_publication_metadata(&db, &stop_id)
+                .and_then(|metadata| metadata.transition_receipt_id);
             assert_eq!(retained_receipt.as_deref(), Some(receipt_id.as_str()));
             assert!(crate::db::get_sandbox(&db, &delete_id).unwrap().is_none());
             let failed = crate::db::get_sandbox(&db, &failed_id).unwrap().unwrap();

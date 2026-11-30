@@ -143,11 +143,37 @@ fn record_encrypted_capture(
     result
 }
 
-fn insert_encrypted_sandbox(conn: &crate::db::Connection, id: &str, state: SandboxState) {
-    insert_test_sandbox(conn, id, state);
-    conn.execute(
-        "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-        [id],
+/// Insert a row with `state` as the fixture's `insert_test_sandbox` does, on
+/// an encrypted volume.
+pub(crate) fn insert_encrypted_sandbox(
+    conn: &crate::db::Connection,
+    id: &str,
+    state: SandboxState,
+) {
+    let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap());
+    crate::db::insert_sandbox(
+        conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id,
+            uuid8: &uuid8,
+            state: state.into(),
+            template: "seed",
+            template_hash: Some("hash"),
+            user: &pplx_space_accounts::SandboxOwner::parse("user").unwrap(),
+            runtime: "fc",
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: true,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
     )
     .unwrap();
 }

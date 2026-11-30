@@ -4,39 +4,43 @@ use pplx_space_host_layout::identities::users;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::LocalArtifactId;
 
-fn pin_artifact(
+/// Pin a full suspend artifact, not yet backed up, on a `suspended` row.
+fn pin_suspend_artifact(
     service: &SandboxManagerService,
     sandbox_id: &str,
     artifact_id: LocalArtifactId,
-    kind: &str,
-    origin: &str,
-    backup_completed_at: Option<&str>,
 ) {
     let db = service.db.lock().expect("mutex poisoned");
-    db.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, backup_completed_at
-         ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, '0', ?6)",
-        crate::db::fixture::params![
-            artifact_id.to_string(),
-            sandbox_id,
-            kind,
-            origin,
-            format!("/space/artifacts/{artifact_id}"),
-            backup_completed_at
-        ],
+    crate::db::adopt_suspended_local_artifact(
+        &db,
+        sandbox_id,
+        artifact_id,
+        &format!("/space/artifacts/{artifact_id}"),
     )
-    .unwrap();
-    db.execute(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = ?1,
-                current_local_artifact_kind = ?2,
-                current_local_artifact_origin = ?3
-          WHERE id = ?4",
-        crate::db::fixture::params![artifact_id.to_string(), kind, origin, sandbox_id],
+    .unwrap()
+    .then_some(())
+    .expect("an unpinned suspended row adopts the artifact");
+}
+
+/// Pin a disk stop artifact, not yet backed up, on a `stopped` row.
+fn pin_stop_artifact(
+    service: &SandboxManagerService,
+    sandbox_id: &str,
+    artifact_id: LocalArtifactId,
+) {
+    let db = service.db.lock().expect("mutex poisoned");
+    let execution = crate::db::read::sandbox(&db, sandbox_id)
+        .unwrap()
+        .expect("the stopped row")
+        .node_execution_id;
+    crate::db::publish_stopped_artifact(
+        &db,
+        sandbox_id,
+        execution,
+        artifact_id,
+        &format!("/space/artifacts/{artifact_id}"),
     )
-    .unwrap();
+    .expect("an unpinned stopped row publishes the artifact");
 }
 
 async fn list_pending(service: &SandboxManagerService) -> Vec<crate::proto::PendingLocalBackup> {
@@ -72,15 +76,8 @@ async fn pending_local_backups_carry_a_concrete_artifact_kind_for_both_origins()
     let service = SandboxManagerService::for_test(conn);
     let suspend_artifact = LocalArtifactId::new();
     let stop_artifact = LocalArtifactId::new();
-    pin_artifact(
-        &service,
-        &suspended,
-        suspend_artifact,
-        "full",
-        "suspend",
-        None,
-    );
-    pin_artifact(&service, &stopped, stop_artifact, "disk", "stop", None);
+    pin_suspend_artifact(&service, &suspended, suspend_artifact);
+    pin_stop_artifact(&service, &stopped, stop_artifact);
 
     let pending = list_pending(&service).await;
 
@@ -133,14 +130,7 @@ async fn a_degraded_sandbox_still_reports_its_pending_artifact() {
     insert_test_sandbox(&conn, &degraded, SandboxState::Suspended);
     let service = SandboxManagerService::for_test(conn);
     let degraded_artifact = LocalArtifactId::new();
-    pin_artifact(
-        &service,
-        &degraded,
-        degraded_artifact,
-        "full",
-        "suspend",
-        None,
-    );
+    pin_suspend_artifact(&service, &degraded, degraded_artifact);
     {
         let db = service.db.lock().expect("mutex poisoned");
         crate::db::seed_historical_lifecycle_rows(&db, |db| {
