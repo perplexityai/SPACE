@@ -15,16 +15,14 @@ use crate::routes::admin::test_fixtures::{
     assert_error_contains,
 };
 
-const BOTH_KINDS: &[CampaignKind] = &[CampaignKind::Templates, CampaignKind::Sandboxes];
-
 fn environment(byte: u8) -> EnvironmentReference {
     EnvironmentReference::new(Digest::sha256([byte; 32]))
 }
 
-/// A harness whose API starts campaigns of both kinds, as it will once both
+/// A harness whose API starts campaigns of every kind, as it will once all
 /// drivers land.
 async fn driven() -> TestResult<Option<AdminRouterHarness>> {
-    admin_router_harness_with(|state| state.runtime_upgrade_driven_kinds = BOTH_KINDS).await
+    admin_router_harness_with(|state| state.runtime_upgrade_driven_kinds = CampaignKind::ALL).await
 }
 
 fn start_body(kind: &str, from: u8) -> Value {
@@ -163,9 +161,11 @@ async fn a_start_for_a_kind_with_no_driver_is_refused() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
         return Ok(());
     };
-    let (status, body) = start(&h, start_body("sandboxes", 1)).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_error_contains(&body, "no cluster-controller driver moves");
+    for kind in ["sandboxes", "sandbox_memory_drops"] {
+        let (status, body) = start(&h, start_body(kind, 1)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{kind}: {body}");
+        assert_error_contains(&body, "no cluster-controller driver moves");
+    }
     // An invalid start is refused as invalid, not for its kind.
     let mut invalid = start_body("templates", 1);
     invalid["failure_budget"] = json!(0);
@@ -289,6 +289,18 @@ async fn a_start_is_refused_while_a_campaign_moves_the_same_source() -> TestResu
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_error_contains(&body, first["id"].as_str().unwrap());
     // Another kind or another source is free.
+    let (status, memory_drops) = start(&h, start_body("sandbox_memory_drops", 1)).await;
+    assert_eq!(status, StatusCode::CREATED, "{memory_drops}");
+    let drop_id = memory_drops["id"].as_str().unwrap();
+    let drop_url = format!("/runtime-upgrade-campaigns/{drop_id}");
+    let (status, drop_detail) = h.as_operator(Method::GET, &drop_url, &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{drop_detail}");
+    assert_eq!(drop_detail["kind"], "sandbox_memory_drops");
+    assert_eq!(drop_detail["include_running"], false);
+    assert_eq!(drop_detail["max_in_flight_per_node"], 1);
+    let (status, duplicate_drop) = start(&h, start_body("sandbox_memory_drops", 1)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate_drop}");
+    assert_error_contains(&duplicate_drop, drop_id);
     let (status, _) = start(&h, start_body("templates", 1)).await;
     assert_eq!(status, StatusCode::CREATED);
     let (status, _) = start(&h, start_body("sandboxes", 2)).await;
@@ -318,6 +330,9 @@ async fn malformed_starts_are_refused() -> TestResult {
     let mut missing = start_body("templates", 1);
     missing.as_object_mut().unwrap().remove("reason");
     bodies.push(("missing reason", missing));
+    let mut memory_drops_running = start_body("sandbox_memory_drops", 1);
+    memory_drops_running["include_running"] = json!(true);
+    bodies.push(("sandbox_memory_drops include_running", memory_drops_running));
     for (what, body) in bodies {
         let (status, body) = start(&h, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
@@ -533,6 +548,14 @@ async fn a_sandbox_campaign_without_an_edge_reports_its_pending_items_stranded()
     )
     .await?;
     items(&h, uncertified, SubjectKind::Sandbox, ItemPhase::Pending, 2).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let mem_seed = CampaignSeed {
+        from: environment(9),
+        kind: CampaignKind::SandboxMemoryDrops,
+        ..CampaignSeed::default()
+    };
+    let mem_drops = insert_campaign(&h.db.pool, mem_seed).await?;
+    items(&h, mem_drops, SubjectKind::Sandbox, ItemPhase::Pending, 5).await?;
     let templates = insert_campaign(
         &h.db.pool,
         CampaignSeed {
@@ -557,6 +580,7 @@ async fn a_sandbox_campaign_without_an_edge_reports_its_pending_items_stranded()
     assert_eq!(stranded_of(campaign), Some(json!(0)));
     assert_eq!(stranded_of(finished), Some(json!(0)));
     assert_eq!(stranded_of(uncertified), Some(json!(2)));
+    assert_eq!(stranded_of(mem_drops), Some(json!(5)));
     assert_eq!(stranded_of(templates), Some(Value::Null));
     Ok(())
 }
@@ -906,11 +930,9 @@ fn a_template_campaign_reports_its_workers_hold_after_the_substrates() {
                 expected,
                 "{phase:?} boots={boots} workers_hold={workers_hold}"
             );
-            assert_eq!(
-                held(CampaignKind::Sandboxes, phase, boots, workers_hold),
-                None,
-                "{phase:?}"
-            );
+            for kind in [CampaignKind::Sandboxes, CampaignKind::SandboxMemoryDrops] {
+                assert_eq!(held(kind, phase, boots, workers_hold), None, "{phase:?}");
+            }
         }
     }
     assert!(NODES_DONT_READ_TWINS.detail.contains("reads_twin_metadata"));

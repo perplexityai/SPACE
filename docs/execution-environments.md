@@ -2741,7 +2741,7 @@ decision is counted by `runtime_upgrade.activation.decision`.
 ### Runtime upgrade campaigns
 
 A campaign moves one kind of subject, template releases (`templates`) or
-sandboxes (`sandboxes`), off one execution environment and onto another, at a
+sandboxes (`sandboxes` and `sandbox_memory_drops`), off one execution environment and onto another, at a
 pace an operator sets. Campaigns live in `runtime_upgrade_campaigns`, with one
 row per subject in `runtime_upgrade_items`. The cluster controller's
 `runtime_upgrade` loop drives them, and the admin API starts and steers them.
@@ -2755,17 +2755,19 @@ The loop is off unless `SPACE_RUNTIME_UPGRADE_RECONCILER_ENABLED` turns it on
 table. What a kind's subjects are, and how one is upgraded, belong to that
 kind's driver. Only template campaigns have one the controller runs
 ([Template runtime upgrade campaigns](#template-runtime-upgrade-campaigns)), so
-the admin API refuses to start a valid sandbox campaign (409), and the loop
-only reports one it finds; a campaign row of a kind from a newer build is
-logged and skipped. The sandbox driver is built but not registered: it moves
-sandboxes through a node-side upgrade dispatcher that doesn't exist yet.
+the admin API refuses to start a valid sandbox campaign of either kind (409),
+and the loop only reports one it finds; a campaign row of a kind from a newer
+build is logged and skipped. The `sandboxes` driver is built but not registered
+(it moves sandboxes through a node-side upgrade dispatcher that doesn't exist
+yet), and `sandbox_memory_drops` has no cluster-controller driver yet.
 Each tick the
 loop also returns a finished campaign's in-flight items whose leases lapsed to
 pending (see abort below), and for every unfinished campaign whose kind has a
 driver, it:
 
-1. returns items whose lease lapsed to pending, or fails them after five
-   leases;
+1. returns items whose lease lapsed to pending, settles `sandbox_memory_drops`
+   items whose `disk` projection already committed as `done` once their five
+   leases are spent, or fails other items after five leases;
 2. pauses the campaign once its failed items reach its failure budget;
 3. asks the driver whether the campaign is held this tick, and whether what
    it finds moves or is stranded;
@@ -2786,14 +2788,14 @@ driver, it:
 Steps 2 to 6 run only for a canary or rolling campaign. A paused campaign
 gets step 1 alone, so it records no new items while it waits.
 
-Pacing is `max_in_flight_per_cluster`, the wave size. A sandbox item also
+Pacing is `max_in_flight_per_cluster`, the wave size. A `sandboxes` item also
 counts against `max_in_flight_per_node` on the node that last published its
 sandbox, and is leased only while that node is reachable with fresh
-environment evidence; until then it stays pending. A sandbox item whose
+environment evidence; until then it stays pending. A `sandboxes` item whose
 sandbox no node has published counts against the cluster cap only and is
-leased, so the driver can skip it instead of holding the campaign open. A
-template release has no node, so only the cluster
-cap applies to it. A campaign that starts as a canary leases one item at a
+leased, so the driver can skip it instead of holding the campaign open. Items of
+`templates` and `sandbox_memory_drops` campaigns run without calling a node and count against the cluster
+cap only. A campaign that starts as a canary leases one item at a
 time until one is done, then waits for a resume; one whose items all fail or
 are skipped, under the budget, completes instead (step 5).
 
@@ -2813,8 +2815,9 @@ managing-organization admin. `space-admin-cli runtime campaign` wraps them
   target, `canary_size` (`1`, the default, or `0` to start rolling; a canary
   is one subject, so nothing else is accepted),
   `max_in_flight_per_cluster`, `max_in_flight_per_node` (default 1),
-  `failure_budget`, `include_running` (sandbox campaigns only: also take
-  running and paused sandboxes, as the sandbox driver defines it) and a
+  `failure_budget`, `include_running` (`sandboxes` campaigns only: also take
+  running and paused sandboxes, as the `sandboxes` driver defines it; every
+  other kind refuses it) and a
   required `reason`. An invalid request is refused (400) first. A valid one is
   refused (409) for a kind with no driver, and while an unfinished campaign of
   the same kind moves the same source.
@@ -2826,7 +2829,8 @@ managing-organization admin. `space-admin-cli runtime campaign` wraps them
 * `GET /runtime-upgrade-campaigns` and `GET /runtime-upgrade-campaigns/{id}`
   report each campaign's phase, generation, items by phase and stranded
   count; a campaign of a kind this build doesn't know is skipped (`GET
-  .../{id}` answers 404). For a sandbox campaign, `stranded` is its pending items while the
+  .../{id}` answers 404). For a sandbox campaign (`sandboxes` or
+  `sandbox_memory_drops`), `stranded` is its pending items while the
   catalog certifies no upgrade edge from its source to its target, and 0
   once the campaign is finished. It's `null` for template campaigns.
 

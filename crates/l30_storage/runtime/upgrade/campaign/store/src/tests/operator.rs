@@ -438,7 +438,8 @@ async fn item_progress_leaves_the_generation_alone() -> TestResult {
         redrive_expired(&db.pool, campaign, MAX_ATTEMPTS).await?,
         RedriveReport {
             requeued: 1,
-            failed: 0
+            failed: 0,
+            done: 0,
         }
     );
     let counts = item_counts(&db.pool, campaign).await?;

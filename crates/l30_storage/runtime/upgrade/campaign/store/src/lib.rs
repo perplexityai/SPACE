@@ -41,10 +41,11 @@
 //! * **Subject kind follows the campaign.** Items go only into unfinished
 //!   campaigns whose kind names their subject kind
 //!   ([`CampaignKind::subject_kind`]).
-//! * **Per-node pacing only where subjects have a node.** A sandbox item
-//!   counts against `max_in_flight_per_node` on the node that last published
-//!   its sandbox; a template release item has no node and counts against the
-//!   cluster cap only ([`SubjectKind::has_node`]).
+//! * **Per-node pacing only where the campaign paces by node.** A `sandboxes`
+//!   item counts against `max_in_flight_per_node` on the node that last
+//!   published its sandbox; `templates` and `sandbox_memory_drops` items run
+//!   in the controller rather than on a worker node, so they count against the
+//!   cluster cap only ([`CampaignKind::paces_per_node`]).
 //! * **Generation.** The schema owns `generation`: a `BEFORE UPDATE`
 //!   trigger raises it by exactly one whenever an update changes another
 //!   column (other than `updated_at` and the user columns), and overrides any
@@ -91,6 +92,7 @@ use time::OffsetDateTime;
 mod admin;
 mod create;
 mod items;
+mod nodeless_stranded;
 mod phase;
 mod sandboxes;
 mod twin_readers;
@@ -103,10 +105,14 @@ pub use create::{
 };
 pub use items::{
     ItemOutcome, LeaseError, LeasedItem, RETIRED_ATTEMPTS, RedriveReport, finish_item,
-    insert_pending, lease_items, redrive_expired, release_lapsed_in_finished, renew_lease,
-    retire_skipped,
+    finish_item_phase, insert_pending, lease_items, lease_items_after, lease_selected_items,
+    leased_partial_move_recorded, lock_leasing_campaign, mark_leased_partial_move, redrive_expired,
+    release_lapsed_in_finished, renew_lease, retire_skipped,
 };
-pub use phase::{complete_if_drained, pause_if_over_budget};
+pub use nodeless_stranded::{PendingNodelessPage, pending_nodeless_subjects};
+pub use phase::{
+    CompletionGate, complete_if_drained, complete_if_drained_when, pause_if_over_budget,
+};
 pub use pplx_space_rollout_queue::{MAX_LEASE, clamp_lease};
 pub use sandboxes::{SandboxCandidate, SubjectSandbox, sandbox_candidates, subject_sandbox};
 pub use twin_readers::{
@@ -114,6 +120,8 @@ pub use twin_readers::{
     workers_not_reading_twins,
 };
 
+#[cfg(test)]
+mod nodeless_plan_tests;
 #[cfg(test)]
 mod tests;
 
@@ -209,6 +217,7 @@ closed_vocabulary!(
     CampaignKind, "campaign kind" {
         Templates => "templates",
         Sandboxes => "sandboxes",
+        SandboxMemoryDrops => "sandbox_memory_drops",
     }
 );
 
@@ -278,24 +287,24 @@ closed_vocabulary!(
     }
 );
 
-impl SubjectKind {
-    /// Whether a subject of this kind lives on a node, so its items count
-    /// against a campaign's `max_in_flight_per_node`. A sandbox is on the node
-    /// that last published it; a template release is cluster-wide.
-    pub const fn has_node(self) -> bool {
-        match self {
-            Self::Sandbox => true,
-            Self::TemplateRelease => false,
-        }
-    }
-}
-
 impl CampaignKind {
     /// The kind of subject this campaign's items name.
     pub const fn subject_kind(self) -> SubjectKind {
         match self {
             Self::Templates => SubjectKind::TemplateRelease,
-            Self::Sandboxes => SubjectKind::Sandbox,
+            Self::Sandboxes | Self::SandboxMemoryDrops => SubjectKind::Sandbox,
+        }
+    }
+
+    /// Whether [`lease_items`] paces this campaign's items by the node that
+    /// last published each subject (`max_in_flight_per_node`) and gates them
+    /// on that node's reachability and environment evidence. `sandboxes` runs
+    /// on the worker node; `templates` and `sandbox_memory_drops` run in the
+    /// controller and count against `max_in_flight_per_cluster` alone.
+    pub const fn paces_per_node(self) -> bool {
+        match self {
+            Self::Sandboxes => true,
+            Self::Templates | Self::SandboxMemoryDrops => false,
         }
     }
 }
@@ -309,13 +318,14 @@ pub struct Campaign {
     pub kind: CampaignKind,
     pub phase: CampaignPhase,
     /// At least 1, and at most [`Self::max_in_flight_per_cluster`]; the
-    /// schema enforces both. Applies only to kinds whose subjects have a node.
+    /// schema enforces both. Applies only to kinds where
+    /// [`CampaignKind::paces_per_node`] holds.
     pub max_in_flight_per_node: u64,
     pub max_in_flight_per_cluster: u64,
     /// Failed items at which the campaign pauses itself; at least 1.
     pub failure_budget: u64,
-    /// Whether a sandbox campaign also takes running and paused sandboxes.
-    /// The sandbox driver gives it its meaning; other kinds ignore it.
+    /// Whether a [`CampaignKind::Sandboxes`] campaign also takes running and
+    /// paused sandboxes. Other kinds refuse `true` at creation and ignore it.
     pub include_running: bool,
     /// Raised by exactly one with every change to the campaign row.
     pub generation: u64,
@@ -727,5 +737,27 @@ impl ItemError {
 
     pub fn as_deref(&self) -> Option<&str> {
         self.0.as_deref()
+    }
+
+    /// `message` with NULs and internal receipt markers stripped, falling back
+    /// to `fallback` when nothing remains so callers never store `NULL` or forge
+    /// a receipt marker on an untouched subject.
+    pub fn sanitized(message: impl AsRef<str>, fallback: &'static str) -> Self {
+        let raw = message.as_ref();
+        let clean: std::borrow::Cow<'_, str> = if raw.contains('\0') {
+            raw.chars()
+                .filter(|c| *c != '\0')
+                .collect::<String>()
+                .into()
+        } else {
+            raw.into()
+        };
+        let fb = items::receipts::strip_internal_prefixes(fallback);
+        let fb = if fb.is_empty() || fb.contains('\0') {
+            "error"
+        } else {
+            fb
+        };
+        Self::new(items::receipts::sanitized_outcome_str(&clean, fb))
     }
 }
