@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use axum::http::{Method, StatusCode};
 use pplx_space_accounts::NodeId;
+use pplx_space_rpc_contracts::drain_node_signals::DRAIN_CALL_IN_PROGRESS_MARKER;
+use pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER;
 use pplx_space_sbx_mgr_client::proto::{
     ArtifactKind, DrainBlocked, DrainEvacuated, DrainPending, DrainReport, DrainWait,
     PreviewDrainNodeResponse,
@@ -84,59 +86,99 @@ fn the_preview_body_keeps_every_item_the_node_reported() {
 /// sandbox-manager, a node that didn't answer, one busy with another preview
 /// (retryable, with `Retry-After`), a sealed node, or another failure, each
 /// with its own status and `reason`. A refused argument is the node's
-/// failure: a preview carries none an older node could refuse.
+/// failure: a preview carries none an older node could refuse. Busy and
+/// sealed take the node's marker as well as the code: an `Aborted` or
+/// `FailedPrecondition` without it is a failure of the node's.
 #[test]
 fn each_failure_of_the_node_answers_its_own_status_and_reason() {
     use tonic::Code;
-    for (code, status, reason) in [
+    let busy = format!("{DRAIN_CALL_IN_PROGRESS_MARKER}; from the node");
+    let sealed = format!("{ACTIVATIONS_SEALED_MARKER} (generation 7); from the node");
+    for (code, message, status, reason) in [
         (
             Code::Unimplemented,
+            "from the node",
             StatusCode::NOT_IMPLEMENTED,
             "node_version_unsupported",
         ),
         (
             Code::InvalidArgument,
+            "from the node",
             StatusCode::BAD_GATEWAY,
             "node_preview_failed",
         ),
         (
             Code::Unavailable,
+            "from the node",
             StatusCode::BAD_GATEWAY,
             "node_unreachable",
         ),
         (
             Code::DeadlineExceeded,
+            "from the node",
             StatusCode::BAD_GATEWAY,
             "node_unreachable",
         ),
         (
             Code::PermissionDenied,
+            "from the node",
             StatusCode::BAD_GATEWAY,
             "node_preview_failed",
         ),
         (
             Code::Internal,
+            "activation seal unreadable: from the node",
             StatusCode::BAD_GATEWAY,
             "node_preview_failed",
         ),
-        (Code::Aborted, StatusCode::SERVICE_UNAVAILABLE, "node_busy"),
+        (
+            Code::Aborted,
+            busy.as_str(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node_busy",
+        ),
+        (
+            Code::Aborted,
+            "from the node",
+            StatusCode::BAD_GATEWAY,
+            "node_preview_failed",
+        ),
         (
             Code::FailedPrecondition,
+            sealed.as_str(),
             StatusCode::CONFLICT,
             "orphaned_seal",
         ),
+        (
+            Code::FailedPrecondition,
+            "from the node",
+            StatusCode::BAD_GATEWAY,
+            "node_preview_failed",
+        ),
+        (
+            Code::Aborted,
+            sealed.as_str(),
+            StatusCode::BAD_GATEWAY,
+            "node_preview_failed",
+        ),
+        (
+            Code::FailedPrecondition,
+            busy.as_str(),
+            StatusCode::BAD_GATEWAY,
+            "node_preview_failed",
+        ),
     ] {
-        let error = DrainPreviewError::from_status(tonic::Status::new(code, "from the node"));
+        let error = DrainPreviewError::from_status(tonic::Status::new(code, message));
         assert_eq!(
             error.retry_after().is_some(),
-            code == Code::Aborted,
-            "{code:?}"
+            reason == "node_busy",
+            "{code:?} {message}"
         );
         let (answered, body) = error.response();
         assert_eq!(
             (answered, body.0["reason"].as_str()),
             (status, Some(reason)),
-            "{code:?}"
+            "{code:?} {message}"
         );
         assert!(
             body.0["error"]
@@ -613,7 +655,7 @@ async fn each_failed_read_answers_as_a_read_and_a_timed_out_one_names_the_read()
         )
         .await
         .expect_err("the read failed");
-        let (answered, body) = answer_of(*answer).await;
+        let (answered, body) = answer_of(answer.into_response()).await;
         assert_eq!(
             (answered, body["reason"].as_str()),
             (status, reason),
@@ -805,6 +847,8 @@ impl V2DrainProbe for SealedWhileNodesLocked {
 /// `database_timeout`, naming the read, within the deadline. The node takes
 /// 700 ms of the 1 s deadline, so the shared deadline ends the re-read at
 /// about 1 s, where a fresh 1 s timer would end it no sooner than 1.7 s.
+/// The answer still carries what the node said and the admin API's
+/// refusals, so a failed re-read loses neither.
 #[tokio::test(flavor = "current_thread")]
 async fn the_deadline_bounds_the_sealed_answers_re_read() -> TestResult {
     let Some(harness) = admin_router_harness_with(|state| {
@@ -817,7 +861,7 @@ async fn the_deadline_bounds_the_sealed_answers_re_read() -> TestResult {
         return Ok(());
     };
     let pool = &harness.db.pool;
-    let node = insert_node_with(pool, "worker", "k8s", "sealed", true).await?;
+    let node = insert_node_with(pool, "worker", "k8s", "sealed", false).await?;
     let deadline = std::time::Duration::from_secs(1);
     let started = tokio::time::Instant::now();
     let (status, body) = answer_of(preview_within(&harness.state, node, deadline).await).await;
@@ -833,6 +877,11 @@ async fn the_deadline_bounds_the_sealed_answers_re_read() -> TestResult {
             .is_some_and(|error| error.contains("the node's drain columns")),
         "{body}"
     );
+    assert_eq!(
+        body["node_said"], "node activations are sealed (generation 7)",
+        "{body}"
+    );
+    assert_no_instance_refusal(&body);
     assert!(took < std::time::Duration::from_millis(1500), "{took:?}");
     Ok(())
 }
@@ -1019,13 +1068,16 @@ async fn a_sealed_or_busy_node_answers_its_own_refusal() -> TestResult {
             (
                 "sealed".to_owned(),
                 Err(DrainPreviewError::from_status(
-                    tonic::Status::failed_precondition("sealed under generation 7"),
+                    tonic::Status::failed_precondition(format!(
+                        "{ACTIVATIONS_SEALED_MARKER} (generation 7); a drain preview reads \
+                         only an unsealed node"
+                    )),
                 )),
             ),
             (
                 "busy".to_owned(),
                 Err(DrainPreviewError::from_status(tonic::Status::aborted(
-                    "another preview is in progress",
+                    format!("{DRAIN_CALL_IN_PROGRESS_MARKER}; this preview changed nothing"),
                 ))),
             ),
         ])));
@@ -1044,9 +1096,9 @@ async fn a_sealed_or_busy_node_answers_its_own_refusal() -> TestResult {
         "{body}"
     );
     assert!(
-        body["error"].as_str().is_some_and(
-            |error| error.contains(":undrain") && error.contains("sealed under generation 7")
-        ),
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(":undrain") && error.contains("(generation 7)")),
         "{body}"
     );
     let busy = insert_node(pool, "worker", "k8s", "busy").await?;
@@ -1122,5 +1174,100 @@ async fn a_node_gone_by_the_sealed_answers_re_read_is_not_found() -> TestResult 
         Some(ORPHANED_SEAL_REASON),
         "{body}"
     );
+    Ok(())
+}
+
+/// `body` lists one refusal, the unrecorded EC2 instance of a Kubernetes
+/// node inserted without one.
+fn assert_no_instance_refusal(body: &serde_json::Value) {
+    let refusals = body["refusals"].as_array();
+    assert!(
+        refusals.is_some_and(|refusals| refusals.len() == 1
+            && refusals[0]
+                .as_str()
+                .is_some_and(|refusal| refusal.contains("EC2 instance recorded"))),
+        "{body}"
+    );
+}
+
+/// A node that answers without a report has said nothing about what a drain
+/// would find: 502 `node_report_missing`, with the admin API's refusals, and
+/// never an empty preview. A node that sends an empty report is a preview
+/// that found nothing: 200, every list empty. A node's `Aborted` or
+/// `FailedPrecondition` without its busy or sealed marker is a failed
+/// preview: 502 `node_preview_failed`, not a busy node or an orphaned seal.
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
+    let scripts = BTreeMap::from([
+        (
+            "no-report".to_owned(),
+            Ok(PreviewDrainNodeResponse::default()),
+        ),
+        (
+            "empty-report".to_owned(),
+            Ok(PreviewDrainNodeResponse {
+                report: Some(DrainReport::default()),
+            }),
+        ),
+        (
+            "unmarked-abort".to_owned(),
+            Err(DrainPreviewError::from_status(tonic::Status::aborted(
+                "the transaction was aborted",
+            ))),
+        ),
+        (
+            "unmarked-precondition".to_owned(),
+            Err(DrainPreviewError::from_status(
+                tonic::Status::failed_precondition("the cache disk isn't mounted"),
+            )),
+        ),
+    ]);
+    let Some(harness) = admin_router_harness_with(|state| {
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(scripts));
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let pool = &harness.db.pool;
+
+    let harness = &harness;
+    let get = move |node: NodeId| async move {
+        let path = format!("/nodes/{node}/drain-v2-preview");
+        harness.as_operator(Method::GET, &path, &[], None).await
+    };
+
+    let missing = insert_node_with(pool, "worker", "k8s", "no-report", false).await?;
+    let (status, body) = get(missing).await;
+    assert_eq!(
+        (status, body["reason"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("node_report_missing")),
+        "{body}"
+    );
+    assert_eq!(body.get("pending"), None, "{body}");
+    assert_no_instance_refusal(&body);
+
+    let empty = insert_node(pool, "worker", "k8s", "empty-report").await?;
+    let (status, body) = get(empty).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "node_id": empty,
+            "evacuated": [],
+            "pending": [],
+            "blocked": [],
+        })
+    );
+
+    for name in ["unmarked-abort", "unmarked-precondition"] {
+        let node = insert_node(pool, "worker", "k8s", name).await?;
+        let (status, body) = get(node).await;
+        assert_eq!(
+            (status, body["reason"].as_str()),
+            (StatusCode::BAD_GATEWAY, Some("node_preview_failed")),
+            "{name}: {body}"
+        );
+    }
     Ok(())
 }
