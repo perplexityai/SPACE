@@ -168,10 +168,9 @@ async fn audit_event_count(pool: &PgPool) -> Result<i64, sqlx::Error> {
 }
 
 async fn audit_path_exists(pool: &PgPool, path: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(sql!(
-        "SELECT EXISTS(SELECT 1 FROM admin_audit_events WHERE path = $1)"
-    ))
-    .bind(path)
-    .fetch_one(pool)
-    .await
+    Ok(pplx_space_admin_audit_store::list_newest(pool, i64::MAX)
+        .await
+        .map_err(sqlx::Error::from)?
+        .iter()
+        .any(|event| event.path == path))
 }

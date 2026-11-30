@@ -7,7 +7,12 @@ use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{
     TestDbResult, try_pg_test_db, try_pg_test_db_with_max_connections,
 };
-use pplx_space_node_model::{NodeGroupId, SubstrateKind};
+use pplx_space_node_group_store::{NewNodeGroup, insert_node_group};
+use pplx_space_node_model::{
+    NodeGroupId, NodeGroupName, NodeGroupTemplatePolicy, NodeRole, SubstrateKind,
+};
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_sandbox_pod::NODE_GROUP_LABEL;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -43,14 +48,17 @@ async fn insert_node_row(
     managed_by: SubstrateKind,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.1'::INET, $2, $3, 'ready')",
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.1"),
+            role: NodeRole::parse(role)?,
+            managed_by,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
     )
-    .bind(node_id)
-    .bind(role)
-    .bind(managed_by)
-    .execute(pool)
     .await?;
     sqlx::query("INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)")
         .bind(node_id)
@@ -62,11 +70,17 @@ async fn insert_node_row(
 
 async fn insert_group(pool: &PgPool, name: &str) -> TestResult<NodeGroupId> {
     let group_id = NodeGroupId::new();
-    sqlx::query("INSERT INTO node_groups (id, name) VALUES ($1, $2)")
-        .bind(group_id)
-        .bind(name)
-        .execute(pool)
-        .await?;
+    insert_node_group(
+        pool,
+        NewNodeGroup {
+            id: group_id,
+            name: &NodeGroupName::parse(name)?,
+            org_id: None,
+            template_policy: NodeGroupTemplatePolicy::Default,
+            is_default: false,
+        },
+    )
+    .await?;
     Ok(group_id)
 }
 
@@ -83,12 +97,10 @@ async fn apply(
 }
 
 async fn mirrored_group(pool: &PgPool, node_id: NodeId) -> TestResult<Option<NodeGroupId>> {
-    Ok(sqlx::query_scalar::<_, Option<NodeGroupId>>(
-        "SELECT node_group_id FROM nodes WHERE id = $1",
-    )
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .ok_or("the node row is readable")?
+        .node_group_id)
 }
 
 #[tokio::test(flavor = "current_thread")]

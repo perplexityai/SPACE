@@ -13,8 +13,10 @@ use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_public_api::{
     OperationId, OperationTargetType, PublicOperationEventType, PublicSandboxId, SandboxResources,
 };
+use pplx_space_public_operation_store::operations::PublicOperationRow;
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
-use pplx_space_template_model::{TemplateId, TemplateReference};
+use pplx_space_template_model::{TemplateId, TemplateName, TemplateReference, TemplateTag};
 use pplx_space_test_env::TestResult;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -287,12 +289,7 @@ async fn tick_does_not_exhaust_backpressure_retries() -> TestResult {
         .await?
         .expect("operation remains visible");
     assert_eq!(operation.state, OperationState::Queued);
-    let attempts: i32 = sqlx::query_scalar(sql!(
-        "SELECT attempts FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let attempts = stored_operation(&db.pool, operation_id).await?.attempts;
     assert_eq!(attempts, 0);
     Ok(())
 }
@@ -367,12 +364,7 @@ async fn delete_execution_renews_claim_while_a_phase_is_blocked() -> TestResult 
     release.notify_one();
     let report = tick_task.await??;
     assert_eq!(report.succeeded, 1);
-    let finalized: String = sqlx::query_scalar(sql!(
-        "SELECT state FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let finalized = stored_operation(&db.pool, operation_id).await?.state;
     assert_eq!(finalized, OperationState::Succeeded.as_str());
     Ok(())
 }
@@ -446,13 +438,20 @@ fn fast_loop_config(execution_concurrency: usize) -> ReconcilerConfig {
     }
 }
 
+/// `operation_id`'s row as the admin read returns it; `RowNotFound` when
+/// there is none.
+async fn stored_operation(
+    pool: &PgPool,
+    operation_id: OperationId,
+) -> Result<PublicOperationRow, sqlx::Error> {
+    pplx_space_public_operation_store::operations::fetch_admin(pool, operation_id)
+        .await?
+        .map(|row| row.operation)
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
 async fn operation_state(pool: &PgPool, operation_id: OperationId) -> Result<String, sqlx::Error> {
-    sqlx::query_scalar(sql!(
-        "SELECT state FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(pool)
-    .await
+    Ok(stored_operation(pool, operation_id).await?.state)
 }
 
 async fn wait_for_state(
@@ -554,12 +553,9 @@ async fn run_never_claims_beyond_execution_concurrency() -> TestResult {
     // Many ticks elapse while the only slot is busy; the waiting operation
     // must stay unclaimed rather than being claimed and left to go stale.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let (state, attempts): (String, i32) = sqlx::query_as(sql!(
-        "SELECT state, attempts FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(waiting.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let PublicOperationRow {
+        state, attempts, ..
+    } = stored_operation(&db.pool, waiting).await?;
     assert_eq!(state, OperationState::Queued.as_str());
     assert_eq!(attempts, 0);
 
@@ -664,12 +660,7 @@ async fn run_shutdown_hands_back_executions_that_outlast_the_grace() -> TestResu
     wait_for_state(&db.pool, slow, OperationState::Succeeded).await?;
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(5), dispatcher).await??;
-    let attempts: i32 = sqlx::query_scalar(sql!(
-        "SELECT attempts FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(slow.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let attempts = stored_operation(&db.pool, slow).await?.attempts;
     assert_eq!(attempts, 1, "the stopped attempt is not charged");
     Ok(())
 }
@@ -715,12 +706,7 @@ async fn tick_does_not_exhaust_workflow_progress_requeues() -> TestResult {
         .await?
         .expect("operation remains visible");
     assert_eq!(operation.state, OperationState::Queued);
-    let attempts: i32 = sqlx::query_scalar(sql!(
-        "SELECT attempts FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let attempts = stored_operation(&db.pool, operation_id).await?.attempts;
     assert_eq!(attempts, 0);
     Ok(())
 }
@@ -834,12 +820,7 @@ async fn success_after_native_m1_age_threshold_still_wins() -> TestResult {
     let report = tick(&single_claim_config(), &store, &executor).await?;
 
     assert_eq!(report.succeeded, 1);
-    let state: String = sqlx::query_scalar(sql!(
-        "SELECT state FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let state = stored_operation(&db.pool, operation_id).await?.state;
     assert_eq!(state, OperationState::Succeeded.as_str());
     Ok(())
 }
@@ -947,12 +928,14 @@ async fn native_executor_persists_operator_policy_on_update_and_template_reset()
         },
         "tls_interception": "on"
     });
-    sqlx::query(sql!(
-        "UPDATE templates SET network_policy_json = $1 WHERE name = 'seed'"
-    ))
-    .bind(&template_policy)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_template_store::templates::replace_network_policy_if_present(
+        &db.pool,
+        &TemplateName::parse("seed")?,
+        &serde_json::from_value(template_policy.clone())?,
+        None,
+    )
+    .await?
+    .ok_or("the seed template is present")?;
     let exemptions =
         TlsInterceptionExemptions::from_config(r#"[{"wildcard_domain":"*.relay.example.test"}]"#)?;
 
@@ -1016,14 +999,16 @@ async fn native_executor_persists_operator_policy_on_update_and_template_reset()
             for _ in 0..2 {
                 let result = executor.execute("claim-token", operation.clone()).await;
                 assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
-                let (persisted, generation): (Option<serde_json::Value>, i64) =
-                    sqlx::query_as(sql!(
-                        "SELECT network_policy_override_json, network_policy_generation
-                     FROM sandboxes WHERE id = $1"
-                    ))
-                    .bind(sandbox_id.as_uuid())
-                    .fetch_one(&db.pool)
-                    .await?;
+                let record = pplx_space_sandbox_store::debug_reads::record(
+                    &db.pool,
+                    SandboxId::from_uuid(sandbox_id.as_uuid()),
+                )
+                .await?
+                .ok_or("the sandbox row is readable")?;
+                let (persisted, generation) = (
+                    record.network_policy_override_json,
+                    record.network_policy_generation,
+                );
                 assert_eq!(persisted.is_some(), configured || !reset);
                 let effective = persisted.as_ref().unwrap_or(&template_policy);
                 let mut expected = if reset {
@@ -1515,46 +1500,40 @@ impl PublicOperationExecutor for AlwaysWorkflowProgressExecutor {
 
 async fn seed_org(pool: &PgPool) -> Result<uuid::Uuid, sqlx::Error> {
     let id = uuid::Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (
-             id,
-             name,
-             slug,
-             byok_enabled
-         )
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(id)
-    .bind(format!("Org {id}"))
-    .bind(format!("org-{}", id.simple()))
-    .execute(pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::NewOrganization {
+            id: OrgId::from_uuid(id),
+            name: format!("Org {id}"),
+            slug: format!("org-{}", id.simple()),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
     Ok(id)
 }
 
 async fn seed_user(pool: &PgPool, org_id: OrgId) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO users (
-             id,
-             email,
-             password_hash,
-             display_name,
-             org_id,
-             role
-         )
-         VALUES ($1, $2, 'hash', 'Test User', $3, 'member')"
-    ))
-    .bind(id)
-    .bind(format!("{id}@example.test"))
-    .bind(org_id)
-    .execute(pool)
+    pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::NewUser {
+            id: UserId::from_uuid(id),
+            email: format!("{id}@example.test"),
+            password_hash: "hash".to_owned(),
+            display_name: "Test User".to_owned(),
+            org_id,
+            role: pplx_space_accounts_store::UserRole::Member,
+        },
+    )
     .await?;
     Ok(id)
 }
 
 async fn seed_template_release(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let release_id = Uuid::now_v7();
     sqlx::query(
         sql!("INSERT INTO templates (id, name, description, org_id, visibility, network_policy_generation)
          VALUES ($1, 'seed', NULL, NULL, 'generic', 1)
@@ -1563,21 +1542,31 @@ async fn seed_template_release(pool: &PgPool) -> Result<(), sqlx::Error> {
     .bind(TemplateId::new().as_uuid())
     .execute(pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-         VALUES ($1, 'seed', 'fc', $2, NULL)"
-    ))
-    .bind(release_id)
-    .bind("sha256:cluster-admission-test")
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'seed', 'latest')"
-    ))
-    .bind(release_id)
-    .execute(pool)
-    .await?;
+    let mut tx = pool.begin().await?;
+    let release_id = pplx_space_template_release_store::registration::insert_release(
+        &mut *tx,
+        "seed",
+        "fc",
+        "sha256:cluster-admission-test",
+        None,
+        None,
+    )
+    .await?
+    .ok_or_else(|| sqlx::Error::Protocol("the seed release is already registered".into()))?
+    .id;
+    tx.commit().await?;
+    if !pplx_space_template_store::release_tags::insert_if_absent(
+        pool,
+        release_id,
+        "seed",
+        &TemplateTag::latest(),
+    )
+    .await?
+    {
+        return Err(sqlx::Error::Protocol(
+            "the seed template already has a latest tag".into(),
+        ));
+    }
     Ok(())
 }
 
