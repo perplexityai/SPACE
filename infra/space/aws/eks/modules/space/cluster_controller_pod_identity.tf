@@ -9,6 +9,8 @@
 #     can pause `ReplaceUnhealthy` / `Launch` during a node drain and let
 #     the targeted termination through without the ASG racing to replace
 #     it with a fresh instance the operator doesn't want yet.
+#   * `autoscaling:DescribeAutoScalingGroups` is still granted with
+#     `Resource = "*"`; the controller does not call it today.
 #   * `autoscaling:DescribeAutoScalingInstances` (no resource-level scope,
 #     so `Resource = "*"`). The v2 drain controller reads the lifecycle of
 #     its exact fenced instance before an unrecorded termination attempt.
@@ -161,10 +163,9 @@ data "aws_iam_policy_document" "cluster_controller_asg_terminate" {
   }
 }
 
-# Read-only ASG state for the drain reconciler. AWS does not support
-# resource-level permissions on `autoscaling:DescribeAutoScalingGroups`,
-# so the policy must use `Resource = "*"` (the AWS-documented shape for
-# this action).
+# The v2 drain controller uses `autoscaling:DescribeAutoScalingInstances`.
+# `autoscaling:DescribeAutoScalingGroups` remains granted but is not called
+# by the controller today. Neither action supports resource-level permissions.
 data "aws_iam_policy_document" "cluster_controller_asg_describe" {
   statement {
     sid = "NodeDrainReconcilerDescribeAutoScalingGroups"
