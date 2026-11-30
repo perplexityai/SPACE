@@ -124,8 +124,8 @@ async fn handle(
                 );
             }
             let id = query(&uri, "uploadId").unwrap_or("single").to_string();
-            let expected = base64::engine::general_purpose::STANDARD.encode(Md5::digest(&body));
-            let valid = headers.get("content-md5").and_then(|v| v.to_str().ok()) == Some(&expected);
+            // Recorded on arrival, before the hash below, so a test that
+            // counts requests sees every body that has reached the server.
             let attempt = {
                 let mut state = server.recorded.lock().unwrap();
                 state
@@ -138,6 +138,15 @@ async fn handle(
                     .count()
             };
             server.changed.notify_one();
+            // Off the runtime thread, as the client hashes, so concurrent
+            // parts are hashed in parallel.
+            let digest_body = body.clone();
+            let expected = tokio::task::spawn_blocking(move || {
+                base64::engine::general_purpose::STANDARD.encode(Md5::digest(&digest_body))
+            })
+            .await
+            .unwrap();
+            let valid = headers.get("content-md5").and_then(|v| v.to_str().ok()) == Some(&expected);
             if !valid || matches!(server.behavior, Behavior::RejectDigest) {
                 return xml(
                     StatusCode::BAD_REQUEST,
@@ -197,8 +206,9 @@ async fn handle(
                 .collect();
             let object = parts
                 .iter()
-                .flat_map(|part| bodies[part].iter().copied())
-                .collect();
+                .map(|part| bodies[part].as_ref())
+                .collect::<Vec<_>>()
+                .concat();
             state.completed.push(parts);
             state.objects.push(object);
             xml(
@@ -231,8 +241,13 @@ fn options(max_bytes: u64) -> StreamingUploadOptions {
     StreamingUploadOptions::new(PART, 2, max_bytes).unwrap()
 }
 
+/// `(i * 31 + 7) % 251` for byte `i`. The prime period does not divide
+/// [`PART`], so no two of the few parts a test uploads hold the same bytes.
 fn payload(size: usize) -> Vec<u8> {
-    (0..size).map(|i| ((i * 31 + 7) % 251) as u8).collect()
+    let period: Vec<u8> = (0..251_usize).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let mut bytes = period.repeat(size.div_ceil(period.len()));
+    bytes.truncate(size);
+    bytes
 }
 
 fn source(bytes: Vec<u8>) -> UploadSource {
