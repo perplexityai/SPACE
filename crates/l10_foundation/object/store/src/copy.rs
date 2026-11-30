@@ -6,10 +6,10 @@
 //! with `GetObject` on the source and `PutObject` on the destination moves a
 //! 20 GiB rootfs without the process reading a byte of it.
 //!
-//! Two shapes, picked by source size, because `CopyObject` refuses a source
-//! above 5 GiB:
+//! Two shapes, picked by source size against one part (the store's multipart
+//! part size, never above [`MAX_SINGLE_COPY_BYTES`]):
 //!
-//! - at or below [`MAX_SINGLE_COPY_BYTES`], one `CopyObject`;
+//! - at or below one part, one `CopyObject`;
 //! - above it, `CreateMultipartUpload` + one `UploadPartCopy` per byte range +
 //!   `CompleteMultipartUpload`, with the same [`AbortGuard`] the upload path
 //!   uses so a failure mid-way leaves no billable orphan upload behind.
@@ -19,6 +19,10 @@
 //! default 256 MiB part size the 10,000-part ceiling is 2.4 TiB — orders of
 //! magnitude above any template artifact — and the tuning floor of 8 MiB still
 //! covers 78 GiB.
+//!
+//! Using the part size as the cutover keeps every server-side request, whether
+//! a `CopyObject` or an `UploadPartCopy`, to at most one part of data, so the
+//! per-attempt server-side timeout does not depend on the object's size.
 
 use aws_sdk_s3::types::{CompletedMultipartUpload, StorageClass};
 use aws_smithy_types::error::display::DisplayErrorContext;
@@ -33,11 +37,12 @@ use crate::{
     observe_s3_error,
 };
 
-/// Largest source a single `CopyObject` may carry.
+/// Upper bound on the data one server-side copy request may carry.
 ///
-/// S3's hard limit is 5 GiB; the threshold sits below it so a
-/// boundary-sized artifact takes the multipart path instead of the one call
-/// that would be rejected.
+/// S3's hard limit is 5 GiB; the bound sits below it so a boundary-sized
+/// artifact takes the multipart path instead of the one call that would be
+/// rejected. The store's part size is normally far smaller and is what picks
+/// the single-versus-multipart cutover; this only caps it.
 const MAX_SINGLE_COPY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Provider-neutral destination tiers for an explicitly classed server-side
@@ -143,7 +148,7 @@ impl S3ObjectStore {
         let storage_class = storage_class.map(|class| StorageClass::from(class.s3_storage_class()));
         let class_requested = storage_class.is_some();
 
-        if source_size <= MAX_SINGLE_COPY_BYTES {
+        if source_size <= self.copy_part_size() as u64 {
             info!(
                 source_bucket = source.bucket,
                 source_key = source.key,
@@ -152,12 +157,12 @@ impl S3ObjectStore {
                 size_bytes = source_size,
                 "copying object with a single server-side copy"
             );
-            // S3 holds a single `CopyObject` open until the copy finishes, so
-            // the server-side attempt timeout (30 s by default) covers copying
-            // up to `MAX_SINGLE_COPY_BYTES` within one bucket. If a separate
-            // source bucket is configured, especially in another region,
-            // raise `SPACE_OBJECT_STORE_SERVER_SIDE_ATTEMPT_TIMEOUT_SECS` or
-            // send copies larger than one part through the multipart copy.
+            // S3 holds a single `CopyObject` open until the copy finishes. The
+            // source is at most one part, the same amount each `UploadPartCopy`
+            // carries, so the server-side attempt timeout does not grow with
+            // the object. A separate source bucket, especially in another
+            // region, can still copy slower; raise
+            // `SPACE_OBJECT_STORE_SERVER_SIDE_ATTEMPT_TIMEOUT_SECS` for it.
             self.base
                 .copy_object()
                 .bucket(dest.bucket)
@@ -196,6 +201,17 @@ impl S3ObjectStore {
         .await
     }
 
+    /// The part size copies are planned with. Clamped so a part never exceeds
+    /// the single-copy limit: `UploadPartCopy` carries the same 5 GiB per-part
+    /// limit `CopyObject` does. The min runs in `u64` and converts once,
+    /// because clamping in `usize` would need a fallback for the conversion
+    /// and every available fallback either defeats the clamp or is itself a
+    /// magic number.
+    fn copy_part_size(&self) -> usize {
+        usize::try_from((self.multipart_part_size as u64).min(MAX_SINGLE_COPY_BYTES))
+            .unwrap_or(self.multipart_part_size)
+    }
+
     /// `CreateMultipartUpload` → `UploadPartCopy` per range →
     /// `CompleteMultipartUpload`, aborting the upload on any failure.
     async fn multipart_copy(
@@ -207,15 +223,7 @@ impl S3ObjectStore {
         size: u64,
         storage_class: Option<StorageClass>,
     ) -> Result<(), ObjectStoreError> {
-        // Clamp the part size so a source above the single-copy threshold can
-        // never plan down to one part: `UploadPartCopy` carries the same 5 GiB
-        // per-part limit `CopyObject` does. The min runs in `u64` and converts
-        // once, because clamping in `usize` would need a fallback for the
-        // conversion and every available fallback either defeats the clamp or
-        // is itself a magic number.
-        let part_size =
-            usize::try_from((self.multipart_part_size as u64).min(MAX_SINGLE_COPY_BYTES))
-                .unwrap_or(self.multipart_part_size);
+        let part_size = self.copy_part_size();
         let ranges = multipart_part_ranges(size, part_size);
         let part_count = ranges.len();
         info!(

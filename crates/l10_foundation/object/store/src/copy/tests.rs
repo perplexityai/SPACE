@@ -185,7 +185,10 @@ async fn copy_errors_retain_their_classification_across_the_multipart_boundary()
                 Duration::from_secs(1),
                 &recorder,
             );
-            store.multipart_part_size = usize::try_from(MAX_SINGLE_COPY_BYTES).unwrap();
+            // One part is the cutover: a source of exactly one part is a single
+            // `CopyObject`, one byte more is a multipart copy.
+            let part_size = crate::MULTIPART_PART_SIZE_MIN;
+            store.multipart_part_size = part_size;
             store.multipart_concurrency = 1;
             let source = ObjectTarget {
                 key: "source",
@@ -196,9 +199,9 @@ async fn copy_errors_retain_their_classification_across_the_multipart_boundary()
                 ..target(&endpoint)
             };
             let size = if failing == S3Operation::CopyObject {
-                MAX_SINGLE_COPY_BYTES
+                part_size as u64
             } else {
-                MAX_SINGLE_COPY_BYTES + 1
+                part_size as u64 + 1
             };
             let error = store
                 .copy_object(&credentials(), source, dest, size)
