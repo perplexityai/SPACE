@@ -82,6 +82,9 @@ An executor from before fork additions completes a fork without the profiles it
 added, so turn `SPACE_FORK_EGRESS_PROFILE_ADDITIONS_ENABLED` on only after every
 cluster-controller runs a version that applies them. To roll back, turn it off
 on every API replica and let admitted forks finish before downgrading executors.
+While it is off, a retry of a fork that added profiles returns 409, because the
+ignored header no longer matches the recorded request; keep it consistent across
+API replicas.
 Configure every API and cluster-controller replica before callers send selections
 or rely on changed definitions. Different definitions may compose different
 policies; a worker missing a selected name returns 503 and may exhaust retries.
