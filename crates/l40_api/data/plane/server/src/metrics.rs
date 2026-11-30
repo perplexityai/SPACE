@@ -1,8 +1,10 @@
 //! Ingress preparation emits outcome/count and duration before forwarding; waiter
 //! rejection and completion inactivity timeouts have separate counters. Established
 //! stream lifetime is excluded from preparation latency. No sandbox ID labels.
-//! `data_plane.upload.rejected{scope,reason}` counts `POST /files` requests the
-//! upload admission limiter answered with 429, by the budget that ran out.
+//! `data_plane.upload.rejected{surface,scope,reason}` counts uploads the upload
+//! admission limiter answered with 429, by the budget that ran out: ECW
+//! `POST /files` (`surface:ecw`), and Native `files:write` and
+//! `files:write_batch` (`surface:native`).
 //! `data_plane.upload.stalled` counts admitted uploads ended for arriving below
 //! the minimum body rate, and `data_plane.upload.timed_out` HTTP/2 uploads
 //! ended for running past their time limit, and `data_plane.upload.over_rate`
@@ -325,11 +327,29 @@ metric_vocabulary!(
     }
 );
 
-pub fn upload_rejected(scope: UploadAdmissionScope, reason: UploadRejectReason) {
+metric_vocabulary!(
+    /// Which API's upload the admission limiter rejected.
+    UploadSurface {
+        /// ECW `POST /files`.
+        Ecw => "ecw",
+        /// Native `files:write` and `files:write_batch`.
+        Native => "native",
+    }
+);
+
+pub fn upload_rejected(
+    surface: UploadSurface,
+    scope: UploadAdmissionScope,
+    reason: UploadRejectReason,
+) {
     counter(
         "data_plane.upload.rejected",
         1,
-        &[tag("scope", scope.as_str()), tag("reason", reason.as_str())],
+        &[
+            tag("surface", surface.as_str()),
+            tag("scope", scope.as_str()),
+            tag("reason", reason.as_str()),
+        ],
     );
 }
 
