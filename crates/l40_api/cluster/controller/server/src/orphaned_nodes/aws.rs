@@ -7,17 +7,22 @@
 //! ## Fail-closed contract
 //!
 //! Anything other than the explicit EC2 state `"terminated"` — including
-//! unknown / newly-introduced state names — is treated as live. EC2 has
-//! historically added state names (`hibernated`, etc.); an allowlist of
-//! "live" states would silently flip a real live instance into a Gone
-//! verdict whenever AWS adds a new state, so the predicate is "exactly
-//! `terminated` → Gone, everything else → Live."
+//! unknown / newly-introduced state names — is treated as live. For workers
+//! looked up by recorded `instance_id` via `describe_instances_by_ids`, only an
+//! explicit single `"terminated"` match counts as [`InstanceIdVerdict::Gone`];
+//! an empty response (`NotListed`) returns [`InstanceIdVerdict::Unconfirmed`]
+//! so a wrong region/account or launch-propagation miss never starts a forced
+//! drain.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use super::{InstanceLookup, InstanceLookupError, InstanceLookupOutcome};
+use pplx_space_k8s_node_id::Ec2InstanceId;
+
+use crate::node_drain::v2::InstanceEvidence;
+
+use super::{InstanceIdVerdict, InstanceLookup, InstanceLookupError, InstanceLookupOutcome};
 
 /// Thin seam over EC2 `DescribeInstances`. The blanket impl forwards to the
 /// real AWS client; unit tests substitute a recording fake.
@@ -25,6 +30,11 @@ pub trait DescribeInstancesClient: Send + Sync + 'static {
     fn describe_instances_by_private_dns(
         &self,
         private_dns_name: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<MatchedInstance>, String>> + Send + '_>>;
+
+    fn describe_instances_by_ids(
+        &self,
+        instance_ids: Vec<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<MatchedInstance>, String>> + Send + '_>>;
 }
 
@@ -53,6 +63,26 @@ impl DescribeInstancesClient for pplx_space_aws_client::ec2::Client {
         Box::pin(async move {
             let instances = self
                 .describe_instances_by_private_dns(&private_dns_name)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(instances
+                .into_iter()
+                .map(|instance| MatchedInstance {
+                    instance_id: instance.instance_id,
+                    state: instance.state,
+                })
+                .collect())
+        })
+    }
+
+    fn describe_instances_by_ids(
+        &self,
+        instance_ids: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<MatchedInstance>, String>> + Send + '_>> {
+        Box::pin(async move {
+            let refs: Vec<&str> = instance_ids.iter().map(String::as_str).collect();
+            let instances = self
+                .describe_instances_by_ids(&refs)
                 .await
                 .map_err(|err| err.to_string())?;
             Ok(instances
@@ -94,6 +124,33 @@ impl InstanceLookup for Ec2InstanceLookup {
             });
         }
         Ok(InstanceLookupOutcome::Gone)
+    }
+
+    async fn lookup_by_instance_id(
+        &self,
+        instance_id: String,
+    ) -> Result<InstanceIdVerdict, InstanceLookupError> {
+        if Ec2InstanceId::parse(&instance_id).is_none() {
+            return Ok(InstanceIdVerdict::Unconfirmed);
+        }
+        let matches = self
+            .client
+            .describe_instances_by_ids(vec![instance_id.clone()])
+            .await
+            .map_err(InstanceLookupError::Backend)?;
+
+        let states: Vec<String> = matches
+            .into_iter()
+            .filter(|m| m.instance_id == instance_id)
+            .map(|m| m.state)
+            .collect();
+        match InstanceEvidence::from_states(&states) {
+            InstanceEvidence::Terminated => Ok(InstanceIdVerdict::Gone),
+            InstanceEvidence::NotListed => Ok(InstanceIdVerdict::Unconfirmed),
+            other => Ok(InstanceIdVerdict::Live {
+                state: other.to_string(),
+            }),
+        }
     }
 }
 

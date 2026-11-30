@@ -35,7 +35,8 @@
 //! each returning whether it wrote: [`drained_node`], the drained-node
 //! terminator's `drained → terminating` flip and its reap of a drained row
 //! whose instance is gone; [`orphaned_nodes`], the orphaned-nodes sweep's
-//! candidates and delete; [`guarded_delete`], node drain's delete of a gone
+//! candidates, delete, and `NULL → draining` forced-drain handoff for
+//! non-empty gone workers; [`guarded_delete`], node drain's delete of a gone
 //! node's row with no tombstone, and the heartbeat read before it; and
 //! [`tombstone::delete_terminating_k8s_node`], the delete of a terminating
 //! row before its tombstone.
@@ -43,14 +44,16 @@
 //! Every verb runs on the caller's executor, so it composes into the
 //! caller's transaction. The row locks in [`locks`] and
 //! [`direct::lock_admin_node`] take the caller's transaction instead, and
-//! hold until it ends. [`guarded_delete`]'s verbs take the caller's
+//! hold until it ends. [`guarded_delete`]'s verbs and [`orphaned_nodes::start_forced_drain_if_gone`] take the caller's
 //! transaction too, and run under its row lock. [`tombstone`]'s delete and
 //! tombstone write take it too, so they commit together. Node drain's phase
 //! compare-and-sets (the cluster controller's `set_drain_phase`), whose
 //! `WHERE` re-checks the current phase, stay with their caller; the
 //! drained-node terminator's `drained → terminating` flip is
-//! [`drained_node::mark_terminating`], and a v2 drain's phase moves are in
-//! [`drain_v2`].
+//! [`drained_node::mark_terminating`], the orphaned-nodes sweep's
+//! `NULL → draining` forced-drain handoff is
+//! [`orphaned_nodes::start_forced_drain_if_gone`], and a v2 drain's phase
+//! moves are in [`drain_v2`].
 
 use pplx_space_accounts::NodeId;
 use pplx_space_k8s_ids::{K8sNodeName, K8sNodeUid};

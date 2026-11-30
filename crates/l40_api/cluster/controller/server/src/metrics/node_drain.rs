@@ -595,17 +595,17 @@ pub fn drain_keep_skips(node_id: &str) {
     counter("node_drain.drain_keep_skips", 1, &[tag("node", node_id)]);
 }
 
-/// Draining/drained rows whose backing k8s Node is gone and which could
-/// not be safely auto-recovered this tick: either no EC2 cross-check is
-/// configured, the EC2 instance is still live-but-deregistered, or the
-/// EC2 lookup errored (plus, for `phase = "drained"`, the guarded
-/// hard-delete being refused). `phase` is the `nodes.drain_phase` the row
-/// was parked in: `"drained"` is emitted by the `drained_node_terminator`,
-/// `"draining"` by the node-drain reconciler's KubeNodeGone recovery.
-/// Each emitter reports its phase every tick — including zero — so an
-/// alert can fire on a sustained nonzero value rather than only on a
-/// transient spike. A row that stays parked across many ticks needs
-/// manual review (`POST /admin/v1/nodes/{id}:terminate`).
+/// Undrained/draining/drained rows whose backing k8s Node is gone and which
+/// could not be safely auto-recovered: either no EC2 cross-check is configured,
+/// the EC2 instance is still live-but-deregistered, `instance_id` is
+/// missing/unconfirmed, or the EC2/DB call errored (plus, for `phase =
+/// "drained"`, the guarded hard-delete being refused). `"draining"`
+/// (`node_drain`) and `"drained"` (`drained_node_terminator`) emit every tick —
+/// including zero. `"undrained"` (`orphaned_nodes` forced-drain handoff) is a
+/// per-sweep gauge emitted when the paginated pinned sweep reaches its final
+/// page — including zero — and omitted on intermediate cursor-advancing ticks.
+/// A sustained nonzero value needs manual review
+/// (`POST /admin/v1/nodes/{id}:terminate`).
 pub fn kube_node_gone_parked(phase: &str, count: u64) {
     gauge(
         "node_drain.kube_node_gone_parked",

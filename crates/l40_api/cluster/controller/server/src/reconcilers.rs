@@ -54,7 +54,9 @@
 //!   pool members node-side and has no cluster pool configs (a gap row in
 //!   `direct.rs`).
 //! - `orphaned_nodes`: deletes Kubernetes `nodes` rows outside any drain whose
-//!   EC2 instance is gone. Reads EC2, not Kubernetes.
+//!   EC2 instance is gone, and when opted in under the `aws`
+//!   `drained_node_terminator`, hands non-empty workers gone from both
+//!   Kubernetes and EC2 into a `forced` drain.
 //! - `reconcile_queue_gc`, both detectors: prunes live `node_reconcile_queue`
 //!   and `node_reconcile_triggers` rows of Kubernetes nodes reported gone.
 //!   The EC2 instance, off by default (`SPACE_RECONCILE_QUEUE_GC_ENABLED`),
@@ -278,6 +280,33 @@ impl DrainWriters {
     pub(crate) fn runs_v1(self) -> bool {
         matches!(self, Self::V1AndV2)
     }
+}
+
+/// Whether `orphaned_nodes` may hand non-empty gone Kubernetes workers into a
+/// `drain_engine IS NULL` `forced` drain.
+///
+/// Requires explicit opt-in via [`orphaned_nodes::FORCED_DRAIN_ENABLED_ENV`],
+/// v1 drain writers running (`DrainWriters::runs_v1`, i.e.
+/// `SPACE_DRAIN_V2_ENABLED` off so both `node_drain` and
+/// `drained_node_terminator` run), and an active `drained_node_terminator` on
+/// the `aws` backend so EC2 gone-node give-up converges and reaps the row.
+/// Before cutting over to `SPACE_DRAIN_V2_ENABLED`, disable
+/// [`orphaned_nodes::FORCED_DRAIN_ENABLED_ENV`] and wait for every controller
+/// replica running with it on to exit while v1's writers keep running, then
+/// verify no v1 drain or pending evacuation restore remains (see
+/// `docs/configuration.md`). Follow-up work will hand gone workers into the
+/// active drain engine (`drain_engine = 'v2'`) once `SPACE_DRAIN_V2_ENABLED`
+/// is enabled.
+fn orphaned_nodes_drains_gone_workers(
+    drain_writers: DrainWriters,
+    forced_drain_enabled: bool,
+    drained_terminator_enabled: bool,
+    terminator_kind: TerminatorKind,
+) -> bool {
+    drain_writers.runs_v1()
+        && forced_drain_enabled
+        && drained_terminator_enabled
+        && terminator_kind == TerminatorKind::Aws
 }
 
 /// The terminator backend a [`TerminatorKind`] selects, with the AWS
@@ -1024,6 +1053,12 @@ pub async fn run_reconcilers(
                 );
                 drained_terminator_config.enabled = false;
             }
+            let drained_terminator_kind =
+                if drain_writers.runs_v1() && drained_terminator_config.enabled {
+                    Some(TerminatorKind::from_env()?)
+                } else {
+                    None
+                };
             // Orphaned-nodes reconciler. Sibling to `orphaned_sandboxes`:
             // hard-deletes `nodes` rows whose backing EC2 instance was
             // force-terminated outside the drain path (manual `terminate-
@@ -1042,10 +1077,21 @@ pub async fn run_reconcilers(
                 let ec2_client = pplx_space_aws_client::ec2::Client::from_config(&aws_config);
                 let lookup = orphaned_nodes::Ec2InstanceLookup::new(Arc::new(ec2_client));
                 let sink = orphaned_nodes::NodeDbStore::new(pool.clone());
+                let drain_handoff_presence = drained_terminator_kind
+                    .filter(|&kind| {
+                        orphaned_nodes_drains_gone_workers(
+                            drain_writers,
+                            orphaned_nodes_config.forced_drain_enabled,
+                            drained_terminator_config.enabled,
+                            kind,
+                        )
+                    })
+                    .map(|_| reconcile_queue_gc::SubstrateKubeNodePresence::new(kube.clone()));
                 handles.push(tokio::spawn(orphaned_nodes::run(
                     orphaned_nodes_config,
                     sink,
                     lookup,
+                    drain_handoff_presence,
                     shutdown_token.child_token(),
                 )));
             } else {
@@ -1150,9 +1196,7 @@ pub async fn run_reconcilers(
                 // dormant (force-disabled above when node-drain is off).
                 let drained_instance_lookup: Option<
                     Arc<dyn drained_node_terminator::InstanceStateLookup>,
-                > = if drained_terminator_config.enabled
-                    && TerminatorKind::from_env()? == TerminatorKind::Aws
-                {
+                > = if drained_terminator_kind == Some(TerminatorKind::Aws) {
                     let aws_config =
                         aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
                     let ec2_client = pplx_space_aws_client::ec2::Client::from_config(&aws_config);
