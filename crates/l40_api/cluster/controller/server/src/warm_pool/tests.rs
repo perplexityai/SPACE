@@ -5,6 +5,7 @@ use pplx_space_sql_locator::sql;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{
@@ -24,6 +25,7 @@ use kube::{
 };
 use pplx_space_api::controllers::substrate::direct::DirectSubstrate;
 use pplx_space_byte_size::MemorySize;
+use pplx_space_cluster_pool::{NewPoolSlot, PoolSlotState};
 use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_db_test_fixtures::{TestDb, pg_test_db};
 use pplx_space_execution_spec::VcpuCount;
@@ -33,7 +35,8 @@ use pplx_space_sandbox_pod::{
     DEFAULT_SANDBOX_NODE_SELECTOR_VALUE, DEFAULT_SANDBOX_POD_IMAGE, DEFAULT_SANDBOX_RUNTIME_CLASS,
     SANDBOX_INTERNAL_SECRET_NAME_ENV, SANDBOX_NODE_SELECTOR_LABELS_ENV,
     SANDBOX_NODE_SELECTOR_VALUE_ENV, SANDBOX_POD_IMAGE_ENV, SANDBOX_POOL_CONFIG_ID_KEY,
-    SANDBOX_POOL_ROLE_KEY,
+    SANDBOX_POOL_ROLE_KEY, TEMPLATE_PRESENT_LABEL_VALUE, TemplateEnvironmentWrite,
+    template_build_presence_label_key, template_write_annotation_key_for,
 };
 use pplx_space_template_model::TemplateName;
 
@@ -41,14 +44,26 @@ use time::OffsetDateTime;
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
+    Code,
     body::Body as GrpcBody,
     codegen::http::{Method, Request, Response, StatusCode},
     transport::Server,
 };
 use tower::Service;
 
+use super::probe::{
+    ClaimableSlotMetadata, WARM_SLOT_STARTED_PROBE_TIMEOUT, WarmSlotProbeAttemptError,
+    WarmSlotProbeError, WarmSlotReadyProbe, WarmSlotRuntimeEndpointError, claimable_slot_metadata,
+    is_retryable_warm_slot_probe_error, ready_slot_matches_pod, warm_slot_probe_failure_reason,
+    warm_slot_probe_outcome, warm_slot_probe_retry_delay,
+};
+use super::sweeps::BackstopLap;
+use super::template_annotations::{
+    TemplateWriteTarget, needs_template_write_annotation, template_write_node_list_params,
+    template_write_request, template_write_target,
+};
 use super::*;
-use pplx_space_sandbox_pod::template_build_presence_label_key;
+use crate::metrics::warm_pool::{ProbeOutcome, SlotDeleteReason};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 type TestResult<T = ()> = std::result::Result<T, BoxError>;
