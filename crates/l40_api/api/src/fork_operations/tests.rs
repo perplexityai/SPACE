@@ -75,6 +75,7 @@ fn payload_wire_version_and_validated_newtypes_round_trip() -> TestResult {
 fn new_admission_persists_the_explicit_v1_workflow() -> TestResult {
     let idempotency_key = IdempotencyKey::parse("explicit-v1-admission")?;
     let input = AdmitForkOperation {
+        egress_profile_additions: &Default::default(),
         org_id: OrgId::new(),
         actor_user_id: Some(UserId::new()),
         source_sandbox_id: SandboxId::new(),
@@ -138,9 +139,79 @@ fn federated_subject_is_part_of_the_idempotency_fingerprint() -> TestResult {
     let second = UpstreamSubjectId::parse("subject-two")?;
 
     assert_ne!(
-        fork_request_fingerprint(source, request, Some(&first))?,
-        fork_request_fingerprint(source, request, Some(&second))?
+        fork_request_fingerprint(source, request, Some(&first), &Default::default())?,
+        fork_request_fingerprint(source, request, Some(&second), &Default::default())?
     );
+    Ok(())
+}
+
+#[test]
+fn egress_profile_additions_are_part_of_the_idempotency_fingerprint() -> TestResult {
+    let source = SandboxId::new();
+    let request = ForkRequest::from_wire(Some(300), Some(1))?;
+    let subject = UpstreamSubjectId::parse("subject-one")?;
+    let profiles = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#,
+    )?;
+    let additions = profiles.parse_fork_additions(Some("+sensor"))?;
+    let without = fork_request_fingerprint(source, request, Some(&subject), &Default::default())?;
+
+    assert_ne!(
+        without,
+        fork_request_fingerprint(source, request, Some(&subject), &additions)?
+    );
+    // A fork without additions must keep the fingerprint it had before
+    // additions existed, so retries spanning an upgrade still replay.
+    #[derive(serde::Serialize)]
+    struct PreAdditionsFingerprint {
+        source_sandbox_id: SandboxId,
+        requested_timeout_seconds: ForkSandboxLifetimeSeconds,
+        requested_count: ForkCount,
+        federated_subject_id: Option<UpstreamSubjectId>,
+    }
+    let legacy = serde_json::to_vec(&PreAdditionsFingerprint {
+        source_sandbox_id: source,
+        requested_timeout_seconds: request.timeout(),
+        requested_count: request.count(),
+        federated_subject_id: Some(subject),
+    })?;
+    assert_eq!(
+        without,
+        RequestFingerprint::parse(hex::encode(Sha256::digest(legacy)))?
+    );
+    Ok(())
+}
+
+#[test]
+fn federated_fork_payload_persists_egress_profile_additions() -> TestResult {
+    let owner = crate::federated_identity::FederatedOwner {
+        issuer: UpstreamIssuer::parse("example-issuer")?,
+        org_id: UpstreamOrgId::parse("upstream-org")?,
+        subject_id: UpstreamSubjectId::parse("upstream-user")?,
+    };
+    let service_grant = crate::federated_identity::FederatedServiceGrant::from_unix_expiry(
+        b"opaque-grant".to_vec(),
+        1_797_120_000,
+    )?;
+    let additions = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#,
+    )?
+    .parse_fork_additions(Some("+sensor"))?;
+    for expected in [Default::default(), additions] {
+        let mut payload = ForkSandboxPayloadV1::new_with_deadline(
+            SandboxId::new(),
+            ForkRequest::from_wire(Some(60), Some(1))?,
+            "e2b.example.test".to_string(),
+            Duration::from_secs(240),
+        );
+        payload.set_federated_create(&owner, &service_grant, &expected);
+        let restored = decode_fork_payload(serde_json::to_value(ForkSandboxPayload::v1(payload))?)?;
+        // An executor reads no additions as "keep the source's selection".
+        assert_eq!(
+            restored.egress_profile_additions(),
+            (!expected.is_empty()).then_some(&expected)
+        );
+    }
     Ok(())
 }
 
@@ -164,7 +235,7 @@ fn payload_round_trips_and_scrubs_federated_create_credentials() -> TestResult {
         "e2b.example.test".to_string(),
         Duration::from_secs(240),
     );
-    payload.set_federated_create(&owner, &service_grant);
+    payload.set_federated_create(&owner, &service_grant, &Default::default());
 
     let value = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
     let mut restored = decode_fork_payload(value)?;
@@ -205,7 +276,7 @@ fn old_fork_payloads_without_issued_at_still_restore() -> TestResult {
         "e2b.example.test".to_string(),
         Duration::from_secs(240),
     );
-    payload.set_federated_create(&owner, &service_grant);
+    payload.set_federated_create(&owner, &service_grant, &Default::default());
 
     let mut value = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
     value
@@ -501,6 +572,7 @@ async fn fork_admission_waits_for_source_lifecycle_guard() -> TestResult {
         request,
         None,
         &idempotency_key,
+        &Default::default(),
     )
     .await?;
     let blocked = tokio::time::timeout(
@@ -508,6 +580,7 @@ async fn fork_admission_waits_for_source_lifecycle_guard() -> TestResult {
         admit_locked_fork_operation(
             admission,
             AdmitForkOperation {
+                egress_profile_additions: &Default::default(),
                 org_id: OrgId::from_uuid(org_id),
                 actor_user_id: Some(UserId::from_uuid(actor_user_id)),
                 source_sandbox_id,
@@ -536,11 +609,13 @@ async fn fork_admission_waits_for_source_lifecycle_guard() -> TestResult {
         request,
         None,
         &missing_key,
+        &Default::default(),
     )
     .await?;
     let outcome = admit_locked_fork_operation(
         missing_admission,
         AdmitForkOperation {
+            egress_profile_additions: &Default::default(),
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: Some(UserId::from_uuid(actor_user_id)),
             source_sandbox_id,
@@ -562,6 +637,7 @@ fn test_target_config() -> ForkTargetConfig {
     ForkTargetConfig {
         volume_encryption: false,
         egress_profiles: Default::default(),
+        added_egress_profiles: Default::default(),
         template: "seed:latest".parse().unwrap(),
         source_template_id: Some("seed".to_string()),
         runtime: None,
@@ -590,6 +666,7 @@ async fn admission_reuses_matching_request_and_preserves_original_targets() -> T
     let first = admit_fork_operation(
         &store,
         AdmitForkOperation {
+            egress_profile_additions: &Default::default(),
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: Some(UserId::from_uuid(actor_user_id)),
             source_sandbox_id,
@@ -610,6 +687,7 @@ async fn admission_reuses_matching_request_and_preserves_original_targets() -> T
     let second = admit_fork_operation(
         &store,
         AdmitForkOperation {
+            egress_profile_additions: &Default::default(),
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: Some(UserId::from_uuid(actor_user_id)),
             source_sandbox_id,
@@ -651,6 +729,7 @@ async fn admitted_replay_survives_a_missing_source_sandbox() -> TestResult {
     let created = admit_fork_operation(
         &store,
         AdmitForkOperation {
+            egress_profile_additions: &Default::default(),
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: Some(UserId::from_uuid(actor_user_id)),
             source_sandbox_id,
@@ -675,11 +754,13 @@ async fn admitted_replay_survives_a_missing_source_sandbox() -> TestResult {
         request,
         None,
         &idempotency_key,
+        &Default::default(),
     )
     .await?;
     let replay = admit_locked_fork_operation(
         admission,
         AdmitForkOperation {
+            egress_profile_additions: &Default::default(),
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: Some(UserId::from_uuid(actor_user_id)),
             source_sandbox_id,
@@ -712,6 +793,7 @@ async fn admission_rejects_same_key_with_different_request() -> TestResult {
     let first = admit_fork_operation(
         &store,
         AdmitForkOperation {
+            egress_profile_additions: &Default::default(),
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: Some(UserId::from_uuid(actor_user_id)),
             source_sandbox_id,
@@ -732,6 +814,7 @@ async fn admission_rejects_same_key_with_different_request() -> TestResult {
     let conflict = admit_fork_operation(
         &store,
         AdmitForkOperation {
+            egress_profile_additions: &Default::default(),
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: Some(UserId::from_uuid(actor_user_id)),
             source_sandbox_id,
@@ -796,6 +879,7 @@ fn a_fork_payload_carries_its_activating_client() -> TestResult {
     let idempotency_key = IdempotencyKey::parse("fork-client")?;
     let forker = ClientId::parse("forker")?;
     let prepared = prepare_fork_operation(&AdmitForkOperation {
+        egress_profile_additions: &Default::default(),
         org_id: OrgId::new(),
         actor_user_id: Some(UserId::new()),
         source_sandbox_id: SandboxId::new(),

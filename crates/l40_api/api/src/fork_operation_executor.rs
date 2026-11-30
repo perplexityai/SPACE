@@ -472,11 +472,17 @@ impl ForkSandboxOperationExecutor {
             frozen_source_template_reference(&source_template_id, source.content_hash.as_deref())?;
         let execution_generation =
             frozen_execution_generation(source.active_execution_generation, lifecycle)?;
+        let source_egress_profiles = crate::egress_profiles::load(self.store.pool(), source.id)
+            .await
+            .map_err(ForkExecutionError::retry_error)?;
+        let (egress_profiles, added_egress_profiles) = match payload.egress_profile_additions() {
+            Some(additions) => source_egress_profiles.extend_with(additions),
+            None => (source_egress_profiles, Default::default()),
+        };
         let target_config = ForkTargetConfig {
             volume_encryption: source.volume_encryption,
-            egress_profiles: crate::egress_profiles::load(self.store.pool(), source.id)
-                .await
-                .map_err(ForkExecutionError::retry_error)?,
+            egress_profiles,
+            added_egress_profiles,
             template,
             source_template_id: Some(source_template_id),
             runtime: None,
@@ -1082,6 +1088,7 @@ impl ForkSandboxOperationExecutor {
                         RestoreForkDiskAsNewContext {
                             activating_client: payload.activating_client(),
                             volume_encryption: config.volume_encryption,
+                            added_egress_profiles: &config.added_egress_profiles,
                             sandbox_id: target_id,
                             federated,
                             operation_id: operation.id,

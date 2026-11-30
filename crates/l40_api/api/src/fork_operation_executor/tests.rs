@@ -272,6 +272,7 @@ fn target_config() -> ForkTargetConfig {
     ForkTargetConfig {
         volume_encryption: false,
         egress_profiles: Default::default(),
+        added_egress_profiles: Default::default(),
         template: "seed:latest".parse().unwrap(),
         source_template_id: Some("seed".to_string()),
         runtime: None,

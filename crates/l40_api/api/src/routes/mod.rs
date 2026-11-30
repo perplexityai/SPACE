@@ -231,6 +231,9 @@ impl AppState {
             .with_route_ed25519_authority(route_ed25519_authority)
             .with_federated_grant_audience(federated_identity.policy.grant_audience.clone())
             .with_egress_profiles(egress_profiles)
+            .with_fork_egress_profile_additions(
+                crate::egress_profiles::fork_additions_enabled_from_env(),
+            )
             .with_tls_interception_exemptions(tls_interception_exemptions);
         let template_controller =
             crate::controllers::template::TemplateController::new(substrate.clone(), pool.clone());

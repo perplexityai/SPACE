@@ -6957,6 +6957,120 @@ async fn ecw_fork_is_admitted_for_its_source_before_it_is_recorded() -> TestResu
     Ok(())
 }
 
+/// An exact retry of a federated fork that added a profile replays the
+/// recorded outcome even after an operator removed that profile: added names
+/// are checked against configuration only when a fork is admitted.
+#[tokio::test(flavor = "current_thread")]
+async fn ecw_fork_replay_survives_a_removed_egress_profile() -> TestResult {
+    use crate::federated_identity::{
+        FEDERATED_SERVICE_GRANT_EXPIRES_AT_HEADER, FEDERATED_SERVICE_GRANT_HEADER,
+    };
+    use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
+    let db = pg_test_db().await?;
+    let (org, _) = seed_ecw_caller(&db.pool).await?;
+    let owner = crate::federated_identity::FederatedOwner {
+        issuer: UpstreamIssuer::parse("example-issuer")?,
+        org_id: UpstreamOrgId::parse("fork-profile-org")?,
+        subject_id: UpstreamSubjectId::parse("fork-profile-user")?,
+    };
+    let materialized = crate::federated_identity::materialize_owner(&db.pool, &owner).await?;
+    let actor = sqlx::query_as::<_, crate::models::User>(sql!(
+        "SELECT id, email, password_hash, display_name, org_id, role, owner_source,
+                created_at, updated_at FROM users WHERE id = $1"
+    ))
+    .bind(materialized.user_id)
+    .fetch_one(&db.pool)
+    .await?;
+    let source = SandboxId::new();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement,
+                                template_id, content_hash, network_policy_generation)
+         VALUES ($1, $2, $3, 'space', 'started', 'unplaced', 'seed', 'hash-seed', 1)"
+    ))
+    .bind(source)
+    .bind(materialized.user_id)
+    .bind(materialized.org_id)
+    .execute(&db.pool)
+    .await?;
+    let fork = |profiles: &'static str, key: &'static str| {
+        let pool = db.pool.clone();
+        let (org, actor, owner) = (org.clone(), actor.clone(), owner.clone());
+        async move {
+            let mut state = AppState::from_pool(pool).await?;
+            state.sandbox_controller = state
+                .sandbox_controller
+                .clone()
+                .with_egress_profiles(crate::egress_profiles::EgressProfiles::from_config(
+                    profiles,
+                )?)
+                .with_fork_egress_profile_additions(true);
+            let expires_at = (OffsetDateTime::now_utc() + time::Duration::hours(1))
+                .unix_timestamp()
+                .to_string();
+            TestResult::Ok(
+                e2b_api_routes()
+                    .layer(Extension(AuthEcwActor(Some(actor))))
+                    .layer(Extension(AuthOrg(org)))
+                    .layer(Extension(crate::middleware::auth::AuthFederatedOwner(
+                        owner,
+                    )))
+                    .layer(Extension(test_ecw_host_config()))
+                    .with_state(state)
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(format!("/sandboxes/{source}/fork"))
+                            .header(header::HOST, TEST_ECW_API_HOST)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("idempotency-key", key)
+                            .header("X-Space-Egress-Profiles", "+sensor")
+                            .header(FEDERATED_SERVICE_GRANT_HEADER, "test-fork-grant")
+                            .header(FEDERATED_SERVICE_GRANT_EXPIRES_AT_HEADER, expires_at)
+                            .body(Body::from("{}"))?,
+                    )
+                    .await?,
+            )
+        }
+    };
+    let configured = r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#;
+    let recorded = async {
+        loop {
+            let operation: Option<Uuid> = sqlx::query_scalar(sql!(
+                "SELECT operation_id FROM public_operations WHERE kind = 'fork_sandbox'"
+            ))
+            .fetch_optional(&db.pool)
+            .await?;
+            if let Some(operation) = operation {
+                return TestResult::Ok(operation);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let operation = tokio::select! {
+        answered = fork(configured, "ecw-fork-added-profile") => panic!("the fork answered before an outcome exists: {:?}", answered?.status()),
+        recorded = tokio::time::timeout(Duration::from_secs(30), recorded) => recorded??,
+    };
+    sqlx::query(sql!(
+        "UPDATE public_operations
+         SET state = 'failed', terminal_error_code = 'failed_precondition',
+             terminal_error_json = '{\"message\":\"recorded outcome\"}'::jsonb
+         WHERE operation_id = $1"
+    ))
+    .bind(operation)
+    .execute(&db.pool)
+    .await?;
+
+    let replay = fork("{}", "ecw-fork-added-profile").await?;
+    assert_eq!(
+        replay.status(),
+        StatusCode::PRECONDITION_FAILED,
+        "the retry must replay the recorded outcome, not reject the removed profile"
+    );
+    let admission = fork("{}", "ecw-fork-removed-profile").await?;
+    assert_eq!(admission.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
 /// A create whose client disconnects while the create waits for its pod still
 /// runs its failure arm when the wait fails: the pod is deleted, its
 /// execution retired and the sandbox row removed, so the sandbox does not sit

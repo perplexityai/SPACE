@@ -200,3 +200,99 @@ fn selection_preserves_defaults_and_rejects_invalid_requests() {
         assert!(configured.select(Some(header), true).is_err(), "{header}");
     }
 }
+
+#[test]
+fn fork_selection_only_adds_profiles_to_the_source() {
+    let configured = EgressProfiles::from_config(
+        r#"{
+        "baseline":{"default":true,"allow":[{"ip":"192.0.2.1"}]},
+        "sensor":{"allow":[{"domain":"sensor.example.test"}]},
+        "audit":{"allow":[{"domain":"audit.example.test"}]}
+    }"#,
+    )
+    .unwrap();
+    let names = |profiles: &EgressProfileSelection| {
+        profiles
+            .names
+            .iter()
+            .map(|n| n.0.clone())
+            .collect::<Vec<_>>()
+    };
+    // A fork without the header changes nothing, and current defaults are not re-added.
+    assert!(configured.parse_fork_additions(None).unwrap().is_empty());
+    let additions = configured
+        .parse_fork_additions(Some("+audit +sensor"))
+        .unwrap();
+    assert_eq!(names(&additions), ["audit", "sensor"]);
+    configured.ensure_configured(&additions).unwrap();
+
+    let source = configured.select(Some("+sensor"), true).unwrap();
+    let (target, added) = source.extend_with(&additions);
+    assert_eq!(names(&target), ["audit", "baseline", "sensor"]);
+    // Only names the source lacked are composed onto its saved policy.
+    assert_eq!(names(&added), ["audit"]);
+
+    assert!(matches!(
+        configured.parse_fork_additions(Some("-baseline")),
+        Err(EgressProfileSelectionError::ForkRemoval)
+    ));
+    for header in ["", "audit", "+Audit", "+audit +audit", "+audit\t+sensor"] {
+        assert!(
+            matches!(
+                configured.parse_fork_additions(Some(header)),
+                Err(EgressProfileSelectionError::InvalidRequest)
+            ),
+            "{header}"
+        );
+    }
+    // Configuration is checked separately, at admission, so a replay can parse
+    // a name the operator has since removed.
+    let missing = configured.parse_fork_additions(Some("+missing")).unwrap();
+    assert!(matches!(
+        configured.ensure_configured(&missing),
+        Err(EgressProfileSelectionError::Unconfigured(name)) if name == "missing"
+    ));
+}
+
+#[test]
+fn selection_header_is_read_only_for_federated_requests() {
+    let header = |values: &[&[u8]]| {
+        let mut headers = axum::http::HeaderMap::new();
+        for value in values {
+            headers.append(HEADER, axum::http::HeaderValue::from_bytes(value).unwrap());
+        }
+        headers
+    };
+    assert_eq!(
+        federated_selection_header(&header(&[b"+sensor"]), false).unwrap(),
+        None
+    );
+    assert_eq!(
+        federated_selection_header(&header(&[]), true).unwrap(),
+        Some(None)
+    );
+    assert_eq!(
+        federated_selection_header(&header(&[b"+sensor"]), true).unwrap(),
+        Some(Some("+sensor"))
+    );
+    assert!(matches!(
+        federated_selection_header(&header(&[b"+sensor", b"+audit"]), true),
+        Err(EgressProfileSelectionError::InvalidRequest)
+    ));
+    assert!(matches!(
+        federated_selection_header(&header(&[b"+\xff"]), true),
+        Err(EgressProfileSelectionError::InvalidRequest)
+    ));
+}
+
+#[test]
+fn fork_additions_header_is_ignored_while_additions_are_off() {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(HEADER, axum::http::HeaderValue::from_static("-sensor"));
+    assert_eq!(fork_additions_header(&headers, true, false).unwrap(), None);
+    assert_eq!(fork_additions_header(&headers, false, true).unwrap(), None);
+    assert_eq!(
+        fork_additions_header(&headers, true, true).unwrap(),
+        Some(Some("-sensor"))
+    );
+}
