@@ -10,6 +10,7 @@ use pplx_space_node_api_client::node_status_freshness::{
     DEFAULT_NODE_CTL_POLL_INTERVAL, DEFAULT_NODE_STATUS_FRESHNESS, NODE_STATUS_OUTBOUND_RECONCILER,
     node_status_freshness,
 };
+use pplx_space_node_registration_store::direct::{AdminNodeRow, admin_node};
 use pplx_space_sandbox_residency::node_heartbeat_fresh;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -75,17 +76,23 @@ impl Node {
         self.service.publish_node_state(request).await.map(|_| ())
     }
 
+    /// The node's admin row, with its stored status snapshot.
+    async fn admin_row(&self) -> TestResult<AdminNodeRow<serde_json::Value, serde_json::Value>> {
+        Ok(admin_node(&self.db.pool, self.node_id)
+            .await?
+            .ok_or("the node has a nodes row")?)
+    }
+
     /// `stale_after - observed_at` of the stored snapshot.
     async fn window(&self) -> TestResult<Duration> {
-        let secs: f64 = sqlx::query_scalar(sql!(
-            "SELECT EXTRACT(EPOCH FROM stale_after - observed_at)::DOUBLE PRECISION
-               FROM node_status_snapshots
-              WHERE node_id = $1"
-        ))
-        .bind(self.node_id)
-        .fetch_one(&self.db.pool)
-        .await?;
-        Ok(Duration::from_secs_f64(secs))
+        let row = self.admin_row().await?;
+        let stale_after = row
+            .status_stale_after
+            .ok_or("the node has a status snapshot")?;
+        let observed_at = row
+            .status_observed_at
+            .ok_or("the node has a status snapshot")?;
+        Ok(Duration::try_from(stale_after - observed_at)?)
     }
 
     /// Moves the last publication `elapsed` into the past, as if the node had
@@ -202,13 +209,12 @@ async fn the_twin_metadata_report_reaches_the_node_ctl_document() -> TestResult 
         })
     };
     let stored = || async {
-        sqlx::query_scalar::<_, Option<String>>(sql!(
-            "SELECT (node_ctl -> 'reads_twin_metadata')::text
-             FROM node_status_snapshots WHERE node_id = $1"
-        ))
-        .bind(node.node_id)
-        .fetch_one(&node.db.pool)
-        .await
+        TestResult::Ok(
+            node.admin_row()
+                .await?
+                .status_node_ctl
+                .and_then(|node_ctl| node_ctl.get("reads_twin_metadata").map(ToString::to_string)),
+        )
     };
     node.publish(published(Some(true))).await?;
     assert_eq!(stored().await?.as_deref(), Some("true"));

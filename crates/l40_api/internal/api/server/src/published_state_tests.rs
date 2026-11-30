@@ -2,13 +2,17 @@ use super::*;
 use crate::ClusterApiService;
 use crate::proto::cluster_api_server::ClusterApi;
 use crate::sandbox_quarantine_store;
-use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db, try_pg_test_db};
-use pplx_space_postgres_pool::{Db, Executor as _};
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
+use pplx_space_template_model::{
+    TemplateDesiredState, TemplateId, TemplateName, TemplateVisibility,
+};
+use pplx_space_template_store::templates::{self, NewTemplate};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
@@ -37,6 +41,75 @@ async fn register_inventory_template(pool: &PgPool) -> TestResult {
             },
         ))
         .await?;
+    Ok(())
+}
+
+/// The organization the database fixture seeds.
+fn seed_org() -> OrgId {
+    OrgId::from_uuid(Uuid::from_u128(1))
+}
+
+fn code_runtime() -> TestResult<TemplateName> {
+    Ok(TemplateName::parse("code-runtime")?)
+}
+
+/// Insert the `code-runtime` template row owned by `org_id`, in
+/// `desired_state`, as release registration inserts one, with the
+/// column's default `generic` visibility.
+async fn insert_code_runtime_template(
+    pool: &PgPool,
+    org_id: Option<OrgId>,
+    desired_state: TemplateDesiredState,
+) -> TestResult {
+    templates::insert_if_absent(
+        pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name: "code-runtime",
+            description: None,
+            org_id,
+            visibility: TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+            desired_state,
+        },
+    )
+    .await?
+    .ok_or("a code-runtime template row already exists")?;
+    Ok(())
+}
+
+/// The sandbox row's stored lifecycle, unparsed.
+async fn stored_lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
+    Ok(
+        pplx_space_sandbox_store::debug_reads::record(pool, sandbox_id)
+            .await?
+            .ok_or("no sandbox row")?
+            .lifecycle,
+    )
+}
+
+/// Open an sbx-manager `pause_failed` quarantine episode for the row, entered
+/// from `started` and last observed on `node_id`, as the published-quarantine
+/// writer records one.
+async fn insert_pause_failed_quarantine(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    pplx_space_sandbox_quarantine_store::published_quarantine::upsert_states(
+        pool,
+        node_id,
+        SandboxQuarantineNextAction::RequiresOperatorAttention,
+        serde_json::json!([{
+            "sandbox_id": sandbox_id,
+            "from_lifecycle": "started",
+            "failure_reason": null,
+            "source": SandboxQuarantineSource::SbxManager.as_str(),
+            "reason_code": SandboxQuarantineReasonCode::PauseFailed.as_str(),
+            "quarantine_id": Uuid::now_v7(),
+        }]),
+    )
+    .await?;
     Ok(())
 }
 
@@ -160,12 +233,15 @@ async fn execution_metadata_and_node_capabilities_are_queryable() -> TestResult 
     publish_sandbox_states(&mut tx, node_id, &[sandbox]).await?;
     tx.commit().await?;
 
-    let runtime_version: String = sqlx::query_scalar(
-        "SELECT runtime_version FROM node_runtime_installations WHERE node_id = $1",
+    let installations = pplx_space_node_execution_inventory_store::list_installations_with_guests(
+        &db.pool,
+        &[node_id],
     )
-    .bind(node_id)
-    .fetch_one(&db.pool)
     .await?;
+    let runtime_version = &installations
+        .first()
+        .ok_or("the node reports no runtime installation")?
+        .runtime_version;
     assert_eq!(runtime_version, "1.15.1");
     let template_component_role: String =
         sqlx::query_scalar("SELECT role_key FROM node_template_components WHERE node_id = $1")
@@ -173,13 +249,14 @@ async fn execution_metadata_and_node_capabilities_are_queryable() -> TestResult 
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(template_component_role, "");
-    let sandbox_state_format: String = sqlx::query_scalar(
-        "SELECT state_format_version FROM sandbox_observed_states WHERE sandbox_id = $1",
-    )
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(sandbox_state_format, "9.0.0");
+    let sandbox_state_format =
+        pplx_space_sandbox_teardown::observed_states::last_published_execution(
+            &db.pool, sandbox_id,
+        )
+        .await?
+        .ok_or("the sandbox's node published no execution")?
+        .state_format_version;
+    assert_eq!(sandbox_state_format.as_deref(), Some("9.0.0"));
     let restore_candidates: i64 = sqlx::query_scalar(
         "SELECT COUNT(DISTINCT runtime.node_id)
          FROM node_runtime_installations runtime
@@ -279,13 +356,7 @@ async fn template_publish_does_not_reactivate_deleted_template() -> TestResult {
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
 
-    sqlx::query(
-        "INSERT INTO templates (id, name, org_id, desired_state)
-         VALUES ($1, 'code-runtime', '00000000-0000-0000-0000-000000000001', 'deleted')",
-    )
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    insert_code_runtime_template(&db.pool, Some(seed_org()), TemplateDesiredState::Deleted).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
@@ -293,19 +364,16 @@ async fn template_publish_does_not_reactivate_deleted_template() -> TestResult {
     tx.commit().await?;
     assert_eq!(accepted, 1);
 
-    let desired_state: String =
-        sqlx::query_scalar("SELECT desired_state FROM templates WHERE name = 'code-runtime'")
-            .fetch_one(&db.pool)
-            .await?;
+    let desired_state = templates::desired_state(&db.pool, &code_runtime()?)
+        .await?
+        .ok_or("no code-runtime template row")?;
     assert_eq!(desired_state, "deleted");
 
-    let inventory_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::BIGINT
-         FROM node_template_inventory
-         WHERE node_id = $1 AND template_name = 'code-runtime'",
+    let inventory_count = pplx_space_node_template_inventory_store::node_template_build_count(
+        &db.pool,
+        node_id,
+        "code-runtime",
     )
-    .bind(node_id)
-    .fetch_one(&db.pool)
     .await?;
     assert_eq!(inventory_count, 1);
 
@@ -327,13 +395,7 @@ async fn template_publish_never_writes_template_releases() -> TestResult {
     };
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    sqlx::query(
-        "INSERT INTO templates (id, name, org_id)
-         VALUES ($1, 'code-runtime', '00000000-0000-0000-0000-000000000001')",
-    )
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    insert_code_runtime_template(&db.pool, Some(seed_org()), TemplateDesiredState::Present).await?;
     // One release with no metadata, one whose sentinel metadata disagrees
     // with what the node publishes.
     sqlx::query(
@@ -542,10 +604,7 @@ async fn template_publish_does_not_adopt_unowned_template() -> TestResult {
     };
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    sqlx::query("INSERT INTO templates (id, name) VALUES ($1, 'code-runtime')")
-        .bind(Uuid::now_v7())
-        .execute(&db.pool)
-        .await?;
+    insert_code_runtime_template(&db.pool, None, TemplateDesiredState::Present).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
@@ -553,11 +612,9 @@ async fn template_publish_does_not_adopt_unowned_template() -> TestResult {
     tx.commit().await?;
 
     assert_eq!(accepted, 1);
-    let org_id = sqlx::query_scalar::<_, Option<Uuid>>(
-        "SELECT org_id FROM templates WHERE name = 'code-runtime'",
-    )
-    .fetch_one(&db.pool)
-    .await?;
+    let org_id = templates::owner(&db.pool, &code_runtime()?)
+        .await?
+        .ok_or("no code-runtime template row")?;
     assert_eq!(org_id, None);
     Ok(())
 }
@@ -667,11 +724,7 @@ async fn node_publication_converges_only_from_its_source_lifecycles(
         .await?;
         tx.commit().await?;
 
-        let lifecycle: String =
-            sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let lifecycle = stored_lifecycle(&db.pool, sandbox_id).await?;
         if (outcome.accepted, lifecycle.as_str()) != (1, expected) {
             mismatches.push(format!(
                 "{managed_by} {stored} published as {published}: expected {expected}, \
@@ -748,10 +801,9 @@ async fn post_selection_execution_identity_change_blocks_exact_finalization() ->
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.32")).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
-    sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
-        .bind(sandbox_id)
-        .fetch_one((&mut tx).into_sqlx())
-        .await?;
+    pplx_space_sandbox_store::row_locks::lock_id(&mut tx, sandbox_id)
+        .await?
+        .ok_or("no sandbox row to lock")?;
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
             SET pod_uid = NULL

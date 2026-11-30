@@ -70,21 +70,16 @@ async fn publish(pool: &PgPool, node_id: NodeId, state: PublishedSandboxState) -
 }
 
 async fn lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-    Ok(
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    super::stored_lifecycle(pool, sandbox_id).await
 }
 
 async fn observed_status(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<String>> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT status FROM sandbox_observed_states WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        pplx_space_sandbox_teardown::observed_states::get_with_node(pool, sandbox_id)
+            .await?
+            .ok_or("no observed state row")?
+            .status,
+    )
 }
 
 /// Whether the node's desired-state facet observation of `sandbox_id`
@@ -110,13 +105,17 @@ async fn facet_has(
     .await?)
 }
 
+/// The attempt the sandbox's execution holds. The execution stays active
+/// through these tests, so a missing active execution is an error rather
+/// than `None`.
 async fn activation_attempt(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<Uuid>> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        pplx_space_sandbox_store::k8s_executions::active_execution(pool, sandbox_id, 0)
+            .await?
+            .ok_or("no active execution")?
+            .activation_attempt_id
+            .map(|attempt| attempt.as_uuid()),
+    )
 }
 
 async fn set_activation_attempt(
@@ -445,19 +444,7 @@ async fn pause_failed_recovery_reads_every_ascii_spelling_of_a_healthy_state() -
     for target in ["started", "paused"] {
         for (status, accepted) in ascii_spellings(target) {
             let sandbox_id = insert_running(pool, node_id, "quarantined").await?;
-            sqlx::query(sql!(
-                "INSERT INTO sandbox_quarantine_state (
-                     sandbox_id, quarantine_id, entered_from_lifecycle, source,
-                     reason_code, next_action, last_observed_node_id
-                 )
-                 VALUES ($1, $2, 'started', 'sbx_manager', 'pause_failed',
-                         'requires_operator_attention', $3)"
-            ))
-            .bind(sandbox_id)
-            .bind(Uuid::now_v7())
-            .bind(node_id)
-            .execute(pool)
-            .await?;
+            super::insert_pause_failed_quarantine(pool, sandbox_id, node_id).await?;
             publish(pool, node_id, published_sandbox_state(sandbox_id, &status)).await?;
             let actual = lifecycle(pool, sandbox_id).await?;
             if actual != if accepted { target } else { "quarantined" } {
