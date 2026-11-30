@@ -215,13 +215,18 @@ mod postgres {
         fixture: &AdmissionPoolFixture,
         operation_id: OperationId,
     ) -> TestDbResult<Vec<String>> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT event_type FROM public_operation_events
-             WHERE operation_id = $1 ORDER BY sequence"
-        ))
-        .bind(operation_id.as_uuid())
-        .fetch_all(&fixture.db.pool)
-        .await?)
+        Ok(
+            pplx_space_public_operation_store::events::list_after_sequence(
+                &fixture.db.pool,
+                operation_id,
+                None,
+                i64::MAX,
+            )
+            .await?
+            .into_iter()
+            .map(|event| event.event_type)
+            .collect(),
+        )
     }
 
     /// One dispatcher claim pass at its default staleness.
@@ -436,12 +441,23 @@ mod postgres {
             _ = request => panic!("the request should still be waiting"),
             () = script.0.started.notified() => {}
         }
-        let operation_id: uuid::Uuid = sqlx::query_scalar(sql!(
-            "SELECT operation_id FROM public_operations WHERE org_id = $1"
-        ))
-        .bind(fixture.org_id)
-        .fetch_one(&fixture.db.pool)
-        .await?;
+        let operation_id = pplx_space_public_operation_store::operations::list_admin(
+            &fixture.db.pool,
+            pplx_space_public_operation_store::operations::AdminOperationFilter {
+                org_id: Some(fixture.org_id),
+                state: None,
+                kind: None,
+                target_type: None,
+                target_ids: None,
+                limit: 1,
+            },
+        )
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("the create is recorded")?
+        .operation
+        .operation_id;
         let operation_id = OperationId::from_uuid(operation_id);
 
         script.open_gate();
@@ -1306,12 +1322,7 @@ mod postgres {
             .expect_err("the in-flight create holds the quota");
         let refused = axum::response::IntoResponse::into_response(refused);
         assert_eq!(refused.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
-        let recorded: i64 = sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM public_operations WHERE org_id = $1"
-        ))
-        .bind(fixture.org_id)
-        .fetch_one(&fixture.db.pool)
-        .await?;
+        let recorded = fixture.create_operations().await?;
         assert_eq!(recorded, 1);
 
         let replay = create_cold(&fixture, &inline, "cold-admitted", quota)

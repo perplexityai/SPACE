@@ -153,11 +153,13 @@ mod not_running {
         body::Body,
         http::{Method, Request, header},
     };
+    use pplx_space_accounts::OrgId;
     use pplx_space_db_test_fixtures::{
         SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, pg_test_db,
     };
-    use pplx_space_public_api::OperationState;
+    use pplx_space_public_api::{OperationId, OperationState};
     use pplx_space_public_api::{OperationKind, OperationTargetType, RequestFingerprint};
+    use pplx_space_public_operation_store::operations;
     use pplx_space_sql_locator::sql;
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
@@ -351,19 +353,69 @@ mod not_running {
         Ok(())
     }
 
+    /// The operations naming `sandbox_id` as their target, of `kind` and
+    /// `target_type` when given, in request order.
+    async fn sandbox_operations(
+        fixture: &Fixture,
+        sandbox_id: PublicSandboxId,
+        kind: Option<OperationKind>,
+        target_type: Option<&OperationTargetType>,
+    ) -> TestDbResult<Vec<operations::PublicOperationRow>> {
+        let mut rows: Vec<_> = operations::list_admin(
+            &fixture.db.pool,
+            operations::AdminOperationFilter {
+                org_id: None,
+                state: None,
+                kind,
+                target_type,
+                target_ids: Some(vec![sandbox_id.to_string()]),
+                limit: i64::MAX,
+            },
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.operation)
+        .collect();
+        rows.sort_by_key(|row| (row.requested_at, row.operation_id));
+        Ok(rows)
+    }
+
+    /// The sandbox's queued and running operations in the dispatcher's order.
+    async fn active_sandbox_operations(
+        fixture: &Fixture,
+        sandbox_id: PublicSandboxId,
+    ) -> TestDbResult<Vec<operations::PublicOperationRow>> {
+        let mut rows = sandbox_operations(
+            fixture,
+            sandbox_id,
+            None,
+            Some(&OperationTargetType::Sandbox),
+        )
+        .await?;
+        rows.retain(|row| {
+            row.state == OperationState::Queued.as_str()
+                || row.state == OperationState::Running.as_str()
+        });
+        Ok(rows)
+    }
+
     /// The wake operations for `sandbox_id`: actor, product.
     async fn wakes(
         fixture: &Fixture,
         sandbox_id: PublicSandboxId,
     ) -> TestDbResult<Vec<(Option<Uuid>, String)>> {
-        Ok(sqlx::query_as(sql!(
-            "SELECT actor_user_id, api_product
-               FROM public_operations
-              WHERE kind = 'wake_sandbox' AND target_id = $1"
-        ))
-        .bind(sandbox_id.to_string())
-        .fetch_all(&fixture.db.pool)
-        .await?)
+        Ok(
+            sandbox_operations(fixture, sandbox_id, Some(OperationKind::WakeSandbox), None)
+                .await?
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.actor_user_id.map(|actor| actor.as_uuid()),
+                        row.api_product,
+                    )
+                })
+                .collect(),
+        )
     }
 
     #[tokio::test]
@@ -396,16 +448,11 @@ mod not_running {
         fixture: &Fixture,
         sandbox_id: PublicSandboxId,
     ) -> TestDbResult<Vec<(String, Option<Uuid>)>> {
-        Ok(sqlx::query_as(sql!(
-            "SELECT kind, actor_user_id
-               FROM public_operations
-              WHERE target_type = 'sandbox' AND target_id = $1
-                AND state IN ('queued', 'running')
-              ORDER BY requested_at, operation_id"
-        ))
-        .bind(sandbox_id.to_string())
-        .fetch_all(&fixture.db.pool)
-        .await?)
+        Ok(active_sandbox_operations(fixture, sandbox_id)
+            .await?
+            .into_iter()
+            .map(|row| (row.kind, row.actor_user_id.map(|actor| actor.as_uuid())))
+            .collect())
     }
 
     /// `POST /v1/sandboxes/{sandbox_id}:{action}` with `key`: the 202's
@@ -450,15 +497,18 @@ mod not_running {
         fixture: &Fixture,
         sandbox_id: PublicSandboxId,
     ) -> TestDbResult<Vec<(Uuid, Option<Uuid>)>> {
-        Ok(sqlx::query_as(sql!(
-            "SELECT operation_id, actor_user_id
-               FROM public_operations
-              WHERE kind = 'wake_sandbox' AND target_id = $1
-              ORDER BY requested_at, operation_id"
-        ))
-        .bind(sandbox_id.to_string())
-        .fetch_all(&fixture.db.pool)
-        .await?)
+        Ok(
+            sandbox_operations(fixture, sandbox_id, Some(OperationKind::WakeSandbox), None)
+                .await?
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.operation_id,
+                        row.actor_user_id.map(|actor| actor.as_uuid()),
+                    )
+                })
+                .collect(),
+        )
     }
 
     async fn succeed(fixture: &Fixture, operation_id: Uuid) -> TestDbResult<()> {
@@ -577,15 +627,21 @@ mod not_running {
         let fixture = fixture().await?;
         let sandbox_id = sandbox(&fixture, "suspended", &["command"]).await?;
         let wake = lifecycle(&fixture, sandbox_id, "wake", &Uuid::now_v7().to_string()).await?;
-        sqlx::query(sql!(
-            "INSERT INTO public_operations
-                 (operation_id, org_id, kind, target_type, target_id, state)
-             VALUES ($1, $2, 'fork_sandbox', 'sandbox', $3, 'queued')"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(SEED_ORG_ID)
-        .bind(sandbox_id.to_string())
-        .execute(&fixture.db.pool)
+        operations::insert(
+            &fixture.db.pool,
+            operations::NewOperation {
+                operation_id: OperationId::from_uuid(Uuid::now_v7()),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                actor_user_id: None,
+                api_product: "native",
+                kind: OperationKind::ForkSandbox,
+                target_type: Some(&OperationTargetType::Sandbox),
+                target_id: Some(&sandbox_id.to_string()),
+                payload_json: json!({}),
+                gc_after_days: 7,
+                traceparent: None,
+            },
+        )
         .await?;
 
         let again = lifecycle(&fixture, sandbox_id, "wake", &Uuid::now_v7().to_string()).await?;
@@ -786,25 +842,30 @@ mod not_running {
     async fn a_wake_never_joins_another_users_wake() -> TestDbResult<()> {
         let fixture = fixture().await?;
         let other_user = Uuid::now_v7();
-        sqlx::query(sql!(
-            "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-             VALUES ($1, $2, 'unused', 'Other Caller', $3, 'member')"
-        ))
-        .bind(other_user)
-        .bind(format!("other-{other_user}@space.invalid"))
-        .bind(SEED_ORG_ID)
-        .execute(&fixture.db.pool)
+        pplx_space_accounts_store::users::create_user(
+            &fixture.db.pool,
+            pplx_space_accounts_store::NewUser {
+                id: pplx_space_accounts::UserId::from_uuid(other_user),
+                email: format!("other-{other_user}@space.invalid"),
+                password_hash: "unused".to_string(),
+                display_name: "Other Caller".to_string(),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                role: pplx_space_accounts_store::UserRole::Member,
+            },
+        )
         .await?;
         const OTHER_KEY: &str = "native-command-admission-other-key";
-        sqlx::query(sql!(
-            "INSERT INTO api_keys (id, org_id, name, key_hash, created_by, allowed_surfaces)
-             VALUES ($1, $2, 'native-command-admission-other', $3, $4, ARRAY['native'])"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(SEED_ORG_ID)
-        .bind(crate::auth::hash_token(OTHER_KEY))
-        .bind(other_user)
-        .execute(&fixture.db.pool)
+        pplx_space_accounts_store::api_keys::create_api_key(
+            &fixture.db.pool,
+            pplx_space_accounts_store::CreateApiKey {
+                id: pplx_space_accounts::ApiKeyId::from_uuid(Uuid::now_v7()),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                name: "native-command-admission-other",
+                key_hash: &crate::auth::hash_token(OTHER_KEY),
+                created_by: pplx_space_accounts::UserId::from_uuid(other_user),
+                allowed_surfaces: &[pplx_space_accounts_store::ApiSurface::Native],
+            },
+        )
         .await?;
         let sandbox_id = sandbox(&fixture, "suspended", &["command"]).await?;
         command(&fixture, sandbox_id, "commands").await?;
@@ -1125,13 +1186,16 @@ mod not_running {
             crate::controllers::sandbox::fetch_sandbox(&fixture.db.pool, sandbox_id.into())
                 .await?
                 .expect("seeded sandbox");
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET auto_lifecycle_json = $2 WHERE id = $1"
-        ))
-        .bind(stored.id)
-        .bind(sqlx::types::Json(wake_policy(&["access"])))
-        .execute(&fixture.db.pool)
-        .await?;
+        // The row is new, so the verb's reset of the published lifecycle
+        // state and deadline leaves the column defaults it already holds.
+        pplx_space_sandbox_store::set_auto_lifecycle_policy(
+            &fixture.db.pool,
+            stored.id,
+            &wake_policy(&["access"]),
+        )
+        .await?
+        .then_some(())
+        .ok_or("the sandbox is recorded")?;
 
         assert!(
             queue_implicit_wake(&fixture.db.pool, None, &stored, Access, true)
@@ -1285,12 +1349,12 @@ mod not_running {
         fixture: &Fixture,
         operation_id: Uuid,
     ) -> TestDbResult<(&'static str, i32)> {
-        let (state, attempts): (String, i32) = sqlx::query_as(sql!(
-            "SELECT state, attempts FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(operation_id)
-        .fetch_one(&fixture.db.pool)
-        .await?;
+        let operations::PublicOperationRow {
+            state, attempts, ..
+        } = operations::fetch_admin(&fixture.db.pool, OperationId::from_uuid(operation_id))
+            .await?
+            .ok_or("the operation is recorded")?
+            .operation;
         let state = match state.as_str() {
             "queued" => "queued",
             "running" => "running",
@@ -1415,16 +1479,16 @@ mod not_running {
 
     /// The sandbox's most recently requested operation.
     async fn last_operation(fixture: &Fixture, sandbox_id: PublicSandboxId) -> TestDbResult<Uuid> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT operation_id
-               FROM public_operations
-              WHERE target_type = 'sandbox' AND target_id = $1
-              ORDER BY requested_at DESC, operation_id DESC
-              LIMIT 1"
-        ))
-        .bind(sandbox_id.to_string())
-        .fetch_one(&fixture.db.pool)
-        .await?)
+        Ok(sandbox_operations(
+            fixture,
+            sandbox_id,
+            None,
+            Some(&OperationTargetType::Sandbox),
+        )
+        .await?
+        .pop()
+        .ok_or("the sandbox has an operation")?
+        .operation_id)
     }
 
     /// On an idle sandbox, each waker's operation is claimed as it is
@@ -1449,13 +1513,16 @@ mod not_running {
         wait_for_state(&fixture, operation_id, "succeeded").await?;
         assert_eq!(script.executed(), vec![operation_id], "{waker:?}");
         // One claim, at admission: no dispatcher runs here.
-        let events: Vec<String> = sqlx::query_scalar(sql!(
-            "SELECT event_type FROM public_operation_events
-              WHERE operation_id = $1 ORDER BY sequence"
-        ))
-        .bind(operation_id)
-        .fetch_all(&fixture.db.pool)
-        .await?;
+        let events: Vec<String> = pplx_space_public_operation_store::events::list_after_sequence(
+            &fixture.db.pool,
+            OperationId::from_uuid(operation_id),
+            None,
+            i64::MAX,
+        )
+        .await?
+        .into_iter()
+        .map(|event| event.event_type)
+        .collect();
         assert_eq!(state_and_attempts(&fixture, operation_id).await?.1, 1);
         assert_eq!(
             events,
@@ -1496,15 +1563,11 @@ mod not_running {
             "{waker:?}"
         );
         assert_eq!(
-            sqlx::query_scalar::<_, Vec<Uuid>>(sql!(
-                "SELECT ARRAY(SELECT operation_id FROM public_operations
-                               WHERE target_type = 'sandbox' AND target_id = $1
-                                 AND state IN ('queued', 'running')
-                               ORDER BY requested_at, operation_id)"
-            ))
-            .bind(sandbox_id.to_string())
-            .fetch_one(&fixture.db.pool)
-            .await?,
+            active_sandbox_operations(&fixture, sandbox_id)
+                .await?
+                .into_iter()
+                .map(|row| row.operation_id)
+                .collect::<Vec<_>>(),
             vec![suspend, operation_id],
             "{waker:?}: the wake sorts after the suspend"
         );
@@ -1558,12 +1621,9 @@ mod not_running {
             wait_for_state(&fixture, first, "succeeded").await?;
             assert_eq!(lifecycle(&fixture, sandbox_id, action, &key).await?, first);
             assert_eq!(queue(&fixture, sandbox_id).await?, vec![], "{action}");
-            let recorded: i64 = sqlx::query_scalar(sql!(
-                "SELECT COUNT(*) FROM public_operations WHERE target_id = $1"
-            ))
-            .bind(sandbox_id.to_string())
-            .fetch_one(&fixture.db.pool)
-            .await?;
+            let recorded = sandbox_operations(&fixture, sandbox_id, None, None)
+                .await?
+                .len();
             assert_eq!(recorded, 1, "{action}");
             assert_eq!(script.executed(), vec![first], "{action}");
         }

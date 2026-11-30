@@ -33,6 +33,8 @@ use crate::{
     routes::public::sandboxes::read_public_sandbox,
 };
 use pplx_space_ecw_credential::EcwCredentialKeyring;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
+use pplx_space_node_registration_store::direct::registry::RegistryNodeWrite;
 
 /// A padded terminal value, which the CHECK-less `sandboxes.lifecycle` column
 /// can hold alongside `NON_CANONICAL_ROWS`.
@@ -129,12 +131,17 @@ fn optional(value: Option<&str>) -> String {
 }
 
 async fn insert_node(pool: &PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')",
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
     )
-    .bind(node_id)
-    .execute(pool)
     .await?;
     Ok(())
 }

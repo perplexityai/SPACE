@@ -55,18 +55,22 @@ async fn insert_failed_sandbox(
             .await?;
         }
         ExecutionRecord::DirectRoute => {
-            sqlx::query(pplx_space_sql_locator::sql!(
-                "INSERT INTO sandbox_direct_route_identities (
-                     sandbox_id, route_generation, current_node_id, substrate_kind,
-                     execution_generation, activation_attempt_id
-                 ) VALUES ($1, 1, $2, 'space', $3, $4)"
-            ))
-            .bind(sandbox_id)
-            .bind(node_id)
-            .bind(CURRENT_EXECUTION_GENERATION)
-            .bind(activation_id)
-            .execute(pool)
-            .await?;
+            let route = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+                sandbox_id,
+                pplx_space_sandbox_model::RouteGeneration::new(1)?,
+                node_id,
+                pplx_space_node_model::NodeManagedBy::Space,
+                pplx_space_sandbox_model::ExecutionGeneration::new(CURRENT_EXECUTION_GENERATION)?,
+                pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(activation_id),
+                None,
+            )?;
+            pplx_space_direct_store::route_identities::accept_receipt(
+                &mut *pool.acquire().await?,
+                &route,
+            )
+            .await?
+            .then_some(())
+            .ok_or("the sandbox's first direct route is accepted")?;
         }
     }
     sqlx::query(pplx_space_sql_locator::sql!(
