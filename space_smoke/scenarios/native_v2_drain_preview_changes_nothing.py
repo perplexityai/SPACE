@@ -1,6 +1,7 @@
 """A v2 drain preview reports what a drain would find on a worker, and changes nothing there."""
 
 import time
+from dataclasses import asdict
 from typing import Any, cast
 
 import space_smoke as smoke
@@ -58,7 +59,7 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
                 and not drain.unschedulable()
                 and drain.drain_phase() is None,
                 "the readiness check changed the pool VM or worker",
-                candidate=candidate,
+                candidate=asdict(candidate),
             )
             claimed = drain.create_resident()
             drain.expect_slot_claim(claimed, candidate)

@@ -88,7 +88,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from space_smoke.capabilities import (
@@ -1554,7 +1554,7 @@ class DrainV2Assertions:
                 self._fixture.verify(
                     candidate.node_name == self.node_name and candidate.state == "started",
                     "the ready pool slot is not a running VM on the pinned worker",
-                    candidate=candidate,
+                    candidate=asdict(candidate),
                 )
                 yield selection.config_id, candidate
             finally:
@@ -1574,8 +1574,8 @@ class DrainV2Assertions:
             and candidate.pod_uid == claimed.pod_uid
             and candidate.slot_id == claimed.slot_id,
             "the create did not adopt the ready VM",
-            candidate=candidate,
-            claimed=claimed,
+            candidate=asdict(candidate),
+            claimed=asdict(claimed),
         )
 
     def plant_quarantined_sandbox(self, *, timeout: float = 300) -> tuple[str, Compensation]:
