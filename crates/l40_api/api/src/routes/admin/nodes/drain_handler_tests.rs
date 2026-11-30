@@ -1023,7 +1023,7 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
             insert_k8s_node(&db.pool, None, None, None).await?,
             v2_request(Some(0)),
             StatusCode::BAD_REQUEST,
-            None,
+            Some("drain_v2_disabled"),
         ),
         (
             "direct node",
@@ -1031,7 +1031,7 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
             insert_node(&db.pool, None, None, true).await?,
             v2_request(Some(0)),
             StatusCode::CONFLICT,
-            None,
+            Some("drain_v2_node_ineligible"),
         ),
         (
             "no hold",
@@ -1083,7 +1083,7 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
             },
             v2_request(Some(0)),
             StatusCode::CONFLICT,
-            None,
+            Some("drain_v2_node_ineligible"),
         ),
         (
             "a stale heartbeat",
@@ -1113,8 +1113,9 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
         let (status, body) =
             post_drain_response(state, &actor, node_id, DrainAction::Drain, request).await?;
         assert_eq!(status, expected, "{case}: {body}");
-        if let Some(code) = code {
-            assert_eq!(body["code"], code, "{case}: {body}");
+        match code {
+            Some(code) => assert_eq!(body["code"], code, "{case}: {body}"),
+            None => assert!(body.get("code").is_none(), "{case}: {body}"),
         }
         assert_eq!(
             (
@@ -1507,6 +1508,7 @@ async fn a_drain_over_a_pending_v2_cancel_is_refused() -> TestResult {
                     .is_some_and(|error| error.starts_with("undrain still finishing")),
                 "{body}"
             );
+            assert_eq!(body["code"], "drain_v2_undrain_finishing", "{body}");
         }
         assert_eq!(v2_columns(&db.pool, node_id).await?, before, "wrote");
     }
@@ -2063,6 +2065,7 @@ async fn a_v2_drain_of_a_builder_is_refused() -> TestResult {
         body["error"],
         "drain engine v2 drains worker nodes only: a builder's node-api serves no DrainNode"
     );
+    assert_eq!(body["code"], "drain_v2_node_ineligible", "{body}");
     assert_eq!(v2_columns(&db.pool, builder).await?, before);
     assert_eq!(probe.calls(), 0, "a builder is never previewed");
 

@@ -104,6 +104,47 @@ pub(super) const DRAIN_V2_CANCEL_PENDING_CODE: &str = "drain_v2_cancel_pending";
 pub(super) const UNDRAIN_STILL_FINISHING: &str = "undrain still finishing: the previous v2 drain's cancel hasn't reached the node yet; \
      retry once the node's drain_engine is gone";
 
+/// The stable `code` of the 400 a `:drain {engine: v2}` gets while drain v2
+/// is off on the cluster.
+pub(super) const DRAIN_V2_DISABLED_CODE: &str = "drain_v2_disabled";
+
+/// The stable `code` of the 409 [`UNDRAIN_STILL_FINISHING`] answers.
+pub(super) const UNDRAIN_FINISHING_CODE: &str = "drain_v2_undrain_finishing";
+
+/// The stable `code` of the 409 a v2 drain gets on a node it can't run on
+/// whatever the request asks: its substrate, its role or its missing
+/// recorded instance. The message says which.
+pub(super) const NODE_INELIGIBLE_CODE: &str = "drain_v2_node_ineligible";
+
+/// A refusal of [`drain_v2_write`]: the status and message it answers, and
+/// the stable `code` callers may match on, where it has one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DrainV2Refusal {
+    pub(super) status: StatusCode,
+    pub(super) message: &'static str,
+    pub(super) code: Option<&'static str>,
+}
+
+impl DrainV2Refusal {
+    const fn coded(status: StatusCode, message: &'static str, code: &'static str) -> Self {
+        Self {
+            status,
+            message,
+            code: Some(code),
+        }
+    }
+}
+
+impl From<(StatusCode, &'static str)> for DrainV2Refusal {
+    fn from((status, message): (StatusCode, &'static str)) -> Self {
+        Self {
+            status,
+            message,
+            code: None,
+        }
+    }
+}
+
 /// What a request does to the drain v2 columns, beside its phase write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DrainV2Write {
@@ -150,7 +191,7 @@ pub(super) fn drain_v2_write(
     recorded_instance: bool,
     starts_a_drain: bool,
     enabled: bool,
-) -> Result<DrainV2Write, (StatusCode, &'static str)> {
+) -> Result<DrainV2Write, DrainV2Refusal> {
     // The drain this request runs under v2: one it names v2, or the v2 drain
     // in flight it repeats without naming an engine.
     let runs_v2 = match requested {
@@ -162,47 +203,52 @@ pub(super) fn drain_v2_write(
     let hold = match hold_seconds {
         None => None,
         Some(_) if !(is_drain && runs_v2) => {
-            return Err((
+            return Err(DrainV2Refusal::from((
                 StatusCode::BAD_REQUEST,
                 "hold_seconds is for a drain with engine v2 only",
-            ));
+            )));
         }
         Some(hold) if hold > MAX_HOLD_SECONDS => {
-            return Err((
+            return Err(DrainV2Refusal::from((
                 StatusCode::BAD_REQUEST,
                 "hold_seconds must be at most 31536000, a year",
-            ));
+            )));
         }
         Some(hold) => Some(i64::try_from(hold).unwrap_or(i64::MAX)),
     };
     if is_drain && runs_v2 && mode == Some(NodeDrainMode::Forced) {
-        return Err((
+        return Err(DrainV2Refusal::from((
             StatusCode::BAD_REQUEST,
             "a v2 drain takes no mode: drain with hold_seconds 0 to suspend its running \
              sandboxes at once",
-        ));
+        )));
     }
     match action {
         DrainAction::Drain => match requested {
             Some(NodeDrainEngine::V2) => {
                 if !enabled {
-                    return Err((
+                    return Err(DrainV2Refusal::coded(
                         StatusCode::BAD_REQUEST,
                         "drain engine v2 is not enabled on this cluster",
+                        DRAIN_V2_DISABLED_CODE,
                     ));
                 }
                 drain_v2_drains_substrate(managed_by)?;
                 if starts_a_drain && node_engine == NodeDrainEngine::V2 {
-                    return Err((StatusCode::CONFLICT, UNDRAIN_STILL_FINISHING));
+                    return Err(DrainV2Refusal::coded(
+                        StatusCode::CONFLICT,
+                        UNDRAIN_STILL_FINISHING,
+                        UNDRAIN_FINISHING_CODE,
+                    ));
                 }
                 if starts_a_drain {
                     drain_v2_drains_workers(role)?;
                     drain_v2_needs_instance(recorded_instance)?;
-                    let hold_seconds = hold.ok_or((
+                    let hold_seconds = hold.ok_or(DrainV2Refusal::from((
                         StatusCode::BAD_REQUEST,
                         "a drain with engine v2 needs hold_seconds: how long its running \
                          sandboxes may keep running, 0 for none",
-                    ))?;
+                    )))?;
                     Ok(DrainV2Write::Start { hold_seconds })
                 } else if node_engine == NodeDrainEngine::V2 {
                     Ok(
@@ -211,16 +257,26 @@ pub(super) fn drain_v2_write(
                         }),
                     )
                 } else {
-                    Err((StatusCode::CONFLICT, "a drain in flight keeps its engine"))
+                    Err(DrainV2Refusal::from((
+                        StatusCode::CONFLICT,
+                        "a drain in flight keeps its engine",
+                    )))
                 }
             }
             Some(NodeDrainEngine::V1) if !starts_a_drain && node_engine == NodeDrainEngine::V2 => {
-                Err((StatusCode::CONFLICT, "a drain in flight keeps its engine"))
+                Err(DrainV2Refusal::from((
+                    StatusCode::CONFLICT,
+                    "a drain in flight keeps its engine",
+                )))
             }
             // An undrained v2 drain whose cancel hasn't finished on the node
             // yet: the node may still be sealed under its generation.
             _ if starts_a_drain && node_engine == NodeDrainEngine::V2 => {
-                Err((StatusCode::CONFLICT, UNDRAIN_STILL_FINISHING))
+                Err(DrainV2Refusal::coded(
+                    StatusCode::CONFLICT,
+                    UNDRAIN_STILL_FINISHING,
+                    UNDRAIN_FINISHING_CODE,
+                ))
             }
             // A repeat of the v2 drain in flight that names no engine.
             _ if runs_v2 => {
@@ -497,15 +553,14 @@ pub(super) fn v2_undrain_transition(
 
 /// [`drain_v2_write`]'s refusal of a node a v2 drain can't run on by its
 /// substrate: it drains Kubernetes nodes only.
-pub(super) fn drain_v2_drains_substrate(
-    managed_by: NodeManagedBy,
-) -> Result<(), (StatusCode, &'static str)> {
+pub(super) fn drain_v2_drains_substrate(managed_by: NodeManagedBy) -> Result<(), DrainV2Refusal> {
     if managed_by == NodeManagedBy::Kubernetes {
         Ok(())
     } else {
-        Err((
+        Err(DrainV2Refusal::coded(
             StatusCode::CONFLICT,
             "drain engine v2 drains Kubernetes nodes only",
+            NODE_INELIGIBLE_CODE,
         ))
     }
 }
@@ -513,31 +568,31 @@ pub(super) fn drain_v2_drains_substrate(
 /// [`drain_v2_write`]'s refusal to start a v2 drain on a node that isn't a
 /// worker: the drain is the node's sandbox-manager's `DrainNode`, which a
 /// builder's node-api doesn't serve.
-pub(super) fn drain_v2_drains_workers(role: NodeRole) -> Result<(), (StatusCode, &'static str)> {
+pub(super) fn drain_v2_drains_workers(role: NodeRole) -> Result<(), DrainV2Refusal> {
     if role == NodeRole::Worker {
         Ok(())
     } else {
-        Err((
+        Err(DrainV2Refusal::coded(
             StatusCode::CONFLICT,
             "drain engine v2 drains worker nodes only: a builder's node-api serves no DrainNode",
+            NODE_INELIGIBLE_CODE,
         ))
     }
 }
 
 /// [`drain_v2_write`]'s refusal to start a v2 drain on a node whose EC2
 /// instance isn't recorded.
-pub(super) fn drain_v2_needs_instance(
-    recorded_instance: bool,
-) -> Result<(), (StatusCode, &'static str)> {
+pub(super) fn drain_v2_needs_instance(recorded_instance: bool) -> Result<(), DrainV2Refusal> {
     if recorded_instance {
         Ok(())
     } else {
         // The drain terminates exactly the recorded instance, and asks EC2
         // about it to tell a node that died.
-        Err((
+        Err(DrainV2Refusal::coded(
             StatusCode::CONFLICT,
             "drain engine v2 needs the node's EC2 instance recorded: the drain terminates that \
              instance, and asks EC2 about it when the node stops answering",
+            NODE_INELIGIBLE_CODE,
         ))
     }
 }
@@ -558,7 +613,7 @@ pub(super) fn drain_v2_node_refusals(
     ]
     .into_iter()
     .filter_map(Result::err)
-    .map(|(_, reason)| reason)
+    .map(|refusal| refusal.message)
     .collect()
 }
 
