@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 use jiff::Timestamp;
 use pplx_space_accounts::{NodeId, OrgId};
@@ -40,6 +41,7 @@ pub mod quarantine_recovery;
 pub mod retention;
 pub mod storage_location;
 pub mod upload;
+pub use orphan_locations::StagedLocation;
 pub use placement::{SnapshotStoragePlacement, storage_placements};
 
 /// Reading a snapshot catalog row failed.
@@ -144,6 +146,9 @@ pub enum InsertSnapshotError {
     #[error("snapshot {snapshot_id} has no storage location after insert")]
     MissingStorageLocation { snapshot_id: SnapshotId },
 
+    #[error("snapshot {snapshot_id} storage location is already queued for orphan sweeping")]
+    LocationOrphaned { snapshot_id: SnapshotId },
+
     #[error("snapshot {snapshot_id} has a timestamp Postgres can't store")]
     UnrepresentableTimestamp { snapshot_id: SnapshotId },
 }
@@ -170,6 +175,7 @@ pub struct NewSnapshot {
     execution_metadata: Option<SnapshotExecutionMetadata>,
     generation: Option<ExecutionGeneration>,
     written_off_node: bool,
+    staged_location: Option<StagedLocation>,
     timestamp: Option<Timestamp>,
     storage_uri: ExactStorageUri,
 }
@@ -200,6 +206,7 @@ impl NewSnapshot {
             execution_metadata: None,
             generation: None,
             written_off_node: false,
+            staged_location: None,
             timestamp: None,
             storage_uri,
         }
@@ -263,6 +270,14 @@ impl NewSnapshot {
     /// local copy of such a disk, so a restore must fetch it from its URI.
     pub fn written_off_node(mut self) -> Self {
         self.written_off_node = true;
+        self
+    }
+
+    /// Require [`insert`] to adopt the pre-staged unowned location `stage` at `id = snapshot.id`
+    /// ([`orphan_locations::stage_unowned_location`]), failing closed with
+    /// [`InsertSnapshotError::LocationOrphaned`] if orphaned, swept, or superseded.
+    pub fn with_staged_location(mut self, stage: StagedLocation) -> Self {
+        self.staged_location = Some(stage);
         self
     }
 
@@ -1288,6 +1303,10 @@ where
         .as_ref()
         .map(SnapshotContentHash::as_stored);
 
+    // Serialize per-snapshot staging/registration before taking route locks or writing rows.
+    let snapshot_id = snapshot.id;
+    orphan_locations::lock_snapshot_stage(&mut *tx, snapshot_id).await?;
+
     // Keep the conflict target implicit: snapshots has both a primary key on
     // id and a unique constraint on (id, org_id), and concurrent idempotent
     // inserts may collide on either one.
@@ -1360,23 +1379,96 @@ where
                 snapshot_id: snapshot.id,
             });
         }
+        if let Some(location) = persisted.storage_location() {
+            if location.storage_connection_string() != snapshot.storage_uri.as_wire() {
+                return Err(InsertSnapshotError::StorageLocationConflict {
+                    snapshot_id: snapshot.id,
+                });
+            }
+            return Ok((persisted, InsertOutcome::AlreadyRegistered));
+        }
     }
 
-    // `UNIQUE (snapshot_id)` is the concurrency backstop: after a conflicting
-    // insert finishes, the aggregate reload observes the winning transaction's
-    // value without requiring a parent-row or location-row lock.
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (snapshot_id) DO NOTHING"
-    ))
-    .bind(snapshot.id.as_uuid())
-    .bind(snapshot.storage_uri.as_wire())
-    .bind(snapshot.org_id)
-    .execute((&mut *tx).into_sqlx())
-    .await
-    .map_err(DbError::from)?;
+    // Serialize on the snapshot stage and destination route before attaching a location.
+    orphan_locations::lock_snapshot_stage(&mut *tx, snapshot_id).await?;
+    orphan_locations::lock_storage_route(&mut *tx, &snapshot.storage_uri).await?;
+    if orphan_locations::orphan_pending(&mut *tx, &snapshot.storage_uri).await? {
+        if inserted_id.is_some() {
+            delete_unattached_snapshot(&mut *tx, snapshot_id).await?;
+        }
+        return Err(InsertSnapshotError::LocationOrphaned { snapshot_id });
+    }
+
+    let adopted = if let Some(stage) = snapshot.staged_location {
+        let (prefix, region, endpoint, path_style) =
+            orphan_locations::route_parts(&snapshot.storage_uri);
+        sqlx::query(sqlx::AssertSqlSafe(ADOPT_STAGED_LOCATION_SQL.as_str()))
+            .bind(snapshot_id.as_uuid())
+            .bind(snapshot.storage_uri.as_wire())
+            .bind(snapshot.org_id)
+            .bind(stage.0)
+            .bind(prefix)
+            .bind(region)
+            .bind(endpoint)
+            .bind(path_style)
+            .execute((&mut *tx).into_sqlx())
+            .await
+            .map_err(DbError::from)?
+            .rows_affected()
+    } else {
+        0
+    };
+
+    if adopted == 0 {
+        let q_unowned = sql!(
+            "SELECT orphaned_at IS NOT NULL, created_at FROM snapshot_storage_locations WHERE id = $1 AND snapshot_id IS NULL"
+        );
+        let unowned: Option<(bool, OffsetDateTime)> = sqlx::query_as(q_unowned)
+            .bind(snapshot_id.as_uuid())
+            .fetch_optional((&mut *tx).into_sqlx())
+            .await
+            .map_err(DbError::from)?;
+        let refusal = match (unowned, snapshot.staged_location) {
+            (Some((true, _)), _) | (None, Some(_)) => {
+                Some(InsertSnapshotError::LocationOrphaned { snapshot_id })
+            }
+            (Some((false, at)), Some(stage)) if at != stage.0 => {
+                Some(InsertSnapshotError::LocationOrphaned { snapshot_id })
+            }
+            (Some((false, _)), _) => {
+                Some(InsertSnapshotError::StorageLocationConflict { snapshot_id })
+            }
+            (None, None)
+                if orphan_locations::active_stage_conflicts(
+                    &mut *tx,
+                    snapshot_id,
+                    &snapshot.storage_uri,
+                )
+                .await? =>
+            {
+                Some(InsertSnapshotError::StorageLocationConflict { snapshot_id })
+            }
+            (None, None) => None,
+        };
+        if let Some(err) = refusal {
+            if inserted_id.is_some() {
+                delete_unattached_snapshot(&mut *tx, snapshot_id).await?;
+            }
+            return Err(err);
+        }
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations
+                 (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (snapshot_id) DO NOTHING"
+        ))
+        .bind(snapshot_id.as_uuid())
+        .bind(snapshot.storage_uri.as_wire())
+        .bind(snapshot.org_id)
+        .execute((&mut *tx).into_sqlx())
+        .await
+        .map_err(DbError::from)?;
+    }
 
     let persisted = load_after_insert(tx, snapshot.id).await?;
     let Some(location) = persisted.storage_location() else {
@@ -1395,6 +1487,27 @@ where
         InsertOutcome::AlreadyRegistered
     };
     Ok((persisted, outcome))
+}
+
+static ADOPT_STAGED_LOCATION_SQL: LazyLock<String> = LazyLock::new(|| {
+    let same_stage = orphan_locations::same_route_sql("storage_connection_string", "$2", 5);
+    sql!(format!(
+        "UPDATE snapshot_storage_locations
+            SET snapshot_id = $1, storage_connection_string = $2, org_id = $3
+          WHERE id = $1 AND created_at = $4 AND snapshot_id IS NULL AND orphaned_at IS NULL AND {same_stage}
+            AND NOT EXISTS (SELECT 1 FROM snapshot_storage_locations a WHERE a.snapshot_id = $1)"
+    ))
+});
+
+async fn delete_unattached_snapshot(
+    tx: &mut impl orphan_locations::TxHandle,
+    snapshot_id: SnapshotId,
+) -> Result<(), DbError> {
+    sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
+        .bind(snapshot_id.as_uuid())
+        .execute(tx.cx())
+        .await?;
+    Ok(())
 }
 
 async fn load_after_insert<C>(
