@@ -150,13 +150,14 @@ async fn create_bounds_stalled_readiness_pod_gets(
     let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
     let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
     let writer = Arc::new(Mutex::new(writer));
-    let (pod_events, events_tx, health_tx) =
+    let (pod_events, events_tx, _subscribed) =
         super::super::pod_reflector::PodEvents::for_test_with_sender();
+    let pod_reflector_ready = super::super::pod_reflector::ReflectorReady::new();
     if expected == StalledGetOutcome::ReadyOnReflector {
         let mut guard = writer.lock().unwrap();
         guard.apply_watcher_event(&kube::runtime::watcher::Event::Init);
         guard.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
-        let _ = health_tx.send(true);
+        pod_reflector_ready.mark_ready();
     }
     let pod_name = Arc::new(Mutex::new(String::new()));
     let reply_pod_name = Arc::clone(&pod_name);
@@ -208,6 +209,7 @@ async fn create_bounds_stalled_readiness_pod_gets(
     substrate.pod_store = pod_store;
     substrate.pod_network_slots = pod_indexes.network_slots;
     substrate.pod_client_index = pod_indexes.client_pods;
+    substrate.pod_reflector_ready = pod_reflector_ready;
     substrate.pod_events = pod_events;
     if expected == StalledGetOutcome::PhaseElapsed {
         substrate.budgets.readiness_pod_get = Duration::from_secs(1);

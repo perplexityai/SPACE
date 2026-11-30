@@ -43,6 +43,24 @@ pub(in crate::controllers::substrate::kubernetes) fn classify_wake_rpc_error(
     WakeRpcErrorDisposition::Fail
 }
 
+pub(in crate::controllers::substrate::kubernetes) const KUBE_API_ERROR_MARKER: &str =
+    "Kubernetes API";
+
+pub(in crate::controllers::substrate::kubernetes) fn has_kube_api_error_marker(
+    message: &str,
+) -> bool {
+    message.contains(KUBE_API_ERROR_MARKER)
+}
+
+pub(in crate::controllers::substrate::kubernetes) fn kube_api_unavailable(
+    operation: &str,
+    detail: impl std::fmt::Display,
+) -> SubstrateError {
+    SubstrateError::Unavailable {
+        message: format!("{operation}: {KUBE_API_ERROR_MARKER} {detail}"),
+    }
+}
+
 /// Decide whether `delete_execution` should skip best-effort in-VM cleanup
 /// (the stop/delete gRPC calls) for a given `resolve_pod_ip` error and proceed
 /// straight to deleting the pod object.
@@ -53,15 +71,17 @@ pub(in crate::controllers::substrate::kubernetes) fn classify_wake_rpc_error(
 /// node via NodeAffinity). The delete path has nothing to say to such a pod,
 /// so it swallows the error and falls through to the unconditional pod-delete
 /// loop. Every other `resolve_pod_ip` error — DB failure, kube-API query
-/// failure, malformed pod IP — is a genuine infra fault that the pod-delete
-/// loop would hit too, so it must propagate.
+/// failure (including transient `429`/`5xx`/timeout mapped via
+/// [`kube_api_unavailable`]), malformed pod IP — is a genuine infra fault that
+/// the pod-delete loop would hit too, so it must propagate.
 pub(in crate::controllers::substrate::kubernetes) fn delete_can_skip_runtime_cleanup(
     err: &SubstrateError,
 ) -> bool {
-    matches!(
-        err,
-        SubstrateError::Unavailable { .. } | SubstrateError::Unschedulable { .. }
-    )
+    match err {
+        SubstrateError::Unschedulable { .. } => true,
+        SubstrateError::Unavailable { message } => !has_kube_api_error_marker(message),
+        _ => false,
+    }
 }
 
 /// Split a requested readiness timeout into the outer backstop budget and
@@ -156,6 +176,9 @@ pub(in crate::controllers::substrate::kubernetes) fn is_nodemgr_unreachable(
         }
         _ => return false,
     };
+    if has_kube_api_error_marker(message) {
+        return false;
+    }
     let m = message.to_ascii_lowercase();
     // Specific tonic transport phrases — avoids spurious matches on
     // unrelated words containing the "connect" substring ("reconnect",

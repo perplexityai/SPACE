@@ -189,11 +189,12 @@ impl KubernetesSubstrate {
             return Ok(None);
         };
         let Some(pod) = self
-            .read_sandbox_pod(&execution.pod_name)
-            .await
-            .map_err(|err| SubstrateError::Failed {
-                message: format!("failed to query Kubernetes restore pod: {err}"),
-            })?
+            .read_sandbox_pod_settled_bounded(
+                &execution.pod_name,
+                execution.pod_uid.as_ref().map(PodUid::as_str),
+                "failed to query Kubernetes restore pod",
+            )
+            .await?
         else {
             return Ok(None);
         };

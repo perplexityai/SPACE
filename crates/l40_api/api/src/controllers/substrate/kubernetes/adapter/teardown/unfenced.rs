@@ -11,7 +11,7 @@ impl KubernetesSubstrate {
         mode: ExecutionTeardown,
         stop_route: RetireStopRoute,
     ) -> Result<Option<PodIp>, SubstrateError> {
-        let Some(pod) = self.resolve_pod_instance(sandbox_id).await? else {
+        let Some(pod) = self.resolve_pod_instance_settled(sandbox_id).await? else {
             return Ok(None);
         };
         let node_name = match pod.source {

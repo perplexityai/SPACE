@@ -1,6 +1,7 @@
 use super::pod_ops::{ActivationWakeFailure, WakeDispatchStatus};
 use super::support::{
-    activation_wake_action, ready_wait_bounds, remaining_ready_window, wake_request_route_identity,
+    activation_wake_action, has_kube_api_error_marker, ready_wait_bounds, remaining_ready_window,
+    wake_request_route_identity,
 };
 use super::wait_ready::CommandReadyPod;
 use super::*;
@@ -445,6 +446,9 @@ impl KubernetesSubstrate {
                 | SubstrateError::SuspendInFlight { .. }
                 | SubstrateError::ActivationInFlight { .. },
             ) => None,
+            Err(SubstrateError::Unavailable { message }) if has_kube_api_error_marker(message) => {
+                None
+            }
             Err(_) => Some(StartedRecoveryCompletion::Failed),
         };
         if let Some(completion) = completion {
@@ -2433,6 +2437,7 @@ impl KubernetesSubstrate {
                 }),
             }
         };
+        drop(_fence_renewal);
         let wake_dispatch = if wake_was_dispatched.load(Ordering::Acquire) {
             WakeDispatchStatus::MayHaveLanded
         } else {
@@ -2515,7 +2520,7 @@ impl KubernetesSubstrate {
                 result.as_ref().err(),
                 wake_dispatch,
             )
-            && wake_failure_should_revert_to_suspended(result.as_ref().err(), wake_dispatch)
+            && wake_failure_should_release_restore_lease(result.as_ref().err(), wake_dispatch)
             && let Some(restore_lease_token) = prepared
                 .restore_claim
                 .and_then(RestoreClaim::restore_lease_token)
@@ -2640,14 +2645,35 @@ pub(super) fn wake_failure_should_revert_to_suspended(
     err: Option<&SubstrateError>,
     dispatch: WakeDispatchStatus,
 ) -> bool {
+    wake_failure_should_release_restore_lease(err, dispatch)
+        && !matches!(
+            err,
+            Some(SubstrateError::Unavailable { message })
+                if has_kube_api_error_marker(message)
+        )
+}
+
+/// Whether a failed wake/restore that stays `restoring` should expire its owned
+/// `restore_lease_token` so the next retry can re-claim immediately.
+///
+/// Separates lease release from `restoring -> suspended` rollback: a
+/// `Kubernetes API`-marked `Unavailable` before `Wake` is dispatched (`NotDispatched`,
+/// such as the restore-annotation pod `GET`) keeps the row `restoring` without
+/// stranding subsequent retries behind an exited attempt's lease TTL after
+/// Kubernetes recovers. When `Wake` may have been dispatched (`MayHaveLanded`),
+/// ownership stays held.
+pub(super) fn wake_failure_should_release_restore_lease(
+    err: Option<&SubstrateError>,
+    dispatch: WakeDispatchStatus,
+) -> bool {
     dispatch.operation_release_is_safe()
         && matches!(err, Some(e) if !matches!(
-                e,
-                SubstrateError::Timeout { .. }
-                    | SubstrateError::RestoreInFlight { .. }
-                    | SubstrateError::RestoreSourcePending { .. }
-                    | SubstrateError::SuspendInFlight { .. }
-                    | SubstrateError::ActivationInFlight { .. }
+            e,
+            SubstrateError::Timeout { .. }
+                | SubstrateError::RestoreInFlight { .. }
+                | SubstrateError::RestoreSourcePending { .. }
+                | SubstrateError::SuspendInFlight { .. }
+                | SubstrateError::ActivationInFlight { .. }
                 | SubstrateError::LockContention { .. }
         ))
 }

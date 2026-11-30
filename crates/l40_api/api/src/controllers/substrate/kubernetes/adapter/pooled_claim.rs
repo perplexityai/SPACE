@@ -65,7 +65,7 @@ impl KubernetesSubstrate {
                 return Ok(claim_attempt);
             };
 
-            let pod = match self.read_sandbox_pod(&claim.pod_name).await {
+            let pod = match self.read_sandbox_pod_settled(&claim.pod_name).await {
                 Ok(pod) => pod,
                 Err(error) => {
                     pool::release_claimed_pool_slot(self.store.pool(), &claim).await?;
@@ -649,7 +649,7 @@ impl KubernetesSubstrate {
         // the inventory would let another create bind the same ID. Every
         // refusal here invalidates instead: the slot leaves the inventory, the
         // stale-claimed sweep collects its pod, and this create builds cold.
-        let usable = match self.read_sandbox_pod(&claim.pod_name).await {
+        let usable = match self.read_sandbox_pod_settled(&claim.pod_name).await {
             Ok(pod) => {
                 pooled_claim_pod_is_usable(&claim, pod.as_deref())
                     && self

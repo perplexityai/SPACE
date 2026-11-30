@@ -587,13 +587,14 @@ pub(super) struct SandboxPodWriter {
 
 impl SandboxPodWriter {
     pub(super) fn apply_watcher_event(&mut self, event: &watcher::Event<SandboxPodView>) {
-        // Indexes first. It matters at `InitDone`: the store's swap releases
-        // the readiness waiters, and nothing ready should read an index that
-        // hasn't caught up. No reader joins them, so the brief lead on other
-        // events is harmless.
+        // Update `network_slots` and `store` before `client_pods`: at `InitDone`
+        // (and on the first live event after a watch fault), `client_pods`
+        // publishes the new healthy `watch_generation`, and `reflect_sandbox_pods`
+        // flips `ReflectorReady` only after this method returns, so a reader
+        // observing the new generation always sees the swapped `pod_store`.
         self.network_slots.apply(event);
-        self.client_pods.apply(event);
         self.store.apply_watcher_event(event);
+        self.client_pods.apply(event);
     }
 
     /// The watch returned an error; see [`ClientLivePods::mark_watch_error`].
