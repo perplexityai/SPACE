@@ -29,6 +29,11 @@
 //! - S7 `s7_census_reuses_the_give_up_verdict`
 //! - S8 `s8_census_lookups_resume_after_the_last_judged_node`
 //! - S9 `s9_deleted_node_at_rest_counts_only_within_the_window`
+//! - S10 `s10_deleted_node_found_clear_is_not_recounted`
+//! - S11 `s11_census_skips_when_residents_read_is_cancelled`
+//! - S12 `s12_census_skips_when_counts_read_fails`
+//! - S13 `s13_census_skips_when_a_read_hangs_past_its_deadline`
+//! - S14 `s14_census_statement_timeout_is_inside_the_read_deadline`
 //!
 //! ## P - Postgres-backed sink
 //! - P1 `p1_stale_snapshot_and_terminated_source_ends_lost`
@@ -206,6 +211,67 @@ struct FakeSinkState {
     residents: Vec<NodeResidents>,
     stranded: HashMap<NodeId, StrandedCounts>,
     count_calls: Vec<NodeId>,
+    /// Makes one census read fail or never return.
+    census_fault: Option<(CensusStage, CensusFault)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CensusFault {
+    /// Postgres cancelled the read at its `statement_timeout`.
+    Canceled,
+    /// Any other read error.
+    Failed,
+    /// The read never returns, so only the client deadline ends it.
+    Hangs,
+}
+
+impl CensusFault {
+    async fn strike<T>(self) -> Result<T, sqlx::Error> {
+        match self {
+            Self::Canceled => Err(sqlx::Error::Database(Box::new(QueryCanceled))),
+            Self::Failed => Err(sqlx::Error::PoolTimedOut),
+            Self::Hangs => std::future::pending().await,
+        }
+    }
+}
+
+/// A `57014` (`query_canceled`) database error, what Postgres returns when a
+/// statement runs past its `statement_timeout`.
+#[derive(Debug)]
+struct QueryCanceled;
+
+impl std::fmt::Display for QueryCanceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("canceling statement due to statement timeout")
+    }
+}
+
+impl std::error::Error for QueryCanceled {}
+
+impl sqlx::error::DatabaseError for QueryCanceled {
+    fn message(&self) -> &str {
+        "canceling statement due to statement timeout"
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some("57014".into())
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
 }
 
 struct FakeSink(StdMutex<FakeSinkState>);
@@ -260,6 +326,21 @@ impl FakeSink {
         state.stranded.insert(node_id, counts);
     }
 
+    fn fail_census(&self, stage: CensusStage, fault: CensusFault) {
+        self.0.lock().unwrap().census_fault = Some((stage, fault));
+    }
+
+    fn heal_census(&self) {
+        self.0.lock().unwrap().census_fault = None;
+    }
+
+    fn census_fault(&self, stage: CensusStage) -> Option<CensusFault> {
+        match self.0.lock().unwrap().census_fault {
+            Some((faulty, fault)) if faulty == stage => Some(fault),
+            _ => None,
+        }
+    }
+
     fn clear_count_calls(&self) {
         self.0.lock().unwrap().count_calls.clear();
     }
@@ -298,6 +379,9 @@ impl LostStartedSink for Arc<FakeSink> {
     }
 
     async fn node_residents(&self) -> Result<Vec<NodeResidents>, sqlx::Error> {
+        if let Some(fault) = self.census_fault(CensusStage::Residents) {
+            return fault.strike().await;
+        }
         Ok(self.0.lock().unwrap().residents.clone())
     }
 
@@ -305,8 +389,15 @@ impl LostStartedSink for Arc<FakeSink> {
         &self,
         node_ids: &[NodeId],
     ) -> Result<HashMap<NodeId, StrandedCounts>, sqlx::Error> {
-        let mut state = self.0.lock().unwrap();
-        state.count_calls.extend_from_slice(node_ids);
+        self.0
+            .lock()
+            .unwrap()
+            .count_calls
+            .extend_from_slice(node_ids);
+        if let Some(fault) = self.census_fault(CensusStage::Counts) {
+            return fault.strike().await;
+        }
+        let state = self.0.lock().unwrap();
         Ok(node_ids
             .iter()
             .filter_map(|node_id| {
@@ -1914,4 +2005,80 @@ async fn s10_deleted_node_found_clear_is_not_recounted() {
     let report = reconciler.tick().await;
     assert!(sink.count_calls().contains(&clear));
     assert_eq!(gone(&report), (2, 2));
+}
+
+/// The census skip path: a failed, cancelled or hung census read skips the
+/// census for the tick (no stranded series, one skip recorded), isn't retried
+/// within the tick, leaves the candidate scan alone, and the next healthy tick
+/// publishes again.
+async fn assert_census_skipped(stage: CensusStage, fault: CensusFault, reason: CensusSkipReason) {
+    let sink = FakeSink::new(Vec::new());
+    sink.with_node(NodeId::new(), SourceNode::RowDeleted, counts(2, 1));
+    sink.fail_census(stage, fault);
+    let mut reconciler = Reconciler::new(
+        config(),
+        sink.clone(),
+        Arc::new(FakeLookup::default()),
+        presence(),
+    );
+
+    let report = reconciler.tick().await;
+
+    assert_eq!(report.census_skipped, Some(CensusSkip { stage, reason }));
+    assert!(report.stranded_nodes.is_empty(), "no partial census");
+    assert!(report.stranded_sandboxes.is_empty(), "no partial census");
+    let count_reads = usize::from(stage == CensusStage::Counts);
+    assert_eq!(
+        sink.count_calls().len(),
+        count_reads,
+        "no retry in the tick"
+    );
+    assert_eq!(sink.list_calls(), 1, "the candidate scan still runs");
+
+    sink.heal_census();
+    let report = reconciler.tick().await;
+    assert_eq!(report.census_skipped, None);
+    assert_eq!(gone(&report), (1, 3));
+}
+
+#[tokio::test]
+async fn s11_census_skips_when_residents_read_is_cancelled() {
+    assert_census_skipped(
+        CensusStage::Residents,
+        CensusFault::Canceled,
+        CensusSkipReason::Timeout,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn s12_census_skips_when_counts_read_fails() {
+    assert_census_skipped(
+        CensusStage::Counts,
+        CensusFault::Failed,
+        CensusSkipReason::Error,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn s13_census_skips_when_a_read_hangs_past_its_deadline() {
+    assert_census_skipped(
+        CensusStage::Residents,
+        CensusFault::Hangs,
+        CensusSkipReason::Timeout,
+    )
+    .await;
+    assert_census_skipped(
+        CensusStage::Counts,
+        CensusFault::Hangs,
+        CensusSkipReason::Timeout,
+    )
+    .await;
+}
+
+#[test]
+fn s14_census_statement_timeout_is_inside_the_read_deadline() {
+    assert!(CENSUS_STATEMENT_TIMEOUT < CENSUS_READ_DEADLINE);
+    assert!(CENSUS_READ_DEADLINE < DEFAULT_TICK);
 }

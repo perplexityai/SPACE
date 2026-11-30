@@ -1146,6 +1146,18 @@ pub fn stranded_sandboxes(node: &str, verdict: &str, reason: &str, residency: &s
     );
 }
 
+/// One census skipped by `lost_started_sandboxes` because a read failed
+/// (`reason:error`) or ran past its deadline (`reason:timeout`), at `stage`
+/// `residents` (the first pass) or `counts` (the second). That tick publishes
+/// no `sandbox.stranded` series.
+pub fn census_skipped(stage: &str, reason: &str) {
+    counter(
+        "sandbox.stranded.census_skipped",
+        1,
+        &[tag("stage", stage), tag("reason", reason)],
+    );
+}
+
 /// Nodes holding at least one stranded sandbox, per census verdict.
 /// Published every census for every verdict, 0 included.
 pub fn stranded_nodes(verdict: &str, count: u64) {

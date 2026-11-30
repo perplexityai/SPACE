@@ -18,11 +18,12 @@ use pplx_space_sandbox_store::stranded;
 use pplx_space_snapshot_store::lost::{
     fail_quiet_full_uploads_from_node, lock_creating_full_uploads,
 };
+use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
 
 use super::{
-    DELETED_NODE_AT_REST_WINDOW, LostCandidate, LostStartedSink, NodeResidents, SourceNode,
-    StrandedCounts,
+    CENSUS_STATEMENT_TIMEOUT, DELETED_NODE_AT_REST_WINDOW, LostCandidate, LostStartedSink,
+    NodeResidents, SourceNode, StrandedCounts,
 };
 use crate::gone_node_write_off::{emit_lost_and_failed, node_identity_holds};
 
@@ -73,7 +74,9 @@ impl LostStartedSink for LostStartedDbStore {
         // holding nothing. Drain phases are left to `node_drain` and
         // `drained_node_terminator`, which report their residents
         // (`node_drain.kube_node_gone_parked`).
-        let rows = stranded::node_residents(&self.pool, DELETED_NODE_AT_REST_WINDOW).await?;
+        let mut tx = begin_census_read(&self.pool).await?;
+        let rows = stranded::node_residents(&mut *tx, DELETED_NODE_AT_REST_WINDOW).await?;
+        tx.commit().await?;
         Ok(rows
             .into_iter()
             .map(|row| NodeResidents {
@@ -97,19 +100,21 @@ impl LostStartedSink for LostStartedDbStore {
         node_ids: &[NodeId],
     ) -> Result<HashMap<NodeId, StrandedCounts>, sqlx::Error> {
         let mut counts: HashMap<NodeId, StrandedCounts> = HashMap::new();
+        let mut tx = begin_census_read(&self.pool).await?;
         // The admin console's local snapshots. Without the drainability
         // counters the statement ignores residency and the long-runner age.
-        for occupancy in fleet_occupancy(&self.pool, node_ids, 0, false, self.residency).await? {
+        for occupancy in fleet_occupancy(&mut *tx, node_ids, 0, false, self.residency).await? {
             counts
                 .entry(occupancy.node_id)
                 .or_default()
                 .at_rest_without_copy += occupancy.local_snapshots.unsigned_abs();
         }
-        for row in stranded::active_node_counts(&self.pool, node_ids, self.residency).await? {
+        for row in stranded::active_node_counts(&mut *tx, node_ids, self.residency).await? {
             let entry = counts.entry(row.node_id).or_default();
             entry.running += row.running.unsigned_abs();
             entry.at_rest_without_copy += row.stopped_without_copy.unsigned_abs();
         }
+        tx.commit().await?;
         Ok(counts)
     }
 
@@ -197,4 +202,23 @@ impl LostStartedSink for LostStartedDbStore {
         emit_lost_and_failed(candidate.sandbox_id, details, "lost_started_sandboxes");
         Ok(true)
     }
+}
+
+/// A read-only transaction for the census's reads, with
+/// [`CENSUS_STATEMENT_TIMEOUT`] as its `statement_timeout`, so Postgres
+/// cancels a read that runs long (SQLSTATE `57014`) instead of the role's
+/// longer default. `SET LOCAL` semantics: the setting ends with the
+/// transaction, and the pooled connection keeps its own.
+async fn begin_census_read(
+    pool: &PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!("SET TRANSACTION READ ONLY"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(sql!("SELECT set_config('statement_timeout', $1, TRUE)"))
+        .bind(CENSUS_STATEMENT_TIMEOUT.as_millis().to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }

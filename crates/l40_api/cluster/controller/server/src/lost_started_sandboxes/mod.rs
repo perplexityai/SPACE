@@ -138,6 +138,13 @@ pub(crate) const DEFAULT_MAX_LOST_PER_TICK: u32 = 25;
 /// Cap on EC2 lookups the census may add to a tick. Nodes past it read as
 /// `unverifiable` with `reason:lookup_budget` until a later tick.
 pub(crate) const DEFAULT_MAX_CENSUS_LOOKUPS_PER_TICK: u32 = 25;
+/// Server-side `statement_timeout` on each census read, so Postgres cancels a
+/// slow one instead of letting it hold a connection and a snapshot.
+pub(crate) const CENSUS_STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Client-side backstop over one census read, for a stall the statement
+/// timeout can't see (a pool acquire, a dead connection). Past it the read's
+/// future is dropped and the census is skipped for the tick.
+pub(crate) const CENSUS_READ_DEADLINE: Duration = Duration::from_secs(15);
 /// How long the census keeps counting a deleted node's suspends and uploads.
 /// The clock starts when this controller first sees the row gone, after
 /// having seen it registered. For a node it never saw registered, such as one
@@ -335,6 +342,93 @@ pub struct TickReport {
     /// Census: nodes per verdict, and their stranded sandboxes.
     pub stranded_nodes: HashMap<StrandedVerdict, u32>,
     pub stranded_sandboxes: HashMap<StrandedVerdict, u64>,
+    /// Set when a census read failed or ran past its deadline, so the census
+    /// published nothing this tick.
+    pub census_skipped: Option<CensusSkip>,
+}
+
+/// Why a tick's census published nothing, the `stage` and `reason` tags of
+/// `sandbox.stranded.census_skipped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CensusSkip {
+    pub stage: CensusStage,
+    pub reason: CensusSkipReason,
+}
+
+/// The census read that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CensusStage {
+    /// The first pass, [`LostStartedSink::node_residents`].
+    Residents,
+    /// The second pass, [`LostStartedSink::stranded_counts`].
+    Counts,
+}
+
+impl CensusStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Residents => "residents",
+            Self::Counts => "counts",
+        }
+    }
+}
+
+/// How a census read failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CensusSkipReason {
+    /// Postgres cancelled it at [`CENSUS_STATEMENT_TIMEOUT`], or it ran past
+    /// [`CENSUS_READ_DEADLINE`].
+    Timeout,
+    /// Any other error.
+    Error,
+}
+
+impl CensusSkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Runs one census read under [`CENSUS_READ_DEADLINE`]. On failure logs it,
+/// counts `sandbox.stranded.census_skipped`, records the skip on the
+/// report and returns `None`; the caller then returns without publishing, and
+/// the next tick tries again on its normal schedule.
+async fn census_read<T>(
+    stage: CensusStage,
+    report: &mut TickReport,
+    read: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+) -> Option<T> {
+    let reason = match timeout(CENSUS_READ_DEADLINE, read).await {
+        Ok(Ok(value)) => return Some(value),
+        Ok(Err(err)) => {
+            let reason = if pplx_space_postgres_pool::contention::is_query_canceled(&err) {
+                CensusSkipReason::Timeout
+            } else {
+                CensusSkipReason::Error
+            };
+            tracing::warn!(
+                stage = stage.as_str(),
+                reason = reason.as_str(),
+                error = %err,
+                "lost_started_sandboxes: census read failed; census skipped this tick"
+            );
+            reason
+        }
+        Err(_) => {
+            tracing::warn!(
+                stage = stage.as_str(),
+                deadline_secs = CENSUS_READ_DEADLINE.as_secs(),
+                "lost_started_sandboxes: census read ran past its deadline; census skipped this tick"
+            );
+            CensusSkipReason::Timeout
+        }
+    };
+    metrics::census_skipped(stage.as_str(), reason.as_str());
+    report.census_skipped = Some(CensusSkip { stage, reason });
+    None
 }
 
 /// Whether a candidate's source node is gone. Answers are cached per node
@@ -578,12 +672,10 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
             Some(names) => self.not_ready_since.retain(|name, _| names.contains(name)),
             None => self.not_ready_since.clear(),
         }
-        let mut nodes = match self.sink.node_residents().await {
-            Ok(nodes) => nodes,
-            Err(err) => {
-                tracing::warn!(error = %err, "lost_started_sandboxes: census scan failed");
-                return;
-            }
+        let Some(mut nodes) =
+            census_read(CensusStage::Residents, report, self.sink.node_residents()).await
+        else {
+            return;
         };
         // Resume after the node the last census stopped at, so a lookup
         // budget smaller than the absent nodes still reaches all of them.
@@ -697,18 +789,12 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
         let stranded_by_node = if suspect_ids.is_empty() {
             HashMap::new()
         } else {
-            match self.sink.stranded_counts(&suspect_ids).await {
-                Ok(counts) => counts,
-                Err(err) => {
-                    // Keep the last published series rather than zero them on
-                    // a read error; the missing node gauges show the gap.
-                    tracing::warn!(
-                        error = %err,
-                        nodes = suspect_ids.len(),
-                        "lost_started_sandboxes: census count failed"
-                    );
-                    return;
-                }
+            // Keep the last published series rather than zero them on a read
+            // error; the skip counter and the missing node gauges show the gap.
+            let read = self.sink.stranded_counts(&suspect_ids);
+            match census_read(CensusStage::Counts, report, read).await {
+                Some(counts) => counts,
+                None => return,
             }
         };
 
