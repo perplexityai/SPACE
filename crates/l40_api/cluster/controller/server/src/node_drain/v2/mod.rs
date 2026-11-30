@@ -155,9 +155,11 @@
 //!    `dispatched_at` through the dispatch CAS. A confirmation sends nothing,
 //!    so it adds no decrement, and the loop can't tell whose termination it
 //!    confirms: an earlier request of this drain (accepted, its answer lost)
-//!    carried the drain's `decrement_capacity`; Auto Scaling's own
-//!    termination or another caller's did not, and the group keeps its
-//!    desired capacity. Missing, unknown or failed lifecycle evidence
+//!    carried the drain's `decrement_capacity`; otherwise that decrement is
+//!    never sent, and the group's desired capacity is what the termination's
+//!    initiator left (a scale-in lowered it, a replacement Auto Scaling
+//!    started itself keeps it, another caller chose). Missing, unknown or
+//!    failed lifecycle evidence
 //!    waits out the backoff. It never dispatches after that record, and an
 //!    instance EC2 doesn't list is never dispatched. Once the instance reads
 //!    terminated and a direct GET of the Kubernetes Node answers 404, the
