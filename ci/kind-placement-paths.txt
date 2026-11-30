@@ -28,3 +28,13 @@ space_smoke/__main__.py
 .github/workflows/main-ci.yml
 ci/kind-placement-paths.txt
 ci/scripts/kind-pull-needed.sh
+# Test-only Rust files, excluded as in ci/kind-pull-paths.txt, which says why.
+!crates/**/tests/**/*.rs
+!crates/**/tests.rs
+!crates/**/*_tests.rs
+!crates/**/*.snap
+!crates/**/benches/**/*.rs
+!crates/**/*_test_fixture.rs
+!crates/**/*_test_fixtures.rs
+!crates/**/*_test_support.rs
+!crates/l40_api/**/test_fixtures.rs

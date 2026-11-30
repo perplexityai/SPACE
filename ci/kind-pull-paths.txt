@@ -4,6 +4,8 @@
 # unless the PR is a draft that has not opted in: then the check fails until
 # the smoke runs (ci/scripts/kind-pull-needed.sh).
 # Read by ci/scripts/kind-pull-needed.sh; blank lines and comments are ignored.
+# A line starting with `!` excludes the paths it matches from every other
+# line, wherever it stands in the file.
 .github/workflows/kind-ci.yml
 .github/workflows/pull-ci.yml
 .github/workflows/main-ci.yml
@@ -115,3 +117,31 @@ crates/l40_api/spaced/CLAUDE.md
 crates/l50_app/spaced/**
 crates/tools/spaced/**
 crates/l10_foundation/common/grpc/transport/**
+
+# Test-only Rust files. Kind runs release images, which code compiled only
+# for tests cannot reach. `**/` matches zero or more directories, so each
+# glob matches its name at any depth below its prefix.
+# Only `.rs` files under tests/ and benches/ are excluded: a build script or
+# image could read any other file there, and dep-info would not show it.
+# Insta snapshots are matched by extension, not as snapshots/**: production
+# modules named `snapshots` hold VM snapshot code. Rust clippy runs
+# ci/scripts/check-kind-exclusions.py, which fails when a non-test target
+# compiles a file one of these matches, with every feature on; a module
+# gated on a feature being off is not covered.
+# Not excluded: `test_support.rs`, `test_support/` and test_fixtures.rs
+# outside crates/l40_api/, since most sit behind a `test-support` feature,
+# which compiles them into non-test targets and can unify into a release
+# build (crates/test_support/** is not listed above, and stays unlisted);
+# space_smoke/**, the Kind suite itself; and `#[cfg(test)]` code inline in a
+# listed production file, which a path cannot tell apart, so changing it
+# still runs Kind.
+!crates/**/tests/**/*.rs
+!crates/**/tests.rs
+!crates/**/*_tests.rs
+!crates/**/*.snap
+!crates/**/benches/**/*.rs
+# Test helpers named for the tests they serve.
+!crates/**/*_test_fixture.rs
+!crates/**/*_test_fixtures.rs
+!crates/**/*_test_support.rs
+!crates/l40_api/**/test_fixtures.rs

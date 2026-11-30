@@ -124,7 +124,12 @@ can see only this repository:
 Without the `kind-smoke` label, Pull CI runs the Kind/Firecracker smoke only
 when a pull request changes a path in
 [ci/kind-pull-paths.txt](ci/kind-pull-paths.txt) or
-[ci/kind-placement-paths.txt](ci/kind-placement-paths.txt). On a draft it is
+[ci/kind-placement-paths.txt](ci/kind-placement-paths.txt). Test-only Rust
+files under `crates/` do not select it: `tests.rs`, `*_tests.rs`, `.rs` files
+under a `tests/` or `benches/` directory, insta `.snap` snapshots, and the test
+helpers `*_test_fixture.rs`, `*_test_fixtures.rs`, `*_test_support.rs` and,
+under `crates/l40_api/`, `test_fixtures.rs`. A change to `#[cfg(test)]` code
+inside any other file those lists select still selects it. On a draft it is
 deferred, and the required `space-pull-ci` check fails until it runs. It runs
 when you mark the pull request ready for review, and on every push while it
 stays ready; converting it back to a draft defers it again. To run it on a
