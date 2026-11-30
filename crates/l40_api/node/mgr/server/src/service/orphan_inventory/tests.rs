@@ -359,6 +359,8 @@ fn gateway_absence_requires_raw_enoent_and_readable_parent_before_leaf_check() {
 
 const NFT_META: &str = r#"{"metainfo":{"version":"1.1.0","release_name":"Commodore Bullmoose","json_schema_version":1}}"#;
 const NFT_CHAIN: &str = r#"{"chain":{"family":"inet","table":"space","name":"forward","handle":2,"type":"filter","hook":"forward","prio":0,"policy":"accept"}}"#;
+/// A netdev base chain bound to the devices `DEVS` stands for.
+const NFT_NETDEV_CHAIN: &str = r#"{"chain":{"family":"netdev","table":"filter","name":"ingress","handle":3,"type":"filter","hook":"ingress","prio":0,"policy":"accept","dev":DEVS}}"#;
 
 #[test]
 fn nft_chain_listing_requires_valid_records_and_exact_identity() {
@@ -374,6 +376,22 @@ fn nft_chain_listing_requires_valid_records_and_exact_identity() {
         (NFT_CHAIN.replace("forward", "forward-other"), Some(false)),
         (NFT_CHAIN.replace("space", "space-other"), Some(false)),
         (NFT_CHAIN.replace("inet", "ip"), Some(false)),
+        (
+            format!(
+                "{},{NFT_CHAIN}",
+                NFT_NETDEV_CHAIN.replace("DEVS", r#""eth0""#)
+            ),
+            Some(true),
+        ),
+        (
+            format!(
+                "{},{NFT_CHAIN}",
+                NFT_NETDEV_CHAIN.replace("DEVS", r#"["eth0","eth1"]"#)
+            ),
+            Some(true),
+        ),
+        (NFT_NETDEV_CHAIN.replace("DEVS", "[]"), None),
+        (NFT_NETDEV_CHAIN.replace("DEVS", r#"["eth0",1]"#), None),
         (format!("{NFT_CHAIN},{{\"unknown\":{{}}}}"), None),
         (
             r#"{"chain":{"family":"inet","name":"forward"}}"#.into(),

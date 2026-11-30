@@ -576,8 +576,17 @@ fn has_forward_chain(output: &[u8]) -> Result<bool, Status> {
                 for (key, value) in body {
                     let valid = match key.as_str() {
                         "family" | "name" => value.is_string(),
-                        "table" | "type" | "hook" | "policy" | "dev" if kind == "chain" => {
+                        "table" | "type" | "hook" | "policy" if kind == "chain" => {
                             value.is_string()
+                        }
+                        // A netdev chain bound to one device names it; one
+                        // bound to more lists them.
+                        "dev" if kind == "chain" => {
+                            value.is_string()
+                                || value.as_array().is_some_and(|devs| {
+                                    !devs.is_empty()
+                                        && devs.iter().all(serde_json::Value::is_string)
+                                })
                         }
                         "prio" if kind == "chain" => value.is_i64(),
                         "handle" => value.is_u64(),
