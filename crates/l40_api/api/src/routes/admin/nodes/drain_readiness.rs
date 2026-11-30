@@ -512,12 +512,12 @@ pub(super) async fn read_postgres(
         .k8s_node_name
         .as_deref()
         .filter(|name| !name.is_empty());
-    if let Err((_, detail)) = supported_substrate {
+    if let Err(refusal) = supported_substrate {
         readiness.push(
             Code::UnsupportedSubstrate,
             Source::Api,
             None,
-            Some(detail.to_owned()),
+            Some(refusal.message.to_owned()),
         );
     } else if node_name.is_none() || identity.k8s_node_uid.as_deref().is_none_or(str::is_empty) {
         readiness.push(
@@ -528,14 +528,14 @@ pub(super) async fn read_postgres(
         );
         return Ok(());
     }
-    if let Err((_, detail)) =
+    if let Err(refusal) =
         super::drain_v2::drain_v2_needs_instance(super::drain_preview::recorded_instance(identity))
     {
         readiness.push(
             Code::MissingInstance,
             Source::Api,
             None,
-            Some(detail.to_owned()),
+            Some(refusal.message.to_owned()),
         );
     }
     if !final_read.heartbeat_fresh {
