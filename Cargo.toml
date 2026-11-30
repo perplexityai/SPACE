@@ -624,8 +624,12 @@ opt-level = 1
 # a cost-12 hash is 4096 Blowfish key schedules, and each password-handling
 # test pays for several. `sha2` hashes mebibytes of rootfs images in the
 # template-mgr tests; in CI, optimizing it took those tests from 27 s to 8 s
-# in total. Optimizing every dependency (`"*"`) instead added 3.5 minutes to a
-# test build without a cached copy and made the test run no faster.
+# in total. `md-5` computes the `Content-MD5` of every upload body, in the
+# object-store multipart tests on both the client and their fake S3, over
+# tens of MiB per test; optimizing it cut the two slowest of those tests'
+# run time by a third or more. Optimizing every dependency (`"*"`) instead
+# added 3.5 minutes to a test build without a cached copy and made the test
+# run no faster.
 #
 # Scoped to `test` because that is where the cost falls; the `release` profile
 # already optimizes these and `dev` builds nothing that runs them in a loop.
@@ -639,6 +643,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.sha2]
+opt-level = 3
+
+[profile.test.package.md-5]
 opt-level = 3
 
 # archcheck's repository test runs every rule over the whole tree: each
