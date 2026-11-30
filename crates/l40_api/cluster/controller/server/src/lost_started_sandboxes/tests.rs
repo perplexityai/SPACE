@@ -29,7 +29,7 @@
 //! - P8 `p8_draining_source_node_is_left_to_the_drain`
 //! - P9 `p9_only_recovery_failed_started_kubernetes_rows_are_listed`
 //! - P10 `p10_flip_rechecks_restore_sources_and_generation`
-//! - P11 `p11_flip_rechecks_placement_drain_lifecycle_and_substrate`
+//! - P11 `p11_flip_rechecks_placement_drain_and_lifecycle`
 
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
@@ -544,26 +544,47 @@ async fn t12_absence_must_last_the_grace_and_restarts_on_return() {
 // -----------------------------------------------------------------
 
 mod postgres_backed {
-    use pplx_space_accounts::OrgId;
+    use std::collections::BTreeMap;
+
+    use pplx_space_accounts::{OrgId, UserId};
+    use pplx_space_artifact_model::ExactStorageUri;
+    use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
-    use pplx_space_node_model::NodeRole;
+    use pplx_space_execution_spec::DiskIoLimits;
+    use pplx_space_node_model::{NodeRole, SubstrateKind};
     use pplx_space_node_registration_store::drain_write::{
         DrainColumnsUpdate, update_drain_columns,
     };
     use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+    use pplx_space_sandbox_model::{ExecutionGeneration, SandboxLifecycle};
+    use pplx_space_sandbox_store::create::{
+        SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
+    };
     use pplx_space_sandbox_store::debug_reads::{executions, record};
+    use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
+    use pplx_space_sandbox_store::ingest::advance_published_activity;
+    use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+    use pplx_space_sandbox_store::k8s_executions::materialize::{
+        record_node_name, record_pod_metadata,
+    };
+    use pplx_space_sandbox_store::k8s_executions::pod_tracking::{
+        backfill_missing_pod_uid, clear_absent_recovery_pod,
+    };
     use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
-    use pplx_space_snapshot_model::SnapshotId;
+    use pplx_space_sandbox_store::k8s_executions::started_recovery;
+    use pplx_space_sandbox_store::wake::record_pod_node_placement;
+    use pplx_space_snapshot_model::{
+        ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+    };
     use pplx_space_snapshot_store as snapshot_store;
-    use pplx_space_snapshot_store::delete_snapshot_catalog;
-    use pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location;
+    use pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location;
+    use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact, delete_snapshot_catalog};
     use pplx_space_sql_locator::sql;
     use pplx_space_test_env::TestResult;
     use sqlx::PgPool;
     use uuid::Uuid;
 
     use super::*;
-    use crate::lifecycle_writer_test_support::{ExecutionSeed, insert_execution};
     use crate::lost_started_sandboxes::store::LostStartedDbStore;
 
     const NODE_NAME: &str = "ip-10-9-8-7.ec2.internal";
@@ -576,30 +597,57 @@ mod postgres_backed {
 
     /// An active `recovery_failed` execution at `generation` that tracks no
     /// pod: the shape a failed started recovery leaves when it never got a
-    /// restore source to start one.
+    /// restore source to start one. The recovery creates the execution,
+    /// claims it, and fails it.
     async fn insert_failed_recovery(
         pool: &PgPool,
         sandbox_id: SandboxId,
         generation: i64,
     ) -> TestResult {
-        insert_execution(
+        let pod_name = format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple());
+        insert_creating_claim(pool, sandbox_id, generation, &pod_name, "sandboxes")
+            .await?
+            .ok_or("the creating claim was refused")?;
+        started_recovery::claim(pool, sandbox_id, generation, true, 0)
+            .await?
+            .ok_or("the recovery claim was refused")?;
+        fail_recovery(pool, sandbox_id, generation).await
+    }
+
+    /// Fail the `recovering` execution at `generation`, which holds no
+    /// activation attempt.
+    async fn fail_recovery(pool: &PgPool, sandbox_id: SandboxId, generation: i64) -> TestResult {
+        started_recovery::fail(
             pool,
             sandbox_id,
-            ExecutionSeed {
-                generation,
-                state: "recovery_failed",
-                active: true,
-            },
+            generation,
+            "recovery_failed",
+            "recovering",
+            None,
         )
-        .await?;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_uid = NULL
-              WHERE sandbox_id = $1 AND generation = $2"
-        ))
-        .bind(sandbox_id)
-        .bind(generation)
-        .execute(pool)
-        .await?;
+        .await?
+        .ok_or("the recovery failure was refused")?;
+        Ok(())
+    }
+
+    /// Re-arm the execution at `generation` for a recovery, as a wake does.
+    async fn rearm(pool: &PgPool, sandbox_id: SandboxId, generation: i64) -> TestResult {
+        started_recovery::claim(pool, sandbox_id, generation, false, 0)
+            .await?
+            .ok_or("the recovery claim was refused")?;
+        Ok(())
+    }
+
+    /// Move the row to `lifecycle` as a failed delete's compensation does.
+    async fn relabel(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        lifecycle: SandboxLifecycle,
+    ) -> TestResult {
+        mark_deleting(&mut *pool.acquire().await?, sandbox_id).await?;
+        if !restore_lifecycle_from_deleting(pool, sandbox_id, lifecycle).await? {
+            return Err("the lifecycle put back matched no row".into());
+        }
         Ok(())
     }
 
@@ -640,33 +688,99 @@ mod postgres_backed {
     /// execution `recovery_failed`, and a ready full snapshot taken an hour
     /// before its last command.
     async fn seed_stuck(pool: &PgPool, with_node_row: bool) -> TestResult<Seeded> {
+        seed_stuck_with(pool, with_node_row, true).await
+    }
+
+    /// [`seed_stuck`], or with `active` false a sandbox that never published
+    /// activity and has no snapshot yet.
+    async fn seed_stuck_with(
+        pool: &PgPool,
+        with_node_row: bool,
+        active: bool,
+    ) -> TestResult<Seeded> {
         let sandbox_id = SandboxId::new();
         let node_id = NodeId::new();
         if with_node_row {
             insert_node(pool, node_id, NODE_NAME).await?;
         }
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes
-                (id, user_id, org_id, managed_by, lifecycle, placement,
-                 active_node_id, target_node_id, network_policy_generation,
-                 last_command_at, last_access_at)
-             VALUES ($1, $2::uuid, $3::uuid, 'k8s', 'started', 'on_node',
-                     $4, $4, 1, NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour')"
-        ))
-        .bind(sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(node_id)
-        .execute(pool)
+        // A create placed on the node, started there.
+        insert_unplaced(
+            pool,
+            &SandboxCreate {
+                id: sandbox_id,
+                name: None,
+                user_id: UserId::from_uuid(SEED_USER_ID),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                managed_by: SubstrateKind::Kubernetes.as_str(),
+                template: "base",
+                content_hash: "sha256:base",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: DiskIoLimits::default(),
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::default(),
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            None,
+            0,
+        )
         .await?;
+        record_created_placement(pool, sandbox_id, node_id).await?;
+        if !finalize_created(
+            pool,
+            sandbox_id,
+            "started",
+            "on_node",
+            Some(node_id),
+            true,
+            None,
+        )
+        .await?
+        {
+            return Err("the create's finalize was refused".into());
+        }
+        place_on(pool, sandbox_id, node_id).await?;
         insert_failed_recovery(pool, sandbox_id, 7).await?;
-        insert_snapshot(pool, sandbox_id, "ready", "2 hours", None).await?;
+        if active {
+            let snapshot = insert_snapshot(pool, sandbox_id, "ready", "2 hours", None).await?;
+            // The node publishes a command and an access an hour after the
+            // snapshot, by the database clock that stamped it.
+            let at = snapshot_store::get(pool, snapshot)
+                .await?
+                .expect("snapshot row")
+                .timestamp()
+                + jiff::SignedDuration::from_hours(1);
+            advance_published_activity(
+                pool,
+                node_id,
+                serde_json::json!([{
+                    "sandbox_id": sandbox_id.as_uuid(),
+                    "last_access_at": at.to_string(),
+                    "last_command_at": at.to_string(),
+                }]),
+            )
+            .await?;
+        }
         Ok(Seeded {
             sandbox_id,
             node_id,
         })
     }
 
+    /// Record the sandbox's pod as scheduled on `node_id`: its active and
+    /// target node, `on_node`.
+    async fn place_on(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
+        record_pod_node_placement(&mut *pool.acquire().await?, sandbox_id, node_id).await?;
+        Ok(())
+    }
+
+    /// Register a full suspend snapshot in `state` with its storage location,
+    /// as a snapshot upload does, taken `age` ago.
     async fn insert_snapshot(
         pool: &PgPool,
         sandbox_id: SandboxId,
@@ -674,36 +788,52 @@ mod postgres_backed {
         age: &str,
         source_node_id: Option<NodeId>,
     ) -> TestResult<SnapshotId> {
+        Ok(
+            insert_located_snapshot(pool, sandbox_id, state, age, source_node_id)
+                .await?
+                .0,
+        )
+    }
+
+    /// [`insert_snapshot`], also returning its storage location's id.
+    async fn insert_located_snapshot(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        state: &str,
+        age: &str,
+        source_node_id: Option<NodeId>,
+    ) -> TestResult<(SnapshotId, Uuid)> {
         let snapshot_id = SnapshotId::new();
+        let snapshot = NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            SnapshotKind::Full,
+            state.parse::<SnapshotState>()?,
+            OrgId::from_uuid(SEED_ORG_ID),
+            ExactStorageUri::parse(&format!(
+                "s3://bucket/snapshot-{snapshot_id}?region=us-east-1"
+            ))?,
+        )
+        .with_source_node_id(source_node_id)
+        .with_artifact(SnapshotArtifact::new(
+            Some(LocalArtifactId::new()),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+            None,
+        )?);
+        let (record, _) = snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+        let location_id = record
+            .storage_location()
+            .ok_or("the snapshot has no storage location")?
+            .id();
         sqlx::query(sql!(
-            "INSERT INTO snapshots
-                (id, sandbox_id, org_id, type, state, timestamp, source_node_id,
-                 local_artifact_id, artifact_kind, artifact_origin)
-             VALUES ($1, $2, $3::uuid, 'full', $4, NOW() - $5::INTERVAL, $6,
-                     $7, 'full', 'suspend')"
+            "UPDATE snapshots SET timestamp = NOW() - $2::INTERVAL WHERE id = $1"
         ))
         .bind(snapshot_id)
-        .bind(sandbox_id)
-        .bind(SEED_ORG_ID)
-        .bind(state)
         .bind(age)
-        .bind(source_node_id)
-        .bind(uuid::Uuid::now_v7())
         .execute(pool)
         .await?;
-        if state == "ready" {
-            // With a new id this is the store's one standalone location insert;
-            // like snapshot insert, it records the snapshot's org.
-            attach_fork_copy_location(
-                pool,
-                Uuid::now_v7(),
-                snapshot_id,
-                "s3://bucket/snapshot",
-                OrgId::from_uuid(SEED_ORG_ID),
-            )
-            .await?;
-        }
-        Ok(snapshot_id)
+        Ok((snapshot_id, location_id))
     }
 
     async fn listed(store: &LostStartedDbStore) -> TestResult<Vec<LostCandidate>> {
@@ -827,15 +957,11 @@ mod postgres_backed {
         insert_snapshot(&db.pool, seeded.sandbox_id, "ready", "1 minute", None).await?;
         assert!(listed(&store).await?.is_empty());
 
-        // With no recorded activity, any ready snapshot covers it.
-        let never_active = seed_stuck(&db.pool, false).await?;
+        // With no recorded activity, any ready snapshot covers it, however
+        // old.
+        let never_active = seed_stuck_with(&db.pool, false, false).await?;
         assert_eq!(listed(&store).await?.len(), 1);
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET last_command_at = NULL, last_access_at = NULL WHERE id = $1"
-        ))
-        .bind(never_active.sandbox_id)
-        .execute(&db.pool)
-        .await?;
+        insert_snapshot(&db.pool, never_active.sandbox_id, "ready", "2 hours", None).await?;
         assert!(listed(&store).await?.is_empty());
         Ok(())
     }
@@ -904,13 +1030,7 @@ mod postgres_backed {
         let candidate = listed(&store).await?.remove(0);
 
         // A wake re-armed the execution after the scan.
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET state = 'recovering'
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(seeded.sandbox_id)
-        .execute(&db.pool)
-        .await?;
+        rearm(&db.pool, seeded.sandbox_id, 7).await?;
 
         assert!(!store.mark_lost(&candidate).await?);
         assert_eq!(
@@ -996,38 +1116,65 @@ mod postgres_backed {
 
         // A covering ready snapshot whose only location is orphaned can't be
         // restored, so it doesn't keep the sandbox.
-        let orphaned =
-            insert_snapshot(&db.pool, seeded.sandbox_id, "ready", "1 minute", None).await?;
-        sqlx::query(sql!(
-            "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1"
-        ))
-        .bind(orphaned)
-        .execute(&db.pool)
-        .await?;
+        let (orphaned, location) =
+            insert_located_snapshot(&db.pool, seeded.sandbox_id, "ready", "1 minute", None).await?;
+        if !orphan_fork_copy_location(&db.pool, orphaned, location).await? {
+            return Err("the location was not orphaned".into());
+        }
 
         // An execution that tracks a pod refuses the flip and leaves the
         // scan: the pod may be live on another node.
-        for pod_column in [
-            "pod_uid = 'replacement-pod-uid'",
-            "pod_ip = '10.9.8.9'",
-            "k8s_node_name = 'another-node'",
-        ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE sandbox_k8s_executions SET {pod_column} WHERE sandbox_id = $1 AND active"
-            )))
-            .bind(seeded.sandbox_id)
-            .execute(&db.pool)
-            .await?;
+        for pod_column in ["pod_uid", "pod_ip", "k8s_node_name"] {
+            let (pod_uid, pod_ip, node) = match pod_column {
+                "pod_uid" => {
+                    let backfilled = backfill_missing_pod_uid(
+                        &mut *db.pool.acquire().await?,
+                        seeded.sandbox_id,
+                        Some(7),
+                        None,
+                        "replacement-pod-uid",
+                        None,
+                    )
+                    .await?;
+                    if !backfilled {
+                        return Err("the pod UID matched no execution".into());
+                    }
+                    (Some("replacement-pod-uid"), None, None)
+                }
+                "pod_ip" => {
+                    // A recovery recorded the IP before it failed.
+                    rearm(&db.pool, seeded.sandbox_id, 7).await?;
+                    if !record_pod_metadata(&db.pool, seeded.sandbox_id, 7, None, Some("10.9.8.9"))
+                        .await?
+                    {
+                        return Err("the pod IP matched no execution".into());
+                    }
+                    fail_recovery(&db.pool, seeded.sandbox_id, 7).await?;
+                    (None, Some("10.9.8.9"), None)
+                }
+                _ => {
+                    if !record_node_name(&db.pool, seeded.sandbox_id, "another-node").await? {
+                        return Err("the node name matched no execution".into());
+                    }
+                    (None, None, Some("another-node"))
+                }
+            };
             assert!(!store.mark_lost(&candidate).await?, "{pod_column}");
             assert!(listed(&store).await?.is_empty(), "{pod_column}");
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions
-                    SET pod_uid = NULL, pod_ip = NULL, k8s_node_name = NULL
-                  WHERE sandbox_id = $1 AND active"
-            ))
-            .bind(seeded.sandbox_id)
-            .execute(&db.pool)
+            // The pod is found absent and forgotten.
+            let cleared = clear_absent_recovery_pod(
+                &mut *db.pool.acquire().await?,
+                seeded.sandbox_id,
+                ExecutionGeneration::new(7)?,
+                "recovery_failed",
+                pod_uid,
+                pod_ip,
+                node,
+            )
             .await?;
+            if !cleared {
+                return Err("the absent pod matched no execution".into());
+            }
         }
 
         // A wake that replaced the execution with a new generation refuses.
@@ -1047,7 +1194,7 @@ mod postgres_backed {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn p11_flip_rechecks_placement_drain_lifecycle_and_substrate() -> TestResult {
+    async fn p11_flip_rechecks_placement_drain_and_lifecycle() -> TestResult {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
@@ -1056,42 +1203,41 @@ mod postgres_backed {
         let candidate = listed(&store).await?.remove(0);
 
         // Each change lands after the scan and must refuse the flip; undoing
-        // it makes the candidate flippable again.
-        for (change, undo) in [
-            (
-                "UPDATE sandboxes SET active_node_id = gen_random_uuid() WHERE id = $1",
-                "UPDATE sandboxes SET active_node_id = target_node_id WHERE id = $1",
-            ),
-            (
-                "UPDATE nodes SET drain_phase = 'draining'
-                  WHERE id = (SELECT target_node_id FROM sandboxes WHERE id = $1)",
-                "UPDATE nodes SET drain_phase = NULL
-                  WHERE id = (SELECT target_node_id FROM sandboxes WHERE id = $1)",
-            ),
-            (
-                "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1",
-                "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1",
-            ),
-            (
-                "UPDATE sandboxes SET managed_by = 'space' WHERE id = $1",
-                "UPDATE sandboxes SET managed_by = 'k8s' WHERE id = $1",
-            ),
-            (
-                "UPDATE nodes SET managed_by = 'space'
-                  WHERE id = (SELECT target_node_id FROM sandboxes WHERE id = $1)",
-                "UPDATE nodes SET managed_by = 'k8s'
-                  WHERE id = (SELECT target_node_id FROM sandboxes WHERE id = $1)",
-            ),
-        ] {
-            sqlx::query(sqlx::AssertSqlSafe(change))
-                .bind(seeded.sandbox_id)
-                .execute(&db.pool)
-                .await?;
+        // it makes the candidate flippable again. Neither the sandbox's
+        // substrate nor its node's ever changes.
+        let draining = |phase| DrainColumnsUpdate {
+            phase,
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        };
+        for change in ["moved to another node", "node draining", "suspending"] {
+            match change {
+                "moved to another node" => {
+                    place_on(&db.pool, seeded.sandbox_id, NodeId::new()).await?;
+                }
+                "node draining" => {
+                    if !update_drain_columns(&db.pool, seeded.node_id, draining(Some("draining")))
+                        .await?
+                    {
+                        return Err("the drain columns matched no node".into());
+                    }
+                }
+                _ => relabel(&db.pool, seeded.sandbox_id, SandboxLifecycle::Suspending).await?,
+            }
             assert!(!store.mark_lost(&candidate).await?, "{change}");
-            sqlx::query(sqlx::AssertSqlSafe(undo))
-                .bind(seeded.sandbox_id)
-                .execute(&db.pool)
-                .await?;
+            match change {
+                "moved to another node" => {
+                    place_on(&db.pool, seeded.sandbox_id, seeded.node_id).await?;
+                }
+                "node draining" => {
+                    if !update_drain_columns(&db.pool, seeded.node_id, draining(None)).await? {
+                        return Err("the drain columns matched no node".into());
+                    }
+                }
+                _ => relabel(&db.pool, seeded.sandbox_id, SandboxLifecycle::Started).await?,
+            }
         }
 
         assert!(store.mark_lost(&candidate).await?);
@@ -1107,29 +1253,36 @@ mod postgres_backed {
         let store = LostStartedDbStore::new(db.pool.clone());
         assert_eq!(listed(&store).await?.len(), 1);
 
-        for (column_update, restore) in [
-            (
-                "UPDATE sandbox_k8s_executions SET state = 'running' WHERE sandbox_id = $1",
-                "UPDATE sandbox_k8s_executions SET state = 'recovery_failed' WHERE sandbox_id = $1",
-            ),
-            (
-                "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1",
-                "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1",
-            ),
-            (
-                "UPDATE sandboxes SET managed_by = 'space' WHERE id = $1",
-                "UPDATE sandboxes SET managed_by = 'k8s' WHERE id = $1",
-            ),
-        ] {
-            sqlx::query(sqlx::AssertSqlSafe(column_update))
-                .bind(seeded.sandbox_id)
-                .execute(&db.pool)
-                .await?;
+        // A row's substrate never changes, so only the execution's state and
+        // the row's lifecycle move here.
+        for column_update in ["execution running", "suspended"] {
+            match column_update {
+                "execution running" => {
+                    // A recovery that got its execution running.
+                    rearm(&db.pool, seeded.sandbox_id, 7).await?;
+                    if started_recovery::complete(
+                        &db.pool,
+                        seeded.sandbox_id,
+                        7,
+                        "running",
+                        "recovering",
+                    )
+                    .await?
+                        != 1
+                    {
+                        return Err("the recovery completion matched no execution".into());
+                    }
+                }
+                _ => relabel(&db.pool, seeded.sandbox_id, SandboxLifecycle::Suspended).await?,
+            }
             assert!(listed(&store).await?.is_empty(), "{column_update}");
-            sqlx::query(sqlx::AssertSqlSafe(restore))
-                .bind(seeded.sandbox_id)
-                .execute(&db.pool)
-                .await?;
+            match column_update {
+                "execution running" => {
+                    rearm(&db.pool, seeded.sandbox_id, 7).await?;
+                    fail_recovery(&db.pool, seeded.sandbox_id, 7).await?;
+                }
+                _ => relabel(&db.pool, seeded.sandbox_id, SandboxLifecycle::Started).await?,
+            }
         }
         assert_eq!(listed(&store).await?.len(), 1);
         Ok(())
