@@ -851,27 +851,84 @@ async fn a_node_that_does_not_answer_records_why() {
 }
 
 /// An `Aborted` drain call, another `DrainNode` call in progress on the
-/// node, skips the node this tick: nothing is recorded and no error is
-/// written.
+/// node, moves nothing, stores no report and leaves the gauges as they
+/// were. With its cordon converged the node keeps the status it was listed
+/// with; a cordon that failed in the same tick still shows, whatever the
+/// row held: nothing confirmed the node cordoned.
 #[tokio::test(flavor = "current_thread")]
-async fn an_aborted_drain_call_skips_the_tick() {
-    let draining = node(Some("draining"), Some(5));
-    let sink = FakeSink {
-        nodes: vec![draining.clone()],
-        refusal: Some(tonic::Status::aborted(
-            pplx_space_rpc_contracts::drain_node_signals::DRAIN_CALL_IN_PROGRESS_MARKER,
-        )),
-        ..FakeSink::default()
-    };
-    let report = run_tick(&sink, &FakeAuthority::ok()).await;
-    assert_eq!(report, V2TickReport::default());
-    assert_eq!(
-        sink.calls(),
-        [
+async fn an_aborted_drain_call_keeps_the_status_unless_its_cordon_failed() {
+    let config = V2LoopConfig::default();
+    let backoff = DispatchBackoff::new(config.dispatch_backoff_base);
+    for (case, cordon_error) in [
+        (
+            "the cordon failed",
+            Some(CordonFailure::Other("node unreachable".to_owned())),
+        ),
+        ("the cordon converged", None),
+    ] {
+        let fails = cordon_error.is_some();
+        // Listed with a status, so a clear is told from a kept one.
+        let draining = V2Node {
+            last_error: Some("an earlier status".to_owned()),
+            ..node(Some("draining"), Some(5))
+        };
+        let sink = || FakeSink {
+            nodes: vec![draining.clone()],
+            refusal: Some(tonic::Status::aborted(
+                pplx_space_rpc_contracts::drain_node_signals::DRAIN_CALL_IN_PROGRESS_MARKER,
+            )),
+            cordon_error: cordon_error.clone(),
+            ..FakeSink::default()
+        };
+        let called = [
             format!("cordon {}", draining.id),
             format!("drain_node {} 5 cancel=false", draining.id),
-        ]
-    );
+        ];
+
+        let stepped = sink();
+        let outcome = step(
+            &stepped,
+            &FakeAuthority::ok(),
+            &draining,
+            None,
+            &backoff,
+            &config,
+            &PerNodeWarnPacer::new(Duration::from_secs(60)),
+        )
+        .await;
+        assert_eq!(outcome.step, None, "{case}");
+        assert_eq!(outcome.gauges, Gauges::Kept, "{case}");
+        if fails {
+            assert!(
+                matches!(&outcome.status, Status::Says(status) if status.contains("node unreachable")),
+                "{case}: {outcome:?}"
+            );
+        } else {
+            assert_eq!(outcome.status, Status::Kept, "{case}");
+        }
+        assert_eq!(stepped.calls(), called, "{case}");
+
+        let ticked = sink();
+        let report = run_tick(&ticked, &FakeAuthority::ok()).await;
+        assert_eq!(report, V2TickReport::default(), "{case}");
+        assert!(ticked.reports.lock().unwrap().is_empty(), "{case}");
+        let calls = ticked.calls();
+        assert_eq!(calls[..called.len().min(calls.len())], called, "{case}");
+        let writes = status_writes(&ticked, &draining);
+        if fails {
+            assert!(
+                matches!(writes.as_slice(), [Some(status)] if status.contains("node unreachable")),
+                "{case}: {calls:?}"
+            );
+        } else {
+            assert!(writes.is_empty(), "{case}: {calls:?}");
+        }
+        assert_eq!(
+            calls.len(),
+            called.len() + writes.len(),
+            "{case}: {calls:?}"
+        );
+    }
 }
 
 /// A cordon that fails keeps its error past the report, which clears the
