@@ -6,6 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use pplx_space_accounts::NodeId;
 use pplx_space_credmgr::{
     auth::{ClientService, K8sIdentity},
     in_memory::InMemoryKeyWrapper,
@@ -16,9 +17,20 @@ use pplx_space_credmgr::{
 };
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db};
 use pplx_space_internal_api_server::ClusterApiService;
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_api_client::proto::cluster_api_server::ClusterApiServer;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_rpc_auth::{NodeApiAuthenticatedCaller, build::BuildAuthenticatedCaller};
-use pplx_space_sql_locator::sql;
+use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
+use pplx_space_template_release_store::lookup::{named_release, releases_unowned_or_owned_by};
+use pplx_space_template_release_store::registration::{
+    fill_execution_metadata, insert_release, insert_storage_location,
+};
+use pplx_space_template_release_store::{release_subject, storage_locations};
+use pplx_space_template_store::build_base_grants;
+use pplx_space_template_store::release_tags::current_release_locked;
+use pplx_space_template_store::templates::{NewTemplate, insert_if_absent};
 use pplx_space_test_env::{TestResult, enter_test_process};
 use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
 use tokio_util::sync::CancellationToken;
@@ -68,58 +80,63 @@ async fn private_republication() -> TestResult {
     let owner = OrgId::from_uuid(SEED_ORG_ID);
     let template = TemplateName::parse("private-output")?;
     let hash = sample_hash();
-    let node_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'builder', 'k8s', 'ready')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    let node_id = NodeId::from_uuid(Uuid::now_v7());
+    register_node(
+        &db.pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Builder,
+            managed_by: SubstrateKind::Kubernetes,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
+    let mut output_release = None;
     for name in [template.as_str(), "private-base", "unrelated-private"] {
-        sqlx::query(sql!(
-            "INSERT INTO templates (name, org_id, visibility, id)
-             VALUES ($1, $2, 'org_specific', $3)"
-        ))
-        .bind(name)
-        .bind(owner)
-        .bind(Uuid::now_v7())
-        .execute(&db.pool)
-        .await?;
-        let release_id = Uuid::now_v7();
-        sqlx::query(sql!(
-            "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-             VALUES ($1, $2, 'fc', $3, $4)"
-        ))
-        .bind(release_id)
-        .bind(name)
-        .bind(hash.to_string())
-        .bind(owner)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO template_release_storage_locations
-                 (template_release_id, storage_connection_string, org_id)
-             VALUES ($1, $2, $3)"
-        ))
-        .bind(release_id)
-        .bind(format!(
-            "s3://original-bucket/templates/{name}/{hash}?region=us-east-1"
-        ))
-        .bind(owner)
-        .execute(&db.pool)
-        .await?;
+        insert_if_absent(
+            &db.pool,
+            NewTemplate {
+                id: TemplateId::new(),
+                name,
+                description: None,
+                org_id: Some(owner),
+                visibility: TemplateVisibility::OrgSpecific,
+                network_policy: &NetworkPolicyV1::deny_all(),
+                desired_state: TemplateDesiredState::Present,
+            },
+        )
+        .await?
+        .expect("the template is new");
+        let mut conn = db.pool.acquire().await?;
+        let release = insert_release(&mut *conn, name, "fc", &hash.to_string(), Some(owner), None)
+            .await?
+            .expect("the release is new");
+        drop(conn);
+        if name == template.as_str() {
+            output_release = Some(release.id);
+        }
+        insert_storage_location(
+            &db.pool,
+            release.id,
+            Some(owner),
+            &format!("s3://original-bucket/templates/{name}/{hash}?region=us-east-1"),
+        )
+        .await?
+        .expect("the release exists");
     }
-    sqlx::query(sql!(
-        "INSERT INTO template_build_base_grants
-             (id, template_id, base_template_name, org_id, builder_node_id)
-         VALUES ($1, 'private-output', 'private-base', $2, $3)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(owner)
-    .bind(node_id)
-    .execute(&db.pool)
+    let base_grant = Uuid::now_v7();
+    build_base_grants::insert(
+        &db.pool,
+        base_grant,
+        &template,
+        &TemplateName::parse("private-base")?,
+        owner,
+    )
     .await?;
+    build_base_grants::pin_to_builder(&db.pool, base_grant, node_id).await?;
+    let output_release = output_release.expect("the output template has a release");
 
     let shutdown = CancellationToken::new();
     let _shutdown_on_drop = shutdown.clone().drop_guard();
@@ -223,7 +240,9 @@ async fn private_republication() -> TestResult {
     write_metadata(artifacts.path(), Arch::Aarch64);
 
     // Both populated metadata and legacy NULL must survive a republish whose
-    // local manifest differs from the already published artifacts.
+    // local manifest differs from the already published artifacts. The
+    // release is registered without metadata, and the legacy republish below
+    // leaves it so, so the populated case fills it.
     for (tag, stored_execution) in [
         ("republished-legacy", None),
         (
@@ -231,14 +250,13 @@ async fn private_republication() -> TestResult {
             Some(serde_json::to_value(execution_for(Arch::X86_64))?),
         ),
     ] {
-        sqlx::query(sql!(
-            "UPDATE template_releases SET execution_metadata = $1
-             WHERE template_name = 'private-output'"
-        ))
-        .bind(stored_execution)
-        .execute(&db.pool)
-        .await?;
-        let before = stored_release(&db.pool).await?;
+        if let Some(execution) = &stored_execution {
+            let mut conn = db.pool.acquire().await?;
+            if !fill_execution_metadata(&mut *conn, output_release, execution).await? {
+                return Err("the output release already records execution metadata".into());
+            }
+        }
+        let before = stored_release(&db.pool, owner).await?;
         publish_build_from_dir(
             &mut client,
             artifacts.path(),
@@ -251,7 +269,7 @@ async fn private_republication() -> TestResult {
             },
         )
         .await?;
-        assert_eq!(stored_release(&db.pool).await?, before);
+        assert_eq!(stored_release(&db.pool, owner).await?, before);
         let tagged = client
             .find_template_release_by_hash(lookup(template.as_str()))
             .await;
@@ -260,16 +278,27 @@ async fn private_republication() -> TestResult {
             Code::NotFound,
             "publishing must not grant read access"
         );
-        let tag_count: i64 = sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM template_release_tags t
-             JOIN template_releases r ON r.id = t.template_release_id
-             WHERE t.template_name = 'private-output' AND t.tag = $1 AND r.hash = $2"
-        ))
-        .bind(tag)
-        .bind(hash.to_string())
-        .fetch_one(&db.pool)
-        .await?;
-        assert_eq!(tag_count, 1, "the new tag must name the existing release");
+        // `(template_name, tag)` is unique, so the tag naming a release of
+        // the hash is the count of one.
+        let mut tx = db.pool.begin().await?;
+        let tagged_release = current_release_locked(&mut *tx, "private-output", tag).await?;
+        tx.rollback().await?;
+        let named = match tagged_release {
+            Some(release_id) => {
+                named_release(
+                    &db.pool,
+                    release_id,
+                    "private-output",
+                    Some(&hash.to_string()),
+                )
+                .await?
+            }
+            None => None,
+        };
+        assert!(
+            named.is_some(),
+            "the new tag must name the existing release"
+        );
     }
     assert_eq!(
         exchanges.load(Ordering::SeqCst),
@@ -285,7 +314,7 @@ async fn private_republication() -> TestResult {
         Code::NotFound
     );
 
-    let before = stored_release(&db.pool).await?;
+    let before = stored_release(&db.pool, owner).await?;
     deny.store(true, Ordering::SeqCst);
     let error = publish_build_from_dir(
         &mut client,
@@ -303,11 +332,11 @@ async fn private_republication() -> TestResult {
     assert!(
         matches!(error, PublishError::CredentialExchange(CredentialExchangeError::Exchange(status)) if status.code() == Code::PermissionDenied)
     );
-    assert_eq!(stored_release(&db.pool).await?, before);
-    let denied_tags: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM template_release_tags WHERE template_name = 'private-output' AND tag = 'denied'"
-    )).fetch_one(&db.pool).await?;
-    assert_eq!(denied_tags, 0);
+    assert_eq!(stored_release(&db.pool, owner).await?, before);
+    let mut tx = db.pool.begin().await?;
+    let denied_tag = current_release_locked(&mut *tx, "private-output", "denied").await?;
+    tx.rollback().await?;
+    assert_eq!(denied_tag, None);
 
     drop(client);
     shutdown.cancel();
@@ -317,15 +346,28 @@ async fn private_republication() -> TestResult {
     Ok(())
 }
 
+/// The one release of `private-output`, a present template `owner` owns:
+/// its id, execution metadata and storage locations, by location.
 async fn stored_release(
     pool: &sqlx::PgPool,
+    owner: OrgId,
 ) -> TestResult<(Uuid, Option<serde_json::Value>, Vec<String>)> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT r.id, r.execution_metadata,
-                ARRAY(SELECT l.storage_connection_string FROM template_release_storage_locations l
-                      WHERE l.template_release_id = r.id ORDER BY l.storage_connection_string)
-         FROM template_releases r WHERE r.template_name = 'private-output'"
-    ))
-    .fetch_one(pool)
-    .await?)
+    let releases: Vec<_> = releases_unowned_or_owned_by(pool, &[owner])
+        .await?
+        .into_iter()
+        .filter(|release| release.template_name == "private-output")
+        .collect();
+    let [release] = releases.as_slice() else {
+        return Err(format!(
+            "expected one private-output release, found {}",
+            releases.len()
+        )
+        .into());
+    };
+    let subject = release_subject(pool, release.id)
+        .await?
+        .expect("the listed release exists");
+    let mut locations = storage_locations(pool, release.id).await?;
+    locations.sort();
+    Ok((release.id, subject.execution_metadata, locations))
 }

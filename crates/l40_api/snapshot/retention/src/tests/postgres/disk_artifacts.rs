@@ -274,10 +274,7 @@ async fn a_claimed_disk_row_pages_through_recovery() -> TestResult {
     let sandbox = insert_sandbox(pool).await?;
     // Only a `stop` disk row can be claimed, so park one.
     let parked = insert_unpinned_stop_disk(pool, sandbox, 300).await?;
-    sqlx::query("UPDATE snapshots SET state = 'deleting' WHERE id = $1")
-        .bind(parked)
-        .execute(pool)
-        .await?;
+    claim_snapshot(pool, parked).await?;
     insert_unpinned_stop_disk(pool, sandbox, 100).await?;
 
     let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));

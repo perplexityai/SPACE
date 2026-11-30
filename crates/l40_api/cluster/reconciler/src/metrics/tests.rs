@@ -2,7 +2,12 @@ use pplx_space_accounts::NodeId;
 
 use std::collections::BTreeMap;
 
+use pplx_space_cluster_trigger_queue::{QueuedRefConflict, queue_node_reconcile_refs};
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_registration_store::direct::registry::{
+    RegistryNodeUpdate, update_registered_node,
+};
 use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{
     FACET_NETWORK_POLICY, FACET_NODE_STATUS, FACET_SANDBOX_DESIRED_STATE, FACET_TEMPLATE_INVENTORY,
@@ -25,6 +30,17 @@ async fn insert_queue_row(
     element: &str,
     state: &str,
 ) -> TestResult {
+    // A ready ref is what a writer queues; the other states are forced.
+    if state == "ready" {
+        queue_node_reconcile_refs(
+            pool,
+            &[node_id],
+            &[(facet.to_owned(), element.to_owned())],
+            QueuedRefConflict::KeepProgress,
+        )
+        .await?;
+        return Ok(());
+    }
     sqlx::query(sql!(
         "INSERT INTO node_reconcile_queue (
              node_id, facet, element, claim_token, claimed_at,
@@ -133,10 +149,19 @@ async fn node_queue_lag_only_includes_ready_nodes() -> TestResult {
     let inactive_node_id = NodeId::new();
     insert_node(&db.pool, ready_node_id).await?;
     insert_node(&db.pool, inactive_node_id).await?;
-    sqlx::query(sql!("UPDATE nodes SET state = 'offline' WHERE id = $1"))
-        .bind(inactive_node_id)
-        .execute(&db.pool)
-        .await?;
+    update_registered_node(
+        &db.pool,
+        inactive_node_id,
+        SubstrateKind::Kubernetes,
+        &RegistryNodeUpdate {
+            address: None,
+            role: None,
+            state: Some("offline"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?
+    .expect("the worker node exists");
     insert_queue_row(
         &db.pool,
         ready_node_id,
