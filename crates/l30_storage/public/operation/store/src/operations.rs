@@ -1610,6 +1610,43 @@ pub async fn due_for_gc(executor: impl Executor<'_>, limit: i64) -> Result<Vec<U
     .await?)
 }
 
+/// One `(api_product, kind, state)` group of the operations [`backlog`]
+/// counts.
+#[derive(Debug, FromRow)]
+pub struct BacklogRow {
+    pub api_product: String,
+    pub kind: String,
+    pub state: String,
+    pub operations: i64,
+    /// Seconds since the group's earliest `requested_at`, by the database
+    /// clock.
+    pub oldest_age_secs: f64,
+}
+
+/// The statement [`backlog`] runs. It reads the active rows through an index
+/// on `state`, not the finished ones the table retains.
+pub(crate) const BACKLOG: &str = sql!(
+    "SELECT api_product,
+            kind,
+            state,
+            COUNT(*)::BIGINT AS operations,
+            EXTRACT(EPOCH FROM NOW() - MIN(requested_at))::DOUBLE PRECISION
+                AS oldest_age_secs
+     FROM public_operations
+     WHERE state IN ($1, $2)
+     GROUP BY api_product, kind, state"
+);
+
+/// The queued and running operations, counted by product, kind and state.
+/// A group with no operations has no row.
+pub async fn backlog(executor: impl Executor<'_>) -> Result<Vec<BacklogRow>, DbError> {
+    Ok(sqlx::query_as::<_, BacklogRow>(BACKLOG)
+        .bind(OperationState::Queued.as_str())
+        .bind(OperationState::Running.as_str())
+        .fetch_all(executor.into_sqlx())
+        .await?)
+}
+
 /// Take the transaction-level advisory lock on `key`, hashed, waiting for
 /// it. Callers key it per sandbox: one key for inserts into its queue, and
 /// one for creating or joining each kind's active operation on it. The

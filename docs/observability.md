@@ -1559,6 +1559,32 @@ The census is independent of the loops that act on such rows. It runs on
 both substrates whether or not the transient-lifecycle sweeper or node-drain
 is enabled, and it counts `deleting`, which the sweeper never ages out.
 
+## Public operations backlog
+
+The cluster controller's elected leader counts the `public_operations` rows
+that are queued or running every 15 seconds and emits:
+
+| Metric | Tags | Value |
+| --- | --- | --- |
+| `operations.backlog.queued` | `api_product`, `kind` | Operations waiting for a claim, a retry included |
+| `operations.backlog.running` | `api_product`, `kind` | Operations claimed by the dispatcher or an API process |
+| `operations.backlog.oldest_queued_age_seconds` | `api_product`, `kind` | How long ago the oldest queued one was requested; 0 when none is queued |
+| `operations.backlog.total.queued`, `operations.backlog.total.running`, `operations.backlog.total.oldest_queued_age_seconds` | none | The same over every product and kind |
+
+The age is `NOW() - requested_at` on the database clock, so an operation
+requeued for a retry keeps the age of its first request. Every known
+`(api_product, kind)` pair is emitted on every tick, zeros included. A kind
+or product this release does not know, such as one a newer release recorded
+during a rollout, counts in the totals only. No org, sandbox or operation is
+a tag. A failed read logs `public-operation backlog census read failed` at
+`warn` and emits nothing for that tick.
+
+The census runs whether or not the dispatcher is enabled, so a backlog that
+only grows with the dispatcher off still shows. Only the lease holder runs
+it; as with the transient-lifecycle census above, combine replicas with
+`max`, not `sum`. Use the `total` gauges rather than summing the tagged ones
+for the same reason.
+
 ## Environment placement shadow
 
 While `SPACE_ENVIRONMENT_PLACEMENT_GATE` is `shadow`, each substrate reports

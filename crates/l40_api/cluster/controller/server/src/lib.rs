@@ -38,6 +38,7 @@ mod orphaned_nodes;
 mod orphaned_restore_pod_gc;
 mod orphaned_sandboxes;
 mod pod;
+mod public_operation_backlog;
 mod public_operation_dispatcher;
 mod public_operation_retention;
 mod reconcile_queue_gc;

@@ -49,6 +49,8 @@ pub enum ApiProduct {
 }
 
 impl ApiProduct {
+    pub const ALL: [Self; 2] = [Self::Native, Self::Admin];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Native => "native",
@@ -891,6 +893,50 @@ impl PublicOperationStore {
     ) -> Result<PublicOperationGcReport, PublicOperationStoreError> {
         gc_expired(&self.pool, input).await
     }
+
+    /// The operations queued or running, by product, kind and state.
+    pub async fn backlog(
+        &self,
+    ) -> Result<Vec<PublicOperationBacklogGroup>, PublicOperationStoreError> {
+        let rows = operation_store::operations::backlog(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| PublicOperationBacklogGroup {
+                api_product: row.api_product.parse().ok(),
+                kind: row.kind.parse().ok(),
+                state: if row.state == OperationState::Queued.as_str() {
+                    BacklogState::Queued
+                } else {
+                    BacklogState::Running
+                },
+                operations: u64::try_from(row.operations).unwrap_or(0),
+                oldest_age: Duration::from_secs_f64(row.oldest_age_secs.max(0.0)),
+            })
+            .collect())
+    }
+}
+
+/// Whether a [`PublicOperationBacklogGroup`] is waiting for a claim or
+/// claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacklogState {
+    Queued,
+    Running,
+}
+
+/// The operations of one product, kind and state that are queued or
+/// running.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicOperationBacklogGroup {
+    /// `None` for a product this build does not know, such as one a newer
+    /// release recorded.
+    pub api_product: Option<ApiProduct>,
+    /// `None` for a kind this build does not know.
+    pub kind: Option<OperationKind>,
+    pub state: BacklogState,
+    pub operations: u64,
+    /// How long ago the group's earliest operation was requested.
+    pub oldest_age: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq)]
