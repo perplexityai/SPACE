@@ -179,6 +179,7 @@ pub(crate) static NODE_BOUND_ROLLING_FIRST: LazyLock<String> = LazyLock::new(|| 
          pending AS (
              SELECT u.subject_id, u.node_id FROM pages p
              CROSS JOIN LATERAL unnest(p.ready_ids, p.ready_nodes) WITH ORDINALITY AS u(subject_id, node_id, ord)
+             ORDER BY p.page_no, u.ord
              LIMIT $3
          )
          SELECT node_id, items, NULL::uuid AS subject_id FROM in_flight
@@ -601,6 +602,7 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
          ready_untouched AS (
              SELECT u.subject_id, u.node_id, 1::int4 AS priority FROM untouched_pages p
              CROSS JOIN LATERAL unnest(p.ready_ids, p.ready_nodes) WITH ORDINALITY AS u(subject_id, node_id, ord)
+             ORDER BY p.page_no, u.ord
              LIMIT $3
          )
          SELECT 0::int2 AS row_kind, node_id, items, NULL::uuid AS subject_id, NULL::int4 AS priority FROM in_flight
