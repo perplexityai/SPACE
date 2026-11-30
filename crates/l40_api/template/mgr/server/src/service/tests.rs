@@ -55,13 +55,22 @@ fn build_row(name: &str, content_hash: &str) -> crate::db::BuildRow {
 }
 
 fn insert_ready_build(conn: &crate::db::Connection, name: &str, content_hash: &str) {
+    insert_ready_build_dated(conn, name, content_hash, "2026-05-13T00:00:00Z");
+}
+
+fn insert_ready_build_dated(
+    conn: &crate::db::Connection,
+    name: &str,
+    content_hash: &str,
+    build_date: &str,
+) {
     crate::db::upsert_build(
         conn,
         &crate::db::BuildUpsert {
             name,
             content_hash,
             cache_partition: crate::db::TemplateCachePartition::Legacy,
-            build_date: "2026-05-13T00:00:00Z",
+            build_date,
             manifest_json: "{}",
             runtime: RUNTIME_FIRECRACKER_ALIAS,
             arch: "x86_64",
@@ -1531,18 +1540,13 @@ fn cached_base_fixture() -> CachedBaseFixture {
     let hash_a = format!("sha256:{}", "a".repeat(64));
     let hash_b = format!("sha256:{}", "b".repeat(64));
     insert_ready_build(&conn, "base", &hash_a);
-    insert_ready_build(&conn, "base", &hash_b);
+    insert_ready_build_dated(&conn, "base", &hash_b, "2026-09-16T00:00:00Z");
     crate::db::try_upsert_template_network_policy(
         &conn,
         "base",
         &NetworkPolicyV1::deny_all(),
         1,
         crate::db::PolicyAuthority::Local,
-    )
-    .unwrap();
-    conn.raw().execute(
-        "UPDATE template_builds SET build_date = '2026-09-16T00:00:00Z' WHERE content_hash = ?1",
-        [&hash_b],
     )
     .unwrap();
     let service = TemplateManagerService::new_with_template_root(conn, root.path()).unwrap();
@@ -1825,16 +1829,7 @@ async fn a_cached_only_hit_refreshes_its_build_s_lru_recency() {
     let (service, _) = sized_ready_build(root.path(), &hash, |rootfs| {
         std::fs::write(rootfs, b"partial").unwrap()
     });
-    service
-        .db
-        .lock()
-        .unwrap()
-        .raw()
-        .execute(
-            "UPDATE template_builds SET last_used_at = '0' WHERE content_hash = ?1",
-            [&hash],
-        )
-        .unwrap();
+    crate::db::set_last_used_at_for_test(&service.db.lock().unwrap(), "base", &hash, 0).unwrap();
 
     get_cached_only(&service, cached_only_lookup(Some(hash.clone())))
         .await
@@ -2366,8 +2361,7 @@ fn rootfs_size_mb_from_metadata_returns_none_for_template_without_disk_size() {
 /// backstop).
 #[test]
 fn resolve_template_advances_last_used_at_on_both_paths() {
-    use crate::db::{BuildUpsert, set_last_used_at_for_test, upsert_build};
-    use rusqlite::params;
+    use crate::db::{BuildUpsert, last_used_at_for_test, set_last_used_at_for_test, upsert_build};
 
     let conn = crate::db::test_conn();
     upsert_build(
@@ -2409,20 +2403,12 @@ fn resolve_template_advances_last_used_at_on_both_paths() {
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         )
     );
-    let after_explicit: u64 = conn
-        .raw()
-        .query_row(
-            "SELECT last_used_at FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params![
-                "seed",
-                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            ],
-            |row| {
-                let s: String = row.get(0)?;
-                Ok(s.parse::<u64>().unwrap_or(0))
-            },
-        )
-        .unwrap();
+    let after_explicit = last_used_at_for_test(
+        &conn,
+        "seed",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     assert!(
         after_explicit > 1_000,
         "explicit-hash resolution must advance last_used_at (got {after_explicit})",
@@ -2437,20 +2423,12 @@ fn resolve_template_advances_last_used_at_on_both_paths() {
     )
     .unwrap();
     let _ = TemplateManagerService::resolve_template_build(&conn, "seed", "", None).unwrap();
-    let after_latest: u64 = conn
-        .raw()
-        .query_row(
-            "SELECT last_used_at FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params![
-                "seed",
-                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            ],
-            |row| {
-                let s: String = row.get(0)?;
-                Ok(s.parse::<u64>().unwrap_or(0))
-            },
-        )
-        .unwrap();
+    let after_latest = last_used_at_for_test(
+        &conn,
+        "seed",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     assert!(
         after_latest > 1_000,
         "latest-build resolution must advance last_used_at (got {after_latest})",
@@ -2467,7 +2445,6 @@ fn resolve_template_advances_last_used_at_on_both_paths() {
 #[test]
 fn resolve_template_filters_out_deleting_state_rows() {
     use crate::db::{BuildUpsert, upsert_build};
-    use rusqlite::params;
 
     let hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let conn = crate::db::test_conn();
@@ -2490,13 +2467,12 @@ fn resolve_template_filters_out_deleting_state_rows() {
     let _ = TemplateManagerService::resolve_template_build(&conn, "seed", hash, None).unwrap();
 
     // Eviction Phase 1 flips state.
-    conn.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting'
-         WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", hash],
-        )
-        .unwrap();
+    crate::db::mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+    );
 
     // Resolution now refuses to hand out a doomed build.
     let err =
