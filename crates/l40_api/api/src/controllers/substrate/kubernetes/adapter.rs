@@ -37,11 +37,15 @@ use pplx_space_snapshot_model::{ArtifactKind, BackupSource};
 use rand::RngExt;
 use sqlx::{Postgres, Transaction};
 
+mod create_execution;
 mod node_eligibility;
 mod pooled;
+mod pooled_claim;
 mod substrate_adapter;
 mod suspend;
 mod teardown;
+#[cfg(test)]
+use create_execution::create_ready_timeout_error;
 pub(super) use node_eligibility::{
     NetworkSlotCapacityPreflight, network_slot_capacity_preflight, network_slot_headroom,
     node_network_slot_available, node_not_placement_blocked, node_schedulable,
@@ -53,8 +57,6 @@ pub(super) use pooled::PooledPodEnvironment;
 use pooled::pooled_metadata_update_error_is_reclaimable;
 pub(super) use pooled::pooled_route_identity_adoption_request;
 use pooled::{pooled_wake_request, wait_for_pooled_split_receipt_capability};
-#[cfg(test)]
-use substrate_adapter::create_ready_timeout_error;
 pub use suspend::{GenerationTeardownEvidence, observe_generation_teardown_with_node_api};
 #[cfg(test)]
 use suspend::{await_suspend_continuation, poll_generation_suspend};
