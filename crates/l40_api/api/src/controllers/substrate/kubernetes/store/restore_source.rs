@@ -2,7 +2,8 @@
 //! artifact storage URI a restore reads.
 
 use super::*;
-use pplx_space_node_registration_store::lookup as node_lookup;
+use pplx_space_node_model::{NodeDrain, NodeDrainPhase};
+use pplx_space_node_registration_store::{drain_reads, lookup as node_lookup};
 use pplx_space_sandbox_store::restore_source;
 
 /// Which suspend snapshot a restore selects when no existing restore pod
@@ -22,6 +23,46 @@ pub(in crate::controllers::substrate::kubernetes) enum RestoreSnapshotChoice {
 }
 
 impl K8sStore {
+    /// The v2 drain, or a drain this build can't decode, of a node registered
+    /// under `k8s_node_name`, which a restore whose only source is that node
+    /// would be pre-bound to. `None` when no node registered under the name
+    /// is in either; a v1 drain is not this read's. It reads every `nodes`
+    /// row behind the name, as the user-API drain gate's executions fallback
+    /// does, since one Kubernetes node can carry several.
+    pub(in crate::controllers::substrate::kubernetes) async fn restore_pin_v2_drain(
+        &self,
+        k8s_node_name: &str,
+    ) -> Result<Option<NodeDrain>, SubstrateError> {
+        let siblings = drain_reads::draining_nodes_for_k8s_node_name(&self.pool, k8s_node_name)
+            .await
+            .db_context("failed to read the drain of a restore's source node")?;
+        Ok(siblings
+            .into_iter()
+            .filter_map(|node| {
+                NodeDrain::from_columns(
+                    node.drain_engine.as_deref(),
+                    node.drain_phase.map(NodeDrainPhase::as_str),
+                    node.drain_mode.as_deref(),
+                )
+            })
+            .find(|drain| matches!(drain, NodeDrain::V2 { .. } | NodeDrain::Unknown)))
+    }
+
+    /// Whether the node `sandbox_id`'s row names is under a v2 drain
+    /// ([`pplx_space_sandbox_store::row_reads::home_node_v2_drain`]). A drain
+    /// engine this build doesn't know does not count.
+    pub(in crate::controllers::substrate::kubernetes) async fn home_node_in_v2_drain(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<bool, SubstrateError> {
+        Ok(matches!(
+            pplx_space_sandbox_store::row_reads::home_node_v2_drain(&self.pool, sandbox_id)
+                .await
+                .db_context("failed to read the drain of the sandbox's node")?,
+            Some((Some(_), true))
+        ))
+    }
+
     pub(in crate::controllers::substrate::kubernetes) async fn restore_source_node_name(
         &self,
         sandbox: &Sandbox,
