@@ -2871,19 +2871,25 @@ mod postgres_backed {
     use pplx_space_node_model::SubstrateKind;
     use pplx_space_sandbox_model::SandboxId;
     use pplx_space_sandbox_model::SandboxLifecycle;
+    use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+    use pplx_space_sandbox_store::debug_reads::{executions, record};
+    use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+    use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
+    use pplx_space_sandbox_store::k8s_executions::transient_sweeper::note_failed_cleanup_attempt;
+    use pplx_space_sandbox_store::k8s_executions::{
+        active_execution, list_failed_active_executions,
+    };
     use pplx_space_sandbox_store::sweeper::{
-        AgedTransientRow, fail_unrestorable_restoring_query, list_aged_transient_query,
-        list_unrestorable_restoring_query,
+        AgedTransientRow, converge_restoring, fail_aged_candidate, fail_unrestorable_restoring,
+        heal_command_ready_pending, list_aged_transient, list_command_ready_pending,
+        list_unrestorable_restoring, reap_command_ready_pending, repair_failed_active_execution,
+        revert_to_suspended, undo_revert_to_suspended,
     };
-    use pplx_space_sandbox_store::test_support::sweeper::{
-        HEAL_COMMAND_READY_PENDING_SQL, LIST_COMMAND_READY_PENDING_SQL,
-        REAP_COMMAND_READY_PENDING_SQL, REPAIR_FAILED_ACTIVE_EXECUTION_SQL,
-        converge_restoring_query, fail_candidate_query, revert_to_suspended_query,
-        undo_revert_to_suspended_query,
-    };
-    use pplx_space_snapshot_model::SnapshotId;
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId};
     use sqlx::PgPool;
+    use std::str::FromStr;
 
+    use super::activation_owner::lifecycle_of;
     use pplx_space_test_env::TestResult;
 
     #[tokio::test(flavor = "current_thread")]
@@ -2924,25 +2930,24 @@ mod postgres_backed {
         );
         for _ in 0..3 {
             for lifecycle in SWEEPABLE_LIFECYCLES {
-                let candidates: Vec<AgedTransientRow> =
-                    sqlx::query_as(sqlx::AssertSqlSafe(list_aged_transient_query(*lifecycle)))
-                        .bind("k8s")
-                        .bind(lifecycle.to_string())
-                        .bind(1_i64)
-                        .bind(1000_i64)
-                        .bind(SubstrateKind::Kubernetes)
-                        .bind(None::<i64>)
-                        .fetch_all(&db.pool)
-                        .await?;
+                let candidates =
+                    list_aged_transient(&db.pool, "k8s", *lifecycle, secs(1), 1000, None).await?;
                 assert!(candidates.iter().all(|row| row.id != id));
             }
         }
-        let row: (bool, Option<Uuid>) = sqlx::query_as(pplx_space_sql_locator::sql!(
-            "SELECT active, activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-        ))
-        .bind(id)
-        .fetch_one(&db.pool)
-        .await?;
+        let active = executions(&db.pool, id)
+            .await?
+            .into_iter()
+            .next()
+            .expect("execution row")
+            .active;
+        // `active_execution` has the attempt and route ids `executions` lacks; its
+        // age limit (0) only feeds a field nothing here reads.
+        let attempt = active_execution(&db.pool, id, 0)
+            .await?
+            .and_then(|execution| execution.activation_attempt_id)
+            .map(|attempt| attempt.as_uuid());
+        let row: (bool, Option<Uuid>) = (active, attempt);
         assert_eq!(row, (true, Some(operation)));
         assert_eq!(lifecycle_of(&db.pool, id).await?, "stopped");
         Ok(())
@@ -3052,23 +3057,13 @@ mod postgres_backed {
     }
 
     /// List candidates with the production query for `lifecycle`, scoped to
-    /// the default test substrate (`managed_by = 'space'`), 60s threshold.
+    /// the default test substrate (`managed_by = 'space'`), aged past `age_secs`.
     async fn list_candidates(
         pool: &PgPool,
         lifecycle: SandboxLifecycle,
         age_secs: i64,
     ) -> TestResult<Vec<AgedTransientRow>> {
-        Ok(
-            sqlx::query_as(sqlx::AssertSqlSafe(list_aged_transient_query(lifecycle)))
-                .bind("space")
-                .bind(lifecycle.to_string())
-                .bind(age_secs)
-                .bind(1000_i64)
-                .bind(SubstrateKind::Kubernetes)
-                .bind(None::<i64>)
-                .fetch_all(pool)
-                .await?,
-        )
+        Ok(list_aged_transient(pool, "space", lifecycle, secs(age_secs), 1000, None).await?)
     }
 
     async fn listed_ids(
@@ -3090,25 +3085,22 @@ mod postgres_backed {
         lifecycle: SandboxLifecycle,
         age_secs: i64,
     ) -> TestResult<bool> {
-        let claimed: Option<String> = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
-            fail_candidate_query(lifecycle, FailGuard::Aged),
-        ))
-        .bind("space")
-        .bind(lifecycle.to_string())
-        .bind(age_secs)
-        .bind(sandbox_id)
-        .fetch_optional(pool)
+        let claimed = fail_aged_candidate(
+            pool,
+            sandbox_id,
+            "space",
+            lifecycle,
+            secs(age_secs),
+            FailGuard::Aged,
+        )
         .await?;
         Ok(claimed.is_some())
     }
 
-    async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-        Ok(
-            sqlx::query_scalar::<_, String>("SELECT lifecycle FROM sandboxes WHERE id = $1")
-                .bind(sandbox_id)
-                .fetch_one(pool)
-                .await?,
-        )
+    /// `n` seconds, as the sweeper verbs take an age.
+    fn secs(n: i64) -> PositiveDuration {
+        PositiveDuration::new(Duration::from_secs(n.try_into().expect("non-negative")))
+            .expect("non-zero")
     }
 
     /// The candidate select lists only rows whose age exceeds the threshold,
@@ -3266,33 +3258,38 @@ mod postgres_backed {
 
         // Run the production select scoped to the k8s substrate; only the
         // k8s-owned row should be a candidate.
-        let listed: Vec<AgedTransientRow> = sqlx::query_as(sqlx::AssertSqlSafe(
-            list_aged_transient_query(SandboxLifecycle::Pausing),
-        ))
-        .bind("k8s")
-        .bind(SandboxLifecycle::Pausing.to_string())
-        .bind(60_i64)
-        .bind(1000_i64)
-        .bind(SubstrateKind::Kubernetes)
-        .bind(None::<i64>)
-        .fetch_all(pool)
-        .await?;
+        let listed =
+            list_aged_transient(pool, "k8s", SandboxLifecycle::Pausing, secs(60), 1000, None)
+                .await?;
         let listed_ids: Vec<SandboxId> = listed.into_iter().map(|row| row.id).collect();
         assert_eq!(listed_ids, vec![k8s_stuck]);
 
         // And the k8s-scoped fail CAS cannot claim the space-owned row.
-        let claimed: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(
-            fail_candidate_query(SandboxLifecycle::Pausing, FailGuard::Aged),
-        ))
-        .bind("k8s")
-        .bind(SandboxLifecycle::Pausing.to_string())
-        .bind(60_i64)
-        .bind(space_stuck)
-        .fetch_optional(pool)
+        let claimed = fail_aged_candidate(
+            pool,
+            space_stuck,
+            "k8s",
+            SandboxLifecycle::Pausing,
+            secs(60),
+            FailGuard::Aged,
+        )
         .await?;
         assert!(claimed.is_none());
         assert_eq!(lifecycle_of(pool, space_stuck).await?, "pausing");
         Ok(())
+    }
+
+    /// The failed-cleanup scan's sandbox ids and execution nodes, at most ten.
+    async fn failed_active_executions(
+        pool: &PgPool,
+    ) -> TestResult<Vec<(SandboxId, Option<String>)>> {
+        Ok(
+            list_failed_active_executions(pool, SubstrateKind::Kubernetes, 10)
+                .await?
+                .into_iter()
+                .map(|row| (row.id, row.k8s_node_name))
+                .collect(),
+        )
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3352,21 +3349,7 @@ mod postgres_backed {
         .await?;
         insert_execution(&db.pool, inactive, false, 600, Some("node-1")).await?;
 
-        let listed: Vec<(SandboxId, Option<String>)> = sqlx::query_as(
-            "SELECT s.id, e.k8s_node_name
-             FROM sandboxes s
-             JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-             WHERE s.managed_by = $1
-               AND s.managed_by = 'k8s'
-               AND s.lifecycle = 'failed'
-               AND e.active
-             ORDER BY e.updated_at ASC, s.id
-             LIMIT $2",
-        )
-        .bind("k8s")
-        .bind(10_i64)
-        .fetch_all(&db.pool)
-        .await?;
+        let listed: Vec<(SandboxId, Option<String>)> = failed_active_executions(&db.pool).await?;
         assert_eq!(
             listed,
             vec![
@@ -3376,37 +3359,9 @@ mod postgres_backed {
             "eligible rows come back oldest-first, each with its execution's node"
         );
 
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions e
-             SET updated_at = NOW()
-             FROM sandboxes s
-             WHERE e.sandbox_id = s.id
-               AND s.id = $1
-               AND s.managed_by = $2
-               AND s.managed_by = 'k8s'
-               AND s.lifecycle = 'failed'
-               AND e.active",
-        )
-        .bind(oldest_eligible)
-        .bind("k8s")
-        .execute(&db.pool)
-        .await?;
+        note_failed_cleanup_attempt(&db.pool, oldest_eligible, SubstrateKind::Kubernetes).await?;
 
-        let relisted: Vec<(SandboxId, Option<String>)> = sqlx::query_as(
-            "SELECT s.id, e.k8s_node_name
-             FROM sandboxes s
-             JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-             WHERE s.managed_by = $1
-               AND s.managed_by = 'k8s'
-               AND s.lifecycle = 'failed'
-               AND e.active
-             ORDER BY e.updated_at ASC, s.id
-             LIMIT $2",
-        )
-        .bind("k8s")
-        .bind(10_i64)
-        .fetch_all(&db.pool)
-        .await?;
+        let relisted: Vec<(SandboxId, Option<String>)> = failed_active_executions(&db.pool).await?;
         let relisted_ids: Vec<SandboxId> = relisted.into_iter().map(|(id, _)| id).collect();
         assert_eq!(relisted_ids, vec![newer_eligible, oldest_eligible]);
         Ok(())
@@ -3457,14 +3412,7 @@ mod postgres_backed {
             Option<NodeId>,
             Option<NodeId>,
             Option<time::OffsetDateTime>,
-        ) = sqlx::query_as(
-            "SELECT placement, active_node_id, target_node_id, placement_changed_at
-             FROM sandboxes
-             WHERE id = $1",
-        )
-        .bind(eligible)
-        .fetch_one(pool)
-        .await?;
+        ) = placement_columns(pool, eligible).await?;
         insert_execution(pool, eligible, true, 300, Some("node-1")).await?;
         insert_sandbox_with_lifecycle_and_managed_by(
             pool,
@@ -3505,11 +3453,9 @@ mod postgres_backed {
 
         async fn repair(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<SandboxId>> {
             Ok(
-                sqlx::query_scalar::<_, SandboxId>(REPAIR_FAILED_ACTIVE_EXECUTION_SQL)
-                    .bind(sandbox_id)
-                    .bind("k8s")
-                    .fetch_optional(pool)
-                    .await?,
+                repair_failed_active_execution(pool, sandbox_id, SubstrateKind::Kubernetes)
+                    .await?
+                    .then_some(sandbox_id),
             )
         }
 
@@ -3526,14 +3472,16 @@ mod postgres_backed {
             Option<NodeId>,
             Option<NodeId>,
             Option<time::OffsetDateTime>,
-        ) = sqlx::query_as(
-            "SELECT lifecycle, placement, active_node_id, target_node_id, placement_changed_at
-             FROM sandboxes
-             WHERE id = $1",
-        )
-        .bind(eligible)
-        .fetch_one(pool)
-        .await?;
+        ) = {
+            let row = record(pool, eligible).await?.expect("sandbox row");
+            (
+                row.lifecycle,
+                row.placement,
+                row.active_node_id,
+                row.target_node_id,
+                row.placement_changed_at,
+            )
+        };
         assert_eq!(lifecycle, "started");
         assert_eq!(placement, expected_placement);
         assert_eq!(repaired_active_node_id, expected_active_node_id);
@@ -3547,14 +3495,32 @@ mod postgres_backed {
         assert_eq!(lifecycle_of(pool, direct).await?, "failed");
         assert_eq!(lifecycle_of(pool, already_started).await?, "started");
         assert_eq!(lifecycle_of(pool, inactive).await?, "failed");
-        let (wrong_lifecycle, wrong_placement_value): (String, String) =
-            sqlx::query_as("SELECT lifecycle, placement FROM sandboxes WHERE id = $1")
-                .bind(wrong_placement)
-                .fetch_one(pool)
-                .await?;
+        let (wrong_lifecycle, wrong_placement_value): (String, String) = {
+            let row = record(pool, wrong_placement).await?.expect("sandbox row");
+            (row.lifecycle, row.placement)
+        };
         assert_eq!(wrong_lifecycle, "failed");
         assert_eq!(wrong_placement_value, "unplaced");
         Ok(())
+    }
+
+    /// The row's placement, active and target node, and placement clock.
+    async fn placement_columns(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+    ) -> TestResult<(
+        String,
+        Option<NodeId>,
+        Option<NodeId>,
+        Option<time::OffsetDateTime>,
+    )> {
+        let row = record(pool, sandbox_id).await?.expect("sandbox row");
+        Ok((
+            row.placement,
+            row.active_node_id,
+            row.target_node_id,
+            row.placement_changed_at,
+        ))
     }
 
     /// Set the active execution's routability columns directly (the wake
@@ -3633,16 +3599,14 @@ mod postgres_backed {
         .execute(pool)
         .await?;
 
-        let k8s_rows: Vec<AgedTransientRow> = sqlx::query_as(sqlx::AssertSqlSafe(
-            list_aged_transient_query(SandboxLifecycle::Restoring),
-        ))
-        .bind("k8s")
-        .bind(SandboxLifecycle::Restoring.to_string())
-        .bind(60_i64)
-        .bind(1000_i64)
-        .bind(SubstrateKind::Kubernetes)
-        .bind(None::<i64>)
-        .fetch_all(pool)
+        let k8s_rows = list_aged_transient(
+            pool,
+            "k8s",
+            SandboxLifecycle::Restoring,
+            secs(60),
+            1000,
+            None,
+        )
         .await?;
         let fact = |id: SandboxId| {
             k8s_rows
@@ -3683,6 +3647,26 @@ mod postgres_backed {
         Ok(())
     }
 
+    /// Run the converge CAS on `sandbox_id` with a 60s age; the id when it
+    /// claimed.
+    async fn converge_cas(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        managed_by: &str,
+        target: &str,
+    ) -> TestResult<Option<SandboxId>> {
+        let target = SandboxLifecycle::from_str(target)?;
+        Ok(converge_restoring(
+            &mut *pool.acquire().await?,
+            sandbox_id,
+            managed_by,
+            target,
+            secs(60),
+        )
+        .await?
+        .then_some(sandbox_id))
+    }
+
     /// R18: the converge CAS itself must re-check routability at flip time —
     /// the act-phase proof (DB fact or kube-verified hydration) is stale the
     /// moment a concurrent wake replaces the active execution (retiring the
@@ -3701,14 +3685,7 @@ mod postgres_backed {
         let pool = &db.pool;
 
         let converge = |sandbox_id: SandboxId, managed_by: &'static str| async move {
-            sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(converge_restoring_query()))
-                .bind(managed_by)
-                .bind(60_i64)
-                .bind(sandbox_id)
-                .bind("started")
-                .bind(SubstrateKind::Kubernetes)
-                .fetch_optional(pool)
-                .await
+            converge_cas(pool, sandbox_id, managed_by, "started").await
         };
 
         let raced = SandboxId::new();
@@ -3730,24 +3707,16 @@ mod postgres_backed {
             // the converge CAS runs: the routable row is retired and a fresh
             // generation is inserted `creating` with no pod_ip (the shape
             // `replace_active_execution_claim_if_generation` produces).
-            sqlx::query(
-                "UPDATE sandbox_k8s_executions
-                 SET active = FALSE, state = 'suspended', pod_ip = NULL
-                 WHERE sandbox_id = $1 AND active",
+            finish_active(pool, sandbox_id, "suspended").await?;
+            insert_creating_claim(
+                pool,
+                sandbox_id,
+                2,
+                &format!("sandbox-{sandbox_id}-g2"),
+                "sandboxes",
             )
-            .bind(sandbox_id)
-            .execute(pool)
-            .await?;
-            sqlx::query(
-                "INSERT INTO sandbox_k8s_executions (
-                     sandbox_id, generation, pod_name, pod_namespace, state, active
-                 )
-                 VALUES ($1, 2, $2, 'sandboxes', 'creating', TRUE)",
-            )
-            .bind(sandbox_id)
-            .bind(format!("sandbox-{sandbox_id}-g2"))
-            .execute(pool)
-            .await?;
+            .await?
+            .expect("generation 2 is free");
         }
 
         assert_eq!(
@@ -4233,12 +4202,12 @@ mod postgres_backed {
         .await?;
         mark_pending(aged_pending_k8s).await?;
 
-        let listed: Vec<(SandboxId, i64)> = sqlx::query_as(LIST_COMMAND_READY_PENDING_SQL)
-            .bind("space")
-            .bind(300_i64)
-            .bind(1000_i64)
-            .fetch_all(pool)
-            .await?;
+        let listed: Vec<(SandboxId, i64)> =
+            list_command_ready_pending(pool, "space", secs(300), 1000)
+                .await?
+                .into_iter()
+                .map(|row| (row.id, row.age_secs))
+                .collect();
         let listed_ids: Vec<SandboxId> = listed.iter().map(|(id, _)| *id).collect();
         assert_eq!(
             listed_ids,
@@ -4253,11 +4222,7 @@ mod postgres_backed {
         );
 
         // Heal clears the marker and keeps the row `started`.
-        sqlx::query(HEAL_COMMAND_READY_PENDING_SQL)
-            .bind(aged_pending)
-            .bind("space")
-            .execute(pool)
-            .await?;
+        heal_command_ready_pending(pool, aged_pending, "space").await?;
         let (healed_lc, healed_marker): (String, bool) =
             sqlx::query_as("SELECT lifecycle, command_ready_pending FROM sandboxes WHERE id = $1")
                 .bind(aged_pending)
@@ -4270,11 +4235,7 @@ mod postgres_backed {
         let wedged = SandboxId::new();
         insert_sandbox_with_lifecycle(pool, wedged, SandboxLifecycle::Started, 900).await?;
         mark_pending(wedged).await?;
-        let claimed: Option<String> = sqlx::query_scalar(REAP_COMMAND_READY_PENDING_SQL)
-            .bind(wedged)
-            .bind("space")
-            .fetch_optional(pool)
-            .await?;
+        let claimed = reap_command_ready_pending(pool, wedged, "space").await?;
         assert!(claimed.is_some(), "the reap CAS must claim the row");
         let (reaped_lc, reaped_marker): (String, bool) =
             sqlx::query_as("SELECT lifecycle, command_ready_pending FROM sandboxes WHERE id = $1")
@@ -4288,11 +4249,7 @@ mod postgres_backed {
         );
 
         // A second reap of the now-`failed` row claims nothing (idempotent).
-        let reclaimed: Option<String> = sqlx::query_scalar(REAP_COMMAND_READY_PENDING_SQL)
-            .bind(wedged)
-            .bind("space")
-            .fetch_optional(pool)
-            .await?;
+        let reclaimed = reap_command_ready_pending(pool, wedged, "space").await?;
         assert_eq!(
             reclaimed, None,
             "a row already failed must not be re-claimed"
@@ -4365,14 +4322,7 @@ mod postgres_backed {
         let pool = &db.pool;
 
         let converge = |sandbox_id: SandboxId, target: &'static str| async move {
-            sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(converge_restoring_query()))
-                .bind("space")
-                .bind(60_i64)
-                .bind(sandbox_id)
-                .bind(target)
-                .bind(SubstrateKind::Kubernetes)
-                .fetch_optional(pool)
-                .await
+            converge_cas(pool, sandbox_id, "space", target).await
         };
 
         // Leased: an aged restoring row whose restore lease has not expired.
@@ -4457,17 +4407,15 @@ mod postgres_backed {
         sandbox_id: SandboxId,
         lifecycle: SandboxLifecycle,
     ) -> TestResult<Option<String>> {
-        Ok(
-            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(revert_to_suspended_query()))
-                .bind("space")
-                .bind(lifecycle.to_string())
-                .bind(60_i64)
-                .bind(sandbox_id)
-                .bind(None::<i64>)
-                .bind(SubstrateKind::Kubernetes)
-                .fetch_optional(pool)
-                .await?,
+        Ok(revert_to_suspended(
+            &mut *pool.acquire().await?,
+            sandbox_id,
+            "space",
+            lifecycle,
+            secs(60),
+            None,
         )
+        .await?)
     }
 
     /// The undo has to name the write it is undoing. Binding only the
@@ -4497,17 +4445,17 @@ mod postgres_backed {
         assert_eq!(lifecycle_of(pool, sandbox_id).await?, "suspended");
 
         let undo = |token: String| async move {
-            sqlx::query_scalar::<_, SandboxId>(
-                sqlx::AssertSqlSafe(undo_revert_to_suspended_query()),
+            undo_revert_to_suspended(
+                pool,
+                sandbox_id,
+                "space",
+                SandboxLifecycle::Restoring,
+                &token,
+                false,
+                None,
             )
-            .bind(sandbox_id)
-            .bind("space")
-            .bind(SandboxLifecycle::Restoring.to_string())
-            .bind(token)
-            .bind(false)
-            .bind(None::<time::OffsetDateTime>)
-            .fetch_optional(pool)
             .await
+            .map(|restored| restored.then_some(sandbox_id))
         };
 
         // A restore starts and genuinely suspends again. Same lifecycle value,
@@ -4572,16 +4520,17 @@ mod postgres_backed {
             "leaving restoring is what clears the flag — the premise of this test"
         );
 
-        let restored: Option<Uuid> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(undo_revert_to_suspended_query()))
-                .bind(sandbox_id)
-                .bind("space")
-                .bind(SandboxLifecycle::Restoring.to_string())
-                .bind(write_token)
-                .bind(true)
-                .bind(None::<time::OffsetDateTime>)
-                .fetch_optional(pool)
-                .await?;
+        let restored = undo_revert_to_suspended(
+            pool,
+            sandbox_id,
+            "space",
+            SandboxLifecycle::Restoring,
+            &write_token,
+            true,
+            None,
+        )
+        .await?
+        .then_some(sandbox_id);
         assert!(restored.is_some(), "the undo must claim its own write");
 
         let preserved: bool = sqlx::query_scalar(
@@ -4603,16 +4552,12 @@ mod postgres_backed {
         sandbox_id: SandboxId,
         artifact_id: Uuid,
     ) -> TestResult {
-        sqlx::query(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1",
+        set_current_local_artifact(
+            &mut *pool.acquire().await?,
+            sandbox_id,
+            Some((LocalArtifactId::from_uuid(artifact_id), ArtifactKind::Full)),
+            ArtifactOrigin::Suspend,
         )
-        .bind(sandbox_id)
-        .bind(artifact_id)
-        .execute(pool)
         .await?;
         Ok(())
     }
@@ -5056,14 +5001,8 @@ mod postgres_backed {
     }
 
     async fn list_unrestorable(pool: &PgPool, age_secs: i64) -> TestResult<BTreeSet<SandboxId>> {
-        let rows: Vec<(SandboxId, i64)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(list_unrestorable_restoring_query()))
-                .bind("space")
-                .bind(age_secs)
-                .bind(1000_i64)
-                .fetch_all(pool)
-                .await?;
-        Ok(rows.into_iter().map(|(id, _)| id).collect())
+        let rows = list_unrestorable_restoring(pool, "space", secs(age_secs), 1000).await?;
+        Ok(rows.into_iter().map(|row| row.id).collect())
     }
 
     async fn fail_unrestorable(
@@ -5071,14 +5010,7 @@ mod postgres_backed {
         sandbox_id: SandboxId,
         age_secs: i64,
     ) -> TestResult<bool> {
-        let claimed: Option<Uuid> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(fail_unrestorable_restoring_query()))
-                .bind("space")
-                .bind(age_secs)
-                .bind(sandbox_id)
-                .fetch_optional(pool)
-                .await?;
-        Ok(claimed.is_some())
+        Ok(fail_unrestorable_restoring(pool, sandbox_id, "space", secs(age_secs)).await?)
     }
 
     /// An unplaced `restoring` row with no execution history, no
@@ -5438,11 +5370,9 @@ mod postgres_backed {
         assert_eq!(listed, vec![k8s]);
 
         let repaired = |sandbox_id: SandboxId| async move {
-            sqlx::query_scalar::<_, SandboxId>(REPAIR_FAILED_ACTIVE_EXECUTION_SQL)
-                .bind(sandbox_id)
-                .bind(kubernetes)
-                .fetch_optional(pool)
+            repair_failed_active_execution(pool, sandbox_id, kubernetes)
                 .await
+                .map(|repaired| repaired.then_some(sandbox_id))
         };
         assert_eq!(
             repaired(direct).await?,

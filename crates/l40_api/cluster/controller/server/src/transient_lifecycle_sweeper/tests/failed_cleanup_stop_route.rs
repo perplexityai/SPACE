@@ -21,6 +21,9 @@ use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApiServer;
 use pplx_space_node_api_sim::state::status;
 use pplx_space_node_api_sim::{SimState, SimWorkerApiService};
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_sandbox_store::debug_reads::executions;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -133,13 +136,19 @@ async fn insert_failed_resident(
     execution_node: Option<&str>,
 ) -> TestResult<(String, serde_json::Value)> {
     let node_id = pplx_space_k8s_node_id::space_k8s_node_id(WORKER_NODE, "worker");
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1'::INET, 'worker', 'k8s', 'ready')
-         ON CONFLICT (id) DO NOTHING"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    // The Direct registry's `register_node` is the store's one plain `nodes`
+    // insert. It fails on an existing id, so each test calls this helper once.
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Kubernetes,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     insert_sandbox(
         pool,
@@ -182,12 +191,12 @@ async fn insert_failed_resident(
 }
 
 async fn execution_active(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT active FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 1)
+        .expect("generation 1 execution")
+        .active)
 }
 
 /// The retire stops the sandbox and enqueues its stopped-disk backup through
