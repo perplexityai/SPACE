@@ -341,9 +341,10 @@ pub(crate) async fn load(
     let value = pplx_space_sandbox_store::egress_profiles(pool, sandbox_id)
         .await
         .map_err(|error| {
+            let pplx_space_sandbox_store::SandboxStoreError::Database(error) = error;
             crate::controllers::db_contention_error(
                 "failed to read sandbox egress profiles",
-                &sqlx::Error::from(error),
+                &error,
             )
         })?
         .ok_or_else(|| ControllerError::not_found("sandbox egress profiles not found"))?;

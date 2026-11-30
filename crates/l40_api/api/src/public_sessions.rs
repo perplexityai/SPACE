@@ -63,6 +63,10 @@ pub enum PublicSessionStoreError {
     MissingIdempotencyTarget,
     #[error("session was revoked or has ended")]
     SessionEnded,
+    /// The revoke matched no row, though the row lock before it read one.
+    /// Displays as the driver's missing-row error it replaced.
+    #[error("no rows returned by a query that expected to return at least one row")]
+    RevokeLostRow,
     #[error("database error: {0}")]
     Sql(#[from] sqlx::Error),
 }
@@ -296,7 +300,7 @@ impl PublicSessionStore {
             transitioned,
         )
         .await?
-        .ok_or(sqlx::Error::RowNotFound)?;
+        .ok_or(PublicSessionStoreError::RevokeLostRow)?;
 
         if transitioned {
             data_plane_session_store::advance_org_revocation_epoch(&mut *tx, input.org_id).await?;

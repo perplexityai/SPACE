@@ -64,6 +64,10 @@ pub enum TemplateBuildJobsStoreError {
     OwnershipConflict,
     #[error("tenant publication requires the accepting builder identity")]
     BuilderIdentityRequired,
+    /// A stored sizing value is out of `u32` range. Displays as the driver's
+    /// decode error it replaced, the text the build-spec lookup's log printed.
+    #[error("error occurred while decoding: {0}")]
+    InvalidStoredSpec(#[source] std::num::TryFromIntError),
 }
 
 impl From<pplx_space_postgres_pool::DbError> for TemplateBuildJobsStoreError {
@@ -87,7 +91,8 @@ impl TemplateBuildJobsStoreError {
             Self::Storage(error) => Some(error),
             Self::InvalidDaemonJobId(_)
             | Self::OwnershipConflict
-            | Self::BuilderIdentityRequired => None,
+            | Self::BuilderIdentityRequired
+            | Self::InvalidStoredSpec(_) => None,
         }
     }
 }
@@ -362,7 +367,7 @@ fn optional_i32_to_u32(value: Option<i32>) -> Result<Option<u32>, TemplateBuildJ
     value
         .map(u32::try_from)
         .transpose()
-        .map_err(|error| sqlx::Error::Decode(Box::new(error)).into())
+        .map_err(TemplateBuildJobsStoreError::InvalidStoredSpec)
 }
 
 #[cfg(test)]

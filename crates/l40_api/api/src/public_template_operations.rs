@@ -5,7 +5,7 @@ use std::time::Duration;
 use pplx_space_cluster_pool::{TemplateWarmPoolUsage, WarmPoolStore};
 use pplx_space_cluster_trigger_queue::enqueue_triggers;
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, DbErrorKind};
 use pplx_space_public_api::{
     OperationState, PublicErrorCode, PublicErrorDetail, PublicOperationResult,
     PublicTemplateOperationResult,
@@ -472,8 +472,7 @@ pub(crate) async fn mark_template_deleted(
         &mut *tx,
         template.as_str(),
     )
-    .await
-    .map_err(sqlx::Error::from);
+    .await;
     if let Err(error) = releases {
         // A reference that committed after the check above. A new slot or
         // enabled config is reported, rather than retrying a delete that
@@ -481,16 +480,13 @@ pub(crate) async fn mark_template_deleted(
         // count, such as a disabled config written after the cleanup's lock,
         // is deleted by the cleanup on a retry, so the original error goes
         // back to the dispatcher, which requeues it within its budget.
-        if error
-            .as_database_error()
-            .is_some_and(|db| db.is_foreign_key_violation())
-        {
+        if error.kind() == DbErrorKind::ForeignKeyViolation {
             tx.rollback().await?;
             if let Some(in_use) = template_in_use(pool, template).await? {
                 return Ok(MarkTemplateDeleted::InUse(in_use));
             }
         }
-        return Err(error);
+        return Err(sqlx::Error::from(error));
     }
     pplx_space_template_store::pool_policies::delete(&mut *tx, template).await?;
     pplx_space_template_store::default_auto_lifecycle_policies::delete(&mut *tx, template).await?;

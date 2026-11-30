@@ -481,7 +481,13 @@ pub(crate) fn internal_error(message: &'static str, error: impl fmt::Display) ->
 /// identically for the same failure, and `DbError` displays as the driver's
 /// error does, so which one a caller holds changes no status, message or log
 /// line. The `sqlx::Error` impl is removed in this crate's final conversion
-/// slice, once no caller holds a driver error; the helpers then take
+/// slice, once no caller holds a driver error.
+///
+/// A third impl, [`crate::auth::AuthLookupError`], delegates to the
+/// [`DbError`] it wraps and answers `false` for its `MissingOrganization`
+/// variant, which has no [`DbError`] beneath it. Callers holding one must
+/// handle its missing-organization case themselves, passing on only the
+/// wrapped [`DbError`], before the helper signatures can narrow to take
 /// [`DbError`] alone.
 ///
 /// [`DbError`]: pplx_space_postgres_pool::DbError

@@ -64,7 +64,6 @@ pub(super) async fn materialize_owner_in_tx(
         },
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(MaterializeOwnerError::Organization)?;
 
     let proposed_user_id = UserId::new();
@@ -85,7 +84,6 @@ pub(super) async fn materialize_owner_in_tx(
         },
     )
     .await
-    .map_err(sqlx::Error::from)
     .map_err(MaterializeOwnerError::User)?;
 
     Ok(FederatedOwnerRecord {

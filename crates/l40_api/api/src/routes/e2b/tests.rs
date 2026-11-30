@@ -5581,7 +5581,9 @@ async fn ecw_contention_keeps_its_own_attribution() -> pplx_space_test_env::Test
     // upsert. Both directions asserted, because fixing one by inverting it is
     // exactly how this regressed once.
     let contended = crate::federated_identity::MaterializeOwnerError::Organization(
-        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03")
+            .await
+            .into(),
     );
     let mapped = super::fork::fork_owner_error_for_test(contended);
     assert_eq!(
@@ -5594,8 +5596,9 @@ async fn ecw_contention_keeps_its_own_attribution() -> pplx_space_test_env::Test
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
 
-    let internal =
-        crate::federated_identity::MaterializeOwnerError::Organization(sqlx::Error::RowNotFound);
+    let internal = crate::federated_identity::MaterializeOwnerError::Organization(
+        sqlx::Error::RowNotFound.into(),
+    );
     let mapped = super::fork::fork_owner_error_for_test(internal);
     assert_eq!(
         mapped.status_for_test(),

@@ -364,7 +364,7 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
 /// handlers about what counts as contention; the *response* is
 /// `PublicApiError` because that is what the rest of this middleware speaks,
 /// and it carries the `Retry-After` the admin envelope has no field for.
-fn read_contention_response(error: &DbError) -> Option<Response> {
+fn read_contention_response(error: &impl crate::controllers::DbErrorLike) -> Option<Response> {
     // Every status the disposition can return is answered as the retryable
     // 503, which is the only one `ReadOnly` produces today — an invariant
     // asserted in `tests::a_read_only_statement_is_never_blamed_for_a_write_interleave`
@@ -418,7 +418,7 @@ async fn require_admin_auth(
                 .into_response();
         };
 
-        match state.session_user(token).await.map_err(DbError::from) {
+        match state.session_user(token).await {
             Ok(Some(context)) => context,
             Ok(None) => {
                 return PublicApiError::unauthorized("Invalid or expired session").into_response();
