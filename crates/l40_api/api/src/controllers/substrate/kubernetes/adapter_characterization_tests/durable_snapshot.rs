@@ -28,6 +28,7 @@ async fn durable_copy_refusal_can_be_replayed_with_the_same_identity() -> TestRe
                 published_durable_artifact: Some(sbx::PublishedDurableArtifact {
                     storage_uri: destination.to_string(),
                     bytes_published: 42,
+                    verified_disk_storage_class: None,
                 }),
                 ..Default::default()
             }),
