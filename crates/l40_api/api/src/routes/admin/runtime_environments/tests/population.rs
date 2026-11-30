@@ -54,7 +54,12 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
         metadata(Some(e1)),
     )
     .await?;
-    mark_current_artifact(&h.db.pool, marked, artifact).await?;
+    mark_current_artifact(
+        &h.db.pool,
+        marked,
+        artifact.ok_or("the snapshot has no local artifact")?,
+    )
+    .await?;
     // Marked, but the marked snapshot's location is orphaned: restore has no
     // source, so its environment can't be told.
     let orphaned = insert_sandbox(&h.db.pool, "suspended").await?;
@@ -65,7 +70,12 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
         metadata(Some(e1)),
     )
     .await?;
-    mark_current_artifact(&h.db.pool, orphaned, artifact).await?;
+    mark_current_artifact(
+        &h.db.pool,
+        orphaned,
+        artifact.ok_or("the snapshot has no local artifact")?,
+    )
+    .await?;
     sqlx::query(sql!(
         "UPDATE snapshot_storage_locations SET orphaned_at = NOW()
          WHERE snapshot_id IN (SELECT id FROM snapshots WHERE sandbox_id = $1)"
@@ -224,13 +234,15 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
         metadata(Some(e0)),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace)
-         VALUES ($1, 1, 'synthetic-pod', 'synthetic')"
-    ))
-    .bind(live_execution)
-    .execute(&h.db.pool)
-    .await?;
+    pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
+        &h.db.pool,
+        live_execution,
+        1,
+        "synthetic-pod",
+        "synthetic",
+    )
+    .await?
+    .ok_or("the sandbox already has an execution")?;
     // Direct runs no repair loop, so a durable snapshot doesn't bring it back.
     let direct_failed = insert_sandbox_on(&h.db.pool, SubstrateKind::Space, "failed").await?;
     insert_snapshot(
@@ -250,7 +262,7 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
         metadata(Some(e0)),
     )
     .await?;
-    mark_current_artifact(&h.db.pool, stale_marker, Some(Uuid::now_v7())).await?;
+    mark_current_artifact(&h.db.pool, stale_marker, Uuid::now_v7()).await?;
     // Repairable, but its snapshot predates recorded metadata: the snapshot
     // still decides, as unbound, not the observation (E0) left beside it.
     let legacy_snapshot = insert_sandbox(&h.db.pool, "failed").await?;

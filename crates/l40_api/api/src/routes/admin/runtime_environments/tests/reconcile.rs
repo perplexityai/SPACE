@@ -14,29 +14,21 @@ async fn seed_nodes(pool: &PgPool) -> TestResult<Vec<NodeId>> {
     // it's live.
     let mut targets = Vec::new();
     for (index, (role, managed_by, registration, target)) in [
-        (NodeRole::Worker, "k8s", None, true),
-        (NodeRole::Worker, "k8s", None, true),
-        (NodeRole::Worker, "k8s", None, true),
-        (NodeRole::Builder, "k8s", None, true),
-        (NodeRole::Builder, "k8s", None, true),
-        (NodeRole::Cluster, "k8s", None, false),
-        (NodeRole::Worker, "space", Some(true), true),
-        (NodeRole::Worker, "space", Some(false), false),
-        (NodeRole::Worker, "space", None, false),
+        (NodeRole::Worker, SubstrateKind::Kubernetes, None, true),
+        (NodeRole::Worker, SubstrateKind::Kubernetes, None, true),
+        (NodeRole::Worker, SubstrateKind::Kubernetes, None, true),
+        (NodeRole::Builder, SubstrateKind::Kubernetes, None, true),
+        (NodeRole::Builder, SubstrateKind::Kubernetes, None, true),
+        (NodeRole::Cluster, SubstrateKind::Kubernetes, None, false),
+        (NodeRole::Worker, SubstrateKind::Space, Some(true), true),
+        (NodeRole::Worker, SubstrateKind::Space, Some(false), false),
+        (NodeRole::Worker, SubstrateKind::Space, None, false),
     ]
     .into_iter()
     .enumerate()
     {
         let node_id = NodeId::new();
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '10.0.0.90'::INET, $2, $3, 'ready')"
-        ))
-        .bind(node_id)
-        .bind(role.as_str())
-        .bind(managed_by)
-        .execute(pool)
-        .await?;
+        seed_node(pool, node_id, "10.0.0.90", role, managed_by, "ready").await?;
         if let Some(live) = registration {
             sqlx::query(sql!(
                 "INSERT INTO node_direct (node_id, name, node_api_endpoint, deleted_at)

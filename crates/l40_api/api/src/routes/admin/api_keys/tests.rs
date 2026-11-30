@@ -4,7 +4,7 @@ use pplx_space_accounts::OrgId;
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 
-use crate::routes::admin::test_fixtures::{TestResult, admin_router_harness};
+use crate::routes::admin::test_fixtures::{TestResult, admin_router_harness, seed_org, seed_user};
 
 #[test]
 fn api_key_request_validation_normalizes_names_and_surfaces() {
@@ -283,12 +283,10 @@ async fn a_key_without_user_id_acts_as_the_caller_only_in_the_callers_organizati
         return Ok(());
     };
     let own_org = harness.operator.org_id;
-    let oldest_own_user: UserId = sqlx::query_scalar(sql!(
-        "SELECT id FROM users WHERE org_id = $1 ORDER BY created_at, id LIMIT 1"
-    ))
-    .bind(own_org)
-    .fetch_one(&harness.db.pool)
-    .await?;
+    let oldest_own_user =
+        pplx_space_accounts_store::users::first_organization_user_id(&harness.db.pool, own_org)
+            .await?
+            .ok_or("the caller's organization has no user")?;
     assert_ne!(
         oldest_own_user, harness.operator.id,
         "the fixture's caller is not its org's oldest user"
@@ -342,16 +340,14 @@ async fn a_key_whose_user_was_deleted_answers_a_conflict() -> TestResult {
     let Some(harness) = admin_router_harness().await? else {
         return Ok(());
     };
-    let member = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'synthetic-password-hash', 'Member', $3, 'member')"
-    ))
-    .bind(member)
-    .bind(format!("{member}@example.invalid"))
-    .bind(harness.tenant_org)
-    .execute(&harness.db.pool)
-    .await?;
+    let member = seed_user(
+        &harness.db.pool,
+        harness.tenant_org,
+        pplx_space_accounts_store::UserRole::Member,
+        "Member",
+    )
+    .await?
+    .id;
     // The user passes the membership check, then is deleted as the key row is
     // inserted, so the insert's foreign-key check finds no user.
     sqlx::query(sql!(
@@ -427,14 +423,7 @@ async fn key_audit_targets_name_only_what_resolved() -> TestResult {
     let Some(harness) = admin_router_harness().await? else {
         return Ok(());
     };
-    let other_org = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, 'Other', $2)"
-    ))
-    .bind(other_org)
-    .bind(format!("other-{other_org}"))
-    .execute(&harness.db.pool)
-    .await?;
+    let other_org = seed_org(&harness.db.pool, "Other", "other").await?;
     let (status, created) = harness
         .as_operator(
             Method::POST,
