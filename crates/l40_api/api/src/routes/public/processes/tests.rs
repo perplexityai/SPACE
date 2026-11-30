@@ -6,8 +6,15 @@ use pplx_space_api_route::ed25519::{
     SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH_ENV, SpaceApiRouteEd25519Authority,
 };
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, pg_test_db};
+use pplx_space_direct_store::nodes::{self as direct_nodes, NodeDirectWrite};
+use pplx_space_direct_store::route_identities;
 use pplx_space_node_api_sim::{SimProcessSpec, SimWorkerHarness};
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
+use pplx_space_node_registration_store::direct::registry::{self, RegistryNodeWrite};
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxId,
+    SandboxRouteIdentity,
+};
 use pplx_space_sql_locator::sql;
 use serde_json::json;
 use tokio_stream::StreamExt as _;
@@ -255,19 +262,27 @@ async fn sim_fixture() -> TestDbResult<SimFixture> {
     let db = pg_test_db().await?;
     let node = NodeId::new();
     let worker = SimWorkerHarness::builder(node.to_string()).start().await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')"
-    ))
-    .bind(node)
-    .execute(&db.pool)
+    registry::register_node(
+        &db.pool,
+        node,
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node)
-    .bind(worker.endpoint())
-    .execute(&db.pool)
+    direct_nodes::register(
+        &db.pool,
+        node,
+        &NodeDirectWrite {
+            name: None,
+            node_api_endpoint: worker.endpoint(),
+            metadata: &json!({}),
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
@@ -290,17 +305,19 @@ async fn sim_fixture() -> TestDbResult<SimFixture> {
     .bind(node)
     .execute(&db.pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities
-             (sandbox_id, route_generation, current_node_id, substrate_kind,
-              execution_generation, activation_attempt_id)
-         VALUES ($1, 1, $2, 'space', 1, $3)"
-    ))
-    .bind(sandbox)
-    .bind(node)
-    .bind(uuid::Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    let route = SandboxRouteIdentity::try_new(
+        sandbox,
+        RouteGeneration::new(1)?,
+        node,
+        NodeManagedBy::Space,
+        ExecutionGeneration::new(1)?,
+        SandboxActivationAttemptId::new(),
+        None,
+    )?;
+    route_identities::accept_receipt(&mut *db.pool.acquire().await?, &route)
+        .await?
+        .then_some(())
+        .ok_or("the sandbox's first route is accepted")?;
     worker
         .state()
         .ensure_default_running(&sandbox.to_string())
@@ -379,15 +396,15 @@ impl SimFixture {
         let guest_process_id = self
             .start_guest_process(guest_keeps_id.then(|| process_id.clone()))
             .await;
-        sqlx::query(sql!(
-            "UPDATE data_plane_sessions
-             SET backend_process_id = $2, backend_process_bound_at = NOW()
-             WHERE session_id = $1"
-        ))
-        .bind(&session_id)
-        .bind(&guest_process_id)
-        .execute(&self.db.pool)
-        .await?;
+        pplx_space_data_plane_session_store::bind_session_process(
+            &self.db.pool,
+            &session_id,
+            None,
+            &guest_process_id,
+            false,
+        )
+        .await?
+        .ok_or("the command's session binds the guest process")?;
         Ok((process_id, guest_process_id))
     }
 

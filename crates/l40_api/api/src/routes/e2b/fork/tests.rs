@@ -119,23 +119,22 @@ fn internal_per_target_failures_do_not_expose_persisted_details() {
 async fn federated_replay_uses_the_owner_organization_namespace() -> TestResult {
     let db = pg_test_db().await?;
     let api_key_org_id = OrgId::new();
-    let owner_org_id = OrgId::new();
     let owner = crate::federated_identity::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
         org_id: UpstreamOrgId::parse("upstream-org")?,
         subject_id: UpstreamSubjectId::parse("upstream-user")?,
     };
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO organizations (
-             id, name, slug, owner_source, upstream_issuer, upstream_org_id
-         )
-         VALUES ($1, 'Federated owner', $2, 'federated_identity', $3, $4)"
-    ))
-    .bind(owner_org_id)
-    .bind(format!("federated-{owner_org_id}"))
-    .bind(owner.issuer.as_str())
-    .bind(owner.org_id.as_str())
-    .execute(&db.pool)
+    let proposed_org_id = OrgId::new();
+    let owner_org_id = pplx_space_accounts_store::organizations::upsert_federated_organization(
+        &db.pool,
+        pplx_space_accounts_store::FederatedOrganization {
+            proposed_id: proposed_org_id,
+            name: "Federated owner",
+            slug: &format!("federated-{proposed_org_id}"),
+            upstream_issuer: owner.issuer.as_str(),
+            upstream_org_id: owner.org_id.as_str(),
+        },
+    )
     .await?;
 
     assert_eq!(

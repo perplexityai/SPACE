@@ -4,6 +4,7 @@ use pplx_space_auto_lifecycle::{
     AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
     AutoLifecyclePolicy, AutoLifecycleStage,
 };
+use pplx_space_public_operation_store::operations;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{
@@ -423,12 +424,19 @@ async fn native_create_refuses_a_new_create_at_the_org_quota() -> TestDbResult<(
         serde_json::from_slice::<PublicErrorEnvelope>(&body).unwrap()
     };
     let create_operations = || async {
-        sqlx::query_scalar::<_, i64>(sql!(
-            "SELECT COUNT(*) FROM public_operations WHERE org_id = $1"
-        ))
-        .bind(org_id)
-        .fetch_one(&db.pool)
-        .await
+        let recorded = operations::list_admin(
+            &db.pool,
+            operations::AdminOperationFilter {
+                org_id: Some(org_id),
+                state: None,
+                kind: None,
+                target_type: None,
+                target_ids: None,
+                limit: i64::MAX,
+            },
+        )
+        .await?;
+        TestDbResult::Ok(i64::try_from(recorded.len())?)
     };
 
     let first = create("quota-first", org_limit(2))
@@ -535,21 +543,30 @@ async fn a_native_create_that_waits_out_its_quota_lock_is_retryable() -> TestDbR
 async fn seed_quota_org(pool: &PgPool) -> TestDbResult<(OrgId, UserId)> {
     let org_id = OrgId::new();
     let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("quota-{org_id}"))
-    .execute(pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::NewOrganization {
+            id: org_id,
+            name: format!("quota-{org_id}"),
+            slug: format!("quota-{org_id}"),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'hash', 'Quota', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("quota-{user_id}@example.com"))
-    .bind(org_id)
-    .execute(pool)
+    pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::NewUser {
+            id: user_id,
+            email: format!("quota-{user_id}@example.com"),
+            password_hash: "hash".to_string(),
+            display_name: "Quota".to_string(),
+            org_id,
+            role: pplx_space_accounts_store::UserRole::Member,
+        },
+    )
     .await?;
     Ok((org_id, user_id))
 }
@@ -1017,12 +1034,11 @@ async fn a_delete_never_sees_another_orgs_create_in_flight() -> TestDbResult<()>
     .await;
     let status = result.map_or_else(|error| error.into_response().status(), |(status, _)| status);
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let state: String = sqlx::query_scalar(sql!(
-        "SELECT state FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(created.operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let state = operations::fetch_admin(&db.pool, created.operation_id)
+        .await?
+        .ok_or("the create is recorded")?
+        .operation
+        .state;
     assert_eq!(state, "queued");
     Ok(())
 }
@@ -1143,12 +1159,11 @@ async fn native_reads_never_show_the_owners_email() -> TestDbResult<()> {
         .bind(crate::auth::hash_token(KEY))
         .execute(&db.pool)
         .await?;
-        let owner_email: String = sqlx::query_scalar(pplx_space_sql_locator::sql!(
-            "SELECT email FROM users WHERE id = $1"
-        ))
-        .bind(SEED_USER_ID)
-        .fetch_one(&db.pool)
-        .await?;
+        let owner_email =
+            pplx_space_accounts_store::users::get_user(&db.pool, UserId::from_uuid(SEED_USER_ID))
+                .await?
+                .ok_or("the seed user exists")?
+                .email;
         assert_eq!(owner_email, EMAIL);
         let id = SandboxId::new();
         sqlx::query(pplx_space_sql_locator::sql!(
@@ -1534,18 +1549,22 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     );
 
     let direct_attempt_id = Uuid::now_v7();
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id, route_generation, current_node_id, substrate_kind,
-             execution_generation, activation_attempt_id
-         ) VALUES ($1, 1, $2, 'space', $3, $4)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(CURRENT_EXECUTION_GENERATION)
-    .bind(direct_attempt_id)
-    .execute(&db.pool)
-    .await?;
+    let route = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+        sandbox_id,
+        pplx_space_sandbox_model::RouteGeneration::new(1)?,
+        node_id,
+        pplx_space_node_model::NodeManagedBy::Space,
+        pplx_space_sandbox_model::ExecutionGeneration::new(CURRENT_EXECUTION_GENERATION)?,
+        pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(direct_attempt_id),
+        None,
+    )?;
+    pplx_space_direct_store::route_identities::accept_receipt(
+        &mut *db.pool.acquire().await?,
+        &route,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the sandbox's first direct route is accepted")?;
     sqlx::query(pplx_space_sql_locator::sql!(
         "UPDATE sandboxes SET managed_by = 'space' WHERE id = $1"
     ))

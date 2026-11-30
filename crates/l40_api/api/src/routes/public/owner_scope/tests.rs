@@ -7,6 +7,7 @@ use axum::{
 use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, pg_test_db};
 use pplx_space_public_api::OperationId;
+use pplx_space_public_operation_store::operations;
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -252,9 +253,10 @@ async fn deleted_sandbox_replay_is_authorized_by_its_retained_operation(
         })
         .await?;
     assert_eq!(claim.operations[0].id, operation_id);
-    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
-        .bind(sandbox_id.as_uuid())
-        .execute(&fixture.db.pool)
+    // The row goes while the delete is claimed. `delete_failed_create` is the
+    // store's plain row delete (`DELETE FROM sandboxes WHERE id = $1`, no
+    // lifecycle guard); no create failed here.
+    pplx_space_sandbox_store::create::delete_failed_create(&fixture.db.pool, sandbox_id.into())
         .await?;
     assert!(
         store
@@ -340,9 +342,19 @@ async fn native_create_requires_grant_before_enqueue() -> TestDbResult<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let count: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM public_operations"))
-        .fetch_one(&fixture.db.pool)
-        .await?;
+    let count = operations::list_admin(
+        &fixture.db.pool,
+        operations::AdminOperationFilter {
+            org_id: None,
+            state: None,
+            kind: None,
+            target_type: None,
+            target_ids: None,
+            limit: i64::MAX,
+        },
+    )
+    .await?
+    .len();
     assert_eq!(count, 0);
     Ok(())
 }
@@ -1153,13 +1165,11 @@ async fn operation_outcome(
     operation_id: &Value,
 ) -> TestDbResult<(String, Option<Value>)> {
     let operation_id: OperationId = operation_id.as_str().unwrap().parse()?;
-    let (state, error): (String, Option<sqlx::types::Json<Value>>) = sqlx::query_as(sql!(
-        "SELECT state, terminal_error_json FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(pool)
-    .await?;
-    Ok((state, error.map(|error| error.0)))
+    let operation = operations::fetch_admin(pool, operation_id)
+        .await?
+        .ok_or("the operation is recorded")?
+        .operation;
+    Ok((operation.state, operation.terminal_error_json))
 }
 
 /// A delete that arrives before its sandbox's create has recorded the
@@ -1529,18 +1539,18 @@ async fn a_same_key_retry_racing_an_early_delete_replays_it() -> TestDbResult<()
     .await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{created}");
     let sandbox_id: PublicSandboxId = created["sandbox_id"].as_str().unwrap().parse()?;
-    let actor: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT actor_user_id FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(
+    let actor: Option<Uuid> = operations::fetch_admin(
+        pool,
         created["operation_id"]
             .as_str()
             .unwrap()
-            .parse::<OperationId>()?
-            .as_uuid(),
+            .parse::<OperationId>()?,
     )
-    .fetch_one(pool)
-    .await?;
+    .await?
+    .ok_or("the create is recorded")?
+    .operation
+    .actor_user_id
+    .map(|actor| actor.as_uuid());
 
     // The first delete, admitted in a transaction that holds the operations
     // locked until the retry waits on them. Outside the pool, which the retry

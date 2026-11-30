@@ -219,21 +219,20 @@ async fn operation_event_stream_stops_when_operation_state_is_terminal() -> Test
 
 use pplx_space_test_env::TestResult;
 
-async fn seed_org(pool: &sqlx::PgPool) -> Result<Uuid, sqlx::Error> {
+async fn seed_org(pool: &sqlx::PgPool) -> Result<Uuid, pplx_space_postgres_pool::DbError> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (
-             id,
-             name,
-             slug,
-             byok_enabled
-         )
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(id)
-    .bind(format!("Org {id}"))
-    .bind(format!("org-{}", id.simple()))
-    .execute(pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::NewOrganization {
+            id: OrgId::from_uuid(id),
+            name: format!("Org {id}"),
+            slug: format!("org-{}", id.simple()),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
     Ok(id)
 }
