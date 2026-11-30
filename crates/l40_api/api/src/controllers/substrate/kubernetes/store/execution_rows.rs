@@ -434,20 +434,27 @@ impl K8sStore {
     }
 
     /// The orphaned-seal detector: after a node refused an activation of
-    /// `sandbox_id` as sealed, check that Postgres records a v2 drain of the
-    /// node the sandbox is active on (or targeted at). When it records none,
-    /// the node's seal is orphaned, which nothing heals on its own: warn and
-    /// count it (`node_drain.v2.orphaned_seal_refusals`). Only a sealed
-    /// refusal runs this statement, and a failure to read is logged.
+    /// `sandbox_id` as sealed, check that Postgres records a v2 drain, or one
+    /// this build doesn't know, of the node the sandbox is active on (or
+    /// targeted at). When it records neither, the node's seal is orphaned,
+    /// which nothing heals on its own: warn, count it
+    /// (`node_drain.v2.orphaned_seal_refusals`) and answer `true`. Only a
+    /// sealed refusal runs this statement; a failure to read is logged and
+    /// answers `false`, as a row naming no node does.
     pub(in crate::controllers::substrate::kubernetes) async fn note_sealed_refusal(
         &self,
         sandbox_id: SandboxId,
         node_said: &str,
-    ) {
+    ) -> bool {
         let row =
-            pplx_space_sandbox_store::row_reads::home_node_v2_drain(&self.pool, sandbox_id).await;
+            pplx_space_sandbox_store::row_reads::home_node_drain(&self.pool, sandbox_id).await;
         match row {
-            Ok(Some((Some(node_id), false))) => {
+            Ok(Some((Some(node_id), engine, phase, mode)))
+                if matches!(
+                    NodeDrain::from_columns(engine.as_deref(), phase.as_deref(), mode.as_deref()),
+                    None | Some(NodeDrain::V1 { .. })
+                ) =>
+            {
                 tracing::warn!(
                     %node_id,
                     %sandbox_id,
@@ -458,13 +465,17 @@ impl K8sStore {
                      under the seal's generation"
                 );
                 crate::metrics::node_drain::v2_orphaned_seal_refusal(&node_id.to_string());
+                true
             }
-            Ok(_) => {}
-            Err(error) => tracing::debug!(
-                %sandbox_id,
-                %error,
-                "reading the drain of a node that refused an activation as sealed failed"
-            ),
+            Ok(_) => false,
+            Err(error) => {
+                tracing::debug!(
+                    %sandbox_id,
+                    %error,
+                    "reading the drain of a node that refused an activation as sealed failed"
+                );
+                false
+            }
         }
     }
 
@@ -1029,6 +1040,7 @@ pub(super) fn refuse_started_recovery_under_v2_drain(
                 && drain_may_be_suspending_resident(drain) =>
         {
             Err(SubstrateError::NodeSealed {
+                orphaned: false,
                 message: format!(
                     "sandbox {sandbox_id} is started on a node that is {drain} in a v2 drain, \
                      which may be suspending it; its runtime is not recovered elsewhere \

@@ -667,8 +667,12 @@ pub enum SubstrateError {
     /// before any VM work. Answered as the drain gate's retryable 503: the
     /// node refuses it until the drain has made the sandbox durable, after
     /// which the call lands elsewhere, or until the node is undrained.
+    /// `orphaned` when the node was found sealed with no v2 drain, nor one
+    /// this build doesn't know, recorded: nothing ends that seal on its own,
+    /// so the wait is one until the node is undrained
+    /// ([`ControllerError::node_draining_until_undrained`]).
     #[error("{message}")]
-    NodeSealed { message: String },
+    NodeSealed { message: String, orphaned: bool },
     #[error("{message}")]
     FailedPrecondition { message: String },
     #[error("{message}")]
@@ -1022,7 +1026,14 @@ impl From<SubstrateError> for ControllerError {
             SubstrateError::Conflict { message } => {
                 ControllerError::new(axum::http::StatusCode::CONFLICT, message)
             }
-            SubstrateError::NodeSealed { message } => ControllerError::node_draining(message),
+            SubstrateError::NodeSealed {
+                message,
+                orphaned: false,
+            } => ControllerError::node_draining(message),
+            SubstrateError::NodeSealed {
+                message,
+                orphaned: true,
+            } => ControllerError::node_draining_until_undrained(message),
             SubstrateError::FailedPrecondition { message } => {
                 ControllerError::new(axum::http::StatusCode::PRECONDITION_FAILED, message)
             }

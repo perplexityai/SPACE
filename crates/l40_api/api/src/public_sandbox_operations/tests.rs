@@ -703,6 +703,234 @@ fn generic_429_is_not_marked_admission_backpressure() {
     );
 }
 
+/// A node drain's refusal, from each place that builds it, defers the retry:
+/// it spends no attempt, and carries the drain's error for the driver to
+/// record if the deferral window or the age deadline ends the wait.
+#[test]
+fn a_node_drain_refusal_defers_without_spending_an_attempt() {
+    use crate::controllers::substrate::SubstrateError;
+    let op = claimed_create_operation();
+    let sealed_status = tonic::Status::failed_precondition(format!(
+        "{}: synthetic node",
+        pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER
+    ));
+    for (producer, error) in [
+        (
+            "drain gate",
+            ControllerError::node_draining("sandbox cannot wake yet: under a node drain"),
+        ),
+        (
+            "sealed node, substrate",
+            ControllerError::from(SubstrateError::NodeSealed {
+                message: "sandbox cannot be woken yet: its node is draining".to_owned(),
+                orphaned: false,
+            }),
+        ),
+        ("sealed node, worker", ControllerError::from(sealed_status)),
+    ] {
+        let message = error.to_string();
+        let result = controller_error_result(&op, error);
+        assert_eq!(result.state, OperationState::Queued, "{producer}");
+        assert_eq!(
+            result.requeue_reason,
+            PublicOperationRequeueReason::RetryDeferred,
+            "{producer}"
+        );
+        assert!(result.requeue_reason.preserves_retry_budget(), "{producer}");
+        assert_eq!(
+            result.retry_after,
+            Some(crate::controllers::NODE_DRAIN_RETRY_AFTER),
+            "{producer}"
+        );
+        assert_eq!(
+            result.terminal_error_code,
+            Some(PublicErrorCode::ServiceUnavailable),
+            "{producer}"
+        );
+        let terminal = result.terminal_error_json.expect("a carried error");
+        assert_eq!(terminal["cause"], NODE_DRAINING_V2_CAUSE, "{producer}");
+        assert_eq!(terminal["message"], message, "{producer}");
+    }
+}
+
+/// A 503 with a `Retry-After` that isn't a drain's still spends the retry
+/// budget and carries no error of its own.
+#[test]
+fn a_non_drain_503_with_retry_after_still_spends_an_attempt() {
+    use crate::controllers::substrate::SubstrateError;
+    let op = claimed_create_operation();
+    for (case, error) in [
+        (
+            "header-only 503",
+            ControllerError::service_unavailable("busy")
+                .with_retry_after_header(crate::controllers::NODE_DRAIN_RETRY_AFTER),
+        ),
+        ("lock contention", ControllerError::lock_contention()),
+        (
+            "unschedulable",
+            ControllerError::from(SubstrateError::Unschedulable {
+                message: "no node fits".to_owned(),
+            }),
+        ),
+    ] {
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+        assert!(error.retry_after_header().is_some(), "{case}");
+        let result = controller_error_result(&op, error);
+        assert_eq!(result.state, OperationState::Queued, "{case}");
+        assert_eq!(
+            result.requeue_reason,
+            PublicOperationRequeueReason::TransientFailure,
+            "{case}"
+        );
+        assert!(!result.requeue_reason.preserves_retry_budget(), "{case}");
+        assert_eq!(result.terminal_error_code, None, "{case}");
+        assert_eq!(result.terminal_error_json, None, "{case}");
+    }
+}
+
+/// A drain's refusal until the node is undrained (a stop, a kill or a
+/// rollback without restart, a call on a stopped sandbox, or a wake an
+/// orphaned seal refuses) is not deferred: it spends an attempt, and still
+/// carries the drain's error for the driver to record when the budget runs
+/// out.
+#[test]
+fn a_refusal_until_the_undrain_spends_an_attempt_with_the_drains_error() {
+    use crate::controllers::substrate::SubstrateError;
+    let op = claimed_create_operation();
+    for (producer, error) in [
+        (
+            "orphaned seal, substrate",
+            ControllerError::from(SubstrateError::NodeSealed {
+                message: "sandbox cannot be woken yet: its node is draining".to_owned(),
+                orphaned: true,
+            }),
+        ),
+        (
+            "stop gate",
+            ControllerError::node_draining_until_undrained(
+                "sandbox cannot stop yet: retry once the node is undrained",
+            ),
+        ),
+        (
+            "rollback gate",
+            ControllerError::node_draining("sandbox cannot rollback yet: under a node drain")
+                .until_undrained(),
+        ),
+    ] {
+        let message = error.to_string();
+        let result = controller_error_result(&op, error);
+        assert_eq!(result.state, OperationState::Queued, "{producer}");
+        assert_eq!(
+            result.requeue_reason,
+            PublicOperationRequeueReason::TransientFailure,
+            "{producer}"
+        );
+        assert!(
+            !result.requeue_reason.preserves_retry_budget(),
+            "{producer}"
+        );
+        assert_eq!(
+            result.retry_after,
+            Some(crate::controllers::NODE_DRAIN_RETRY_AFTER),
+            "{producer}"
+        );
+        assert_eq!(
+            result.terminal_error_code,
+            Some(PublicErrorCode::ServiceUnavailable),
+            "{producer}"
+        );
+        let terminal = result.terminal_error_json.expect("a carried error");
+        assert_eq!(terminal["cause"], NODE_DRAINING_V2_CAUSE, "{producer}");
+        assert_eq!(terminal["message"], message, "{producer}");
+    }
+}
+
+/// The retry-deferral switch governs a drain's deferred refusal as it does
+/// every deferral: on, the refusal is requeued without spending an attempt;
+/// off, it spends one, and with the budget spent the operation fails with
+/// the drain's code and cause, not the driver's `internal`.
+#[tokio::test]
+async fn with_retry_deferral_off_a_drain_refusal_spends_an_attempt() -> TestResult {
+    use crate::public_operation_driver::{
+        OperationExecutionConfig, OperationExecutor, drive_deferrable_operation,
+    };
+    use crate::public_operations::{
+        ClaimLimits, ClaimPublicOperations, CreatePublicOperation, CreatePublicOperationResult,
+        PublicOperationStore,
+    };
+
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    for defer_retry_waits in [true, false] {
+        // A start has no age deadline, and a single attempt means a requeue
+        // that spent one fails.
+        let config = OperationExecutionConfig {
+            max_retry_attempts: 1,
+            defer_retry_waits,
+            ..OperationExecutionConfig::default()
+        };
+        let created = store
+            .create_operation(CreatePublicOperation {
+                org_id,
+                actor_user_id: None,
+                api_product: ApiProduct::Native,
+                kind: OperationKind::StartSandbox,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some(&format!("sbx_drain_wait_{defer_retry_waits}")),
+                payload_json: serde_json::json!({}),
+                idempotency: None,
+                traceparent: None,
+            })
+            .await?;
+        let CreatePublicOperationResult::Created(operation_id) = created else {
+            return Err(format!("the start was not admitted: {created:?}").into());
+        };
+        let mut claim = store
+            .claim_operations(ClaimPublicOperations {
+                limits: ClaimLimits::any(1),
+                claim_stale_after: config.claim_stale_after,
+                claimable_kinds: &[OperationKind::StartSandbox],
+            })
+            .await?;
+        let operation = claim.operations.pop().ok_or("the start is claimable")?;
+        assert_eq!(operation.id, operation_id);
+        let result = controller_error_result(
+            &operation,
+            ControllerError::node_draining("sandbox cannot start yet: under a node drain"),
+        );
+        drive_deferrable_operation(
+            store.clone(),
+            claim.claim_token,
+            config,
+            operation,
+            OperationExecutor::Dispatcher,
+            std::future::ready(result.into()),
+        )
+        .await?;
+        let (state, code, error): (String, Option<String>, Option<serde_json::Value>) =
+            sqlx::query_as(sql!(
+                "SELECT state, terminal_error_code, terminal_error_json
+                 FROM public_operations
+                 WHERE operation_id = $1"
+            ))
+            .bind(operation_id.as_uuid())
+            .fetch_one(&db.pool)
+            .await?;
+        if defer_retry_waits {
+            assert_eq!(state, "queued", "{error:?}");
+            continue;
+        }
+        assert_eq!(state, "failed");
+        assert_eq!(code.as_deref(), Some("service_unavailable"));
+        let error = error.ok_or("a failed operation carries its error envelope")?;
+        assert_eq!(error["cause"], NODE_DRAINING_V2_CAUSE, "{error}");
+        assert_eq!(error["reason"], "retry_attempts_exhausted", "{error}");
+        assert_eq!(error["retry_reason"], "executor_requested_retry", "{error}");
+    }
+    Ok(())
+}
+
 /// A create operation for a fresh sandbox of an org, user and `seed` release
 /// seeded in `pool`, unpinned to any node.
 async fn seed_unpinned_create_operation(pool: &PgPool) -> ClaimedPublicOperation {

@@ -1078,10 +1078,16 @@ impl KubernetesSubstrate {
                                     )));
                                 }
                                 WakeRpcErrorDisposition::NodeSealed => {
-                                    self.store
+                                    let orphaned = self
+                                        .store
                                         .note_sealed_refusal(sandbox_id, error.message())
                                         .await;
-                                    return Err(ControllerError::from(error));
+                                    let error = ControllerError::from(error);
+                                    return Err(if orphaned {
+                                        error.until_undrained()
+                                    } else {
+                                        error
+                                    });
                                 }
                                 WakeRpcErrorDisposition::Fail => {
                                     return Err(ControllerError::conflict(format!(

@@ -7,7 +7,8 @@ from space_smoke.capabilities import StoppableLifecycleSandbox
 from space_smoke.drain_v2 import STOP_VERBS, in_parallel
 
 # The drain's hold: the running residents are held through the refused stops,
-# each of which the dispatcher retries until its budget runs out.
+# each of which the dispatcher retries until its budget runs out, and then
+# fails `service_unavailable` with `cause: node_draining_v2`.
 HOLD_SECONDS = 60 * 60
 # A delete landing: measured in seconds, with a minute's margin.
 DELETED_SECONDS = 120
@@ -40,8 +41,10 @@ def v2_drain_refuses_stopped_sandboxes(test: smoke.CommandSandboxFixture) -> Non
     deleted the same `:drain` is accepted and holds the worker's four running
     sandboxes. While the drain lasts, a `:stop`, `:kill`, `:force-stop` and
     `:force-kill`, each of a different one of them, is each refused with the
-    drain's retryable 503, and each keeps running there. Once undrained, a
-    `:stop` goes through."""
+    drain's retryable 503, and each keeps running there. One the API
+    accepted is retried on that refusal until its retry budget runs out, and
+    then fails `service_unavailable` with `cause: node_draining_v2`. Once
+    undrained, a `:stop` goes through."""
 
     drain = test.drain_v2
 

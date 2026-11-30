@@ -379,21 +379,27 @@ class GateAnswers(unittest.TestCase):
             with self.subTest(answer=answer), self.assertRaises(InvariantViolation):
                 drain.expect_retried_never_conflict(answer)
 
-    def test_only_a_budget_spent_on_the_gates_retry_is_asked_again(self) -> None:
-        exhausted = {
-            "state": "failed",
-            "terminal_error": {"reason": drain_v2.RETRIES_EXHAUSTED_REASON},
-            "progress_message": f"retry attempts exhausted after 16 attempt(s): ...; {GATE_RETRY_TEXT}",
-        }
-        self.assertTrue(drain_v2.retries_exhausted_on_the_gate(exhausted))
+    def test_only_a_wait_on_the_drain_that_ran_out_is_asked_again(self) -> None:
+        # Whichever bound ended the wait, its deadline or its deferral window.
+        for reason in ("operation_deadline_exceeded", "retry_attempts_exhausted"):
+            ran_out = {
+                "state": "failed",
+                "terminal_error_code": drain_v2.DRAIN_WAIT_CODE,
+                "terminal_error": {"reason": reason, "cause": drain_v2.DRAIN_WAIT_CAUSE},
+                "progress_message": "Operation did not reach a terminal result within 30m; ...",
+            }
+            with self.subTest(reason=reason):
+                self.assertTrue(drain_v2.drain_wait_ran_out(ran_out))
         for other in (
-            {**exhausted, "state": "succeeded"},
-            {**exhausted, "terminal_error": {"reason": "conflict"}},
-            {**exhausted, "progress_message": f"sandbox cannot wake; {GATE_CONFLICT_TEXT}"},
-            {**exhausted, "terminal_error": None},
+            {**ran_out, "state": "succeeded"},
+            {**ran_out, "state": "queued"},
+            {**ran_out, "terminal_error_code": "internal"},
+            {**ran_out, "terminal_error": {"reason": "retry_attempts_exhausted"}},
+            {**ran_out, "terminal_error": {"reason": "conflict", "cause": "something_else"}},
+            {**ran_out, "terminal_error": None},
         ):
             with self.subTest(operation=other):
-                self.assertFalse(drain_v2.retries_exhausted_on_the_gate(other))
+                self.assertFalse(drain_v2.drain_wait_ran_out(other))
 
     def test_a_wait_is_told_to_retry_and_not_ended(self) -> None:
         drain, _ = _assertions()
@@ -475,22 +481,44 @@ class StoppedSandboxes(unittest.TestCase):
     STOPPED = "00000000-0000-4000-8000-000000000020"
 
     @staticmethod
-    def _refused(*, operation_state: str = "failed", reason: str = drain_v2.RETRIES_EXHAUSTED_REASON,
+    def _refused(*, operation_state: str = "queued", code: str | None = None, cause: str | None = None,
                  progress: tuple[str, ...] = ()) -> dict[str, Any]:
+        """A stop `request_stop` followed: `progress` as it kept it, the
+        operation's own `progress_message` its last."""
+
+        error = None if cause is None else {"reason": "retry_attempts_exhausted", "cause": cause}
         return {
             "verb": "stop",
             "refusals": [],
             "progress": list(progress),
             "operation_id": "op",
-            "operation": {"state": operation_state, "terminal_error": {"reason": reason}},
+            "operation": {
+                "state": operation_state,
+                "progress_message": progress[-1] if progress else None,
+                "terminal_error_code": code,
+                "terminal_error": error,
+            },
         }
 
-    def test_a_stop_refused_up_front_or_retried_until_its_budget_ran_out_is_refused(self) -> None:
+    def test_a_stop_refused_up_front_or_retried_on_the_drain_is_refused(self) -> None:
         message = (
             "sandbox cannot stop yet: its node is under a v2 node drain, which doesn't move stopped "
             f"sandboxes; {STOP_REFUSAL_TEXT}, or delete the sandbox"
         )
-        self.assertTrue(stop_refused_by_the_drain(self._refused(progress=(message, f"retry attempts exhausted: {message}"))))
+        # Still retried on the drain's refusal when the caller stopped
+        # following it, or failed with the drain's error once its budget ran
+        # out.
+        self.assertTrue(stop_refused_by_the_drain(self._refused(progress=(message,))))
+        self.assertTrue(
+            stop_refused_by_the_drain(
+                self._refused(
+                    operation_state="failed",
+                    code=drain_v2.DRAIN_WAIT_CODE,
+                    cause=drain_v2.DRAIN_WAIT_CAUSE,
+                    progress=(message, f"retry attempts exhausted after 16 attempt(s): {message}"),
+                )
+            )
+        )
         self.assertTrue(
             stop_refused_by_the_drain(
                 {
@@ -504,9 +532,16 @@ class StoppedSandboxes(unittest.TestCase):
         message = f"sandbox cannot stop yet: ...; {STOP_REFUSAL_TEXT}"
         for answer in (
             self._refused(operation_state="succeeded", progress=(message,)),
-            self._refused(reason="conflict", progress=(message,)),
+            self._refused(operation_state="failed", code="conflict", progress=(message,)),
+            # The budget spent on the drain's refusal without its error.
+            self._refused(operation_state="failed", code="internal", progress=(message,)),
+            self._refused(
+                operation_state="failed", code=drain_v2.DRAIN_WAIT_CODE, cause="something_else", progress=(message,)
+            ),
             self._refused(progress=(f"sandbox cannot wake yet: ...; {GATE_RETRY_TEXT}",)),
-            self._refused(operation_state="queued", reason="", progress=(message,)),
+            # The drain refused it once, but it is now retried on something else.
+            self._refused(progress=(message, "sandbox-manager unavailable; retrying")),
+            self._refused(),
             {"operation_id": "op", "operation": None, "progress": [message]},
             {"operation_id": None, "refusals": [{"status": GATE_REFUSAL_STATUS, "retry_after": None, "body": {"error": message}}]},
             {"operation_id": None, "refusals": [{"status": GATE_REFUSAL_STATUS, "retry_after": "10", "body": {}}]},

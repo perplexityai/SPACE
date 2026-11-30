@@ -378,46 +378,55 @@ fn every_action_is_listed_for_a_sealed_node() {
 /// A v1 refusal stays a 409; a v2 one, and one this build doesn't know, is a
 /// 503 with `Retry-After`, whose text says what the call waits for: a cancel
 /// pending, a stopped sandbox a v2 drain doesn't move, or the drain making the
-/// sandbox durable.
+/// sandbox durable. Only the stopped sandbox waits for the undrain.
 #[test]
 fn a_v2_refusal_is_a_retryable_503() {
+    use crate::controllers::ControllerRetryAfterCause::{
+        NodeDrain as ForNow, NodeDrainUntilUndrained,
+    };
     use axum::response::IntoResponse as _;
     use pplx_space_node_drain::V2DrainPhase;
     let v2 = |phase| NodeDrain::V2 { phase };
-    for (drain, stopped, status, says) in [
+    for (drain, stopped, status, cause, says) in [
         (
             state(NodeDrainPhase::Drained, NodeDrainMode::Gentle),
             false,
             axum::http::StatusCode::CONFLICT,
+            None,
             "the node-drain reconciler is migrating it off",
         ),
         (
             v2(V2DrainPhase::Cancelling),
             true,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(ForNow),
             "the node is being undrained; retry shortly",
         ),
         (
             v2(V2DrainPhase::Terminating),
             false,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(ForNow),
             "the drain is making it durable elsewhere",
         ),
         (
             v2(V2DrainPhase::Draining),
             true,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(NodeDrainUntilUndrained),
             "a v2 drain doesn't move stopped sandboxes: undrain the node or delete the sandbox",
         ),
         (
             NodeDrain::Unknown,
             false,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(ForNow),
             "under a node drain; retry shortly",
         ),
     ] {
         let refusal = super::drain_refusal(SandboxAction::Wake, drain, stopped);
         assert!(refusal.to_string().contains(says), "{drain:?}: {refusal}");
+        assert_eq!(refusal.retry_after_cause(), cause, "{drain:?}");
         let response = refusal.into_response();
         assert_eq!(response.status(), status, "{drain:?}");
         assert_eq!(

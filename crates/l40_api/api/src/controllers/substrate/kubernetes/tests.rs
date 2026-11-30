@@ -8731,7 +8731,10 @@ mod kubernetes_tests {
     /// A wake waiting for its pod's address answers the retryable
     /// `NodeSealed` as soon as the node refuses the pod's activation because
     /// a drain sealed it, instead of waiting out the readiness deadline.
-    /// Without that refusal the wait is unchanged.
+    /// Without that refusal the wait is unchanged. The answer waits for the
+    /// drain when the sandbox's node records a v2 drain, or the row names no
+    /// node, and until the node is undrained when it records none: an
+    /// orphaned seal.
     #[tokio::test(flavor = "current_thread")]
     async fn a_sealed_refusal_ends_the_wake_wait_as_retryable() -> Result<(), BoxError> {
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -8756,7 +8759,7 @@ mod kubernetes_tests {
             "status": { "phase": "Pending" }
         }))?;
         let substrate = substrate_with_store_client_proxy_port_pod_and_nodes(
-            pool,
+            pool.clone(),
             replace_existing_pod_kubernetes_client(
                 pod.clone(),
                 Arc::new(Mutex::new(Vec::new())),
@@ -8794,29 +8797,78 @@ mod kubernetes_tests {
         substrate
             .pod_sandbox_rejections
             .observe(&event, jiff::Timestamp::now(), Instant::now());
-        let error = tokio::time::timeout(Duration::from_secs(5), wake(Duration::from_secs(60)))
-            .await
-            .expect("the sealed refusal ends the wait before its deadline")
-            .expect_err("a sealed node cannot wake the sandbox");
-        let SubstrateError::NodeSealed { message } = &error else {
-            panic!("expected the retryable NodeSealed, got {error:?}");
-        };
-        assert!(
-            message.contains("retry shortly") && message.contains("activations are sealed"),
-            "{message}"
-        );
-        let response = axum::response::IntoResponse::into_response(
-            crate::controllers::ControllerError::from(error),
-        );
-        assert_eq!(
-            response.status(),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert!(
-            response
-                .headers()
-                .contains_key(axum::http::header::RETRY_AFTER)
-        );
+        for (case, node, engine, phase, cause) in [
+            (
+                "no node",
+                false,
+                None,
+                None,
+                crate::controllers::ControllerRetryAfterCause::NodeDrain,
+            ),
+            (
+                "no drain recorded",
+                true,
+                None,
+                None,
+                crate::controllers::ControllerRetryAfterCause::NodeDrainUntilUndrained,
+            ),
+            (
+                "a v2 drain",
+                true,
+                Some("v2"),
+                Some("draining"),
+                crate::controllers::ControllerRetryAfterCause::NodeDrain,
+            ),
+        ] {
+            let node_id = node.then(NodeId::new);
+            if let Some(node_id) = node_id {
+                sqlx::query(sql!(
+                    "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase,
+                                        drain_started_at, drain_engine, drain_status)
+                     VALUES ($1, '10.0.0.82', 'worker', 'k8s', 'ready', $3,
+                             CASE WHEN $3::TEXT IS NOT NULL THEN NOW() END, $2,
+                             CASE WHEN $2::TEXT IS NOT NULL
+                                  THEN '{\"generation\": 1, \"deadline_at\": 0}'::JSONB END)"
+                ))
+                .bind(node_id)
+                .bind(engine)
+                .bind(phase)
+                .execute(&pool)
+                .await?;
+            }
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+            ))
+            .bind(sandbox_id)
+            .bind(node_id)
+            .execute(&pool)
+            .await?;
+            let error = tokio::time::timeout(Duration::from_secs(5), wake(Duration::from_secs(60)))
+                .await
+                .expect("the sealed refusal ends the wait before its deadline")
+                .expect_err("a sealed node cannot wake the sandbox");
+            let SubstrateError::NodeSealed { message, .. } = &error else {
+                panic!("{case}: expected the retryable NodeSealed, got {error:?}");
+            };
+            assert!(
+                message.contains("retry shortly") && message.contains("activations are sealed"),
+                "{case}: {message}"
+            );
+            let error = crate::controllers::ControllerError::from(error);
+            assert_eq!(error.retry_after_cause(), Some(cause), "{case}");
+            let response = axum::response::IntoResponse::into_response(error);
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{case}"
+            );
+            assert!(
+                response
+                    .headers()
+                    .contains_key(axum::http::header::RETRY_AFTER),
+                "{case}"
+            );
+        }
         Ok(())
     }
 

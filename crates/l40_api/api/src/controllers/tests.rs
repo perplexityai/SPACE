@@ -263,7 +263,8 @@ fn demoting_after_a_side_effect_strips_the_whole_retryable_disposition() {
 
 /// A node's refusal of a VM activation because a drain sealed it reaches the
 /// caller as the drain gate's retryable 503, with a `Retry-After`, whichever
-/// way the call met it: a node RPC's status, or the substrate's error.
+/// way the call met it: a node RPC's status, or the substrate's error, an
+/// orphaned seal's included.
 #[test]
 fn a_sealed_nodes_refusal_is_the_drains_retryable_503() {
     use axum::response::IntoResponse as _;
@@ -271,12 +272,13 @@ fn a_sealed_nodes_refusal_is_the_drains_retryable_503() {
         "{} (generation 7); refusing the resume activation of sandbox s",
         pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER
     ));
-    for error in [
-        ControllerError::from(status),
+    let sealed = |orphaned| {
         ControllerError::from(super::substrate::SubstrateError::NodeSealed {
             message: "sealed".to_owned(),
-        }),
-    ] {
+            orphaned,
+        })
+    };
+    for error in [ControllerError::from(status), sealed(false), sealed(true)] {
         let response = error.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(

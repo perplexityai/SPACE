@@ -1493,6 +1493,12 @@ impl CreateSandboxExecutionError {
     }
 }
 
+/// `terminal_error.cause` an operation carries while a v2 node drain refuses
+/// it, recorded if the driver fails it instead of requeueing it. A `cause`,
+/// not a `reason`: the driver's envelope keeps its own `reason`, naming the
+/// bound that ended the wait.
+pub(crate) const NODE_DRAINING_V2_CAUSE: &str = "node_draining_v2";
+
 /// `terminal_error.reason` of an operation that named a template the caller
 /// may use but that has no published release at all.
 pub(crate) const TEMPLATE_HAS_NO_RELEASE_REASON: &str = "template_has_no_release";
@@ -1513,6 +1519,35 @@ fn controller_error_result(
         // Waiting for the pool to collect a slot holding this create's ID is
         // bounded by the pool's own sweep, so it is progress, not a failure.
         return PublicOperationExecutionResult::workflow_progress(error.to_string(), retry_after);
+    }
+    // A wait for the drain to make the sandbox durable routinely outlasts the
+    // attempt budget, so it is deferred: it spends no attempt and is bounded
+    // instead by the driver's deferral window, and by the kind's age deadline
+    // where it has one. A wait for the node's undrain spends the budget.
+    let node_drain_requeue = match error.retry_after_cause() {
+        Some(crate::controllers::ControllerRetryAfterCause::NodeDrain) => {
+            Some(PublicOperationRequeueReason::RetryDeferred)
+        }
+        Some(crate::controllers::ControllerRetryAfterCause::NodeDrainUntilUndrained) => {
+            Some(PublicOperationRequeueReason::TransientFailure)
+        }
+        _ => None,
+    };
+    if let Some(retry_after) = error.retry_after_header()
+        && let Some(requeue_reason) = node_drain_requeue
+    {
+        // Whichever bound ends the wait records the drain's error rather
+        // than `internal`.
+        let mut terminal_error = terminal_error_json(operation, error.to_string());
+        if let Some(fields) = terminal_error.as_object_mut() {
+            fields.insert("cause".into(), NODE_DRAINING_V2_CAUSE.into());
+        }
+        return PublicOperationExecutionResult {
+            terminal_error_code: Some(PublicErrorCode::ServiceUnavailable),
+            terminal_error_json: Some(terminal_error),
+            requeue_reason,
+            ..PublicOperationExecutionResult::retry(error.to_string(), retry_after)
+        };
     }
     if let Some(retry_after) = error.retry_after_header() {
         let result = PublicOperationExecutionResult::retry(error.to_string(), retry_after);
