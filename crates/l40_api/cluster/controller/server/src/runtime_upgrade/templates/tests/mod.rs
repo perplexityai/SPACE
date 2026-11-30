@@ -40,6 +40,15 @@ fn environments() -> (
     (catalog, e0, e1)
 }
 
+/// A release for [`Fixture::releases`]: its template, the byte its hash is
+/// made from, and its base's template and hash, if any.
+type Build<'a> = (&'a str, u8, Option<(&'a str, &'a str)>);
+
+/// The `sha256:` hash a release made from `byte` has.
+fn release_hash(byte: u8) -> String {
+    format!("sha256:{}", format!("{byte:02x}").repeat(32))
+}
+
 fn requirements(
     catalog: &[CompiledEnvironment],
     environment: EnvironmentReference,
@@ -148,16 +157,68 @@ impl Fixture {
         Ok(())
     }
 
+    /// [`Self::template`] of each of `names`, in one statement.
+    async fn templates(&self, names: &[String]) -> TestResult {
+        let ids: Vec<Uuid> = names.iter().map(|_| Uuid::now_v7()).collect();
+        sqlx::query(
+            "INSERT INTO templates (id, name) SELECT * FROM unnest($1::uuid[], $2::text[])",
+        )
+        .bind(&ids)
+        .bind(names)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     /// A release of `name` at a hash made from `byte`, bound to E0, with a
     /// storage location and its `metadata.json`, made from `base` when given.
+    /// Its id is a [`Uuid::now_v7`], which ascends within one process, so
+    /// releases are leased in the order they're made. The column default
+    /// orders releases made in the same millisecond at random.
     async fn release(
         &self,
         name: &str,
         byte: u8,
         base: Option<(&str, &str)>,
     ) -> TestResult<(Uuid, String)> {
-        let hash = format!("sha256:{}", format!("{byte:02x}").repeat(32));
-        self.release_at(name, hash, base).await
+        self.release_at(name, release_hash(byte), base).await
+    }
+
+    /// [`Self::release`] of each of `builds`, in one statement per table,
+    /// with ids ascending in `builds`' order.
+    async fn releases(&self, builds: &[Build<'_>]) -> TestResult<Vec<(Uuid, String)>> {
+        let ids: Vec<Uuid> = builds.iter().map(|_| Uuid::now_v7()).collect();
+        let names: Vec<&str> = builds.iter().map(|(name, _, _)| *name).collect();
+        let hashes: Vec<String> = builds
+            .iter()
+            .map(|(_, byte, _)| release_hash(*byte))
+            .collect();
+        let execution = requirements(&self.catalog, self.e0);
+        sqlx::query(
+            "INSERT INTO template_releases (id, template_name, type, hash, execution_metadata, created_at)
+             SELECT id, template_name, 'fc', hash, $4, clock_timestamp()
+             FROM unnest($1::uuid[], $2::text[], $3::text[]) AS build (id, template_name, hash)",
+        )
+        .bind(&ids)
+        .bind(&names)
+        .bind(&hashes)
+        .bind(serde_json::to_value(&execution)?)
+        .execute(self.pool())
+        .await?;
+        let mut locations = Vec::new();
+        for ((name, _, base), hash) in builds.iter().zip(&hashes) {
+            locations.push(self.publish(name, hash, *base)?);
+        }
+        sqlx::query(
+            "INSERT INTO template_release_storage_locations
+                 (template_release_id, storage_connection_string)
+             SELECT * FROM unnest($1::uuid[], $2::text[])",
+        )
+        .bind(&ids)
+        .bind(&locations)
+        .execute(self.pool())
+        .await?;
+        Ok(ids.into_iter().zip(hashes).collect())
     }
 
     /// [`Self::release`] at `hash` as spelled, bare or `sha256:`.
@@ -168,26 +229,35 @@ impl Fixture {
         base: Option<(&str, &str)>,
     ) -> TestResult<(Uuid, String)> {
         let execution = requirements(&self.catalog, self.e0);
-        let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO template_releases (template_name, type, hash, execution_metadata, created_at)
-             VALUES ($1, 'fc', $2, $3, clock_timestamp())
-             RETURNING id",
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO template_releases (id, template_name, type, hash, execution_metadata, created_at)
+             VALUES ($1, $2, 'fc', $3, $4, clock_timestamp())",
         )
+        .bind(id)
         .bind(name)
         .bind(&hash)
         .bind(serde_json::to_value(&execution)?)
-        .fetch_one(self.pool())
+        .execute(self.pool())
         .await?;
-        let prefix = format!("space/templates/{name}/{hash}");
+        let location = self.publish(name, &hash, base)?;
         sqlx::query(
             "INSERT INTO template_release_storage_locations
                  (template_release_id, storage_connection_string)
              VALUES ($1, $2)",
         )
         .bind(id)
-        .bind(format!("s3://{BUCKET}/{prefix}?region=us-east-1"))
+        .bind(location)
         .execute(self.pool())
         .await?;
+        Ok((id, hash))
+    }
+
+    /// Put the `metadata.json` and `manifest.json` of `name` at `hash`, made
+    /// from `base` when given, and return its storage location.
+    fn publish(&self, name: &str, hash: &str, base: Option<(&str, &str)>) -> TestResult<String> {
+        let execution = requirements(&self.catalog, self.e0);
+        let prefix = format!("space/templates/{name}/{hash}");
         let mut document = TemplateMetadata {
             id: name.to_owned(),
             name: name.to_owned(),
@@ -212,7 +282,7 @@ impl Fixture {
             &format!("{prefix}/metadata.json"),
             serde_json::to_vec(&document)?,
         );
-        Ok((id, hash))
+        Ok(format!("s3://{BUCKET}/{prefix}?region=us-east-1"))
     }
 
     async fn manual_pool(&self, release: Uuid) -> TestResult {

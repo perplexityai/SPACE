@@ -54,7 +54,8 @@ async fn a_derived_template_is_twinned_after_its_base() -> TestResult {
 }
 
 /// Builds don't cap a lineage's depth, so a deep one moves too, even when its
-/// deepest descendant is leased first: its item twins every base on the way.
+/// deepest descendant is leased first: its item twins every base on the way,
+/// and each base's own item then finds its twin in place.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deep_lineage_is_twinned_from_its_deepest_descendant() -> TestResult {
     let Some(fixture) = Fixture::new().await? else {
@@ -66,41 +67,49 @@ async fn a_deep_lineage_is_twinned_from_its_deepest_descendant() -> TestResult {
     let name = |level: u8| format!("level-{level}");
     let hash = |level: u8| format!("sha256:{}", format!("{:02x}", level + 1).repeat(32));
     // The deepest first, so its item has the lowest id and is leased first.
-    for level in (0..DEPTH).rev() {
-        fixture.template(&name(level)).await?;
-    }
-    for level in (0..DEPTH).rev() {
-        let base = level.checked_sub(1).map(|base| (name(base), hash(base)));
-        let (_, made) = fixture
-            .release(
-                &name(level),
+    let levels: Vec<u8> = (0..DEPTH).rev().collect();
+    let names: Vec<String> = levels.iter().map(|level| name(*level)).collect();
+    fixture.templates(&names).await?;
+    let bases: Vec<Option<(String, String)>> = levels
+        .iter()
+        .map(|level| level.checked_sub(1).map(|base| (name(base), hash(base))))
+        .collect();
+    let builds: Vec<Build<'_>> = levels
+        .iter()
+        .zip(&names)
+        .zip(&bases)
+        .map(|((level, name), base)| {
+            (
+                name.as_str(),
                 level + 1,
                 base.as_ref()
                     .map(|(name, hash)| (name.as_str(), hash.as_str())),
             )
-            .await?;
-        assert_eq!(made, hash(level));
+        })
+        .collect();
+    for (level, (_, made)) in levels.iter().zip(fixture.releases(&builds).await?) {
+        assert_eq!(made, hash(*level));
     }
     fixture.set_default(fixture.e1).await?;
-    let campaign = fixture.campaign(CampaignPhase::Rolling, 1).await?;
+    let campaign = fixture
+        .campaign(CampaignPhase::Canary, i64::from(DEPTH))
+        .await?;
     let reconciler = fixture.reconciler();
-    for _ in 0..(3 * usize::from(DEPTH)) {
-        fixture.tick(&reconciler).await;
-        if fixture.phase(campaign).await? == "completed" {
-            break;
-        }
-    }
-    assert_eq!(fixture.phase(campaign).await?, "completed");
+
+    // The canary leases one item, the deepest descendant's, which makes
+    // every twin.
+    fixture.tick(&reconciler).await;
+    let mut twins = Vec::new();
     let mut created = Vec::new();
     for level in 0..DEPTH {
-        let (_, at) = fixture
+        let (twin, at) = fixture
             .twin(&name(level), &hash(level))
             .await?
-            .ok_or_else(|| format!("level {level} has no twin"))?;
+            .ok_or_else(|| format!("level {level} has no twin after the first lease"))?;
+        twins.push(twin);
         created.push(at);
     }
-    // The deepest descendant's item made them all, root first: each base's
-    // twin committed before its derived build's.
+    // Root first: each base's twin committed before its derived build's.
     for level in 1..usize::from(DEPTH) {
         assert!(
             created[level - 1] < created[level],
@@ -108,7 +117,73 @@ async fn a_deep_lineage_is_twinned_from_its_deepest_descendant() -> TestResult {
             level
         );
     }
-    assert_eq!(fixture.counts(campaign).await?.failed, 0);
+    let counts = fixture.counts(campaign).await?;
+    assert_eq!(
+        (counts.done, counts.pending),
+        (1, u64::from(DEPTH) - 1),
+        "one item made the lineage's twins"
+    );
+    let written = fixture.objects.writes();
+    assert_eq!(
+        written.len(),
+        usize::from(DEPTH),
+        "each twin's metadata.json, once: {written:?}"
+    );
+
+    // The bases' own items need nothing of each other, so once resumed
+    // the campaign leases them all at once rather than one a tick.
+    store::resume_campaign(
+        &Db::from(fixture.pool().clone()),
+        campaign,
+        &PhaseChange::default(),
+        false,
+    )
+    .await?;
+    let mut ticks = 0;
+    while ticks < 3 * usize::from(DEPTH) && fixture.phase(campaign).await? != "completed" {
+        fixture.tick(&reconciler).await;
+        ticks += 1;
+    }
+    assert_eq!(fixture.phase(campaign).await?, "completed");
+    assert!(
+        ticks <= 3,
+        "the resumed campaign took {ticks} ticks to complete"
+    );
+    let counts = fixture.counts(campaign).await?;
+    assert_eq!(
+        (counts.done, counts.failed, counts.skipped),
+        (u64::from(DEPTH), 0, 0)
+    );
+    // Each item was charged one attempt, so none failed and was retried.
+    let leases: i64 = sqlx::query_scalar(
+        "SELECT sum(attempts)::bigint FROM runtime_upgrade_items WHERE campaign_id = $1",
+    )
+    .bind(campaign)
+    .fetch_one(fixture.pool())
+    .await?;
+    assert_eq!(leases, i64::from(DEPTH));
+    // Each found the twin the first item made, and wrote no metadata of its
+    // own.
+    let on_target: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM template_releases
+         WHERE execution_metadata->>'environment' = $1",
+    )
+    .bind(fixture.e1.to_string())
+    .fetch_one(fixture.pool())
+    .await?;
+    assert_eq!(on_target, i64::from(DEPTH), "one twin per level");
+    for level in 0..DEPTH {
+        let (twin, _) = fixture
+            .twin(&name(level), &hash(level))
+            .await?
+            .ok_or_else(|| format!("level {level} lost its twin"))?;
+        assert_eq!(twin, twins[usize::from(level)], "level {level}");
+    }
+    assert_eq!(
+        fixture.objects.writes(),
+        written,
+        "the bases' own items wrote no metadata"
+    );
     Ok(())
 }
 
