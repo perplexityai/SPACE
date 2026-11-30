@@ -44,6 +44,7 @@ use pplx_space_sandbox_store::drain::{
 };
 use pplx_space_sandbox_store::evacuation_candidates::EvacuationCandidate;
 use pplx_space_sandbox_store::evacuation_restores::RestorePendingEvacuation;
+use pplx_space_sandbox_store::lost::write_off_lost_sandboxes;
 use pplx_space_sandbox_store::node_local_backup_pending::QueuedBackupCandidate;
 use pplx_space_sandbox_store::stopped_evacuations::{LongestStall, StoppedEvacuationRow};
 use pplx_space_snapshot_model::{ArtifactKind, BackupSource, LocalArtifactId};
@@ -54,12 +55,18 @@ use pplx_space_node_api_client::NodeApiClient;
 use sqlx::PgPool;
 
 use pplx_space_sandbox_residency::{
-    active_resident_predicate, occupies_node_predicate, resident_lifecycle, resident_lifecycle_strs,
+    active_resident_predicate, gone_node_failable_resident_lifecycle_strs, occupies_node_predicate,
+    resident_lifecycle, resident_lifecycle_strs,
+};
+
+use crate::gone_node_write_off::{
+    begin_verified_gone_node_tx, fail_gone_node_residents_tx, release_gone_node_created_residents,
+    warn_or_propagate_followup_err,
 };
 
 use super::{
-    DrainingNode, NON_EVACUATABLE_RESIDENT_LIFECYCLES, NodeDrainSink, PHASE_DRAINED,
-    PHASE_DRAINING, PromoteError, ResidencyEvidence, ResidentSandboxCounts,
+    DrainingNode, GoneNodeResidentGiveup, NON_EVACUATABLE_RESIDENT_LIFECYCLES, NodeDrainSink,
+    PHASE_DRAINED, PHASE_DRAINING, PromoteError, ResidencyEvidence, ResidentSandboxCounts,
     SUSPEND_EVACUABLE_LIFECYCLES, TerminationBlockingResidents, enabled_evacuable_lifecycles,
     is_evacuable_lifecycle, is_suspend_evacuable_lifecycle,
 };
@@ -1131,6 +1138,7 @@ pub struct SubstrateSink {
     /// only while it's on, and by `tear_down_stopped_local_copy`, which
     /// releases a node's copy only while it's on.
     replace_stopped_evacuations: bool,
+    fail_gone_node_stopped_residents: bool,
 }
 
 enum SubstrateSinkBackend {
@@ -1487,7 +1495,13 @@ impl SubstrateSink {
             termination_blocking_gate,
             evacuate_stopped_residents,
             replace_stopped_evacuations,
+            fail_gone_node_stopped_residents: false,
         }
+    }
+
+    pub fn with_fail_gone_node_stopped_residents(mut self, enabled: bool) -> Self {
+        self.fail_gone_node_stopped_residents = enabled;
+        self
     }
 
     #[cfg(test)]
@@ -1507,6 +1521,7 @@ impl SubstrateSink {
             termination_blocking_gate: true,
             evacuate_stopped_residents: true,
             replace_stopped_evacuations: true,
+            fail_gone_node_stopped_residents: false,
         }
     }
 
@@ -1531,6 +1546,7 @@ impl SubstrateSink {
             termination_blocking_gate: true,
             evacuate_stopped_residents: true,
             replace_stopped_evacuations: true,
+            fail_gone_node_stopped_residents: false,
         }
     }
 
@@ -2561,6 +2577,31 @@ impl SubstrateSink {
 
         Ok(RestoreOutcome::Restored)
     }
+
+    pub(super) async fn fail_resident_sandboxes_on_gone_node_rows(
+        &self,
+        node_id: NodeId,
+        expected_uid: Option<&str>,
+    ) -> Result<Vec<(SandboxId, String)>, sqlx::Error> {
+        let lifecycles =
+            gone_node_failable_resident_lifecycle_strs(self.fail_gone_node_stopped_residents);
+        fail_gone_node_residents_tx(
+            &self.pool,
+            node_id,
+            PHASE_DRAINING,
+            &lifecycles,
+            expected_uid,
+        )
+        .await
+    }
+
+    pub(super) async fn release_gone_node_created_residents_rows(
+        &self,
+        node_id: NodeId,
+        expected_uid: Option<&str>,
+    ) -> Result<(Vec<SandboxId>, bool), sqlx::Error> {
+        release_gone_node_created_residents(&self.pool, node_id, PHASE_DRAINING, expected_uid).await
+    }
 }
 
 impl NodeDrainSink for SubstrateSink {
@@ -3107,17 +3148,10 @@ impl NodeDrainSink for SubstrateSink {
         &self,
         node_id: NodeId,
         expected_uid: Option<&str>,
-    ) -> Result<u64, sqlx::Error> {
-        // Single source of truth for the resident set, rendered to its wire
-        // forms at this boundary because the parameter is a `text[]`.
-        let lifecycle_strs = resident_lifecycle_strs();
-        let claimed = drain::fail_resident_sandboxes_on_gone_node(
-            &self.pool,
-            node_id,
-            &lifecycle_strs,
-            expected_uid,
-        )
-        .await?;
+    ) -> Result<GoneNodeResidentGiveup, sqlx::Error> {
+        let claimed = self
+            .fail_resident_sandboxes_on_gone_node_rows(node_id, expected_uid)
+            .await?;
 
         let node_label = node_id.to_string();
         for (sandbox_id, prev_lifecycle) in &claimed {
@@ -3139,7 +3173,26 @@ impl NodeDrainSink for SubstrateSink {
             );
         }
 
-        Ok(claimed.len() as u64)
+        let complete = match self
+            .release_gone_node_created_residents_rows(node_id, expected_uid)
+            .await
+        {
+            Ok((_, complete)) => complete,
+            Err(err) => {
+                warn_or_propagate_followup_err(
+                    claimed.len(),
+                    node_id,
+                    "node_drain_release_created_residents",
+                    err,
+                )?;
+                false
+            }
+        };
+
+        Ok(GoneNodeResidentGiveup {
+            failed: claimed.len() as u64,
+            complete,
+        })
     }
 
     /// Terminalize in-flight suspend-snapshot uploads sourced from a gone
@@ -3170,13 +3223,20 @@ impl NodeDrainSink for SubstrateSink {
         node_id: NodeId,
         expected_uid: Option<&str>,
     ) -> Result<u64, sqlx::Error> {
+        let Some(mut tx) =
+            begin_verified_gone_node_tx(&self.pool, node_id, PHASE_DRAINING, expected_uid).await?
+        else {
+            return Ok(0);
+        };
         let flipped = snapshot_lost::fail_inflight_uploads_from_gone_node(
-            &self.pool,
+            &mut *tx,
             node_id,
             expected_uid,
             GONE_NODE_UPLOAD_FAILURE_REASON,
+            pplx_space_sandbox_store::lost::DEAD_UPLOAD_SETTLE,
         )
         .await?;
+        tx.commit().await?;
 
         let node_label = node_id.to_string();
         for FailedUpload {
@@ -3268,13 +3328,27 @@ impl NodeDrainSink for SubstrateSink {
         source_node_id: NodeId,
         expected_uid: Option<&str>,
     ) -> Result<u64, sqlx::Error> {
+        let Some(mut tx) =
+            begin_verified_gone_node_tx(&self.pool, source_node_id, PHASE_DRAINING, expected_uid)
+                .await?
+        else {
+            return Ok(0);
+        };
+        if !sandbox_store::row_locks::lock_exists(&mut *tx, sandbox_id).await? {
+            tx.rollback().await?;
+            return Ok(0);
+        }
         let flipped = drain::mark_sandbox_lost_on_gone_node(
-            &self.pool,
+            &mut *tx,
             sandbox_id,
             source_node_id,
             expected_uid,
         )
         .await?;
+        if flipped > 0 {
+            write_off_lost_sandboxes(&mut *tx, source_node_id, &[sandbox_id]).await?;
+        }
+        tx.commit().await?;
         if flipped > 0 {
             // The WHERE guard pins the pre-flip lifecycle to `suspended`.
             emit_node_drain_event(
@@ -3312,14 +3386,21 @@ impl NodeDrainSink for SubstrateSink {
         settle: PositiveDuration,
         expected_uid: Option<&str>,
     ) -> Result<u64, sqlx::Error> {
+        let Some(mut tx) =
+            begin_verified_gone_node_tx(&self.pool, source_node_id, PHASE_DRAINING, expected_uid)
+                .await?
+        else {
+            return Ok(0);
+        };
         let flipped = drain::adopt_remote_snapshot_on_gone_node(
-            &self.pool,
+            &mut *tx,
             sandbox_id,
             source_node_id,
             settle,
             expected_uid,
         )
         .await?;
+        tx.commit().await?;
         if flipped == 0 {
             return Ok(0);
         }

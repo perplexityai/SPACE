@@ -15,7 +15,10 @@ use pplx_space_snapshot_store::lost::{
 };
 use sqlx::PgPool;
 
-use crate::gone_node_write_off::{emit_lost_and_failed, node_identity_holds};
+use crate::gone_node_write_off::{
+    emit_lost_and_failed, fail_gone_node_residents_tx, node_identity_holds,
+    release_gone_node_created_residents, warn_or_propagate_followup_err,
+};
 
 use super::{
     DRAIN_KEEP_ANNOTATION, DrainKeepAnnotationLookup, DrainKeepStatus, DrainedNodeTerminatorSink,
@@ -65,13 +68,24 @@ pub struct NodeDbStore {
     /// gate used, or a node converges past that gate and parks here — see
     /// `pplx_space_sandbox_residency::active_resident_predicate`.
     residency_evidence: ResidencyEvidence,
+    fail_gone_node_stopped_residents: bool,
 }
 
 impl NodeDbStore {
+    #[cfg(test)]
     pub fn new(pool: PgPool, residency_evidence: ResidencyEvidence) -> Self {
+        Self::with_fail_gone_node_stopped_residents(pool, residency_evidence, false)
+    }
+
+    pub fn with_fail_gone_node_stopped_residents(
+        pool: PgPool,
+        residency_evidence: ResidencyEvidence,
+        fail_gone_node_stopped_residents: bool,
+    ) -> Self {
         Self {
             pool,
             residency_evidence,
+            fail_gone_node_stopped_residents,
         }
     }
 }
@@ -178,6 +192,48 @@ impl DrainedNodeTerminatorSink for NodeDbStore {
         node_id: NodeId,
         expected_uid: Option<String>,
     ) -> Result<Vec<SandboxId>, sqlx::Error> {
+        let mut ids = self
+            .mark_unrecoverable_suspended_lost(node_id, expected_uid.as_deref())
+            .await?;
+        if self.fail_gone_node_stopped_residents {
+            match self
+                .mark_unrecoverable_residents_lost(node_id, expected_uid.as_deref())
+                .await
+            {
+                Ok(resident_ids) => ids.extend(resident_ids),
+                Err(err) => warn_or_propagate_followup_err(
+                    ids.len(),
+                    node_id,
+                    "drained_node_terminator_residents_mark_lost",
+                    err,
+                )?,
+            }
+        }
+        if let Err(err) = release_gone_node_created_residents(
+            &self.pool,
+            node_id,
+            PHASE_DRAINED,
+            expected_uid.as_deref(),
+        )
+        .await
+        {
+            warn_or_propagate_followup_err(
+                ids.len(),
+                node_id,
+                "drained_node_terminator_release_created_residents",
+                err,
+            )?;
+        }
+        Ok(ids)
+    }
+}
+
+impl NodeDbStore {
+    async fn mark_unrecoverable_suspended_lost(
+        &self,
+        node_id: NodeId,
+        expected_uid: Option<&str>,
+    ) -> Result<Vec<SandboxId>, sqlx::Error> {
         // Intentionally does NOT bump `placement_changed_at`, matching
         // node_drain's mark-lost: that column tracks placement, and bumping
         // it here could mask freshness checks if a future read path still
@@ -215,14 +271,7 @@ impl DrainedNodeTerminatorSink for NodeDbStore {
         // the undrain/reflector UPDATE until this transaction commits (or
         // waits for theirs and then re-reads the latest committed version,
         // refusing on drift).
-        if !node_identity_holds(
-            &mut tx,
-            node_id,
-            Some(PHASE_DRAINED),
-            expected_uid.as_deref(),
-        )
-        .await?
-        {
+        if !node_identity_holds(&mut tx, node_id, Some(PHASE_DRAINED), expected_uid).await? {
             tx.rollback().await?;
             return Ok(Vec::new());
         }
@@ -274,7 +323,7 @@ impl DrainedNodeTerminatorSink for NodeDbStore {
         let ids = lost::mark_unrecoverable_sandboxes_lost(
             &mut *tx,
             node_id,
-            expected_uid.as_deref(),
+            expected_uid,
             &claimed,
             DEAD_UPLOAD_SETTLE,
         )
@@ -295,6 +344,33 @@ impl DrainedNodeTerminatorSink for NodeDbStore {
             emit_lost_and_failed(*sandbox_id, details, "drained_node_terminator");
         }
         Ok(ids)
+    }
+
+    async fn mark_unrecoverable_residents_lost(
+        &self,
+        node_id: NodeId,
+        expected_uid: Option<&str>,
+    ) -> Result<Vec<SandboxId>, sqlx::Error> {
+        let lifecycles = [pplx_space_sandbox_model::SandboxLifecycle::Stopped.as_str()];
+        let flips = fail_gone_node_residents_tx(
+            &self.pool,
+            node_id,
+            PHASE_DRAINED,
+            &lifecycles,
+            expected_uid,
+        )
+        .await?;
+        let node_label = node_id.to_string();
+        for (sandbox_id, from_lifecycle) in &flips {
+            let details = SandboxEventDetails::default()
+                .with_from_state(from_lifecycle)
+                .with_to_state("failed")
+                .source_node_id(node_label.clone())
+                .reason("gone_node_unrecoverable")
+                .trigger(SandboxEventTrigger::System);
+            emit_lost_and_failed(*sandbox_id, details, "drained_node_terminator");
+        }
+        Ok(flips.into_iter().map(|(id, _)| id).collect())
     }
 }
 

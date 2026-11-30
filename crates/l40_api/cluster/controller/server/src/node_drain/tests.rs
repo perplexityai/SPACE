@@ -267,10 +267,10 @@ struct FakeSink {
     // KubeNodeGone bulk give-up fired with the uid the EC2 cross-check
     // observed.
     failed_on_gone_node_calls: StdMutex<Vec<(NodeId, Option<String>)>>,
-    // Per-node queue of counts the next
-    // `fail_resident_sandboxes_on_gone_node` call reports flipped.
-    // Empty queue = 0 rows (nothing resident matched).
-    fail_on_gone_node_returns: StdMutex<HashMap<NodeId, Vec<u64>>>,
+    // Per-node queue of outcomes the next
+    // `fail_resident_sandboxes_on_gone_node` call reports.
+    fail_on_gone_node_returns:
+        StdMutex<HashMap<NodeId, Vec<Result<GoneNodeResidentGiveup, &'static str>>>>,
     // Recorded `(sandbox_id, source_node_id, expected_uid)` per
     // `mark_sandbox_lost_on_gone_node` call.
     marked_lost_on_gone_node: StdMutex<Vec<(SandboxId, NodeId, Option<String>)>>,
@@ -693,12 +693,20 @@ impl FakeSink {
     /// Enqueue the flipped-row count the next
     /// `fail_resident_sandboxes_on_gone_node` call reports for `node`.
     fn enqueue_fail_on_gone_node(&self, node: NodeId, count: u64) {
+        self.enqueue_fail_on_gone_node_outcome(node, Ok(GoneNodeResidentGiveup::complete(count)));
+    }
+
+    fn enqueue_fail_on_gone_node_outcome(
+        &self,
+        node: NodeId,
+        outcome: Result<GoneNodeResidentGiveup, &'static str>,
+    ) {
         self.fail_on_gone_node_returns
             .lock()
             .unwrap()
             .entry(node)
             .or_default()
-            .push(count);
+            .push(outcome);
     }
 
     /// `(sandbox_id, source_node_id, expected_uid)` recorded for every
@@ -1429,7 +1437,7 @@ impl NodeDrainSink for FakeSink {
         &self,
         node_id: NodeId,
         expected_uid: Option<&str>,
-    ) -> Result<u64, sqlx::Error> {
+    ) -> Result<GoneNodeResidentGiveup, sqlx::Error> {
         self.failed_on_gone_node_calls
             .lock()
             .unwrap()
@@ -1438,11 +1446,18 @@ impl NodeDrainSink for FakeSink {
         // has drifted out of `drain_phase = 'draining'`.
         let current_phase = self.node_state.lock().unwrap().get(&node_id).cloned();
         if current_phase.as_deref() != Some(PHASE_DRAINING) {
-            return Ok(0);
+            return Ok(GoneNodeResidentGiveup {
+                failed: 0,
+                complete: false,
+            });
         }
         let mut guard = self.fail_on_gone_node_returns.lock().unwrap();
         let entry = guard.entry(node_id).or_default();
-        Ok(if entry.is_empty() { 0 } else { entry.remove(0) })
+        if entry.is_empty() {
+            Ok(GoneNodeResidentGiveup::complete(0))
+        } else {
+            entry.remove(0).map_err(|m| sqlx::Error::Protocol(m.into()))
+        }
     }
 
     async fn mark_sandbox_lost_on_gone_node(
@@ -1546,6 +1561,7 @@ struct FakeInstanceLookup {
 
 impl FakeInstanceLookup {
     fn set_gone(&self, node: NodeId, expected_uid: Option<&str>) {
+        self.errors.lock().unwrap().remove(&node);
         self.states.lock().unwrap().insert(
             node,
             NodeInstanceState {
@@ -1635,6 +1651,7 @@ fn config_enabled(max_per_node: usize, max_per_cluster: usize) -> ReconcilerConf
         // Not read by `Reconciler` either: the sink holds its own copy, and
         // `store::stopped_evacuation_tests` owns the gate.
         replace_stopped_evacuations: true,
+        fail_gone_node_stopped_residents: false,
         tick: Duration::from_millis(1),
         max_per_node,
         max_per_cluster,
@@ -1785,6 +1802,7 @@ fn c6_stopped_evacuation_flag_is_read_from_the_config_environment() {
     const EVACUATE: &str = "SPACE_NODE_DRAIN_EVACUATE_STOPPED_RESIDENTS";
     const GATE: &str = "SPACE_NODE_DRAIN_TERMINATION_BLOCKING_GATE";
     const REPLACE: &str = "SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS";
+    const FAIL_GONE: &str = "SPACE_NODE_DRAIN_FAIL_GONE_NODE_STOPPED_RESIDENTS";
     let config_with = |flags: &[&str]| {
         let mut env = pplx_space_test_env::TestEnv::default();
         for flag in flags {
@@ -1796,11 +1814,13 @@ fn c6_stopped_evacuation_flag_is_read_from_the_config_environment() {
     let unset = config_with(&[]);
     assert!(!unset.evacuate_stopped_residents);
     assert!(!unset.replace_stopped_evacuations);
+    assert!(!unset.fail_gone_node_stopped_residents);
     assert!(!unset.evacuates_stopped_residents());
 
     let all = config_with(&[EVACUATE, GATE, REPLACE]);
     assert!(all.replace_stopped_evacuations);
     assert!(all.evacuates_stopped_residents());
+    assert!(!all.fail_gone_node_stopped_residents);
 
     for missing in [EVACUATE, GATE, REPLACE] {
         let flags: Vec<&str> = [EVACUATE, GATE, REPLACE]
@@ -1813,9 +1833,9 @@ fn c6_stopped_evacuation_flag_is_read_from_the_config_environment() {
         );
     }
 
-    // Re-placement reads only its own flag: it finishes evacuations opened
-    // while the others were on.
+    // Re-placement and gone-node stopped fail each read only their own flag.
     assert!(config_with(&[REPLACE]).replace_stopped_evacuations);
+    assert!(config_with(&[FAIL_GONE]).fail_gone_node_stopped_residents);
 }
 
 #[test]
@@ -2065,7 +2085,7 @@ impl NodeDrainSink for ArcSink {
         &self,
         n: NodeId,
         expected_uid: Option<&str>,
-    ) -> Result<u64, sqlx::Error> {
+    ) -> Result<GoneNodeResidentGiveup, sqlx::Error> {
         self.0
             .fail_resident_sandboxes_on_gone_node(n, expected_uid)
             .await
@@ -5562,6 +5582,37 @@ async fn g7_gone_node_recovery_converges_to_drained() {
         reconciler.sink.current_state(node).as_deref(),
         Some(PHASE_DRAINED)
     );
+}
+
+#[tokio::test]
+async fn g7b_gone_node_holds_draining_until_created_release_completes() {
+    let node = NodeId::new();
+    let sink = FakeSink::new();
+    sink.set_initial_state(node, PHASE_DRAINING);
+    sink.set_draining_list(vec![node]);
+    sink.set_cordon_kube_node_gone(node);
+    sink.enqueue_fail_on_gone_node_outcome(
+        node,
+        Ok(GoneNodeResidentGiveup {
+            failed: 1,
+            complete: false,
+        }),
+    );
+    sink.enqueue_fail_on_gone_node_outcome(node, Err("created release error"));
+    let lookup = Arc::new(FakeInstanceLookup::default());
+    lookup.set_gone(node, Some("uid-1"));
+    let reconciler = reconciler_with_lookup(sink, Arc::clone(&lookup));
+
+    let r1 = reconciler.tick().await;
+    assert_eq!(r1.kube_node_gone_failed_sandboxes, 1);
+    assert_eq!(r1.drained_transitions, 0);
+    assert_eq!(reconciler.tick().await.drained_transitions, 0);
+    lookup.fail(node);
+    assert_eq!(reconciler.tick().await.drained_transitions, 0);
+    lookup.set_gone(node, Some("uid-1"));
+    assert_eq!(reconciler.tick().await.drained_transitions, 1);
+    let st = reconciler.sink.current_state(node);
+    assert_eq!(st.as_deref(), Some(PHASE_DRAINED));
 }
 
 #[tokio::test]

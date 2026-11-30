@@ -1905,6 +1905,48 @@ pub fn current_disk_artifact_backup_ready(sandbox_alias: &str) -> String {
     matching_ready_backup_of_type_exists(sandbox_alias, "disk")
 }
 
+/// Two-valued (`TRUE` / `FALSE`) SQL fragment evaluating to TRUE iff
+/// `sandbox_alias` has any ready `full` or `disk` snapshot with a non-orphaned
+/// storage location ([`snapshot_has_durable_copy`]), regardless of artifact pin
+/// or placement freshness.
+pub fn any_durable_snapshot_exists(sandbox_alias: &str) -> String {
+    let durable = snapshot_has_durable_copy("sn");
+    format!(
+        "EXISTS (SELECT 1 FROM snapshots sn WHERE sn.sandbox_id = {sandbox_alias}.id \
+         AND sn.type IN ('full', 'disk') AND {durable})"
+    )
+}
+
+/// Two-valued (`TRUE` / `FALSE`) SQL fragment evaluating to TRUE iff the
+/// `stopped` resident `sandbox_alias` must be spared by a gone-node resident
+/// give-up on `node_placeholder` ([`any_durable_snapshot_exists`] holds, so
+/// older durable `full` or `disk` bytes park for an operator just like
+/// superseded-pin `suspended` rows, or a non-fork `full` / `disk` upload is
+/// `creating` within `settle_param` seconds or current-placement `creating`
+/// from another node).
+pub fn gone_node_stopped_resident_spared(
+    sandbox_alias: &str,
+    node_placeholder: &str,
+    settle_param: &str,
+) -> String {
+    let any_durable = any_durable_snapshot_exists(sandbox_alias);
+    let matches = inflight_snapshot_matches_current_suspend(sandbox_alias);
+    let stopped = SandboxLifecycle::Stopped.as_str();
+    format!(
+        "({sandbox_alias}.lifecycle = '{stopped}' \
+          AND ({any_durable} \
+               OR EXISTS (SELECT 1 FROM snapshots sn \
+                           WHERE sn.sandbox_id = {sandbox_alias}.id \
+                             AND sn.type IN ('full', 'disk') AND sn.state = 'creating' \
+                             AND sn.artifact_origin IS DISTINCT FROM 'fork' \
+                             AND (COALESCE(sn.last_attempt_at, sn.timestamp) \
+                                      >= NOW() - make_interval(secs => {settle_param}::BIGINT) \
+                                  OR (sn.source_node_id IS NOT NULL \
+                                      AND sn.source_node_id IS DISTINCT FROM {node_placeholder} \
+                                      AND {matches})))))"
+    )
+}
+
 /// Returns a self-contained `EXISTS(...)` SQL fragment evaluating to TRUE iff
 /// the sandbox row aliased as `sandbox_alias` has **any** suspend snapshot
 /// whose durable upload is still in flight — a `type='full'` snapshot in

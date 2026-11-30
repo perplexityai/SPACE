@@ -13,8 +13,11 @@
 
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::SnapshotId;
+use pplx_space_sql_locator::sql;
 
-use crate::{fresh_ready_snapshot_exists, portable_for_restore_affinity};
+use crate::{
+    fresh_ready_snapshot_exists, gone_node_stopped_resident_spared, portable_for_restore_affinity,
+};
 use pplx_space_db_test_fixtures::pg_test_db;
 use sqlx::PgPool;
 use time::{Duration as TimeDuration, OffsetDateTime};
@@ -448,5 +451,49 @@ async fn portability_requires_backup_for_the_current_local_artifact() -> TestRes
     .await?;
 
     assert!(eval_fresh_ready_snapshot_exists(pool, sandbox_id).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gone_node_stopped_resident_spared_ages_out_null_source_creating_disk() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let (gone_node, other_node) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(sql!("INSERT INTO nodes (id, address, role, managed_by) VALUES ($1, '192.0.2.61'::INET, 'worker', 'k8s'), ($2, '192.0.2.62'::INET, 'worker', 'k8s')")).bind(gone_node).bind(other_node).execute(pool).await?;
+    let (sbx, snap_id) = (SandboxId::new(), SnapshotId::new());
+    let now = OffsetDateTime::now_utc();
+    let (placed_ts, snap_ts) = (
+        now - TimeDuration::hours(1),
+        now - TimeDuration::minutes(10),
+    );
+    insert_sandbox(pool, sbx, "stopped", Some(placed_ts)).await?;
+    sqlx::query(sql!("INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, source_node_id) VALUES ($1, $2, 'disk', 'creating', $3, NULL)")).bind(snap_id).bind(sbx).bind(snap_ts).execute(pool).await?;
+
+    let pred = gone_node_stopped_resident_spared("s", "$2", "$3");
+    let q = format!("SELECT {pred} FROM sandboxes s WHERE s.id = $1");
+    let eval = |secs: i64| {
+        let q = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql!(q.as_str())));
+        q.bind(sbx).bind(gone_node).bind(secs).fetch_one(pool)
+    };
+    assert!(!eval(60).await? && eval(3600).await?);
+    let q_src = sql!("UPDATE snapshots SET source_node_id = $2 WHERE id = $1");
+    sqlx::query(q_src)
+        .bind(snap_id)
+        .bind(other_node)
+        .execute(pool)
+        .await?;
+    assert!(eval(60).await?);
+    let q_now = sql!("UPDATE sandboxes SET placement_changed_at = NOW() WHERE id = $1");
+    sqlx::query(q_now).bind(sbx).execute(pool).await?;
+    assert!(!eval(60).await? && eval(3600).await?);
+
+    for snap_type in ["full", "disk"] {
+        let older_id = SnapshotId::new();
+        sqlx::query(sql!("WITH ins AS (INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind, artifact_origin) VALUES ($1, $2, $3, 'ready', $4, $5, $3, 'stop') RETURNING id) INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string) SELECT id, 's3://test-bucket/older' FROM ins")).bind(older_id).bind(sbx).bind(snap_type).bind(snap_ts).bind(Uuid::now_v7()).execute(pool).await?;
+        assert!(eval(60).await?);
+        let q_fail = sql!("UPDATE snapshots SET state = 'failed' WHERE id = $1");
+        sqlx::query(q_fail).bind(older_id).execute(pool).await?;
+        assert!(!eval(60).await?);
+    }
     Ok(())
 }

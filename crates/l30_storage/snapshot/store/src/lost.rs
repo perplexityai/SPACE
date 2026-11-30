@@ -74,6 +74,28 @@ where
     .await?)
 }
 
+/// Lock, `FOR UPDATE` in id order, every non-fork `creating` `full` or `disk`
+/// upload of `ids` from any node until the caller's open transaction ends.
+pub async fn lock_creating_non_fork_uploads<C>(
+    tx: &mut C,
+    ids: &[SandboxId],
+) -> Result<Vec<SnapshotId>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT id FROM snapshots
+          WHERE sandbox_id = ANY($1)
+            AND type IN ('full', 'disk')
+            AND state = 'creating'
+            AND artifact_origin IS DISTINCT FROM 'fork'
+          ORDER BY id FOR UPDATE"
+    ))
+    .bind(ids)
+    .fetch_all(tx.into_sqlx())
+    .await?)
+}
+
 /// Finalize `failed` the dead uploads `node_id` left for `ids`, which were
 /// flipped to `failed` in this transaction because `node_id` is gone. Run it
 /// after the flip, in the flip's transaction.
@@ -112,6 +134,60 @@ where
     Ok(())
 }
 
+/// Finalize `failed` dead non-fork `disk` uploads `node_id` (or no recorded
+/// source node) left for `ids` quiet past `dead_upload_settle`. Open tx required.
+pub async fn fail_quiet_disk_uploads_from_node<C>(
+    tx: &mut C,
+    node_id: NodeId,
+    ids: &[SandboxId],
+    dead_upload_settle: Duration,
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET state = 'failed'
+          WHERE sandbox_id = ANY($1) AND type = 'disk' AND state = 'creating'
+            AND artifact_origin IS DISTINCT FROM 'fork'
+            AND (source_node_id = $2 OR source_node_id IS NULL)
+            AND COALESCE(last_attempt_at, timestamp)
+                < NOW() - make_interval(secs => $3::BIGINT)"
+    ))
+    .bind(ids)
+    .bind(node_id)
+    .bind(dead_upload_settle.as_secs().cast_signed())
+    .execute(tx.into_sqlx())
+    .await?;
+    Ok(())
+}
+
+/// Finalize `failed` non-fork `creating` `full` or `disk` uploads of `ids`
+/// quiet past `dead_upload_settle` from any node. Open tx required.
+pub async fn fail_quiet_non_fork_uploads<C>(
+    tx: &mut C,
+    ids: &[SandboxId],
+    dead_upload_settle: Duration,
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET state = 'failed'
+          WHERE sandbox_id = ANY($1)
+            AND type IN ('full', 'disk') AND state = 'creating'
+            AND artifact_origin IS DISTINCT FROM 'fork'
+            AND COALESCE(last_attempt_at, timestamp)
+                < NOW() - make_interval(secs => $2::BIGINT)"
+    ))
+    .bind(ids)
+    .bind(dead_upload_settle.as_secs().cast_signed())
+    .execute(tx.into_sqlx())
+    .await?;
+    Ok(())
+}
+
 /// One upload [`fail_inflight_uploads_from_gone_node`] finalized `failed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub struct FailedUpload {
@@ -124,7 +200,7 @@ pub struct FailedUpload {
 /// stamping `failure_reason` where none is recorded yet, and return the rows it
 /// finalized. Node drain runs it once the node's Kubernetes Node is gone and
 /// its instance is confirmed terminated: the upload worker died with the
-/// instance, so no finalize can arrive.
+/// instance, so past `dead_upload_settle` no finalize can arrive.
 ///
 /// The identity guards are the transition's: `node_id` is still `draining`
 /// under the v1 engine (`drain_engine IS NULL`), and its `node_k8s.k8s_node_uid` is still `expected_uid` (`IS NOT DISTINCT
@@ -142,6 +218,7 @@ pub async fn fail_inflight_uploads_from_gone_node(
     node_id: NodeId,
     expected_uid: Option<&str>,
     failure_reason: &str,
+    dead_upload_settle: Duration,
 ) -> Result<Vec<FailedUpload>, DbError> {
     Ok(sqlx::query_as(sql!(
         "UPDATE snapshots
@@ -150,6 +227,8 @@ pub async fn fail_inflight_uploads_from_gone_node(
           WHERE state = 'creating'
             AND type = 'full'
             AND source_node_id = $1
+            AND COALESCE(last_attempt_at, timestamp)
+                < NOW() - make_interval(secs => $4::BIGINT)
             AND EXISTS (
                 SELECT 1 FROM nodes
                  WHERE id = $1
@@ -166,6 +245,7 @@ pub async fn fail_inflight_uploads_from_gone_node(
     .bind(node_id)
     .bind(expected_uid)
     .bind(failure_reason)
+    .bind(dead_upload_settle.as_secs().cast_signed())
     .fetch_all(executor.into_sqlx())
     .await?)
 }

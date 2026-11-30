@@ -749,12 +749,13 @@ async fn mark_lost_fails_only_suspended_rows_without_a_durable_copy() -> TestRes
     Ok(())
 }
 
-/// The gone-node bulk give-up fails, and unmarks, every unmarked row
-/// resident on the node in a resident lifecycle, and no row resident
-/// elsewhere.
+/// The gone-node bulk give-up fails the ten VM/transition resident lifecycles
+/// by default, releases `created` rows to `unplaced` without failing them,
+/// spares `stopped` rows while `fail_gone_node_stopped_residents` is off, and
+/// fails unbacked `stopped` rows once enabled.
 #[tokio::test(flavor = "current_thread")]
 async fn gone_node_give_up_fails_only_resident_rows_of_the_node() -> TestResult {
-    fn resident(lifecycle: &str) -> bool {
+    fn failable_without_stopped(lifecycle: &str) -> bool {
         matches!(
             lifecycle,
             "creating"
@@ -782,13 +783,13 @@ async fn gone_node_give_up_fails_only_resident_rows_of_the_node() -> TestResult 
     .execute(pool)
     .await?;
 
-    let mut cases: Vec<(SandboxId, Row, bool)> = Vec::new();
+    let mut cases: Vec<(SandboxId, &'static str, Row)> = Vec::new();
     for stored in StoredSandboxLifecycle::all_as_str() {
         let sandbox_id = insert_resident(pool, node_id, stored, None).await?;
-        cases.push((sandbox_id, row(pool, sandbox_id).await?, resident(stored)));
+        cases.push((sandbox_id, stored, row(pool, sandbox_id).await?));
     }
     let elsewhere = insert_resident(pool, NodeId::new(), "started", None).await?;
-    cases.push((elsewhere, row(pool, elsewhere).await?, false));
+    cases.push((elsewhere, "elsewhere", row(pool, elsewhere).await?));
 
     let flipped = sink
         .fail_resident_sandboxes_on_gone_node(node_id, Some("uid-observed"))
@@ -796,34 +797,46 @@ async fn gone_node_give_up_fails_only_resident_rows_of_the_node() -> TestResult 
 
     let mut mismatches = Vec::new();
     let mut expected_flips = 0_u64;
-    for (sandbox_id, before, fails) in cases {
-        let expected = if fails {
+    let mut stopped_id = None;
+    for (sandbox_id, label, before) in &cases {
+        let expected = if *label == "elsewhere" {
+            before.clone()
+        } else if failable_without_stopped(label) {
             expected_flips += 1;
-            Row::new("failed", None, before.active_node_id)
+            given_up()
+        } else if *label == "created" {
+            Row::new("created", None, None)
         } else {
+            if *label == "stopped" {
+                stopped_id = Some(*sandbox_id);
+            }
             before.clone()
         };
-        let actual = row(pool, sandbox_id).await?;
+        let actual = row(pool, *sandbox_id).await?;
         if actual != expected {
-            mismatches.push(format!("{before:?}: row {actual:?}"));
+            mismatches.push(format!("{label} ({before:?}): row {actual:?}"));
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
-    assert_eq!(flipped, expected_flips);
+    assert_eq!(
+        flipped,
+        super::GoneNodeResidentGiveup::complete(expected_flips)
+    );
+
+    let sink_on = sink_without_suspend(pool).with_fail_gone_node_stopped_residents(true);
+    let flipped_on = sink_on
+        .fail_resident_sandboxes_on_gone_node(node_id, Some("uid-observed"))
+        .await?;
+    assert_eq!(flipped_on, super::GoneNodeResidentGiveup::complete(1));
+    assert_eq!(row(pool, stopped_id.unwrap()).await?, given_up());
     Ok(())
 }
 
-/// The gone-node mark-lost fails a row targeted at the node only out of
-/// `suspended`, from every stored lifecycle; the trigger clears the marker
-/// with it. One column per seed: an unmarked row active and targeted on the
-/// node, then a row marked `started` and only targeted there. `A`: failed;
-/// `.`: refused, the row as it was. The lifecycle is compared exactly, so
-/// neither non-canonical value is failed.
-///
-/// Today's behaviour, pinned rather than endorsed: a failed `on_node` row
-/// keeps its active node and its `on_node` placement. The drained-node
-/// terminator's mark-lost does the opposite: it retires and unplaces such
-/// rows, and calls a dangling `active_node_id` a hazard.
+/// The gone-node mark-lost fails, retires, and unplaces a row targeted at the
+/// node only out of `suspended`, from every stored lifecycle; the trigger
+/// clears the marker with it. One column per seed: an unmarked row active and
+/// targeted on the node, then a row marked `started` and only targeted there.
+/// `A`: failed and unplaced; `.`: refused, the row as it was.
 #[tokio::test(flavor = "current_thread")]
 async fn gone_node_mark_lost_fails_only_suspended_rows() -> TestResult {
     const EXPECTED: &[&str] = &[
@@ -880,7 +893,7 @@ async fn gone_node_mark_lost_fails_only_suspended_rows() -> TestResult {
 
             let accepts = fails.applies();
             let expected = if accepts {
-                Row::new("failed", None, active_node_id)
+                given_up()
             } else {
                 Row::new(stored, marker, active_node_id)
             };

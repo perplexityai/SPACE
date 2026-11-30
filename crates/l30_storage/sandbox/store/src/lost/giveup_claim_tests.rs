@@ -13,7 +13,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{LOCK_UNRECOVERABLE_CANDIDATES, lock_unrecoverable_candidates};
+use crate::drain::{LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE, lock_failable_residents_on_gone_node};
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
 
 use pplx_space_test_env::TestResult;
 
@@ -86,20 +88,28 @@ struct PlanNode {
 }
 
 impl PlanNode {
-    /// Is the durability probe planned inside a scalar subquery? True iff some
-    /// `Result` node, which is how Postgres realises a scalar subquery, has the
-    /// `snapshot_storage_locations` access beneath it. Unfenced, that access
-    /// hangs off a join with no `Result` above it.
+    /// Every `snapshot_storage_locations` access in the plan sits inside a
+    /// scalar subquery (`Result` node), and at least one exists.
     fn durability_probe_is_fenced(&self) -> bool {
-        fn reaches_storage_locations(node: &PlanNode) -> bool {
-            node.relation.as_deref() == Some("snapshot_storage_locations")
-                || node.children.iter().any(reaches_storage_locations)
+        fn walk(node: &PlanNode, under_result: bool) -> (usize, bool) {
+            let now_under = under_result || node.node_type == "Result";
+            let is_loc = node.relation.as_deref() == Some("snapshot_storage_locations");
+            let indexed = !now_under
+                || !matches!(
+                    node.relation.as_deref(),
+                    Some("snapshots" | "snapshot_storage_locations")
+                )
+                || node.node_type != "Seq Scan";
+            let (mut total, mut all_ok) = (usize::from(is_loc), (!is_loc || now_under) && indexed);
+            for child in &node.children {
+                let (ct, cok) = walk(child, now_under);
+                total += ct;
+                all_ok &= cok;
+            }
+            (total, all_ok)
         }
-        (self.node_type == "Result" && reaches_storage_locations(self))
-            || self
-                .children
-                .iter()
-                .any(PlanNode::durability_probe_is_fenced)
+        let (total, all_ok) = walk(self, false);
+        total > 0 && all_ok
     }
 }
 
@@ -161,5 +171,44 @@ async fn the_claim_keeps_its_durability_check_fenced() -> TestResult {
          `Result` node above the `snapshot_storage_locations` access), not as a join \
          the planner is free to re-cost into a hash or merge anti-join; plan was {plan:?}"
     );
+
+    let res_node = Uuid::now_v7();
+    let _ = seed_stopped(pool, res_node, DURABLE_HISTORY, true).await?;
+    let res_casualty = seed_stopped(pool, res_node, 1, false).await?;
+    let q_an = sql!("ANALYZE sandboxes, snapshots, snapshot_storage_locations");
+    sqlx::query(q_an).execute(pool).await?;
+
+    let res_lcs = ["stopped"];
+    let mut tx = pool.begin().await?;
+    let rows =
+        lock_failable_residents_on_gone_node(&mut *tx, NodeId::from_uuid(res_node), &res_lcs)
+            .await?;
+    let claimed: Vec<Uuid> = rows.into_iter().map(|id| id.as_uuid()).collect();
+    tx.rollback().await?;
+    assert_eq!(claimed, res_casualty);
+
+    let res_stmt = format!(
+        "EXPLAIN (FORMAT JSON) {}",
+        *LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE
+    );
+    let res_raw: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(&*res_stmt)))
+        .bind(res_node)
+        .bind(&res_lcs[..])
+        .bind(SubstrateKind::Kubernetes)
+        .fetch_one(pool)
+        .await?;
+    let mut res_exp: Vec<Explained> = serde_json::from_value(res_raw)?;
+    assert!(res_exp.pop().unwrap().plan.durability_probe_is_fenced());
     Ok(())
+}
+
+async fn seed_stopped(pool: &PgPool, node: Uuid, n: usize, durable: bool) -> TestResult<Vec<Uuid>> {
+    let sbx_ids: Vec<Uuid> = (0..n).map(|_| Uuid::now_v7()).collect();
+    let art_ids: Vec<Uuid> = (0..n).map(|_| Uuid::now_v7()).collect();
+    sqlx::query(sql!(
+        "WITH s AS (INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by, active_node_id, target_node_id, evacuation_restore_target, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, network_policy_generation) SELECT t.s, '00000000-0000-0000-0000-000000000010', '00000000-0000-0000-0000-000000000001', 'stopped', 'on_node', $3, $4, $4, 'stopped', t.a, 'disk', 'stop', 1 FROM UNNEST($1::uuid[], $2::uuid[]) AS t(s, a)), ins AS (INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, local_artifact_id, artifact_kind, artifact_origin, timestamp) SELECT space_uuid_v7(), t.s, 'disk', 'ready', $4, t.a, 'disk', 'stop', NOW() FROM UNNEST($1::uuid[], $2::uuid[]) AS t(s, a) WHERE $5 RETURNING id) INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string) SELECT id, 's3://test-bucket/' || id FROM ins"
+    ))
+    .bind(&sbx_ids).bind(&art_ids).bind(SubstrateKind::Kubernetes).bind(node).bind(durable)
+    .execute(pool).await?;
+    Ok(sbx_ids)
 }

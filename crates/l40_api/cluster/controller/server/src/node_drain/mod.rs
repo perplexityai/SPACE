@@ -754,6 +754,11 @@ pub struct ReconcilerConfig {
     /// release its node while this is off: its teardown defers, so the sandbox
     /// keeps its copy on that node until the flag comes back.
     pub replace_stopped_evacuations: bool,
+    /// Fails unbacked `stopped` residents (holding no ready `full` or `disk`
+    /// snapshot and no unsettled/cross-node `creating` disk upload) on
+    /// confirmed-gone draining/drained workers
+    /// (`SPACE_NODE_DRAIN_FAIL_GONE_NODE_STOPPED_RESIDENTS`, default `false`).
+    pub fail_gone_node_stopped_residents: bool,
     pub tick: Duration,
     pub max_per_node: usize,
     /// Cluster-wide budget on concurrent drain-driven substrate operations.
@@ -852,6 +857,7 @@ impl Default for ReconcilerConfig {
             evacuate_stopped_residents: false,
             backup_queue_enabled: false,
             replace_stopped_evacuations: false,
+            fail_gone_node_stopped_residents: false,
             tick: DEFAULT_TICK,
             max_per_node: DEFAULT_MAX_PER_NODE,
             max_per_cluster: DEFAULT_MAX_PER_CLUSTER,
@@ -901,6 +907,10 @@ impl ReconcilerConfig {
             replace_stopped_evacuations: config.truthy_default(
                 "SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS",
                 default.replace_stopped_evacuations,
+            ),
+            fail_gone_node_stopped_residents: config.truthy_default(
+                "SPACE_NODE_DRAIN_FAIL_GONE_NODE_STOPPED_RESIDENTS",
+                default.fail_gone_node_stopped_residents,
             ),
             tick: default.tick,
             max_per_node: default.max_per_node,
@@ -1019,6 +1029,22 @@ pub enum PromoteError {
     /// failure of the node; the next tick asks again.
     #[error("unnamed backup withheld: {0}")]
     UnnamedWithheld(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoneNodeResidentGiveup {
+    pub failed: u64,
+    pub complete: bool,
+}
+
+impl GoneNodeResidentGiveup {
+    #[cfg(test)]
+    pub const fn complete(failed: u64) -> Self {
+        Self {
+            failed,
+            complete: true,
+        }
+    }
 }
 
 /// Surface the reconciler depends on. Implementations: [`SubstrateSink`]
@@ -1637,7 +1663,7 @@ pub trait NodeDrainSink: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = Result<CordonOutcome, CordonError>> + Send;
     /// KubeNodeGone bulk give-up: flip every sandbox still resident on the
     /// draining node (`active_node_id = node_id`, lifecycle in
-    /// `RESIDENT_LIFECYCLES`) to `lifecycle = 'failed'`.
+    /// `GONE_NODE_FAILABLE_RESIDENT_LIFECYCLES`) to `lifecycle = 'failed'`.
     /// Only called after the kube Node was observed gone **and** EC2
     /// confirmed the backing instance terminated — every resident VM,
     /// in-flight transition, and unbacked local artifact died with the
@@ -1648,15 +1674,17 @@ pub trait NodeDrainSink: Send + Sync + 'static {
     /// matching `expected_uid` (the uid observed by the EC2 cross-check),
     /// and must spare rows recoverable without the dead node: a marked
     /// `restoring` row (re-driven from S3 by the cluster-wide restore
-    /// sweep) and a marked `suspending` row whose current cycle still has
-    /// recoverable snapshot evidence. See
+    /// sweep), a marked `suspending` row whose current cycle still has
+    /// recoverable snapshot evidence, and a durably-backed or settling
+    /// `stopped` row. See
     /// [`pplx_space_sandbox_store::drain::fail_resident_sandboxes_on_gone_node_query`].
-    /// Returns the number of rows flipped.
+    /// Returns the committed failure count and whether all eligible `created`
+    /// residents have finished releasing.
     fn fail_resident_sandboxes_on_gone_node(
         &self,
         node_id: NodeId,
         expected_uid: Option<&str>,
-    ) -> impl std::future::Future<Output = Result<u64, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<GoneNodeResidentGiveup, sqlx::Error>> + Send;
     /// KubeNodeGone companion to the bulk fail: terminalize every in-flight
     /// (`state='creating'`) full suspend-snapshot upload sourced from the
     /// gone node. The upload worker ran on the terminated instance, so no
@@ -2442,19 +2470,19 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         // node-bound RPCs that can never succeed (suspend, backup
         // enqueue) to the guarded give-ups; in every other case
         // (`Park`) the node keeps its pre-recovery behavior.
-        let gone_recovery = match shutdown_token
+        let (gone_recovery, mut gone_resident_giveup_complete) = match shutdown_token
             .run_until_cancelled(self.ensure_cordon(node_id, PHASE_DRAINING))
             .await
             .flatten()
         {
             None => return,
-            Some(CordonOutcome::Cordoned) => None,
+            Some(CordonOutcome::Cordoned) => (None, true),
             Some(CordonOutcome::KubeNodeGone) => {
                 match shutdown_token
                     .run_until_cancelled(self.assess_gone_draining_node(node_id, report))
                     .await
                 {
-                    Some(assessed) => assessed,
+                    Some(assessed) => (assessed, false),
                     None => return,
                 }
             }
@@ -2470,8 +2498,12 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                 .fail_resident_sandboxes_on_gone_node(node_id, recovery.expected_uid.as_deref())
                 .await
             {
-                Ok(0) => {}
-                Ok(failed) => {
+                Ok(GoneNodeResidentGiveup {
+                    failed: 0,
+                    complete,
+                }) => gone_resident_giveup_complete = complete,
+                Ok(GoneNodeResidentGiveup { failed, complete }) => {
+                    gone_resident_giveup_complete = complete;
                     node_drain_metrics::kube_node_gone_failed_sandboxes(
                         &node_id.to_string(),
                         failed,
@@ -2939,7 +2971,8 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         // the terminator then refuses on every tick.
         let otherwise_ready = resident.occupying == 0
             && in_flight_for_node + spawned_this_tick == 0
-            && blocking_count == 0;
+            && blocking_count == 0
+            && gone_resident_giveup_complete;
         let termination_blocking = if otherwise_ready {
             match self
                 .sink
@@ -3455,13 +3488,22 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                         "node_gone_lost"
                     }
                     Ok(_) => {
-                        tracing::info!(
-                            node_id = %node_id,
-                            sandbox_id = %sandbox_id,
-                            "node_drain: node gone; sandbox not yet eligible for adopt or \
-                             mark-lost (in-flight upload row, settle window, or drift); \
-                             will retry on next tick"
-                        );
+                        if self.warn_pacer.due(node_id, "gone_suspended_parked") {
+                            tracing::warn!(
+                                node_id = %node_id,
+                                sandbox_id = %sandbox_id,
+                                "node_drain: node gone; suspended sandbox parked because adopt \
+                                 and mark-lost both refused (superseded artifact pin with older \
+                                 ready snapshot, in-flight upload row, settle window, or drift); \
+                                 further ticks for this node log at debug for the next hour"
+                            );
+                        } else {
+                            tracing::debug!(
+                                node_id = %node_id,
+                                sandbox_id = %sandbox_id,
+                                "node_drain: gone-node suspended sandbox still parked (warn paced)"
+                            );
+                        }
                         "node_gone_retry"
                     }
                     Err(err) => {
@@ -4144,19 +4186,16 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
     /// `DescribeInstances` per [`DEFAULT_TICK`].
     ///
     /// **A `Gone` verdict no longer converges the node in a few ticks.** The
-    /// bulk give-up (`fail_resident_sandboxes_on_gone_node`) binds the resident
-    /// include-list, so it cannot clear the four lifecycles the drain gate now
-    /// holds on (`created`, `stopped`, `deleting`, `quarantined`) — and on a
+    /// bulk give-up (`fail_resident_sandboxes_on_gone_node`) binds
+    /// `GONE_NODE_FAILABLE_RESIDENT_LIFECYCLES`, so it cannot clear `deleting`
+    /// or `quarantined` (or parked superseded-pin `suspended` rows) — and on a
     /// terminated instance a `quarantined` row can never resolve either, because
     /// quarantine recovery needs the owning node to republish state. Such a node
     /// stays `draining` until an operator deletes the sandbox, so its WARN is
     /// paced ([`HELD_WARN_INTERVAL`]) rather than emitted every tick; without
     /// that it is ~720 identical lines an hour, per node, indefinitely.
     ///
-    /// The `DescribeInstances` call itself is still per-tick. Converging such a
-    /// node — the give-up's premise (local bytes died with the instance) does
-    /// hold for these lifecycles too — is a change to a destructive sweep's
-    /// scope and wants its own review.
+    /// The `DescribeInstances` call itself is still per-tick.
     async fn assess_gone_draining_node(
         &self,
         node_id: NodeId,
@@ -4196,9 +4235,9 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                 }
                 // Deliberately **not** counted in `kube_node_gone_parked`, even
                 // though this branch can now leave such a node in `draining`
-                // indefinitely (the bulk give-up binds the resident include-list,
-                // so a `created`/`stopped`/`deleting`/`quarantined` row survives
-                // it). That gauge means "could not be auto-recovered this tick",
+                // indefinitely when a `deleting`, `quarantined`, or parked
+                // superseded-pin `suspended` row survives it.
+                // That gauge means "could not be auto-recovered this tick",
                 // and recovery *is* running here — `g4` covers the case where it
                 // converges. A node whose recovery converges nothing is already
                 // reported by `termination_blocking_residents`, which is nonzero
