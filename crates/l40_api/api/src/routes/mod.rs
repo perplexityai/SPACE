@@ -262,6 +262,7 @@ impl AppState {
             crate::public_operation_driver::OperationExecutionConfig::from_env(),
             route_signing,
         );
+        crate::routes::public::sandboxes::log_inline_configuration(&inline_operations);
         task_tracker.spawn(inline_operations.report_slots(shutdown_token.child_token()));
         let inline_lifecycle = crate::inline_operations::InlineLifecycle::with_native_executors(
             inline_operations.clone(),

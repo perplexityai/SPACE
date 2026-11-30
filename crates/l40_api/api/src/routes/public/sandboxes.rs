@@ -48,7 +48,7 @@ use crate::{
         },
         substrate::AdmissionPoolClaim,
     },
-    inline_operations::{InlineLifecycle, InlineRefusal},
+    inline_operations::{InlineLifecycle, InlineOperations, InlineRefusal, count_not_offered},
     middleware::auth::{AuthFederatedOwner, AuthOrg, AuthUser},
     models::Sandbox,
     public_operations::{
@@ -148,6 +148,41 @@ fn native_create_pool_claim_enabled(
         ),
         feature_flags,
     )
+}
+
+/// Log the settings that decide what this process runs inline, as they took
+/// effect, once at startup: the inline master, kinds, permits and
+/// organization limit, whether the process can execute at all, and the
+/// warm-pool create's own switches. The flags under the env masters are read
+/// per request and are not in it.
+pub(crate) fn log_inline_configuration(inline: &InlineOperations) {
+    let config = inline.config();
+    let execution = inline.execution();
+    let kinds = config
+        .kinds
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let create_inline_wait = inline_create::wait_from_env();
+    tracing::info!(
+        inline_operations_enabled = config.enabled,
+        inline_kinds = %kinds,
+        inline_max_concurrent = config.max_concurrent,
+        inline_capacity = inline.capacity(),
+        inline_org_limit = config.org_limit.map_or(0, std::num::NonZeroU32::get),
+        route_signing = inline.route_signing(),
+        create_pool_claim_env_enabled = pplx_space_env_vars::env_flag_var(
+            NATIVE_CREATE_POOL_CLAIM_ENV,
+            DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED,
+        ),
+        create_inline_enabled = create_inline_wait.is_some(),
+        create_inline_wait_ms = create_inline_wait.map_or(0, |wait| wait.as_millis() as u64),
+        claim_stale_secs = execution.claim_stale_after.as_secs(),
+        retry_deferral_enabled = execution.defer_retry_waits,
+        inline_test_hold_secs = config.test_hold.map_or(0, |hold| hold.as_secs()),
+        "native inline execution configuration"
+    );
 }
 
 fn native_create_pool_claim_gate(
@@ -391,7 +426,14 @@ pub(crate) async fn create_native_sandbox_operation(
                                     CreateInlinePublicOperationResult::NotCreated(result) => result,
                                 }
                             } else {
-                                admission.create_or_roll_back(input).await?
+                                let result = admission.create_or_roll_back(input).await?;
+                                count_not_offered(
+                                    InlineAdmissionPath::WarmPoolCreate,
+                                    OperationKind::CreateSandbox,
+                                    InlineRefusal::EnvOff,
+                                    &result,
+                                );
+                                result
                             };
                             (sandbox_id, AdmissionClaimOutcome::Hit, result)
                         }
@@ -512,9 +554,18 @@ async fn create_unclaimed_operation(
     inline: Option<&InlineLifecycle>,
 ) -> Result<CreatePublicOperationResult, PublicApiError> {
     let org_id = input.org_id;
-    let inline = inline.filter(|inline| inline.enabled_for(org_id, OperationKind::CreateSandbox));
+    let path = InlineAdmissionPath::ColdCreate;
+    let kind = OperationKind::CreateSandbox;
+    let not_offered = inline.and_then(|inline| inline.offer_refusal(org_id, kind));
+    let count = |result: CreatePublicOperationResult| {
+        if let Some(refusal) = not_offered {
+            count_not_offered(path, kind, refusal, &result);
+        }
+        result
+    };
+    let inline = inline.filter(|_| not_offered.is_none());
     if inline.is_none() && sandbox_quota.is_none() {
-        return Ok(store.create_operation(input).await?);
+        return Ok(count(store.create_operation(input).await?));
     }
     let mut admission = store
         .begin_operation_admission(org_id, ApiProduct::Native, idempotency)
@@ -523,7 +574,7 @@ async fn create_unclaimed_operation(
         if let Some(quota) = sandbox_quota {
             admit_within_sandbox_quota(&mut admission, quota).await?;
         }
-        return Ok(admission.create(input).await?);
+        return Ok(count(admission.create(input).await?));
     };
     match admission.observation() {
         ObservePublicOperationIdempotency::Missing => {}
@@ -542,9 +593,13 @@ async fn create_unclaimed_operation(
     if let Some(quota) = sandbox_quota {
         admit_within_sandbox_quota(&mut admission, quota).await?;
     }
-    let path = InlineAdmissionPath::ColdCreate;
-    let Some(offer) = inline.offer(org_id, OperationKind::CreateSandbox, path) else {
-        return Ok(admission.create(input).await?);
+    let offer = match inline.offer(org_id, kind, path) {
+        Ok(offer) => offer,
+        Err(refusal) => {
+            let result = admission.create(input).await?;
+            count_not_offered(path, kind, refusal, &result);
+            return Ok(result);
+        }
     };
     let recorded = admission
         .create_claimed_if_sole_active(input, offer)
@@ -1067,15 +1122,25 @@ async fn enqueue_lifecycle_operation(
     };
     let wake = action == SandboxLifecycleAction::Wake;
     let path = InlineAdmissionPath::LifecycleAction;
-    let offered = inline.and_then(|inline| {
+    let kind = input.kind;
+    let offered = inline.map(|inline| {
         inline
-            .offer(org_id, input.kind, path)
+            .offer(org_id, kind, path)
             .map(|offer| (inline, offer))
     });
     let result = match offered {
-        None if wake => admission.create_or_join_active_wake(input).await?,
-        None => admission.create(input).await?,
-        Some((inline, offer)) => {
+        None | Some(Err(_)) => {
+            let result = if wake {
+                admission.create_or_join_active_wake(input).await?
+            } else {
+                admission.create(input).await?
+            };
+            if let Some(Err(refusal)) = offered {
+                count_not_offered(path, kind, refusal, &result);
+            }
+            result
+        }
+        Some(Ok((inline, offer))) => {
             let recorded = if wake {
                 admission
                     .create_or_join_active_wake_claimed_if_sole_active(input, offer)
