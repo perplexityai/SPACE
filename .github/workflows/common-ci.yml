@@ -946,7 +946,12 @@ jobs:
             --env CI=true
             --env CARGO_INCREMENTAL=0
             --env GITHUB_ACTIONS=true
-            --env NEXTEST_TEST_THREADS=30
+            # 24 tests at once on the 16-vCPU runner. At 30 the tests, the test
+            # Postgres and Redis saturated its CPUs, so CPU-heavy tests ran
+            # 10-20% longer and crowded the duration gate; at 24 the job takes
+            # as long as before, since the side checks beside the tests already
+            # set its length.
+            --env NEXTEST_TEST_THREADS=24
             --env SPACE_CI_BASE_SHA
             --env SPACE_CI_PULL_REQUEST_HEAD_SHA
             --env SPACE_CI_COMMAND
@@ -1044,7 +1049,7 @@ jobs:
             --workdir /workspace
             --env CI=true
             --env GITHUB_ACTIONS=true
-            --env NEXTEST_TEST_THREADS=30
+            --env NEXTEST_TEST_THREADS=24
             --env SPACE_CI_REQUIRE_TEST_DEPS=1
             --env SPACE_CI_REQUIRE_TEST_PRIVILEGE=1
             --env SPACE_M1_GENERATOR_MIRROR=ghcr.io/perplexityai/space-ci-mirror
