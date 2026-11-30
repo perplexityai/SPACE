@@ -1582,7 +1582,10 @@ a tag. A failed read logs `public-operation backlog census read failed` at
 The census runs whether or not the dispatcher is enabled, so a backlog that
 only grows with the dispatcher off still shows. Only the lease holder runs
 it; as with the transient-lifecycle census above, combine replicas with
-`max`, not `sum`. Use the `total` gauges rather than summing the tagged ones
+`max`, not `sum`. Note that during a leader handoff, `max` over a rollup
+window containing both the old and new leader can retain the old leader's
+higher backlog until its samples age out, so filter to the current leader
+where possible. Use the `total` gauges rather than summing the tagged ones
 for the same reason.
 
 ## Environment placement shadow
