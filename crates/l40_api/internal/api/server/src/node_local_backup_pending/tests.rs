@@ -1,6 +1,10 @@
 use pplx_space_accounts::NodeId;
-use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::SnapshotId;
+use pplx_space_node_model::NodeManagedBy;
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxId,
+    SandboxRouteIdentity,
+};
+use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId};
 use uuid::Uuid;
 
 use super::*;
@@ -148,17 +152,12 @@ impl Mirror {
         artifact_id: Uuid,
         kind: ArtifactKind,
     ) -> TestResult<()> {
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = $3,
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(artifact_id)
-        .bind(kind.as_str())
-        .execute(self.pool())
+        pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+            &mut *self.pool().acquire().await?,
+            sandbox_id,
+            Some((LocalArtifactId::from_uuid(artifact_id), kind)),
+            ArtifactOrigin::Suspend,
+        )
         .await?;
         Ok(())
     }
@@ -199,19 +198,23 @@ impl Mirror {
     async fn route_to_other_node(&self, sandbox_id: SandboxId) -> TestResult<NodeId> {
         let other_node_id = NodeId::new();
         insert_ready_worker_node(self.pool(), other_node_id).await?;
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_direct_route_identities (
-                 sandbox_id, route_generation, current_node_id, substrate_kind,
-                 execution_generation, activation_attempt_id
-             )
-             VALUES ($1, 1, $2, 'space', 1, $3)"
-        ))
-        .bind(sandbox_id)
-        .bind(other_node_id)
-        .bind(Uuid::now_v7())
-        .execute(self.pool())
+        let identity = SandboxRouteIdentity::try_new(
+            sandbox_id,
+            RouteGeneration::INITIAL,
+            other_node_id,
+            NodeManagedBy::Space,
+            ExecutionGeneration::new(1)?,
+            SandboxActivationAttemptId::new(),
+            None,
+        )?;
+        let accepted = pplx_space_direct_store::route_identities::accept_receipt(
+            &mut *self.pool().acquire().await?,
+            &identity,
+        )
         .await?;
-        Ok(other_node_id)
+        accepted
+            .then_some(other_node_id)
+            .ok_or_else(|| "a sandbox with no route must accept its first one".into())
     }
 
     /// Mark the sandbox `deleted` without removing the row, the way the census
@@ -232,17 +235,15 @@ impl Mirror {
     /// Detach the sandbox from every node in `sandboxes`, leaving any direct
     /// route as the only signal that names one.
     async fn unplace(&self, sandbox_id: SandboxId) -> TestResult {
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET active_node_id = NULL,
-                    target_node_id = NULL,
-                    placement = 'unplaced'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(self.pool())
-        .await?;
-        Ok(())
+        let unplaced =
+            pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown_preserving_placement_clock(
+                &mut *self.pool().acquire().await?,
+                sandbox_id,
+            )
+            .await?;
+        unplaced
+            .then_some(())
+            .ok_or_else(|| "only a stopped sandbox refuses the unplace".into())
     }
 
     /// Attach the sandbox to this mirror's node through `active_node_id`
@@ -276,18 +277,17 @@ impl Mirror {
         artifact_id: Uuid,
         kind: ArtifactKind,
     ) -> TestResult<()> {
-        sqlx::query(sql!(
-            "INSERT INTO node_local_backup_pending
-                 (node_id, sandbox_id, artifact_id, artifact_kind)
-             VALUES ($1, $2, $3, $4)"
-        ))
-        .bind(self.node_id)
-        .bind(sandbox_id)
-        .bind(artifact_id)
-        .bind(kind.as_str())
-        .execute(self.pool())
+        let written = pplx_space_sandbox_store::node_local_backup_pending::upsert_reported(
+            self.pool(),
+            self.node_id,
+            &[sandbox_id],
+            &[LocalArtifactId::from_uuid(artifact_id)],
+            &[kind],
+        )
         .await?;
-        Ok(())
+        (written == 1)
+            .then_some(())
+            .ok_or_else(|| "the queue row's sandbox must exist".into())
     }
 
     async fn queue(&self) -> TestResult<Vec<(SandboxId, Uuid, String)>> {
@@ -1116,11 +1116,10 @@ async fn a_census_that_stops_naming_a_sandbox_keeps_its_casualty_row() -> TestRe
     // The successor's first census: complete, and naming nothing.
     mirror.publish(Census::full(Vec::new(), Vec::new())).await?;
 
-    let lifecycle: String =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(mirror.pool())
-            .await?;
+    let lifecycle = pplx_space_sandbox_store::debug_reads::record(mirror.pool(), sandbox_id)
+        .await?
+        .expect("the prune tombstones the row rather than deleting it")
+        .lifecycle;
     assert_eq!(
         lifecycle, "deleted",
         "precondition: the prune must have tombstoned this sandbox, or the \
@@ -1235,15 +1234,12 @@ async fn an_unplaced_sandbox_still_targeting_this_node_keeps_its_row() -> TestRe
             Duration::from_secs(900),
         )
         .await?;
-    // The post-reaper shape: unplaced, no active node, target still this one.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement = 'unplaced', active_node_id = NULL, target_node_id = $2
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(mirror.node_id)
-    .execute(mirror.pool())
+    // The post-reaper shape: unplaced, no active node, target still this one
+    // (`suspended_sandbox` seeds the target).
+    pplx_space_sandbox_store::sweeper::unplace_reverted_restore(
+        &mut *mirror.pool().acquire().await?,
+        sandbox_id,
+    )
     .await?;
 
     mirror.reports_nothing_pending(sandbox_id).await?;

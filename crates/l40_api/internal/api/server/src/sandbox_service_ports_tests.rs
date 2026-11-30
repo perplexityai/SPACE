@@ -2,21 +2,33 @@ use pplx_space_accounts::NodeId;
 
 use super::*;
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
+use pplx_space_node_model::NodeDrainMode;
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 
 use pplx_space_test_env::TestResult;
 
+/// Write `phase` and `mode` into the node's drain columns. `None` stores NULL.
 async fn set_drain(
     pool: &sqlx::PgPool,
     node_id: NodeId,
-    phase: Option<&str>,
+    phase: Option<&'static str>,
     mode: Option<&str>,
 ) -> TestResult {
-    sqlx::query("UPDATE nodes SET drain_phase = $2, drain_mode = $3 WHERE id = $1")
-        .bind(node_id)
-        .bind(phase)
-        .bind(mode)
-        .execute(pool)
-        .await?;
+    let drain_mode = mode.map(NodeDrainMode::parse).transpose()?;
+    update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase,
+            set_started_at: false,
+            clear_started_at: drain_mode.is_none(),
+            terminate_decrement_capacity: None,
+            drain_mode,
+        },
+    )
+    .await?
+    .then_some(())
+    .ok_or("the node has a nodes row")?;
     Ok(())
 }
 

@@ -454,6 +454,57 @@ fn a_reattach_asks_for_the_wake_the_node_would_allow() {
     }
 }
 
+/// Record the Direct route a node's receipt names for `sandbox_id`: on
+/// `node_id`, at `route_generation` and `execution_generation`.
+async fn accept_direct_route(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    route_generation: u64,
+    execution_generation: i64,
+) -> pplx_space_test_env::TestResult {
+    let identity = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+        sandbox_id,
+        RouteGeneration::new(route_generation)?,
+        node_id,
+        NodeManagedBy::Space,
+        ExecutionGeneration::new(execution_generation)?,
+        SandboxActivationAttemptId::new(),
+        None,
+    )?;
+    let accepted = pplx_space_direct_store::route_identities::accept_receipt(
+        &mut *pool.acquire().await?,
+        &identity,
+    )
+    .await?;
+    if !accepted {
+        return Err(format!("sandbox {sandbox_id}: the route receipt was refused").into());
+    }
+    Ok(())
+}
+
+/// Register a ready worker node at `address`, managed by `managed_by`.
+async fn register_ready_worker(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    address: &str,
+    managed_by: pplx_space_node_model::SubstrateKind,
+) -> pplx_space_test_env::TestResult {
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node_id,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some(address),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// A stale-route reset re-opens the port exposure applied on the sandbox's
 /// active node only for the route generation the resolver hands out now: a
 /// Kubernetes sandbox's active execution generation, or a Direct sandbox's
@@ -479,14 +530,7 @@ async fn a_service_route_reset_is_fenced_by_the_current_route_generation()
             );
             let node_id = NodeId::new();
             let sandbox_id = SandboxId::new();
-            sqlx::query(sql!(
-                "INSERT INTO nodes (id, address, role, managed_by, state)
-                 VALUES ($1, '10.0.0.48'::INET, 'worker', $2, 'ready')"
-            ))
-            .bind(node_id)
-            .bind(substrate)
-            .execute(pool)
-            .await?;
+            register_ready_worker(pool, node_id, "10.0.0.48", substrate).await?;
             sqlx::query(sql!(
                 "INSERT INTO sandboxes (
                      id, user_id, org_id, managed_by, lifecycle, placement,
@@ -515,20 +559,7 @@ async fn a_service_route_reset_is_fenced_by_the_current_route_generation()
                     .await?;
                 }
                 SubstrateKind::Space => {
-                    sqlx::query(sql!(
-                        "INSERT INTO sandbox_direct_route_identities (
-                             sandbox_id, route_generation, current_node_id, substrate_kind,
-                             execution_generation, activation_attempt_id
-                         )
-                         VALUES ($1, 1, $2, $3, $4, $5)"
-                    ))
-                    .bind(sandbox_id)
-                    .bind(node_id)
-                    .bind(substrate)
-                    .bind(GENERATION)
-                    .bind(Uuid::now_v7())
-                    .execute(pool)
-                    .await?;
+                    accept_direct_route(pool, sandbox_id, node_id, 1, GENERATION).await?;
                 }
             }
             let applied_node_id = if applied_on_active_node {
@@ -536,19 +567,27 @@ async fn a_service_route_reset_is_fenced_by_the_current_route_generation()
             } else {
                 NodeId::new()
             };
-            sqlx::query(sql!(
-                "INSERT INTO sandbox_port_exposures (
-                     sandbox_id, protocol, guest_port, visibility, source, desired_state,
-                     apply_state, last_applied_node_id, last_bridge_status, last_observed_at
-                 )
-                 VALUES ($1, 'tcp', $2, 'private', 'native', 'open',
-                         'applied', $3, 'loopback_forwarded', NOW())"
-            ))
-            .bind(sandbox_id)
-            .bind(i32::from(PORT))
-            .bind(applied_node_id)
-            .execute(pool)
+            sandbox_store::port_exposures::upsert_open(
+                pool,
+                sandbox_id,
+                "tcp",
+                i32::from(PORT),
+                "private",
+                "native",
+            )
             .await?;
+            sandbox_store::port_exposures::mark_applied(
+                pool,
+                sandbox_id,
+                i32::from(PORT),
+                applied_node_id,
+                sandbox_store::port_exposures::BridgeObservation {
+                    bridge_status: "loopback_forwarded",
+                    service_generation: None,
+                },
+            )
+            .await?
+            .ok_or("the open exposure was not marked applied")?;
 
             let response = Box::pin(reset_sandbox_service_route(
                 &Db::from(pool.clone()),
@@ -574,15 +613,12 @@ async fn a_service_route_reset_is_fenced_by_the_current_route_generation()
                 (expected as i32, reset),
                 "{case}"
             );
-            let (apply_state, last_applied_node_id): (String, Option<NodeId>) =
-                sqlx::query_as(sql!(
-                    "SELECT apply_state, last_applied_node_id
-                     FROM sandbox_port_exposures
-                     WHERE sandbox_id = $1"
-                ))
-                .bind(sandbox_id)
-                .fetch_one(pool)
-                .await?;
+            let exposures = sandbox_store::port_exposures::list(pool, sandbox_id).await?;
+            let exposure = exposures
+                .first()
+                .ok_or("the sandbox has no port exposure")?;
+            let (apply_state, last_applied_node_id) =
+                (exposure.apply_state.clone(), exposure.last_applied_node_id);
             let expected_exposure = if reset {
                 ("pending".to_string(), None)
             } else {
@@ -643,19 +679,22 @@ async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
     let authority = crate::tests::test_route_ed25519_authority();
     let node_id = NodeId::new();
     let endpoint = "https://direct-worker-a:9802";
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.48'::INET, 'worker', 'space', 'ready')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    register_ready_worker(
+        pool,
+        node_id,
+        "10.0.0.48",
+        pplx_space_node_model::SubstrateKind::Space,
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(endpoint)
-    .execute(pool)
+    pplx_space_direct_store::nodes::register(
+        pool,
+        node_id,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: None,
+            node_api_endpoint: endpoint,
+            metadata: &serde_json::json!({}),
+        },
+    )
     .await?;
 
     #[derive(Debug, Clone, Copy)]
@@ -681,18 +720,7 @@ async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
                 .bind(sandbox_id)
                 .execute(pool)
                 .await?;
-                sqlx::query(sql!(
-                    "INSERT INTO sandbox_direct_route_identities (
-                         sandbox_id, route_generation, current_node_id, substrate_kind,
-                         execution_generation, activation_attempt_id
-                     )
-                     VALUES ($1, 3, $2, 'space', 3, $3)"
-                ))
-                .bind(sandbox_id)
-                .bind(node_id)
-                .bind(uuid::Uuid::now_v7())
-                .execute(pool)
-                .await?;
+                accept_direct_route(pool, sandbox_id, node_id, 3, 3).await?;
             }
             Row::KubernetesSuspended => {
                 crate::tests::insert_active_execution(pool, sandbox_id, "10.80.0.48", 3).await?;

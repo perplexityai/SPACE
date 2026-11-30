@@ -29,7 +29,11 @@ use pplx_space_db_test_fixtures::{
 };
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineReasonCode};
+use pplx_space_sandbox_quarantine_store::active_quarantine;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state;
+use pplx_space_sandbox_store::restore_lease::restore_ownership_snapshot;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
@@ -450,12 +454,12 @@ async fn activation_completion_receipt_projects_its_target_outside_the_suspend_w
 }
 
 async fn command_ready_pending(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT command_ready_pending FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        pplx_space_sandbox_store::direct::route_reads::service_route_row(pool, sandbox_id)
+            .await?
+            .ok_or("no sandbox row")?
+            .command_ready_pending,
+    )
 }
 
 /// A `started` row whose create gave up waiting for its guest, carrying
@@ -578,15 +582,20 @@ async fn insert_port_exposures(
 type PortExposure = (String, String, Option<NodeId>, Option<String>);
 
 async fn port_exposures(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Vec<PortExposure>> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT desired_state, apply_state, last_applied_node_id, last_error
-           FROM sandbox_port_exposures
-          WHERE sandbox_id = $1
-          ORDER BY guest_port"
-    ))
-    .bind(sandbox_id)
-    .fetch_all(pool)
-    .await?)
+    Ok(
+        pplx_space_sandbox_store::port_exposures::list(pool, sandbox_id)
+            .await?
+            .into_iter()
+            .map(|exposure| {
+                (
+                    exposure.desired_state,
+                    exposure.apply_state,
+                    exposure.last_applied_node_id,
+                    exposure.last_error,
+                )
+            })
+            .collect(),
+    )
 }
 
 /// An activation-rollback receipt that matches the active execution's
@@ -838,19 +847,23 @@ async fn pin_snapshot_artifact(
     sandbox_id: SandboxId,
     snapshot_id: SnapshotId,
 ) -> TestResult<Uuid> {
-    Ok(sqlx::query_scalar(sql!(
-        "UPDATE sandboxes s
-            SET current_local_artifact_id = sn.local_artifact_id,
-                current_local_artifact_kind = sn.artifact_kind,
-                current_local_artifact_origin = sn.artifact_origin
-           FROM snapshots sn
-          WHERE s.id = $1 AND sn.id = $2
-      RETURNING sn.local_artifact_id"
-    ))
-    .bind(sandbox_id)
-    .bind(snapshot_id)
-    .fetch_one(pool)
-    .await?)
+    let snapshot = pplx_space_snapshot_store::get(pool, snapshot_id)
+        .await?
+        .ok_or("no snapshot row")?;
+    let artifact = snapshot
+        .artifact()
+        .ok_or("the snapshot names no artifact")?;
+    let local_artifact_id = artifact
+        .local_artifact_id()
+        .ok_or("the snapshot names no local artifact")?;
+    pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        Some((local_artifact_id, artifact.kind())),
+        artifact.origin(),
+    )
+    .await?;
+    Ok(local_artifact_id.as_uuid())
 }
 
 /// Run the ready-backup projection for `snapshot_id` in one transaction, as
@@ -904,12 +917,11 @@ async fn ready_backup_projects_suspended_only_out_of_running_and_restoring_lifec
             pin_snapshot_artifact(pool, sandbox_id, snapshot_id).await?;
         }
         if matches!(suspend, Suspend::Committed | Suspend::ExecutionOnly) {
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET state = 'suspended' WHERE sandbox_id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(pool)
-            .await?;
+            let written =
+                compare_and_set_active_state(pool, sandbox_id, 7, "suspended", "running").await?;
+            if written != 1 {
+                return Err(format!("{stored}: no running execution to suspend").into());
+            }
         }
         let before = row(pool, sandbox_id).await?;
 
@@ -974,12 +986,10 @@ async fn recovery_receipt_suspends_only_a_still_quarantined_row(
         let mut quarantined = published_sandbox_state(sandbox_id, "quarantined");
         quarantined.quarantine_reason_code = Some(reason_code.to_string());
         publish(pool, node_id, quarantined).await?;
-        let quarantine_id: Uuid = sqlx::query_scalar(sql!(
-            "SELECT quarantine_id FROM sandbox_quarantine_state WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await?;
+        let quarantine_id = active_quarantine(pool, sandbox_id)
+            .await?
+            .ok_or("no quarantine state row")?
+            .quarantine_id;
         if stored != "quarantined" {
             sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
                 .bind(sandbox_id)
@@ -1050,19 +1060,7 @@ async fn healthy_report_recovers_only_a_pause_failed_quarantine(
     let mut mismatches = Vec::new();
     for stored in StoredSandboxLifecycle::all_as_str().chain([" Quarantined ", "bogus"]) {
         let (sandbox_id, _) = insert_running(pool, node_id, stored).await?;
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_quarantine_state (
-                 sandbox_id, quarantine_id, entered_from_lifecycle, source,
-                 reason_code, next_action, last_observed_node_id
-             )
-             VALUES ($1, $2, 'started', 'sbx_manager', 'pause_failed',
-                     'requires_operator_attention', $3)"
-        ))
-        .bind(sandbox_id)
-        .bind(Uuid::now_v7())
-        .bind(node_id)
-        .execute(pool)
-        .await?;
+        super::insert_pause_failed_quarantine(pool, sandbox_id, node_id).await?;
         let before = row(pool, sandbox_id).await?;
 
         let published = publish(pool, node_id, published_sandbox_state(sandbox_id, reported)).await;
@@ -1158,10 +1156,9 @@ async fn absent_report_deletes_only_a_stopped_direct_row() -> TestResult {
 
 async fn sandbox_exists(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
     Ok(
-        sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1)"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
+        pplx_space_sandbox_store::debug_reads::record(pool, sandbox_id)
+            .await?
+            .is_some(),
     )
 }
 
@@ -1256,24 +1253,31 @@ async fn publication_waiting_on_a_row_lock_decides_on_the_committed_row() -> Tes
             match concurrent {
                 // The evacuation claim's write: the listed lifecycle becomes
                 // the restore target.
-                Concurrent::EvacuationClaim => sqlx::query(sql!(
-                    "UPDATE sandboxes
+                Concurrent::EvacuationClaim => {
+                    sqlx::query(sql!(
+                        "UPDATE sandboxes
                         SET evacuation_restore_target = lifecycle, lifecycle = 'suspending'
                       WHERE id = $1"
-                ))
-                .bind(sandbox_id),
-                Concurrent::Stop => sqlx::query(sql!(
-                    "UPDATE sandboxes SET lifecycle = 'stopped' WHERE id = $1"
-                ))
-                .bind(sandbox_id),
-                Concurrent::MoveNode => sqlx::query(sql!(
-                    "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .bind(other_node_id),
+                    ))
+                    .bind(sandbox_id)
+                    .execute(&mut *writer)
+                    .await?;
+                }
+                Concurrent::Stop => {
+                    if !stamp_action_lifecycle(&mut *writer, sandbox_id, ActionStamp::Stop).await? {
+                        return Err(format!("{stored}: the stop stamp refused the row").into());
+                    }
+                }
+                Concurrent::MoveNode => {
+                    sqlx::query(sql!(
+                        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+                    ))
+                    .bind(sandbox_id)
+                    .bind(other_node_id)
+                    .execute(&mut *writer)
+                    .await?;
+                }
             }
-            .execute(&mut *writer)
-            .await?;
 
             // The publication's own connection, so the backend that has to
             // block is known.
@@ -1326,12 +1330,10 @@ async fn publication_waiting_on_a_row_lock_decides_on_the_committed_row() -> Tes
                 "{report_kind:?} on {stored} behind {concurrent:?}, writer commits {writer_commits}"
             );
             assert_eq!(row(pool, sandbox_id).await?, expected, "{case}");
-            let marker: Option<String> = sqlx::query_scalar(sql!(
-                "SELECT evacuation_restore_target FROM sandboxes WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?;
+            let marker = restore_ownership_snapshot(pool, sandbox_id, 0)
+                .await?
+                .ok_or("no sandbox row")?
+                .evacuation_restore_target;
             assert_eq!(marker, expected_marker, "{case}");
         }
     }

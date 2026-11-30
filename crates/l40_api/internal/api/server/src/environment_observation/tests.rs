@@ -337,12 +337,13 @@ async fn nodes_on_three_builds_keep_the_edges_every_judging_build_certifies() ->
         EnvironmentObservation::new(known, [e0.reference()]).unwrap()
     };
     let upgrade_edges = || async {
-        let edges: Vec<String> = sqlx::query_scalar(sql!(
-            "SELECT upgrade_edges FROM runtime_environments WHERE environment_ref = $1"
-        ))
-        .bind(e0.reference().to_string())
-        .fetch_one(&db.pool)
-        .await?;
+        let e0_ref = e0.reference().to_string();
+        let edges = pplx_space_runtime_environment_catalog_store::unretired_environments(&db.pool)
+            .await?
+            .into_iter()
+            .find(|row| row.environment_ref == e0_ref)
+            .ok_or("E0 is in the catalog")?
+            .upgrade_edges;
         TestResult::Ok(edges.into_iter().collect::<BTreeSet<_>>())
     };
     let (a, b, c) = (
@@ -448,12 +449,13 @@ async fn a_failed_recipe_sample_doesnt_fail_the_publication() -> TestResult {
     // publication still commits, with the old build's verdict recorded.
     let node_id = node(&db.pool).await?;
     publish(&db.pool, node_id, Some(complete(inventory(None)))).await?;
-    let status: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT execution_inventory_status FROM node_status_snapshots WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let status = pplx_space_node_registration_store::direct::admin_node::<
+        serde_json::Value,
+        serde_json::Value,
+    >(&db.pool, node_id)
+    .await?
+    .ok_or("the node is registered")?
+    .execution_inventory_status;
     assert_eq!(status.as_deref(), Some("complete"));
     Ok(())
 }

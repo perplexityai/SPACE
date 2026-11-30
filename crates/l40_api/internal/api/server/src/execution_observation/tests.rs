@@ -1,7 +1,11 @@
 use super::*;
+use std::collections::BTreeSet;
+
 use crate::proto::ExecutionInventoryUnavailable;
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
 use pplx_space_execution_common::proto::{RuntimeIdentity, RuntimeInstallation, RuntimeKind};
+use pplx_space_execution_spec::ExecutionPolicyObservation;
+use pplx_space_node_registration_store::direct::{AdminNodeRow, admin_node};
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -120,18 +124,40 @@ async fn publish_with_status(
     .await
 }
 
+/// The node's row as the admin API reads it, which must carry a status
+/// snapshot.
+async fn status_snapshot(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+) -> TestResult<AdminNodeRow<serde_json::Value, serde_json::Value>> {
+    let node = admin_node(pool, node_id)
+        .await?
+        .ok_or_else(|| format!("node {node_id} is not registered"))?;
+    if node.status_observed_at.is_none() {
+        return Err(format!("node {node_id} has no status snapshot").into());
+    }
+    Ok(node)
+}
+
+/// The stored inventory status and its receipt, and how many runtime
+/// installations the node has.
 async fn observed(
     pool: &sqlx::PgPool,
     node_id: NodeId,
-) -> Result<(Option<String>, Option<String>, i64), sqlx::Error> {
-    sqlx::query_as(sql!(
-        "SELECT execution_inventory_status, execution_inventory_received_at::text,
-                (SELECT COUNT(*) FROM node_runtime_installations WHERE node_id = $1)
-         FROM node_status_snapshots WHERE node_id = $1",
+) -> TestResult<(Option<String>, Option<time::OffsetDateTime>, i64)> {
+    let node = status_snapshot(pool, node_id).await?;
+    let installations =
+        pplx_space_node_execution_inventory_store::list_installations_with_guests(pool, &[node_id])
+            .await?
+            .into_iter()
+            .map(|row| (row.runtime, row.runtime_version))
+            .collect::<BTreeSet<_>>()
+            .len();
+    Ok((
+        node.execution_inventory_status,
+        node.execution_inventory_received_at,
+        i64::try_from(installations)?,
     ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await
 }
 
 #[tokio::test]
@@ -347,10 +373,12 @@ async fn repeated_samples_refresh_receipts_without_rewriting_the_projection() ->
 
     // The cluster's stored state is authoritative for reconciliation: a lost
     // projection row must be repaired even if the publisher repeats its sample.
-    sqlx::query(sql!("DELETE FROM node_runtime_guests WHERE node_id = $1"))
-        .bind(node_id)
-        .execute(&db.pool)
-        .await?;
+    pplx_space_node_execution_inventory_store::prune_runtime_guests(
+        &mut *db.pool.acquire().await?,
+        node_id,
+        &[],
+    )
+    .await?;
     commit_inventory(&db.pool, node_id, inventory).await?;
     let repaired = projection_rows(&db.pool, node_id).await?;
     assert_eq!(repaired.len(), 4);
@@ -501,38 +529,25 @@ async fn policy_receipts_clear_unknown_evidence_and_commit_atomically() -> TestR
         let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_with_status(&mut tx, node, Some(&report), None).await?;
         tx.commit().await?;
-        let read = || {
-            sqlx::query_scalar::<
-                _,
-                Option<sqlx::types::Json<pplx_space_execution_spec::ExecutionPolicyObservation>>,
-            >(sql!(
-                "SELECT execution_policy FROM node_status_snapshots WHERE node_id = $1"
-            ))
-            .bind(node)
-        };
-        let before = read().fetch_one(&db.pool).await?;
+        let read = || stored_policy(&db.pool, node);
+        let before = read().await?;
         assert_eq!(before.is_some(), expected);
         if let Some(stored) = &before {
             assert_eq!(Some(stored.applied_generation()), published);
             assert_eq!(stored.cluster_policy_unreadable(), unreadable_published);
         }
-        let receipt = || {
-            sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(sql!(
-                "SELECT execution_policy_received_at FROM node_status_snapshots WHERE node_id = $1"
-            ))
-            .bind(node)
-        };
-        let received_at = receipt().fetch_one(&db.pool).await?;
+        let receipt = || policy_receipt(&db.pool, node);
+        let received_at = receipt().await?;
         assert_eq!(received_at.is_some(), expected);
         let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_with_status(&mut tx, node, None, None).await?;
         tx.commit().await?;
-        assert_eq!(read().fetch_one(&db.pool).await?, before);
+        assert_eq!(read().await?, before);
         let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_with_status(&mut tx, node, Some(&unavailable()), None).await?;
         tx.rollback().await?;
-        assert_eq!(read().fetch_one(&db.pool).await?, before);
-        assert_eq!(receipt().fetch_one(&db.pool).await?, received_at);
+        assert_eq!(read().await?, before);
+        assert_eq!(receipt().await?, received_at);
         // The inventory receipt is independent storage. Updating it alone
         // must not refresh policy evidence (this does not simulate an old writer).
         sqlx::query(sql!(
@@ -542,9 +557,31 @@ async fn policy_receipts_clear_unknown_evidence_and_commit_atomically() -> TestR
         .bind(node)
         .execute(&db.pool)
         .await?;
-        assert_eq!(receipt().fetch_one(&db.pool).await?, received_at);
+        assert_eq!(receipt().await?, received_at);
     }
     Ok(())
+}
+
+/// The node's stored execution policy evidence.
+async fn stored_policy(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+) -> TestResult<Option<ExecutionPolicyObservation>> {
+    Ok(status_snapshot(pool, node_id)
+        .await?
+        .execution_policy
+        .map(serde_json::from_value)
+        .transpose()?)
+}
+
+/// When the node's stored execution policy evidence was received.
+async fn policy_receipt(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+) -> TestResult<Option<time::OffsetDateTime>> {
+    Ok(status_snapshot(pool, node_id)
+        .await?
+        .execution_policy_received_at)
 }
 
 /// What a current node publishes on top of `inventory`: E0 known and usable,
