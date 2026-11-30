@@ -490,12 +490,13 @@ async fn resolve_data_plane_session_route(
     crate::cluster_api_retry::retry_cluster_api_transport(
         "resolve_data_plane_session_route",
         tokio::time::Instant::now() + crate::cluster_api_retry::CLUSTER_API_TRANSPORT_RETRY_WINDOW,
-        || {
+        |mark| {
             let mut client = client.clone();
-            let message = message.clone();
+            let mut request = tonic::Request::new(message.clone());
+            mark.mark(&mut request);
             let read = start_revocation_read(state);
             async move {
-                let response = client.resolve_data_plane_session_route(message).await?;
+                let response = client.resolve_data_plane_session_route(request).await?;
                 Ok((read, response.into_inner()))
             }
         },
