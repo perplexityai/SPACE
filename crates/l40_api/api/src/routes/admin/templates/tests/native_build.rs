@@ -23,6 +23,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 
 use super::*;
+use crate::routes::admin::test_fixtures::seed_org;
 use crate::{routes::session_auth, user_role::UserRole};
 
 #[test]
@@ -82,6 +83,8 @@ struct NativeBuildFixture {
     db: TestDb,
     app: Router,
     org_id: OrgId,
+    /// The Direct builder every build dispatches to.
+    node_id: NodeId,
     job_id: Uuid,
     builds: mpsc::Receiver<build_proto::StartBuildRequest>,
     /// When set, the builder takes each build, then answers `INTERNAL`, as
@@ -101,38 +104,29 @@ impl Drop for NativeBuildFixture {
 #[fixture]
 async fn native_build_fixture() -> TestResult<NativeBuildFixture> {
     let db = pg_test_db().await?;
-    let org_id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, 'Build Owner', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("build-owner-{org_id}"))
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE clusters SET managing_org_id = $1 WHERE singleton"
-    ))
-    .bind(org_id)
-    .execute(&db.pool)
-    .await?;
+    let org_id = seed_org(&db.pool, "Build Owner", "build-owner").await?;
+    pplx_space_accounts_store::clusters::set_cluster_managing_org(&db.pool, org_id)
+        .await?
+        .ok_or("no cluster row")?;
 
     let node_id = NodeId::new();
     let job_id = Uuid::now_v7();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1'::INET, 'builder', 'space', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    seed_node(
+        &db.pool,
+        node_id,
+        "127.0.0.1",
+        pplx_space_node_model::NodeRole::Builder,
+        pplx_space_node_model::SubstrateKind::Space,
+        "registered",
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, name, node_api_endpoint)
-         VALUES ($1, 'native-build-test', $2)"
-    ))
-    .bind(node_id)
-    .bind(listener.local_addr()?.to_string())
-    .execute(&db.pool)
+    seed_direct_registration(
+        &db.pool,
+        node_id,
+        Some("native-build-test"),
+        &listener.local_addr()?.to_string(),
+    )
     .await?;
     let builder_endpoint = listener.local_addr()?.to_string();
     sqlx::query(sql!(
@@ -169,14 +163,15 @@ async fn native_build_fixture() -> TestResult<NativeBuildFixture> {
                         .expect("system build carries its pre-dispatch grant")
                         .parse::<Uuid>()
                         .unwrap();
-                    let target: String = sqlx::query_scalar(sql!(
-                        "SELECT template_name FROM template_system_publication_grants WHERE id = $1"
-                    ))
-                    .bind(grant)
-                    .fetch_one(&grant_pool)
-                    .await
-                    .unwrap();
-                    assert_eq!(target, request.template_id);
+                    let covers =
+                        pplx_space_template_store::publication_grants::system_grant_covers(
+                            &grant_pool,
+                            &TemplateName::parse(request.template_id.as_str()).unwrap(),
+                            pplx_space_accounts::SystemPublicationGrantId::from_uuid(grant),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(covers, "the grant names {}", request.template_id);
                     assert!(request.tenant_publication_grant_id.is_none());
                 } else {
                     assert!(request.system_publication_grant_id.is_none());
@@ -276,6 +271,7 @@ async fn native_build_fixture() -> TestResult<NativeBuildFixture> {
         db,
         app,
         org_id,
+        node_id,
         job_id,
         builds,
         builder_fails_after_taking,
@@ -362,14 +358,9 @@ async fn native_build_session_ownership(
     let template = system.map_or("native-session-build", SystemTemplate::as_str);
     let seed_hash = format!("sha256:{}", "a".repeat(64));
     if system == Some(SystemTemplate::CodeRuntime) {
-        insert_template(&fixture.db.pool, &TemplateName::parse("seed")?).await?;
-        sqlx::query(sql!(
-            "INSERT INTO template_releases (template_name, type, hash)
-             VALUES ('seed', 'fc', $1)"
-        ))
-        .bind(&seed_hash)
-        .execute(&fixture.db.pool)
-        .await?;
+        let seed = TemplateName::parse("seed")?;
+        insert_template(&fixture.db.pool, &seed).await?;
+        register_release(&fixture.db.pool, &seed, &seed_hash, None).await?;
     }
     let user_org = if managing_org {
         fixture.org_id
@@ -385,15 +376,7 @@ async fn native_build_session_ownership(
         ))),
     };
     if let Some(owner) = template_owner {
-        sqlx::query(sql!(
-            "INSERT INTO templates (id, name, org_id)
-             VALUES ($1, $2, $3)"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(template)
-        .bind(owner)
-        .execute(&fixture.db.pool)
-        .await?;
+        insert_template_owned_by(&fixture.db.pool, &TemplateName::parse(template)?, owner).await?;
     }
     let password = Uuid::now_v7().to_string();
     let password_hash = tokio::task::spawn_blocking({
@@ -401,15 +384,17 @@ async fn native_build_session_ownership(
         move || crate::auth::hash_password(&password)
     })
     .await??;
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, 'native-builder@example.com', $2, 'Native Builder', $3, $4)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(password_hash)
-    .bind(user_org)
-    .bind(role)
-    .execute(&fixture.db.pool)
+    pplx_space_accounts_store::users::create_user(
+        &fixture.db.pool,
+        pplx_space_accounts_store::NewUser {
+            id: pplx_space_accounts::UserId::new(),
+            email: "native-builder@example.com".to_owned(),
+            password_hash,
+            display_name: "Native Builder".to_owned(),
+            org_id: user_org,
+            role,
+        },
+    )
     .await?;
     let login = fixture
         .app
@@ -524,11 +509,11 @@ async fn native_build_session_ownership(
                 .as_deref()
                 .expect("system build grant")
                 .parse::<Uuid>()?;
-            let retained: bool = sqlx::query_scalar(sql!(
-                "SELECT EXISTS (SELECT 1 FROM template_system_publication_grants WHERE id = $1)"
-            ))
-            .bind(grant)
-            .fetch_one(&fixture.db.pool)
+            let retained = pplx_space_template_store::publication_grants::system_grant_covers(
+                &fixture.db.pool,
+                &TemplateName::parse(template.as_str())?,
+                pplx_space_accounts::SystemPublicationGrantId::from_uuid(grant),
+            )
             .await?;
             assert!(
                 retained,
@@ -888,13 +873,20 @@ async fn a_failed_system_build_frees_its_key_only_if_the_builder_did_not_take_it
             drop(closed);
             let point_builder_at = |endpoint: String| {
                 let pool = fixture.db.pool.clone();
+                let node_id = fixture.node_id;
                 async move {
-                    sqlx::query(sql!(
-                        "UPDATE node_direct SET node_api_endpoint = $1 WHERE name = 'native-build-test'"
-                    ))
-                    .bind(endpoint)
-                    .execute(&pool)
-                    .await
+                    pplx_space_direct_store::nodes::update_live(
+                        &pool,
+                        node_id,
+                        &pplx_space_direct_store::nodes::NodeDirectUpdate {
+                            name: None,
+                            node_api_endpoint: Some(&endpoint),
+                            metadata: None,
+                        },
+                    )
+                    .await?
+                    .ok_or("the builder's registration is gone")?;
+                    TestResult::Ok(())
                 }
             };
             point_builder_at(closed_endpoint).await?;
@@ -921,16 +913,17 @@ async fn build_admin_token(fixture: &NativeBuildFixture) -> TestResult<String> {
     })
     .await??;
     let email = format!("replay-builder-{}@example.com", Uuid::now_v7());
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, $3, 'Replay Builder', $4, $5)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(&email)
-    .bind(password_hash)
-    .bind(fixture.org_id)
-    .bind(UserRole::OrganizationAdmin)
-    .execute(&fixture.db.pool)
+    pplx_space_accounts_store::users::create_user(
+        &fixture.db.pool,
+        pplx_space_accounts_store::NewUser {
+            id: pplx_space_accounts::UserId::new(),
+            email: email.clone(),
+            password_hash,
+            display_name: "Replay Builder".to_owned(),
+            org_id: fixture.org_id,
+            role: UserRole::OrganizationAdmin,
+        },
+    )
     .await?;
     let login = fixture
         .app

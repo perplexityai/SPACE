@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 
 use axum::http::{Method, StatusCode};
 use pplx_space_accounts::NodeId;
+use pplx_space_direct_store::nodes::NodeDirectWrite;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_rpc_contracts::drain_node_signals::DRAIN_CALL_IN_PROGRESS_MARKER;
 use pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER;
 use pplx_space_sbx_mgr_client::proto::{
@@ -255,14 +258,17 @@ async fn insert_node_with(
     instance: bool,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.47'::INET, $2::TEXT, $3::TEXT, 'registered')"
-    ))
-    .bind(node_id)
-    .bind(role)
-    .bind(managed_by)
-    .execute(pool)
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.47"),
+            role: NodeRole::parse(role)?,
+            managed_by: SubstrateKind::parse(managed_by)?,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     if managed_by == "k8s" {
         sqlx::query(sql!(
@@ -274,12 +280,15 @@ async fn insert_node_with(
         .execute(pool)
         .await?;
     } else {
-        sqlx::query(sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-        ))
-        .bind(node_id)
-        .bind(name)
-        .execute(pool)
+        pplx_space_direct_store::nodes::register(
+            pool,
+            node_id,
+            &NodeDirectWrite {
+                name: None,
+                node_api_endpoint: name,
+                metadata: &serde_json::json!({}),
+            },
+        )
         .await?;
     }
     Ok(node_id)

@@ -72,6 +72,62 @@ assert_needed false scripts/tests/smoke-kind-x/nested.sh
 assert_needed false docs/unrelated.md
 assert_needed false crates/l40_api/template/mgr/server/src/service.rs
 
+# Test-only files under a listed path select nothing, at any depth: a sibling
+# test module, a module's tests/ directory, a crate's integration tests, insta
+# snapshots, benchmarks, and helpers named for the tests they serve.
+assert_needed false crates/l30_storage/x/src/tests.rs
+assert_needed false crates/l30_storage/x/src/queue_gc_tests.rs
+assert_needed false crates/l30_storage/x/src/foo/tests/bar.rs
+assert_needed false crates/l30_storage/x/tests/published_state.rs
+assert_needed false crates/l30_storage/x/src/snapshots/x__tests__row.snap
+assert_needed false crates/l30_storage/x/benches/scan.rs
+assert_needed false crates/l30_storage/x/src/k8s/ownership_test_fixture.rs
+assert_needed false crates/l30_storage/x/src/db/pg_test_support.rs
+assert_needed false crates/l40_api/api/src/routes/admin/test_fixtures.rs
+assert_needed false crates/l40_api/cluster/controller/server/src/lifecycle_writer_test_support.rs
+assert_needed false crates/l30_storage/x/src/tests.rs crates/l30_storage/x/src/foo_tests.rs \
+    crates/l40_api/cluster/controller/server/src/gc/tests.rs
+# The placement list excludes them too.
+SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-placement-paths.txt" \
+    assert_needed false crates/l40_api/cluster/controller/server/src/warm_pool/tests.rs
+SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-placement-paths.txt" \
+    assert_needed true crates/l40_api/cluster/controller/server/src/warm_pool/probe.rs
+# So does the console list.
+SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-console-paths.txt" \
+    assert_needed false crates/l40_api/api/src/routes/admin/nodes/tests.rs
+SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-console-paths.txt" \
+    assert_needed true crates/l40_api/api/src/routes/admin/nodes.rs
+# An exclusion applies wherever it stands, trailing comment and all.
+printf '%s\n' '!crates/**/tests.rs # test modules' 'crates/l30_storage/**' >"${tmp_dir}/exclusion-first.txt"
+SPACE_KIND_PULL_PATHS="${tmp_dir}/exclusion-first.txt" \
+    assert_needed false crates/l30_storage/x/src/tests.rs
+SPACE_KIND_PULL_PATHS="${tmp_dir}/exclusion-first.txt" \
+    assert_needed true crates/l30_storage/x/src/lib.rs
+# A production file beside them still selects the smoke, and only it is named.
+assert_needed true crates/l30_storage/x/src/tests.rs crates/l30_storage/x/src/lib.rs
+if grep -qF "tests.rs" "${tmp_dir}/stderr"; then
+    echo "an excluded file must not be named as requiring the smoke" >&2
+    exit 1
+fi
+# Names a test file only contains, and the test support that features can
+# compile into a release build, stay selected.
+assert_needed true crates/l30_storage/x/src/attests.rs
+assert_needed true crates/l30_storage/x/src/tests_support.rs
+assert_needed true crates/l30_storage/x/src/test_support.rs
+assert_needed true crates/l30_storage/x/src/test_support/x.rs
+assert_needed true crates/l30_storage/x/src/snapshots/restore.rs
+# test_support.rs is not excluded: here, in the sandbox store, a test-support
+# feature compiles it into the library, which the exclusion check rejects.
+assert_needed true crates/l30_storage/sandbox/store/src/test_support.rs
+# So is test_fixtures.rs outside crates/l40_api/, for the same reason.
+assert_needed true crates/l30_storage/sbx/mgr/store/src/db/test_fixtures.rs
+# Only Rust files under tests/ and benches/ are excluded: a build script or an
+# image can read a fixture there, and dep-info would not show it.
+assert_needed true crates/l30_storage/x/tests/fixtures/x.json
+assert_needed true crates/l30_storage/x/benches/data/rows.csv
+# The Kind suite's own tests are the suite.
+assert_needed true space_smoke/tests/x.py
+
 # A draft defers the smoke unless it opted in, which Pull CI's gate fails; a
 # PR that needs no Kind stays `false` either way.
 SPACE_KIND_PULL_DRAFT=true assert_needed deferred space_smoke/adapters.py
@@ -83,6 +139,8 @@ SPACE_KIND_PULL_DRAFT=true SPACE_KIND_PULL_OPT_IN=true assert_needed true space_
 SPACE_KIND_PULL_DRAFT=false assert_needed true space_smoke/adapters.py
 SPACE_KIND_PULL_DRAFT=true SPACE_KIND_PULL_OPT_IN=true assert_needed false docs/unrelated.md
 SPACE_KIND_PULL_DRAFT=true assert_needed false docs/unrelated.md
+SPACE_KIND_PULL_DRAFT=true assert_needed false crates/l30_storage/x/src/tests.rs \
+    crates/l30_storage/x/src/snapshots/x__tests__row.snap
 # The label's force runs the smoke when no listed path changed, draft or not;
 # opting in alone does not.
 SPACE_KIND_PULL_FORCE=true assert_needed true docs/unrelated.md
@@ -93,6 +151,7 @@ grep -qF "No path in kind-pull-paths.txt changed; the kind-smoke label requires 
 SPACE_KIND_PULL_DRAFT=true SPACE_KIND_PULL_OPT_IN=true SPACE_KIND_PULL_FORCE=true \
     assert_needed true crates/l40_api/template/mgr/server/src/service.rs
 SPACE_KIND_PULL_FORCE=false assert_needed false docs/unrelated.md
+SPACE_KIND_PULL_FORCE=true assert_needed true crates/l30_storage/x/src/tests.rs
 # A forced draft that changes a listed path runs it too, rather than defer.
 SPACE_KIND_PULL_DRAFT=true SPACE_KIND_PULL_FORCE=true assert_needed true space_smoke/adapters.py
 
@@ -130,6 +189,10 @@ printf '# nothing\n\n' >"${tmp_dir}/empty-paths.txt"
 head="$(synthetic_merge space_smoke/adapters.py)"
 assert_refused "lists no paths" "an empty path list" \
     env SPACE_KIND_PULL_PATHS="${tmp_dir}/empty-paths.txt" bash "${selector}" "${head}"
+# So must one with only exclusions, which git would read as every other path.
+printf '!crates/**/tests.rs\n' >"${tmp_dir}/exclusions-only.txt"
+assert_refused "lists no paths" "a path list of exclusions only" \
+    env SPACE_KIND_PULL_PATHS="${tmp_dir}/exclusions-only.txt" bash "${selector}" "${head}"
 
 # A flag that is neither true nor false fails rather than guessing.
 head="$(synthetic_merge space_smoke/adapters.py)"

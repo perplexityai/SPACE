@@ -1,4 +1,4 @@
-use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_sql_locator::sql;
@@ -25,10 +25,11 @@ use kube::{
 };
 use pplx_space_api::controllers::substrate::direct::DirectSubstrate;
 use pplx_space_byte_size::MemorySize;
-use pplx_space_cluster_pool::{NewPoolSlot, PoolSlotState};
+use pplx_space_cluster_pool::{NewPoolSlot, PoolSlot, PoolSlotState};
 use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_db_test_fixtures::{TestDb, pg_test_db};
 use pplx_space_execution_spec::VcpuCount;
+use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeRole, SubstrateKind};
 use pplx_space_sandbox_pod::{
     DEFAULT_SANDBOX_INTERNAL_CONTROL_TOKEN_KEY, DEFAULT_SANDBOX_INTERNAL_SECRET_NAME,
     DEFAULT_SANDBOX_INTERNAL_TOKEN_KEY, DEFAULT_SANDBOX_NODE_SELECTOR_KEY,
@@ -38,7 +39,7 @@ use pplx_space_sandbox_pod::{
     SANDBOX_POOL_ROLE_KEY, TEMPLATE_PRESENT_LABEL_VALUE, TemplateEnvironmentWrite,
     template_build_presence_label_key, template_write_annotation_key_for,
 };
-use pplx_space_template_model::TemplateName;
+use pplx_space_template_model::{TemplateName, TemplateVisibility};
 
 use time::OffsetDateTime;
 use tokio::{net::TcpListener, sync::oneshot};
@@ -53,20 +54,21 @@ use tower::Service;
 
 use super::probe::{
     ClaimableSlotMetadata, WARM_SLOT_STARTED_PROBE_TIMEOUT, WarmSlotProbeAttemptError,
-    WarmSlotProbeError, WarmSlotReadyProbe, WarmSlotRuntimeEndpointError, claimable_slot_metadata,
-    is_retryable_warm_slot_probe_error, ready_slot_matches_pod, warm_slot_probe_failure_reason,
-    warm_slot_probe_outcome, warm_slot_probe_retry_delay,
+    WarmSlotProbeError, WarmSlotProbeResult, WarmSlotReadyProbe, WarmSlotRuntimeEndpointError,
+    claimable_slot_metadata, is_retryable_warm_slot_probe_error, ready_slot_matches_pod,
+    warm_slot_probe_failure_reason, warm_slot_probe_outcome, warm_slot_probe_retry_delay,
 };
 use super::sweeps::BackstopLap;
 use super::template_annotations::{
     TemplateWriteTarget, needs_template_write_annotation, template_write_node_list_params,
     template_write_request, template_write_target,
 };
+
 use super::*;
 use crate::metrics::warm_pool::{ProbeOutcome, SlotDeleteReason};
 
-type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
-type TestResult<T = ()> = std::result::Result<T, BoxError>;
+pub(super) type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub(super) type TestResult<T = ()> = std::result::Result<T, BoxError>;
 
 const POD_CONFIG_ENV_VARS: &[&str] = &[
     SANDBOX_POD_IMAGE_ENV,
@@ -138,7 +140,7 @@ impl Drop for TestWorkerApi {
 /// assert warm-slot lifecycle, not placement, and a closed gate issues no
 /// query — so the lazily-connected pool is never dialed. Placement rendering is
 /// covered by the pod-builder snapshots and by `build_pool_pod`'s own tests.
-fn disabled_node_group_placement() -> NodeGroupPlacementResolver {
+pub(super) fn disabled_node_group_placement() -> NodeGroupPlacementResolver {
     NodeGroupPlacementResolver::new(
         sqlx::PgPool::connect_lazy("postgresql://localhost/unused").unwrap(),
         false,
@@ -193,6 +195,8 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     }
 }
 
@@ -210,7 +214,7 @@ fn reconcile_test_reconciler_with_placement(
     }
 }
 
-fn reconcile_test_reconciler(
+pub(super) fn reconcile_test_reconciler(
     kube: Client,
     store: WarmPoolStore,
     postgres: sqlx::PgPool,
@@ -246,10 +250,12 @@ fn reconcile_test_reconciler(
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     }
 }
 
-async fn seeded_pool_config(store: &WarmPoolStore, config_id: Uuid) -> PoolConfig {
+pub(super) async fn seeded_pool_config(store: &WarmPoolStore, config_id: Uuid) -> PoolConfig {
     store
         .reconcilable_configs()
         .await
@@ -328,7 +334,24 @@ fn grpc_ok_response() -> Response<GrpcBody> {
         .unwrap()
 }
 
-async fn seed_pool_config(
+async fn seed_org(pool: &sqlx::PgPool, id: OrgId, name: &str, slug: String) -> TestResult {
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::NewOrganization {
+            id,
+            name: name.to_owned(),
+            slug,
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn seed_pool_config(
     pool: &sqlx::PgPool,
     template_name: &TemplateName,
     template_release_id: Uuid,
@@ -338,22 +361,24 @@ async fn seed_pool_config(
     let user_id = UserId::new();
     let org_id = OrgId::new();
 
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Warm Pool Probe Test', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("warm-pool-probe-test-{org_id}"))
-    .execute(pool)
+    seed_org(
+        pool,
+        org_id,
+        "Warm Pool Probe Test",
+        format!("warm-pool-probe-test-{org_id}"),
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'unused', 'Warm Pool Probe Test', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("warm-pool-probe-test-{user_id}@example.com"))
-    .bind(org_id)
-    .execute(pool)
+    pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::NewUser {
+            id: user_id,
+            email: format!("warm-pool-probe-test-{user_id}@example.com"),
+            password_hash: "unused".to_owned(),
+            display_name: "Warm Pool Probe Test".to_owned(),
+            org_id,
+            role: pplx_space_accounts_store::UserRole::Member,
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO templates (id, name, org_id) VALUES ($1, $2, $3)"
@@ -384,6 +409,24 @@ async fn seed_pool_config(
     .execute(pool)
     .await?;
 
+    Ok(())
+}
+
+/// Record `execution` as the execution metadata of a release recording none.
+async fn fill_execution_metadata(
+    pool: &sqlx::PgPool,
+    release: Uuid,
+    execution: &serde_json::Value,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    if !pplx_space_template_release_store::registration::fill_execution_metadata(
+        &mut *tx, release, execution,
+    )
+    .await?
+    {
+        return Err("the release is missing or already records execution metadata".into());
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -533,7 +576,7 @@ fn mock_kubernetes_client_for_pool_creation() -> Client {
     ClientBuilder::new(service, "space").build()
 }
 
-fn kubernetes_json_response<T: serde::Serialize>(
+pub(super) fn kubernetes_json_response<T: serde::Serialize>(
     status: StatusCode,
     value: &T,
 ) -> Result<Response<KubeBody>, BoxError> {
@@ -594,6 +637,23 @@ async fn pod_create_timeout_keeps_warming_slot_row_for_later_observation() {
     let err = result.expect_err("pod create should time out");
 
     assert!(!super::should_cleanup_warming_slot_after_create_error(&err));
+    for (code, rsn, clean, nf) in [
+        (422, "Invalid", true, false),
+        (409, "AlreadyExists", false, false),
+        (500, "InternalError", false, false),
+        (400, "Failed to parse error data", false, false),
+        (404, "NotFound", true, true),
+        (404, "Failed to parse error data", false, false),
+    ] {
+        let s = kube::core::Status::failure("", rsn).with_code(code).boxed();
+        let e = KubeError::Api(s);
+        assert_eq!(super::is_not_found(&e), nf);
+        let io_err = TimedIoError::Operation(e);
+        assert_eq!(
+            super::should_cleanup_warming_slot_after_create_error(&io_err),
+            clean
+        );
+    }
 }
 
 #[test]
@@ -796,6 +856,7 @@ async fn claimable_slot_metadata_rejects_running_pod_until_sandbox_started() {
         &SandboxPodView::from(pod.clone()),
         &FakeReadyProbe { started: false },
         "sha256:test",
+        &CancellationToken::new(),
     )
     .await;
 
@@ -812,6 +873,7 @@ async fn claimable_slot_metadata_accepts_started_sandbox() {
         &SandboxPodView::from(pod.clone()),
         &FakeReadyProbe { started: true },
         "sha256:test",
+        &CancellationToken::new(),
     )
     .await;
 
@@ -929,6 +991,8 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     };
     let config = store
         .reconcilable_configs()
@@ -1022,6 +1086,8 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     };
     let config = store
         .reconcilable_configs()
@@ -1091,7 +1157,12 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
     assert_eq!(summary.failed_required_operations, 1);
     assert!(!summary.completed_required_operations());
     let counts = store.slot_counts(config_id).await?;
-    assert_eq!(counts.ready, 1);
+    assert_eq!(counts.ready, 0);
+    assert!(
+        store
+            .stale_unbound_claimed_slot_exists(ready_slot.id, Duration::ZERO)
+            .await?
+    );
     assert_eq!(counts.warming, 1);
     let warming_slots = store.warming_slots(config_id).await?;
     assert_eq!(warming_slots[0].template_release_id, template_release_id);
@@ -1134,11 +1205,12 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
     // the warm-pool subject's candidate set is empty and the resolver fails
     // closed. Phase 2 below seeds a generic group to show the refusal is by
     // *visibility* and not merely by an empty `node_groups` table.
-    sqlx::query(sql!(
-        "UPDATE templates SET visibility = 'org_specific' WHERE name = $1"
-    ))
-    .bind(template_name.as_str())
-    .execute(&db.pool)
+    pplx_space_template_store::templates::update_visibility(
+        &db.pool,
+        template_name.as_str(),
+        TemplateVisibility::OrgSpecific,
+        None,
+    )
     .await?;
     let config = seeded_pool_config(&store, config_id).await;
     // One annotatable worker, so "no worker was told to pull this template" is
@@ -1176,23 +1248,21 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
         "an unhostable template must not be pulled onto any worker"
     );
     assert_eq!(summary.template_write_annotations, 0);
-    let slot_rows =
-        sqlx::query_scalar::<_, i64>(sql!("SELECT COUNT(*) FROM kubernetes_pool_slots"))
-            .fetch_one(&db.pool)
-            .await?;
-    assert_eq!(slot_rows, 0);
+    assert_eq!(store.newest_slot_id().await?, None);
 
     // Phase 2 — a generic group now exists, and the template is still
     // org-specific. Nothing changes: the refusal is a property of the
     // template's visibility, not of an empty node-group table, so the
     // mechanism this test names is the one operating.
-    sqlx::query(sql!(
-        "INSERT INTO node_groups (id, name, org_id, template_policy, is_default)
-         VALUES ($1, 'workers', NULL, 'default', TRUE)"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    if !pplx_space_node_group_store::insert_default_node_group(
+        &db.pool,
+        NodeGroupId::new(),
+        &NodeGroupName::parse("workers")?,
+    )
+    .await?
+    {
+        return Err("a workers group or another default group already exists".into());
+    }
 
     let still_refused = reconciler
         .reconcile_config(&config, &HashSet::new())
@@ -1211,11 +1281,12 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
     // template flipped back to generic. The pull happens and the slot fills,
     // which is what makes the two zeros above evidence rather than an artifact
     // of a fixture that could never have produced a one.
-    sqlx::query(sql!(
-        "UPDATE templates SET visibility = 'generic' WHERE name = $1"
-    ))
-    .bind(template_name.as_str())
-    .execute(&db.pool)
+    pplx_space_template_store::templates::update_visibility(
+        &db.pool,
+        template_name.as_str(),
+        TemplateVisibility::Generic,
+        None,
+    )
     .await?;
 
     let resolvable = reconciler
@@ -1268,11 +1339,7 @@ async fn reconcile_config_does_not_refill_when_slot_counts_fail() -> TestResult 
         .expect_err("slot_counts failure must abort refill");
 
     assert!(err.to_string().contains("column \"state\" does not exist"));
-    let slot_rows =
-        sqlx::query_scalar::<_, i64>(sql!("SELECT COUNT(*) FROM kubernetes_pool_slots"))
-            .fetch_one(&db.pool)
-            .await?;
-    assert_eq!(slot_rows, 0);
+    assert_eq!(store.newest_slot_id().await?, None);
     Ok(())
 }
 
@@ -1287,13 +1354,12 @@ async fn seed_republished_policy_release(
     let republished_hash = ContentHash::new(Digest::sha256([0x63; 32]));
     let current_hash = ContentHash::new(Digest::sha256([0x64; 32]));
     let org_id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Warm Pool Republish Test', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("warm-pool-republish-test-{org_id}"))
-    .execute(&db.pool)
+    seed_org(
+        &db.pool,
+        org_id,
+        "Warm Pool Republish Test",
+        format!("warm-pool-republish-test-{org_id}"),
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO templates (id, name, org_id) VALUES ($1, $2, $3)"
@@ -1331,27 +1397,45 @@ async fn seed_republished_policy_release(
     .bind(current_hash.to_string())
     .execute(&db.pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO warm_pool_policies (
-             template_name, runtime, vcpu, memory_mib, min_ready_slots,
-             max_ready_slots, refill_per_tick, max_warming_slots, retain_releases
-         ) VALUES ($1, 'fc', 2, 1024, 1, 10, 1, 1, 1)"
-    ))
-    .bind(template_name.as_str())
-    .execute(&db.pool)
+    pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
+        &db.pool,
+        &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
+            template_name: template_name.as_str(),
+            vcpu: 2,
+            memory_mib: 1024,
+            disk_mib: None,
+            min_ready_slots: 1,
+            max_ready_slots: 10,
+            refill_per_tick: 1,
+            max_warming_slots: 1,
+            retain_releases: 1,
+            disk_io_max_operations_per_sec: None,
+            disk_io_max_bandwidth_mib_per_sec: None,
+            enabled: true,
+            reset_disk_to_template_default: false,
+            reset_disk_io_to_default: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE template_release_tags
-         SET modified_at = NOW()
-         WHERE template_release_id = $1
-           AND tag = $2"
-    ))
-    .bind(republished_release_id)
-    .bind(republished_hash.to_string())
-    .execute(&db.pool)
+    pplx_space_template_store::release_tags::upsert(
+        &db.pool,
+        republished_release_id,
+        template_name.as_str(),
+        &republished_hash.to_string(),
+    )
     .await?;
 
     Ok((republished_release_id, republished_hash, template_name))
+}
+
+/// The first open slot of the first stored config that has one.
+async fn first_open_slot(store: &WarmPoolStore) -> TestResult<PoolSlot> {
+    for config in store.list_configs_with_counts().await? {
+        if let Some(slot) = store.open_slots(config.id).await?.into_iter().next() {
+            return Ok(slot);
+        }
+    }
+    Err("no open pool slot".into())
 }
 
 /// A reconciler over `store` that can create pool pods and never reaches the
@@ -1390,6 +1474,8 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     }
 }
 
@@ -1404,13 +1490,14 @@ async fn reconcile_once_starts_preparing_republished_exact_release() -> TestResu
     let summary = reconciler.reconcile_once().await?;
 
     assert_eq!(summary.created_slots, 1);
-    let (template_release_id, target_ready_slots, enabled, managed_by) =
-        sqlx::query_as::<_, (Uuid, i32, bool, String)>(sql!(
-            "SELECT template_release_id, target_ready_slots, enabled, managed_by
-             FROM kubernetes_pool_configs"
-        ))
-        .fetch_one(&db.pool)
-        .await?;
+    let configs = store.list_configs_with_counts().await?;
+    let config = configs.first().ok_or("the pass stored a pool config")?;
+    let (template_release_id, target_ready_slots, enabled, managed_by) = (
+        config.template_release_id,
+        config.target_ready_slots,
+        config.enabled,
+        config.managed_by.as_str(),
+    );
     assert_eq!(template_release_id, republished_release_id);
     assert_eq!(target_ready_slots, 1);
     assert!(enabled);
@@ -1475,11 +1562,7 @@ async fn reconcile_once_reconciles_stored_configs_when_autoscaling_fails() -> Te
         reconciler.take_pass_report().autoscale,
         AutoscaleOutcome::Failed
     );
-    let slot_release_id = sqlx::query_scalar::<_, Uuid>(sql!(
-        "SELECT template_release_id FROM kubernetes_pool_slots"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let slot_release_id = first_open_slot(&store).await?.template_release_id;
     assert_eq!(slot_release_id, republished_release_id);
 
     Ok(())
@@ -2141,15 +2224,17 @@ fn reconcile_config_stage_or_continue_marks_failure_and_returns_empty_work() {
         .unwrap();
     let reconciler = reconcile_stage_test_reconciler(&runtime);
 
-    let summary = runtime.block_on(reconciler.reconcile_config_stage_or_continue(
-        &config,
-        super::ConfigStage::ObserveWarmingSlots,
-        async {
-            Err(super::WarmPoolError::io(std::io::Error::other(
-                "transient stage failure",
-            )))
-        },
-    ));
+    let summary = runtime
+        .block_on(reconciler.reconcile_config_stage_or_continue(
+            &config,
+            super::ConfigStage::ObserveWarmingSlots,
+            async {
+                Err(super::WarmPoolError::io(std::io::Error::other(
+                    "transient stage failure",
+                )))
+            },
+        ))
+        .expect("non-shutdown stage error should degrade to failed_required_operations");
 
     assert_eq!(
         summary,
@@ -2220,7 +2305,7 @@ fn target_open_slots_is_zero_for_encryptable_configs() {
     assert_eq!(target_open_slots(&config), 0);
 }
 
-fn pool_pod_config() -> SandboxPodConfigValues {
+pub(super) fn pool_pod_config() -> SandboxPodConfigValues {
     SandboxPodConfigValues {
         sandbox_image: DEFAULT_SANDBOX_POD_IMAGE.to_string(),
         runtime_class_name: DEFAULT_SANDBOX_RUNTIME_CLASS.to_string(),
@@ -2275,7 +2360,7 @@ fn pod_with_labels<'a>(name: &str, labels: impl IntoIterator<Item = (&'a str, &'
     }
 }
 
-fn pool_slot_created_at(created_at: OffsetDateTime) -> PoolSlot {
+pub(super) fn pool_slot_created_at(created_at: OffsetDateTime) -> PoolSlot {
     PoolSlot {
         id: Uuid::from_str("019e5f46-5374-7e42-b1e3-a604b80a4a62").unwrap(),
         config_id: Uuid::from_str("019e5f46-5889-76d1-af26-815258e35f40").unwrap(),
@@ -2369,8 +2454,13 @@ impl WarmSlotReadyProbe for FakeReadyProbe {
         _slot: &PoolSlot,
         _metadata: &crate::pod::ReadyPodMetadata,
         _content_hash: &str,
-    ) -> bool {
-        self.started
+        _shutdown_token: &CancellationToken,
+    ) -> WarmSlotProbeResult {
+        if self.started {
+            WarmSlotProbeResult::Started
+        } else {
+            WarmSlotProbeResult::NotReady
+        }
     }
 }
 
@@ -2664,14 +2754,11 @@ async fn refill_creates_pool_pods_that_require_the_release_environment() -> Test
         ContentHash::new(Digest::sha256([0x45; 32])),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE template_releases SET execution_metadata = $2 WHERE id = $1"
-    ))
-    .bind(template_release_id)
-    .bind(sqlx::types::Json(
-        serde_json::json!({"environment": E1, "components": []}),
-    ))
-    .execute(&db.pool)
+    fill_execution_metadata(
+        &db.pool,
+        template_release_id,
+        &serde_json::json!({"environment": E1, "components": []}),
+    )
     .await?;
     let creates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
     let captured = Arc::clone(&creates);
@@ -2757,12 +2844,17 @@ async fn refill_requires_the_environment_a_holder_reported_during_the_tick() -> 
     )
     .await?;
     let holder = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by)
-         VALUES ($1, '10.9.8.7'::INET, 'worker', 'k8s')"
-    ))
-    .bind(holder)
-    .execute(&db.pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        NodeId::from_uuid(holder),
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("10.9.8.7"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Kubernetes,
+            state: None,
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     let creates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
     let captured = Arc::clone(&creates);
@@ -2963,14 +3055,11 @@ async fn refill_books_a_failed_environment_read_when_the_gate_is_on() -> TestRes
     )
     .await?;
     // A binding that doesn't parse as an environment reference.
-    sqlx::query(sql!(
-        "UPDATE template_releases SET execution_metadata = $2 WHERE id = $1"
-    ))
-    .bind(template_release_id)
-    .bind(sqlx::types::Json(
-        serde_json::json!({"environment": "E1", "components": []}),
-    ))
-    .execute(&db.pool)
+    fill_execution_metadata(
+        &db.pool,
+        template_release_id,
+        &serde_json::json!({"environment": "E1", "components": []}),
+    )
     .await?;
     let posts = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&posts);

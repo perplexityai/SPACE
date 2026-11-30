@@ -12,6 +12,8 @@ use pplx_space_sql_locator::sql;
 
 use pplx_space_test_env::TestResult;
 
+use crate::routes::admin::test_fixtures::{managing_org_admin, seed_node};
+
 mod native_build;
 mod substrate_scope;
 
@@ -45,52 +47,158 @@ fn scratch_template_build_request_json(version: &str, digest: &str) -> serde_jso
 }
 
 async fn insert_template(pool: &sqlx::PgPool, template: &TemplateName) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id)
-         VALUES ($1, $2, NULL, NULL)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(template.as_str())
-    .execute(pool)
-    .await?;
+    insert_template_owned_by(pool, template, None).await
+}
+
+/// A `generic` template owned by `org_id`, or by no organization. Release
+/// registration would make an owned template `org_specific`; these tests
+/// keep the generic owned row they always seeded.
+async fn insert_template_owned_by(
+    pool: &sqlx::PgPool,
+    template: &TemplateName,
+    org_id: Option<OrgId>,
+) -> TestResult {
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: template.as_str(),
+            description: None,
+            org_id,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("a template of that name exists")?;
     Ok(())
 }
 
-async fn insert_node(pool: &sqlx::PgPool, node_id: NodeId, role: &str) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.10'::INET, $2, 'space', 'ready')"
-    ))
-    .bind(node_id)
-    .bind(role)
-    .execute(pool)
-    .await?;
-    Ok(())
+async fn insert_node(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    role: pplx_space_node_model::NodeRole,
+) -> TestResult {
+    seed_node(
+        pool,
+        node_id,
+        "10.0.0.10",
+        role,
+        pplx_space_node_model::SubstrateKind::Space,
+        "ready",
+    )
+    .await
 }
 
+/// A node's publication of `template` built at `content_hash` on
+/// `runtime_version`, with a base snapshot.
 async fn insert_base_snapshot_inventory(
     pool: &sqlx::PgPool,
     node_id: NodeId,
     template: &TemplateName,
     content_hash: &str,
+    runtime_version: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_template_inventory (
-             node_id, template_name, content_hash, runtime, arch,
-             has_base_snapshot, base_snapshot_size_bytes, snapshots,
-             observed_at, built_at
-         )
-         VALUES (
-             $1, $2, $3, 'fc', 'aarch64',
-             TRUE, 4096, '[]'::JSONB,
-             NOW(), '2026-06-01T00:00:00Z'
-         )"
-    ))
-    .bind(node_id)
-    .bind(template.as_str())
-    .bind(content_hash)
-    .execute(pool)
+    let accepted = pplx_space_node_template_inventory_store::upsert_published_templates(
+        pool,
+        node_id,
+        &serde_json::json!([{
+            "template_name": template.as_str(),
+            "content_hash": content_hash,
+            "runtime": "fc",
+            "arch": "aarch64",
+            "runtime_version": runtime_version,
+            "has_base_snapshot": true,
+            "base_snapshot_size_bytes": 4096,
+            "snapshots": [],
+            "built_at": "2026-06-01T00:00:00Z",
+        }]),
+    )
     .await?;
+    if accepted.is_empty() {
+        return Err("the inventory did not accept the template".into());
+    }
+    Ok(())
+}
+
+/// Give Direct node `node_id` a live registration at `node_api_endpoint`,
+/// with no metadata.
+async fn seed_direct_registration(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    name: Option<&str>,
+    node_api_endpoint: &str,
+) -> TestResult {
+    pplx_space_direct_store::nodes::register(
+        pool,
+        node_id,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name,
+            node_api_endpoint,
+            metadata: &serde_json::json!({}),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// The release `template`'s `tag` points at, if any.
+async fn tagged_release(
+    pool: &sqlx::PgPool,
+    template: &TemplateName,
+    tag: &str,
+) -> TestResult<Option<Uuid>> {
+    let mut tx = pool.begin().await?;
+    let release = pplx_space_template_store::release_tags::current_release_locked(
+        &mut *tx,
+        template.as_str(),
+        tag,
+    )
+    .await?;
+    tx.rollback().await?;
+    Ok(release)
+}
+
+/// Register a release of `template` at `hash`, owned by `org_id` or by the
+/// template's owner; its id.
+async fn register_release(
+    pool: &sqlx::PgPool,
+    template: &TemplateName,
+    hash: &str,
+    org_id: Option<OrgId>,
+) -> TestResult<Uuid> {
+    Ok(
+        pplx_space_template_release_store::registration::insert_release(
+            &mut *pool.acquire().await?,
+            template.as_str(),
+            "fc",
+            hash,
+            org_id,
+            None,
+        )
+        .await?
+        .ok_or("the release was not registered")?
+        .id,
+    )
+}
+
+/// Point `tag` of `template` at `release`.
+async fn insert_tag<C>(tx: &mut C, release: Uuid, template: &TemplateName, tag: &str) -> TestResult
+where
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+{
+    let tag = pplx_space_template_model::TemplateTag::parse(tag)?;
+    if !pplx_space_template_store::release_tags::insert_if_absent(
+        &mut *tx,
+        release,
+        template.as_str(),
+        &tag,
+    )
+    .await?
+    {
+        return Err(format!("{template} already has tag {}", tag.as_str()).into());
+    }
     Ok(())
 }
 
@@ -112,27 +220,19 @@ async fn template_rows_include_observed_base_snapshot_inventory() -> TestResult 
     insert_template(&db.pool, &template).await?;
 
     let builder_id = NodeId::new();
-    insert_node(&db.pool, builder_id, "builder").await?;
-    insert_base_snapshot_inventory(&db.pool, builder_id, &template, "sha256:current").await?;
+    insert_node(
+        &db.pool,
+        builder_id,
+        pplx_space_node_model::NodeRole::Builder,
+    )
+    .await?;
+    insert_base_snapshot_inventory(&db.pool, builder_id, &template, "sha256:current", "1.15.1")
+        .await?;
 
     let worker_id = NodeId::new();
-    insert_node(&db.pool, worker_id, "worker").await?;
-    insert_base_snapshot_inventory(&db.pool, worker_id, &template, "sha256:current").await?;
-
-    sqlx::query(sql!(
-        "UPDATE node_template_inventory SET runtime_version = $2 WHERE node_id = $1"
-    ))
-    .bind(builder_id)
-    .bind("1.15.1")
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE node_template_inventory SET runtime_version = $2 WHERE node_id = $1"
-    ))
-    .bind(worker_id)
-    .bind("1.14.0")
-    .execute(&db.pool)
-    .await?;
+    insert_node(&db.pool, worker_id, pplx_space_node_model::NodeRole::Worker).await?;
+    insert_base_snapshot_inventory(&db.pool, worker_id, &template, "sha256:current", "1.14.0")
+        .await?;
 
     let templates = pplx_space_template_store::templates::list_admin(&db.pool, None).await?;
     let response = templates
@@ -153,45 +253,15 @@ async fn template_rows_include_observed_base_snapshot_inventory() -> TestResult 
 async fn named_release_tag_moves_existing_release_into_warm_retention() -> TestResult {
     let db = pg_test_db().await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let (actor_id, managing_org_id, actor_email, actor_password_hash, actor_display_name) =
-        sqlx::query_as::<_, (Uuid, Uuid, String, String, String)>(sql!(
-            "SELECT u.id, c.managing_org_id, u.email, u.password_hash, u.display_name
-             FROM clusters c
-             JOIN users u ON u.org_id = c.managing_org_id
-             WHERE c.singleton
-               AND u.role = 'organization_admin'
-             ORDER BY u.id
-             LIMIT 1"
-        ))
-        .fetch_one(&db.pool)
-        .await?;
-    let actor = User {
-        id: UserId::from_uuid(actor_id),
-        email: actor_email,
-        password_hash: actor_password_hash,
-        display_name: actor_display_name,
-        org_id: OrgId::from_uuid(managing_org_id),
-        role: crate::user_role::UserRole::OrganizationAdmin,
-        owner_source: pplx_space_accounts::SandboxOwnerSource::Local,
-        created_at: time::OffsetDateTime::UNIX_EPOCH,
-        updated_at: time::OffsetDateTime::UNIX_EPOCH,
-    };
+    let actor = managing_org_admin(&db.pool).await?;
+    let managing_org_id = actor.org_id;
     let template = TemplateName::parse("named-retag")?;
     let republished_release_id = Uuid::now_v7();
     let newer_release_id = Uuid::now_v7();
     let republished_hash =
         "sha256:1414141414141414141414141414141414141414141414141414141414141414";
     let newer_hash = "sha256:1515151515151515151515151515151515151515151515151515151515151515";
-    insert_template(&db.pool, &template).await?;
-    sqlx::query(sql!(
-        "UPDATE templates
-         SET org_id = $2
-         WHERE name = $1"
-    ))
-    .bind(template.as_str())
-    .bind(managing_org_id)
-    .execute(&db.pool)
-    .await?;
+    insert_template_owned_by(&db.pool, &template, Some(managing_org_id)).await?;
     sqlx::query(sql!(
         "INSERT INTO template_releases (id, template_name, type, hash, created_at, org_id)
          VALUES
@@ -215,14 +285,25 @@ async fn named_release_tag_moves_existing_release_into_warm_retention() -> TestR
     .bind(template.as_str())
     .execute(&db.pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO warm_pool_policies (
-             template_name, runtime, vcpu, memory_mib, min_ready_slots,
-             max_ready_slots, retain_releases
-         ) VALUES ($1, 'fc', 2, 1024, 1, 10, 1)"
-    ))
-    .bind(template.as_str())
-    .execute(&db.pool)
+    pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
+        &db.pool,
+        &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
+            template_name: template.as_str(),
+            vcpu: 2,
+            memory_mib: 1024,
+            disk_mib: None,
+            min_ready_slots: 1,
+            max_ready_slots: 10,
+            refill_per_tick: 5,
+            max_warming_slots: 10,
+            retain_releases: 1,
+            disk_io_max_operations_per_sec: None,
+            disk_io_max_bandwidth_mib_per_sec: None,
+            enabled: true,
+            reset_disk_to_template_default: false,
+            reset_disk_io_to_default: false,
+        },
+    )
     .await?;
 
     let response = tag_template_release(
@@ -257,46 +338,24 @@ async fn named_release_tag_moves_existing_release_into_warm_retention() -> TestR
 async fn a_release_tag_move_honours_its_expected_current_release() -> TestResult {
     let db = pg_test_db().await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor = sqlx::query_as::<_, User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("cas-retag")?;
-    let older = Uuid::now_v7();
-    let newer = Uuid::now_v7();
-    insert_template(&db.pool, &template).await?;
-    sqlx::query(sql!("UPDATE templates SET org_id = $2 WHERE name = $1"))
-        .bind(template.as_str())
-        .bind(actor.org_id)
-        .execute(&db.pool)
-        .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-         VALUES
-             ($1, $3, 'fc', 'sha256:1616161616161616161616161616161616161616161616161616161616161616', $4),
-             ($2, $3, 'fc', 'sha256:1717171717171717171717171717171717171717171717171717171717171717', $4)"
-    ))
-    .bind(older)
-    .bind(newer)
-    .bind(template.as_str())
-    .bind(actor.org_id)
-    .execute(&db.pool)
+    insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
+    let older = register_release(
+        &db.pool,
+        &template,
+        "sha256:1616161616161616161616161616161616161616161616161616161616161616",
+        Some(actor.org_id),
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, $2, 'prod')"
-    ))
-    .bind(newer)
-    .bind(template.as_str())
-    .execute(&db.pool)
+    let newer = register_release(
+        &db.pool,
+        &template,
+        "sha256:1717171717171717171717171717171717171717171717171717171717171717",
+        Some(actor.org_id),
+    )
     .await?;
+    insert_tag(&mut *db.pool.acquire().await?, newer, &template, "prod").await?;
     let tag_release = |release_id: Uuid, body: serde_json::Value| {
         let state = state.clone();
         let actor = actor.clone();
@@ -316,13 +375,11 @@ async fn a_release_tag_move_honours_its_expected_current_release() -> TestResult
         }
     };
     let prod_release = || async {
-        sqlx::query_scalar::<_, Uuid>(sql!(
-            "SELECT template_release_id FROM template_release_tags
-             WHERE template_name = $1 AND tag = 'prod'"
-        ))
-        .bind(template.as_str())
-        .fetch_one(&db.pool)
-        .await
+        TestResult::Ok(
+            tagged_release(&db.pool, &template, "prod")
+                .await?
+                .ok_or("no prod tag")?,
+        )
     };
 
     // A stale expectation, and an expectation that the tag is absent, are
@@ -725,11 +782,7 @@ async fn a_fieldless_template_update_reaches_the_fanout_without_writing()
         policies, 0,
         "no field was sent, so the policy write must have been skipped"
     );
-    let description: Option<String> =
-        sqlx::query_scalar(sql!("SELECT description FROM templates WHERE name = $1"))
-            .bind(template.as_str())
-            .fetch_one(&db.pool)
-            .await?;
+    let description = listed_description(&db.pool, &template).await?;
     assert!(
         description.is_none(),
         "no field was sent, so the template row must be untouched"
@@ -747,14 +800,9 @@ async fn a_fieldless_template_update_reaches_the_fanout_without_writing()
         queued > 0,
         "the fieldless update must still enqueue the reconcile fanout"
     );
-    let triggers: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM node_reconcile_triggers WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let triggers = pplx_space_cluster_trigger_queue::queued_triggers(&db.pool, &[node_id]).await?;
     assert!(
-        triggers > 0,
+        !triggers.is_empty(),
         "the fieldless update must still enqueue the reconcile trigger"
     );
 
@@ -774,11 +822,7 @@ async fn a_fieldless_template_update_reaches_the_fanout_without_writing()
     .await
     .into_response();
     assert_eq!(response.status(), StatusCode::OK);
-    let description: Option<String> =
-        sqlx::query_scalar(sql!("SELECT description FROM templates WHERE name = $1"))
-            .bind(template.as_str())
-            .fetch_one(&db.pool)
-            .await?;
+    let description = listed_description(&db.pool, &template).await?;
     assert_eq!(
         description.as_deref(),
         Some("written on purpose"),
@@ -988,14 +1032,12 @@ async fn a_delete_after_a_failed_delete_operation_starts_a_replacement()
         }
     };
     let recorded_operation = || async {
-        sqlx::query_scalar::<_, Option<Uuid>>(sql!(
-            "SELECT delete_operation_id FROM templates WHERE name = $1"
-        ))
-        .bind(template.as_str())
-        .fetch_one(&db.pool)
-        .await
-        .expect("template row")
-        .expect("delete operation recorded")
+        pplx_space_template_store::templates::delete_state(&db.pool, &template)
+            .await
+            .expect("template row read")
+            .expect("template row")
+            .delete_operation_id
+            .expect("delete operation recorded")
     };
 
     let first = delete("failed-delete-retry-first").await;
@@ -1030,15 +1072,8 @@ async fn a_delete_after_a_failed_delete_operation_starts_a_replacement()
         second,
         pplx_space_public_api::OperationId::from_uuid(second_id).to_string()
     );
-    let (desired_state, operation_state): (String, String) = sqlx::query_as(sql!(
-        "SELECT t.desired_state, po.state
-         FROM templates t
-         JOIN public_operations po ON po.operation_id = t.delete_operation_id
-         WHERE t.name = $1"
-    ))
-    .bind(template.as_str())
-    .fetch_one(&db.pool)
-    .await?;
+    let desired_state = template_desired_state(&db.pool, &template).await?;
+    let operation_state = stored_operation_state(&db.pool, second_id).await?;
     assert_eq!(desired_state, TemplateDesiredState::Deleting.as_str());
     assert_eq!(operation_state, "queued", "the replacement is dispatchable");
 
@@ -1072,12 +1107,7 @@ async fn a_delete_after_a_failed_delete_operation_starts_a_replacement()
         third,
         pplx_space_public_api::OperationId::from_uuid(third_id).to_string()
     );
-    let third_state: String = sqlx::query_scalar(sql!(
-        "SELECT state FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(third_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let third_state = stored_operation_state(&db.pool, third_id).await?;
     assert_eq!(third_state, "queued", "the third attempt is dispatchable");
     Ok(())
 }
@@ -1239,12 +1269,7 @@ async fn delete_is_refused_while_the_template_is_in_use() -> TestResult {
             serde_json::Value::Array(expected_details),
             "{expected}"
         );
-        let operations: i64 = sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM public_operations WHERE target_id = $1"
-        ))
-        .bind(template.as_str())
-        .fetch_one(&db.pool)
-        .await?;
+        let operations = operations_on(&db.pool, &template).await?;
         assert_eq!(operations, 0, "{expected}");
         assert_eq!(
             template_desired_state(&db.pool, &template).await?,
@@ -1342,12 +1367,7 @@ async fn a_use_added_after_the_delete_was_accepted_fails_the_operation() -> Test
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["details"][0]["value"], "template_in_use", "{body}");
     assert_eq!(recorded_delete_operation(&db.pool, &template).await?, first);
-    let operations: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM public_operations WHERE target_id = $1"
-    ))
-    .bind(template.as_str())
-    .fetch_one(&db.pool)
-    .await?;
+    let operations = operations_on(&db.pool, &template).await?;
     assert_eq!(operations, 1, "neither request recorded an operation");
 
     sqlx::query(sql!(
@@ -1417,12 +1437,10 @@ async fn recorded_delete_operation(
     pool: &sqlx::PgPool,
     template: &TemplateName,
 ) -> TestResult<pplx_space_public_api::OperationId> {
-    let id: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT delete_operation_id FROM templates WHERE name = $1"
-    ))
-    .bind(template.as_str())
-    .fetch_one(pool)
-    .await?;
+    let id = pplx_space_template_store::templates::delete_state(pool, template)
+        .await?
+        .ok_or("no template row")?
+        .delete_operation_id;
     Ok(pplx_space_public_api::OperationId::from_uuid(
         id.ok_or("no delete operation recorded")?,
     ))
@@ -1433,10 +1451,55 @@ async fn template_desired_state(
     template: &TemplateName,
 ) -> TestResult<String> {
     Ok(
-        sqlx::query_scalar(sql!("SELECT desired_state FROM templates WHERE name = $1"))
-            .bind(template.as_str())
-            .fetch_one(pool)
-            .await?,
+        pplx_space_template_store::templates::desired_state(pool, template)
+            .await?
+            .ok_or("no template row")?,
+    )
+}
+
+/// The stored state of operation `operation_id`.
+async fn stored_operation_state(pool: &sqlx::PgPool, operation_id: Uuid) -> TestResult<String> {
+    Ok(pplx_space_public_operation_store::operations::fetch_admin(
+        pool,
+        pplx_space_public_api::OperationId::from_uuid(operation_id),
+    )
+    .await?
+    .ok_or("no operation row")?
+    .operation
+    .state
+    .as_str()
+    .to_owned())
+}
+
+/// How many operations target `template`, in any state and organization.
+async fn operations_on(pool: &sqlx::PgPool, template: &TemplateName) -> TestResult<usize> {
+    Ok(pplx_space_public_operation_store::operations::list_admin(
+        pool,
+        pplx_space_public_operation_store::operations::AdminOperationFilter {
+            org_id: None,
+            state: None,
+            kind: None,
+            target_type: None,
+            target_ids: Some(vec![template.as_str().to_owned()]),
+            limit: i64::MAX,
+        },
+    )
+    .await?
+    .len())
+}
+
+/// `template`'s description, as the admin listing reads it.
+async fn listed_description(
+    pool: &sqlx::PgPool,
+    template: &TemplateName,
+) -> TestResult<Option<String>> {
+    Ok(
+        pplx_space_template_store::templates::list_admin::<serde_json::Value>(pool, Some(template))
+            .await?
+            .into_iter()
+            .next()
+            .ok_or("the template is not listed")?
+            .description,
     )
 }
 
@@ -1555,20 +1618,21 @@ async fn insert_direct_builder(
     node_id: NodeId,
     endpoint: std::net::SocketAddr,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1'::INET, 'builder', 'space', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    seed_node(
+        pool,
+        node_id,
+        "127.0.0.1",
+        pplx_space_node_model::NodeRole::Builder,
+        pplx_space_node_model::SubstrateKind::Space,
+        "registered",
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, name, node_api_endpoint) VALUES ($1, $2, $3)"
-    ))
-    .bind(node_id)
-    .bind(format!("builder-{node_id}"))
-    .bind(endpoint.to_string())
-    .execute(pool)
+    seed_direct_registration(
+        pool,
+        node_id,
+        Some(&format!("builder-{node_id}")),
+        &endpoint.to_string(),
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO node_status_snapshots
@@ -1677,7 +1741,12 @@ async fn template_builds_list_reports_each_jobs_builder_status() -> TestResult {
     .await?;
     // A builder row with no route, so resolving its client fails.
     let unreachable = NodeId::new();
-    insert_node(&db.pool, unreachable, "builder").await?;
+    insert_node(
+        &db.pool,
+        unreachable,
+        pplx_space_node_model::NodeRole::Builder,
+    )
+    .await?;
 
     // Newest first: (job, builder, minutes ago).
     let recorded: [(Option<BuildRunId>, Option<NodeId>, i32); 7] = [
@@ -1814,26 +1883,11 @@ async fn template_builds_list_reports_each_jobs_builder_status() -> TestResult {
 async fn admin_tags_and_deletes_keep_the_original_release() -> TestResult {
     let db = pg_test_db().await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor = sqlx::query_as::<_, User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("twin-admin")?;
     let original = Uuid::now_v7();
     let twin = Uuid::now_v7();
-    insert_template(&db.pool, &template).await?;
-    sqlx::query(sql!("UPDATE templates SET org_id = $2 WHERE name = $1"))
-        .bind(template.as_str())
-        .bind(actor.org_id)
-        .execute(&db.pool)
-        .await?;
+    insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
     sqlx::query(sql!(
         "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
     ))
@@ -1889,12 +1943,7 @@ async fn admin_tags_and_deletes_keep_the_original_release() -> TestResult {
         "a twin can't be tagged"
     );
     assert_eq!(tag(original).await, StatusCode::OK);
-    sqlx::query(sql!(
-        "DELETE FROM template_release_tags WHERE template_release_id = $1"
-    ))
-    .bind(original)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_template_store::release_tags::delete_for_release(&db.pool, original).await?;
     assert_eq!(
         delete(original).await,
         StatusCode::CONFLICT,
@@ -1920,24 +1969,9 @@ async fn admin_tags_only_the_digest_original(#[case] twins: bool) -> TestResult 
     use pplx_space_template_store::test_support::tag_release;
     let db = pg_test_db().await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor = sqlx::query_as::<_, User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("spelling-pairs")?;
-    insert_template(&db.pool, &template).await?;
-    sqlx::query(sql!("UPDATE templates SET org_id = $2 WHERE name = $1"))
-        .bind(template.as_str())
-        .bind(actor.org_id)
-        .execute(&db.pool)
-        .await?;
+    insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
     if twins {
         sqlx::query(sqlx::AssertSqlSafe(sql!(format!(
             "DROP INDEX IF EXISTS {OLD_INDEX}"
@@ -1985,12 +2019,8 @@ async fn admin_tags_only_the_digest_original(#[case] twins: bool) -> TestResult 
         assert_eq!(status, StatusCode::CONFLICT, "delete {pair:?}");
         if !twins {
             // Once nothing else serves it, its own `prod` tag goes with it.
-            sqlx::query(sql!(
-                "DELETE FROM template_release_tags WHERE template_release_id = $1"
-            ))
-            .bind(pair.other())
-            .execute(&db.pool)
-            .await?;
+            pplx_space_template_store::release_tags::delete_for_release(&db.pool, pair.other())
+                .await?;
             let status = delete().await.into_response().status();
             assert_eq!(status, StatusCode::NO_CONTENT, "delete {pair:?}");
         }
@@ -2006,24 +2036,9 @@ async fn deleting_a_digest_original_waits_for_a_tag_on_the_other_spelling() -> T
     use pplx_space_template_release_store::spelling_pairs::seed_spelling_pairs;
     let db = pg_test_db().await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor = sqlx::query_as::<_, User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("spelling-delete-lock")?;
-    insert_template(&db.pool, &template).await?;
-    sqlx::query(sql!("UPDATE templates SET org_id = $2 WHERE name = $1"))
-        .bind(template.as_str())
-        .bind(actor.org_id)
-        .execute(&db.pool)
-        .await?;
+    insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
     let pair = seed_spelling_pairs(&db.pool, template.as_str(), None)
         .await?
         .into_iter()
@@ -2032,14 +2047,7 @@ async fn deleting_a_digest_original_waits_for_a_tag_on_the_other_spelling() -> T
 
     // The older writer's uncommitted tag insert on the other spelling.
     let mut writer = db.pool.begin().await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, $2, 'legacy')"
-    ))
-    .bind(pair.other())
-    .bind(template.as_str())
-    .execute(&mut *writer)
-    .await?;
+    insert_tag(&mut *writer, pair.other(), &template, "legacy").await?;
 
     let original = pair.original;
     let delete = tokio::spawn(async move {
@@ -2075,33 +2083,15 @@ async fn deleting_a_digest_original_waits_for_a_tag_on_the_other_spelling() -> T
 async fn deleting_a_release_waits_for_a_registration_holding_the_template() -> TestResult {
     let db = pg_test_db().await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor = sqlx::query_as::<_, User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("twin-delete-lock")?;
-    let release = Uuid::now_v7();
-    insert_template(&db.pool, &template).await?;
-    sqlx::query(sql!("UPDATE templates SET org_id = $2 WHERE name = $1"))
-        .bind(template.as_str())
-        .bind(actor.org_id)
-        .execute(&db.pool)
-        .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-         VALUES ($1, $2, 'fc', 'sha256:1919191919191919191919191919191919191919191919191919191919191919', $3)"
-    ))
-    .bind(release)
-    .bind(template.as_str())
-    .bind(actor.org_id)
-    .execute(&db.pool)
+    insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
+    let release = register_release(
+        &db.pool,
+        &template,
+        "sha256:1919191919191919191919191919191919191919191919191919191919191919",
+        Some(actor.org_id),
+    )
     .await?;
 
     // A registration's publication lock.
@@ -2134,33 +2124,15 @@ async fn deleting_a_release_waits_for_a_registration_holding_the_template() -> T
 async fn tagging_a_release_locks_the_template_before_the_release() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(6).await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor = sqlx::query_as::<_, User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("tag-lock-order")?;
-    let release = Uuid::now_v7();
-    insert_template(&db.pool, &template).await?;
-    sqlx::query(sql!("UPDATE templates SET org_id = $2 WHERE name = $1"))
-        .bind(template.as_str())
-        .bind(actor.org_id)
-        .execute(&db.pool)
-        .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-         VALUES ($1, $2, 'fc', 'sha256:2020202020202020202020202020202020202020202020202020202020202020', $3)"
-    ))
-    .bind(release)
-    .bind(template.as_str())
-    .bind(actor.org_id)
-    .execute(&db.pool)
+    insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
+    let release = register_release(
+        &db.pool,
+        &template,
+        "sha256:2020202020202020202020202020202020202020202020202020202020202020",
+        Some(actor.org_id),
+    )
     .await?;
 
     let mut holder = db.pool.begin().await?;
@@ -2213,35 +2185,19 @@ async fn tagging_a_release_locks_the_template_before_the_release() -> TestResult
 async fn an_admin_release_delete_and_the_template_mark_queue_rather_than_deadlock() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(6).await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor = sqlx::query_as::<_, User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("delete-lock-order")?;
     insert_template(&db.pool, &template).await?;
     let release = insert_release(&db.pool, &template, 0x21).await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, $2, 'prod')"
-    ))
-    .bind(release)
-    .bind(template.as_str())
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_storage_locations (template_release_id, storage_connection_string)
-         VALUES ($1, 's3://synthetic-bucket/delete-lock-order')"
-    ))
-    .bind(release)
-    .execute(&db.pool)
-    .await?;
+    insert_tag(&mut *db.pool.acquire().await?, release, &template, "prod").await?;
+    pplx_space_template_release_store::registration::insert_storage_location(
+        &db.pool,
+        release,
+        None,
+        "s3://synthetic-bucket/delete-lock-order",
+    )
+    .await?
+    .ok_or("the release is gone")?;
 
     let operation =
         crate::public_template_operations::tests::create_delete_operation(&db.pool, &template)

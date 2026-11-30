@@ -13,11 +13,12 @@ use std::collections::HashMap;
 
 use pplx_space_api::controllers::substrate::{AbandonedRestoreRetirement, RetireFence};
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
-use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::debug_reads::{executions, record};
+use pplx_space_sandbox_store::k8s_executions::active_execution;
 use pplx_space_sandbox_store::row_locks;
-use pplx_space_sandbox_store::test_support::sweeper::REPAIR_FAILED_ACTIVE_EXECUTION_SQL;
+use pplx_space_sandbox_store::sweeper::repair_failed_active_execution;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -160,12 +161,10 @@ async fn insert_row_with(
 }
 
 pub(super) async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-    Ok(
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(record(pool, sandbox_id)
+        .await?
+        .expect("sandbox row")
+        .lifecycle)
 }
 
 /// Whether the candidate select lists `sandbox_id` under `lifecycle`, and if
@@ -298,34 +297,25 @@ pub(super) async fn recorded_fence(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<RetireFence> {
-    let row: RecordedExecutionRow = sqlx::query_as(sql!(
-        "SELECT pod_name, activation_attempt_id, generation,
-                NULLIF(BTRIM(pod_uid), '') AS pod_uid, route_activation_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let execution = executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.active)
+        .expect("active execution row");
+    // `active_execution` has the attempt and route ids `executions` lacks; its
+    // age limit (0) only feeds a field nothing here reads.
+    let attempt = active_execution(pool, sandbox_id, 0)
+        .await?
+        .expect("active execution's attempt columns");
     Ok(candidate_pod_fence_with_observation(
         sandbox_id,
-        row.pod_name,
-        row.activation_attempt_id,
-        row.generation,
-        row.pod_uid,
-        row.route_activation_id,
+        Some(execution.pod_name),
+        attempt.activation_attempt_id,
+        Some(execution.generation),
+        execution.pod_uid,
+        attempt.route_activation_id,
         &HashMap::new(),
     ))
-}
-
-/// The active execution's identity columns [`recorded_fence`] reads.
-#[derive(sqlx::FromRow)]
-struct RecordedExecutionRow {
-    pod_name: Option<String>,
-    activation_attempt_id: Option<SandboxActivationAttemptId>,
-    generation: Option<i64>,
-    pod_uid: Option<PodUid>,
-    route_activation_id: Option<SandboxActivationAttemptId>,
 }
 
 /// Give the row a restore lease that expired an hour ago, so only the
@@ -504,11 +494,9 @@ async fn a_failed_row_its_owner_gave_up_on_is_never_repaired() -> TestResult {
             pplx_space_sandbox_store::k8s_executions::first_activation(pool, id, kubernetes)
                 .await?
                 .map(|columns| columns.first_activation_abandoned);
-        let claimed: Option<SandboxId> = sqlx::query_scalar(REPAIR_FAILED_ACTIVE_EXECUTION_SQL)
-            .bind(id)
-            .bind(kubernetes)
-            .fetch_optional(pool)
-            .await?;
+        let claimed = repair_failed_active_execution(pool, id, kubernetes)
+            .await?
+            .then_some(id);
         let stored = lifecycle_of(pool, id).await?;
 
         let expected_lifecycle = if repaired { "started" } else { "failed" };

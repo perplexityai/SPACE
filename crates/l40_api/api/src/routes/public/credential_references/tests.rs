@@ -1,6 +1,8 @@
 use super::*;
 use axum::{Router, body::Body, http::Request};
 use http_body_util::BodyExt;
+use pplx_space_accounts::UserId;
+use pplx_space_accounts_store::{NewSession, sessions, users};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
@@ -36,16 +38,22 @@ async fn call(router: &Router, method: &str, uri: &str, body: Value) -> (StatusC
 #[tokio::test]
 async fn registration_keeps_idempotency_org_scope_and_retirement() -> TestDbResult<()> {
     let db = pg_test_db().await?;
-    sqlx::query(sql!("UPDATE users SET password_hash = $1 WHERE id = $2"))
-        .bind(crate::auth::hash_password(&Uuid::now_v7().to_string())?)
-        .bind(SEED_USER_ID)
-        .execute(&db.pool)
-        .await?;
-    sqlx::query(sql!("INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 hour')"))
-        .bind(SEED_USER_ID)
-        .bind(crate::auth::hash_token(SESSION))
-        .execute(&db.pool)
-        .await?;
+    users::set_user_password_hash(
+        &db.pool,
+        UserId::from_uuid(SEED_USER_ID),
+        &crate::auth::hash_password(&Uuid::now_v7().to_string())?,
+    )
+    .await?;
+    sessions::create_session(
+        &db.pool,
+        NewSession {
+            id: Uuid::now_v7(),
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            token_hash: &crate::auth::hash_token(SESSION),
+            ttl_seconds: 3600,
+        },
+    )
+    .await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
     let router = Router::new()
         .nest("/v1", crate::routes::public::v1_router(state.clone()))

@@ -81,14 +81,8 @@ async fn assert_expired(
     );
     assert!(operation.completed_at.is_some());
     // It never ran, so it holds no attempt and no start.
-    let (attempts, started): (i32, bool) = sqlx::query_as(sql!(
-        "SELECT attempts, started_at IS NOT NULL
-         FROM public_operations
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(pool)
-    .await?;
+    let stored = stored_operation(pool, operation_id).await?;
+    let (attempts, started) = (stored.attempts, stored.started_at.is_some());
     assert_eq!((attempts, started), (0, false), "{operation_id}");
     let error = operation
         .terminal_error

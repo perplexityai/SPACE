@@ -37,14 +37,18 @@ async fn record_port_response_replaces_expired_idempotency_record() -> TestResul
         return Ok(());
     };
     let org_id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug, byok_enabled)
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(org_id)
-    .bind(format!("Org {org_id}"))
-    .bind(format!("org-{}", org_id.as_uuid().simple()))
-    .execute(&db.pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        &db.pool,
+        pplx_space_accounts_store::NewOrganization {
+            id: org_id,
+            name: format!("Org {org_id}"),
+            slug: format!("org-{}", org_id.as_uuid().simple()),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
     let key = IdempotencyKey::parse("expired-open-port-key")?;
     let path_template = OperationPathTemplate::new(OPEN_PORT_PATH_TEMPLATE);

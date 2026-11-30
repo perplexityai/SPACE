@@ -2,6 +2,12 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request};
 use pplx_space_accounts::NodeId;
+use pplx_space_accounts_store::sessions::create_session;
+use pplx_space_accounts_store::users::{
+    FederatedUser, NewUser, UserProfilePatch, create_user, update_user_profile,
+    upsert_federated_user,
+};
+use pplx_space_accounts_store::{NewSession, UserRole};
 use pplx_space_db_test_fixtures::{
     TestDb, TestDbResult, insert_pool_slot_receipt, insert_ready_worker_node, pg_test_db,
 };
@@ -31,26 +37,30 @@ struct Harness {
     member_token: String,
 }
 
-async fn insert_session_user(pool: &PgPool, role: &str) -> TestDbResult<String> {
+async fn insert_session_user(pool: &PgPool, role: UserRole) -> TestDbResult<String> {
     let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'synthetic-password-hash', 'sandbox list tests', $3, $4)"
-    ))
-    .bind(user_id)
-    .bind(format!("{user_id}@example.invalid"))
-    .bind(OrgId::from_uuid(SEED_ORG))
-    .bind(role)
-    .execute(pool)
+    create_user(
+        pool,
+        NewUser {
+            id: user_id,
+            email: format!("{user_id}@example.invalid"),
+            password_hash: "synthetic-password-hash".to_owned(),
+            display_name: "sandbox list tests".to_owned(),
+            org_id: OrgId::from_uuid(SEED_ORG),
+            role,
+        },
+    )
     .await?;
     let (token, token_hash) = crate::auth::generate_session_token();
-    sqlx::query(sql!(
-        "INSERT INTO sessions (user_id, token_hash, expires_at)
-         VALUES ($1, $2, NOW() + INTERVAL '1 hour')"
-    ))
-    .bind(user_id)
-    .bind(token_hash)
-    .execute(pool)
+    create_session(
+        pool,
+        NewSession {
+            id: Uuid::now_v7(),
+            user_id,
+            token_hash: &token_hash,
+            ttl_seconds: 60 * 60,
+        },
+    )
     .await?;
     Ok(token)
 }
@@ -69,8 +79,8 @@ async fn harness() -> TestDbResult<Option<Harness>> {
     }
     let db = pg_test_db().await?;
     let pool = db.pool.clone();
-    let admin_token = insert_session_user(&pool, "organization_admin").await?;
-    let member_token = insert_session_user(&pool, "member").await?;
+    let admin_token = insert_session_user(&pool, UserRole::OrganizationAdmin).await?;
+    let member_token = insert_session_user(&pool, UserRole::Member).await?;
     let state = AppState::from_pool(pool.clone()).await?;
     let app = crate::routes::admin::shared_host_router(state.clone()).with_state(state);
     Ok(Some(Harness {
@@ -477,30 +487,37 @@ async fn the_list_and_the_sandbox_name_the_owner_by_email() -> TestDbResult<()> 
     let owner = seed_owner(&harness.pool).await?;
     let sandbox_id = seed_sandbox(&harness.pool, owner, SeedSandbox::default()).await?;
     let renamed = format!("renamed-{}@example.invalid", owner.user_id);
-    sqlx::query(sql!("UPDATE users SET email = $1 WHERE id = $2"))
-        .bind(&renamed)
-        .bind(owner.user_id)
-        .execute(&harness.pool)
-        .await?;
+    update_user_profile(
+        &harness.pool,
+        owner.user_id,
+        UserProfilePatch {
+            email: Some(renamed.clone()),
+            password_hash: None,
+            display_name: None,
+        },
+    )
+    .await?
+    .ok_or("the owner has no users row")?;
     // A federated owner's user row holds a generated placeholder email.
     let federated = Owner {
         org_id: owner.org_id,
         user_id: UserId::new(),
     };
-    sqlx::query(sql!(
-        "INSERT INTO users (
-             id, email, password_hash, display_name, org_id, role,
-             owner_source, upstream_issuer, upstream_subject_id
-         )
-         VALUES ($1, $2, 'synthetic-password-hash', 'Federated owner', $3, 'member',
-                 'federated_identity', 'https://issuer.example.test', $4)"
-    ))
-    .bind(federated.user_id)
-    .bind(format!("federated-{}@space.invalid", federated.user_id))
-    .bind(federated.org_id)
-    .bind(federated.user_id.to_string())
-    .execute(&harness.pool)
+    let created = upsert_federated_user(
+        &harness.pool,
+        FederatedUser {
+            proposed_id: federated.user_id,
+            proposed_email: &format!("federated-{}@space.invalid", federated.user_id),
+            display_name: "Federated owner",
+            org_id: federated.org_id,
+            upstream_issuer: "https://issuer.example.test",
+            upstream_subject_id: &federated.user_id.to_string(),
+        },
+    )
     .await?;
+    (created.id == federated.user_id)
+        .then_some(())
+        .ok_or("the upstream subject already had a user")?;
     let federated_sandbox = seed_sandbox(&harness.pool, federated, SeedSandbox::default()).await?;
     let node_id = NodeId::new();
     insert_ready_worker_node(&harness.pool, node_id).await?;

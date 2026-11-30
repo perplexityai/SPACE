@@ -44,50 +44,22 @@ pub(super) async fn admin_router_harness() -> TestResult<Option<AdminRouterHarne
 pub(super) async fn admin_router_harness_with(
     configure: impl FnOnce(&mut crate::routes::AppState),
 ) -> TestResult<Option<AdminRouterHarness>> {
-    use pplx_space_accounts::{OrgId, UserId};
-    use pplx_space_sql_locator::sql;
+    use pplx_space_accounts::OrgId;
+    use pplx_space_accounts_store::UserRole;
 
     let Some(db) = postgres_fixture().await? else {
         return Ok(None);
     };
-    let tenant_org = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, 'Tenant', $2)"
-    ))
-    .bind(tenant_org)
-    .bind(format!("tenant-{tenant_org}"))
-    .execute(&db.pool)
-    .await?;
+    let tenant_org = seed_org(&db.pool, "Tenant", "tenant").await?;
     let mut sessions = Vec::new();
     for org_id in [OrgId::from_uuid(MANAGING_ORG), tenant_org] {
-        let user_id = UserId::new();
-        sqlx::query(sql!(
-            "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-             VALUES ($1, $2, 'synthetic-password-hash', 'Admin', $3, 'organization_admin')"
-        ))
-        .bind(user_id)
-        .bind(format!("{user_id}@example.invalid"))
-        .bind(org_id)
-        .execute(&db.pool)
-        .await?;
-        let (token, token_hash) = crate::auth::generate_session_token();
-        sqlx::query(sql!(
-            "INSERT INTO sessions (user_id, token_hash, expires_at)
-             VALUES ($1, $2, NOW() + INTERVAL '1 hour')"
-        ))
-        .bind(user_id)
-        .bind(token_hash)
-        .execute(&db.pool)
-        .await?;
-        sessions.push((user_id, token));
+        let user = seed_user(&db.pool, org_id, UserRole::OrganizationAdmin, "Admin").await?;
+        let token = seed_session(&db.pool, user.id).await?;
+        sessions.push((user, token));
     }
     let (tenant_admin, tenant_admin_token) = sessions.pop().expect("tenant session");
-    let (operator_id, operator_token) = sessions.pop().expect("operator session");
-    let operator =
-        sqlx::query_as::<_, crate::models::User>(sql!("SELECT * FROM users WHERE id = $1"))
-            .bind(operator_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let (operator, operator_token) = sessions.pop().expect("operator session");
+    let tenant_admin = tenant_admin.id;
     let mut state = crate::routes::AppState::from_pool(db.pool.clone()).await?;
     configure(&mut state);
     let app = super::shared_host_router(state.clone()).with_state(state.clone());
@@ -246,6 +218,111 @@ impl AdminRouterHarness {
             .cloned()
             .collect()
     }
+}
+
+/// Create an organization named `name`, with a slug that starts with
+/// `slug_prefix` and ends with its id.
+pub(super) async fn seed_org(
+    pool: &sqlx::PgPool,
+    name: &str,
+    slug_prefix: &str,
+) -> TestResult<pplx_space_accounts::OrgId> {
+    let id = pplx_space_accounts::OrgId::new();
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::NewOrganization {
+            id,
+            name: name.to_owned(),
+            slug: format!("{slug_prefix}-{id}"),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
+    .await?;
+    Ok(id)
+}
+
+/// Create a local user of `org_id` in `role`, with a synthetic email and
+/// password hash.
+pub(super) async fn seed_user(
+    pool: &sqlx::PgPool,
+    org_id: pplx_space_accounts::OrgId,
+    role: pplx_space_accounts_store::UserRole,
+    display_name: &str,
+) -> TestResult<crate::models::User> {
+    let id = pplx_space_accounts::UserId::new();
+    Ok(pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::NewUser {
+            id,
+            email: format!("{id}@example.invalid"),
+            password_hash: "synthetic-password-hash".to_owned(),
+            display_name: display_name.to_owned(),
+            org_id,
+            role,
+        },
+    )
+    .await?)
+}
+
+/// Create a one-hour session for `user_id` with the verb a password sign-in
+/// uses, and return its bearer token.
+pub(super) async fn seed_session(
+    pool: &sqlx::PgPool,
+    user_id: pplx_space_accounts::UserId,
+) -> TestResult<String> {
+    let (token, token_hash) = crate::auth::generate_session_token();
+    pplx_space_accounts_store::sessions::create_session(
+        pool,
+        pplx_space_accounts_store::NewSession {
+            id: uuid::Uuid::now_v7(),
+            user_id,
+            token_hash: &token_hash,
+            ttl_seconds: 3600,
+        },
+    )
+    .await?;
+    Ok(token)
+}
+
+/// The organization admin with the lowest id in the cluster's managing
+/// organization.
+pub(super) async fn managing_org_admin(pool: &sqlx::PgPool) -> TestResult<crate::models::User> {
+    use pplx_space_accounts_store::{UserRole, clusters, users};
+
+    let org_id = clusters::cluster_managing_org_id(pool).await?;
+    Ok(users::list_organization_users(pool, org_id)
+        .await?
+        .into_iter()
+        .filter(|user| user.role == UserRole::OrganizationAdmin)
+        .min_by_key(|user| user.id)
+        .ok_or("the managing organization has no admin")?)
+}
+
+/// Register node `node_id` in `state`, with no heartbeat yet.
+pub(super) async fn seed_node(
+    pool: &sqlx::PgPool,
+    node_id: pplx_space_accounts::NodeId,
+    address: &str,
+    role: pplx_space_node_model::NodeRole,
+    managed_by: pplx_space_node_model::SubstrateKind,
+    state: &str,
+) -> TestResult {
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node_id,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some(address),
+            role,
+            managed_by,
+            state: Some(state),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 /// Assert that an admin error body's `error` message contains `needle`.

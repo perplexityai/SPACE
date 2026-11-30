@@ -373,9 +373,11 @@ pub fn list_pinned_build_keys(conn: &Connection) -> Result<Vec<(String, String)>
     pins::list_pinned_build_keys(conn)
 }
 
-/// Test-only helper: forces `last_used_at` on an existing build to
-/// the supplied unix-seconds string. Used by the LRU integration
-/// tests to plant rows at a known time without sleeping.
+/// Test-only helper: forces `last_used_at` on every cache partition's
+/// build of the digest, in any state, to the supplied unix-seconds value.
+/// Used by the LRU integration tests to plant rows at a known time without
+/// sleeping. Panics when the digest has no build, or when one of its ready
+/// builds doesn't read the planted value back.
 #[cfg(test)]
 pub(crate) fn set_last_used_at_for_test(
     conn: &Connection,
@@ -383,12 +385,76 @@ pub(crate) fn set_last_used_at_for_test(
     content_hash: &str,
     last_used_at_secs: u64,
 ) -> Result<()> {
-    conn.raw().execute(
-        "UPDATE template_builds SET last_used_at = ?3
-         WHERE name = ?1 AND content_hash = ?2",
-        rusqlite::params![name, content_hash, last_used_at_secs.to_string()],
-    )?;
+    let rows = builds::list_builds_for_hash(conn, name, content_hash)?;
+    if rows.is_empty() {
+        panic!("no build {name}@{content_hash} to set last_used_at on");
+    }
+    let last_used_at = last_used_at_secs.to_string();
+    for build in rows {
+        builds::touch_build(
+            conn,
+            name,
+            content_hash,
+            build.cache_partition,
+            &last_used_at,
+        )?;
+    }
+    for build in list_eviction_candidates(conn)? {
+        if build.name == name
+            && build.content_hash == content_hash
+            && build.last_used_at_secs != last_used_at_secs
+        {
+            panic!(
+                "{name}@{content_hash} in {} reads last_used_at {} after planting {last_used_at_secs}",
+                build.cache_partition, build.last_used_at_secs
+            );
+        }
+    }
     Ok(())
+}
+
+/// Test-only helper: a ready build's `last_used_at`, as the eviction
+/// planner reads it: a value that doesn't parse as epoch seconds reads as
+/// 0. Panics when no ready build has the key.
+#[cfg(test)]
+pub(crate) fn last_used_at_for_test(
+    conn: &Connection,
+    name: &str,
+    content_hash: &str,
+    cache_partition: TemplateCachePartition,
+) -> u64 {
+    list_eviction_candidates(conn)
+        .unwrap()
+        .into_iter()
+        .find(|build| {
+            build.name == name
+                && build.content_hash == content_hash
+                && build.cache_partition == cache_partition
+        })
+        .unwrap_or_else(|| panic!("no ready build {name}@{content_hash} in {cache_partition}"))
+        .last_used_at_secs
+}
+
+/// Test-only helper: moves a ready build to `state='deleting'` as
+/// eviction's first phase does. Panics when no ready build has the key.
+#[cfg(test)]
+pub(crate) fn mark_build_deleting_for_test(
+    conn: &Connection,
+    name: &str,
+    content_hash: &str,
+    cache_partition: TemplateCachePartition,
+) {
+    let marked = pplx_space_template_mgr_store::eviction::mark_ready_build_deleting(
+        conn,
+        name,
+        content_hash,
+        cache_partition,
+        None,
+    )
+    .unwrap();
+    if !marked {
+        panic!("no ready build {name}@{content_hash} in {cache_partition} to mark deleting");
+    }
 }
 
 pub fn list_builds(conn: &Connection) -> Result<Vec<BuildRow>> {

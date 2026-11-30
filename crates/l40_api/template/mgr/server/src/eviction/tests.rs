@@ -18,18 +18,52 @@ fn keys(pairs: &[(&str, &str)]) -> HashSet<(String, String)> {
         .collect()
 }
 
-/// A component row for a build. Leaves foreign keys unenforced, as on
-/// template-manager's runtime connection, so nothing cascades to it.
-fn seed_component(conn: &Connection, name: &str, hash: &str) {
+/// A legacy build like [`seed_build`]'s whose manifest names one kernel
+/// component, so it has a component row. Leaves foreign keys unenforced, as
+/// on template-manager's runtime connection, so nothing cascades to it.
+fn seed_build_with_component(conn: &Connection, name: &str, content_hash: &str, size: u64) {
     conn.raw()
         .execute_batch("PRAGMA foreign_keys = OFF")
         .unwrap();
-    conn.raw().execute(
-        "INSERT INTO template_build_components (name, content_hash, cache_partition, kind, role_key)
-         VALUES (?1, ?2, '', 'kernel', '')",
-        params![name, hash],
+    let mut manifest = pplx_space_template_manifest::TemplateManifest {
+        runtime: "fc".to_string(),
+        arch: "aarch64".to_string(),
+        ..Default::default()
+    };
+    manifest.set_execution_metadata(
+        pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+            pplx_space_cpu_arch::Arch::Aarch64,
+            vec![pplx_space_execution_spec::ArtifactComponentMetadata {
+                kind: pplx_space_execution_spec::ArtifactComponentKind::Kernel,
+                role: None,
+                version: None,
+                digest: None,
+                format: None,
+            }],
+        ),
+    );
+    let manifest_json = serde_json::to_string(&manifest).unwrap();
+    seed_build_with_manifest(conn, name, content_hash, size, &manifest_json);
+}
+
+/// How many build rows the digest has, in any partition and state.
+fn build_rows(conn: &Connection, name: &str, content_hash: &str) -> usize {
+    crate::db::list_builds_for_hash(conn, name, content_hash)
+        .unwrap()
+        .len()
+}
+
+/// The state of the digest's legacy build.
+fn legacy_state(conn: &Connection, name: &str, content_hash: &str) -> String {
+    crate::db::get_build(
+        conn,
+        name,
+        content_hash,
+        crate::db::TemplateCachePartition::Legacy,
     )
-    .unwrap();
+    .unwrap()
+    .unwrap()
+    .state
 }
 
 fn components(conn: &Connection, hash: &str) -> i64 {
@@ -95,12 +129,22 @@ use rusqlite::params;
 use std::sync::Mutex;
 
 fn seed_build(conn: &Connection, name: &str, content_hash: &str, size: u64) {
+    seed_build_with_manifest(conn, name, content_hash, size, "{}");
+}
+
+fn seed_build_with_manifest(
+    conn: &Connection,
+    name: &str,
+    content_hash: &str,
+    size: u64,
+    manifest_json: &str,
+) {
     let upsert = BuildUpsert {
         name,
         content_hash,
         cache_partition: crate::db::TemplateCachePartition::Legacy,
         build_date: "2026-01-01T00:00:00Z",
-        manifest_json: "{}",
+        manifest_json,
         runtime: "fc",
         arch: "aarch64",
         artifact_size_bytes: size,
@@ -109,14 +153,18 @@ fn seed_build(conn: &Connection, name: &str, content_hash: &str, size: u64) {
     upsert_build(conn, &upsert).unwrap();
 }
 
+/// Points `name`'s `latest` tag pin in the legacy partition at the digest,
+/// replacing the digest it pinned before.
 fn plant_pin(conn: &Connection, name: &str, content_hash: &str) {
-    conn.raw()
-        .execute(
-            "INSERT INTO template_pinned_tags (name, tag, content_hash, updated_at)
-         VALUES (?1, 'latest', ?2, ?3)",
-            params![name, content_hash, now()],
-        )
-        .unwrap();
+    pplx_space_template_mgr_store::pins::upsert_tag_pin(
+        conn,
+        name,
+        "latest",
+        &crate::db::TemplateCachePartition::Legacy.key(),
+        content_hash,
+        &now(),
+    )
+    .unwrap();
 }
 
 /// `plan_from_db` returns an empty candidate list when the
@@ -196,10 +244,7 @@ fn execute_one_deletes_when_no_race() {
         observed.into_inner(),
         Some(("seed".to_string(), "h1".to_string()))
     );
-    let remaining: i64 = conn
-        .raw()
-        .query_row("SELECT COUNT(*) FROM template_builds", [], |r| r.get(0))
-        .unwrap();
+    let remaining = build_rows(&conn, "seed", "h1");
     assert_eq!(remaining, 0);
 }
 
@@ -231,14 +276,7 @@ fn execute_one_skips_pin_added_between_plan_and_execute() {
 
     assert_eq!(outcome, EvictionOutcome::SkippedPinnedAtExecute);
     assert!(!disk_called.get(), "disk delete must not run when pinned");
-    let row_exists: i64 = conn
-        .raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "h1"],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let row_exists = build_rows(&conn, "seed", "h1");
     assert_eq!(row_exists, 1, "DB row must survive a pin-time skip");
 }
 
@@ -295,14 +333,7 @@ fn execute_one_keeps_db_row_when_disk_delete_fails() {
     });
     assert!(outcome.is_err(), "disk error must bubble to caller");
 
-    let row_exists: i64 = conn
-        .raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "h1"],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let row_exists = build_rows(&conn, "seed", "h1");
     assert_eq!(row_exists, 1, "DB row must survive a disk-delete failure");
 }
 
@@ -322,10 +353,8 @@ fn execute_one_keeps_db_row_when_disk_delete_fails() {
 async fn gc_tick_evicts_oldest_candidate_end_to_end() {
     use std::sync::Mutex;
     let raw = crate::db::test_conn();
-    seed_build(&raw, "seed", "old", 1_000);
-    seed_build(&raw, "seed", "new", 500);
-    seed_component(&raw, "seed", "old");
-    seed_component(&raw, "seed", "new");
+    seed_build_with_component(&raw, "seed", "old", 1_000);
+    seed_build_with_component(&raw, "seed", "new", 500);
     // Plant LRU timestamps so "old" is clearly the LRU pick. Use
     // 1 second to keep grace math obvious.
     crate::db::set_last_used_at_for_test(&raw, "seed", "old", 1).unwrap();
@@ -381,14 +410,11 @@ async fn gc_tick_evicts_oldest_candidate_end_to_end() {
 
     // DB state matches: only the newer build survives.
     let conn = db.lock().unwrap();
-    let remaining: Vec<String> = conn
-        .raw()
-        .prepare("SELECT content_hash FROM template_builds ORDER BY content_hash")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let remaining: Vec<String> = ["new", "old"]
+        .into_iter()
+        .flat_map(|hash| crate::db::list_builds_for_hash(&conn, "seed", hash).unwrap())
+        .map(|row| row.content_hash)
+        .collect();
     assert_eq!(remaining, vec!["new"]);
     assert_eq!((components(&conn, "old"), components(&conn, "new")), (0, 1));
 }
@@ -741,11 +767,9 @@ async fn execute_one_async_releases_db_lock_during_disk_delete() {
     // in microseconds.
     let db_for_read = db.clone();
     let read_started = std::time::Instant::now();
-    let read_count: i64 = tokio::task::spawn_blocking(move || {
+    let read_count = tokio::task::spawn_blocking(move || {
         let conn = db_for_read.lock().unwrap();
-        conn.raw()
-            .query_row("SELECT COUNT(*) FROM template_builds", [], |row| row.get(0))
-            .unwrap()
+        build_rows(&conn, "seed", "h1")
     })
     .await
     .unwrap();
@@ -825,16 +849,7 @@ async fn execute_one_async_marks_deleting_before_disk_delete() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Observation: row exists in state='deleting'.
-    let state: String = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row(
-            "SELECT state FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "h1"],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let state = legacy_state(&db.lock().unwrap(), "seed", "h1");
     assert_eq!(
         state, "deleting",
         "Phase 1 must mark the row 'deleting' before the disk delete starts"
@@ -847,12 +862,7 @@ async fn execute_one_async_marks_deleting_before_disk_delete() {
     assert_eq!(outcome, EvictionOutcome::Deleted);
 
     // Final state: row is gone.
-    let count: i64 = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row("SELECT COUNT(*) FROM template_builds", [], |r| r.get(0))
-        .unwrap();
+    let count = build_rows(&db.lock().unwrap(), "seed", "h1");
     assert_eq!(count, 0);
 }
 
@@ -868,13 +878,12 @@ async fn execute_one_async_second_eviction_skips_deleting_row() {
     seed_build(&raw, "seed", "h1", 1_000);
     // Plant `state='deleting'` directly to simulate a row
     // already mid-eviction.
-    raw.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting'
-         WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "h1"],
-        )
-        .unwrap();
+    crate::db::mark_build_deleting_for_test(
+        &raw,
+        "seed",
+        "h1",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     let db = crate::db::SharedConnection::new(raw);
 
     let cand = EvictionCandidate {
@@ -1134,12 +1143,7 @@ async fn gc_tick_skips_active_builds_passed_in_by_caller() {
     assert_eq!(report.candidates_planned, 0);
     assert_eq!(report.deleted, 0);
     assert!(!*disk_called.lock().unwrap());
-    let remaining: i64 = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row("SELECT COUNT(*) FROM template_builds", [], |r| r.get(0))
-        .unwrap();
+    let remaining = build_rows(&db.lock().unwrap(), "seed", "h1");
     assert_eq!(remaining, 1);
 }
 
@@ -1194,12 +1198,7 @@ async fn gc_tick_skips_warm_pool_protected_builds() {
     assert_eq!(report.candidates_planned, 0);
     assert_eq!(report.deleted, 0);
     assert!(!*disk_called.lock().unwrap());
-    let remaining: i64 = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row("SELECT COUNT(*) FROM template_builds", [], |r| r.get(0))
-        .unwrap();
+    let remaining = build_rows(&db.lock().unwrap(), "web-runtime", "sha256:pool");
     assert_eq!(remaining, 1);
 }
 
@@ -1231,23 +1230,9 @@ fn execute_one_skips_warm_pool_added_between_plan_and_execute() {
         !disk_called.get(),
         "disk delete must not run for a warm-pool protected build"
     );
-    let row_exists: i64 = conn
-        .raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_builds WHERE name = 'web-runtime'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let row_exists = build_rows(&conn, "web-runtime", "sha256:pool");
     assert_eq!(row_exists, 1);
-    let state: String = conn
-        .raw()
-        .query_row(
-            "SELECT state FROM template_builds WHERE name = 'web-runtime'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let state = legacy_state(&conn, "web-runtime", "sha256:pool");
     assert_eq!(state, "ready", "CAS to 'deleting' must not have run");
 }
 
@@ -1413,16 +1398,7 @@ async fn execute_one_async_leaves_row_in_deleting_after_phase2_error() {
     .await;
     assert!(outcome.is_err(), "Phase 2 error must bubble out");
 
-    let state: String = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row(
-            "SELECT state FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "h1"],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let state = legacy_state(&db.lock().unwrap(), "seed", "h1");
     assert_eq!(
         state, "deleting",
         "row must remain marked 'deleting' after a failed disk delete",
@@ -1446,12 +1422,12 @@ async fn gc_tick_recovers_stuck_deleting_row_when_disk_intact() {
     seed_build(&raw, "seed", "h1", 1_000);
     // Plant the stuck-deleting state directly (models a prior
     // tick whose Phase 2 errored after Phase 1 committed).
-    raw.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting' WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "h1"],
-        )
-        .unwrap();
+    crate::db::mark_build_deleting_for_test(
+        &raw,
+        "seed",
+        "h1",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     crate::db::set_last_used_at_for_test(&raw, "seed", "h1", 1).unwrap();
     let db = crate::db::SharedConnection::new(raw);
 
@@ -1504,12 +1480,7 @@ async fn gc_tick_recovers_stuck_deleting_row_when_disk_intact() {
         vec![("seed".to_string(), "h1".to_string())],
         "the disk closure must run for the recovered row",
     );
-    let remaining: i64 = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row("SELECT COUNT(*) FROM template_builds", [], |r| r.get(0))
-        .unwrap();
+    let remaining = build_rows(&db.lock().unwrap(), "seed", "h1");
     assert_eq!(
         remaining, 0,
         "row must be deleted after the recovery tick succeeds"
@@ -1531,14 +1502,13 @@ async fn gc_tick_recovers_stuck_deleting_row_when_disk_intact() {
 async fn gc_tick_recovers_stuck_deleting_row_when_disk_missing_by_dropping_row() {
     use std::sync::Mutex;
     let raw = crate::db::test_conn();
-    seed_build(&raw, "seed", "h1", 1_000);
-    seed_component(&raw, "seed", "h1");
-    raw.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting' WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "h1"],
-        )
-        .unwrap();
+    seed_build_with_component(&raw, "seed", "h1", 1_000);
+    crate::db::mark_build_deleting_for_test(
+        &raw,
+        "seed",
+        "h1",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     let db = crate::db::SharedConnection::new(raw);
 
     let cfg = GcConfig {
@@ -1585,12 +1555,7 @@ async fn gc_tick_recovers_stuck_deleting_row_when_disk_missing_by_dropping_row()
         !*disk_called.lock().unwrap(),
         "the reaper must drop the row before the planner can replan; disk closure must NOT run",
     );
-    let remaining: i64 = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row("SELECT COUNT(*) FROM template_builds", [], |r| r.get(0))
-        .unwrap();
+    let remaining = build_rows(&db.lock().unwrap(), "seed", "h1");
     assert_eq!(
         remaining, 0,
         "row must be dropped when on-disk state is missing"
@@ -1612,12 +1577,12 @@ async fn gc_tick_recovers_stuck_deleting_row_when_disk_missing_by_dropping_row()
 async fn gc_tick_releases_stuck_deleting_row_when_pin_lands() {
     let raw = crate::db::test_conn();
     seed_build(&raw, "seed", "h1", 1_000);
-    raw.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting' WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "h1"],
-        )
-        .unwrap();
+    crate::db::mark_build_deleting_for_test(
+        &raw,
+        "seed",
+        "h1",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     plant_pin(&raw, "seed", "h1");
     let db = crate::db::SharedConnection::new(raw);
 
@@ -1650,16 +1615,7 @@ async fn gc_tick_releases_stuck_deleting_row_when_pin_lands() {
     .await
     .unwrap();
 
-    let state: String = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row(
-            "SELECT state FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "h1"],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let state = legacy_state(&db.lock().unwrap(), "seed", "h1");
     assert_eq!(
         state, "ready",
         "the reaper must restore a pinned stuck-deleting row to 'ready' so the pin is honored",
@@ -1845,10 +1801,16 @@ async fn idle_template_eviction_takes_each_partition_of_a_digest() {
         [twin.key()],
     )
     .unwrap();
-    conn.raw().execute(
-        "INSERT INTO template_snapshots (name, content_hash, cache_partition, vcpu, memory_mib, snapshot_hash, built_at)
-         VALUES ('doomed', 'h1', ?1, 2, 1024, 'twin', '0')",
-        [twin.key()],
+    crate::db::upsert_snapshot(
+        &conn,
+        crate::db::SnapshotKey {
+            name: "doomed",
+            content_hash: "h1",
+            cache_partition: twin,
+            vcpu: 2,
+            memory_mib: 1024,
+        },
+        "twin",
     )
     .unwrap();
     let db = crate::db::SharedConnection::new(conn);
@@ -1884,11 +1846,18 @@ async fn idle_template_eviction_takes_each_partition_of_a_digest() {
     expected.sort();
     assert_eq!(deleted, expected);
     let conn = db.lock().unwrap();
-    for table in ["template_builds", "template_snapshots"] {
-        let left: i64 = conn
-            .raw()
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-            .unwrap();
+    let snapshots: usize = [crate::db::TemplateCachePartition::Legacy, twin]
+        .into_iter()
+        .map(|partition| {
+            crate::db::list_snapshots(&conn, "doomed", "h1", partition)
+                .unwrap()
+                .len()
+        })
+        .sum();
+    for (table, left) in [
+        ("template_builds", build_rows(&conn, "doomed", "h1")),
+        ("template_snapshots", snapshots),
+    ] {
         assert_eq!(left, 0, "{table}");
     }
 }
@@ -2297,12 +2266,18 @@ fn twins_evict_independently_and_share_digest_protection() {
 #[test]
 fn execute_one_on_a_twin_leaves_its_legacy_sibling() {
     let conn = crate::db::test_conn();
-    seed_build(&conn, "seed", "h1", 1_000);
-    seed_component(&conn, "seed", "h1");
-    conn.raw().execute(
-        "INSERT INTO template_snapshots (name, content_hash, vcpu, memory_mib, snapshot_hash, built_at)
-         VALUES ('seed', 'h1', 2, 1024, 'legacy', '0')",
-        [],
+    seed_build_with_component(&conn, "seed", "h1", 1_000);
+    let snapshot_key = |cache_partition| crate::db::SnapshotKey {
+        name: "seed",
+        content_hash: "h1",
+        cache_partition,
+        vcpu: 2,
+        memory_mib: 1024,
+    };
+    crate::db::upsert_snapshot(
+        &conn,
+        snapshot_key(crate::db::TemplateCachePartition::Legacy),
+        "legacy",
     )
     .unwrap();
     let partition = twin_build("h1", 0, 0).cache_partition;
@@ -2312,12 +2287,7 @@ fn execute_one_on_a_twin_leaves_its_legacy_sibling() {
         [partition.key()],
     )
     .unwrap();
-    conn.raw().execute(
-        "INSERT INTO template_snapshots (name, content_hash, cache_partition, vcpu, memory_mib, snapshot_hash, built_at)
-         VALUES ('seed', 'h1', ?1, 2, 1024, 'twin', '0')",
-        [partition.key()],
-    )
-    .unwrap();
+    crate::db::upsert_snapshot(&conn, snapshot_key(partition), "twin").unwrap();
 
     let cand = EvictionCandidate {
         name: "seed".to_string(),
@@ -2334,23 +2304,26 @@ fn execute_one_on_a_twin_leaves_its_legacy_sibling() {
 
     assert_eq!(outcome, EvictionOutcome::Deleted);
     assert_eq!(observed.get(), Some(partition));
-    let rows: Vec<(String, String)> = conn
-        .raw()
-        .prepare("SELECT cache_partition, state FROM template_builds")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(rows, [(String::new(), "ready".to_string())]);
-    let snapshots: Vec<String> = conn
-        .raw()
-        .prepare("SELECT snapshot_hash FROM template_snapshots")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+    let rows: Vec<(crate::db::TemplateCachePartition, String)> =
+        crate::db::list_builds_for_hash(&conn, "seed", "h1")
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.cache_partition, row.state))
+            .collect();
+    assert_eq!(
+        rows,
+        [(
+            crate::db::TemplateCachePartition::Legacy,
+            "ready".to_string()
+        )]
+    );
+    let snapshots: Vec<String> = [crate::db::TemplateCachePartition::Legacy, partition]
+        .into_iter()
+        .flat_map(|cache_partition| {
+            crate::db::list_snapshots(&conn, "seed", "h1", cache_partition).unwrap()
+        })
+        .map(|row| row.snapshot_hash)
+        .collect();
     assert_eq!(snapshots, ["legacy"]);
     let components: i64 = conn
         .raw()

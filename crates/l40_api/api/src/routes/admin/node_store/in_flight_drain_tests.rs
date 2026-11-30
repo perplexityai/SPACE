@@ -12,6 +12,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_node_model::NodeDrainMode;
+use pplx_space_node_registration_store::direct::admin_node;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -67,27 +68,15 @@ async fn insert_draining_node(
 }
 
 async fn drain_columns(pool: &PgPool, node_id: NodeId) -> TestResult<DrainColumns> {
-    let row: (
-        Option<String>,
-        Option<String>,
-        Option<OffsetDateTime>,
-        Option<String>,
-        bool,
-    ) = sqlx::query_as(sql!(
-        "SELECT drain_phase, drain_mode, drain_started_at, drain_last_error,
-                terminate_decrement_capacity
-           FROM nodes
-          WHERE id = $1"
-    ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?;
+    let node = admin_node::<serde_json::Value, serde_json::Value>(pool, node_id)
+        .await?
+        .ok_or("no nodes row")?;
     Ok(DrainColumns {
-        phase: row.0,
-        mode: row.1,
-        started_at: row.2,
-        last_error: row.3,
-        decrement_capacity: row.4,
+        phase: node.drain_phase,
+        mode: node.drain_mode,
+        started_at: node.drain_started_at,
+        last_error: node.drain_last_error,
+        decrement_capacity: node.terminate_decrement_capacity,
     })
 }
 

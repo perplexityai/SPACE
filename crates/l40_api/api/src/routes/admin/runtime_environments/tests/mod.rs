@@ -15,7 +15,8 @@ use super::*;
 use pplx_space_db_test_fixtures::insert_ready_worker_node;
 
 use crate::routes::admin::test_fixtures::{
-    Fixture, TestResult, assert_error_contains, postgres_fixture,
+    Fixture, TestResult, assert_error_contains, postgres_fixture, seed_node, seed_session,
+    seed_user,
 };
 
 /// The managing org the migrations seed.
@@ -511,28 +512,14 @@ struct Harness {
     user_id: UserId,
 }
 
-async fn insert_session_user(pool: &PgPool, role: &str) -> TestResult<(UserId, String)> {
-    let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'synthetic-password-hash', 'runtime env tests', $3, $4)"
-    ))
-    .bind(user_id)
-    .bind(format!("{user_id}@example.invalid"))
-    .bind(OrgId::from_uuid(SEED_ORG))
-    .bind(role)
-    .execute(pool)
-    .await?;
-    let (token, token_hash) = crate::auth::generate_session_token();
-    sqlx::query(sql!(
-        "INSERT INTO sessions (user_id, token_hash, expires_at)
-         VALUES ($1, $2, NOW() + INTERVAL '1 hour')"
-    ))
-    .bind(user_id)
-    .bind(token_hash)
-    .execute(pool)
-    .await?;
-    Ok((user_id, token))
+async fn insert_session_user(
+    pool: &PgPool,
+    role: pplx_space_accounts_store::UserRole,
+) -> TestResult<(UserId, String)> {
+    let user_id = seed_user(pool, OrgId::from_uuid(SEED_ORG), role, "runtime env tests")
+        .await?
+        .id;
+    Ok((user_id, seed_session(pool, user_id).await?))
 }
 
 async fn harness() -> TestResult<Option<Harness>> {
@@ -582,7 +569,11 @@ async fn harness_booting_twins() -> TestResult<Option<Harness>> {
 }
 
 async fn harness_with_state(db: Fixture, state: AppState) -> TestResult<Option<Harness>> {
-    let (user_id, token) = insert_session_user(&db.pool, "organization_admin").await?;
+    let (user_id, token) = insert_session_user(
+        &db.pool,
+        pplx_space_accounts_store::UserRole::OrganizationAdmin,
+    )
+    .await?;
     let app = crate::routes::admin::shared_host_router(state.clone()).with_state(state);
     Ok(Some(Harness {
         db,
@@ -809,20 +800,38 @@ async fn insert_snapshot(
 async fn mark_current_artifact(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    local_artifact_id: Option<Uuid>,
+    local_artifact_id: Uuid,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(local_artifact_id)
-    .execute(pool)
+    pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        Some((
+            pplx_space_snapshot_model::LocalArtifactId::from_uuid(local_artifact_id),
+            pplx_space_snapshot_model::ArtifactKind::Full,
+        )),
+        pplx_space_snapshot_model::ArtifactOrigin::Suspend,
+    )
     .await?;
     Ok(())
+}
+
+/// An ownerless template `name`, as release registration inserts one.
+/// `false` when a template of that name exists.
+async fn insert_template(pool: &PgPool, name: &str) -> TestResult<bool> {
+    Ok(pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name,
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .is_some())
 }
 
 /// A release of template `name`, created if it's new. Returns the release id.
@@ -831,52 +840,54 @@ async fn insert_template_release(
     name: &str,
     execution_metadata: Option<Value>,
 ) -> TestResult<Uuid> {
-    sqlx::query(sql!(
-        "INSERT INTO templates (name, id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
-    ))
-    .bind(name)
-    .bind(Uuid::now_v7())
-    .execute(pool)
-    .await?;
-    Ok(sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ($1, 'fc', $2, $3)
-         RETURNING id"
-    ))
-    .bind(name)
-    .bind(format!("sha256:{}", Uuid::now_v7().simple()))
-    .bind(execution_metadata.map(sqlx::types::Json))
-    .fetch_one(pool)
-    .await?)
+    insert_template(pool, name).await?;
+    Ok(
+        pplx_space_template_release_store::registration::insert_release(
+            &mut *pool.acquire().await?,
+            name,
+            "fc",
+            &format!("sha256:{}", Uuid::now_v7().simple()),
+            None,
+            execution_metadata.as_ref(),
+        )
+        .await?
+        .ok_or("the release was not registered")?
+        .id,
+    )
 }
 
 /// Point `tag` of template `name` at `release`.
 async fn tag_release(pool: &PgPool, release: Uuid, name: &str, tag: &str) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(release)
-    .bind(name)
-    .bind(tag)
-    .execute(pool)
-    .await?;
+    let tag = pplx_space_template_model::TemplateTag::parse(tag)?;
+    if !pplx_space_template_store::release_tags::insert_if_absent(pool, release, name, &tag).await?
+    {
+        return Err(format!("{name} already has tag {}", tag.as_str()).into());
+    }
     Ok(())
 }
 
-/// A warm-pool config pinning `release`. Returns the config id.
+/// The warm-pool config pinning `release`: created, or updated in place when
+/// the release already has one of this shape. Returns the config id.
 async fn pool_release(pool: &PgPool, release: Uuid, enabled: bool) -> TestResult<Uuid> {
-    Ok(sqlx::query_scalar(sql!(
-        "INSERT INTO kubernetes_pool_configs
-             (template_release_id, vcpu, memory_mib, target_ready_slots, refill_per_tick,
-              max_warming_slots, namespace, enabled)
-         VALUES ($1, 1, 512, 1, 1, 1, 'synthetic', $2)
-         RETURNING id"
-    ))
-    .bind(release)
-    .bind(enabled)
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
+            &mut *pool.acquire().await?,
+            release,
+            &pplx_space_cluster_pool::ManualPoolConfigSpec {
+                vcpu: 1,
+                memory_mib: 512,
+                disk_mib: None,
+                reset_disk_to_template_default: false,
+                target_ready_slots: 1,
+                refill_per_tick: 1,
+                max_warming_slots: 1,
+                namespace: "synthetic",
+                enabled,
+                encryptable: false,
+            },
+        )
+        .await?,
+    )
 }
 
 async fn publish_policy(

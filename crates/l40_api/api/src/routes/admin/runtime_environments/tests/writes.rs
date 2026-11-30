@@ -343,7 +343,8 @@ async fn only_a_managing_org_admin_reaches_the_routes() -> TestResult {
     let Some(h) = harness().await? else {
         return Ok(());
     };
-    let (_, member_token) = insert_session_user(&h.db.pool, "member").await?;
+    let (_, member_token) =
+        insert_session_user(&h.db.pool, pplx_space_accounts_store::UserRole::Member).await?;
     for (method, path, body) in [
         (
             Method::GET,
@@ -716,12 +717,9 @@ async fn only_releases_still_in_use_gate_a_block() -> TestResult {
     assert_eq!(body["at_risk"]["bound"]["template_releases_in_use"], 1);
 
     // A disabled pool config creates nothing, so it no longer gates.
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_configs SET enabled = FALSE WHERE id = $1"
-    ))
-    .bind(config)
-    .execute(&h.db.pool)
-    .await?;
+    if pool_release(&h.db.pool, pooled, false).await? != config {
+        return Err("disabling the pool config created a second one".into());
+    }
     let (status, body) = block_e0().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     allow_e0().await;
@@ -739,15 +737,17 @@ async fn only_releases_still_in_use_gate_a_block() -> TestResult {
     .bind(bare)
     .fetch_one(&h.db.pool)
     .await?;
-    let canonical: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('spelled', 'fc', $1, $2)
-         RETURNING id"
-    ))
-    .bind(&hash)
-    .bind(sqlx::types::Json(metadata(Some(e2))))
-    .fetch_one(&h.db.pool)
-    .await?;
+    let canonical = pplx_space_template_release_store::registration::insert_release(
+        &mut *h.db.pool.acquire().await?,
+        "spelled",
+        "fc",
+        &hash,
+        None,
+        Some(&metadata(Some(e2))),
+    )
+    .await?
+    .ok_or("the canonical spelling was not registered")?
+    .id;
     tag_release(&h.db.pool, canonical, "spelled", "latest").await?;
     let (status, body) = block_e0().await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -757,10 +757,10 @@ async fn only_releases_still_in_use_gate_a_block() -> TestResult {
     let (status, body) = block_e2().await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["at_risk"]["bound"]["template_releases_in_use"], 1);
-    sqlx::query(sql!(
-        "DELETE FROM template_release_tags WHERE template_name = 'spelled'"
-    ))
-    .execute(&h.db.pool)
+    pplx_space_template_store::release_tags::delete_for_template(
+        &h.db.pool,
+        &pplx_space_template_model::TemplateName::parse("spelled")?,
+    )
     .await?;
     allow_e0().await;
 
@@ -884,28 +884,25 @@ async fn a_tag_keeps_its_resolved_release_in_use_across_hash_spellings() -> Test
     };
     let (e0, e1) = (environment(0), environment(1));
     h.set_default(e1).await;
-    sqlx::query(sql!(
-        "INSERT INTO templates (name, id) VALUES ('spelled', $1)"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(&h.db.pool)
-    .await?;
+    if !insert_template(&h.db.pool, "spelled").await? {
+        return Err("a template named spelled exists".into());
+    }
     let bare = "ab".repeat(32);
     let insert = |hash: String, environment: EnvironmentReference| {
         let pool = h.db.pool.clone();
         async move {
             TestResult::Ok(
-                sqlx::query_scalar::<_, Uuid>(sql!(
-                    "INSERT INTO template_releases
-                         (template_name, type, hash, execution_metadata, created_at)
-                     VALUES ('spelled', 'fc', $1,
-                             jsonb_build_object('environment', $2::TEXT), clock_timestamp())
-                     RETURNING id"
-                ))
-                .bind(hash)
-                .bind(environment.to_string())
-                .fetch_one(&pool)
-                .await?,
+                pplx_space_template_release_store::registration::insert_release(
+                    &mut *pool.acquire().await?,
+                    "spelled",
+                    "fc",
+                    &hash,
+                    None,
+                    Some(&json!({ "environment": environment.to_string() })),
+                )
+                .await?
+                .ok_or("the release was not registered")?
+                .id,
             )
         }
     };

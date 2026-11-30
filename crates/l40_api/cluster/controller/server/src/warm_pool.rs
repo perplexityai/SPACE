@@ -58,7 +58,9 @@ use self::template_annotations::{required_pool_environment, template_write_annot
 /// Why a warm-pool tick, stage, or startup read failed. `Io` is every
 /// Postgres, Kubernetes, and substrate failure with its type erased: the tick
 /// loop only logs and counts them, and a per-source variant for each of the
-/// dozen sources would be an enum nobody matches on.
+/// dozen sources would be an enum nobody matches on. `Shutdown` signals clean
+/// cancellation via `shutdown_token` so in-flight passes stop promptly on
+/// `SIGTERM` without recording synthetic failure metrics.
 #[derive(Debug, thiserror::Error)]
 pub enum WarmPoolError {
     #[error(transparent)]
@@ -67,6 +69,8 @@ pub enum WarmPoolError {
     CreatePermitsClosed(#[source] tokio::sync::AcquireError),
     #[error("warm pool config reconcile worker panicked: {0}")]
     WorkerPanicked(String),
+    #[error("warm pool reconcile cancelled by shutdown")]
+    Shutdown,
     #[error(transparent)]
     Io(Box<dyn std::error::Error + Send + Sync + 'static>),
 }
@@ -75,6 +79,10 @@ impl WarmPoolError {
     fn io(source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Io(Box::new(source))
     }
+
+    fn is_shutdown(&self) -> bool {
+        matches!(self, Self::Shutdown)
+    }
 }
 
 impl<E> From<TimedIoError<E>> for WarmPoolError
@@ -82,7 +90,10 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     fn from(source: TimedIoError<E>) -> Self {
-        Self::io(source)
+        match source {
+            TimedIoError::Shutdown => Self::Shutdown,
+            other => Self::io(other),
+        }
     }
 }
 
@@ -96,6 +107,10 @@ pub const DEFAULT_MAX_CONCURRENT_CONFIGS: usize = 8;
 pub const MAX_RECONCILE_CONFIG_CONCURRENCY: usize = 16;
 const RECONCILE_CONFIG_RETIREMENT_GRACE: Duration = Duration::from_secs(10 * 60);
 const CONFIG_INVENTORY_HEARTBEAT: Duration = Duration::from_secs(5 * 60);
+/// Short uncancelled budget bounding post-`SIGTERM` Kubernetes pod cleanup and
+/// DB row finalization after an in-flight pod mutation, preventing leaked rows
+/// while staying well within the controller's 10s lease-drain window.
+const FINALIZE_AFTER_K8S_MUTATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Hard ceiling on warm-slot creations kept in flight across all concurrently
 /// reconciled pool configs.
@@ -161,6 +176,7 @@ pub(crate) async fn run(
             max_concurrent_configs: config.max_concurrent_configs,
             io_timeouts: config.io_timeouts,
             orphan_sweep: config.orphan_sweep,
+            shutdown_token: shutdown_token.clone(),
         },
     );
     let mut reconcile_tick = interval(config.reconcile_interval);
@@ -175,12 +191,17 @@ pub(crate) async fn run(
 
     loop {
         tokio::select! {
+            biased;
             () = shutdown_token.cancelled() => {
                 tracing::info!("warm pool reconciler shutting down");
                 return Ok(());
             }
             _ = reconcile_tick.tick() => {
                 run_pass(&reconciler).instrument(pass::span()).await;
+                if shutdown_token.is_cancelled() {
+                    tracing::info!("warm pool reconciler shutting down");
+                    return Ok(());
+                }
             }
         }
     }
@@ -192,11 +213,20 @@ async fn run_pass(reconciler: &Reconciler) {
     let started_at = Instant::now();
     let result = reconciler.reconcile_once().await;
     let report = reconciler.take_pass_report();
+    let total_duration_ms = started_at.elapsed().as_millis();
+
+    if matches!(&result, Err(err) if err.is_shutdown()) {
+        tracing::info!(
+            total_duration_ms,
+            "warm pool reconcile pass interrupted by shutdown"
+        );
+        return;
+    }
+
     let result_ok = result.is_ok();
     crate::metrics::warm_pool::reconcile_tick_duration(started_at);
     crate::metrics::warm_pool::reconcile_tick(result_ok);
     pass::record_outcome(&tracing::Span::current(), &report, result_ok);
-    let total_duration_ms = started_at.elapsed().as_millis();
 
     match result {
         Ok(summary) => {
@@ -272,6 +302,8 @@ enum TimedIoError<E> {
     Operation(#[from] E),
     #[error(transparent)]
     Timeout(ReconcileIoTimeout),
+    #[error("warm pool reconcile I/O cancelled by shutdown")]
+    Shutdown,
 }
 
 /// A read of the environment a pool config's pods run under, bounded by the
@@ -283,7 +315,20 @@ type PoolEnvironmentRead = Result<
     >,
 >;
 
+#[cfg(test)]
 async fn timed_io<T, E, F>(
+    operation: &'static str,
+    timeout_duration: Duration,
+    future: F,
+) -> Result<T, TimedIoError<E>>
+where
+    E: std::error::Error + 'static,
+    F: Future<Output = Result<T, E>>,
+{
+    timed_io_uncancelled(operation, timeout_duration, future).await
+}
+
+async fn timed_io_uncancelled<T, E, F>(
     operation: &'static str,
     timeout_duration: Duration,
     future: F,
@@ -302,14 +347,44 @@ where
     }
 }
 
+async fn timed_io_cancellable<T, E, F>(
+    operation: &'static str,
+    timeout_duration: Duration,
+    shutdown_token: &CancellationToken,
+    future: F,
+) -> Result<T, TimedIoError<E>>
+where
+    E: std::error::Error + 'static,
+    F: Future<Output = Result<T, E>>,
+{
+    tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => Err(TimedIoError::Shutdown),
+        result = timed_io_uncancelled(operation, timeout_duration, future) => result,
+    }
+}
+
+#[cfg(test)]
 async fn with_create_permit<T, F>(create_permits: &Semaphore, future: F) -> Result<T, WarmPoolError>
 where
     F: Future<Output = Result<T, WarmPoolError>>,
 {
-    let _permit = create_permits
-        .acquire()
-        .await
-        .map_err(WarmPoolError::CreatePermitsClosed)?;
+    with_create_permit_cancellable(create_permits, &CancellationToken::new(), future).await
+}
+
+async fn with_create_permit_cancellable<T, F>(
+    create_permits: &Semaphore,
+    shutdown_token: &CancellationToken,
+    future: F,
+) -> Result<T, WarmPoolError>
+where
+    F: Future<Output = Result<T, WarmPoolError>>,
+{
+    let _permit = tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => return Err(WarmPoolError::Shutdown),
+        permit = create_permits.acquire() => permit.map_err(WarmPoolError::CreatePermitsClosed)?,
+    };
     future.await
 }
 
@@ -372,6 +447,10 @@ struct Reconciler {
     node_group_placement: NodeGroupPlacementResolver,
     /// The running pass's stage results, which its summary line reports.
     pass_report: Mutex<PassReport>,
+    /// Optional upper bound overriding post-`SIGTERM` grace budgets in tests.
+    shutdown_grace: Option<Duration>,
+    /// Cancelled when the controller loses leadership or receives `SIGTERM`.
+    shutdown_token: CancellationToken,
 }
 
 /// Slot-lifecycle tuning knobs for the reconciler. Grouped so
@@ -383,6 +462,7 @@ struct ReconcilerTuning {
     max_concurrent_configs: usize,
     io_timeouts: ReconcileIoTimeouts,
     orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig,
+    shutdown_token: CancellationToken,
 }
 
 pub(crate) struct PodCache {
@@ -447,7 +527,13 @@ impl Reconciler {
             receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
             node_group_placement,
             pass_report: Mutex::new(PassReport::default()),
+            shutdown_grace: None,
+            shutdown_token: tuning.shutdown_token,
         }
+    }
+
+    pub(super) fn post_sigterm_grace(&self, default: Duration) -> Duration {
+        self.shutdown_grace.map_or(default, |cap| default.min(cap))
     }
 
     /// The finished pass's report, leaving an empty one for the next pass.
@@ -468,7 +554,66 @@ impl Reconciler {
         E: std::error::Error + Send + Sync + 'static,
         F: Future<Output = Result<T, E>>,
     {
-        Ok(timed_io(operation, self.io_timeouts.postgres(), future).await?)
+        Ok(timed_io_cancellable(
+            operation,
+            self.io_timeouts.postgres(),
+            &self.shutdown_token,
+            future,
+        )
+        .await?)
+    }
+
+    /// Postgres operation keeping `io_timeouts.postgres()` in steady state and
+    /// bounding post-`SIGTERM` drain to `FINALIZE_AFTER_K8S_MUTATION_TIMEOUT`.
+    pub(super) async fn timed_postgres_finalize<T, E, F>(
+        &self,
+        operation: &'static str,
+        future: F,
+    ) -> Result<T, WarmPoolError>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+        F: Future<Output = Result<T, E>>,
+    {
+        self.timed_finalize_block(operation, 1, async {
+            future.await.map_err(WarmPoolError::io)
+        })
+        .await
+    }
+
+    /// Multi-statement DB finalize block (`steps * io_timeouts.postgres()` in
+    /// steady state; `FINALIZE_AFTER_K8S_MUTATION_TIMEOUT` post-`SIGTERM`).
+    pub(super) async fn timed_finalize_block<T, F>(
+        &self,
+        operation: &'static str,
+        steps: u32,
+        future: F,
+    ) -> Result<T, WarmPoolError>
+    where
+        F: Future<Output = Result<T, WarmPoolError>>,
+    {
+        let steady = self.io_timeouts.postgres().saturating_mul(steps.max(1));
+        let grace = self
+            .io_timeouts
+            .postgres()
+            .min(self.post_sigterm_grace(FINALIZE_AFTER_K8S_MUTATION_TIMEOUT));
+        let fut = tokio::time::timeout(steady, future);
+        tokio::pin!(fut);
+        let to_err = |d: std::time::Duration| {
+            WarmPoolError::io(ReconcileIoTimeout {
+                operation,
+                timeout_ms: d.as_millis(),
+            })
+        };
+        tokio::select! {
+            biased;
+            () = self.shutdown_token.cancelled() => {
+                tokio::time::timeout(grace, &mut fut)
+                    .await
+                    .map_err(|_| to_err(grace))?
+                    .map_err(|_| to_err(steady))?
+            }
+            inner = &mut fut => inner.map_err(|_| to_err(steady))?,
+        }
     }
 
     async fn timed_k8s<T, F>(
@@ -479,7 +624,13 @@ impl Reconciler {
     where
         F: Future<Output = Result<T, KubeError>>,
     {
-        timed_io(operation, self.io_timeouts.k8s(), future).await
+        timed_io_cancellable(
+            operation,
+            self.io_timeouts.k8s(),
+            &self.shutdown_token,
+            future,
+        )
+        .await
     }
 
     async fn timed_grpc_substrate<T, E, F>(
@@ -491,14 +642,20 @@ impl Reconciler {
         E: std::error::Error + Send + Sync + 'static,
         F: Future<Output = Result<T, E>>,
     {
-        Ok(timed_io(operation, self.io_timeouts.grpc_substrate(), future).await?)
+        Ok(timed_io_cancellable(
+            operation,
+            self.io_timeouts.grpc_substrate(),
+            &self.shutdown_token,
+            future,
+        )
+        .await?)
     }
 
     /// Runs the autoscale step and reports what it skipped. Autoscaling adds,
     /// resizes and retires policy-owned configs; the configs already stored
     /// still need their slots reconciled, so a failed step does not end the
-    /// pass. Returns the configs it retired.
-    async fn autoscale(&self) -> PoolConfigRead {
+    /// pass unless the reconciler is shutting down. Returns the configs it retired.
+    async fn autoscale(&self) -> Result<PoolConfigRead, WarmPoolError> {
         // Pools follow the release creates of each build resolve to, which
         // may be a twin, where creates boot the twin they resolve to;
         // unbound releases count as the initial environment's. Anywhere else
@@ -517,6 +674,7 @@ impl Reconciler {
             .await
         {
             Ok(run) => (report_autoscale_run(&run), run.retired),
+            Err(err) if err.is_shutdown() => return Err(WarmPoolError::Shutdown),
             Err(error) => {
                 tracing::warn!(
                     %error,
@@ -527,11 +685,14 @@ impl Reconciler {
         };
         self.pass_report().autoscale = outcome;
         crate::metrics::warm_pool::autoscale(outcome.as_str());
-        retired
+        Ok(retired)
     }
 
     async fn reconcile_once(&self) -> Result<ReconcileSummary, WarmPoolError> {
-        let deleted_configs = self.autoscale().await;
+        if self.shutdown_token.is_cancelled() {
+            return Err(WarmPoolError::Shutdown);
+        }
+        let deleted_configs = self.autoscale().await?;
         let reconcilable = self
             .timed_postgres("reconcilable-configs", self.store.reconcilable_configs())
             .await?;
@@ -595,6 +756,13 @@ impl Reconciler {
             async move { self.reconcile_config(&config, cordoned).await }
         })
         .await;
+        if self.shutdown_token.is_cancelled()
+            || config_results
+                .iter()
+                .any(ConfigReconcileResult::is_shutdown)
+        {
+            return Err(WarmPoolError::Shutdown);
+        }
         {
             let mut report = self.pass_report();
             report.configs = config_results.len() + invalid_reconcilable_rows;
@@ -623,7 +791,7 @@ impl Reconciler {
         // the pool no longer tracks. A bounded stage reusing this reconciler's
         // reflector cache, store, kube client, and cadence. Runs independently
         // of pool configs (it scans all warm pods); no-op unless enabled.
-        self.reconcile_orphan_pods().await;
+        self.reconcile_orphan_pods().await?;
 
         Ok(summary)
     }
@@ -678,12 +846,12 @@ impl Reconciler {
     /// Invoke the orphan-pod sweep stage with this reconciler's handles and
     /// log its summary. Kept as a thin method so `reconcile_once` reads as a
     /// list of stages; the logic lives in [`crate::warm_pool_orphan_sweep`].
-    async fn reconcile_orphan_pods(&self) {
+    async fn reconcile_orphan_pods(&self) -> Result<(), WarmPoolError> {
         if !self.orphan_sweep.enabled {
-            return;
+            return Ok(());
         }
         let started = Instant::now();
-        let report = crate::warm_pool_orphan_sweep::sweep(
+        let sweep_fut = crate::warm_pool_orphan_sweep::sweep(
             &self.kube,
             &self.pod_cache,
             &self.store,
@@ -694,8 +862,14 @@ impl Reconciler {
                 k8s: self.io_timeouts.k8s(),
                 postgres: self.io_timeouts.postgres(),
             },
-        )
-        .await;
+        );
+        let report = tokio::select! {
+            biased;
+            () = self.shutdown_token.cancelled() => {
+                return Err(WarmPoolError::Shutdown);
+            }
+            report = sweep_fut => report,
+        };
         crate::metrics::cluster_reconciler::loop_latency(
             crate::metrics::cluster_reconciler::Loop::WarmPoolOrphanGc,
             started,
@@ -713,11 +887,13 @@ impl Reconciler {
             dry_run = self.orphan_sweep.dry_run,
             "warm pool: orphan sweep stage complete"
         );
+        Ok(())
     }
 
     /// Run one per-config stage, timing it into the stage metric and the
     /// pass summary. Its start and end are logged at DEBUG, and a failure at
-    /// WARN with the config and the error.
+    /// WARN with the config and the error. Shutdown cancellation propagates
+    /// immediately without recording a stage failure.
     async fn reconcile_config_stage<T, F>(
         &self,
         config: &PoolConfig,
@@ -727,6 +903,9 @@ impl Reconciler {
     where
         F: Future<Output = Result<T, WarmPoolError>>,
     {
+        if self.shutdown_token.is_cancelled() {
+            return Err(WarmPoolError::Shutdown);
+        }
         let content_hash = config.content_hash.to_string();
         let template = config.template_name.as_str();
         let stage_name = stage.as_str();
@@ -742,6 +921,9 @@ impl Reconciler {
 
         let started_at = Instant::now();
         let result = future.await;
+        if matches!(&result, Err(err) if err.is_shutdown()) {
+            return result;
+        }
         let elapsed = started_at.elapsed();
         let duration_ms = elapsed.as_millis();
         crate::metrics::warm_pool::reconcile_stage_duration(
@@ -790,6 +972,9 @@ impl Reconciler {
         config: &PoolConfig,
         cordoned: &HashSet<String>,
     ) -> Result<ReconcileSummary, WarmPoolError> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(WarmPoolError::Shutdown);
+        }
         let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &self.namespace);
         // Resolved ahead of every stage that *adds* capacity, because the
         // candidate set gates this config's growth and not merely its refill.
@@ -843,9 +1028,10 @@ impl Reconciler {
         // would mean downcasting past the wrapper itself. The two are otherwise
         // the same — `timed_postgres` is `timed_io` plus that conversion, and
         // neither emits a metric, so nothing observable changes by switching.
-        let placement = timed_io(
+        let placement = timed_io_cancellable(
             "resolve-node-group-placement",
             self.io_timeouts.postgres(),
+            &self.shutdown_token,
             self.node_group_placement.resolve(
                 NodeGroupResolvePath::WarmPool,
                 PlacementSubject::WarmPool,
@@ -865,7 +1051,11 @@ impl Reconciler {
         let node_group_placement = match placement {
             Ok(resolved) => {
                 let read = if self.substrate.environment_placement().refuses() {
-                    Some(self.pool_environment(config).await)
+                    let read = self.pool_environment(config).await;
+                    if matches!(&read, Err(TimedIoError::Shutdown)) {
+                        return Err(WarmPoolError::Shutdown);
+                    }
+                    Some(read)
                 } else {
                     None
                 };
@@ -873,11 +1063,13 @@ impl Reconciler {
                 let required = read
                     .as_ref()
                     .and_then(|read| required_pool_environment(config, read));
-                summary += template_write_annotation_result(
-                    config,
-                    self.ensure_template_write_annotations(config, required)
-                        .await,
-                );
+                let annotation_result = self
+                    .ensure_template_write_annotations(config, required)
+                    .await;
+                if matches!(&annotation_result, Err(err) if err.is_shutdown()) {
+                    return Err(WarmPoolError::Shutdown);
+                }
+                summary += template_write_annotation_result(config, annotation_result);
                 Some(resolved)
             }
             Err(error) => {
@@ -935,6 +1127,7 @@ impl Reconciler {
                              teardown stages still run"
                         );
                     }
+                    TimedIoError::Shutdown => return Err(WarmPoolError::Shutdown),
                 }
                 summary.failed_required_operations += 1;
                 None
@@ -946,21 +1139,21 @@ impl Reconciler {
                 ConfigStage::DeleteMismatchedOpenSlots,
                 self.delete_mismatched_open_slots(config),
             )
-            .await;
+            .await?;
         summary += self
             .reconcile_config_stage_or_continue(
                 config,
                 ConfigStage::ObserveReadySlots,
                 self.observe_ready_slots(config),
             )
-            .await;
+            .await?;
         summary += self
             .reconcile_config_stage_or_continue(
                 config,
                 ConfigStage::ObserveWarmingSlots,
                 self.observe_warming_slots(config),
             )
-            .await;
+            .await?;
         // Evict unclaimed slots whose pod is on a cordoned node before the
         // refill math runs, so the freed deficit is rebuilt on a schedulable
         // node within the same tick.
@@ -970,14 +1163,14 @@ impl Reconciler {
                 ConfigStage::EvictSlotsOnCordonedNodes,
                 self.evict_slots_on_cordoned_nodes(config, cordoned),
             )
-            .await;
+            .await?;
         summary += self
             .reconcile_config_stage_or_continue(
                 config,
                 ConfigStage::DeleteExcessOpenSlots,
                 self.delete_excess_open_slots(config),
             )
-            .await;
+            .await?;
         // Refill stays fail-closed when its authoritative count is unavailable.
         let counts = self
             .reconcile_config_stage(
@@ -1005,7 +1198,11 @@ impl Reconciler {
         let environment = if wanted == 0 {
             Ok(None)
         } else {
-            self.pool_environment(config).await.inspect_err(|error| {
+            let read = self.pool_environment(config).await;
+            if matches!(&read, Err(TimedIoError::Shutdown)) {
+                return Err(WarmPoolError::Shutdown);
+            }
+            read.inspect_err(|error| {
                 if environment_read_warned {
                     tracing::debug!(
                         pool_config_id = %config.id,
@@ -1055,6 +1252,12 @@ impl Reconciler {
             )
         })
         .await;
+        if results
+            .iter()
+            .any(|res| res.as_ref().is_err_and(WarmPoolError::is_shutdown))
+        {
+            return Err(WarmPoolError::Shutdown);
+        }
         summary += create_warming_slot_result(config, results);
 
         let counts = counts_after_create(counts, summary.created_slots);
@@ -1069,16 +1272,17 @@ impl Reconciler {
         config: &PoolConfig,
         stage: ConfigStage,
         future: F,
-    ) -> ReconcileSummary
+    ) -> Result<ReconcileSummary, WarmPoolError>
     where
         F: Future<Output = Result<ReconcileSummary, WarmPoolError>>,
     {
         match self.reconcile_config_stage(config, stage, future).await {
-            Ok(summary) => summary,
-            Err(_) => ReconcileSummary {
+            Ok(summary) => Ok(summary),
+            Err(err) if err.is_shutdown() => Err(WarmPoolError::Shutdown),
+            Err(_) => Ok(ReconcileSummary {
                 failed_required_operations: 1,
                 ..Default::default()
-            },
+            }),
         }
     }
 
@@ -1099,9 +1303,10 @@ impl Reconciler {
     /// resolver's own read failures do there, so shadow places as off would.
     async fn pool_environment(&self, config: &PoolConfig) -> PoolEnvironmentRead {
         let gate = self.substrate.environment_placement();
-        let read = timed_io(
+        let read = timed_io_cancellable(
             "read-pool-environment",
             self.io_timeouts.postgres(),
+            &self.shutdown_token,
             pool_pod_environment(
                 gate,
                 &self.pool,
@@ -1221,7 +1426,10 @@ fn counts_after_create(counts: PoolSlotCounts, created_slots: usize) -> PoolSlot
 }
 
 fn is_not_found(err: &KubeError) -> bool {
-    matches!(err, KubeError::Api(response) if response.code == 404)
+    matches!(
+        err,
+        KubeError::Api(response) if response.code == 404 && response.reason == "NotFound"
+    )
 }
 
 fn is_not_found_error(err: &TimedIoError<KubeError>) -> bool {
@@ -1267,5 +1475,7 @@ fn warming_slot_timed_out(created_at: OffsetDateTime, timeout: Duration) -> bool
     created_at + timeout <= OffsetDateTime::now_utc()
 }
 
+#[cfg(test)]
+mod shutdown_tests;
 #[cfg(test)]
 mod tests;

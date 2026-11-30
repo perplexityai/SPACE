@@ -574,11 +574,18 @@ mod postgres_backed {
 
     use super::*;
     use crate::suspended_execution_reaper::store::ExecutionDbStore;
-    use pplx_space_accounts::NodeId;
+    use pplx_space_accounts::{NodeId, OrgId};
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
     use pplx_space_sandbox_model::SandboxId;
-    use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+    use pplx_space_sandbox_store as sandbox_store;
+    use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+    use pplx_space_sandbox_store::debug_reads::{ExecutionRow, executions, record};
+    use pplx_space_sandbox_store::ingest::advance_published_activity;
+    use pplx_space_sandbox_store::port_exposures::{self, BridgeObservation};
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId};
+    use pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location;
     use sqlx::PgPool;
+    use time::OffsetDateTime;
 
     use pplx_space_test_env::TestResult;
 
@@ -694,14 +701,19 @@ mod postgres_backed {
             .await?;
         }
         if spec.last_activity_after_snapshot {
-            sqlx::query(
-                "UPDATE sandboxes
-                    SET last_command_at = NOW(),
-                        last_access_at = NOW()
-                  WHERE id = $1",
+            let node_id = spec
+                .active_node_id
+                .expect("activity is published by the node the sandbox is on");
+            let now = jiff::Timestamp::now().to_string();
+            advance_published_activity(
+                pool,
+                node_id,
+                serde_json::json!([{
+                    "sandbox_id": spec.sandbox_id.as_uuid(),
+                    "last_access_at": now,
+                    "last_command_at": now,
+                }]),
             )
-            .bind(spec.sandbox_id)
-            .execute(pool)
             .await?;
         }
         if spec.newer_non_suspend_snapshot {
@@ -742,16 +754,44 @@ mod postgres_backed {
         .execute(pool)
         .await?;
         if storage {
-            sqlx::query(
-                "INSERT INTO snapshot_storage_locations
-                    (snapshot_id, storage_connection_string)
-                 VALUES ($1, 's3://bucket/suspended-execution-reaper-test')",
+            // With a new id this is the store's one standalone location insert;
+            // like snapshot insert, it records the snapshot's org.
+            attach_fork_copy_location(
+                pool,
+                Uuid::now_v7(),
+                snapshot_id,
+                "s3://bucket/suspended-execution-reaper-test",
+                OrgId::from_uuid(SEED_ORG_ID),
             )
-            .bind(snapshot_id)
-            .execute(pool)
             .await?;
         }
         Ok(snapshot_id)
+    }
+
+    /// The execution `spec` seeded, at its generation.
+    async fn execution(pool: &PgPool, spec: &StaleSandboxSpec) -> TestResult<ExecutionRow> {
+        Ok(executions(pool, spec.sandbox_id)
+            .await?
+            .into_iter()
+            .find(|execution| execution.generation == spec.generation)
+            .expect("the seeded execution"))
+    }
+
+    /// Mark `artifact_id` as the row's current local artifact, a full one a
+    /// suspend published.
+    async fn pin_full_suspend_artifact(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        artifact_id: Uuid,
+    ) -> TestResult {
+        set_current_local_artifact(
+            &mut *pool.acquire().await?,
+            sandbox_id,
+            Some((LocalArtifactId::from_uuid(artifact_id), ArtifactKind::Full)),
+            ArtifactOrigin::Suspend,
+        )
+        .await?;
+        Ok(())
     }
 
     fn candidate_for(spec: &StaleSandboxSpec) -> StaleExecutionCandidate {
@@ -862,30 +902,31 @@ mod postgres_backed {
         .bind(4 * HOUR_SECS)
         .execute(&db.pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO sandbox_port_exposures
-                (sandbox_id, protocol, guest_port, visibility, source,
-                 desired_state, apply_state, last_applied_node_id)
-             VALUES ($1, 'tcp', 8080, 'public', 'user', 'open', 'applied', $2)",
+        port_exposures::upsert_open(&db.pool, spec.sandbox_id, "tcp", 8080, "public", "user")
+            .await?;
+        port_exposures::mark_applied(
+            &db.pool,
+            spec.sandbox_id,
+            8080,
+            node_id,
+            BridgeObservation {
+                bridge_status: "direct",
+                service_generation: None,
+            },
         )
-        .bind(spec.sandbox_id)
-        .bind(node_id)
-        .execute(&db.pool)
-        .await?;
+        .await?
+        .expect("the open exposure is applied");
         let store = ExecutionDbStore::new(db.pool.clone());
         let outcome = store.retire_stale_execution(&candidate_for(&spec)).await?;
         assert_eq!(outcome, RetireOutcome::Retired);
 
-        let (active, state, pod_ip, terminated): (bool, String, Option<String>, bool) =
-            sqlx::query_as(
-                "SELECT active, state, host(pod_ip), terminated_at IS NOT NULL
-                   FROM sandbox_k8s_executions
-                  WHERE sandbox_id = $1 AND generation = $2",
-            )
-            .bind(spec.sandbox_id)
-            .bind(spec.generation)
-            .fetch_one(&db.pool)
-            .await?;
+        let retired = execution(&db.pool, &spec).await?;
+        let (active, state, pod_ip, terminated) = (
+            retired.active,
+            retired.state,
+            retired.pod_ip,
+            retired.terminated_at.is_some(),
+        );
         assert!(!active, "execution must be retired");
         assert_eq!(state, "suspended");
         assert_eq!(pod_ip, None);
@@ -896,15 +937,18 @@ mod postgres_backed {
             Option<NodeId>,
             Option<NodeId>,
             f64,
-        ) = sqlx::query_as(
-            "SELECT placement, active_node_id, target_node_id,
-                    EXTRACT(EPOCH FROM (NOW() - placement_changed_at))::FLOAT8
-               FROM sandboxes
-              WHERE id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        ) = {
+            let row = record(&db.pool, spec.sandbox_id)
+                .await?
+                .expect("sandbox row");
+            let placement_changed_at = row.placement_changed_at.expect("placement clock");
+            (
+                row.placement,
+                row.active_node_id,
+                row.target_node_id,
+                (OffsetDateTime::now_utc() - placement_changed_at).as_seconds_f64(),
+            )
+        };
         assert_eq!(placement, "unplaced");
         assert_eq!(active_node, None, "stale active_node_id must be cleared");
         assert_eq!(
@@ -918,14 +962,13 @@ mod postgres_backed {
              but it is only {placement_age_secs}s old"
         );
 
-        let (apply_state, last_applied_node): (String, Option<NodeId>) = sqlx::query_as(
-            "SELECT apply_state, last_applied_node_id
-               FROM sandbox_port_exposures
-              WHERE sandbox_id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let exposure = port_exposures::list(&db.pool, spec.sandbox_id)
+            .await?
+            .into_iter()
+            .next()
+            .expect("port exposure row");
+        let (apply_state, last_applied_node) =
+            (exposure.apply_state, exposure.last_applied_node_id);
         assert_eq!(apply_state, "pending");
         assert_eq!(last_applied_node, None);
 
@@ -953,16 +996,11 @@ mod postgres_backed {
         let outcome = store.retire_stale_execution(&observed).await?;
         assert_eq!(outcome, RetireOutcome::SkippedRaced);
 
-        let (active, active_node): (bool, Option<NodeId>) = sqlx::query_as(
-            "SELECT e.active, s.active_node_id
-               FROM sandbox_k8s_executions e
-               JOIN sandboxes s ON s.id = e.sandbox_id
-              WHERE e.sandbox_id = $1 AND e.generation = $2",
-        )
-        .bind(spec.sandbox_id)
-        .bind(spec.generation)
-        .fetch_one(&db.pool)
-        .await?;
+        let active = execution(&db.pool, &spec).await?.active;
+        let active_node = record(&db.pool, spec.sandbox_id)
+            .await?
+            .expect("sandbox row")
+            .active_node_id;
         assert!(active, "execution must be left to the wake's owner");
         assert_eq!(active_node, Some(node_id));
         Ok(())
@@ -996,14 +1034,7 @@ mod postgres_backed {
         let outcome = store.retire_stale_execution(&observed).await?;
         assert_eq!(outcome, RetireOutcome::SkippedRaced);
 
-        let active: bool = sqlx::query_scalar(
-            "SELECT active FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND generation = $2",
-        )
-        .bind(spec.sandbox_id)
-        .bind(spec.generation)
-        .fetch_one(&db.pool)
-        .await?;
+        let active = execution(&db.pool, &spec).await?.active;
         assert!(active);
         Ok(())
     }
@@ -1027,11 +1058,12 @@ mod postgres_backed {
         let outcome = store.retire_stale_execution(&candidate_for(&spec)).await?;
         assert_eq!(outcome, RetireOutcome::Retired);
 
-        let (active_node, target_node): (Option<NodeId>, Option<NodeId>) =
-            sqlx::query_as("SELECT active_node_id, target_node_id FROM sandboxes WHERE id = $1")
-                .bind(spec.sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let (active_node, target_node) = {
+            let row = record(&db.pool, spec.sandbox_id)
+                .await?
+                .expect("sandbox row");
+            (row.active_node_id, row.target_node_id)
+        };
         assert_eq!(active_node, None);
         assert_eq!(target_node, Some(node_id));
         Ok(())
@@ -1059,17 +1091,7 @@ mod postgres_backed {
         // followed only re-placed the sandbox; the node-side auto-suspend
         // that produced this candidate never published a new one.
         let prior_artifact_id = Uuid::now_v7();
-        sqlx::query(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .bind(prior_artifact_id)
-        .execute(&db.pool)
-        .await?;
+        pin_full_suspend_artifact(&db.pool, spec.sandbox_id, prior_artifact_id).await?;
 
         let store = ExecutionDbStore::new(db.pool.clone());
         // The scan surfaces the stale identity so the event records what
@@ -1178,15 +1200,7 @@ mod postgres_backed {
         let outcome = store.retire_stale_execution(&candidate_for(&spec)).await?;
         assert_eq!(outcome, RetireOutcome::SkippedSnapshotNotCurrent);
 
-        let active: bool = sqlx::query_scalar(
-            "SELECT active
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND generation = $2",
-        )
-        .bind(spec.sandbox_id)
-        .bind(spec.generation)
-        .fetch_one(&db.pool)
-        .await?;
+        let active = execution(&db.pool, &spec).await?.active;
         assert!(
             active,
             "artifact guard failure must roll back execution retire"
@@ -1228,17 +1242,7 @@ mod postgres_backed {
         };
         insert_stale_sandbox(&db.pool, &spec).await?;
         let marker_id = Uuid::now_v7();
-        sqlx::query(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .bind(marker_id)
-        .execute(&db.pool)
-        .await?;
+        pin_full_suspend_artifact(&db.pool, spec.sandbox_id, marker_id).await?;
 
         let store = ExecutionDbStore::new(db.pool.clone());
         assert!(
@@ -1247,14 +1251,13 @@ mod postgres_backed {
         );
         let outcome = store.retire_stale_execution(&candidate_for(&spec)).await?;
         assert_eq!(outcome, RetireOutcome::SkippedSnapshotNotCurrent);
-        let artifact_id: Option<Uuid> =
-            sqlx::query_scalar("SELECT current_local_artifact_id FROM sandboxes WHERE id = $1")
-                .bind(spec.sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let artifact_id = sandbox_store::get(&db.pool, spec.sandbox_id)
+            .await?
+            .expect("sandbox row")
+            .current_local_artifact_id;
         assert_eq!(
             artifact_id,
-            Some(marker_id),
+            Some(LocalArtifactId::from_uuid(marker_id)),
             "unsafe repair skip must leave the existing marker untouched"
         );
         Ok(())

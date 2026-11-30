@@ -1206,24 +1206,16 @@ async fn submit_pull_does_not_reuse_job_with_different_materialization() {
         "019d84bd-280d-7331-99c6-b63377f3a3a6",
         "an enabled pull must not reuse an in-flight disabled pull"
     );
-    let conn = db.lock().unwrap();
-    let count: i64 = conn
-        .raw()
-        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
-        .unwrap();
+    let count = worker.list_jobs(None, None, u32::MAX).unwrap().len();
     assert_eq!(
         count, 2,
         "different materialization postconditions need distinct jobs"
     );
-    let persisted: String = conn
-        .raw()
-        .query_row(
-            "SELECT payload FROM jobs WHERE job_id = ?1",
-            ["019d84bd-280d-7331-99c6-b63377f3a3a6"],
-            |row| row.get(0),
-        )
+    let persisted = worker
+        .get_job(&"019d84bd-280d-7331-99c6-b63377f3a3a6".parse().unwrap())
+        .unwrap()
         .unwrap();
-    let persisted = TransferPayload::from_json(&persisted).unwrap();
+    let persisted = TransferPayload::from_json(&persisted.payload).unwrap();
     assert_eq!(
         persisted.materialization_mode,
         MaterializationMode::Disabled,
@@ -1233,7 +1225,7 @@ async fn submit_pull_does_not_reuse_job_with_different_materialization() {
 
 #[tokio::test]
 async fn pull_artifact_does_not_reuse_job_with_different_materialization() {
-    let (db, worker) = test_worker_with_active_limit(2);
+    let (_db, worker) = test_worker_with_active_limit(2);
     let mut disabled = sample_artifact();
     disabled.encryption = None;
     let disabled_key =
@@ -1287,12 +1279,7 @@ async fn pull_artifact_does_not_reuse_job_with_different_materialization() {
         enabled_job, shadow_job,
         "enabled and shadow artifact pulls have different postconditions"
     );
-    let count: i64 = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
-        .unwrap();
+    let count = worker.list_jobs(None, None, u32::MAX).unwrap().len();
     assert_eq!(
         count, 3,
         "different artifact materialization postconditions need distinct jobs"
@@ -1423,7 +1410,7 @@ async fn pull_artifact_retry_only_reuses_the_requested_materialization_mode() {
 
 #[tokio::test]
 async fn pull_artifact_retry_blocks_incompatible_legacy_live_job() {
-    let (db, worker) = test_worker();
+    let (_db, worker) = test_worker();
     let mut legacy = sample_artifact();
     legacy.encryption = None;
     legacy.entries = vec![entry("rootfs", "s3://b/snap/rootfs?region=us-east-2")];
@@ -1454,12 +1441,7 @@ async fn pull_artifact_retry_blocks_incompatible_legacy_live_job() {
     .expect_err("a scoped retry must not enqueue beside an incompatible legacy live job");
 
     assert_eq!(error.code(), tonic::Code::Unavailable);
-    let count: i64 = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
-        .unwrap();
+    let count = worker.list_jobs(None, None, u32::MAX).unwrap().len();
     assert_eq!(count, 1, "the retry must not enqueue duplicate work");
 }
 
@@ -1621,7 +1603,7 @@ async fn submit_pull_preserves_unspecified_artifact_for_canonical_path() {
 
 #[tokio::test]
 async fn protected_priority_pull_is_admitted_when_default_band_is_full() {
-    let (db, worker) = test_worker();
+    let (_db, worker) = test_worker();
     let request = |name: &str, priority: i32| PullFileRequest {
         subject_id: "sandbox:019d84bd-280d-7331-99c6-b63377f3a3a2".to_string(),
         s3_uri: format!("s3://bucket/snapshots/a/{name}?region=us-east-2"),
@@ -1653,15 +1635,7 @@ async fn protected_priority_pull_is_admitted_when_default_band_is_full() {
     );
     let reserved = reserved.unwrap();
     assert_eq!(
-        db.lock()
-            .unwrap()
-            .raw()
-            .query_row(
-                "SELECT priority FROM jobs WHERE job_id = ?1",
-                [reserved],
-                |row| row.get::<_, i32>(0),
-            )
-            .unwrap(),
+        worker.get_job(&reserved).unwrap().unwrap().priority.get(),
         100
     );
 }

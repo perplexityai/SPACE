@@ -102,6 +102,41 @@ async fn create_op(
     create_queued_operation(store, org_id, ApiProduct::Native, kind, target_id).await
 }
 
+/// Every stored operation, in any org.
+async fn all_operations(pool: &PgPool) -> Result<Vec<PublicOperationRow>, sqlx::Error> {
+    Ok(pplx_space_public_operation_store::operations::list_admin(
+        pool,
+        pplx_space_public_operation_store::operations::AdminOperationFilter {
+            org_id: None,
+            state: None,
+            kind: None,
+            target_type: None,
+            target_ids: None,
+            limit: i64::MAX,
+        },
+    )
+    .await?
+    .into_iter()
+    .map(|row| row.operation)
+    .collect())
+}
+
+/// Every event of `operation_id`, in order.
+async fn operation_events(
+    pool: &PgPool,
+    operation_id: OperationId,
+) -> Result<Vec<pplx_space_public_operation_store::events::PublicOperationEventRow>, sqlx::Error> {
+    Ok(
+        pplx_space_public_operation_store::events::list_after_sequence(
+            pool,
+            operation_id,
+            None,
+            i64::MAX,
+        )
+        .await?,
+    )
+}
+
 async fn defer_until(pool: &PgPool, operation_id: OperationId, secs: i64) -> TestResult {
     sqlx::query(sql!(
         "UPDATE public_operations
@@ -226,18 +261,19 @@ async fn stuck_sandboxes_hand_back_their_slots_and_never_starve_other_sandboxes(
     assert_eq!(executor.max_overlap_per_key.load(Ordering::SeqCst), 1);
     // Each stuck sandbox ran only its first wake; the later wakes wait
     // behind it in request order, without being claimed or charged.
-    let later_wakes_untouched: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM public_operations
-         WHERE operation_id = ANY($1) AND attempts = 0 AND state = 'queued'"
-    ))
-    .bind(
-        stuck
-            .chunks(3)
-            .flat_map(|wakes| wakes[1..].iter().map(|id| id.as_uuid()))
-            .collect::<Vec<_>>(),
-    )
-    .fetch_one(&db.pool)
-    .await?;
+    let later_wakes: Vec<uuid::Uuid> = stuck
+        .chunks(3)
+        .flat_map(|wakes| wakes[1..].iter().map(|id| id.as_uuid()))
+        .collect();
+    let later_wakes_untouched = all_operations(&db.pool)
+        .await?
+        .iter()
+        .filter(|stored| {
+            later_wakes.contains(&stored.operation_id)
+                && stored.attempts == 0
+                && stored.state == "queued"
+        })
+        .count();
     assert_eq!(later_wakes_untouched, 8);
     // A deferred wake is requeued with backoff rather than parked running.
     for first_wake in stuck.chunks(3).map(|wakes| wakes[0]) {
@@ -447,13 +483,23 @@ async fn one_sandboxs_operations_never_overlap_across_two_dispatchers() -> TestR
             .filter(|(key, _)| key == sandbox)
             .map(|(_, operation_id)| operation_id.as_uuid())
             .collect::<Vec<_>>();
-        let requested: Vec<uuid::Uuid> = sqlx::query_scalar(sql!(
-            "SELECT operation_id FROM public_operations
-             WHERE target_id = $1 ORDER BY requested_at, operation_id"
-        ))
-        .bind(sandbox)
-        .fetch_all(&db.pool)
-        .await?;
+        let mut requested = pplx_space_public_operation_store::operations::list_admin(
+            &db.pool,
+            pplx_space_public_operation_store::operations::AdminOperationFilter {
+                org_id: None,
+                state: None,
+                kind: None,
+                target_type: None,
+                target_ids: Some(vec![sandbox.to_string()]),
+                limit: i64::MAX,
+            },
+        )
+        .await?
+        .into_iter()
+        .map(|row| (row.operation.requested_at, row.operation.operation_id))
+        .collect::<Vec<_>>();
+        requested.sort();
+        let requested: Vec<uuid::Uuid> = requested.into_iter().map(|(_, id)| id).collect();
         assert_eq!(ran, requested, "{sandbox} ran in request order");
     }
     Ok(())
@@ -835,19 +881,16 @@ async fn busy_key_hand_back_delay(
     stale.bind(running.as_uuid()).execute(&db.pool).await?;
     let delay_secs: f64 = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let delay: Option<f64> = sqlx::query_scalar(sql!(
-                "SELECT EXTRACT(EPOCH FROM next_attempt_at - updated_at)::DOUBLE PRECISION
-                 FROM public_operations
-                 WHERE operation_id = $1 AND state = 'queued'
-                   AND EXISTS (
-                       SELECT 1 FROM public_operation_events
-                       WHERE operation_id = $1 AND event_type = $2
-                   )"
-            ))
-            .bind(handed_back.as_uuid())
-            .bind(PublicOperationEventType::Requeued.as_str())
-            .fetch_optional(&db.pool)
-            .await?;
+            // Events first: the hand-back writes the row and its `requeued`
+            // event in one transaction, so a row read after the event is
+            // visible is that hand-back's or a later write's.
+            let requeued = operation_events(&db.pool, handed_back)
+                .await?
+                .iter()
+                .any(|event| event.event_type == PublicOperationEventType::Requeued.as_str());
+            let stored = stored_operation(&db.pool, handed_back).await?;
+            let delay = (stored.state == "queued" && requeued)
+                .then(|| (stored.next_attempt_at - stored.updated_at).as_seconds_f64());
             if let Some(delay) = delay {
                 return Ok::<f64, sqlx::Error>(delay);
             }
@@ -950,14 +993,11 @@ async fn an_execution_finishing_during_a_claim_frees_its_sandbox_for_that_claim(
 
     // Claimed once and run, not handed back as if the finished delete were
     // still running here.
-    let claims: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM public_operation_events
-         WHERE operation_id = $1 AND event_type = $2"
-    ))
-    .bind(second.as_uuid())
-    .bind(PublicOperationEventType::Claimed.as_str())
-    .fetch_one(&db.pool)
-    .await?;
+    let claims = operation_events(&db.pool, second)
+        .await?
+        .iter()
+        .filter(|event| event.event_type == PublicOperationEventType::Claimed.as_str())
+        .count();
     assert_eq!(claims, 1);
     Ok(())
 }

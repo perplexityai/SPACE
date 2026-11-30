@@ -1,5 +1,12 @@
-use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_sandbox_quarantine_store::{active_quarantine, quarantine_history};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
+use pplx_space_sandbox_store::debug_reads::{ExecutionRow, SandboxDebugRecord, executions, record};
+use pplx_space_sandbox_store::port_exposures;
 use pplx_space_snapshot_model::SnapshotId;
+use pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location;
 use pplx_space_sql_locator::sql;
 
 use super::*;
@@ -18,7 +25,7 @@ use sqlx::types::Json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn classified_counter_count(
     counters: &[pplx_space_metrics_emit::test_capture::CapturedCounter],
@@ -300,13 +307,14 @@ impl ProjectionPodCleaner for LifecycleRacePodCleaner {
         &self,
         _name: &str,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-        ))
-        .bind(self.sandbox_id)
-        .execute(&self.pool)
+        let stamped = stamp_action_lifecycle(
+            &self.pool,
+            self.sandbox_id,
+            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+        )
         .await
         .expect("test lifecycle race update should succeed");
+        assert!(stamped, "the racing start stamp must admit the row");
         Ok(K8sBlockingDeleteOutcome::Deleted)
     }
 }
@@ -431,13 +439,95 @@ fn waiting_container_state() -> ContainerState {
 }
 
 async fn insert_node(pool: &PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.5'::inet, 'worker', 'k8s', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.5"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Kubernetes,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
+    Ok(())
+}
+
+/// The sandbox's row; an error when it is gone.
+async fn sandbox_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<SandboxDebugRecord> {
+    Ok(record(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row is gone")?)
+}
+
+/// The sandbox's stored lifecycle; an error when it is gone.
+async fn stored_lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<SandboxLifecycle> {
+    Ok(sandbox_row(pool, sandbox_id).await?.lifecycle.parse()?)
+}
+
+/// How many `sandboxes` rows have the sandbox's id: 0 or 1.
+async fn sandbox_rows(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
+    Ok(i64::from(record(pool, sandbox_id).await?.is_some()))
+}
+
+/// The sandbox's active executions.
+async fn active_executions(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Vec<ExecutionRow>> {
+    Ok(executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .filter(|execution| execution.active)
+        .collect())
+}
+
+/// The sandbox's only port exposure; an error unless it has exactly one.
+async fn only_port_exposure(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<port_exposures::PortExposureRecord> {
+    let [exposure]: [port_exposures::PortExposureRecord; 1] =
+        port_exposures::list(pool, sandbox_id)
+            .await?
+            .try_into()
+            .map_err(|rows: Vec<port_exposures::PortExposureRecord>| {
+                format!("expected one port exposure, found {}", rows.len())
+            })?;
+    Ok(exposure)
+}
+
+/// An open exposure of TCP 8080 whose last application on `node_id` failed
+/// because the pod's network namespace is gone.
+async fn insert_failed_port_exposure(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    port_exposures::upsert_open(pool, sandbox_id, "tcp", 8080, "private", "api").await?;
+    port_exposures::mark_applied(
+        pool,
+        sandbox_id,
+        8080,
+        node_id,
+        port_exposures::BridgeObservation {
+            bridge_status: "failed",
+            service_generation: None,
+        },
+    )
+    .await?
+    .ok_or("the open exposure was not marked applied")?;
+    if !port_exposures::mark_failed(
+        pool,
+        sandbox_id,
+        8080,
+        node_id,
+        "expose port: pod network namespace is gone",
+        None,
+        0,
+    )
+    .await?
+    {
+        return Err("the exposure was not marked failed".into());
+    }
     Ok(())
 }
 
@@ -534,16 +624,17 @@ async fn insert_ready_full_snapshot(
         .bind(artifact_id)
         .execute(pool)
         .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-            (snapshot_id, org_id, storage_connection_string)
-         VALUES ($1, $2::uuid, $3)"
-    ))
-    .bind(snapshot_id)
-    .bind(SEED_ORG_ID)
-    .bind(format!("s3://space-test/snapshots/{snapshot_id}"))
-    .execute(pool)
-    .await?;
+    if !attach_fork_copy_location(
+        pool,
+        Uuid::now_v7(),
+        snapshot_id,
+        &format!("s3://space-test/snapshots/{snapshot_id}"),
+        OrgId::from_uuid(SEED_ORG_ID),
+    )
+    .await?
+    {
+        return Err("the storage location was not attached".into());
+    }
     Ok(())
 }
 
@@ -580,12 +671,9 @@ async fn split_operation_expired_stopped_row_has_no_orphan_owner_proof() -> Test
     let sandbox_id = SandboxId::new();
     insert_node(&db.pool, node_id).await?;
     insert_started_sandbox_with_active_execution(&db.pool, sandbox_id, node_id).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'stopped' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    if !stamp_action_lifecycle(&db.pool, sandbox_id, ActionStamp::Stop).await? {
+        return Err("the stamp refused the started row".into());
+    }
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions SET route_activation_id = $2,
             activation_attempt_id = $3, activation_attempt_expires_at = NOW() - INTERVAL '1 hour',
@@ -648,12 +736,9 @@ async fn classification_reports_lifecycle_observed_inside_guarded_transaction() 
         .expect("candidate scan should find sandbox");
     assert_eq!(candidate.lifecycle, SandboxLifecycle::Started);
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'paused' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    if !stamp_action_lifecycle(&db.pool, sandbox_id, ActionStamp::Pause).await? {
+        return Err("the stamp refused the started row".into());
+    }
 
     let outcome = sink
         .classify_orphan(
@@ -883,11 +968,7 @@ async fn classify_missing_pod_defers_while_its_node_reports_the_sandbox() -> Tes
         let outcome = sink
             .classify_orphan(sandbox_id, missing_pod_guard(sandbox_id))
             .await?;
-        let lifecycle: SandboxLifecycle =
-            sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let lifecycle = stored_lifecycle(&db.pool, sandbox_id).await?;
         if defers {
             assert_eq!(
                 outcome,
@@ -965,11 +1046,7 @@ async fn a_publish_landing_between_listing_and_plan_holds_the_revert() -> TestRe
             SubstrateActionSink::new_without_substrate(db.pool.clone()),
         );
         let report = reconciler.tick(Instant::now()).await;
-        let lifecycle: SandboxLifecycle =
-            sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let lifecycle = stored_lifecycle(&db.pool, sandbox_id).await?;
         if publish {
             assert_eq!(report.deferred, 1, "{report:?}");
             assert_eq!(lifecycle, SandboxLifecycle::Paused);
@@ -1051,18 +1128,7 @@ async fn classify_missing_pod_with_current_artifact_recovers_to_suspended() -> T
         "NOW() - INTERVAL '5 minutes'",
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_port_exposures (
-             sandbox_id, protocol, guest_port, visibility, source,
-             desired_state, apply_state, last_applied_node_id, last_error
-         )
-         VALUES ($1, 'tcp', 8080, 'private', 'api', 'open', 'failed', $2,
-                 'expose port: pod network namespace is gone')"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    insert_failed_port_exposure(&db.pool, sandbox_id, node_id).await?;
     let desired_state_ref = ReconcileElementRef::sandbox_desired_state(sandbox_id);
     sqlx::query(sql!(
         "INSERT INTO node_reconcile_queue (node_id, facet, element, attempts, last_error)
@@ -1092,38 +1158,21 @@ async fn classify_missing_pod_with_current_artifact_recovers_to_suspended() -> T
             from_lifecycle: SandboxLifecycle::Started,
         }
     );
-    let lifecycle: SandboxLifecycle =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = stored_lifecycle(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, SandboxLifecycle::Suspended);
-    let active_execution_count: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*)::BIGINT
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let active_execution_count =
+        i64::try_from(active_executions(&db.pool, sandbox_id).await?.len())?;
     assert_eq!(active_execution_count, 0);
-    let quarantine_count: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*)::BIGINT FROM sandbox_quarantine_state WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let quarantine_count = i64::from(active_quarantine(&db.pool, sandbox_id).await?.is_some());
     assert_eq!(quarantine_count, 0);
     // User port intent survives the recovery with its application
     // observation reset, so the exposure re-applies after restore.
-    let (desired_state, apply_state, last_applied_node_id): (String, String, Option<NodeId>) =
-        sqlx::query_as(sql!(
-            "SELECT desired_state, apply_state, last_applied_node_id
-               FROM sandbox_port_exposures WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let exposure = only_port_exposure(&db.pool, sandbox_id).await?;
+    let (desired_state, apply_state, last_applied_node_id) = (
+        exposure.desired_state,
+        exposure.apply_state,
+        exposure.last_applied_node_id,
+    );
     assert_eq!(desired_state, "open");
     assert_eq!(apply_state, "pending");
     assert_eq!(last_applied_node_id, None);
@@ -1544,11 +1593,7 @@ async fn unconfirmed_cleanup_keeps_abandoned_create_for_retry() -> TestResult {
         }
     ));
     assert_eq!(cleaner.calls(), vec![pod_name]);
-    let sandbox_count: i64 =
-        sqlx::query_scalar(sql!("SELECT COUNT(*)::BIGINT FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let sandbox_count = sandbox_rows(&db.pool, sandbox_id).await?;
     assert_eq!(
         sandbox_count, 1,
         "an unconfirmed pod cleanup must leave the row eligible for retry"
@@ -1601,11 +1646,7 @@ async fn lifecycle_change_during_cleanup_prevents_database_delete() -> TestResul
         .await?;
 
     assert_eq!(outcome, ClassifyOutcome::SkippedTerminal);
-    let lifecycle: SandboxLifecycle =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = stored_lifecycle(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, SandboxLifecycle::Started);
     Ok(())
 }
@@ -1651,11 +1692,7 @@ async fn creating_snapshot_defers_disposition() -> TestResult {
             reason: OrphanDeferReason::InFlightSnapshot,
         }
     );
-    let lifecycle: SandboxLifecycle =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = stored_lifecycle(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, SandboxLifecycle::Started);
     Ok(())
 }
@@ -1714,20 +1751,10 @@ async fn post_commit_pod_cleanup_failure_keeps_recovered_classification() -> Tes
         }
     );
     assert_eq!(cleaner.calls(), vec![pod_name]);
-    let lifecycle: SandboxLifecycle =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = stored_lifecycle(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, SandboxLifecycle::Suspended);
-    let active_execution_count: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*)::BIGINT
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let active_execution_count =
+        i64::try_from(active_executions(&db.pool, sandbox_id).await?.len())?;
     assert_eq!(active_execution_count, 0);
     Ok(())
 }
@@ -1791,12 +1818,8 @@ async fn same_name_new_uid_recreation_skips_classification_without_cleanup() -> 
 
     assert_eq!(outcome, ClassifyOutcome::SkippedTerminal);
     assert!(cleaner.calls().is_empty());
-    let (lifecycle, active_node_id): (String, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let row = sandbox_row(&db.pool, sandbox_id).await?;
+    let (lifecycle, active_node_id) = (row.lifecycle, row.active_node_id);
     assert_eq!(lifecycle, "started");
     assert_eq!(active_node_id, Some(node_id));
     let active_execution_uid: Option<String> = sqlx::query_scalar(sql!(
@@ -1808,12 +1831,7 @@ async fn same_name_new_uid_recreation_skips_classification_without_cleanup() -> 
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(active_execution_uid, Some(replacement_uid));
-    let quarantine_count: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*)::BIGINT FROM sandbox_quarantine_state WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let quarantine_count = i64::from(active_quarantine(&db.pool, sandbox_id).await?.is_some());
     assert_eq!(quarantine_count, 0);
     Ok(())
 }
@@ -1878,12 +1896,8 @@ async fn fresh_materialization_lease_skips_classification_without_cleanup() -> T
 
     assert_eq!(outcome, ClassifyOutcome::SkippedTerminal);
     assert!(cleaner.calls().is_empty());
-    let (lifecycle, active_node_id): (String, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let row = sandbox_row(&db.pool, sandbox_id).await?;
+    let (lifecycle, active_node_id) = (row.lifecycle, row.active_node_id);
     assert_eq!(lifecycle, "started");
     assert_eq!(active_node_id, Some(node_id));
     let (active_execution_state, active_execution_uid): (String, Option<String>) =
@@ -1951,22 +1965,12 @@ async fn lifecycle_race_to_suspending_skips_classification_without_cleanup() -> 
 
     assert_eq!(outcome, ClassifyOutcome::SkippedTerminal);
     assert!(cleaner.calls().is_empty());
-    let (lifecycle, active_node_id): (String, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let row = sandbox_row(&db.pool, sandbox_id).await?;
+    let (lifecycle, active_node_id) = (row.lifecycle, row.active_node_id);
     assert_eq!(lifecycle, "suspending");
     assert_eq!(active_node_id, Some(node_id));
-    let active_execution_count: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*)::BIGINT
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let active_execution_count =
+        i64::try_from(active_executions(&db.pool, sandbox_id).await?.len())?;
     assert_eq!(active_execution_count, 1);
     Ok(())
 }
@@ -2004,18 +2008,7 @@ async fn classify_missing_pod_with_stale_artifact_quarantines_and_preserves_row(
     // Reproduce the poison-loop shape: an open exposure whose apply
     // observation failed on the (now pod-less) node, plus the node's
     // pending sandbox-desired-state queue ref that keeps retrying it.
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_port_exposures (
-             sandbox_id, protocol, guest_port, visibility, source,
-             desired_state, apply_state, last_applied_node_id, last_error
-         )
-         VALUES ($1, 'tcp', 8080, 'private', 'api', 'open', 'failed', $2,
-                 'expose port: pod network namespace is gone')"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    insert_failed_port_exposure(&db.pool, sandbox_id, node_id).await?;
     let desired_state_ref = ReconcileElementRef::sandbox_desired_state(sandbox_id);
     sqlx::query(sql!(
         "INSERT INTO node_reconcile_queue (node_id, facet, element, attempts, last_error)
@@ -2045,45 +2038,27 @@ async fn classify_missing_pod_with_stale_artifact_quarantines_and_preserves_row(
             from_lifecycle: SandboxLifecycle::Started,
         }
     );
-    let lifecycle: SandboxLifecycle =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = stored_lifecycle(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, SandboxLifecycle::Quarantined);
-    let sandbox_count: i64 =
-        sqlx::query_scalar(sql!("SELECT COUNT(*)::BIGINT FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let sandbox_count = sandbox_rows(&db.pool, sandbox_id).await?;
     assert_eq!(sandbox_count, 1);
     // The old node assignment is retired so the desired-state query stops
     // returning this sandbox (and its exposures) for the old node.
-    let (placement, active_node_id, target_node_id): (String, Option<NodeId>, Option<NodeId>) =
-        sqlx::query_as(sql!(
-            "SELECT placement, active_node_id, target_node_id
-               FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let row = sandbox_row(&db.pool, sandbox_id).await?;
+    let (placement, active_node_id, target_node_id) =
+        (row.placement, row.active_node_id, row.target_node_id);
     assert_eq!(placement, "unplaced");
     assert_eq!(active_node_id, None);
     assert_eq!(target_node_id, None);
     // Durable user intent survives; only the application observation is
     // reset so a later operator recovery re-applies the exposure.
-    let (desired_state, apply_state, last_applied_node_id, last_error): (
-        String,
-        String,
-        Option<NodeId>,
-        Option<String>,
-    ) = sqlx::query_as(sql!(
-        "SELECT desired_state, apply_state, last_applied_node_id, last_error
-           FROM sandbox_port_exposures WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let exposure = only_port_exposure(&db.pool, sandbox_id).await?;
+    let (desired_state, apply_state, last_applied_node_id, last_error) = (
+        exposure.desired_state,
+        exposure.apply_state,
+        exposure.last_applied_node_id,
+        exposure.last_error,
+    );
     assert_eq!(desired_state, "open");
     assert_eq!(apply_state, "pending");
     assert_eq!(last_applied_node_id, None);
@@ -2098,14 +2073,14 @@ async fn classify_missing_pod_with_stale_artifact_quarantines_and_preserves_row(
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(queue_refs, 0);
-    let quarantine: (String, String, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT source, reason_code, last_observed_node_id
-           FROM sandbox_quarantine_state
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let quarantine = active_quarantine(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox is not quarantined")?;
+    let quarantine = (
+        quarantine.source,
+        quarantine.reason_code,
+        quarantine.last_observed_node_id,
+    );
     assert_eq!(
         quarantine.0,
         SandboxQuarantineSource::ClusterController.as_str()
@@ -2115,12 +2090,11 @@ async fn classify_missing_pod_with_stale_artifact_quarantines_and_preserves_row(
         SandboxQuarantineReasonCode::OrphanedExecutionMissingArtifact.as_str()
     );
     assert_eq!(quarantine.2, Some(node_id));
-    let history_count: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*)::BIGINT FROM sandbox_quarantine_history WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let history_count = i64::try_from(
+        quarantine_history(&db.pool, sandbox_id, u32::MAX)
+            .await?
+            .len(),
+    )?;
     assert_eq!(history_count, 1);
     Ok(())
 }
@@ -2150,11 +2124,7 @@ async fn classify_legacy_deleting_finalizes_delete() -> TestResult {
             reason: OrphanDeleteReason::ExplicitDeleting,
         }
     );
-    let sandbox_count: i64 =
-        sqlx::query_scalar(sql!("SELECT COUNT(*)::BIGINT FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let sandbox_count = sandbox_rows(&db.pool, sandbox_id).await?;
     assert_eq!(sandbox_count, 0);
     Ok(())
 }

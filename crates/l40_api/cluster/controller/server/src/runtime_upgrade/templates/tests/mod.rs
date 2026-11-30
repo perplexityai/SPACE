@@ -2,6 +2,9 @@
 //! initial environment (E0) and its certified upgrade target (E1), and an
 //! in-memory object store.
 
+use pplx_space_cluster_pool::{
+    ManualPoolConfigSpec, PoolConfigOwner, ReleasePoolConfigWithCounts, WarmPoolStore,
+};
 use pplx_space_db_test_fixtures::{TestDb, try_pg_test_db_with_max_connections};
 use pplx_space_execution_catalog::catalog::initial_environment_reference;
 use pplx_space_postgres_pool::Db;
@@ -241,16 +244,24 @@ impl Fixture {
         .execute(self.pool())
         .await?;
         let location = self.publish(name, &hash, base)?;
-        sqlx::query(
-            "INSERT INTO template_release_storage_locations
-                 (template_release_id, storage_connection_string)
-             VALUES ($1, $2)",
-        )
-        .bind(id)
-        .bind(location)
-        .execute(self.pool())
-        .await?;
+        self.storage_location(id, &location).await?;
         Ok((id, hash))
+    }
+
+    /// Record `location` as a storage location of `release`, owned as the
+    /// release is.
+    async fn storage_location(&self, release: Uuid, location: &str) -> TestResult<Uuid> {
+        Ok(
+            pplx_space_template_release_store::registration::insert_storage_location(
+                self.pool(),
+                release,
+                None,
+                location,
+            )
+            .await?
+            .ok_or("the release exists")?
+            .id,
+        )
     }
 
     /// Put the `metadata.json` and `manifest.json` of `name` at `hash`, made
@@ -286,17 +297,45 @@ impl Fixture {
     }
 
     async fn manual_pool(&self, release: Uuid) -> TestResult {
-        sqlx::query(
-            "INSERT INTO kubernetes_pool_configs (
-                 template_release_id, vcpu, memory_mib, target_ready_slots, refill_per_tick,
-                 max_warming_slots, namespace, enabled, managed_by
-             )
-             VALUES ($1, 2, 1024, 2, 1, 1, 'space', TRUE, 'manual')",
+        self.manual_pool_of_shape(release, 2, 1024, 2).await
+    }
+
+    /// An enabled operator-managed pool of `release` in `space`, filling
+    /// `target` slots of `vcpu` and `memory_mib`.
+    async fn manual_pool_of_shape(
+        &self,
+        release: Uuid,
+        vcpu: i32,
+        memory_mib: i32,
+        target: i32,
+    ) -> TestResult {
+        let mut tx = self.pool().begin().await?;
+        WarmPoolStore::upsert_manual_config(
+            &mut *tx,
+            release,
+            &ManualPoolConfigSpec {
+                vcpu,
+                memory_mib,
+                disk_mib: None,
+                reset_disk_to_template_default: false,
+                target_ready_slots: target,
+                refill_per_tick: 1,
+                max_warming_slots: 1,
+                namespace: "space",
+                enabled: true,
+                encryptable: false,
+            },
         )
-        .bind(release)
-        .execute(self.pool())
         .await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// The pool configs of `release`.
+    async fn pools(&self, release: Uuid) -> TestResult<Vec<ReleasePoolConfigWithCounts>> {
+        Ok(WarmPoolStore::new(Db::from(self.pool().clone()))
+            .release_configs_with_counts(&[release])
+            .await?)
     }
 
     async fn campaign(&self, phase: CampaignPhase, per_cluster: i64) -> TestResult<CampaignId> {
@@ -335,12 +374,10 @@ impl Fixture {
     }
 
     async fn phase(&self, campaign: CampaignId) -> TestResult<String> {
-        Ok(
-            sqlx::query_scalar("SELECT phase FROM runtime_upgrade_campaigns WHERE id = $1")
-                .bind(campaign)
-                .fetch_one(self.pool())
-                .await?,
-        )
+        let record = store::get_record(self.pool(), campaign)
+            .await?
+            .ok_or("the campaign is readable")?;
+        Ok(record.campaign.phase.as_str().to_owned())
     }
 
     async fn counts(&self, campaign: CampaignId) -> TestResult<ItemCounts> {
@@ -525,13 +562,12 @@ async fn a_campaign_twins_every_release_canary_first() -> TestResult {
             releases::storage_locations(fixture.pool(), twin).await?,
             releases::storage_locations(fixture.pool(), *original).await?
         );
-        let pools: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM kubernetes_pool_configs
-             WHERE template_release_id = $1 AND enabled AND managed_by = 'manual'",
-        )
-        .bind(twin)
-        .fetch_one(fixture.pool())
-        .await?;
+        let pools = fixture
+            .pools(twin)
+            .await?
+            .iter()
+            .filter(|pool| pool.enabled && pool.managed_by == PoolConfigOwner::Manual)
+            .count();
         assert_eq!(pools, 1, "the twin has its original's manual pool");
     }
     assert!(
@@ -562,24 +598,10 @@ async fn a_twin_takes_the_pools_of_both_hash_spellings() -> TestResult {
     let (canonical, _) = fixture
         .release_at("seed", format!("sha256:{hex}"), None)
         .await?;
-    let pool = |release: Uuid, vcpu: i32, memory_mib: i32, target: i32| {
-        sqlx::query(
-            "INSERT INTO kubernetes_pool_configs (
-                 template_release_id, vcpu, memory_mib, target_ready_slots, refill_per_tick,
-                 max_warming_slots, namespace, enabled, managed_by
-             )
-             VALUES ($1, $2, $3, $4, 1, 1, 'space', TRUE, 'manual')",
-        )
-        .bind(release)
-        .bind(vcpu)
-        .bind(memory_mib)
-        .bind(target)
-        .execute(fixture.pool())
-    };
-    pool(bare, 2, 1024, 2).await?;
-    pool(bare, 1, 512, 4).await?;
-    pool(canonical, 2, 1024, 5).await?;
-    pool(canonical, 4, 2048, 3).await?;
+    fixture.manual_pool_of_shape(bare, 2, 1024, 2).await?;
+    fixture.manual_pool_of_shape(bare, 1, 512, 4).await?;
+    fixture.manual_pool_of_shape(canonical, 2, 1024, 5).await?;
+    fixture.manual_pool_of_shape(canonical, 4, 2048, 3).await?;
     let campaign = fixture.campaign(CampaignPhase::Rolling, 1).await?;
     fixture.set_default(fixture.e1).await?;
     let reconciler = fixture.reconciler();
@@ -597,14 +619,14 @@ async fn a_twin_takes_the_pools_of_both_hash_spellings() -> TestResult {
     .fetch_all(fixture.pool())
     .await?;
     assert_eq!(twins.len(), 1, "one twin serves both spellings");
-    let pools: Vec<(i32, i32, i32)> = sqlx::query_as(
-        "SELECT vcpu, memory_mib, target_ready_slots FROM kubernetes_pool_configs
-         WHERE template_release_id = $1 AND managed_by = 'manual'
-         ORDER BY vcpu",
-    )
-    .bind(twins[0])
-    .fetch_all(fixture.pool())
-    .await?;
+    let mut pools: Vec<(i32, i32, i32)> = fixture
+        .pools(twins[0])
+        .await?
+        .into_iter()
+        .filter(|pool| pool.managed_by == PoolConfigOwner::Manual)
+        .map(|pool| (pool.vcpu, pool.memory_mib, pool.target_ready_slots))
+        .collect();
+    pools.sort();
     assert_eq!(
         pools,
         vec![(1, 512, 4), (2, 1024, 5), (4, 2048, 3)],

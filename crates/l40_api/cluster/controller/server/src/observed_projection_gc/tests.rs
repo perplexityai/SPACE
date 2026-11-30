@@ -1,5 +1,8 @@
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_teardown::observed_states::get_with_node;
 
 use super::*;
 use std::sync::{Arc, Mutex};
@@ -96,12 +99,17 @@ fn full_range() -> (Uuid, Uuid) {
 }
 
 async fn insert_node(pool: &PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by)
-         VALUES ($1, '127.0.0.1', 'worker', 'space')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: None,
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     Ok(())
 }
@@ -293,17 +301,7 @@ async fn facet_condition_exists(
 }
 
 async fn observed_exists(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    let exists = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1
-             FROM sandbox_observed_states
-             WHERE sandbox_id = $1
-         )"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(exists)
+    Ok(get_with_node(pool, sandbox_id).await?.is_some())
 }
 
 /// Selection is unordered (the LIMIT short-circuits the candidate scan),

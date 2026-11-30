@@ -36,9 +36,10 @@ instead of skipping it, and anything else the script cannot decide runs it.
 
 Patterns are shell globs matched against the whole repository path, where
 `*` also matches `/`. A line starting with `!` re-includes paths an earlier
-line matched; the last matching line wins. In `ci/kind-pull-paths.txt`, `*`
-stays within a directory instead, so write directory entries as `dir/**`,
-which means the same in both lists.
+line matched; the last matching line wins. In the Kind path lists
+(`ci/kind-*-paths.txt`), `*` stays within a directory instead, so write
+directory entries as `dir/**`, which means the same in both kinds of list.
+Their `!` lines exclude paths from every other line, wherever they stand.
 
 ## Adding an entry
 

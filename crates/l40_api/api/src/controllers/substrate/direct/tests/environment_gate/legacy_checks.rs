@@ -116,16 +116,8 @@ async fn on_replaces_the_component_check_for_bound_work() -> TestResult {
     inventory_templates(&fixture.pool, &BTreeSet::from([node, degraded]), "9.0.0").await?;
     for holder in [node, degraded] {
         for (template, _) in TEMPLATES {
-            sqlx::query(sql!(
-                "INSERT INTO node_template_components
-                     (node_id, template_name, content_hash, kind, role_key, version)
-                 VALUES ($1, $2, $3, 'kernel', '', '6.18.44')"
-            ))
-            .bind(holder)
-            .bind(template)
-            .bind(HASH)
-            .execute(&fixture.pool)
-            .await?;
+            publish_template_components(&fixture.pool, holder, template, &[("kernel", "6.18.44")])
+                .await?;
         }
     }
 
@@ -158,12 +150,7 @@ async fn on_replaces_the_component_check_for_bound_work() -> TestResult {
     assert_eq!(pooled(&on, UNBOUND).await?, BTreeSet::new());
 
     // Without the ready node, only the last-known fallback can place it.
-    sqlx::query(sql!(
-        "DELETE FROM node_template_inventory WHERE node_id = $1"
-    ))
-    .bind(node)
-    .execute(&fixture.pool)
-    .await?;
+    forget_templates(&fixture.pool, node).await?;
     assert_eq!(
         cached_create(&on, BOUND_E1, CreateBootMode::Cold).await?,
         BTreeSet::from([degraded]),
@@ -195,21 +182,18 @@ impl Missing {
     }
 
     async fn apply(self, pool: &PgPool, node: NodeId) -> TestResult {
-        // Only another runtime is installed; deleting Firecracker's row
-        // cascades to its guest and state-format rows.
-        sqlx::query(sql!(
-            "INSERT INTO node_runtime_installations (node_id, runtime, runtime_version)
-             VALUES ($1, 'other', '1.0.0')"
-        ))
-        .bind(node)
-        .execute(pool)
-        .await?;
-        sqlx::query(sql!(
-            "DELETE FROM node_runtime_installations WHERE node_id = $1 AND runtime = 'fc'"
-        ))
-        .bind(node)
-        .execute(pool)
-        .await?;
+        // Only another runtime is installed; pruning Firecracker's row, the
+        // node's only other one, cascades to its guest and state-format rows.
+        let installed = [RuntimeInstallation {
+            runtime: "other".to_owned(),
+            runtime_version: "1.0.0".to_owned(),
+            guests: Vec::new(),
+            state_formats: Vec::new(),
+        }];
+        let mut tx = pool.begin().await?;
+        execution_inventory::insert_runtime_installations(&mut *tx, node, &installed).await?;
+        execution_inventory::prune_runtime_installations(&mut *tx, node, &installed).await?;
+        tx.commit().await?;
         if let Self::Guest = self {
             sqlx::query(sql!(
                 "UPDATE node_template_inventory SET runtime = 'other' WHERE node_id = $1"
@@ -345,12 +329,7 @@ async fn on_replaces_the_runtime_and_guest_projections_for_bound_work() -> TestR
             "{missing:?} unbound pull"
         );
 
-        sqlx::query(sql!(
-            "DELETE FROM node_template_inventory WHERE node_id = $1"
-        ))
-        .bind(node)
-        .execute(&fixture.pool)
-        .await?;
+        forget_templates(&fixture.pool, node).await?;
         assert_eq!(
             cached_for(&on, BOUND_E1, runtime).await?,
             BTreeSet::from([degraded]),
@@ -392,19 +371,13 @@ async fn on_keeps_the_check_for_a_missing_component_other_than_the_kernel() -> T
     degrade(&fixture.pool, degraded).await?;
     inventory_templates(&fixture.pool, &BTreeSet::from([node, degraded]), "9.0.0").await?;
     for holder in [node, degraded] {
-        for kind in ["kernel", "rootfs"] {
-            sqlx::query(sql!(
-                "INSERT INTO node_template_components
-                     (node_id, template_name, content_hash, kind, role_key, version)
-                 VALUES ($1, $2, $3, $4, '', '1.0.0')"
-            ))
-            .bind(holder)
-            .bind(BOUND_E1)
-            .bind(HASH)
-            .bind(kind)
-            .execute(&fixture.pool)
-            .await?;
-        }
+        publish_template_components(
+            &fixture.pool,
+            holder,
+            BOUND_E1,
+            &[("kernel", "1.0.0"), ("rootfs", "1.0.0")],
+        )
+        .await?;
     }
 
     for gate in EnvironmentPlacementGate::ALL {

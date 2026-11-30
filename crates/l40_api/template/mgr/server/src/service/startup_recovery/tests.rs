@@ -327,24 +327,20 @@ async fn prune_drops_deleting_row_when_artifacts_missing() {
         },
     )
     .unwrap();
-    conn.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting'
-         WHERE name = ?1 AND content_hash = ?2",
-            rusqlite::params!["seed", hash],
-        )
-        .unwrap();
+    crate::db::mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+    );
     // Artifacts intentionally missing.
 
     let db = crate::db::SharedConnection::new(conn);
     prune_catalog_rows_missing_on_disk(&db, &store).await;
 
-    let count: i64 = db
-        .lock()
+    let count = crate::db::list_builds_for_hash(&db.lock().unwrap(), "seed", hash)
         .unwrap()
-        .raw()
-        .query_row("SELECT COUNT(*) FROM template_builds", [], |r| r.get(0))
-        .unwrap();
+        .len();
     assert_eq!(
         count, 0,
         "stuck 'deleting' row with missing artifacts must be dropped"
@@ -385,27 +381,25 @@ async fn prune_restores_deleting_row_when_artifacts_intact() {
     std::fs::create_dir_all(&digest_dir).unwrap();
     std::fs::write(digest_dir.join(TEMPLATE_ROOTFS_FILE), b"x").unwrap();
 
-    conn.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting'
-         WHERE name = ?1 AND content_hash = ?2",
-            rusqlite::params!["seed", hash],
-        )
-        .unwrap();
+    crate::db::mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+    );
 
     let db = crate::db::SharedConnection::new(conn);
     prune_catalog_rows_missing_on_disk(&db, &store).await;
 
-    let state: String = db
-        .lock()
-        .unwrap()
-        .raw()
-        .query_row(
-            "SELECT state FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            rusqlite::params!["seed", hash],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let state = crate::db::get_build(
+        &db.lock().unwrap(),
+        "seed",
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+    )
+    .unwrap()
+    .unwrap()
+    .state;
     assert_eq!(
         state, "ready",
         "stuck 'deleting' row with intact artifacts must be restored to 'ready'"
@@ -2856,11 +2850,13 @@ fn a_snapshot_of_a_build_without_a_row_is_not_recorded() {
         upsert_snapshot_if_present(&conn, key, "snap-hash", &config_dir),
         Ok(false)
     );
-    let recorded: i64 = conn
-        .raw()
-        .query_row("SELECT COUNT(*) FROM template_snapshots", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
+    let recorded = crate::db::list_snapshots(
+        &conn,
+        "seed",
+        &hash,
+        crate::db::TemplateCachePartition::Legacy,
+    )
+    .unwrap()
+    .len();
     assert_eq!(recorded, 0);
 }

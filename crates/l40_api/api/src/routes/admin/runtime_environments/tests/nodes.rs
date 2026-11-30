@@ -16,9 +16,19 @@ async fn node_status_compares_each_published_policy_a_page_at_a_time() -> TestRe
     let node = |n: u128| NodeId::from_uuid(Uuid::from_u128(n));
     let (conforming, lagging, silent, unreadable, stale, deleted) =
         (node(1), node(2), node(3), node(4), node(5), node(6));
-    for id in [conforming, lagging, silent, unreadable, stale, deleted] {
+    for id in [conforming, lagging, silent, unreadable, stale] {
         insert_ready_worker_node(&h.db.pool, id).await?;
     }
+    // Soft deletion is a direct-substrate concept.
+    seed_node(
+        &h.db.pool,
+        deleted,
+        "127.0.0.1",
+        NodeRole::Worker,
+        SubstrateKind::Space,
+        "ready",
+    )
+    .await?;
     publish_policy(
         &h.db.pool,
         conforming,
@@ -48,11 +58,6 @@ async fn node_status_compares_each_published_policy_a_page_at_a_time() -> TestRe
         Some(published(&observation(&[e1], Some(e1), false))),
     )
     .await?;
-    // Soft deletion is a direct-substrate concept.
-    sqlx::query(sql!("UPDATE nodes SET managed_by = 'space' WHERE id = $1"))
-        .bind(deleted)
-        .execute(&h.db.pool)
-        .await?;
     sqlx::query(sql!(
         "INSERT INTO node_direct (node_id, name, node_api_endpoint, deleted_at)
          VALUES ($1, 'gone', 'http://127.0.0.1:1', NOW())"
@@ -111,14 +116,17 @@ async fn node_status_pages_hold_at_most_one_hundred_nodes() -> TestResult {
         return Ok(());
     };
     let total = NODE_PAGE_SIZE + 1;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         SELECT space_uuid_v7(), '127.0.0.1', 'worker', 'k8s', 'ready'
-         FROM generate_series(1, $1)"
-    ))
-    .bind(i32::try_from(total)?)
-    .execute(&h.db.pool)
-    .await?;
+    for _ in 0..total {
+        seed_node(
+            &h.db.pool,
+            NodeId::new(),
+            "127.0.0.1",
+            NodeRole::Worker,
+            SubstrateKind::Kubernetes,
+            "ready",
+        )
+        .await?;
+    }
 
     let (status, first) = h.get("/admin/api/v1/runtime-environments/nodes").await;
     assert_eq!(status, StatusCode::OK, "{first}");
@@ -139,12 +147,16 @@ async fn node_status_pages_hold_at_most_one_hundred_nodes() -> TestResult {
     assert!(second_nodes[0]["node_id"].as_str().unwrap() > cursor);
 
     // Exactly one full page is the last page.
-    sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
-        .bind(Uuid::parse_str(
-            second_nodes[0]["node_id"].as_str().unwrap(),
-        )?)
-        .execute(&h.db.pool)
-        .await?;
+    let extra = NodeId::from_uuid(Uuid::parse_str(
+        second_nodes[0]["node_id"].as_str().unwrap(),
+    )?);
+    if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
+        &h.db.pool, extra, None,
+    )
+    .await?
+    {
+        return Err("the extra node was not deleted".into());
+    }
     let (status, only) = h.get("/admin/api/v1/runtime-environments/nodes").await;
     assert_eq!(status, StatusCode::OK, "{only}");
     assert_eq!(only["nodes"].as_array().unwrap().len(), NODE_PAGE_SIZE);

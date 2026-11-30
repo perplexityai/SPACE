@@ -37,5 +37,6 @@ sqlx = { workspace = true, features = ["derive", "migrate", "postgres", "runtime
 # internal
 pplx-space-db-test-fixtures = { workspace = true }
 pplx-space-metrics-emit = { workspace = true, features = ["test-capture"] }
+pplx-space-node-registration-store = { workspace = true }
 pplx-space-sql-locator = { workspace = true }
 pplx-space-test-env = { workspace = true }

@@ -17,15 +17,29 @@ async fn runtime_candidates_require_fresh_positive_evidence() -> TestResult {
         "54.0.1",
     )
     .await?;
-    insert_template_inventory(&fixture.pool, node, "seed", "hash-seed", "54.0.1").await?;
-    sqlx::query(sql!(
-        "UPDATE node_template_inventory
-        SET runtime = 'ch', state_format_name = 'cloud-hypervisor-snapshot', pool_current = 1
-        WHERE node_id = $1"
-    ))
-    .bind(node)
-    .execute(&fixture.pool)
+    insert_template_if_absent(&fixture.pool, "seed").await?;
+    // The seed build, published as a Cloud Hypervisor build with a warm pool member.
+    let accepted = pplx_space_node_template_inventory_store::upsert_published_templates(
+        &fixture.pool,
+        node,
+        &serde_json::json!([{
+            "template_name": "seed",
+            "content_hash": "hash-seed",
+            "runtime": "ch",
+            "arch": "aarch64",
+            "has_base_snapshot": true,
+            "vcpu": 1,
+            "memory_mib": 512,
+            "guest_os": "linux",
+            "state_format_name": "cloud-hypervisor-snapshot",
+            "state_format_version": "54.0.1",
+            "pool_current": 1,
+        }]),
+    )
     .await?;
+    if accepted.is_empty() {
+        return Err("the seed build was not accepted".into());
+    }
 
     // A fresh heartbeat and an installed VMM are insufficient. Unavailable,
     // legacy, missing and stale reports all exclude the candidate, including
@@ -82,12 +96,25 @@ async fn runtime_candidates_require_fresh_positive_evidence() -> TestResult {
             "pool: {status:?}, {age_seconds:?}"
         );
     }
-    sqlx::query(sql!(
-        "UPDATE node_runtime_state_formats SET can_load = FALSE WHERE node_id = $1"
-    ))
-    .bind(node)
-    .execute(&fixture.pool)
+    // The node's one state format, reported again as create-only.
+    let mut tx = fixture.pool.begin().await?;
+    execution_inventory::upsert_runtime_state_formats(
+        &mut *tx,
+        node,
+        &[RuntimeInstallation {
+            runtime: "ch".to_owned(),
+            runtime_version: "54.0".to_owned(),
+            guests: Vec::new(),
+            state_formats: vec![RuntimeStateFormat {
+                state_format_name: "cloud-hypervisor-snapshot".to_owned(),
+                state_format_version: "54.0.1".to_owned(),
+                can_create: true,
+                can_load: false,
+            }],
+        }],
+    )
     .await?;
+    tx.commit().await?;
     assert!(matches!(
         fixture
             .substrate
@@ -105,10 +132,10 @@ async fn runtime_candidates_require_fresh_positive_evidence() -> TestResult {
         .substrate
         .cached_worker_create_candidates("seed", Some("hash-seed"), "ch", CreateBootMode::Cold)
         .await?;
-    sqlx::query(sql!("DELETE FROM node_runtime_guests WHERE node_id = $1"))
-        .bind(node)
-        .execute(&fixture.pool)
-        .await?;
+    // A report naming no guests prunes every one the node has.
+    let mut tx = fixture.pool.begin().await?;
+    execution_inventory::prune_runtime_guests(&mut *tx, node, &[]).await?;
+    tx.commit().await?;
     assert!(matches!(
         fixture
             .substrate

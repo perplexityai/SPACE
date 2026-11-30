@@ -69,13 +69,7 @@ fn local_policy_generations_advance_across_changes_and_template_recreation() {
             .unwrap(),
         1
     );
-    assert_eq!(
-        conn.raw()
-            .query_row("SELECT COUNT(*) FROM template_settings", [], |row| row
-                .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
+    assert_eq!(list_template_settings(&conn).unwrap().len(), 1);
 }
 
 #[test]
@@ -301,15 +295,16 @@ fn upsert_build_projects_execution_metadata_and_unspecified_role() {
         };
         manifest.set_execution_metadata(execution.clone());
         let manifest_json = serde_json::to_string(&manifest).unwrap();
+        let cache_partition = pplx_space_node_runtime_core::catalog::template_cache_partition(
+            execution.environment(),
+        );
 
         upsert_build(
             &conn,
             &BuildUpsert {
                 name: "seed",
                 content_hash: "sha256:build",
-                cache_partition: pplx_space_node_runtime_core::catalog::template_cache_partition(
-                    execution.environment(),
-                ),
+                cache_partition,
                 build_date: "2026-06-12T00:00:00Z",
                 manifest_json: &manifest_json,
                 runtime: "fc",
@@ -348,14 +343,10 @@ fn upsert_build_projects_execution_metadata_and_unspecified_role() {
             )
             .unwrap();
         assert_eq!(role_key, "");
-        let stored_json: String = conn
-            .raw()
-            .query_row(
-                "SELECT execution_metadata_json FROM template_builds
-             WHERE name = 'seed' AND content_hash = 'sha256:build'",
-                [],
-                |row| row.get(0),
-            )
+        let stored_json = get_build(&conn, "seed", "sha256:build", cache_partition)
+            .unwrap()
+            .unwrap()
+            .execution_metadata_json
             .unwrap();
         assert_eq!(
             serde_json::from_str::<ExecutionMetadata>(&stored_json).unwrap(),
@@ -926,13 +917,6 @@ fn same_key_upserts_replace_in_place_in_each_partition(
         manifest_json: &replacement_manifest,
         ..ready_build("seed", "sha256:build", size)
     };
-    let set_state = |conn: &Connection, state: &str| {
-        conn.raw().execute(
-            "UPDATE template_builds SET state = ?1 WHERE name = 'seed' AND cache_partition = ?2",
-            [state, &partition.key()],
-        )
-        .unwrap();
-    };
 
     upsert_test_build_with_execution_in(&conn, "seed", "sha256:build", partition);
     assert_eq!(build(&conn, partition), (1, 1));
@@ -940,10 +924,19 @@ fn same_key_upserts_replace_in_place_in_each_partition(
     assert_eq!(build(&conn, partition), (200, 0));
     upsert_test_build_with_execution_in(&conn, "seed", "sha256:build", partition);
     assert_eq!(build(&conn, partition), (1, 1));
-    set_state(&conn, "deleting");
+    mark_build_deleting_for_test(&conn, "seed", "sha256:build", partition);
     upsert_build(&conn, &replace(300)).unwrap();
     assert_eq!(build(&conn, partition), (1, 1));
-    set_state(&conn, "ready");
+    assert!(
+        pplx_space_template_mgr_store::eviction::reaper_reset_deleting_build_to_ready(
+            &conn,
+            "seed",
+            "sha256:build",
+            partition,
+        )
+        .unwrap(),
+        "the refused upsert must leave the row deleting"
+    );
     assert_eq!(build(&conn, sibling), (1, 1));
 
     upsert_snapshot(&conn, snapshot_key(partition), "sha256:first").unwrap();
@@ -1006,38 +999,33 @@ fn upsert_build_refuses_to_clobber_deleting_state() {
     upsert_build(&conn, &ready_build("seed", "sha256:aa", 100)).unwrap();
 
     // Eviction Phase 1: flip to deleting.
-    conn.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting' WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-        )
-        .unwrap();
+    mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        "sha256:aa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
 
     // Concurrent pull's final upsert tries to flip back to ready.
     upsert_build(&conn, &ready_build("seed", "sha256:aa", 200)).unwrap();
 
+    let build = get_build(
+        &conn,
+        "seed",
+        "sha256:aa",
+        crate::db::TemplateCachePartition::Legacy,
+    )
+    .unwrap()
+    .unwrap();
     // State must remain 'deleting' — the pull lost the race.
-    let state: String = conn
-        .raw()
-        .query_row(
-            "SELECT state FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(state, "deleting");
+    assert_eq!(build.state, "deleting");
 
     // Size from the deleting-time state is also preserved (the
     // WHERE skipped the whole UPDATE, not just `state`).
-    let size: i64 = conn
-        .raw()
-        .query_row(
-            "SELECT artifact_size_bytes FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(size, 100, "ON CONFLICT WHERE skipped UPDATE entirely");
+    assert_eq!(
+        build.artifact_size_bytes, 100,
+        "ON CONFLICT WHERE skipped UPDATE entirely"
+    );
 }
 
 /// `is_build_marked_deleting` returns true exactly when there's
@@ -1051,12 +1039,12 @@ fn is_build_marked_deleting_matches_state() {
 
     assert!(!is_build_marked_deleting(&conn, "seed", "sha256:aa",).unwrap());
 
-    conn.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting' WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-        )
-        .unwrap();
+    mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        "sha256:aa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     assert!(is_build_marked_deleting(&conn, "seed", "sha256:aa",).unwrap());
 
     // Missing row → false (not an error).
@@ -1071,25 +1059,22 @@ fn upsert_build_seeds_last_used_at_from_created_at() {
     let conn = test_conn();
     upsert_build(&conn, &ready_build("seed", "sha256:aa", 100)).unwrap();
 
-    let (created, last_used): (String, String) = conn
-        .raw()
-        .query_row(
-            "SELECT created_at, last_used_at FROM template_builds
-             WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
+    let [build] = list_eviction_candidates(&conn)
+        .unwrap()
+        .try_into()
+        .unwrap_or_else(|_| panic!("one ready build"));
+    let (created, last_used) = (build.created_at_secs, build.last_used_at_secs);
+    assert_ne!(created, 0, "created_at must read as epoch seconds");
     assert_eq!(
         created, last_used,
         "fresh build should have last_used_at == created_at"
     );
 }
 
-/// `touch_build` advances `last_used_at` past `created_at`. The
-/// test plants a synthetic future timestamp via
-/// `set_last_used_at_for_test` after a real `touch_build` call so
-/// it doesn't depend on wall-clock resolution.
+/// `touch_build` advances `last_used_at` past an older value. The test
+/// plants a known-old `last_used_at` (1000) with
+/// `set_last_used_at_for_test` before the real `touch_build` call, so it
+/// doesn't depend on wall-clock resolution.
 #[test]
 fn touch_build_updates_last_used_at() {
     let conn = test_conn();
@@ -1097,15 +1082,13 @@ fn touch_build_updates_last_used_at() {
 
     // Plant a known-old `last_used_at`, then touch.
     set_last_used_at_for_test(&conn, "seed", "sha256:aa", 1_000).unwrap();
-    let before: String = conn
-        .raw()
-        .query_row(
-            "SELECT last_used_at FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(before, "1000");
+    let before = last_used_at_for_test(
+        &conn,
+        "seed",
+        "sha256:aa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
+    assert_eq!(before, 1_000);
 
     touch_build(
         &conn,
@@ -1115,18 +1098,15 @@ fn touch_build_updates_last_used_at() {
     )
     .unwrap();
 
-    let after: String = conn
-        .raw()
-        .query_row(
-            "SELECT last_used_at FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let after_secs: u64 = after.parse().unwrap();
+    let after_secs = last_used_at_for_test(
+        &conn,
+        "seed",
+        "sha256:aa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     assert!(
         after_secs > 1_000,
-        "touch_build must advance last_used_at past the planted value (got {after})"
+        "touch_build must advance last_used_at past the planted value (got {after_secs})"
     );
 }
 
@@ -1177,18 +1157,16 @@ fn list_eviction_candidates_parses_timestamps_and_size() {
 fn list_eviction_candidates_excludes_non_ready_states() {
     let conn = test_conn();
     upsert_build(&conn, &ready_build("seed", "sha256:ready", 100)).unwrap();
-    // Direct INSERT for a non-ready state — `upsert_build` always
-    // writes `ready` via the `BuildUpsert.state` field today, so
-    // we exercise the SQL filter, not the upsert path.
-    conn.raw()
-        .execute(
-            "INSERT INTO template_builds
-             (name, content_hash, build_date, manifest_json, runtime, arch,
-              artifact_size_bytes, state, created_at, last_used_at)
-         VALUES (?1, ?2, '2026-01-01T00:00:00Z', '{}', 'fc', 'aarch64', 200, 'building', ?3, ?3)",
-            params!["seed", "sha256:building", now()],
-        )
-        .unwrap();
+    // Production records only `ready` builds today; a non-ready
+    // `BuildUpsert.state` exercises the SQL filter, not the upsert path.
+    upsert_build(
+        &conn,
+        &BuildUpsert {
+            state: "building",
+            ..ready_build("seed", "sha256:building", 200)
+        },
+    )
+    .unwrap();
 
     let rows = list_eviction_candidates(&conn).unwrap();
     assert_eq!(rows.len(), 1, "non-ready rows must be filtered out");
@@ -1203,40 +1181,31 @@ fn list_eviction_candidates_excludes_non_ready_states() {
 fn list_pinned_build_keys_unions_tag_and_release_pins() {
     let conn = test_conn();
     let ts = now();
+    let legacy = crate::db::TemplateCachePartition::Legacy.key();
     // Tag pin and release pin on the same digest (the common
     // "latest is also one of latest-N" case).
-    conn.raw()
-        .execute(
-            "INSERT INTO template_pinned_tags (name, tag, content_hash, updated_at)
-         VALUES ('seed', 'latest', 'sha256:aa', ?1)",
-            params![ts],
-        )
-        .unwrap();
-    conn.raw()
-        .execute(
-            "INSERT INTO template_pinned_releases
-             (name, content_hash, release_id, release_created_at, updated_at)
-         VALUES ('seed', 'sha256:aa', 'rel-1', '2026-01-01T00:00:00Z', ?1)",
-            params![ts],
-        )
-        .unwrap();
+    pins::upsert_tag_pin(&conn, "seed", "latest", &legacy, "sha256:aa", &ts).unwrap();
+    pins::upsert_release_pin(
+        &conn,
+        "seed",
+        "sha256:aa",
+        "rel-1",
+        "2026-01-01T00:00:00Z",
+        &ts,
+    )
+    .unwrap();
     // Distinct release pin for a different digest.
-    conn.raw()
-        .execute(
-            "INSERT INTO template_pinned_releases
-             (name, content_hash, release_id, release_created_at, updated_at)
-         VALUES ('seed', 'sha256:bb', 'rel-2', '2026-02-01T00:00:00Z', ?1)",
-            params![ts],
-        )
-        .unwrap();
+    pins::upsert_release_pin(
+        &conn,
+        "seed",
+        "sha256:bb",
+        "rel-2",
+        "2026-02-01T00:00:00Z",
+        &ts,
+    )
+    .unwrap();
     // Tag-only pin on a third digest, different template.
-    conn.raw()
-        .execute(
-            "INSERT INTO template_pinned_tags (name, tag, content_hash, updated_at)
-         VALUES ('code-runtime', 'latest', 'sha256:cc', ?1)",
-            params![ts],
-        )
-        .unwrap();
+    pins::upsert_tag_pin(&conn, "code-runtime", "latest", &legacy, "sha256:cc", &ts).unwrap();
 
     let mut keys = list_pinned_build_keys(&conn).unwrap();
     keys.sort();
@@ -1375,7 +1344,8 @@ fn pool_refills_prefer_firecracker_and_admit_cloud_hypervisor() {
             },
         )
         .unwrap();
-        set_last_used_at_for_test(&conn, "seed", content_hash, 0).unwrap();
+        // Plant 1, not 0: `last_used_at_for_test` reads an unparseable value as 0.
+        set_last_used_at_for_test(&conn, "seed", content_hash, 1).unwrap();
     };
     assert!(
         crate::pool_manager::pool_refill_build(&conn, "seed")
@@ -1408,7 +1378,7 @@ fn pool_refills_prefer_firecracker_and_admit_cloud_hypervisor() {
         .unwrap();
     assert_eq!(ch.content_hash, "sha256:ch");
     assert_ne!(ch.cache_partition, TemplateCachePartition::Legacy);
-    set_last_used_at_for_test(&conn, "seed", "sha256:ch", 0).unwrap();
+    set_last_used_at_for_test(&conn, "seed", "sha256:ch", 1).unwrap();
     upsert("sha256:old", "2026-01-01T00:00:00Z", "fc", "{}");
     upsert("sha256:new", "2026-02-01T00:00:00Z", "fc", "{}");
 
@@ -1417,16 +1387,10 @@ fn pool_refills_prefer_firecracker_and_admit_cloud_hypervisor() {
         .unwrap();
 
     assert_eq!(build.content_hash, "sha256:new");
-    let last_used = |content_hash: &str| -> String {
-        conn.raw()
-            .query_row(
-                "SELECT last_used_at FROM template_builds WHERE content_hash = ?1",
-                [content_hash],
-                |row| row.get(0),
-            )
-            .unwrap()
+    let last_used = |content_hash: &str, cache_partition| {
+        last_used_at_for_test(&conn, "seed", content_hash, cache_partition)
     };
-    assert_ne!(last_used("sha256:new"), "0");
-    assert_eq!(last_used("sha256:old"), "0");
-    assert_eq!(last_used("sha256:ch"), "0");
+    assert!(last_used("sha256:new", TemplateCachePartition::Legacy) > 1);
+    assert_eq!(last_used("sha256:old", TemplateCachePartition::Legacy), 1);
+    assert_eq!(last_used("sha256:ch", ch.cache_partition), 1);
 }

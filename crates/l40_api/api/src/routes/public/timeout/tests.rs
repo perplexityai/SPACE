@@ -46,6 +46,23 @@ async fn app(pool: &PgPool) -> TestDbResult<Router> {
         .with_state(state))
 }
 
+/// `id`'s row as the admin debug view reads it.
+async fn stored_record(
+    pool: &PgPool,
+    id: SandboxId,
+) -> TestDbResult<pplx_space_sandbox_store::debug_reads::SandboxDebugRecord> {
+    Ok(pplx_space_sandbox_store::debug_reads::record(pool, id)
+        .await?
+        .ok_or("the sandbox is recorded")?)
+}
+
+/// `id`'s stored auto-lifecycle policy.
+async fn stored_policy(pool: &PgPool, id: SandboxId) -> TestDbResult<AutoLifecyclePolicy> {
+    Ok(pplx_space_sandbox_store::auto_lifecycle_policy(pool, id)
+        .await?
+        .ok_or("the sandbox is recorded")?)
+}
+
 async fn send(
     app: &Router,
     method: &str,
@@ -200,12 +217,7 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
                 "failed_precondition"
             }
         );
-        let SqlJson(stored): SqlJson<AutoLifecyclePolicy> = sqlx::query_scalar(sql!(
-            "SELECT auto_lifecycle_json FROM sandboxes WHERE id = $1"
-        ))
-        .bind(id)
-        .fetch_one(&db.pool)
-        .await?;
+        let stored = stored_policy(&db.pool, id).await?;
         assert_eq!(stored, policy);
     }
     let id = seed(&db.pool, "suspended", &default, None).await?;
@@ -236,12 +248,7 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
         .await
         .expect_err("a concurrent policy change must not be simplified");
     assert_eq!(error.status(), StatusCode::PRECONDITION_FAILED);
-    let SqlJson(stored): SqlJson<AutoLifecyclePolicy> = sqlx::query_scalar(sql!(
-        "SELECT auto_lifecycle_json FROM sandboxes WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_one(&db.pool)
-    .await?;
+    let stored = stored_policy(&db.pool, id).await?;
     assert_eq!(stored, replacement);
     Ok(())
 }
@@ -279,13 +286,9 @@ async fn dormant_timeout_persists_without_waking_and_caches_retries() -> TestDbR
             public["idle_action"],
             if pause { "suspend" } else { "delete" }
         );
-        let (stored_lifecycle, SqlJson(stored)): (String, SqlJson<AutoLifecyclePolicy>) =
-            sqlx::query_as(sql!(
-                "SELECT lifecycle, auto_lifecycle_json FROM sandboxes WHERE id = $1"
-            ))
-            .bind(id)
-            .fetch_one(&db.pool)
-            .await?;
+        let record = stored_record(&db.pool, id).await?;
+        let stored_lifecycle = record.lifecycle;
+        let stored: AutoLifecyclePolicy = serde_json::from_value(record.auto_lifecycle)?;
         assert_eq!(stored_lifecycle, lifecycle);
         assert_eq!(stored.wake, policy.wake);
         let (_, retry) = send(&app, "POST", id, Some(&key), json!({"timeout":"90s"})).await?;
@@ -309,29 +312,48 @@ async fn running_timeout_restarts_clock_without_using_stale_publication() -> Tes
         .with_internal_api()
         .start()
         .await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')"
-    ))
-    .bind(node)
-    .execute(&db.pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        node,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node)
-    .bind(worker.endpoint())
-    .execute(&db.pool)
+    pplx_space_direct_store::nodes::register(
+        &db.pool,
+        node,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: None,
+            node_api_endpoint: worker.endpoint(),
+            metadata: &json!({}),
+        },
+    )
     .await?;
     let app = app(&db.pool).await?;
     for (pause, initial_timeout) in [(false, 300), (true, 90)] {
         let policy = crate::e2b::auto_lifecycle_policy(initial_timeout, pause, pause);
         let id = seed(&db.pool, "started", &policy, Some(node)).await?;
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_direct_route_identities
-             (sandbox_id, route_generation, current_node_id, substrate_kind, execution_generation, activation_attempt_id)
-             VALUES ($1, 7, $2, 'space', 7, $3)"
-        )).bind(id).bind(node).bind(uuid::Uuid::now_v7()).execute(&db.pool).await?;
+        let route = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+            id,
+            pplx_space_sandbox_model::RouteGeneration::new(7)?,
+            node,
+            pplx_space_node_model::NodeManagedBy::Space,
+            pplx_space_sandbox_model::ExecutionGeneration::new(7)?,
+            pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+            None,
+        )?;
+        pplx_space_direct_store::route_identities::accept_receipt(
+            &mut *db.pool.acquire().await?,
+            &route,
+        )
+        .await?
+        .then_some(())
+        .ok_or("the sandbox's first direct route is accepted")?;
         let key = id.to_string();
         worker.state().ensure_default_running(&key).await?;
         worker

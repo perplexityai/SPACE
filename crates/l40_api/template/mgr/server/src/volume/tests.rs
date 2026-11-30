@@ -235,12 +235,12 @@ async fn do_pull_aborts_early_when_build_is_marked_deleting() {
     )
     .unwrap();
     // Eviction Phase 1: flip to deleting.
-    conn.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting' WHERE name = ?1 AND content_hash = ?2",
-            rusqlite::params!["seed", hash],
-        )
-        .unwrap();
+    crate::db::mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+    );
     let db = crate::db::SharedConnection::new(conn);
 
     // `storage_uris` is empty; the early-abort check fires
@@ -1484,12 +1484,12 @@ async fn pull_refuses_retryably_before_counting_a_row_mid_eviction() {
         },
     )
     .unwrap();
-    conn.raw()
-        .execute(
-            "UPDATE template_builds SET state = 'deleting' WHERE name = ?1 AND content_hash = ?2",
-            rusqlite::params!["seed", hash],
-        )
-        .unwrap();
+    crate::db::mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+    );
 
     let (outcome, _) = pull_resolved_owner(
         crate::db::SharedConnection::new(conn),

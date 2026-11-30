@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Print `true` when a pull request changes a path in ci/kind-pull-paths.txt,
-# `false` otherwise (unless SPACE_KIND_PULL_FORCE, below, asks for it anyway),
-# and `deferred` for a changed path on a draft that has not opted in. Pull CI
-# uses the answer to decide whether the required space-pull-ci check must also
-# see a passing Kind smoke; `deferred` runs no Kind and fails the check, so no
-# run that skipped the smoke can stand as a merge-ready head's required check.
+# Print `true` when a pull request changes a path in ci/kind-pull-paths.txt
+# that none of its `!` lines excludes, `false` otherwise (unless
+# SPACE_KIND_PULL_FORCE, below, asks for it anyway), and `deferred` for a
+# changed path on a draft that has not opted in. Pull CI uses the answer to
+# decide whether the required space-pull-ci check must also see a passing Kind
+# smoke; `deferred` runs no Kind and fails the check, so no run that skipped
+# the smoke can stand as a merge-ready head's required check.
 #
 # Usage: ci/scripts/kind-pull-needed.sh <pull-request-head-sha>
 #
@@ -54,13 +55,23 @@ if ! resolved_head="$(git rev-parse --verify "${pull_request_head}^{commit}" 2>/
 fi
 
 pathspecs=()
+includes=0
 while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line%%#*}"
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
-    [[ -n "${line}" ]] && pathspecs+=(":(top,glob)${line}")
+    case "${line}" in
+        "") ;;
+        "!"*) pathspecs+=(":(top,glob,exclude)${line#!}") ;;
+        *)
+            pathspecs+=(":(top,glob)${line}")
+            includes=$((includes + 1))
+            ;;
+    esac
 done <"${PATHS_FILE}"
-if [[ "${#pathspecs[@]}" -eq 0 ]]; then
+# Git applies the excludes after the includes, so a list with only excludes
+# would select every changed path rather than none.
+if [[ "${includes}" -eq 0 ]]; then
     echo "${PATHS_FILE} lists no paths." >&2
     exit 1
 fi

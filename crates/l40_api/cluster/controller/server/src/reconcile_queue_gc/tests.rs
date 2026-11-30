@@ -776,9 +776,20 @@ async fn disabled_loop_never_touches_the_sink() {
 mod postgres {
 
     use pplx_space_accounts::NodeId;
+    use pplx_space_cluster_trigger_queue::queued_triggers;
     use pplx_space_db_test_fixtures::{
         SEED_ORG_ID as SEEDED_ORG_ID, SEED_USER_ID as SEEDED_USER_ID, try_pg_test_db,
     };
+    use pplx_space_node_model::{NodeRole, SubstrateKind};
+    use pplx_space_node_registration_store::direct::admin_node;
+    use pplx_space_node_registration_store::direct::registry::{
+        RegistryNodeUpdate, RegistryNodeWrite, register_node, update_registered_node,
+    };
+    use pplx_space_node_registration_store::drain_write::{
+        DrainColumnsUpdate, update_drain_columns,
+    };
+    use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+    use pplx_space_sandbox_store::debug_reads::record;
     use sqlx::PgPool;
 
     use super::*;
@@ -787,25 +798,62 @@ mod postgres {
 
     async fn insert_node(pool: &PgPool, state: &str, uid: &str) -> TestResult<NodeId> {
         let node_id = NodeId::new();
-        let name = format!("ip-{node_id}.ec2.internal");
-        sqlx::query(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '127.0.0.1', 'worker', 'k8s', $2)",
+        register_node(
+            pool,
+            node_id,
+            &RegistryNodeWrite {
+                address: Some("127.0.0.1"),
+                role: NodeRole::Worker,
+                managed_by: SubstrateKind::Kubernetes,
+                state: Some(state),
+                stamp_heartbeat: false,
+            },
         )
-        .bind(node_id)
-        .bind(state)
-        .execute(pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-             VALUES ($1, $2, $3)",
-        )
-        .bind(node_id)
-        .bind(name)
-        .bind(uid)
-        .execute(pool)
-        .await?;
+        register_k8s_uid(pool, node_id, uid).await?;
         Ok(node_id)
+    }
+
+    /// Register `node_id`'s Kubernetes Node under `uid`, keeping its name. A
+    /// new uid takes the verb's replaced-Node path: it clears a drain the
+    /// node has, or refuses one under a drain engine.
+    async fn register_k8s_uid(pool: &PgPool, node_id: NodeId, uid: &str) -> TestResult {
+        let mut tx = pool.begin().await?;
+        register_k8s_node(
+            &mut *tx,
+            K8sNodeRegistration {
+                node_id,
+                name: &format!("ip-{node_id}.ec2.internal"),
+                uid,
+                role: NodeRole::Worker,
+                address: None,
+                state: "registered",
+                manage_state: false,
+                instance_id: None,
+            },
+            |_| {},
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Write `state` into `node_id`'s `nodes` row.
+    async fn set_node_state(pool: &PgPool, node_id: NodeId, state: &str) -> TestResult {
+        update_registered_node(
+            pool,
+            node_id,
+            SubstrateKind::Kubernetes,
+            &RegistryNodeUpdate {
+                address: None,
+                role: None,
+                state: Some(state),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?
+        .ok_or("the Kubernetes node row is gone")?;
+        Ok(())
     }
 
     async fn insert_queue(
@@ -924,10 +972,21 @@ mod postgres {
         let ready = insert_node(&db.pool, "ready", "uid-ready").await?;
         let draining = insert_node(&db.pool, "offline", "uid-draining").await?;
         let fresh = insert_node(&db.pool, "offline", "uid-fresh").await?;
-        sqlx::query("UPDATE nodes SET drain_phase = 'draining' WHERE id = $1")
-            .bind(draining)
-            .execute(&db.pool)
-            .await?;
+        if !update_drain_columns(
+            &db.pool,
+            draining,
+            DrainColumnsUpdate {
+                phase: Some("draining"),
+                set_started_at: false,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode: None,
+            },
+        )
+        .await?
+        {
+            return Err("the node row is gone".into());
+        }
         insert_queue(&db.pool, offline, "a", Duration::from_secs(120), false).await?;
         insert_queue(&db.pool, registered, "a", Duration::from_secs(120), false).await?;
         insert_queue(&db.pool, ready, "a", Duration::from_secs(120), false).await?;
@@ -975,10 +1034,7 @@ mod postgres {
         let grace = Duration::from_secs(60);
 
         // UID drift preserves refs.
-        sqlx::query("UPDATE node_k8s SET k8s_node_uid = 'uid-new' WHERE node_id = $1")
-            .bind(node)
-            .execute(&db.pool)
-            .await?;
+        register_k8s_uid(&db.pool, node, "uid-new").await?;
         let drifted = store
             .evaluate_gone_node(
                 node,
@@ -994,16 +1050,10 @@ mod postgres {
             GoneNodeEvaluation::default(),
             "UID drift must preserve refs"
         );
-        sqlx::query("UPDATE node_k8s SET k8s_node_uid = 'uid-old' WHERE node_id = $1")
-            .bind(node)
-            .execute(&db.pool)
-            .await?;
+        register_k8s_uid(&db.pool, node, "uid-old").await?;
 
         // A `ready` node is preserved (state re-checked under the lock).
-        sqlx::query("UPDATE nodes SET state = 'ready' WHERE id = $1")
-            .bind(node)
-            .execute(&db.pool)
-            .await?;
+        set_node_state(&db.pool, node, "ready").await?;
         let ready = store
             .evaluate_gone_node(
                 node,
@@ -1019,10 +1069,7 @@ mod postgres {
             GoneNodeEvaluation::default(),
             "ready node must be preserved"
         );
-        sqlx::query("UPDATE nodes SET state = 'offline' WHERE id = $1")
-            .bind(node)
-            .execute(&db.pool)
-            .await?;
+        set_node_state(&db.pool, node, "offline").await?;
 
         let evaluation = store
             .evaluate_gone_node(
@@ -1048,22 +1095,19 @@ mod postgres {
             }
         );
 
-        let desired: (String, Option<NodeId>) =
-            sqlx::query_as("SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1")
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let row = record(&db.pool, sandbox_id)
+            .await?
+            .ok_or("the sandbox row is gone")?;
+        let desired = (row.lifecycle, row.active_node_id);
         assert_eq!(desired, ("started".to_string(), Some(node)));
         assert_eq!(
             live_queue_count(&db.pool, node).await?,
             1,
             "fresh ref retained"
         );
-        let node_still_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1)")
-                .bind(node)
-                .fetch_one(&db.pool)
-                .await?;
+        let node_still_exists = admin_node::<serde_json::Value, serde_json::Value>(&db.pool, node)
+            .await?
+            .is_some();
         assert!(node_still_exists);
         Ok(())
     }
@@ -1099,13 +1143,13 @@ mod postgres {
             }
         );
         assert_eq!(live_queue_count(&db.pool, node).await?, 1);
-        let live_trigger_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::BIGINT FROM node_reconcile_triggers
-             WHERE node_id = $1 AND dead_at IS NULL",
-        )
-        .bind(node)
-        .fetch_one(&db.pool)
-        .await?;
+        let live_trigger_count = i64::try_from(
+            queued_triggers(&db.pool, &[node])
+                .await?
+                .into_iter()
+                .filter(|trigger| trigger.dead_at.is_none())
+                .count(),
+        )?;
         assert_eq!(live_trigger_count, 1);
 
         let live = store

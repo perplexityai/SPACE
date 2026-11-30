@@ -14,11 +14,21 @@ async fn an_encrypted_release_fails_its_item() -> TestResult {
     };
     fixture.template("seed").await?;
     let (release, hash) = fixture.release("seed", 1, None).await?;
-    let org: Uuid = sqlx::query_scalar(
-        "INSERT INTO organizations (name, slug) VALUES ('owner', 'owner') RETURNING id",
+    let org = pplx_space_accounts_store::organizations::create_organization(
+        fixture.pool(),
+        pplx_space_accounts_store::NewOrganization {
+            id: pplx_space_accounts::OrgId::new(),
+            name: "owner".to_owned(),
+            slug: "owner".to_owned(),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
     )
-    .fetch_one(fixture.pool())
-    .await?;
+    .await?
+    .id
+    .as_uuid();
     let master_key: Uuid = sqlx::query_scalar(
         "INSERT INTO org_master_keys (org_id, provider, key_identifier)
          VALUES ($1, 'in_memory', 'owner-key')
@@ -27,24 +37,33 @@ async fn an_encrypted_release_fails_its_item() -> TestResult {
     .bind(org)
     .fetch_one(fixture.pool())
     .await?;
-    sqlx::query("UPDATE templates SET org_id = $1 WHERE name = 'seed'")
-        .bind(org)
-        .execute(fixture.pool())
-        .await?;
+    // The fixture's template is generic; it keeps that and takes the owner.
+    pplx_space_template_store::templates::update_visibility(
+        fixture.pool(),
+        "seed",
+        pplx_space_template_model::TemplateVisibility::Generic,
+        Some(pplx_space_accounts::OrgId::from_uuid(org)),
+    )
+    .await?;
     sqlx::query("UPDATE template_releases SET org_id = $2 WHERE id = $1")
         .bind(release)
         .bind(org)
         .execute(fixture.pool())
         .await?;
-    let location: Uuid = sqlx::query_scalar(
-        "UPDATE template_release_storage_locations SET org_id = $2
-         WHERE template_release_id = $1
-         RETURNING id",
+    // The fixture's one location, now taking its release's new owner.
+    let [location] = <[String; 1]>::try_from(
+        pplx_space_template_release_store::storage_locations(fixture.pool(), release).await?,
     )
-    .bind(release)
-    .bind(org)
-    .fetch_one(fixture.pool())
-    .await?;
+    .map_err(|locations| format!("expected one storage location, got {locations:?}"))?;
+    let location = pplx_space_template_release_store::registration::insert_storage_location(
+        fixture.pool(),
+        release,
+        Some(pplx_space_accounts::OrgId::from_uuid(org)),
+        &location,
+    )
+    .await?
+    .ok_or("the release exists")?
+    .id;
     sqlx::query(
         "INSERT INTO template_release_storage_location_encrypted_fields (
              template_release_storage_location_id, org_id, master_key_id, wrapped_dek,
@@ -152,17 +171,12 @@ async fn no_twin_commits_without_a_location_serving_the_manifest() -> TestResult
     };
     fixture.template("seed").await?;
     let (release, hash) = fixture.release("seed", 4, None).await?;
-    sqlx::query(
-        "INSERT INTO template_release_storage_locations
-             (template_release_id, storage_connection_string)
-         VALUES ($1, $2)",
-    )
-    .bind(release)
-    .bind(format!(
-        "s3://partial-bucket/space/templates/seed/{hash}?region=us-east-1"
-    ))
-    .execute(fixture.pool())
-    .await?;
+    fixture
+        .storage_location(
+            release,
+            &format!("s3://partial-bucket/space/templates/seed/{hash}?region=us-east-1"),
+        )
+        .await?;
     let prefix = format!("space/templates/seed/{hash}");
     let document = fixture
         .objects
@@ -208,15 +222,7 @@ async fn a_location_that_lost_the_build_isnt_the_twins() -> TestResult {
     fixture.template("seed").await?;
     let (release, hash) = fixture.release("seed", 1, None).await?;
     let lost = format!("s3://lost-bucket/space/templates/seed/{hash}?region=us-east-1");
-    sqlx::query(
-        "INSERT INTO template_release_storage_locations
-             (template_release_id, storage_connection_string)
-         VALUES ($1, $2)",
-    )
-    .bind(release)
-    .bind(&lost)
-    .execute(fixture.pool())
-    .await?;
+    fixture.storage_location(release, &lost).await?;
     fixture.set_default(fixture.e1).await?;
     let campaign = fixture.campaign(CampaignPhase::Rolling, 1).await?;
     let reconciler = fixture.reconciler();

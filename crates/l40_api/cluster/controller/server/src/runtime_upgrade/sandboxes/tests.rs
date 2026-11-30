@@ -264,12 +264,10 @@ async fn counts(pool: &PgPool, campaign: CampaignId) -> TestResult<ItemCounts> {
 }
 
 async fn campaign_phase(pool: &PgPool, campaign: CampaignId) -> TestResult<String> {
-    Ok(sqlx::query_scalar::<_, String>(sql!(
-        "SELECT phase FROM runtime_upgrade_campaigns WHERE id = $1"
-    ))
-    .bind(campaign)
-    .fetch_one(pool)
-    .await?)
+    let record = store::get_record(pool, campaign)
+        .await?
+        .ok_or("the campaign is readable")?;
+    Ok(record.campaign.phase.as_str().to_owned())
 }
 
 /// An item's phase, error and attempts.

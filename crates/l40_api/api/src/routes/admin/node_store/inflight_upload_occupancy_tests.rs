@@ -1,5 +1,12 @@
-use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_db_test_fixtures::SEED_ORG_ID;
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+use pplx_space_snapshot_model::{
+    ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+};
+use pplx_space_snapshot_store::NewSnapshot;
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_sandbox_residency::ResidencyEvidence;
@@ -30,6 +37,25 @@ async fn insert_sandbox(pool: &PgPool, id: SandboxId, target_node_id: NodeId) ->
     .bind(target_node_id)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// A `ready` full snapshot of `sandbox` uploaded from `source_node`, with its
+/// storage location: durable.
+async fn insert_ready_snapshot(pool: &PgPool, sandbox: Uuid, source_node: NodeId) -> TestResult {
+    let id = Uuid::now_v7();
+    let snapshot = NewSnapshot::new(
+        SnapshotId::from_uuid(id),
+        SandboxId::from_uuid(sandbox),
+        SnapshotKind::Full,
+        SnapshotState::Ready,
+        OrgId::from_uuid(SEED_ORG_ID),
+        ExactStorageUri::parse(&format!("s3://test-bucket/{id}?region=us-east-1"))?,
+    )
+    .with_source_node_id(Some(source_node));
+    let mut tx = pool.begin().await?;
+    pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -182,24 +208,7 @@ async fn portable_sandbox_is_not_strand_risk_despite_leftover_creating() -> Test
     .bind(node)
     .execute(pool)
     .await?;
-    let ready = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         VALUES ($1, $2, 'full', 'ready', $3, NOW())"
-    ))
-    .bind(ready)
-    .bind(sandbox)
-    .bind(node)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         VALUES ($1, $2)"
-    ))
-    .bind(ready)
-    .bind(format!("s3://test-bucket/{ready}"))
-    .execute(pool)
-    .await?;
+    insert_ready_snapshot(pool, sandbox, node).await?;
 
     assert_eq!(
         in_tx_local_snapshots(pool, node).await?,
@@ -299,24 +308,7 @@ async fn evacuation_marked_strand_risk_tracks_newest_snapshot() -> TestResult {
     let durable_sb = Uuid::now_v7();
     insert_sandbox(pool, SandboxId::from_uuid(durable_sb), node_durable).await?;
     set_evacuation_marker(pool, durable_sb, "started").await?;
-    let ready = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         VALUES ($1, $2, 'full', 'ready', $3, NOW())"
-    ))
-    .bind(ready)
-    .bind(durable_sb)
-    .bind(node_durable)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         VALUES ($1, $2)"
-    ))
-    .bind(ready)
-    .bind(format!("s3://test-bucket/{ready}"))
-    .execute(pool)
-    .await?;
+    insert_ready_snapshot(pool, durable_sb, node_durable).await?;
     // Bump placement past the snapshot so the freshness gate would (wrongly)
     // treat it as stale; the newest-snapshot gate still sees it ready.
     sqlx::query(sql!(
@@ -457,17 +449,15 @@ async fn exact_inflight_artifact_older_than_placement_still_counts_on_target() -
     let sandbox = Uuid::now_v7();
     let artifact = Uuid::now_v7();
     insert_sandbox(pool, SandboxId::from_uuid(sandbox), node).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(sandbox)
-    .bind(artifact)
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    set_current_local_artifact(
+        &mut *tx,
+        SandboxId::from_uuid(sandbox),
+        Some((LocalArtifactId::from_uuid(artifact), ArtifactKind::Full)),
+        ArtifactOrigin::Suspend,
+    )
     .await?;
+    tx.commit().await?;
     sqlx::query(sql!(
         "INSERT INTO snapshots (
              id, sandbox_id, type, state, source_node_id, timestamp,

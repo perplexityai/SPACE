@@ -1867,7 +1867,12 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         }
     }
 
+    #[cfg(test)]
     pub async fn tick(&self) -> TickReport {
+        self.tick_until(&CancellationToken::new()).await
+    }
+
+    async fn tick_until(&self, shutdown_token: &CancellationToken) -> TickReport {
         let mut report = TickReport::default();
 
         // Reap completed evacuation tasks from prior ticks. Without this,
@@ -1879,6 +1884,10 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         {
             let mut evacuations = self.evacuations.lock().await;
             while evacuations.try_join_next().is_some() {}
+        }
+
+        if shutdown_token.is_cancelled() {
+            return report;
         }
 
         // Emit fleet-wide state gauges every tick so a state that
@@ -1901,7 +1910,13 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
             }
         }
 
-        match self.sink.list_draining_nodes().await {
+        let Some(draining_result) = shutdown_token
+            .run_until_cancelled(self.sink.list_draining_nodes())
+            .await
+        else {
+            return report;
+        };
+        match draining_result {
             Ok(nodes) => {
                 report.draining_nodes = nodes.len();
                 // Prune pacer slots for nodes that left the draining set. The
@@ -1910,7 +1925,11 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                 let live: Vec<NodeId> = nodes.iter().map(|node| node.id).collect();
                 self.warn_pacer.retain_live(&live);
                 for node in nodes {
-                    self.handle_draining_node(node, &mut report).await;
+                    if shutdown_token.is_cancelled() {
+                        return report;
+                    }
+                    self.handle_draining_node(node, &mut report, shutdown_token)
+                        .await;
                 }
             }
             Err(err) => {
@@ -1928,12 +1947,23 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
             report.kube_node_gone_parked as u64,
         );
 
-        match self.sink.list_terminating_nodes().await {
+        let Some(terminating_result) = shutdown_token
+            .run_until_cancelled(self.sink.list_terminating_nodes())
+            .await
+        else {
+            return report;
+        };
+        match terminating_result {
             Ok(nodes) => {
                 report.terminating_nodes = nodes.len();
                 for node_id in nodes {
-                    if self.handle_terminating_node(node_id).await {
+                    if shutdown_token.is_cancelled() {
+                        return report;
+                    }
+                    if self.handle_terminating_node(node_id, shutdown_token).await {
                         report.terminated += 1;
+                    } else if shutdown_token.is_cancelled() {
+                        return report;
                     } else {
                         report.terminate_failures += 1;
                     }
@@ -1948,7 +1978,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         // mid-evacuation only after their published artifact has a ready
         // backup, regardless of whether the source node is still draining.
         // The periodic run catches controller restarts and lost notifications.
-        report.spawned_restores = self.run_restore_sweep(true).await;
+        report.spawned_restores = self.run_restore_sweep_until(true, shutdown_token).await;
 
         report
     }
@@ -1963,7 +1993,28 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
     /// publish last-value-wins gauges the periodic sweep is already emitting at
     /// a fixed cadence. The restores themselves still run on both paths; that
     /// latency win is the reason the signal exists.
+    #[cfg(test)]
     async fn run_restore_sweep(&self, emit_gauges: bool) -> usize {
+        self.run_restore_sweep_until(emit_gauges, &CancellationToken::new())
+            .await
+    }
+
+    async fn run_restore_sweep_until(
+        &self,
+        emit_gauges: bool,
+        shutdown_token: &CancellationToken,
+    ) -> usize {
+        shutdown_token
+            .run_until_cancelled(self.run_restore_sweep_inner(emit_gauges, shutdown_token))
+            .await
+            .unwrap_or(0)
+    }
+
+    async fn run_restore_sweep_inner(
+        &self,
+        emit_gauges: bool,
+        shutdown_token: &CancellationToken,
+    ) -> usize {
         // Gauges first, before anything that can return early. They are
         // cluster-wide reads that depend on nothing this function computes,
         // and their docs promise a value on every periodic sweep *including
@@ -2060,6 +2111,9 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         // hatch must restore retry-next-sweep behavior immediately, not
         // after stale windows drain.
         let honor_backoff_windows = self.config.restore_backoff_base.is_some();
+        if shutdown_token.is_cancelled() {
+            return 0;
+        }
         let pending = match self
             .sink
             .list_restore_pending_evacuations(honor_backoff_windows)
@@ -2074,6 +2128,9 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                 return 0;
             }
         };
+        if shutdown_token.is_cancelled() {
+            return 0;
+        }
         self.spawn_restores(&pending).await
     }
 
@@ -2358,7 +2415,12 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
     /// waits for residents to leave on their own (auto-suspend on inactivity,
     /// a user suspend, a delete), and reaches `drained` through the same
     /// zero-blockers gate.
-    async fn handle_draining_node(&self, node: DrainingNode, report: &mut TickReport) {
+    async fn handle_draining_node(
+        &self,
+        node: DrainingNode,
+        report: &mut TickReport,
+        shutdown_token: &CancellationToken,
+    ) {
         let DrainingNode { id: node_id, mode } = node;
         if !mode.evacuates_residents() {
             report.gentle_nodes += 1;
@@ -2380,11 +2442,21 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         // node-bound RPCs that can never succeed (suspend, backup
         // enqueue) to the guarded give-ups; in every other case
         // (`Park`) the node keeps its pre-recovery behavior.
-        let gone_recovery = match self.ensure_cordon(node_id, PHASE_DRAINING).await {
+        let gone_recovery = match shutdown_token
+            .run_until_cancelled(self.ensure_cordon(node_id, PHASE_DRAINING))
+            .await
+            .flatten()
+        {
             None => return,
             Some(CordonOutcome::Cordoned) => None,
             Some(CordonOutcome::KubeNodeGone) => {
-                self.assess_gone_draining_node(node_id, report).await
+                match shutdown_token
+                    .run_until_cancelled(self.assess_gone_draining_node(node_id, report))
+                    .await
+                {
+                    Some(assessed) => assessed,
+                    None => return,
+                }
             }
         };
 
@@ -2497,6 +2569,9 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         // Either way it converges as soon as the operator escalates the drain
         // with `:drain --forced`, which rewrites the mode and re-enables this
         // sweep along with the evacuation.
+        if shutdown_token.is_cancelled() {
+            return;
+        }
         if let Some(age) = self
             .config
             .stale_abandon
@@ -2529,6 +2604,9 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                     );
                 }
             }
+        }
+        if shutdown_token.is_cancelled() {
+            return;
         }
 
         // Two-set model:
@@ -2755,6 +2833,9 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                  not clearing, not a queue being worked through"
             );
         }
+        if shutdown_token.is_cancelled() {
+            return;
+        }
         if let Some(recovery) = &gone_recovery {
             // The backup enqueue can never succeed on a node whose EC2
             // instance is confirmed terminated — there is no node-api pod to
@@ -2764,8 +2845,16 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
             self.give_up_local_only_on_gone_node(node_id, recovery, &local_only, report)
                 .await;
         } else {
-            self.promote_local_only_sandboxes(node_id, &local_only, !exclude_legacy_rows)
-                .await;
+            self.promote_local_only_sandboxes(
+                node_id,
+                &local_only,
+                !exclude_legacy_rows,
+                shutdown_token,
+            )
+            .await;
+        }
+        if shutdown_token.is_cancelled() {
+            return;
         }
 
         // The cohort restore of evacuated sandboxes is NOT driven here — it
@@ -3049,6 +3138,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         node_id: NodeId,
         local_only: &[store::PinnedLocalCandidate],
         allow_current_instance: bool,
+        shutdown_token: &CancellationToken,
     ) {
         // Per-promotion ceiling AND bounded concurrency so a slow or
         // wedged node-api on one node can't stall the reconciler's
@@ -3067,7 +3157,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         let sink_ref = self.sink.as_ref();
         type PromotionOutcome = Result<Result<(), PromoteError>, tokio::time::error::Elapsed>;
         use futures_util::stream::{self, StreamExt};
-        let outcomes: Vec<(SandboxId, PromotionOutcome)> =
+        let promotion_batch_futures_stream =
             stream::iter(local_only.iter().copied().take(PROMOTION_MAX_PER_TICK))
                 .map(|candidate| async move {
                     // The artifact comes from the `sandboxes` marker; a row
@@ -3082,8 +3172,13 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                     (candidate.sandbox_id, outcome)
                 })
                 .buffer_unordered(PROMOTION_CONCURRENCY)
-                .collect()
-                .await;
+                .collect::<Vec<(SandboxId, PromotionOutcome)>>();
+        let Some(outcomes) = shutdown_token
+            .run_until_cancelled(promotion_batch_futures_stream)
+            .await
+        else {
+            return;
+        };
         for (sandbox_id, outcome) in outcomes {
             match outcome {
                 Ok(Ok(())) => {
@@ -3783,8 +3878,13 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
     }
 
     /// Returns `true` if the node row reached `deleted` this tick;
-    /// `false` if the call failed or was a no-op (stale identity).
-    async fn handle_terminating_node(&self, node_id: NodeId) -> bool {
+    /// `false` if the call failed, was interrupted before `terminate` started,
+    /// or was a no-op (stale identity).
+    async fn handle_terminating_node(
+        &self,
+        node_id: NodeId,
+        shutdown_token: &CancellationToken,
+    ) -> bool {
         // Same cordon convergence as draining (see handle_draining_node).
         // The cordon must hold from :drain through :terminate; if the
         // Node became schedulable again between phases (manual
@@ -3794,9 +3894,10 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         // A gone kube Node does not block this phase: the terminator
         // has its own KubeNodeGone handling below (park with an
         // explicit `drain_last_error` for manual recovery).
-        if self
-            .ensure_cordon(node_id, PHASE_TERMINATING)
+        if shutdown_token
+            .run_until_cancelled(self.ensure_cordon(node_id, PHASE_TERMINATING))
             .await
+            .flatten()
             .is_none()
         {
             return false;
@@ -3823,11 +3924,16 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         // exactly a node the `drained → terminating` gate would have refused.
         // An error defers rather than proceeding: an unanswered residency
         // question must never authorize a destroy.
-        match self
-            .sink
-            .count_termination_blocking_residents_on_node(node_id)
+        let Some(residency_check) = shutdown_token
+            .run_until_cancelled(
+                self.sink
+                    .count_termination_blocking_residents_on_node(node_id),
+            )
             .await
-        {
+        else {
+            return false;
+        };
+        match residency_check {
             Ok(blocking) if !blocking.is_empty() => {
                 let mut lifecycles = blocking.by_lifecycle.clone();
                 lifecycles.sort();
@@ -3843,16 +3949,18 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                 // an operator to notice. The revert is not the completion edge,
                 // so it carries no residency guard of its own and cannot be
                 // refused here.
-                if let Err(err) = self
-                    .sink
-                    .set_drain_phase(
+                let Some(revert_res) = shutdown_token
+                    .run_until_cancelled(self.sink.set_drain_phase(
                         node_id,
                         PHASE_TERMINATING,
                         PHASE_DRAINED,
                         Some("termination aborted: sandbox attached after the phase write"),
-                    )
+                    ))
                     .await
-                {
+                else {
+                    return false;
+                };
+                if let Err(err) = revert_res {
                     tracing::warn!(
                         node_id = %node_id,
                         error = %err,
@@ -3876,6 +3984,9 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                 );
                 return false;
             }
+        }
+        if shutdown_token.is_cancelled() {
+            return false;
         }
         match self.terminator.terminate(node_id).await {
             Ok(()) => {
@@ -4233,7 +4344,7 @@ pub async fn run<S: NodeDrainSink, T: InstanceTerminator>(
         tokio::select! {
             _ = interval.tick() => {
                 let started = Instant::now();
-                let _ = reconciler.tick().await;
+                let _ = reconciler.tick_until(&shutdown_token).await;
                 node_drain_metrics::loop_latency(started);
             }
             // Event-driven cohort restore: an artifact backup was just
@@ -4242,7 +4353,7 @@ pub async fn run<S: NodeDrainSink, T: InstanceTerminator>(
             // The periodic tick above remains the correctness fallback, so a
             // missed signal only costs latency, not correctness.
             _ = reconciler.sink.wait_for_restore_signal() => {
-                let spawned = reconciler.run_restore_sweep(false).await;
+                let spawned = reconciler.run_restore_sweep_until(false, &shutdown_token).await;
                 if spawned > 0 {
                     tracing::info!(
                         spawned,
@@ -4253,6 +4364,9 @@ pub async fn run<S: NodeDrainSink, T: InstanceTerminator>(
             _ = shutdown_token.cancelled() => {
                 break;
             }
+        }
+        if shutdown_token.is_cancelled() {
+            break;
         }
     }
 

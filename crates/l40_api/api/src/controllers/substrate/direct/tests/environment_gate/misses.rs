@@ -104,13 +104,7 @@ async fn on_fails_a_create_no_holder_was_refused_for_as_off_does() -> TestResult
         "9.0.0",
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id)
-         VALUES ($1, 'unheld', NULL, '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
-    .await?;
+    insert_template_if_absent(&fixture.pool, "unheld").await?;
     sqlx::query(sql!(
         "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
          VALUES ('unheld', 'fc', $1, jsonb_build_object('environment', $2::TEXT))"

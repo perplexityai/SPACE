@@ -11,7 +11,9 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_quarantine_store::{active_quarantine, quarantine_history};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::debug_reads::{executions, record};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -24,7 +26,7 @@ use crate::lifecycle_writer_test_support::{
 
 /// The Postgres rows a classification moves for one sandbox. The execution
 /// columns read generation 1, the execution every case seeds.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     lifecycle: String,
     placement: String,
@@ -36,22 +38,36 @@ struct Row {
     quarantine_history: i64,
 }
 
+/// `None` when the sandbox row or its generation-1 execution is gone.
 async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<Row>> {
-    Ok(sqlx::query_as::<_, Row>(sql!(
-        "SELECT s.lifecycle, s.placement, s.active_node_id, s.target_node_id,
-                e.state AS execution_state, e.active AS execution_active,
-                q.entered_from_lifecycle AS quarantined_from,
-                (SELECT COUNT(*) FROM sandbox_quarantine_history h
-                  WHERE h.sandbox_id = s.id AND h.action = 'entered_quarantine')
-                    AS quarantine_history
-           FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.generation = 1
-           LEFT JOIN sandbox_quarantine_state q ON q.sandbox_id = s.id
-          WHERE s.id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(pool)
-    .await?)
+    let Some(sandbox) = record(pool, sandbox_id).await? else {
+        return Ok(None);
+    };
+    let Some(execution) = executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 1)
+    else {
+        return Ok(None);
+    };
+    let quarantined_from = active_quarantine(pool, sandbox_id)
+        .await?
+        .and_then(|quarantine| quarantine.entered_from_lifecycle);
+    let entered = quarantine_history(pool, sandbox_id, u32::MAX)
+        .await?
+        .into_iter()
+        .filter(|entry| entry.action == "entered_quarantine")
+        .count();
+    Ok(Some(Row {
+        lifecycle: sandbox.lifecycle,
+        placement: sandbox.placement,
+        active_node_id: sandbox.active_node_id,
+        target_node_id: sandbox.target_node_id,
+        execution_state: execution.state,
+        execution_active: execution.active,
+        quarantined_from,
+        quarantine_history: i64::try_from(entered)?,
+    }))
 }
 
 /// How the reconciler found the orphan.

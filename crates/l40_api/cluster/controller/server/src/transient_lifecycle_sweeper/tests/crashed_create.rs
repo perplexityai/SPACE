@@ -325,12 +325,15 @@ mod postgres_backed {
     // execution row directly, so it decides the same way for either label.
     use super::super::super::lifecycle_writer_tests::{age, direct_sink};
     use super::super::super::{FailGuard, FirstActivation, SubstrateSweepSink, SweepSink};
+    use super::super::activation_owner::lifecycle_of;
     use crate::lifecycle_writer_test_support::{
         ExecutionSeed, SandboxSeed, bounded, insert_execution, insert_node, insert_sandbox,
         kubernetes_substrate, single_backend_pool, wait_until_blocked,
     };
     use pplx_space_api::controllers::substrate::Substrate;
-    use pplx_space_sandbox_store::test_support::sweeper::REPAIR_FAILED_ACTIVE_EXECUTION_SQL;
+    use pplx_space_sandbox_store::delete::mark_deleting;
+    use pplx_space_sandbox_store::row_locks;
+    use pplx_space_sandbox_store::sweeper::repair_failed_active_execution;
     use std::sync::Arc;
 
     /// The activation-attempt columns of the active execution.
@@ -405,15 +408,6 @@ mod postgres_backed {
         .execute(pool)
         .await?;
         Ok(sandbox_id)
-    }
-
-    async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-        Ok(
-            sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-                .bind(sandbox_id)
-                .fetch_one(pool)
-                .await?,
-        )
     }
 
     /// Whether the candidate select lists `sandbox_id` under `lifecycle`,
@@ -504,10 +498,7 @@ mod postgres_backed {
             let owner_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
                 .fetch_one(&mut *owner)
                 .await?;
-            sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
-                .bind(id)
-                .execute(&mut *owner)
-                .await?;
+            row_locks::lock_id(&mut *owner, id).await?;
 
             let (sweep_pool, sweep_pid) = single_backend_pool(&db).await?;
             let sweep = tokio::spawn(async move {
@@ -714,12 +705,7 @@ mod postgres_backed {
             Some(FirstActivation::Finished)
         );
 
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'deleting' WHERE id = $1"
-        ))
-        .bind(id)
-        .execute(pool)
-        .await?;
+        mark_deleting(&mut *pool.acquire().await?, id).await?;
         assert_eq!(sink.first_activation(id).await?, None);
         Ok(())
     }
@@ -855,11 +841,9 @@ mod postgres_backed {
                 .map(|candidate| candidate.first_activation);
             assert_eq!(candidate, Some(expected), "{case}");
 
-            let claimed: Option<SandboxId> = sqlx::query_scalar(REPAIR_FAILED_ACTIVE_EXECUTION_SQL)
-                .bind(id)
-                .bind("k8s")
-                .fetch_optional(pool)
-                .await?;
+            let claimed = repair_failed_active_execution(pool, id, SubstrateKind::Kubernetes)
+                .await?
+                .then_some(id);
             assert_eq!(claimed.is_some(), repaired, "{case}");
             let expected = if repaired { "started" } else { "failed" };
             assert_eq!(lifecycle_of(pool, id).await?, expected, "{case}");

@@ -1,12 +1,23 @@
 use pplx_space_accounts::NodeId;
 
 use super::*;
+use pplx_space_accounts_store::UserRole;
 use pplx_space_db_test_fixtures::try_pg_test_db;
-use pplx_space_sql_locator::sql;
 
 use pplx_space_test_env::TestResult;
 
 mod substrate_scope;
+
+/// The managing organization's administrator with the lowest id.
+async fn managing_org_admin(pool: &sqlx::PgPool) -> TestResult<crate::models::User> {
+    let org_id = pplx_space_accounts_store::clusters::cluster_managing_org_id(pool).await?;
+    pplx_space_accounts_store::users::list_organization_users(pool, org_id)
+        .await?
+        .into_iter()
+        .filter(|user| user.role == UserRole::OrganizationAdmin)
+        .min_by_key(|user| user.id.as_uuid())
+        .ok_or_else(|| "the managing organization has no administrator".into())
+}
 
 /// The node registry routes are open only where the running substrate keeps
 /// its nodes in the admin registry. Deleting a node that does not exist
@@ -26,17 +37,7 @@ async fn node_registry_delete_follows_the_running_substrate() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let actor = sqlx::query_as::<_, crate::models::User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let direct = AppState::from_pool(db.pool.clone()).await?;
     assert_eq!(direct.sandbox_controller.managed_by(), "space");
 

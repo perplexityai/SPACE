@@ -30,16 +30,24 @@ use axum::Extension;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use pplx_space_accounts::{NodeId, OrgId, SandboxOwnerSource, UserId};
+use pplx_space_accounts::{NodeId, SandboxOwnerSource, UserId};
+use pplx_space_accounts_store::clusters::cluster_managing_org_id;
 use pplx_space_admin_protocol::DrainRequest;
 use pplx_space_db_test_fixtures::try_pg_test_db;
-use pplx_space_node_model::NodeDrainMode;
+use pplx_space_node_model::{NodeDrainMode, NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{
+    RegistryNodeUpdate, update_registered_node,
+};
+use pplx_space_node_registration_store::direct::{AdminNodeRow, admin_node};
+use pplx_space_node_status_store::upsert_from_publish;
+use pplx_space_sandbox_store::delete::delete_with_dependents;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
+use serde_json::Value;
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
-use super::tests::enter_direct_test_process;
+use super::tests::{enter_direct_test_process, fresh_publication};
 use super::{DrainAction, DrainPreviewError, V2DrainPreview, V2DrainProbe, apply_drain_action};
 use crate::controllers::sandbox::SandboxController;
 use crate::controllers::substrate::Substrate;
@@ -110,10 +118,7 @@ impl V2DrainProbe for NoPreview {
 /// and compares the latter to `clusters.managing_org_id`, so this needs no
 /// `users` row — just the cluster's own org id.
 async fn managing_org_admin(pool: &PgPool) -> TestResult<User> {
-    let org_id: OrgId =
-        sqlx::query_scalar(sql!("SELECT managing_org_id FROM clusters WHERE singleton"))
-            .fetch_one(pool)
-            .await?;
+    let org_id = cluster_managing_org_id(pool).await?;
     Ok(User {
         id: UserId::new(),
         email: "drain-handler-tests@example.invalid".to_string(),
@@ -200,19 +205,18 @@ struct DrainColumns {
     decrement_capacity: bool,
 }
 
+/// The node's admin row; a missing `nodes` row is an error.
+async fn node_row(pool: &PgPool, node_id: NodeId) -> TestResult<AdminNodeRow<Value, Value>> {
+    Ok(admin_node(pool, node_id).await?.ok_or("no nodes row")?)
+}
+
 async fn drain_columns(pool: &PgPool, node_id: NodeId) -> TestResult<DrainColumns> {
-    let row: (Option<String>, Option<String>, Option<OffsetDateTime>, bool) = sqlx::query_as(sql!(
-        "SELECT drain_phase, drain_mode, drain_started_at, terminate_decrement_capacity
-               FROM nodes WHERE id = $1"
-    ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?;
+    let node = node_row(pool, node_id).await?;
     Ok(DrainColumns {
-        phase: row.0,
-        mode: row.1,
-        started_at: row.2,
-        decrement_capacity: row.3,
+        phase: node.drain_phase,
+        mode: node.drain_mode,
+        started_at: node.drain_started_at,
+        decrement_capacity: node.terminate_decrement_capacity,
     })
 }
 
@@ -815,15 +819,7 @@ async fn insert_k8s_node(
     .execute(pool)
     .await?;
     // A fresh heartbeat: a v2 drain starts only on a node that answers.
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, services,
-             sandbox_inventory_pruned_at, updated_at
-         ) VALUES ($1, NOW(), NOW() + INTERVAL '1 hour', TRUE, '[]'::JSONB, NOW(), NOW())"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    upsert_from_publish(pool, &fresh_publication(node_id)).await?;
     Ok(node_id)
 }
 
@@ -837,14 +833,17 @@ async fn v2_columns(
     Option<serde_json::Value>,
     Option<i64>,
 )> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT drain_phase, drain_engine, drain_status,
-                (EXTRACT(EPOCH FROM drain_started_at) * 1000000)::BIGINT
-           FROM nodes WHERE id = $1"
+    let node = node_row(pool, node_id).await?;
+    let started_micros = node
+        .drain_started_at
+        .map(|started| i64::try_from(started.unix_timestamp_nanos() / 1000))
+        .transpose()?;
+    Ok((
+        node.drain_phase,
+        node.drain_engine,
+        node.drain_status,
+        started_micros,
     ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 /// A v2 `:drain` with `hold_seconds`.
@@ -861,14 +860,14 @@ fn v2_request(hold_seconds: Option<u64>) -> DrainRequest {
 /// The drain's `drain_status.deadline_at` and its start in whole Unix
 /// seconds.
 async fn deadline_and_start(pool: &PgPool, node_id: NodeId) -> TestResult<(i64, i64)> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT (drain_status->>'deadline_at')::BIGINT,
-                FLOOR(EXTRACT(EPOCH FROM drain_started_at))::BIGINT
-           FROM nodes WHERE id = $1"
-    ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?)
+    let node = node_row(pool, node_id).await?;
+    let deadline = node
+        .drain_status
+        .as_ref()
+        .and_then(|status| status["deadline_at"].as_i64())
+        .ok_or("no drain_status.deadline_at")?;
+    let started = node.drain_started_at.ok_or("no drain_started_at")?;
+    Ok((deadline, started.unix_timestamp()))
 }
 
 /// A v2 `:drain` records the engine, the generation, the drain's start in
@@ -2046,10 +2045,19 @@ async fn a_v2_drain_of_a_builder_is_refused() -> TestResult {
     state.v2_drain_probe = probe.clone();
     let actor = managing_org_admin(&db.pool).await?;
     let builder = insert_k8s_node(&db.pool, None, None, None).await?;
-    sqlx::query(sql!("UPDATE nodes SET role = 'builder' WHERE id = $1"))
-        .bind(builder)
-        .execute(&db.pool)
-        .await?;
+    update_registered_node(
+        &db.pool,
+        builder,
+        SubstrateKind::Kubernetes,
+        &RegistryNodeUpdate {
+            address: None,
+            role: Some(NodeRole::Builder),
+            state: None,
+            stamp_heartbeat: false,
+        },
+    )
+    .await?
+    .ok_or("no Kubernetes node to make a builder")?;
 
     let before = v2_columns(&db.pool, builder).await?;
     let (status, body) = post_drain_response(
@@ -2376,10 +2384,9 @@ async fn a_v2_drain_of_a_node_holding_a_stopped_sandbox_is_refused() -> TestResu
         "the refusal writes nothing"
     );
 
-    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
-        .bind(stopped)
-        .execute(&db.pool)
-        .await?;
+    let mut tx = db.pool.begin().await?;
+    delete_with_dependents(&mut *tx, stopped).await?;
+    tx.commit().await?;
     post_drain(
         &state,
         &actor,
@@ -2511,12 +2518,10 @@ async fn reach_worker(
     node_id: NodeId,
     worker: &ScriptedWorker,
 ) -> TestResult {
-    let k8s_node_name: String = sqlx::query_scalar(sql!(
-        "SELECT k8s_node_name FROM node_k8s WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?;
+    let k8s_node_name = node_row(pool, node_id)
+        .await?
+        .substrate_node_id
+        .ok_or("no node_k8s row")?;
     let mut pod = node_api_pod_on_node(&format!("space-worker-{node_id}"), &k8s_node_name);
     pod.metadata.annotations = Some(std::collections::BTreeMap::from([(
         "space.pplx.net/node-api-port".to_string(),

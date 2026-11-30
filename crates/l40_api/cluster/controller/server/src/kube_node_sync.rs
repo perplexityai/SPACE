@@ -84,14 +84,21 @@ pub async fn run(
 
     loop {
         tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => {
+                break;
+            }
             _ = interval.tick() => {
-                match kube
-                    .sync_labeled_nodes_to_db(
+                let Some(result) = shutdown_token
+                    .run_until_cancelled(kube.sync_labeled_nodes_to_db(
                         config.missing_grace,
                         config.missing_max_per_tick,
-                    )
+                    ))
                     .await
-                {
+                else {
+                    break;
+                };
+                match result {
                     Ok(names) if !names.is_empty() => {
                         tracing::info!(
                             changed = names.len(),
@@ -104,9 +111,6 @@ pub async fn run(
                         tracing::warn!(error = %err, "kube_node_sync: sync failed");
                     }
                 }
-            }
-            _ = shutdown_token.cancelled() => {
-                break;
             }
         }
     }

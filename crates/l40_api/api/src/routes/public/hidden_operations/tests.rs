@@ -342,12 +342,14 @@ impl Fixture {
             now.to_string().parse()?,
         );
         let federated_sandbox = Self::seed(&state, &grant).await?;
-        let federated_org =
-            sqlx::query_scalar::<_, Uuid>(sql!("SELECT org_id FROM sandboxes WHERE id = $1"))
-                .bind(federated_sandbox.parse::<PublicSandboxId>()?.as_uuid())
-                .fetch_one(&db.pool)
-                .await?;
-        let federated_org = OrgId::from_uuid(federated_org);
+        let federated_org = pplx_space_sandbox_store::debug_reads::record(
+            &db.pool,
+            federated_sandbox.parse::<PublicSandboxId>()?.into(),
+        )
+        .await?
+        .ok_or("the federated sandbox is recorded")?
+        .org_id
+        .ok_or("the federated sandbox has an org")?;
         assert_ne!(federated_org, OrgId::from_uuid(SEED_ORG_ID));
         state.native_hidden_operations = gate(federated_org);
         state.feature_flags = flags(federated_org);

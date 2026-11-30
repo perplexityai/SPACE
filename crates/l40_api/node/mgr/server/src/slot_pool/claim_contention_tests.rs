@@ -191,18 +191,29 @@ async fn reset_slot_defers_a_claimed_sandbox_and_requeues_itself() {
         let mut config = NetworkPoolConfig::new(1);
         config.sandbox_cache_dir = cache_root.path().to_path_buf();
         let (pool, mut wakeups) = pool_with_wakeups(config);
-        pool.db
-            .lock()
-            .unwrap()
-            .raw()
-            .execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'dirty', health = 'unknown',
-                     sandbox_id = ?1, sandbox_uid = ?2, pid = NULL, lease_kind = ?3
-                 WHERE slot_id = 0",
-                params![sandbox_id, lease_uid, LeaseKind::Ephemeral.as_str()],
+        {
+            // A released ephemeral lease, dirty and awaiting its reset.
+            let conn = pool.db.lock().unwrap();
+            let claimed = slots::claim_ephemeral_lease(
+                &conn,
+                &slots::EphemeralClaim {
+                    slot_id: 0,
+                    read_generation: 0,
+                    read_state: SlotState::Missing.as_str(),
+                    generation: 1,
+                    sandbox_id: &sandbox_id,
+                    sandbox_uid: lease_uid,
+                    pod_netns_path: None,
+                    memory_reservation_mib: 8320,
+                    now: now_secs(),
+                },
             )
             .unwrap();
+            let released = slots::release_lease(&conn, 0, 1, &sandbox_id, now_secs()).unwrap();
+            if (claimed, released) != (1, 1) {
+                panic!("slot 0 was not missing at generation 0");
+            }
+        }
         drain(&mut wakeups);
 
         let claim = holder.claim(&pool, &sandbox_id);
@@ -254,15 +265,17 @@ fn ephemeral_allocation_skips_a_free_slot_whose_claim_is_still_held() {
         config.retained_ready_slots = 0;
         config.min_ready_slots = 0;
         let pool = NetworkPool::open_in_memory_for_test(config);
-        pool.db
-            .lock()
-            .unwrap()
-            .raw()
-            .execute(
-                "UPDATE network_slots SET state = 'ready', health = 'healthy' WHERE slot_id = 1",
-                [],
-            )
-            .unwrap();
+        {
+            // Slot 1 created as a pool fill creates it.
+            let conn = pool.db.lock().unwrap();
+            let now = now_secs();
+            let claimed =
+                slots::worker::claim_missing_for_create(&conn, 1, 0, "unknown", now).unwrap();
+            let created = slots::worker::mark_created_ready(&conn, 1, 0, None, now).unwrap();
+            if (claimed, created) != (1, 1) {
+                panic!("slot 1 was not missing at generation 0");
+            }
+        }
         // Slot 0 is 'missing', so allocation prefers it.
         assert_eq!(slot(&pool, 0).state, SlotState::Missing);
         let (_neutral, publisher) = if neutral_holder {
