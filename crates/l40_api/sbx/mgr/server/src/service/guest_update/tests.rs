@@ -263,8 +263,7 @@ fn lifecycle_shortening_compares_against_the_fixed_activation_deadline() {
 
 #[tokio::test]
 async fn lifecycle_waiter_cancels_staging_without_waiting_for_transfer_deadline() {
-    let coordinator = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
-    let artifact = coordinator.artifact_lock("test-capture");
+    let artifact = crate::auto_lifecycle::LifecycleLocks::default().get("test-capture");
     let mut priority = artifact.subscribe_capture_requests();
     let owner = artifact.try_lock().unwrap();
     let mut waiting = Box::pin(artifact.lock_for_capture());
@@ -306,9 +305,8 @@ async fn capture_excludes_new_admission_and_invalid_execution_never_probes() {
         configuration_revision: 1,
     };
     let capture = service
-        .auto_lifecycle
-        .artifact_lock(&id)
-        .lock_for_capture()
+        .write_gate
+        .lock_for_capture(&id, crate::service::write_gate::DrainCompatible::Suspend)
         .await;
     assert_eq!(
         service
@@ -346,7 +344,10 @@ async fn capture_excludes_new_admission_and_invalid_execution_never_probes() {
     );
     // A brief read must wait, then admit, without granting a capture race.
     service.shutdown_token.cancel();
-    let reader = service.auto_lifecycle.artifact_lock(&id).lock().await;
+    let reader = service
+        .write_gate
+        .lock_for_read(&id, crate::service::write_gate::Reader::Test)
+        .await;
     // If another maintenance operation owns the permit, recovery must retain
     // the manual request's semantics rather than imposing automatic quiet time.
     let busy = service
@@ -598,7 +599,7 @@ fn installed_authority_must_match_the_current_promotion_and_authorization() {
 struct ObservedCaptures {
     service: SandboxManagerService,
     id: String,
-    captures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    captures: tokio::sync::watch::Sender<usize>,
     observer: tokio::task::JoinHandle<()>,
 }
 
@@ -619,12 +620,12 @@ impl ObservedCaptures {
             .unwrap()
             .node_execution_id
             .unwrap();
-        let captures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (captures, _) = tokio::sync::watch::channel(0);
         let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default()
             .unary("CaptureSandboxEndpointProof", {
-                let captures = std::sync::Arc::clone(&captures);
+                let captures = captures.clone();
                 move |_: CaptureSandboxEndpointProofRequest| {
-                    captures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    captures.send_modify(|count| *count += 1);
                     Err::<SandboxEndpointProof, _>(refusal())
                 }
             })
@@ -651,7 +652,16 @@ impl ObservedCaptures {
 
     async fn after(&self, wait: Duration) -> usize {
         tokio::time::sleep(wait).await;
-        self.captures.load(std::sync::atomic::Ordering::SeqCst)
+        *self.captures.borrow()
+    }
+
+    /// Returns once the observer has requested `count` endpoint proofs.
+    async fn until(&self, count: usize) {
+        self.captures
+            .subscribe()
+            .wait_for(|captures| *captures >= count)
+            .await
+            .expect("ObservedCaptures holds a sender");
     }
 }
 
@@ -697,8 +707,7 @@ async fn refused_endpoint_attestation_waits_for_a_spaced_host_relaunch() {
 #[tokio::test]
 async fn unavailable_endpoint_proof_keeps_reconnecting() {
     let observed = ObservedCaptures::start(|| Status::unavailable("node-manager restarting"));
-    assert!(
-        observed.after(Duration::from_secs(3)).await >= 4,
-        "transient failures retry within a second"
-    );
+    tokio::time::timeout(Duration::from_secs(3), observed.until(4))
+        .await
+        .expect("transient failures retry within a second");
 }

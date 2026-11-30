@@ -35,6 +35,23 @@ pub fn stay_stopped_runtime_upgrade_awaiting_its_stop(
     crate::db::stay_stopped_runtime_upgrade_awaiting_its_stop(conn, sandbox_id)
 }
 
+/// Whether the control plane abandoned `operation_id` on this node.
+pub fn runtime_upgrade_abandoned(
+    conn: &Connection,
+    operation_id: RuntimeUpgradeOperationId,
+) -> Result<bool> {
+    crate::db::runtime_upgrade_abandoned(conn, operation_id)
+}
+
+/// The sandbox the control plane abandoned `operation_id` for on this node,
+/// if it did.
+pub fn runtime_upgrade_abandoned_sandbox(
+    conn: &Connection,
+    operation_id: RuntimeUpgradeOperationId,
+) -> Result<Option<String>> {
+    crate::db::runtime_upgrades::abandoned_runtime_upgrade_sandbox(conn, operation_id)
+}
+
 /// The upgrade that refuses other activations of `sandbox_id`, if one does.
 pub fn runtime_upgrade_fence(
     conn: &Connection,
@@ -73,13 +90,22 @@ pub fn runtime_upgrade_attempt_outcome(
     crate::db::runtime_upgrade_attempt_outcome(conn, operation_id, attempt_id)
 }
 
-/// The sandbox the attempt `attempt_id`'s final outcome under
-/// `operation_id` was recorded for, `None` without one; it outlives the
-/// sandbox's row.
-pub fn runtime_upgrade_attempt_sandbox(
+/// [`runtime_upgrade_attempt_outcome`], with the request the outcome was
+/// recorded for, from the same row; see [`RuntimeUpgradeRequestIdentity`].
+pub fn runtime_upgrade_attempt_outcome_with_request(
     conn: &Connection,
     operation_id: RuntimeUpgradeOperationId,
     attempt_id: &str,
-) -> Result<Option<String>> {
-    crate::db::runtime_upgrade_attempt_sandbox(conn, operation_id, attempt_id)
+) -> Result<Option<(RuntimeUpgradeAttemptOutcome, RuntimeUpgradeRequestIdentity)>> {
+    crate::db::runtime_upgrade_attempt_outcome_with_request(conn, operation_id, attempt_id)
+}
+
+/// What the operation `operation_id` asked for, as its attempts' final
+/// outcomes recorded it, one entry per distinct request; empty without one.
+/// These outlive the sandbox's row.
+pub fn retained_runtime_upgrade_requests(
+    conn: &Connection,
+    operation_id: RuntimeUpgradeOperationId,
+) -> Result<Vec<crate::db::RuntimeUpgradeRequestIdentity>> {
+    crate::db::retained_runtime_upgrade_requests(conn, operation_id)
 }

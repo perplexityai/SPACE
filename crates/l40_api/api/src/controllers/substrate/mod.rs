@@ -30,7 +30,6 @@ mod readiness_stub {
 #[cfg(not(feature = "kubernetes"))]
 pub use readiness_stub::ReflectorReady;
 
-use pplx_space_sql_locator::sql;
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
@@ -74,7 +73,6 @@ use pplx_space_node_api_client::{
     },
 };
 use pplx_space_public_api::OperationId;
-use pplx_space_sandbox_portability::deleting_snapshot_matches_artifact;
 use pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest;
 use time::OffsetDateTime;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -414,13 +412,10 @@ pub(crate) async fn persist_optional_current_local_artifact(
         .begin()
         .await
         .db_context("failed to start current local artifact transaction")?;
-    let sandbox_exists =
-        sqlx::query_scalar::<_, Uuid>(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
-            .bind(sandbox_id.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await
-            .db_context("failed to lock sandbox for current local artifact")?
-            .is_some();
+    let sandbox_exists = pplx_space_sandbox_store::row_locks::lock_id(&mut *tx, sandbox_id)
+        .await
+        .db_context("failed to lock sandbox for current local artifact")?
+        .is_some();
     if !sandbox_exists {
         tx.rollback()
             .await
@@ -659,6 +654,13 @@ pub enum SubstrateError {
     Unschedulable { message: String },
     #[error("{message}")]
     Conflict { message: String },
+    /// The node refused the activation because a node drain sealed it
+    /// ([`pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER`]),
+    /// before any VM work. Answered as the drain gate's retryable 503: the
+    /// node refuses it until the drain has made the sandbox durable, after
+    /// which the call lands elsewhere, or until the node is undrained.
+    #[error("{message}")]
+    NodeSealed { message: String },
     #[error("{message}")]
     FailedPrecondition { message: String },
     #[error("{message}")]
@@ -748,8 +750,10 @@ pub enum SubstrateError {
     #[error("{message}")]
     Unsupported { message: String },
     /// A node that was already admin-terminated still appears in substrate
-    /// state and an upsert was attempted against it. Inventory callers
-    /// should skip; pod-placement callers should treat as a conflict.
+    /// state and an upsert was attempted against it, or a registration was
+    /// deferred, as a Node under a new UID that reports no instance yet for
+    /// a row with a v2 drain in any phase, its cancel included. Inventory callers should
+    /// skip; pod-placement callers should treat as a conflict.
     #[error("{message}")]
     NodeTombstoned { message: String },
     /// A marker-guarded evacuation restore claim
@@ -799,7 +803,7 @@ pub(crate) fn durable_snapshot_rpc_error(error: tonic::Status) -> DurableSnapsho
     DurableSnapshotError::NodeRpc(error)
 }
 
-/// Classify a `sqlx` error raised by one of the substrate's own statements.
+/// Classify a database error raised by one of the substrate's own statements.
 ///
 /// A contention SQLSTATE means the statement lost a race and can succeed on
 /// retry, so it becomes a [`SubstrateError::LockContention`] (a marked 503)
@@ -810,16 +814,23 @@ pub(crate) fn durable_snapshot_rpc_error(error: tonic::Status) -> DurableSnapsho
 /// applies here unchanged.
 ///
 /// Unlike the retry predicates in [`direct`], this does *not* fold in
-/// `sqlx::Error::Io` / `PoolTimedOut` or `57014`. Those gate bounded
+/// `Io`, `PoolTimedOut` or `57014`. Those gate bounded
 /// in-process retries, where one more attempt on a fresh connection is cheap.
 /// This is a client-facing disposition: telling every caller stalled behind a
 /// drained pool to retry turns pool exhaustion into a synchronised retry wave.
 ///
 /// The `warn` lives here so the level tracks the disposition — a bounded lock
 /// wait is the expected outcome of enabling the bound, not a page.
-pub(crate) fn substrate_db_error(what: &str, error: &sqlx::Error) -> SubstrateError {
+///
+/// It takes the driver's `sqlx::Error` or a converted store's `DbError`
+/// ([`crate::controllers::DbErrorLike`]); the two classify, render and log
+/// identically.
+pub(crate) fn substrate_db_error(
+    what: &str,
+    error: &impl crate::controllers::DbErrorLike,
+) -> SubstrateError {
     let message = format!("{what}: {error}");
-    if pplx_space_postgres_pool::contention::is_lock_contention(error) {
+    if error.is_lock_contention() {
         // `what` rather than `message`, which already interpolates `error`.
         tracing::warn!(%error, what, "substrate statement lost a lock race; retryable");
         return SubstrateError::LockContention { message };
@@ -833,10 +844,14 @@ pub(crate) fn substrate_db_error(what: &str, error: &sqlx::Error) -> SubstrateEr
 /// An extension trait rather than an inherent method because `Result` is
 /// foreign: the orphan rule permits `impl LocalTrait for ForeignType` in the
 /// crate that owns the trait, which is what makes `.db_context(..)` available
-/// on a `sqlx` result here. Implemented for exactly two error types —
-/// `sqlx::Error` and the warm-pool store's `PoolError`, which wraps one — so
-/// reaching for it on a `kube` or `tonic` result does not compile. The type
-/// checker, not review, is what keeps the classification on database errors.
+/// on a database result here. It is implemented only for `sqlx::Error`, the
+/// warm-pool store's `PoolError` (which wraps a `DbError`) and postgres-pool's
+/// `DbError` (which converted store verbs return), so reaching for it on a
+/// `kube` or `tonic` result does not compile. The type checker, not review, is
+/// what keeps the classification on database errors. During the store
+/// conversions, the `sqlx::Error` and `DbError` impls both hand their error to
+/// [`substrate_db_error`], which classifies the two identically, so a converted
+/// verb's error classifies as before.
 pub(crate) trait DbContext<T> {
     /// Classify, prefixing `what` onto the message. Phrase `what` as the
     /// existing messages are — `"failed to load the sandbox row"` — since the
@@ -849,6 +864,16 @@ pub(crate) trait DbContext<T> {
 }
 
 impl<T> DbContext<T> for Result<T, sqlx::Error> {
+    fn db_context(self, what: &'static str) -> Result<T, SubstrateError> {
+        self.map_err(|error| substrate_db_error(what, &error))
+    }
+
+    fn db_context_with<F: FnOnce() -> String>(self, what: F) -> Result<T, SubstrateError> {
+        self.map_err(|error| substrate_db_error(&what(), &error))
+    }
+}
+
+impl<T> DbContext<T> for Result<T, pplx_space_postgres_pool::DbError> {
     fn db_context(self, what: &'static str) -> Result<T, SubstrateError> {
         self.map_err(|error| substrate_db_error(what, &error))
     }
@@ -979,6 +1004,7 @@ impl From<SubstrateError> for ControllerError {
             SubstrateError::Conflict { message } => {
                 ControllerError::new(axum::http::StatusCode::CONFLICT, message)
             }
+            SubstrateError::NodeSealed { message } => ControllerError::node_draining(message),
             SubstrateError::FailedPrecondition { message } => {
                 ControllerError::new(axum::http::StatusCode::PRECONDITION_FAILED, message)
             }
@@ -2008,7 +2034,7 @@ impl Substrate {
                 .await
             {
                 Ok(Some(substrate)) => {
-                    environment_placement.check_kubernetes_support()?;
+                    substrate.k8s.check_environment_placement_support()?;
                     return Ok(Self::from_kubernetes(substrate));
                 }
                 Ok(None) => {}
@@ -2694,6 +2720,8 @@ fn backup_source_to_proto(
     }
 }
 
+// A forwarding impl that omits a defaulted method silently gives both substrates the default.
+#[deny(clippy::missing_trait_methods)]
 impl SubstrateAdapter for Substrate {
     fn managed_by(&self) -> &'static str {
         match &self.inner {

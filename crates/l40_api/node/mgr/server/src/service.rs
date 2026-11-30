@@ -83,6 +83,16 @@ const ALLOW_NODE_STATUS: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
     UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
 ];
+/// Node-status readers, plus template-manager, which reads the environments
+/// the node can run to warm and pool their template builds.
+const ALLOW_EXECUTION_INVENTORY: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Role(LocalRole::Observer),
+    UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR),
+    UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
+    UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
+    UdsPeerPrincipal::Service(user_names::SPACE_TMPLMGR),
+];
 const ALLOW_NODE_ADMIN: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Admin),
@@ -181,7 +191,15 @@ const MAX_BLOCKING_PROBES: usize = 4;
 /// Retained-source inspections keep their slot until a stuck filesystem call
 /// returns, even after the caller's deadline. A separate pool keeps them from
 /// exhausting the diagnostic lane that orphan evidence and size probes use.
-const MAX_SEND_SOURCE_INSPECTIONS: usize = 4;
+///
+/// The bound caps how many blocking-pool threads a stuck filesystem can pin
+/// (64 of Tokio's default 512); it does not pace callers. The lane refuses
+/// rather than waits, and sandbox-manager rolls a suspend back when its
+/// inspection is refused, so the bound must comfortably admit the 20 suspends
+/// that sandbox-manager's drain window and idle auto-suspend scheduler can
+/// have in flight, plus its background recovery and cleanup passes, which
+/// inspect at most 2 sources at a time each.
+const MAX_SEND_SOURCE_INSPECTIONS: usize = 64;
 /// Concurrent cache artifact deletions. Deletion runs as blocking filesystem
 /// work that outlives a cancelled caller, so the bound belongs here, held by
 /// the closure that does the work, not with any one caller's admission.
@@ -233,6 +251,8 @@ pub struct NodeManagerService {
     snapshot_inventory: snapshot_inventory::SnapshotInventory,
     #[cfg(test)]
     encrypted_capture_io: Option<snapshots::EncryptedCaptureTestIo>,
+    #[cfg(all(test, target_os = "linux"))]
+    firewall_sync: Option<std::sync::Arc<firewall_sync::FirewallSync>>,
 }
 
 type SandboxCgroupGateLock = std::sync::Arc<tokio::sync::RwLock<()>>;
@@ -318,7 +338,7 @@ impl NodeManagerService {
         &self,
         request: Request<GetExecutionInventoryRequest>,
     ) -> Result<Response<pplx_space_execution_common::proto::NodeExecutionInventory>, Status> {
-        self.authorize_peer(&request, "GetExecutionInventory", ALLOW_NODE_STATUS)?;
+        self.authorize_peer(&request, "GetExecutionInventory", ALLOW_EXECUTION_INVENTORY)?;
         // Before discovery, so a node that can't report inventory still reports this.
         crate::metrics::node_manager::execution_policy_record_unreadable(
             self.execution_policy().cluster_policy_unreadable(),
@@ -457,6 +477,8 @@ impl NodeManagerService {
             snapshot_inventory: snapshot_inventory::SnapshotInventory::default(),
             #[cfg(test)]
             encrypted_capture_io: None,
+            #[cfg(all(test, target_os = "linux"))]
+            firewall_sync: None,
         })
     }
 
@@ -743,12 +765,14 @@ impl NodeManagerService {
 
 /// Validate sandbox_id is a safe UUID-like string (prevents path traversal).
 mod adapter;
-mod artifact_fs;
+pub(crate) mod artifact_fs;
 pub mod btrfs_balance;
 mod btrfs_delegation;
 mod btrfs_send_source;
 mod btrfs_send_stream;
 mod btrfs_send_transport;
+#[cfg(target_os = "linux")]
+pub(crate) mod cgroup_oom;
 pub mod cgroup_reclaim;
 #[cfg(test)]
 mod claim_contention_tests;
@@ -761,12 +785,15 @@ mod encrypted_volumes;
 mod endpoint_attestation;
 mod execution_fence;
 mod execution_policy;
+mod firewall_sync;
 mod gateway_isolation;
 mod launch_prepare;
 mod network_helpers;
 pub mod network_pool_metrics;
 mod node_artifacts;
+pub mod node_cpu_metrics;
 pub mod node_disk_metrics;
+pub mod node_memory_metrics;
 mod orphan_inventory;
 mod permission_tree;
 mod prepared_rootfs;

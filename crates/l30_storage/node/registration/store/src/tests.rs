@@ -1,6 +1,9 @@
 //! Recording a node's EC2 instance through registration, against Postgres:
 //! which reports write it, which leave it alone, and that an instance alone
-//! neither dates the row's Kubernetes metadata nor clears drain state.
+//! neither dates the row's Kubernetes metadata nor clears drain state. The
+//! `direct_*` submodules test the Direct-node reads in [`crate::direct`]'s
+//! `endpoints` and `placement_candidates`; `direct_seed` seeds them and the
+//! registry-row reads' tests in `direct::registry`.
 
 use pplx_space_node_model::NodeRole;
 
@@ -12,9 +15,15 @@ use sqlx::{PgConnection, PgPool};
 
 use super::*;
 
+mod direct_endpoints;
+mod direct_placement_candidates;
+pub(crate) mod direct_seed;
+
 const NAME: &str = "space-test-instance-node";
 const INSTANCE_A: &str = "i-0000000a";
 const INSTANCE_B: &str = "i-0000000b";
+/// A `nodes.drain_engine` value this build doesn't know.
+const UNKNOWN_ENGINE: &str = "v9";
 
 fn instance(id: &str) -> Ec2InstanceId {
     Ec2InstanceId::parse(id).expect("a valid instance id")
@@ -43,7 +52,7 @@ async fn register(
     registration: K8sNodeRegistration<'_>,
 ) -> TestDbResult<Result<bool, K8sNodeRegistrationError>> {
     let mut tx = pool.begin().await?;
-    let result = register_k8s_node(&mut tx, registration, || {}).await;
+    let result = register_k8s_node(&mut *tx, registration, |_| {}).await;
     if result.is_ok() {
         tx.commit().await?;
     }
@@ -215,49 +224,85 @@ async fn a_tombstoned_node_refuses_without_recording_an_instance() -> TestDbResu
     Ok(())
 }
 
-/// A UID change clears drain state, and an instance change alone does not.
+/// A UID change clears drain state, a v2 drain's engine and status with it,
+/// and an instance change alone does not. A v2 drain survives a UID change
+/// on the same instance: the same machine, still sealed; any other instance
+/// is a replacement (none reported is deferred:
+/// `an_engine_rows_new_uid_is_decided_by_its_instance`). A drain under an
+/// engine this build doesn't know is held as a v2 one is. A v1 drain clears
+/// on any UID change.
 #[tokio::test]
 async fn an_instance_change_alone_keeps_drain_state() -> TestDbResult<()> {
     let db = db().await?;
     let (a, b) = (instance(INSTANCE_A), instance(INSTANCE_B));
     let mut conn = db.pool.acquire().await?;
-    for (uid, instance_id, cleared_expected) in
-        [("uid-2", Some(&a), true), ("uid-1", Some(&b), false)]
-    {
+    for (engine, uid, instance_id, cleared_expected) in [
+        (Some("v2"), "uid-1", Some(&a), false),
+        (Some("v2"), "uid-2", Some(&a), false),
+        (Some("v2"), "uid-1", Some(&b), false),
+        (Some("v2"), "uid-2", Some(&b), true),
+        (Some(UNKNOWN_ENGINE), "uid-1", Some(&a), false),
+        (Some(UNKNOWN_ENGINE), "uid-2", Some(&a), false),
+        (Some(UNKNOWN_ENGINE), "uid-1", Some(&b), false),
+        (Some(UNKNOWN_ENGINE), "uid-2", Some(&b), true),
+        (None, "uid-2", Some(&a), true),
+        (None, "uid-1", Some(&b), false),
+    ] {
         let node_id = NodeId::new();
         registered(&db.pool, registration(node_id, "uid-1", Some(&a))).await?;
         sqlx::query(sql!(
             "UPDATE nodes
-             SET drain_phase = 'draining', drain_mode = 'forced',
-                 drain_started_at = NOW(), drain_last_error = 'seeded'
+             SET drain_phase = 'draining',
+                 drain_mode = CASE WHEN $2::TEXT IS NULL THEN 'forced' END,
+                 drain_started_at = NOW(), drain_last_error = 'seeded',
+                 drain_engine = $2,
+                 drain_status = CASE WHEN $2::TEXT IS NULL THEN NULL
+                                     ELSE '{\"generation\": 7, \"deadline_at\": 0}'::JSONB END
              WHERE id = $1"
         ))
         .bind(node_id)
+        .bind(engine)
         .execute(&mut *conn)
         .await?;
 
-        let mut cleared = false;
+        let mut cleared = None;
         let mut tx = db.pool.begin().await?;
-        register_k8s_node(&mut tx, registration(node_id, uid, instance_id), || {
-            cleared = true
+        register_k8s_node(&mut *tx, registration(node_id, uid, instance_id), |v2| {
+            cleared = Some(v2)
         })
         .await?;
         tx.commit().await?;
 
-        let drain: (Option<String>, Option<String>) = sqlx::query_as(sql!(
-            "SELECT drain_phase, drain_mode FROM nodes WHERE id = $1"
+        let drain: (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(sql!(
+            "SELECT drain_phase, drain_mode, drain_engine, drain_status::TEXT
+                   FROM nodes WHERE id = $1"
         ))
         .bind(node_id)
         .fetch_one(&mut *conn)
         .await?;
-        let case = format!("{uid} {instance_id:?}");
-        assert_eq!(cleared, cleared_expected, "{case}");
+        let case = format!("{engine:?} {uid} {instance_id:?}");
+        // The clear says whether the drain it abandoned was a v2 one.
+        assert_eq!(
+            cleared,
+            cleared_expected.then_some(engine == Some("v2")),
+            "{case}"
+        );
         assert_eq!(
             drain,
             if cleared_expected {
-                (None, None)
+                (None, None, None, None)
             } else {
-                (Some("draining".to_string()), Some("forced".to_string()))
+                (
+                    Some("draining".to_string()),
+                    engine.is_none().then(|| "forced".to_string()),
+                    engine.map(str::to_owned),
+                    engine.map(|_| r#"{"generation": 7, "deadline_at": 0}"#.to_string()),
+                )
             },
             "{case}"
         );
@@ -267,9 +312,282 @@ async fn an_instance_change_alone_keeps_drain_state() -> TestDbResult<()> {
                 .unwrap()
                 .instance_id
                 .as_deref(),
-            instance_id.map(Ec2InstanceId::as_str),
+            // A new Node takes the instance it reports, none included; the
+            // same Node keeps the recorded one when it reports none.
+            match (uid, instance_id) {
+                ("uid-1", None) => Some(INSTANCE_A),
+                (_, reported) => reported.map(Ec2InstanceId::as_str),
+            },
             "{case}"
         );
     }
+    Ok(())
+}
+
+/// For every row with a v2 drain, or a drain under an engine this build
+/// doesn't know, a registration under a new UID is decided by the instance
+/// it reports, read against the recorded one (`node_k8s.instance_id`), never
+/// the drain's status: none yet is deferred, as a tombstone refuses, writing
+/// nothing; the recorded instance is the same machine, which keeps the drain;
+/// any other is a replacement, which takes the row and clears it. Without a
+/// UID change nothing is deferred. Each phase decides the same, a cancel
+/// pending and a fenced row included.
+#[tokio::test]
+async fn an_engine_rows_new_uid_is_decided_by_its_instance() -> TestDbResult<()> {
+    let db = db().await?;
+    let mut conn = db.pool.acquire().await?;
+    let (a, b) = (instance(INSTANCE_A), instance(INSTANCE_B));
+    let cases = [
+        ("unknown", "uid-2", None, "deferred"),
+        ("the recorded instance", "uid-2", Some(&a), "kept"),
+        ("another instance", "uid-2", Some(&b), "cleared"),
+        ("same uid, no instance", "uid-1", None, "kept"),
+    ];
+    let fenced =
+        format!(r#"{{"generation": 7, "deadline_at": 0, "terminate_instance": "{INSTANCE_B}"}}"#);
+    let unfenced = r#"{"generation": 7, "deadline_at": 0}"#;
+    let statuses = [
+        (Some("terminating"), fenced.as_str()),
+        (Some("draining"), unfenced),
+        (Some("drained"), unfenced),
+        (None, unfenced),
+    ];
+    for (engine, (phase, fenced_status), (case, uid, instance_id, outcome)) in
+        ["v2", UNKNOWN_ENGINE].into_iter().flat_map(|engine| {
+            statuses
+                .into_iter()
+                .flat_map(move |status| cases.map(|case| (engine, status, case)))
+        })
+    {
+        let case = format!("{engine} {phase:?} {fenced_status} {case}");
+        let node_id = NodeId::new();
+        registered(&db.pool, registration(node_id, "uid-1", Some(&a))).await?;
+        sqlx::query(sql!(
+            "UPDATE nodes
+             SET drain_phase = $3, drain_mode = NULL,
+                 drain_started_at = NOW(), drain_engine = $4,
+                 drain_status = $2::JSONB
+             WHERE id = $1"
+        ))
+        .bind(node_id)
+        .bind(fenced_status)
+        .bind(phase)
+        .bind(engine)
+        .execute(&mut *conn)
+        .await?;
+        let before = node_k8s(&mut conn, node_id).await?.unwrap();
+
+        let result = register(&db.pool, registration(node_id, uid, instance_id)).await?;
+        let drain: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(sql!(
+            "SELECT drain_phase, drain_engine, drain_status::TEXT FROM nodes WHERE id = $1"
+        ))
+        .bind(node_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let after = node_k8s(&mut conn, node_id).await?.unwrap();
+        match outcome {
+            "deferred" => {
+                assert!(
+                    matches!(result, Err(K8sNodeRegistrationError::AwaitingInstance)),
+                    "{case}: {result:?}"
+                );
+                assert_eq!(after, before, "{case}");
+            }
+            "kept" => {
+                assert!(result.is_ok(), "{case}: {result:?}");
+                assert_eq!(after.k8s_node_uid.as_deref(), Some(uid), "{case}");
+                assert_eq!(after.instance_id.as_deref(), Some(INSTANCE_A), "{case}");
+            }
+            _ => {
+                assert!(result.is_ok(), "{case}: {result:?}");
+                assert_eq!(after.k8s_node_uid.as_deref(), Some(uid), "{case}");
+                assert_eq!(after.instance_id.as_deref(), Some(INSTANCE_B), "{case}");
+            }
+        }
+        let expected = if outcome == "cleared" {
+            (None, None, None)
+        } else {
+            (
+                phase.map(str::to_owned),
+                Some(engine.to_owned()),
+                Some(fenced_status.to_owned()),
+            )
+        };
+        assert_eq!(drain, expected, "{case}");
+    }
+    Ok(())
+}
+
+/// A UID change clears a row's drain state only when it has some: any drain
+/// column set, a stray one alone included, is cleared and reported as an
+/// abandoned drain; a row with none matches nothing and reports none.
+#[tokio::test]
+async fn a_uid_change_clears_only_a_row_with_drain_state() -> TestDbResult<()> {
+    let db = db().await?;
+    let a = instance(INSTANCE_A);
+    let mut conn = db.pool.acquire().await?;
+    for (case, seed, reported) in [
+        ("no drain state", None, false),
+        ("drain_phase", Some("drain_phase = 'draining'"), true),
+        ("drain_mode", Some("drain_mode = 'gentle'"), true),
+        ("drain_started_at", Some("drain_started_at = NOW()"), true),
+        (
+            "drain_last_error",
+            Some("drain_last_error = 'seeded'"),
+            true,
+        ),
+        ("drain_engine", Some("drain_engine = 'v2'"), true),
+        (
+            "drain_status",
+            Some("drain_status = '{\"generation\": 7, \"deadline_at\": 0}'::JSONB"),
+            true,
+        ),
+    ] {
+        let node_id = NodeId::new();
+        registered(&db.pool, registration(node_id, "uid-1", Some(&a))).await?;
+        if let Some(seed) = seed {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE nodes SET {seed} WHERE id = $1"
+            )))
+            .bind(node_id)
+            .execute(&mut *conn)
+            .await?;
+        }
+
+        let mut cleared = false;
+        let mut tx = db.pool.begin().await?;
+        // Another instance, so a drain under an engine is a replacement's
+        // too.
+        let b = instance(INSTANCE_B);
+        let changed = register_k8s_node(&mut *tx, registration(node_id, "uid-2", Some(&b)), |_| {
+            cleared = true
+        })
+        .await?;
+        tx.commit().await?;
+
+        assert_eq!(cleared, reported, "{case}");
+        // The new UID is recorded either way.
+        assert!(changed, "{case}");
+        let any_drain_state: bool = sqlx::query_scalar(sql!(
+            "SELECT drain_phase IS NOT NULL OR drain_mode IS NOT NULL
+                    OR drain_started_at IS NOT NULL OR drain_last_error IS NOT NULL
+                    OR drain_engine IS NOT NULL OR drain_status IS NOT NULL
+               FROM nodes WHERE id = $1"
+        ))
+        .bind(node_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        assert!(!any_drain_state, "{case}");
+    }
+    Ok(())
+}
+
+/// A v2 drain that commits while a registration waits on the node's row lock
+/// defers the registration of a Node under a new UID that reports no
+/// instance, and the drain is kept. The upsert's own fallback read of the row
+/// sees its statement's snapshot, from before the drain committed, so the
+/// deferral reads the row in a statement of its own. A no-instance
+/// registration under a new UID of a row without a v2 drain goes through.
+#[tokio::test]
+async fn a_v2_drain_that_commits_while_a_registration_waits_defers_it() -> TestDbResult<()> {
+    // Three connections at once: the drain's, the registration's and the
+    // poll's.
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let a = instance(INSTANCE_A);
+    let mut conn = db.pool.acquire().await?;
+    let node_id = NodeId::new();
+    registered(&db.pool, registration(node_id, "uid-1", Some(&a))).await?;
+
+    let mut drain = db.pool.begin().await?;
+    sqlx::query(sql!(
+        "UPDATE nodes
+         SET drain_phase = 'draining', drain_started_at = NOW(), drain_engine = 'v2',
+             drain_status = '{\"generation\": 7, \"deadline_at\": 0}'::JSONB
+         WHERE id = $1"
+    ))
+    .bind(node_id)
+    .execute(&mut *drain)
+    .await?;
+    let waiting = tokio::spawn({
+        let pool = db.pool.clone();
+        async move { register(&pool, registration(node_id, "uid-2", None)).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(sql!(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_stat_activity
+                      WHERE datname = current_database() AND wait_event_type = 'Lock'
+                 )"
+            ))
+            .fetch_one(&mut *conn)
+            .await?;
+            if blocked {
+                return TestDbResult::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the registration waits on the node's row lock")?;
+    drain.commit().await?;
+
+    let result = waiting.await.expect("the registration doesn't panic")?;
+    assert!(
+        matches!(result, Err(K8sNodeRegistrationError::AwaitingInstance)),
+        "{result:?}"
+    );
+    let kept: (Option<String>, Option<String>) = sqlx::query_as(sql!(
+        "SELECT drain_phase, drain_engine FROM nodes WHERE id = $1"
+    ))
+    .bind(node_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    assert_eq!(kept, (Some("draining".to_owned()), Some("v2".to_owned())));
+    let k8s = node_k8s(&mut conn, node_id).await?.unwrap();
+    assert_eq!(k8s.k8s_node_uid.as_deref(), Some("uid-1"));
+
+    let plain = NodeId::new();
+    registered(&db.pool, registration(plain, "uid-1", Some(&a))).await?;
+    assert!(registered(&db.pool, registration(plain, "uid-2", None)).await?);
+    let k8s = node_k8s(&mut conn, plain).await?.unwrap();
+    assert_eq!(k8s.k8s_node_uid.as_deref(), Some("uid-2"));
+    Ok(())
+}
+
+/// The phase counts are v1's: a node under no engine is counted in its
+/// phase, and one under v2 or an engine this build doesn't know isn't.
+#[tokio::test]
+async fn drain_phase_counts_count_only_v1_drains() -> TestDbResult<()> {
+    let db = db().await?;
+    for (phase, engine) in [
+        ("draining", None),
+        ("draining", None),
+        ("drained", None),
+        ("draining", Some("v2")),
+        ("drained", Some("v2")),
+        ("terminating", Some("v2")),
+        ("draining", Some(UNKNOWN_ENGINE)),
+        ("terminating", Some(UNKNOWN_ENGINE)),
+    ] {
+        sqlx::query(sql!(
+            "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_engine)
+             VALUES ($1, '10.0.0.10', 'worker', 'k8s', 'registered', $2, $3)"
+        ))
+        .bind(NodeId::new())
+        .bind(phase)
+        .bind(engine)
+        .execute(&db.pool)
+        .await?;
+    }
+    let mut counts = drain_reads::drain_phase_counts(&db.pool).await?;
+    counts.sort_by(|a, b| a.drain_phase.cmp(&b.drain_phase));
+    assert_eq!(
+        counts,
+        [("drained", 1), ("draining", 2)].map(|(phase, count)| drain_reads::DrainPhaseCount {
+            drain_phase: Some(phase.to_owned()),
+            count,
+        })
+    );
     Ok(())
 }

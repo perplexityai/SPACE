@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::controllers::substrate::runtime_upgrade::{CatalogEnvironment, RecordedExecution};
-use pplx_space_execution_spec::{ArtifactComponentKind, EnvironmentReference};
 use pplx_space_snapshot_model::LocalArtifactId;
 
 /// An execution the control plane recorded, with the identity of what it
@@ -23,67 +22,43 @@ pub(in crate::controllers::substrate::kubernetes) struct RecordedActivation {
 struct RecordedExecutionRow {
     subject: String,
     local_artifact_id: Option<LocalArtifactId>,
-    execution_metadata: Option<sqlx::types::Json<serde_json::Value>>,
+    execution_metadata: Option<serde_json::Value>,
     runtime: Option<String>,
     runtime_version: Option<String>,
     state_format_name: Option<String>,
     state_format_version: Option<String>,
 }
 
-impl From<RecordedExecutionRow> for RecordedActivation {
-    fn from(row: RecordedExecutionRow) -> Self {
-        let metadata = row.execution_metadata.map(|metadata| metadata.0);
-        let metadata = metadata.as_ref();
-        // Read leniently: a record is evidence, and a field it lacks or holds
-        // in another shape matches anything rather than failing the
-        // activation.
-        let environment = metadata
-            .and_then(|metadata| metadata.get("environment"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let kernel_version = metadata
-            .and_then(|metadata| metadata.get("components"))
-            .and_then(serde_json::Value::as_array)
-            .and_then(|components| {
-                components.iter().find(|component| {
-                    component.get("kind").and_then(serde_json::Value::as_str)
-                        == Some(ArtifactComponentKind::Kernel.as_str())
-                })
-            })
-            .and_then(|kernel| kernel.get("version"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+impl From<pplx_space_sandbox_teardown::observed_states::PublishedExecution>
+    for RecordedExecutionRow
+{
+    fn from(row: pplx_space_sandbox_teardown::observed_states::PublishedExecution) -> Self {
         Self {
             subject: row.subject,
             local_artifact_id: row.local_artifact_id,
-            execution: RecordedExecution {
-                environment,
-                runtime: row.runtime,
-                runtime_version: row.runtime_version,
-                kernel_version,
-                state_format_name: row.state_format_name,
-                state_format_version: row.state_format_version,
-            },
+            execution_metadata: row.execution_metadata,
+            runtime: row.runtime,
+            runtime_version: row.runtime_version,
+            state_format_name: row.state_format_name,
+            state_format_version: row.state_format_version,
         }
     }
 }
 
-#[derive(sqlx::FromRow)]
-struct CatalogRow {
-    environment_ref: String,
-    runtime: String,
-    runtime_version: String,
-    kernel_version: String,
-    state_format_name: String,
-    state_format_version: String,
-    upgrade_edges: Vec<String>,
-    memory_edges: Vec<String>,
-}
-
-fn catalog_reference(value: &str) -> Result<EnvironmentReference, SubstrateError> {
-    value.parse().map_err(|error| SubstrateError::Failed {
-        message: format!("runtime_environments holds an invalid reference {value:?}: {error}"),
-    })
+impl From<RecordedExecutionRow> for RecordedActivation {
+    fn from(row: RecordedExecutionRow) -> Self {
+        Self {
+            subject: row.subject,
+            local_artifact_id: row.local_artifact_id,
+            execution: RecordedExecution::from_record(
+                row.execution_metadata.as_ref(),
+                row.runtime,
+                row.runtime_version,
+                row.state_format_name,
+                row.state_format_version,
+            ),
+        }
+    }
 }
 
 impl K8sStore {
@@ -97,30 +72,25 @@ impl K8sStore {
         sandbox_id: SandboxId,
         storage_uri: Option<&str>,
     ) -> Result<Option<RecordedActivation>, SubstrateError> {
-        let row: Option<RecordedExecutionRow> = sqlx::query_as(sql!(
-            "SELECT sn.id::text AS subject, sn.local_artifact_id, sn.execution_metadata, sn.runtime,
-                    sn.runtime_version, sn.state_format_name, sn.state_format_version
-               FROM snapshots sn
-               JOIN sandboxes s ON s.id = sn.sandbox_id
-              WHERE sn.sandbox_id = $1
-                AND sn.type = 'full'
-                AND CASE WHEN $2::text IS NULL
-                         THEN sn.local_artifact_id = s.current_local_artifact_id
-                         ELSE EXISTS (
-                             SELECT 1
-                               FROM snapshot_storage_locations ssl
-                              WHERE ssl.snapshot_id = sn.id
-                                AND ssl.storage_connection_string = $2)
-                    END
-              ORDER BY sn.timestamp DESC
-              LIMIT 1"
-        ))
-        .bind(sandbox_id)
-        .bind(storage_uri)
-        .fetch_optional(&self.pool)
+        let row = pplx_space_snapshot_store::checkpoint::restore_execution(
+            &self.pool,
+            sandbox_id,
+            storage_uri,
+        )
         .await
         .db_context("failed to read the restore checkpoint's execution")?;
-        Ok(row.map(Into::into))
+        Ok(row.map(|row| {
+            RecordedExecutionRow {
+                subject: row.subject,
+                local_artifact_id: row.local_artifact_id,
+                execution_metadata: row.execution_metadata,
+                runtime: row.runtime,
+                runtime_version: row.runtime_version,
+                state_format_name: row.state_format_name,
+                state_format_version: row.state_format_version,
+            }
+            .into()
+        }))
     }
 
     /// The execution `sandbox_id` last published, which a start of the
@@ -133,61 +103,25 @@ impl K8sStore {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<RecordedActivation>, SubstrateError> {
-        let row: Option<RecordedExecutionRow> = sqlx::query_as(sql!(
-            "SELECT md5(concat_ws('/', s.lifecycle_changed_at::text, o.execution_metadata::text,
-                                  o.runtime, o.runtime_version, o.state_format_name,
-                                  o.state_format_version)) AS subject,
-                    NULL::uuid AS local_artifact_id, o.execution_metadata, o.runtime,
-                    o.runtime_version, o.state_format_name, o.state_format_version
-               FROM sandbox_observed_states o
-               JOIN sandboxes s ON s.id = o.sandbox_id
-              WHERE o.sandbox_id = $1
-                -- A publish that carried no execution is no evidence: it
-                -- isn't a record from before execution metadata existed.
-                AND (o.execution_metadata IS NOT NULL
-                     OR o.runtime_version IS NOT NULL
-                     OR o.state_format_version IS NOT NULL)"
-        ))
-        .bind(sandbox_id)
-        .fetch_optional(&self.pool)
+        let row = pplx_space_sandbox_teardown::observed_states::last_published_execution(
+            &self.pool, sandbox_id,
+        )
         .await
         .db_context("failed to read the sandbox's published execution")?;
-        Ok(row.map(Into::into))
+        Ok(row.map(|row| RecordedExecutionRow::from(row).into()))
     }
 
     /// Every environment in the catalog that isn't retired, with its edges.
     pub(in crate::controllers::substrate::kubernetes) async fn unretired_runtime_environments(
         &self,
     ) -> Result<Vec<CatalogEnvironment>, SubstrateError> {
-        let rows: Vec<CatalogRow> = sqlx::query_as(sql!(
-            "SELECT environment_ref, runtime, runtime_version, kernel_version,
-                    state_format_name, state_format_version, upgrade_edges, memory_edges
-               FROM runtime_environments
-              WHERE retired_at IS NULL
-              ORDER BY environment_ref"
-        ))
-        .fetch_all(&self.pool)
-        .await
-        .db_context("failed to read the runtime environment catalog")?;
+        let rows = pplx_space_runtime_environment_catalog_store::unretired_environments(&self.pool)
+            .await
+            .db_context("failed to read the runtime environment catalog")?;
         rows.into_iter()
             .map(|row| {
-                Ok(CatalogEnvironment {
-                    reference: catalog_reference(&row.environment_ref)?,
-                    runtime: row.runtime,
-                    runtime_version: row.runtime_version,
-                    kernel_version: row.kernel_version,
-                    state_format_name: row.state_format_name,
-                    state_format_version: row.state_format_version,
-                    upgrade_edges: row
-                        .upgrade_edges
-                        .iter()
-                        .map(|edge| catalog_reference(edge))
-                        .collect::<Result<_, _>>()?,
-                    memory_edges: row
-                        .memory_edges
-                        .iter()
-                        .map(|edge| catalog_reference(edge))
-                        .collect::<Result<_, _>>()?,
+                CatalogEnvironment::from_row(row).map_err(|error| SubstrateError::Failed {
+                    message: error.to_string(),
                 })
             })
             .collect()

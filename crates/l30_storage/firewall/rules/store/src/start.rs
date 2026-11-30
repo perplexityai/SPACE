@@ -20,11 +20,12 @@ use std::fmt;
 use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_firewall_rules_model::{FirewallRuleRevision, RuleRevisionDiff, diff};
 use pplx_space_firewall_rules_protocol::{DecodeError, decode_revision, encode_revision};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_rollout_queue::HeaderPhase;
 use pplx_space_sql_locator::sql;
-use sqlx::{Connection, PgConnection};
 
-use crate::{ItemPhase, RevisionId, RolloutId, end_transaction, rollout_phase};
+use crate::read::{StoredStateError, read_revision};
+use crate::{ItemPhase, RevisionId, RolloutId, end_db_transaction, rollout_phase};
 
 #[cfg(test)]
 mod tests;
@@ -57,13 +58,16 @@ impl From<Option<RevisionId>> for AdoptedRevision {
 pub struct StartRollout {
     /// The trusted operator, recorded as the header's creator and updater.
     pub actor: UserId,
-    /// Why: 1 to 1024 characters, which the schema checks.
+    /// Why: 1 to [`REASON_MAX_CHARS`] characters with no NUL.
     pub reason: String,
     /// The complete candidate. It must pass the protocol's strict decoder.
     pub revision: FirewallRuleRevision,
     /// The default the operator reviewed the candidate against.
     pub expected_adopted: AdoptedRevision,
 }
+
+/// The most characters a reason may hold, matching the schema's `CHECK`.
+pub const REASON_MAX_CHARS: usize = 1024;
 
 /// A committed start. Its rollout proves nothing yet, and one with no
 /// targets never will: completing it isn't evidence for adoption.
@@ -93,6 +97,8 @@ pub enum Review {
 pub enum StartError {
     #[error(transparent)]
     Invalid(DecodeError),
+    #[error("the reason must be 1 to {REASON_MAX_CHARS} characters with no NUL")]
+    InvalidReason,
     /// The default isn't the one expected; nothing was written.
     #[error("the adopted firewall default is {adopted}, not the expected one")]
     Stale { adopted: AdoptedRevision },
@@ -109,12 +115,14 @@ pub enum StartError {
          qualification is approved"
     )]
     NotEnabled,
-    #[error("stored firewall revision {id} doesn't decode: {source}")]
-    StoredRevision { id: RevisionId, source: DecodeError },
-    #[error("the firewall_rules_control row is missing")]
-    MissingControlRow,
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Stored(#[from] StoredStateError),
+}
+
+impl From<DbError> for StartError {
+    fn from(error: DbError) -> Self {
+        Self::Stored(error.into())
+    }
 }
 
 impl StartError {
@@ -126,7 +134,7 @@ impl StartError {
         {
             return Self::SlotTaken;
         }
-        Self::Database(error)
+        DbError::from(error).into()
     }
 }
 
@@ -134,7 +142,7 @@ impl StartError {
 trait Targets {
     /// Every enrolled node, offline ones included, read once under the
     /// control lock.
-    async fn enrolled(&mut self, tx: &mut PgConnection) -> Result<Vec<NodeId>, StartError>;
+    async fn enrolled(&mut self, tx: &mut Tx<'_>) -> Result<Vec<NodeId>, StartError>;
 
     /// Refuse unless every node can enforce the whole candidate, rules
     /// unchanged from the default included. No I/O: the control lock is held.
@@ -148,7 +156,7 @@ trait Targets {
 struct Unapproved;
 
 impl Targets for Unapproved {
-    async fn enrolled(&mut self, _tx: &mut PgConnection) -> Result<Vec<NodeId>, StartError> {
+    async fn enrolled(&mut self, _tx: &mut Tx<'_>) -> Result<Vec<NodeId>, StartError> {
         Err(StartError::NotEnabled)
     }
 
@@ -160,42 +168,48 @@ impl Targets for Unapproved {
 
 /// Start rolling `start.revision` out as a canary, if the adopted default is
 /// `start.expected_adopted` and no rollout is unfinished. Commits before it
-/// returns; on any error nothing is written.
-pub async fn start_rollout(
-    conn: &mut PgConnection,
-    start: &StartRollout,
-) -> Result<StartedRollout, StartError> {
-    start_with(conn, start, &mut Unapproved).await
+/// returns; on any error nothing is written. Opens a transaction on `db`.
+///
+/// The transaction must run at `READ COMMITTED`, Postgres's default;
+/// `db.begin()` sets no isolation level of its own. Under `REPEATABLE READ`
+/// or `SERIALIZABLE` its snapshot can predate the control lock, so a read
+/// after the lock would miss what the lock's previous holder committed: the
+/// slot check could miss a rollout it started, and the targets a node it
+/// enrolled.
+pub async fn start_rollout(db: &Db, start: &StartRollout) -> Result<StartedRollout, StartError> {
+    start_with(db, start, &mut Unapproved).await
 }
 
 async fn start_with(
-    conn: &mut PgConnection,
+    db: &Db,
     start: &StartRollout,
     targets: &mut impl Targets,
 ) -> Result<StartedRollout, StartError> {
+    // Refused before any lock, so a bad request isn't reported as disabled.
+    let chars = start.reason.chars().count();
+    if !(1..=REASON_MAX_CHARS).contains(&chars) || start.reason.contains('\0') {
+        return Err(StartError::InvalidReason);
+    }
     // A revision built in code may break nft's limits, which only the
     // decoder checks.
     let document = encode_revision(&start.revision);
     let candidate = decode_revision(&document).map_err(StartError::Invalid)?;
-    // Its own transaction at READ COMMITTED, so each read after the control
-    // lock sees what the lock's previous holder committed.
-    let mut tx = conn
-        .begin_with(sql!("BEGIN ISOLATION LEVEL READ COMMITTED"))
-        .await?;
+    let mut tx = db.begin().await?;
     let started = start_in(&mut tx, start, &candidate, &document, targets).await;
-    end_transaction(tx, started).await
+    end_db_transaction(tx, started).await
 }
 
 async fn start_in(
-    tx: &mut PgConnection,
+    tx: &mut Tx<'_>,
     start: &StartRollout,
     candidate: &FirewallRuleRevision,
     document: &str,
     targets: &mut impl Targets,
 ) -> Result<StartedRollout, StartError> {
     let adopted = lock_control(&mut *tx)
-        .await?
-        .ok_or(StartError::MissingControlRow)?;
+        .await
+        .map_err(DbError::from)?
+        .ok_or(StoredStateError::MissingControlRow)?;
     let adopted = AdoptedRevision::from(adopted);
     if adopted != start.expected_adopted {
         return Err(StartError::Stale { adopted });
@@ -204,8 +218,9 @@ async fn start_in(
     if let Some(in_progress) = sqlx::query_scalar::<_, RolloutId>(sql!(
         "SELECT id FROM firewall_rules_rollouts WHERE unfinished_slot IS NOT NULL"
     ))
-    .fetch_optional(&mut *tx)
-    .await?
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?
     {
         return Err(StartError::RolloutInProgress(in_progress));
     }
@@ -213,7 +228,10 @@ async fn start_in(
         AdoptedRevision::NoRevision => Review::FirstPush,
         AdoptedRevision::Revision(base) => Review::Against {
             base,
-            diff: diff(&read_revision(&mut *tx, base).await?, candidate),
+            diff: diff(
+                &read_revision((&mut *tx).into_sqlx(), base).await?,
+                candidate,
+            ),
         },
     };
 
@@ -227,8 +245,9 @@ async fn start_in(
     ))
     .bind(revision_id)
     .bind(document)
-    .execute(&mut *tx)
-    .await?;
+    .execute((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
     let rollout_id = RolloutId(uuid::Uuid::now_v7());
     let generation = sqlx::query_scalar::<_, i64>(sql!(
         "INSERT INTO firewall_rules_rollouts (
@@ -243,7 +262,7 @@ async fn start_in(
     .bind(rollout_phase(HeaderPhase::Canary))
     .bind(&start.reason)
     .bind(start.actor)
-    .fetch_one(&mut *tx)
+    .fetch_one((&mut *tx).into_sqlx())
     .await
     .map_err(StartError::from_header_insert)?;
     // Attempts, lease, issuance and schedule keep their empty defaults.
@@ -254,13 +273,14 @@ async fn start_in(
     .bind(rollout_id)
     .bind(nodes.iter().map(|node| node.as_uuid()).collect::<Vec<_>>())
     .bind(ItemPhase::Pending.as_str())
-    .execute(&mut *tx)
-    .await?;
+    .execute((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
     // The schema keeps it non-negative; report a violation rather than guess.
     let generation = u64::try_from(generation).map_err(|_| {
-        sqlx::Error::Decode(
+        DbError::from(sqlx::Error::Decode(
             format!("firewall rules rollout {rollout_id} has a negative generation").into(),
-        )
+        ))
     })?;
     Ok(StartedRollout {
         revision_id,
@@ -272,30 +292,13 @@ async fn start_in(
 
 /// Lock the control row and read the default. `None` when the row is
 /// missing, an invariant break, never seeded here.
-async fn lock_control(tx: &mut PgConnection) -> Result<Option<Option<RevisionId>>, sqlx::Error> {
+async fn lock_control(tx: &mut Tx<'_>) -> Result<Option<Option<RevisionId>>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<RevisionId>>(sql!(
         "SELECT enrollment_default_revision_id
          FROM firewall_rules_control
          WHERE singleton
          FOR UPDATE"
     ))
-    .fetch_optional(tx)
+    .fetch_optional(tx.into_sqlx())
     .await
-}
-
-/// Read revision `id` back through the protocol's strict decoder.
-async fn read_revision(
-    executor: impl sqlx::PgExecutor<'_>,
-    id: RevisionId,
-) -> Result<FirewallRuleRevision, StartError> {
-    let document = sqlx::query_scalar::<_, String>(sql!(
-        "SELECT jsonb_build_object(
-                    'schema_version', ruleset_format_version, 'rules', ruleset)::text
-         FROM firewall_rules_revisions
-         WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_one(executor)
-    .await?;
-    decode_revision(&document).map_err(|source| StartError::StoredRevision { id, source })
 }

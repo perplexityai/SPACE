@@ -158,15 +158,18 @@ async fn failed_backup_attempt(
     pool: &PgPool,
     attempt_id: BackupAttemptId,
 ) -> Result<Option<String>, ForkExecutionError> {
-    let row = sqlx::query_as::<_, (String, Option<String>)>(pplx_space_sql_locator::sql!(
-        "SELECT state, failure_reason FROM snapshots WHERE id = $1"
-    ))
-    .bind(attempt_id.as_uuid())
-    .fetch_optional(pool)
+    let row = pplx_space_snapshot_store::attempt::status(
+        pool,
+        SnapshotId::from_uuid(attempt_id.as_uuid()),
+    )
     .await
     .map_err(ForkExecutionError::retry_error)?;
 
-    let Some((state, reason)) = row else {
+    let Some(pplx_space_snapshot_store::attempt::AttemptStatus {
+        state,
+        failure_reason: reason,
+    }) = row
+    else {
         return Ok(None);
     };
     let state: SnapshotState = state.parse().map_err(ForkExecutionError::retry_error)?;
@@ -469,23 +472,29 @@ impl ForkSandboxOperationExecutor {
             frozen_source_template_reference(&source_template_id, source.content_hash.as_deref())?;
         let execution_generation =
             frozen_execution_generation(source.active_execution_generation, lifecycle)?;
+        let source_egress_profiles = crate::egress_profiles::load(self.store.pool(), source.id)
+            .await
+            .map_err(ForkExecutionError::retry_error)?;
+        let (egress_profiles, added_egress_profiles) = match payload.egress_profile_additions() {
+            Some(additions) => source_egress_profiles.extend_with(additions),
+            None => (source_egress_profiles, Default::default()),
+        };
         let target_config = ForkTargetConfig {
             volume_encryption: source.volume_encryption,
-            egress_profiles: crate::egress_profiles::load(self.store.pool(), source.id)
-                .await
-                .map_err(ForkExecutionError::retry_error)?,
+            egress_profiles,
+            added_egress_profiles,
             template,
             source_template_id: Some(source_template_id),
             runtime: None,
-            env: source.env.0,
-            metadata: source.metadata.0,
+            env: source.env,
+            metadata: source.metadata,
             vcpu: source.vcpu.and_then(|value| u32::try_from(value).ok()),
             memory_mib: source
                 .memory_mib
                 .and_then(|value| u32::try_from(value).ok()),
             disk_mib: source.disk_mib.and_then(|value| u32::try_from(value).ok()),
-            auto_lifecycle: source.auto_lifecycle.0,
-            network_policy: source.network_policy.map(|policy| policy.0),
+            auto_lifecycle: source.auto_lifecycle,
+            network_policy: source.network_policy,
         };
         let source_snapshot = if lifecycle == ForkSourceLifecycle::Suspended {
             Some(
@@ -1079,6 +1088,7 @@ impl ForkSandboxOperationExecutor {
                         RestoreForkDiskAsNewContext {
                             activating_client: payload.activating_client(),
                             volume_encryption: config.volume_encryption,
+                            added_egress_profiles: &config.added_egress_profiles,
                             sandbox_id: target_id,
                             federated,
                             operation_id: operation.id,

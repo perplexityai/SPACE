@@ -379,7 +379,12 @@ async fn an_abort_drops_the_upgrade_in_flight_and_drives_nothing_more() -> TestR
         },
         async {
             driver.wait_started().await;
-            store::abort_campaign(&db.pool, campaign, &store::PhaseChange::default()).await
+            store::abort_campaign(
+                &Db::from(db.pool.clone()),
+                campaign,
+                &store::PhaseChange::default(),
+            )
+            .await
         }
     );
 
@@ -456,7 +461,7 @@ async fn a_new_campaign_never_upgrades_a_subject_an_aborted_one_still_holds() ->
         reason: "move off a blocked environment".to_owned(),
         created_by: None,
     };
-    let aborted = store::create_campaign(&db.pool, &new_campaign()).await?;
+    let aborted = store::create_campaign(&Db::from(db.pool.clone()), &new_campaign()).await?;
     let found = subjects(1);
     let subject = found[0];
     let driver = FakeDriver {
@@ -472,8 +477,13 @@ async fn a_new_campaign_never_upgrades_a_subject_an_aborted_one_still_holds() ->
 
     assert_eq!(reconciler.tick().await.leased, 1);
     driver.wait_started().await;
-    store::abort_campaign(&db.pool, aborted, &store::PhaseChange::default()).await?;
-    let replacement = store::create_campaign(&db.pool, &new_campaign()).await?;
+    store::abort_campaign(
+        &Db::from(db.pool.clone()),
+        aborted,
+        &store::PhaseChange::default(),
+    )
+    .await?;
+    let replacement = store::create_campaign(&Db::from(db.pool.clone()), &new_campaign()).await?;
 
     // While the aborted campaign's lease lives, the new campaign records the
     // subject but doesn't lease it. Hold the lease live outright, so no tick
@@ -559,7 +569,7 @@ async fn a_dispatch_that_starts_after_its_lease_lapsed_never_runs_the_upgrade() 
     let campaign = insert_campaign(&db.pool, seed()).await?;
     let found = subjects(1);
     store::insert_pending(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         campaign,
         SubjectKind::TemplateRelease,
         &found,
@@ -567,7 +577,7 @@ async fn a_dispatch_that_starts_after_its_lease_lapsed_never_runs_the_upgrade() 
     )
     .await?;
     let lease = Duration::from_secs(1);
-    let leased = store::lease_items(&db.pool, campaign, lease, 10)
+    let leased = store::lease_items(&Db::from(db.pool.clone()), campaign, lease, 10)
         .await?
         .pop()
         .expect("leased");
@@ -604,7 +614,7 @@ async fn a_dispatch_past_its_item_deadline_never_runs_the_upgrade() -> TestResul
     let campaign = insert_campaign(&db.pool, seed()).await?;
     let found = subjects(1);
     store::insert_pending(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         campaign,
         SubjectKind::TemplateRelease,
         &found,
@@ -612,7 +622,7 @@ async fn a_dispatch_past_its_item_deadline_never_runs_the_upgrade() -> TestResul
     )
     .await?;
     let lease = Duration::from_secs(3);
-    let leased = store::lease_items(&db.pool, campaign, lease, 10)
+    let leased = store::lease_items(&Db::from(db.pool.clone()), campaign, lease, 10)
         .await?
         .pop()
         .expect("leased");
@@ -650,7 +660,7 @@ async fn a_dispatch_of_a_campaign_aborted_since_its_lease_never_runs_the_upgrade
     let campaign = insert_campaign(&db.pool, seed()).await?;
     let found = subjects(1);
     store::insert_pending(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         campaign,
         SubjectKind::TemplateRelease,
         &found,
@@ -659,7 +669,7 @@ async fn a_dispatch_of_a_campaign_aborted_since_its_lease_never_runs_the_upgrade
     .await?;
     let lease = Duration::from_secs(60);
     let leased_at = tokio::time::Instant::now();
-    let leased = store::lease_items(&db.pool, campaign, lease, 10)
+    let leased = store::lease_items(&Db::from(db.pool.clone()), campaign, lease, 10)
         .await?
         .pop()
         .expect("leased");
@@ -668,7 +678,12 @@ async fn a_dispatch_of_a_campaign_aborted_since_its_lease_never_runs_the_upgrade
         .into_iter()
         .find(|row| row.id == campaign)
         .expect("listed");
-    store::abort_campaign(&db.pool, campaign, &store::PhaseChange::default()).await?;
+    store::abort_campaign(
+        &Db::from(db.pool.clone()),
+        campaign,
+        &store::PhaseChange::default(),
+    )
+    .await?;
     let driver = FakeDriver::with_subjects(&found);
     let worker =
         super::super::worker::Worker::new(db.pool.clone(), lease, Duration::from_secs(900));

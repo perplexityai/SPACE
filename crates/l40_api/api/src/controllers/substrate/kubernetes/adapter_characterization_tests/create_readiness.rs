@@ -128,14 +128,14 @@ async fn active_attempt(pool: &PgPool, sandbox_id: SandboxId) -> Result<Option<U
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StalledGetOutcome {
-    ReadyOnWatch,
-    ReadyOnPoll,
+    ReadyOnReflector,
+    ReadyOnFallbackGet,
     PhaseElapsed,
 }
 
 #[rstest::rstest]
-#[case::watch_observes_the_running_pod(StalledGetOutcome::ReadyOnWatch)]
-#[case::polling_recovers_when_the_watch_ends(StalledGetOutcome::ReadyOnPoll)]
+#[case::reflector_observes_the_running_pod_without_pod_get(StalledGetOutcome::ReadyOnReflector)]
+#[case::degraded_fallback_recovers_after_a_stalled_get(StalledGetOutcome::ReadyOnFallbackGet)]
 #[case::the_phase_deadline_preempts_the_get(StalledGetOutcome::PhaseElapsed)]
 #[tokio::test(flavor = "current_thread")]
 async fn create_bounds_stalled_readiness_pod_gets(
@@ -148,23 +148,53 @@ async fn create_bounds_stalled_readiness_pod_gets(
     let sandbox_id = SandboxId::new();
     insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
     let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
+    let writer = Arc::new(Mutex::new(writer));
+    let (pod_events, events_tx, _subscribed) =
+        super::super::pod_reflector::PodEvents::for_test_with_sender();
+    let pod_reflector_ready = super::super::pod_reflector::ReflectorReady::new();
+    if expected == StalledGetOutcome::ReadyOnReflector {
+        let mut guard = writer.lock().unwrap();
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::Init);
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
+        pod_reflector_ready.mark_ready();
+    }
     let pod_name = Arc::new(Mutex::new(String::new()));
     let reply_pod_name = Arc::clone(&pod_name);
+    let reply_writer = Arc::clone(&writer);
+    let reply_events_tx = events_tx.clone();
     let pod_gets = AtomicUsize::new(0);
-    let stalled_gets = if expected == StalledGetOutcome::ReadyOnPoll {
-        2
-    } else {
-        1
-    };
     let (client, log) = scripted_kube_client(move |request| {
         let mut pod_name = reply_pod_name.lock().unwrap();
         match request.method {
             Method::POST if request.path == PODS_PATH => {
                 *pod_name = requested_pod_name(request);
-                pod_reply(&running_pod(&pod_name, sandbox_id, None))
+                let created_name = pod_name.clone();
+                let pending = sandbox_pod(
+                    &created_name,
+                    &format!("{created_name}-uid"),
+                    sandbox_id,
+                    1,
+                    "Pending",
+                    None,
+                );
+                if expected == StalledGetOutcome::ReadyOnReflector {
+                    let writer = Arc::clone(&reply_writer);
+                    let events_tx = reply_events_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::task::yield_now().await;
+                        let ready = running_pod(&created_name, sandbox_id, Some(WORKER_NODE));
+                        writer.lock().unwrap().apply_watcher_event(
+                            &kube::runtime::watcher::Event::Apply(ready.into()),
+                        );
+                        let _ = events_tx.send(created_name);
+                    });
+                }
+                pod_reply(&pending)
             }
             Method::GET if request.path == pod_path(&pod_name) => {
-                if pod_gets.fetch_add(1, Ordering::Relaxed) < stalled_gets {
+                let attempt = pod_gets.fetch_add(1, Ordering::Relaxed);
+                if attempt == 0 {
                     KubeReply::Hang
                 } else if expected == StalledGetOutcome::PhaseElapsed {
                     kube_status(StatusCode::NOT_FOUND, "NotFound")
@@ -172,21 +202,15 @@ async fn create_bounds_stalled_readiness_pod_gets(
                     pod_reply(&running_pod(&pod_name, sandbox_id, Some(WORKER_NODE)))
                 }
             }
-            Method::GET
-                if request.path == PODS_PATH && expected == StalledGetOutcome::ReadyOnPoll =>
-            {
-                KubeReply::WatchEvents(vec![])
-            }
-            Method::GET if request.path == PODS_PATH => {
-                KubeReply::WatchEvents(vec![serde_json::json!({
-                    "type": "MODIFIED",
-                    "object": running_pod(&pod_name, sandbox_id, Some(WORKER_NODE)),
-                })])
-            }
             _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
         }
     });
     let mut substrate = substrate_on(db.pool.clone(), client, &worker);
+    substrate.pod_store = pod_store;
+    substrate.pod_network_slots = pod_indexes.network_slots;
+    substrate.pod_client_index = pod_indexes.client_pods;
+    substrate.pod_reflector_ready = pod_reflector_ready;
+    substrate.pod_events = pod_events;
     if expected == StalledGetOutcome::PhaseElapsed {
         substrate.budgets.readiness_pod_get = Duration::from_secs(1);
     } else {
@@ -203,34 +227,55 @@ async fn create_bounds_stalled_readiness_pod_gets(
         .map_err(|_| "create exceeded its readiness and cleanup budgets")?;
     let gets = requests_matching(&log, &Method::GET);
     let watched = gets.iter().any(|r| r.path == PODS_PATH);
-    if expected == StalledGetOutcome::PhaseElapsed {
-        let Err(error) = outcome else {
-            panic!("expected the IP readiness phase to expire, but create succeeded");
-        };
-        assert!(
-            matches!(
-                error,
-                SubstrateError::Timeout {
-                    phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
-                    ..
-                }
-            ),
-            "expected the IP readiness phase to expire: {error:?}"
-        );
-        assert!(!watched, "the elapsed phase has no time left to watch");
-    } else {
-        let outcome = outcome?;
-        assert_eq!(outcome.active_node_id, Some(worker_node_id()));
-        assert!(
-            outcome.binding.is_some(),
-            "create must observe a reachable pod"
-        );
-        assert!(watched, "start the pod watch after the stalled GET");
-    }
-    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    assert!(!watched, "pre-IP readiness must never open a per-pod watch");
     let pod_name = pod_name.lock().unwrap();
     let named_pod_path = pod_path(&pod_name);
-    assert!(gets.iter().filter(|r| r.path == named_pod_path).count() > stalled_gets);
+    let pod_get_count = gets.iter().filter(|r| r.path == named_pod_path).count();
+    match expected {
+        StalledGetOutcome::PhaseElapsed => {
+            let Err(error) = outcome else {
+                panic!("expected the IP readiness phase to expire, but create succeeded");
+            };
+            assert!(
+                matches!(
+                    error,
+                    SubstrateError::Timeout {
+                        phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
+                        ..
+                    }
+                ),
+                "expected the IP readiness phase to expire: {error:?}"
+            );
+            // 1 readiness fallback GET preempted by the phase deadline + 1
+            // preserve-decision GET (`NotFound`) on the failure path.
+            assert_eq!(pod_get_count, 2);
+        }
+        StalledGetOutcome::ReadyOnReflector => {
+            let outcome = outcome?;
+            assert_eq!(outcome.active_node_id, Some(worker_node_id()));
+            assert!(
+                outcome.binding.is_some(),
+                "create must observe a reachable pod"
+            );
+            assert_eq!(
+                pod_get_count, 0,
+                "healthy reflector readiness must not GET the pod"
+            );
+        }
+        StalledGetOutcome::ReadyOnFallbackGet => {
+            let outcome = outcome?;
+            assert_eq!(outcome.active_node_id, Some(worker_node_id()));
+            assert!(
+                outcome.binding.is_some(),
+                "create must observe a reachable pod"
+            );
+            assert!(
+                pod_get_count >= 2,
+                "degraded fallback must retry after the stalled GET: {pod_get_count}"
+            );
+        }
+    }
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
     Ok(())
 }
 
@@ -654,233 +699,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
     Ok(())
 }
 
-// ── node refusal ────────────────────────────────────────────────────────────
-
-const EVENTS_PATH: &str = "/api/v1/namespaces/space/events";
-
-/// Kubelet's event for a sandbox whose disk is smaller than its template's
-/// rootfs, as the shim and node-manager word it.
-const INVALID_DISK_REFUSAL: &str = "Failed to create pod sandbox: rpc error: code = \
-    InvalidArgument desc = failed to start sandbox \"0123\": failed to create containerd task: \
-    failed to create shim task: sbx-manager Wake [space-err=InvalidArgument]: prepare sandbox \
-    failed: code: 'Client specified an invalid argument', message: \"rootfs_size_mb=300 is \
-    smaller than cloned rootfs size 451 MiB\"";
-
-/// A refusal another attempt can get past.
-const RETRYABLE_REFUSAL: &str = "Failed to create pod sandbox: rpc error: code = Unavailable \
-    desc = failed to create shim task: sbx-manager Wake [space-err=Unavailable]: node-manager \
-    is restarting";
-
-const MEMORY_REFUSAL: &str = "Failed to create pod sandbox: rpc error: code = ResourceExhausted \
-    desc = sbx-manager Wake [space-err=ResourceExhausted]: network allocate failed: \
-    node memory admission refused: insufficient node memory";
-const QUEUE_REFUSAL: &str = "Failed to create pod sandbox: rpc error: code = ResourceExhausted \
-    desc = sbx-manager Wake [space-err=ResourceExhausted]: lifecycle queue full";
-
-/// What the node records for the create's pod sandbox, and how the apiserver
-/// answers the create's watch of those events.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum NodeRefusal {
-    /// The node refuses the request as invalid.
-    Invalid,
-    /// The node refuses for a reason another attempt can get past.
-    Retryable,
-    /// The node refuses the request as invalid, and the apiserver throttles
-    /// the first watch of the pod's events.
-    InvalidAfterThrottledWatch,
-    Memory,
-    MemoryWithFlagOff,
-    MemoryWithFlagUnset,
-    QueueFull,
-}
-
-/// Invalid requests and opt-in memory refusals fail with the node's reason,
-/// delete the pod and retire its execution. Other refusals leave kubelet to
-/// retry until the readiness deadline. Events come from a pod-scoped watch,
-/// including after the apiserver throttles it.
-#[rstest::rstest]
-#[case::invalid_request_fails_the_create(NodeRefusal::Invalid)]
-#[case::other_refusals_wait_for_the_deadline(NodeRefusal::Retryable)]
-#[case::a_throttled_watch_is_watched_again(NodeRefusal::InvalidAfterThrottledWatch)]
-#[case::memory_refusal_is_retryable(NodeRefusal::Memory)]
-#[case::memory_refusal_waits_with_flag_off(NodeRefusal::MemoryWithFlagOff)]
-#[case::memory_refusal_waits_by_default(NodeRefusal::MemoryWithFlagUnset)]
-#[case::queue_full_keeps_kubelet_retry(NodeRefusal::QueueFull)]
-#[tokio::test(flavor = "current_thread")]
-async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult {
-    let enabled = if matches!(
-        refusal,
-        NodeRefusal::Invalid | NodeRefusal::MemoryWithFlagOff
-    ) {
-        "false"
-    } else {
-        "true"
-    };
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files_and(&[(
-        "SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION",
-        (refusal != NodeRefusal::MemoryWithFlagUnset).then(|| std::ffi::OsStr::new(enabled)),
-    )]) {
-        return Ok(());
-    }
-    let fails_fast = matches!(
-        refusal,
-        NodeRefusal::Invalid | NodeRefusal::InvalidAfterThrottledWatch | NodeRefusal::Memory
-    );
-    let message = match refusal {
-        NodeRefusal::Invalid | NodeRefusal::InvalidAfterThrottledWatch => INVALID_DISK_REFUSAL,
-        NodeRefusal::Memory | NodeRefusal::MemoryWithFlagOff | NodeRefusal::MemoryWithFlagUnset => {
-            MEMORY_REFUSAL
-        }
-        NodeRefusal::QueueFull => QUEUE_REFUSAL,
-        NodeRefusal::Retryable => RETRYABLE_REFUSAL,
-    };
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
-    let worker = start_scripted_worker(ScriptedWorkerConfig::new([(
-        SPACED_WAIT_READY,
-        ScriptedReply::Hang,
-    )]))
-    .await?;
-
-    let pod_name: Arc<Mutex<Option<String>>> = Arc::default();
-    let event_watches = Arc::new(AtomicUsize::new(0));
-    let reply_pod_name = Arc::clone(&pod_name);
-    let reply_event_watches = Arc::clone(&event_watches);
-    let (client, log) = scripted_kube_client_async(move |request| {
-        let pod_name = Arc::clone(&reply_pod_name);
-        let event_watches = Arc::clone(&reply_event_watches);
-        async move {
-            let name = pod_name.lock().unwrap().clone();
-            let pending = |name: &str| {
-                pod_reply(&sandbox_pod(
-                    name,
-                    &format!("{name}-uid"),
-                    sandbox_id,
-                    1,
-                    "Pending",
-                    None,
-                ))
-            };
-            match request.method {
-                Method::POST if request.path == PODS_PATH => {
-                    let name = requested_pod_name(&request);
-                    *pod_name.lock().unwrap() = Some(name.clone());
-                    pending(&name)
-                }
-                // The per-pod watch never reports an IP.
-                Method::GET if request.path == PODS_PATH => KubeReply::Hang,
-                Method::GET if name.as_deref().map(pod_path).as_ref() == Some(&request.path) => {
-                    pending(name.as_deref().expect("the pod was created"))
-                }
-                Method::GET if request.path == EVENTS_PATH => {
-                    let name = name.expect("events are watched after the pod is created");
-                    let watch = event_watches.fetch_add(1, Ordering::SeqCst);
-                    if refusal == NodeRefusal::InvalidAfterThrottledWatch && watch == 0 {
-                        return kube_status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests");
-                    }
-                    KubeReply::WatchEvents(vec![serde_json::json!({
-                        "type": "ADDED",
-                        "object": {
-                            "apiVersion": "v1",
-                            "kind": "Event",
-                            "metadata": { "name": format!("{name}.1"), "namespace": "space" },
-                            "involvedObject": {
-                                "kind": "Pod",
-                                "name": name,
-                                "uid": format!("{name}-uid"),
-                            },
-                            "reason": "FailedCreatePodSandBox",
-                            "message": message,
-                            "type": "Warning",
-                        },
-                    })])
-                }
-                Method::DELETE if name.as_deref().map(pod_path).as_ref() == Some(&request.path) => {
-                    kube_status(StatusCode::OK, "Success")
-                }
-                _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
-            }
-        }
-    });
-    let mut substrate = substrate_on(db.pool.clone(), client, &worker);
-    substrate.k8s.create_data_plane_ready_timeout = Duration::from_secs(60);
-    if fails_fast {
-        // Only the refusal can end the wait inside the test's bound.
-        substrate.budgets = phase_ending_budgets(substrate.budgets);
-    } else {
-        substrate.budgets.create_ready = Duration::from_millis(500);
-    }
-    let inputs = CreateInputs::new();
-    let template_ref = inputs.template_ref();
-
-    let started = Instant::now();
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(15),
-        substrate.create_execution(inputs.create_request(sandbox_id, &template_ref)),
-    )
-    .await
-    .map_err(|_| "the create must end")?;
-    let elapsed = started.elapsed();
-    let error = outcome.err().ok_or("the pod never got an IP")?;
-    let pod_name = pod_name
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("the pod was created");
-    let event_reads: Vec<_> = requests_matching(&log, &Method::GET)
-        .into_iter()
-        .filter(|request| request.path == EVENTS_PATH)
-        .collect();
-    assert!(!event_reads.is_empty(), "the wait reads its pod's events");
-    for read in &event_reads {
-        let query = read.query.as_deref().unwrap_or_default();
-        assert!(
-            query.contains("watch=true")
-                && query.contains("resourceVersion=0")
-                && query.contains(&format!("{pod_name}-uid")),
-            "each read is a watch of the pod's events from the apiserver's cache: {query}"
-        );
-    }
-    if !fails_fast {
-        assert!(
-            matches!(error, SubstrateError::Timeout { .. }),
-            "expected the readiness deadline, got {error:?}"
-        );
-        return Ok(());
-    }
-
-    match (&error, refusal) {
-        (SubstrateError::Unavailable { message }, NodeRefusal::Memory) => {
-            assert!(message.contains("node memory admission refused"));
-        }
-        (
-            SubstrateError::InvalidRequest { message },
-            NodeRefusal::Invalid | NodeRefusal::InvalidAfterThrottledWatch,
-        ) => {
-            assert!(message.contains("smaller than cloned rootfs size 451 MiB"));
-        }
-        _ => panic!("expected the node's refusal, got {error:?}"),
-    }
-    // Far inside the production readiness budget, with room for a throttled
-    // watch's re-watch delay and a loaded runner. The watch assertion above,
-    // not this bound, is what rules out polling.
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "the refusal, not the readiness budget, ends the create: {elapsed:?}"
-    );
-    let deletes = requests_matching(&log, &Method::DELETE);
-    let [delete] = deletes.as_slice() else {
-        panic!("expected one pod delete, got {deletes:?}");
-    };
-    assert_eq!(delete.path, pod_path(&pod_name));
-    assert_eq!(
-        active_execution_count(&db.pool, sandbox_id).await?,
-        0,
-        "the execution must be retired"
-    );
-    Ok(())
-}
+mod node_refusal;
 
 // ── joined create ───────────────────────────────────────────────────────────
 
@@ -948,8 +767,6 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
                         )),
                     }
                 }
-                // The per-pod watch never reports an IP.
-                (Method::GET, _) if request.path == PODS_PATH => KubeReply::Hang,
                 _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
             }
         }

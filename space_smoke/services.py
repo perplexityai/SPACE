@@ -8,10 +8,10 @@ import secrets
 import shutil
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from functools import partial
-from threading import Lock
+from threading import Event, Lock
 from typing import Any, Protocol, TypeVar, cast
 
 from space_smoke.adapters import (
@@ -22,6 +22,7 @@ from space_smoke.adapters import (
     validate_loopback_environment,
 )
 from space_smoke.capabilities import (
+    DrainV2Control,
     ColdEvictionControl,
     CommandSandbox,
     CommandSandboxFactory,
@@ -66,8 +67,10 @@ from space_smoke.native_recovery import KindNativeHardeningFixture
 from space_smoke.runtime import (
     Compensation,
     ScenarioContext,
+    ScenarioTimedOut,
     SmokeConfigurationError,
     SubprocessExecutor,
+    cleanup_seconds_left,
 )
 from space_smoke.execution_environment import ExecutionEnvironmentAdmission
 from space_smoke.template_build import build_dedicated_template
@@ -96,6 +99,12 @@ class ScenarioDefinition(Protocol):
 
 Fixture = TypeVar("Fixture")
 SANDBOX_CREATE_ATTEMPTS = 3
+# What a run-owned Native create's delete keeps of cleanup's time for its
+# own label lookup once it stops waiting for the create call to return: a
+# list request or two within Native's 15 s request timeout.
+CREATE_LOOKUP_SECONDS = 20.0
+# How long that delete waits for the call when cleanup has no deadline.
+CREATE_RETURN_WAIT_SECONDS = 120.0
 SANDBOX_CREATE_RETRY_SECONDS = 1.0
 KIND_BACKEND = "kind"
 DEPLOYED_BACKEND = "deployed"
@@ -105,6 +114,10 @@ NATIVE_API_SURFACE = "native"
 # Set by the suite runner on the scenarios it launches once its own bootstrap
 # has passed; a scenario run on its own does every bootstrap check itself.
 SUITE_BOOTSTRAPPED_ENV = "SPACE_SMOKE_SUITE_BOOTSTRAPPED"
+# The ECW credential the suite runner seeded on Kind for its scenarios and
+# deletes once they end, in place of one each scenario seeds and deletes. A
+# BYOK scenario seeds its own still: its key belongs to its own organization.
+SUITE_ECW_API_KEY_ENV = "SPACE_SMOKE_SUITE_ECW_API_KEY"
 
 
 @dataclass(frozen=True)
@@ -160,6 +173,16 @@ class SmokeServices:
             )
         return self.bench.rust_build()
 
+    def drain_v2_enabled(self) -> bool:
+        """Whether the Kind bench's public API runs drain v2
+        (`SPACE_DRAIN_V2_ENABLED`), read from the cluster."""
+
+        if self.bench is None:
+            raise SmokeConfigurationError(
+                "whether drain v2 is on is only readable on the kind backend"
+            )
+        return self.bench.drain_v2_enabled()
+
     def substrate(self) -> str:
         """The control-plane substrate (`kubernetes` or `direct`) the Kind bench runs."""
 
@@ -211,6 +234,13 @@ class SmokeServices:
             fixture._leader_election_control = cast(Any, kind)
             fixture._drain_gate_control = cast(Any, kind)
             fixture._console_control = cast(Any, kind)
+            fixture._execution_environment_control = cast(Any, kind)
+            fixture._campaign_control = cast(Any, kind)
+            fixture._environment_placement_gate_control = cast(Any, kind)
+            if isinstance(self.ecw, EcwSdk):
+                fixture._ecw_creator = self.ecw
+                fixture._warm_pool_policy_ecw = self.ecw
+            fixture._warm_pool_policy_control = cast(Any, kind)
             if isinstance(kind, KindHarness) and isinstance(self.ecw, EcwSdk):
                 from space_smoke.private_template_build import PrivateTemplateBuildAssertions
 
@@ -457,6 +487,7 @@ class SmokeServices:
             fixture._startup_recovery_control = cast(Any, kind)
             fixture._drain_gate_control = cast(Any, kind)
             fixture._console_control = cast(Any, kind)
+            fixture._campaign_control = cast(Any, kind)
             fixture._suspend_codec_control = cast(Any, kind)
             fixture._telemetry_control = cast(Any, kind)
             fixture._leader_election_control = cast(Any, kind)
@@ -464,6 +495,8 @@ class SmokeServices:
             fixture._storage_exchange_control = cast(Any, kind)
             fixture._template_selector = template
             fixture._execution_environment = admission
+            fixture._execution_environment_control = cast(Any, kind)
+            fixture._environment_placement_gate_control = cast(Any, kind)
             fixture._warm_pool_observer = cast(Any, kind)
             fixture._warm_pool_candidate = warm_pool_candidate
             if isinstance(kind, KindHarness) and isinstance(self.ecw, EcwSdk):
@@ -527,6 +560,79 @@ class SmokeServices:
         context.record("sandbox_id", sandbox_ids[0])
         context.record("sandbox_ids", sandbox_ids)
         collection = _NativeScenarioSandboxes(native, tuple(sandboxes))
+
+        def create_owned_sandbox(
+            *,
+            idle_timeout: str | None = None,
+            auto_lifecycle: Mapping[str, object] | None = None,
+        ) -> DurableLifecycleSandbox:
+            # Cleanup owns the create until the create call returns, or until
+            # cleanup's own deadline: its delete is armed before the request.
+            # In cleanup it waits until the API has answered with the id or the
+            # call has returned (it may be a `run_concurrently` worker that
+            # outlived its interrupt), within the time cleanup has left less
+            # `CREATE_LOOKUP_SECONDS`, so a create blocked after its answer (in
+            # its readiness wait, say) holds nobody's budget. It reads whether
+            # the call had returned, then deletes by the answered id, else
+            # looks the create's label up once and reads the id again, since
+            # the answer may land during the lookup, even one that fails; a
+            # lookup that fails with no answer fails cleanup with its own
+            # error, and cleanup's deadline is never caught. Only when nothing
+            # was found and the call had not returned does cleanup fail, by
+            # name; the next run's leftover check reports what it may still
+            # store. Native create also deletes a sandbox whose wait failed.
+            instance = uuid.uuid4().hex
+            accepted: list[DurableLifecycleSandbox] = []
+            returned = Event()
+            known = Event()
+
+            def on_accepted(sandbox: DurableLifecycleSandbox) -> None:
+                accepted.append(sandbox)
+                known.set()
+
+            def delete_created() -> None:
+                left = cleanup_seconds_left()
+                known.wait(
+                    CREATE_RETURN_WAIT_SECONDS if left is None else max(0.0, left - CREATE_LOOKUP_SECONDS)
+                )
+                done = returned.is_set()
+                found = None
+                if not accepted:
+                    try:
+                        found = native.sandbox_labelled("space_smoke_instance", instance)
+                    except ScenarioTimedOut:
+                        raise
+                    except Exception:
+                        if not accepted:
+                            raise
+                targets = accepted[:1] or ([found] if found is not None else [])
+                for sandbox in targets:
+                    native.delete(sandbox)
+                if not targets and not done:
+                    raise RuntimeError(
+                        f"create space_smoke_instance={instance} still in flight when cleanup ended; "
+                        "left for the leftover check"
+                    )
+
+            context.scope.defer(
+                f"delete the Native sandbox labelled space_smoke_instance={instance}",
+                delete_created,
+                critical=True,
+            )
+            try:
+                return cast(
+                    DurableLifecycleSandbox,
+                    native.create(
+                        {**run_metadata, "space_smoke_instance": instance},
+                        idle_timeout=idle_timeout,
+                        auto_lifecycle=auto_lifecycle,
+                        accepted=on_accepted,
+                    ),
+                )
+            finally:
+                returned.set()
+                known.set()
+
         return CommandSandboxFixture(
             context,
             sandboxes[0],
@@ -546,6 +652,8 @@ class SmokeServices:
             _stopped_replacement_control=(
                 cast(StoppedReplacementControl, kind) if kind is not None else None
             ),
+            _drain_v2_control=(cast(DrainV2Control, kind) if kind is not None else None),
+            _create_sandbox=create_owned_sandbox,
             _processes=cast(ProcessSandbox, sandboxes[0]),
         )
 
@@ -739,9 +847,10 @@ class SmokeServices:
             endpoint_name="ECW_DATA_PLANE_BASE_URL",
         )
 
+        suite_key = None if scenario.sandbox.kind_byok else values.get(SUITE_ECW_API_KEY_ENV) or None
         # Random, not pid+clock: the fallback is seeded into the shared Local
         # org for the run, and another local user could otherwise predict it.
-        api_key = supplied_key or secrets.token_hex(32)
+        api_key = supplied_key or suite_key or secrets.token_hex(32)
         kind_config = KindConfig(
             cluster=values.get("KIND_CLUSTER", "space-local"),
             api_url=api_url,
@@ -767,7 +876,7 @@ class SmokeServices:
             kind=kind,
             ecw=ecw,
             api_key=api_key,
-            owns_api_key=supplied_key is None,
+            owns_api_key=supplied_key is None and suite_key is None,
             template_override=template_override,
             bench=kind,
         )
@@ -870,6 +979,7 @@ class _ScenarioSandboxes:
         *,
         network: NetworkConfig | None = None,
         allow_internet_access: bool | None = None,
+        template: str | None = None,
     ) -> EcwSandbox:
         if self._before_create is not None:
             self._before_create()
@@ -887,7 +997,7 @@ class _ScenarioSandboxes:
                 if attempt and self._before_create is not None:
                     self._before_create()
                 sandbox = self._ecw.create(
-                    template=self._template,
+                    template=self._template if template is None else template,
                     timeout=self._timeout,
                     metadata=create_metadata,
                     lifecycle=self._lifecycle,
@@ -910,14 +1020,21 @@ class _ScenarioSandboxes:
         *,
         allow_internet_access: bool | None = None,
         network: NetworkConfig | None = None,
+        template: str | None = None,
+        refused_statuses: Collection[int] = (),
     ) -> EcwCreateAttempt:
-        """Issue a tracked raw create when the HTTP response is the invariant."""
+        """Issue a tracked raw create when the HTTP response is the invariant.
+
+        `refused_statuses` names server statuses the scenario expects as a
+        refusal its create path undoes, such as the 503 of an unschedulable
+        create, which deletes its row.
+        """
 
         create_metadata = self._create_metadata()
         observed_ids: list[str] = []
         cleanup = self._arm_cleanup(create_metadata, [], observed_ids=observed_ids)
         observed = self._ecw.attempt_create(
-            template=self._template,
+            template=self._template if template is None else template,
             timeout=self._timeout,
             metadata=create_metadata,
             allow_internet_access=allow_internet_access,
@@ -927,6 +1044,12 @@ class _ScenarioSandboxes:
         # commit-ambiguous, so run-marker reconciliation stays armed for them.
         if 400 <= observed.status_code < 500:
             cleanup.disarm()
+        elif observed.status_code in refused_statuses and observed.sandbox_id is None:
+            # Trusted only once the run's markers list no sandbox. One the list
+            # doesn't show is one cleanup's reconciliation couldn't find either.
+            listed = self._ecw.list_pages(create_metadata, limit=10, max_pages=1)
+            if not listed.has_more and not any(listed.pages):
+                cleanup.disarm()
         if observed.sandbox_id is not None:
             observed_ids.append(observed.sandbox_id)
             self._context.record("sandbox_id", observed.sandbox_id)

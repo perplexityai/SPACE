@@ -15,7 +15,7 @@ use base64::Engine;
 use k8s_openapi::api::core::v1::{Pod, PodIP, PodStatus};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, pg_test_db};
 use pplx_space_node_api_sim::{SimWorkerHarness, state::status};
-use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::{SandboxMetadataValue, StoredSandboxLifecycle};
 use pplx_space_sql_locator::sql;
 use rstest::{fixture, rstest};
 use serde::Deserialize;
@@ -69,8 +69,7 @@ use crate::{
     },
     middleware::auth::{AuthEcwActor, AuthOrg},
     models::{
-        Organization, Sandbox, SandboxMetadataValue, SandboxNetworkPolicyPatch, SandboxResponse,
-        SandboxStateInput,
+        Organization, Sandbox, SandboxNetworkPolicyPatch, SandboxResponse, SandboxStateInput,
     },
     routes::AppState,
 };
@@ -310,7 +309,12 @@ async fn build_kubernetes_app_state_fixture(
     let db = pg_test_db().await?;
     let pool = db.pool.clone();
     let worker_node_id = NodeId::new();
-    let worker = start_connect_route_sim_worker(worker_node_id).await?;
+    // The worker answers on the sandbox pod's proxy port.
+    let worker = SimWorkerHarness::builder(worker_node_id.to_string())
+        .with_internal_api()
+        .as_sandbox_pod()
+        .start()
+        .await?;
     let pod_creates = Arc::new(Mutex::new(Vec::new()));
     let initial_pod = existing_pod.then(|| Pod {
         metadata: kube::api::ObjectMeta {
@@ -770,13 +774,11 @@ fn test_sandbox() -> Sandbox {
         disk_mib: None,
         disk_io_max_operations_per_sec: 1_000,
         disk_io_max_bandwidth_mib_per_sec: 100,
-        env: sqlx::types::Json(std::collections::BTreeMap::new()),
-        metadata: sqlx::types::Json(std::collections::BTreeMap::new()),
-        auto_lifecycle: sqlx::types::Json(AutoLifecyclePolicy::disabled()),
-        auto_lifecycle_state: sqlx::types::Json(AutoLifecycleRuntimeState::default()),
-        network_policy: Some(sqlx::types::Json(
-            pplx_space_net_common::NetworkPolicyV1::default(),
-        )),
+        env: std::collections::BTreeMap::new(),
+        metadata: std::collections::BTreeMap::new(),
+        auto_lifecycle: AutoLifecyclePolicy::disabled(),
+        auto_lifecycle_state: AutoLifecycleRuntimeState::default(),
+        network_policy: Some(pplx_space_net_common::NetworkPolicyV1::default()),
         network_policy_generation: 1,
         template_network_policy: None,
         template_network_policy_generation: None,
@@ -1682,7 +1684,7 @@ async fn egress_profile_header_applies_only_to_federated_creates(
         let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
             .await?
             .expect("created sandbox");
-        let policy = sandbox.network_policy.expect("resolved policy").0;
+        let policy = sandbox.network_policy.expect("resolved policy");
         assert_eq!(policy.allows_domain("sensor.example.test"), federated);
         assert!(!policy.allows_domain("unlisted.example.test"));
         assert_eq!(
@@ -5005,14 +5007,14 @@ async fn start_connect_route_sim_worker(node_id: NodeId) -> TestResult<SimWorker
 #[test]
 fn metadata_uses_sandbox_metadata() {
     let mut sandbox = test_sandbox();
-    sandbox.metadata = sqlx::types::Json(std::collections::BTreeMap::from([
+    sandbox.metadata = std::collections::BTreeMap::from([
         (
             "name".to_string(),
             SandboxMetadataValue::String("session-123".to_string()),
         ),
         ("priority".to_string(), SandboxMetadataValue::Number(3)),
         ("debug".to_string(), SandboxMetadataValue::Bool(true)),
-    ]));
+    ]);
     let response = SandboxResponse {
         name: sandbox.name.clone(),
         user_id: Some(sandbox.user_id),
@@ -5020,7 +5022,7 @@ fn metadata_uses_sandbox_metadata() {
         lifecycle: Some(sandbox.lifecycle.clone()),
         placement: Some(sandbox.placement.clone()),
         active_node_id: sandbox.active_node_id,
-        metadata: sandbox.metadata.0.clone(),
+        metadata: sandbox.metadata.clone(),
         status: Some("started".to_string()),
         ..native_sandbox_response(sandbox.id)
     };
@@ -5318,7 +5320,7 @@ fn detail_sandbox_uses_cached_runtime_spec() {
 #[test]
 fn detail_reports_authoritative_federated_ownership_not_metadata() {
     let mut sandbox = test_sandbox();
-    sandbox.metadata.0.insert(
+    sandbox.metadata.insert(
         "space.owner".into(),
         SandboxMetadataValue::String(
             r#"{"source":"federated_identity","orgID":"forged-org"}"#.into(),
@@ -5346,9 +5348,15 @@ fn detail_reports_authoritative_federated_ownership_not_metadata() {
         let detail =
             build_detail_sandbox(&test_ecw_credential_keyring(), &sandbox, &response, None)
                 .unwrap();
-        let detail = serde_json::to_value(detail).unwrap();
-        assert_eq!(detail["ownership"], expected);
-        ownerships.push(detail["ownership"].clone());
+        // Compared as parsed values, so the order serde_json keeps an
+        // object's keys in, which a feature can change, does not matter.
+        assert_eq!(
+            serde_json::to_value(&detail).unwrap()["ownership"],
+            expected
+        );
+        // The snapshot takes the typed ownership, which serializes its keys in
+        // the order it declares them, whatever the features.
+        ownerships.push(detail.ownership);
     }
     insta::assert_json_snapshot!(ownerships, @r#"
     [
@@ -5573,7 +5581,9 @@ async fn ecw_contention_keeps_its_own_attribution() -> pplx_space_test_env::Test
     // upsert. Both directions asserted, because fixing one by inverting it is
     // exactly how this regressed once.
     let contended = crate::federated_identity::MaterializeOwnerError::Organization(
-        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03")
+            .await
+            .into(),
     );
     let mapped = super::fork::fork_owner_error_for_test(contended);
     assert_eq!(
@@ -5586,8 +5596,9 @@ async fn ecw_contention_keeps_its_own_attribution() -> pplx_space_test_env::Test
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
 
-    let internal =
-        crate::federated_identity::MaterializeOwnerError::Organization(sqlx::Error::RowNotFound);
+    let internal = crate::federated_identity::MaterializeOwnerError::Organization(
+        sqlx::Error::RowNotFound.into(),
+    );
     let mapped = super::fork::fork_owner_error_for_test(internal);
     assert_eq!(
         mapped.status_for_test(),
@@ -5603,13 +5614,17 @@ async fn ecw_contention_keeps_its_own_attribution() -> pplx_space_test_env::Test
     // the persisted deadline. They are ordinary reads with no locking clause,
     // which is exactly why they were left on the 500: nothing in the SQL says
     // they can block, and under the role bound they can.
-    let contended = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await;
+    let contended = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+    );
     assert_eq!(
         super::fork::fork_sql_error_for_test("resolve fork replay owner", &contended)
             .status_for_test(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
-    let real = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await;
+    let real = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+    );
     assert_eq!(
         super::fork::fork_sql_error_for_test("resolve fork replay owner", &real).status_for_test(),
         axum::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -6621,7 +6636,6 @@ async fn seed_ecw_caller(pool: &PgPool) -> TestResult<(Organization, crate::mode
 }
 
 /// Seeds the `seed` template with a `latest` release an ECW create resolves.
-#[cfg(feature = "kubernetes")]
 async fn seed_ecw_create_template(pool: &PgPool) -> TestResult {
     sqlx::query(sql!(
         "INSERT INTO templates (id, name, visibility) VALUES ($1, 'seed', 'generic')"
@@ -6737,6 +6751,117 @@ async fn ecw_create_refuses_out_of_bounds_resources_up_front() -> TestResult {
     Ok(())
 }
 
+/// A Direct create the only worker refuses as full fails, and marks the
+/// worker's status snapshot `full`, with no ready network slots, for a short
+/// window in place of the hour its last publication gave it. A full worker
+/// is still reachable and healthy. The next create passes the worker over
+/// instead of asking it again, though it would take that one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_create_a_direct_worker_refuses_as_full_marks_the_worker_full() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    seed_ecw_create_template(&db.pool).await?;
+    let node_id = NodeId::new();
+    let worker = start_connect_route_sim_worker(node_id).await?;
+    worker
+        .state()
+        .refuse_next_create(tonic::Code::ResourceExhausted)
+        .await;
+    // Published ready for an hour.
+    insert_connect_route_ready_worker(&db.pool, node_id, worker.endpoint()).await?;
+    sqlx::query(sql!(
+        "INSERT INTO node_template_inventory (
+             node_id, template_name, content_hash, runtime, arch,
+             has_base_snapshot, vcpu, memory_mib, guest_os,
+             state_format_name, state_format_version
+         )
+         VALUES (
+             $1, 'seed', 'sha256:ecw-create-seed', 'fc', 'aarch64',
+             TRUE, 1, 512, 'linux', 'firecracker-snapshot', '9.0.0'
+         )"
+    ))
+    .bind(node_id)
+    .execute(&db.pool)
+    .await?;
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
+        crate::test_support::direct_substrate(&db.pool),
+    );
+    let (_, actor) = seed_ecw_caller(&db.pool).await?;
+    let app = e2b_api_routes()
+        .layer(Extension(AuthEcwActor(Some(actor))))
+        .layer(Extension(test_ecw_host_config()))
+        .with_state(state);
+    let create = || async {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sandboxes")
+                    .header(header::HOST, TEST_ECW_API_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"templateID":"seed"}"#))?,
+            )
+            .await?;
+        let status = response.status();
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        TestResult::Ok((
+            status,
+            body["message"].as_str().unwrap_or_default().to_owned(),
+        ))
+    };
+
+    let (status, message) = create().await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{message}");
+    assert!(message.contains("create refused"), "{message}");
+    #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+    struct Snapshot {
+        reachable: bool,
+        error: Option<String>,
+        scheduling_status: String,
+        scheduling_reason: Option<String>,
+        health_healthy: Option<bool>,
+        network_slots_ready: Option<i32>,
+        short_window: bool,
+    }
+    let snapshot = sqlx::query_as::<_, Snapshot>(sql!(
+        "SELECT reachable, error, scheduling_status, scheduling_reason, health_healthy,
+                network_slots_ready,
+                stale_after > observed_at
+                  AND stale_after < observed_at + INTERVAL '1 hour' AS short_window
+         FROM node_status_snapshots WHERE node_id = $1"
+    ))
+    .bind(node_id)
+    .fetch_one(&db.pool)
+    .await?;
+    let reason = snapshot.scheduling_reason.clone().unwrap_or_default();
+    assert!(reason.starts_with("node-api create error: "), "{reason}");
+    assert_eq!(
+        snapshot,
+        Snapshot {
+            reachable: true,
+            error: None,
+            scheduling_status: "full".to_string(),
+            scheduling_reason: Some(reason),
+            health_healthy: Some(true),
+            network_slots_ready: Some(0),
+            short_window: true,
+        }
+    );
+
+    let (status, message) = create().await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{message}");
+    assert!(
+        message.starts_with("no cached-ready worker"),
+        "the next create asked the worker again: {message}"
+    );
+    Ok(())
+}
+
 /// A cold ECW create is admitted once, for the ID it answers with.
 #[cfg(feature = "kubernetes")]
 #[rstest]
@@ -6835,6 +6960,120 @@ async fn ecw_fork_is_admitted_for_its_source_before_it_is_recorded() -> TestResu
     Ok(())
 }
 
+/// An exact retry of a federated fork that added a profile replays the
+/// recorded outcome even after an operator removed that profile: added names
+/// are checked against configuration only when a fork is admitted.
+#[tokio::test(flavor = "current_thread")]
+async fn ecw_fork_replay_survives_a_removed_egress_profile() -> TestResult {
+    use crate::federated_identity::{
+        FEDERATED_SERVICE_GRANT_EXPIRES_AT_HEADER, FEDERATED_SERVICE_GRANT_HEADER,
+    };
+    use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
+    let db = pg_test_db().await?;
+    let (org, _) = seed_ecw_caller(&db.pool).await?;
+    let owner = crate::federated_identity::FederatedOwner {
+        issuer: UpstreamIssuer::parse("example-issuer")?,
+        org_id: UpstreamOrgId::parse("fork-profile-org")?,
+        subject_id: UpstreamSubjectId::parse("fork-profile-user")?,
+    };
+    let materialized = crate::federated_identity::materialize_owner(&db.pool, &owner).await?;
+    let actor = sqlx::query_as::<_, crate::models::User>(sql!(
+        "SELECT id, email, password_hash, display_name, org_id, role, owner_source,
+                created_at, updated_at FROM users WHERE id = $1"
+    ))
+    .bind(materialized.user_id)
+    .fetch_one(&db.pool)
+    .await?;
+    let source = SandboxId::new();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement,
+                                template_id, content_hash, network_policy_generation)
+         VALUES ($1, $2, $3, 'space', 'started', 'unplaced', 'seed', 'hash-seed', 1)"
+    ))
+    .bind(source)
+    .bind(materialized.user_id)
+    .bind(materialized.org_id)
+    .execute(&db.pool)
+    .await?;
+    let fork = |profiles: &'static str, key: &'static str| {
+        let pool = db.pool.clone();
+        let (org, actor, owner) = (org.clone(), actor.clone(), owner.clone());
+        async move {
+            let mut state = AppState::from_pool(pool).await?;
+            state.sandbox_controller = state
+                .sandbox_controller
+                .clone()
+                .with_egress_profiles(crate::egress_profiles::EgressProfiles::from_config(
+                    profiles,
+                )?)
+                .with_fork_egress_profile_additions(true);
+            let expires_at = (OffsetDateTime::now_utc() + time::Duration::hours(1))
+                .unix_timestamp()
+                .to_string();
+            TestResult::Ok(
+                e2b_api_routes()
+                    .layer(Extension(AuthEcwActor(Some(actor))))
+                    .layer(Extension(AuthOrg(org)))
+                    .layer(Extension(crate::middleware::auth::AuthFederatedOwner(
+                        owner,
+                    )))
+                    .layer(Extension(test_ecw_host_config()))
+                    .with_state(state)
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(format!("/sandboxes/{source}/fork"))
+                            .header(header::HOST, TEST_ECW_API_HOST)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("idempotency-key", key)
+                            .header("X-Space-Egress-Profiles", "+sensor")
+                            .header(FEDERATED_SERVICE_GRANT_HEADER, "test-fork-grant")
+                            .header(FEDERATED_SERVICE_GRANT_EXPIRES_AT_HEADER, expires_at)
+                            .body(Body::from("{}"))?,
+                    )
+                    .await?,
+            )
+        }
+    };
+    let configured = r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#;
+    let recorded = async {
+        loop {
+            let operation: Option<Uuid> = sqlx::query_scalar(sql!(
+                "SELECT operation_id FROM public_operations WHERE kind = 'fork_sandbox'"
+            ))
+            .fetch_optional(&db.pool)
+            .await?;
+            if let Some(operation) = operation {
+                return TestResult::Ok(operation);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let operation = tokio::select! {
+        answered = fork(configured, "ecw-fork-added-profile") => panic!("the fork answered before an outcome exists: {:?}", answered?.status()),
+        recorded = tokio::time::timeout(Duration::from_secs(30), recorded) => recorded??,
+    };
+    sqlx::query(sql!(
+        "UPDATE public_operations
+         SET state = 'failed', terminal_error_code = 'failed_precondition',
+             terminal_error_json = '{\"message\":\"recorded outcome\"}'::jsonb
+         WHERE operation_id = $1"
+    ))
+    .bind(operation)
+    .execute(&db.pool)
+    .await?;
+
+    let replay = fork("{}", "ecw-fork-added-profile").await?;
+    assert_eq!(
+        replay.status(),
+        StatusCode::PRECONDITION_FAILED,
+        "the retry must replay the recorded outcome, not reject the removed profile"
+    );
+    let admission = fork("{}", "ecw-fork-removed-profile").await?;
+    assert_eq!(admission.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
 /// A create whose client disconnects while the create waits for its pod still
 /// runs its failure arm when the wait fails: the pod is deleted, its
 /// execution retired and the sandbox row removed, so the sandbox does not sit
@@ -6879,8 +7118,8 @@ async fn ecw_create_cleans_up_a_failed_create_after_its_client_disconnects() -> 
     let (org, actor) = seed_ecw_caller(&db.pool).await?;
 
     let pod_name: Arc<Mutex<Option<String>>> = Arc::default();
-    // Signalled when the create waits on its pod's events; the refusal is
-    // answered only once the test has disconnected the client.
+    // Signalled when the create queries its pod during readiness; the refusal
+    // is answered only once the test has disconnected the client.
     let waiting = Arc::new(tokio::sync::Notify::new());
     let refuse = Arc::new(tokio::sync::Notify::new());
     let (client, log) = {
@@ -6924,18 +7163,43 @@ async fn ecw_create_cleans_up_a_failed_create_after_its_client_disconnects() -> 
                     // The pod never reports an IP.
                     Method::GET if request.path == PODS_PATH => KubeReply::Hang,
                     Method::GET if Some(&request.path) == at_pod.as_ref() => {
+                        waiting.notify_one();
                         pending(name.as_deref().expect("the pod was created"))
                     }
+                    Method::GET
+                        if request.path == EVENTS_PATH
+                            && !request
+                                .query
+                                .as_deref()
+                                .is_some_and(|query| query.contains("watch=true")) =>
+                    {
+                        KubeReply::Json(
+                            StatusCode::OK,
+                            json!({
+                                "apiVersion": "v1",
+                                "kind": "EventList",
+                                "metadata": { "resourceVersion": "1" },
+                                "items": [],
+                            }),
+                        )
+                    }
                     Method::GET if request.path == EVENTS_PATH => {
-                        let name = name.expect("events are watched after the pod is created");
-                        waiting.notify_one();
                         refuse.notified().await;
+                        let name = pod_name
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .expect("the refusal follows the pod create");
                         KubeReply::WatchEvents(vec![json!({
                             "type": "ADDED",
                             "object": {
                                 "apiVersion": "v1",
                                 "kind": "Event",
-                                "metadata": { "name": format!("{name}.1"), "namespace": "space" },
+                                "metadata": {
+                                    "name": format!("{name}.1"),
+                                    "namespace": "space",
+                                    "resourceVersion": "2",
+                                },
                                 "involvedObject": {
                                     "kind": "Pod",
                                     "name": name,
@@ -6959,7 +7223,8 @@ async fn ecw_create_cleans_up_a_failed_create_after_its_client_disconnects() -> 
         crate::controllers::substrate::kubernetes::tests::substrate_with_store_and_client(
             db.pool.clone(),
             client,
-        );
+        )
+        .with_pod_sandbox_rejection_watch();
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     configure_test_ecw_credential_keyring(&mut state);
     state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(

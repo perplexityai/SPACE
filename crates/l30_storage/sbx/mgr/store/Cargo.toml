@@ -9,6 +9,7 @@ publish.workspace = true
 
 [package.metadata.space.state]
 sqlite.sandbox-manager = [
+  "activation_seal",
   "auto_lifecycle_delete_outbox",
   "guest_update_operations",
   "guest_update_policy",
@@ -23,6 +24,7 @@ sqlite.sandbox-manager = [
   "sandbox_quarantine_history",
   "sandbox_quarantine_state",
   "sandbox_restore_transfer_scopes",
+  "sandbox_runtime_upgrade_abandoned",
   "sandbox_runtime_upgrade_attempt_outcomes",
   "sandbox_runtime_upgrade_outcomes",
   "sandbox_runtime_upgrades",

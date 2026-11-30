@@ -7,6 +7,7 @@ use pplx_space_db_test_fixtures::{
 };
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -15,11 +16,13 @@ use uuid::Uuid;
 
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 
-use super::test_support::{CampaignSeed, insert_campaign};
+use super::test_support::{CampaignSeed, insert_campaign, insert_campaign_with_kind};
 use super::*;
 
 mod kinds;
 mod operator;
+mod sandboxes;
+mod twin_readers;
 
 fn environment(byte: u8) -> EnvironmentReference {
     EnvironmentReference::new(Digest::sha256([byte; 32]))
@@ -97,9 +100,8 @@ async fn pending_on(
             .await?,
         );
     }
-    let mut conn = db.pool.acquire().await?;
     insert_pending(
-        &mut *conn,
+        &Db::from(db.pool.clone()),
         campaign,
         SubjectKind::Sandbox,
         &sandboxes,
@@ -110,8 +112,7 @@ async fn pending_on(
 }
 
 async fn lease(db: &TestDb, campaign: CampaignId) -> TestResult<Vec<LeasedItem>> {
-    let mut conn = db.pool.acquire().await?;
-    Ok(lease_items(&mut *conn, campaign, LEASE, SCAN).await?)
+    Ok(lease_items(&Db::from(db.pool.clone()), campaign, LEASE, SCAN).await?)
 }
 
 async fn item_phase(pool: &PgPool, campaign: CampaignId, sandbox: Uuid) -> TestResult<String> {
@@ -134,26 +135,178 @@ async fn campaign_phase(pool: &PgPool, campaign: CampaignId) -> TestResult<(Stri
     .await?)
 }
 
+/// How many sessions on this test database are waiting for a lock.
+async fn lock_waiters(pool: &PgPool) -> TestResult<i64> {
+    Ok(sqlx::query_scalar::<_, i64>(sql!(
+        "SELECT count(*)
+         FROM pg_stat_activity
+         WHERE datname = current_database()
+           AND wait_event_type = 'Lock'"
+    ))
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Wait, for at most ten seconds, until a session on this test database is
 /// waiting for a lock: the point at which a racing statement is known to be
 /// blocked rather than not started yet.
 async fn wait_for_lock_waiter(pool: &PgPool) -> TestResult {
+    wait_for_lock_waiters(pool, 1).await
+}
+
+/// [`wait_for_lock_waiter`], until at least `count` sessions on this test
+/// database are waiting for a lock.
+async fn wait_for_lock_waiters(pool: &PgPool, count: i64) -> TestResult {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let waiting = sqlx::query_scalar::<_, i64>(sql!(
-            "SELECT count(*)
-             FROM pg_stat_activity
-             WHERE datname = current_database()
-               AND wait_event_type = 'Lock'"
-        ))
-        .fetch_one(pool)
-        .await?;
-        if waiting > 0 {
+        if lock_waiters(pool).await? >= count {
             return Ok(());
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "no session started waiting for a lock"
+            "{count} sessions didn't start waiting for a lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Lock `campaign`'s row in a transaction of its own, as an operator's phase
+/// change does, so a verb that locks it waits inside its own transaction
+/// until the returned one ends.
+async fn lock_campaign(
+    pool: &PgPool,
+    campaign: CampaignId,
+) -> TestResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut locked = pool.begin().await?;
+    sqlx::query(sql!(
+        "SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(campaign)
+    .execute(&mut *locked)
+    .await?;
+    Ok(locked)
+}
+
+/// Commit `locked` a tenth of a second from now on the database clock, and
+/// return the clock just before, in whole microseconds: a verb waiting on it
+/// began its transaction at least that long before the returned instant.
+async fn release_after_a_tenth(
+    mut locked: sqlx::Transaction<'static, sqlx::Postgres>,
+) -> TestResult<i64> {
+    let released_at = sqlx::query_scalar::<_, i64>(sql!(
+        "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8 FROM pg_sleep(0.1)"
+    ))
+    .fetch_one(&mut *locked)
+    .await?;
+    locked.commit().await?;
+    Ok(released_at)
+}
+
+/// Inside `locked`, which holds `campaign`'s row, set the campaign's
+/// `created_at` to now on the database clock, and return whether that's
+/// after the start of the one transaction waiting for a lock: the campaign is
+/// then younger than the transaction of the verb waiting on it.
+async fn created_after_the_waiter(
+    locked: &mut sqlx::PgConnection,
+    campaign: CampaignId,
+) -> TestResult<bool> {
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "UPDATE runtime_upgrade_campaigns
+         SET created_at = clock_timestamp()
+         WHERE id = $1
+         RETURNING created_at > (
+             SELECT xact_start
+             FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND wait_event_type = 'Lock')"
+    ))
+    .bind(campaign)
+    .fetch_one(locked)
+    .await?)
+}
+
+/// A renewal of a lease, stopped at its item row, which a second connection
+/// holds. It has taken its campaign's share lock and the lease handoff lock
+/// shared, and holds them until [`HeldRenewal::release`] lets it finish.
+struct HeldRenewal {
+    locker: sqlx::Transaction<'static, sqlx::Postgres>,
+    renewing: tokio::task::JoinHandle<Result<bool, DbError>>,
+}
+
+impl HeldRenewal {
+    /// Let the renewal finish; whether it renewed.
+    async fn release(self) -> TestResult<bool> {
+        self.locker.commit().await?;
+        Ok(self.renewing.await??)
+    }
+}
+
+/// Start a renewal of `item` and stop it at `item`'s row; see [`HeldRenewal`].
+async fn hold_renewal(db: &TestDb, item: &LeasedItem) -> TestResult<HeldRenewal> {
+    let waiting = lock_waiters(&db.pool).await?;
+    let mut locker = db.pool.begin().await?;
+    sqlx::query(sql!(
+        "SELECT 1
+         FROM runtime_upgrade_items
+         WHERE campaign_id = $1
+           AND subject_kind = $2
+           AND subject_id = $3
+         FOR UPDATE"
+    ))
+    .bind(item.campaign_id)
+    .bind(item.subject_kind.as_str())
+    .bind(item.subject_id)
+    .execute(&mut *locker)
+    .await?;
+    let pool = db.pool.clone();
+    let item = item.clone();
+    let renewing = tokio::spawn(async move { renew_lease(&Db::from(pool), &item, LEASE).await });
+    wait_for_lock_waiters(&db.pool, waiting + 1).await?;
+    Ok(HeldRenewal { locker, renewing })
+}
+
+/// Install the trigger `trigger` creates, which runs `wait_at_gate()`, and
+/// return the transaction holding the gate: each write the trigger fires on
+/// waits after it's written, inside its own transaction, until the returned
+/// transaction ends.
+async fn close_gate(
+    pool: &PgPool,
+    trigger: &'static str,
+) -> TestResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+    sqlx::raw_sql(sql!(
+        "CREATE FUNCTION wait_at_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock_shared(hashtextextended('test/gate', 0));
+             RETURN NULL;
+         END $$"
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::raw_sql(trigger).execute(pool).await?;
+    let mut gate = pool.begin().await?;
+    sqlx::query(sql!(
+        "SELECT pg_advisory_xact_lock(hashtextextended('test/gate', 0))"
+    ))
+    .execute(&mut *gate)
+    .await?;
+    Ok(gate)
+}
+
+/// Wait, for at most ten seconds, until a session on this test database is
+/// waiting for a lock (`true`) or `task` has finished without one (`false`).
+async fn waits_for_a_lock<T>(pool: &PgPool, task: &tokio::task::JoinHandle<T>) -> TestResult<bool> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if lock_waiters(pool).await? > 0 {
+            return Ok(true);
+        }
+        if task.is_finished() {
+            return Ok(false);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the task neither waited for a lock nor finished"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -298,11 +451,10 @@ async fn items_go_only_into_unfinished_sandbox_campaigns_once() -> TestResult {
     )
     .await?;
     let sandboxes = [Uuid::now_v7(), Uuid::now_v7()];
-    let mut conn = db.pool.acquire().await?;
 
     assert_eq!(
         insert_pending(
-            &mut *conn,
+            &Db::from(db.pool.clone()),
             campaign,
             SubjectKind::Sandbox,
             &sandboxes,
@@ -313,7 +465,7 @@ async fn items_go_only_into_unfinished_sandbox_campaigns_once() -> TestResult {
     );
     assert_eq!(
         insert_pending(
-            &mut *conn,
+            &Db::from(db.pool.clone()),
             campaign,
             SubjectKind::Sandbox,
             &sandboxes,
@@ -324,7 +476,7 @@ async fn items_go_only_into_unfinished_sandbox_campaigns_once() -> TestResult {
     );
     assert_eq!(
         insert_pending(
-            &mut *conn,
+            &Db::from(db.pool.clone()),
             templates,
             SubjectKind::Sandbox,
             &sandboxes,
@@ -335,7 +487,7 @@ async fn items_go_only_into_unfinished_sandbox_campaigns_once() -> TestResult {
     );
     assert_eq!(
         insert_pending(
-            &mut *conn,
+            &Db::from(db.pool.clone()),
             aborted,
             SubjectKind::Sandbox,
             &sandboxes,
@@ -401,7 +553,14 @@ async fn a_skipped_item_with_leases_left_is_made_pending_again() -> TestResult {
     let mut all = sandboxes.clone();
     all.push(exhausted);
     assert_eq!(
-        insert_pending(&db.pool, campaign, SubjectKind::Sandbox, &all, MAX_ATTEMPTS).await?,
+        insert_pending(
+            &Db::from(db.pool.clone()),
+            campaign,
+            SubjectKind::Sandbox,
+            &all,
+            MAX_ATTEMPTS
+        )
+        .await?,
         1
     );
     let rows = sqlx::query_as::<_, (Uuid, String, i64, Option<String>)>(sql!(
@@ -482,7 +641,7 @@ async fn leasing_stays_under_the_cluster_cap_counting_items_already_in_flight() 
 #[tokio::test(flavor = "current_thread")]
 async fn a_lease_that_waits_on_another_lease_of_its_campaign_counts_what_that_one_took()
 -> TestResult {
-    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(6).await?
     else {
         return Ok(());
     };
@@ -495,20 +654,30 @@ async fn a_lease_that_waits_on_another_lease_of_its_campaign_counts_what_that_on
     )
     .await?;
     pending_on(&db, campaign, None, 2).await?;
-    // The first lease's transaction stays open, holding the campaign row.
-    let mut first = db.pool.begin().await?;
-    assert_eq!(
-        lease_items(&mut *first, campaign, LEASE, SCAN).await?.len(),
-        1
-    );
+    // The first lease stops at the lease handoff lock, which another
+    // campaign's renewal holds, so its transaction stays open holding the
+    // campaign row.
+    let other = insert_campaign(
+        &db.pool,
+        CampaignSeed {
+            from: environment(62),
+            ..CampaignSeed::default()
+        },
+    )
+    .await?;
+    pending_on(&db, other, None, 1).await?;
+    let renewal = hold_renewal(&db, &lease(&db, other).await?.remove(0)).await?;
+    let start_lease = || {
+        let pool = db.pool.clone();
+        tokio::spawn(async move { lease_items(&Db::from(pool), campaign, LEASE, SCAN).await })
+    };
+    let first = start_lease();
+    wait_for_lock_waiters(&db.pool, 2).await?;
 
-    let pool = db.pool.clone();
-    let second = tokio::spawn(async move {
-        let mut conn = pool.acquire().await?;
-        lease_items(&mut *conn, campaign, LEASE, SCAN).await
-    });
-    wait_for_lock_waiter(&db.pool).await?;
-    first.commit().await?;
+    let second = start_lease();
+    wait_for_lock_waiters(&db.pool, 3).await?;
+    assert!(renewal.release().await?);
+    assert_eq!(first.await??.len(), 1);
     let second = second.await??;
     assert!(
         second.is_empty(),
@@ -571,7 +740,7 @@ async fn leasing_stays_under_the_per_node_cap_and_takes_other_nodes() -> TestRes
 #[tokio::test(flavor = "current_thread")]
 async fn a_lease_counts_a_sandbox_on_the_node_that_published_it_while_the_lease_waited()
 -> TestResult {
-    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(5).await?
     else {
         return Ok(());
     };
@@ -590,7 +759,7 @@ async fn a_lease_counts_a_sandbox_on_the_node_that_published_it_while_the_lease_
     let moving = pending_on(&db, campaign, Some(first), 1).await?.remove(0);
     assert_eq!(lease(&db, campaign).await?.len(), 1);
     let waiting = pending_on(&db, campaign, Some(second), 1).await?.remove(0);
-    // Another campaign's renewal, open in a transaction, holds the handoff
+    // Another campaign's renewal, stopped at its item, holds the handoff
     // lock the lease waits for, but not this campaign's row.
     let other = insert_campaign(
         &db.pool,
@@ -601,16 +770,12 @@ async fn a_lease_counts_a_sandbox_on_the_node_that_published_it_while_the_lease_
     )
     .await?;
     pending_on(&db, other, None, 1).await?;
-    let held = lease(&db, other).await?.remove(0);
-    let mut renewal = db.pool.begin().await?;
-    assert!(renew_lease(&mut *renewal, &held, LEASE).await?);
+    let renewal = hold_renewal(&db, &lease(&db, other).await?.remove(0)).await?;
 
     let pool = db.pool.clone();
-    let leasing = tokio::spawn(async move {
-        let mut conn = pool.acquire().await?;
-        lease_items(&mut *conn, campaign, LEASE, SCAN).await
-    });
-    wait_for_lock_waiter(&db.pool).await?;
+    let leasing =
+        tokio::spawn(async move { lease_items(&Db::from(pool), campaign, LEASE, SCAN).await });
+    wait_for_lock_waiters(&db.pool, 2).await?;
     // The in-flight sandbox is published on the second node while the lease
     // waits, so that node is at its cap.
     sqlx::query(sql!(
@@ -620,7 +785,7 @@ async fn a_lease_counts_a_sandbox_on_the_node_that_published_it_while_the_lease_
     .bind(second)
     .execute(&db.pool)
     .await?;
-    renewal.commit().await?;
+    assert!(renewal.release().await?);
     let leased = leasing.await??;
     assert!(leased.is_empty(), "the second node's cap held: {leased:?}");
     assert_eq!(item_phase(&db.pool, campaign, waiting).await?, "pending");
@@ -645,13 +810,12 @@ async fn the_lease_scan_considers_only_pending_items() -> TestResult {
     sandboxes.sort();
     // The two lowest subjects are done, ahead of the pending ones in the
     // scan's order.
-    let mut conn = db.pool.acquire().await?;
-    for leased in lease_items(&mut *conn, campaign, LEASE, 2).await? {
+    for leased in lease_items(&Db::from(db.pool.clone()), campaign, LEASE, 2).await? {
         assert!(sandboxes[..2].contains(&leased.subject_id));
         finish_item(&db.pool, &leased, &ItemOutcome::Done).await?;
     }
 
-    let leased = lease_items(&mut *conn, campaign, LEASE, 2).await?;
+    let leased = lease_items(&Db::from(db.pool.clone()), campaign, LEASE, 2).await?;
     let mut leased: Vec<_> = leased.iter().map(|item| item.subject_id).collect();
     leased.sort();
     assert_eq!(
@@ -743,43 +907,50 @@ async fn nothing_is_leased_from_a_campaign_that_isnt_leasing() -> TestResult {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_lease_runs_on_the_database_clock() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
+    else {
         return Ok(());
     };
     let campaign = insert_campaign(&db.pool, CampaignSeed::default()).await?;
     pending_on(&db, campaign, None, 1).await?;
-    // Inside a transaction whose now() is a tenth of a second old, a lease
-    // on the transaction clock would end before an hour from the lease.
-    // Instants in whole microseconds, Postgres's resolution, so the bounds
-    // compare exactly.
-    let mut caller = db.pool.begin().await?;
-    let started = sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8 FROM pg_sleep(0.1)"
-    ))
-    .fetch_one(&mut *caller)
-    .await?;
-    let expires_at = async |caller: &mut sqlx::PgConnection| {
+    // Each verb waits a tenth of a second for the campaign row inside its own
+    // transaction, so that transaction's now() is that much older than the
+    // lock's release: a lease on the transaction clock would end before an
+    // hour from it. Instants in whole microseconds, Postgres's resolution, so
+    // the bounds compare exactly.
+    let expires_at = async || {
         sqlx::query_scalar::<_, i64>(sql!(
             "SELECT (extract(epoch FROM lease_expires_at) * 1000000)::int8
              FROM runtime_upgrade_items WHERE campaign_id = $1"
         ))
         .bind(campaign)
-        .fetch_one(caller)
+        .fetch_one(&db.pool)
         .await
     };
-    let clock = async |caller: &mut sqlx::PgConnection| {
+    let clock = async || {
         sqlx::query_scalar::<_, i64>(sql!(
             "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8"
         ))
-        .fetch_one(caller)
+        .fetch_one(&db.pool)
         .await
     };
+    let locked = lock_campaign(&db.pool, campaign).await?;
+    let pool = db.pool.clone();
     // Longer than MAX_LEASE: clamped.
-    let leased = lease_items(&mut *caller, campaign, Duration::from_secs(10 * 3600), SCAN)
-        .await?
-        .remove(0);
-    let leased_by = clock(&mut caller).await?;
-    let expires = expires_at(&mut caller).await?;
+    let leasing = tokio::spawn(async move {
+        lease_items(
+            &Db::from(pool),
+            campaign,
+            Duration::from_secs(10 * 3600),
+            SCAN,
+        )
+        .await
+    });
+    wait_for_lock_waiter(&db.pool).await?;
+    let started = release_after_a_tenth(locked).await?;
+    let leased = leasing.await??.remove(0);
+    let leased_by = clock().await?;
+    let expires = expires_at().await?;
     // An hour, the documented bound.
     assert_eq!(MAX_LEASE, Duration::from_secs(3600));
     let hour = 3_600_000_000;
@@ -795,13 +966,18 @@ async fn a_lease_runs_on_the_database_clock() -> TestResult {
          WHERE campaign_id = $1"
     ))
     .bind(campaign)
-    .execute(&mut *caller)
+    .execute(&db.pool)
     .await?;
-    let before = clock(&mut caller).await?;
-    assert!(renew_lease(&mut *caller, &leased, Duration::from_secs(10 * 3600)).await?);
-    let after = clock(&mut caller).await?;
-    let renewed = expires_at(&mut caller).await?;
-    caller.rollback().await?;
+    let locked = lock_campaign(&db.pool, campaign).await?;
+    let pool = db.pool.clone();
+    let renewing = tokio::spawn(async move {
+        renew_lease(&Db::from(pool), &leased, Duration::from_secs(10 * 3600)).await
+    });
+    wait_for_lock_waiter(&db.pool).await?;
+    let before = release_after_a_tenth(locked).await?;
+    assert!(renewing.await??);
+    let after = clock().await?;
+    let renewed = expires_at().await?;
     assert!(
         (before + hour..=after + hour).contains(&renewed),
         "renewal expires at {renewed}us, not an hour after a clock read in [{before}, {after}]us"
@@ -822,9 +998,9 @@ async fn only_the_lease_holder_renews_or_records_an_outcome() -> TestResult {
         ..held.clone()
     };
 
-    assert!(!renew_lease(&db.pool, &stranger, LEASE).await?);
+    assert!(!renew_lease(&Db::from(db.pool.clone()), &stranger, LEASE).await?);
     assert!(!finish_item(&db.pool, &stranger, &ItemOutcome::Done).await?);
-    assert!(renew_lease(&db.pool, &held, LEASE).await?);
+    assert!(renew_lease(&Db::from(db.pool.clone()), &held, LEASE).await?);
     assert!(
         finish_item(
             &db.pool,
@@ -836,7 +1012,7 @@ async fn only_the_lease_holder_renews_or_records_an_outcome() -> TestResult {
     assert_eq!(item_phase(&db.pool, campaign, sandbox).await?, "pending");
     // Released: the old token records nothing more.
     assert!(!finish_item(&db.pool, &held, &ItemOutcome::Done).await?);
-    assert!(!renew_lease(&db.pool, &held, LEASE).await?);
+    assert!(!renew_lease(&Db::from(db.pool.clone()), &held, LEASE).await?);
     Ok(())
 }
 
@@ -851,7 +1027,7 @@ async fn an_expired_lease_isnt_renewed_but_still_records_its_outcome() -> TestRe
     lapse_leases(&db.pool, campaign).await?;
 
     assert!(
-        !renew_lease(&db.pool, &held, LEASE).await?,
+        !renew_lease(&Db::from(db.pool.clone()), &held, LEASE).await?,
         "an expired lease is over on the database clock"
     );
     // Not re-driven yet, so the holder's finished work still counts.
@@ -868,14 +1044,14 @@ async fn a_renewal_in_a_transaction_opened_before_the_lease_lapsed_is_refused() 
     };
     let campaign = insert_campaign(&db.pool, CampaignSeed::default()).await?;
     pending_on(&db, campaign, None, 1).await?;
-    // The caller's transaction starts first, so its now() is from before the
-    // lease is granted.
-    let mut caller = db.pool.begin().await?;
-    sqlx::query(sql!("SELECT now()"))
-        .execute(&mut *caller)
-        .await?;
     let held = lease(&db, campaign).await?.remove(0);
-    // The lease lapses now, after the caller's transaction began.
+    // The renewal's transaction starts first and waits for the campaign row,
+    // so its now() is from before the lease lapses.
+    let locked = lock_campaign(&db.pool, campaign).await?;
+    let pool = db.pool.clone();
+    let renewing = tokio::spawn(async move { renew_lease(&Db::from(pool), &held, LEASE).await });
+    wait_for_lock_waiter(&db.pool).await?;
+    // The lease lapses now, after the renewal's transaction began.
     sqlx::query(sql!(
         "UPDATE runtime_upgrade_items SET lease_expires_at = clock_timestamp()
          WHERE campaign_id = $1 AND phase = 'in_flight'"
@@ -883,30 +1059,30 @@ async fn a_renewal_in_a_transaction_opened_before_the_lease_lapsed_is_refused() 
     .bind(campaign)
     .execute(&db.pool)
     .await?;
-    let after_caller_began = sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT lease_expires_at > now()
-         FROM runtime_upgrade_items WHERE campaign_id = $1"
+    let after_renewal_began = sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT i.lease_expires_at > a.xact_start
+         FROM runtime_upgrade_items i, pg_stat_activity a
+         WHERE i.campaign_id = $1
+           AND a.datname = current_database()
+           AND a.wait_event_type = 'Lock'"
     ))
     .bind(campaign)
-    .fetch_one(&mut *caller)
+    .fetch_one(&db.pool)
     .await?;
     assert!(
-        after_caller_began,
-        "the lease lapsed after the caller's transaction began"
+        after_renewal_began,
+        "the lease lapsed after the renewal's transaction began"
     );
 
-    assert!(
-        !renew_lease(&mut *caller, &held, LEASE).await?,
-        "the lease lapsed before the renewal ran"
-    );
-    caller.rollback().await?;
+    locked.commit().await?;
+    assert!(!renewing.await??, "the lease lapsed before the renewal ran");
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_lease_waits_for_a_renewal_in_an_open_transaction_and_then_skips_the_subject()
 -> TestResult {
-    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(5).await?
     else {
         return Ok(());
     };
@@ -929,7 +1105,7 @@ async fn a_lease_waits_for_a_renewal_in_an_open_transaction_and_then_skips_the_s
     .await?;
     for target in [holder, campaign] {
         insert_pending(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             target,
             SubjectKind::Sandbox,
             &[subject],
@@ -938,19 +1114,33 @@ async fn a_lease_waits_for_a_renewal_in_an_open_transaction_and_then_skips_the_s
         .await?;
     }
     let held = lease(&db, holder).await?.remove(0);
-    // The renewal is written inside a transaction that stays open past the
-    // committed lease's expiry. The caller's transaction is open before the
-    // short deadline is set, so only the renewal itself runs inside it; a
-    // slow run that misses it starts over with a fresh transaction.
+    // The renewal stops after it writes the renewed lease, so its
+    // transaction stays open past the committed lease's expiry. A renewal is
+    // the only update here that moves a lease a minute or more later.
+    let gate = close_gate(
+        &db.pool,
+        sql!(
+            "CREATE TRIGGER gate_renewals AFTER UPDATE ON runtime_upgrade_items
+                 FOR EACH ROW
+                 WHEN (NEW.lease_expires_at > OLD.lease_expires_at + interval '1 minute')
+                 EXECUTE FUNCTION wait_at_gate()"
+        ),
+    )
+    .await?;
+    // The committed lease is set to lapse shortly, so only the renewal runs
+    // before it does; a slow run that misses it starts over.
     let mut attempts = 0;
-    let caller = loop {
+    let renewing = loop {
         attempts += 1;
-        let mut caller = db.pool.begin().await?;
         lapse_in(&db.pool, holder, 500).await?;
-        if renew_lease(&mut *caller, &held, LEASE).await? {
-            break caller;
+        let pool = db.pool.clone();
+        let item = held.clone();
+        let renewing =
+            tokio::spawn(async move { renew_lease(&Db::from(pool), &item, LEASE).await });
+        if waits_for_a_lock(&db.pool, &renewing).await? {
+            break renewing;
         }
-        caller.rollback().await?;
+        assert!(!renewing.await??, "a renewal that missed the gate renewed");
         assert!(
             attempts < 5,
             "the renewal never ran before the committed lease expired"
@@ -959,12 +1149,11 @@ async fn a_lease_waits_for_a_renewal_in_an_open_transaction_and_then_skips_the_s
     wait_for_committed_lapse(&db.pool, holder).await?;
 
     let pool = db.pool.clone();
-    let leasing = tokio::spawn(async move {
-        let mut conn = pool.acquire().await?;
-        lease_items(&mut *conn, campaign, LEASE, SCAN).await
-    });
-    wait_for_lock_waiter(&db.pool).await?;
-    caller.commit().await?;
+    let leasing =
+        tokio::spawn(async move { lease_items(&Db::from(pool), campaign, LEASE, SCAN).await });
+    wait_for_lock_waiters(&db.pool, 2).await?;
+    gate.commit().await?;
+    assert!(renewing.await??, "the renewal renewed");
     let leased = leasing.await??;
     assert!(
         leased.is_empty(),
@@ -990,7 +1179,8 @@ async fn lapse_in(pool: &PgPool, campaign: CampaignId, millis: i32) -> TestResul
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_lease_that_lapses_inside_a_callers_transaction_counts_as_lapsed() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(5).await?
+    else {
         return Ok(());
     };
     let subject = Uuid::now_v7();
@@ -1020,7 +1210,7 @@ async fn a_lease_that_lapses_inside_a_callers_transaction_counts_as_lapsed() -> 
     .await?;
     for target in [aborted, campaign] {
         insert_pending(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             target,
             SubjectKind::Sandbox,
             &[subject],
@@ -1029,7 +1219,7 @@ async fn a_lease_that_lapses_inside_a_callers_transaction_counts_as_lapsed() -> 
         .await?;
     }
     insert_pending(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         stuck,
         SubjectKind::Sandbox,
         &[Uuid::now_v7()],
@@ -1039,12 +1229,26 @@ async fn a_lease_that_lapses_inside_a_callers_transaction_counts_as_lapsed() -> 
     assert_eq!(lease(&db, aborted).await?.len(), 1);
     assert_eq!(lease(&db, stuck).await?.len(), 1);
 
-    // The caller's transaction starts first, and both leases are then set
-    // to lapse after its now().
+    // The caller's transaction starts first, then the lease's, which waits
+    // for the campaign row. Both leases are then set to lapse after both
+    // transactions' now().
     let mut caller = db.pool.begin().await?;
     let started = sqlx::query_scalar::<_, f64>(sql!("SELECT extract(epoch FROM now())::float8"))
         .fetch_one(&mut *caller)
         .await?;
+    let locked = lock_campaign(&db.pool, campaign).await?;
+    let pool = db.pool.clone();
+    let leasing =
+        tokio::spawn(async move { lease_items(&Db::from(pool), campaign, LEASE, SCAN).await });
+    wait_for_lock_waiter(&db.pool).await?;
+    let lease_started = sqlx::query_scalar::<_, f64>(sql!(
+        "SELECT extract(epoch FROM xact_start)::float8
+         FROM pg_stat_activity
+         WHERE datname = current_database()
+           AND wait_event_type = 'Lock'"
+    ))
+    .fetch_one(&db.pool)
+    .await?;
     for target in [aborted, stuck] {
         lapse_in(&db.pool, target, 300).await?;
     }
@@ -1063,16 +1267,15 @@ async fn a_lease_that_lapses_inside_a_callers_transaction_counts_as_lapsed() -> 
     .fetch_one(&db.pool)
     .await?;
     assert!(
-        earliest > started,
-        "the leases lapse after the caller's transaction starts"
+        earliest > started && earliest > lease_started,
+        "the leases lapse after the caller's and the lease's transactions start"
     );
     wait_for_committed_lapse(&db.pool, aborted).await?;
     wait_for_committed_lapse(&db.pool, stuck).await?;
 
+    locked.commit().await?;
     assert_eq!(
-        lease_items(&mut *caller, campaign, LEASE, SCAN)
-            .await?
-            .len(),
+        leasing.await??.len(),
         1,
         "the aborted campaign's lapsed lease still held the subject"
     );
@@ -1109,7 +1312,7 @@ async fn a_renewal_that_waits_on_a_locked_item_past_its_lease_isnt_renewed() -> 
     )
     .await?;
     insert_pending(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         campaign,
         SubjectKind::Sandbox,
         &[subject],
@@ -1119,22 +1322,22 @@ async fn a_renewal_that_waits_on_a_locked_item_past_its_lease_isnt_renewed() -> 
     let held = lease(&db, campaign).await?.remove(0);
     lapse_in(&db.pool, campaign, 300).await?;
     // Recording the in-flight subject again changes nothing, but its
-    // conflict check locks the item row until this transaction ends.
+    // conflict check locks the item row until its transaction ends. This
+    // transaction takes that lock and holds it.
     let mut locker = db.pool.begin().await?;
-    assert_eq!(
-        insert_pending(
-            &mut *locker,
-            campaign,
-            SubjectKind::Sandbox,
-            &[subject],
-            MAX_ATTEMPTS,
-        )
-        .await?,
-        0
-    );
+    sqlx::query(sql!(
+        "SELECT 1
+         FROM runtime_upgrade_items
+         WHERE campaign_id = $1 AND subject_kind = 'sandbox' AND subject_id = $2
+         FOR NO KEY UPDATE"
+    ))
+    .bind(campaign)
+    .bind(subject)
+    .execute(&mut *locker)
+    .await?;
 
     let pool = db.pool.clone();
-    let renewing = tokio::spawn(async move { renew_lease(&pool, &held, LEASE).await });
+    let renewing = tokio::spawn(async move { renew_lease(&Db::from(pool), &held, LEASE).await });
     wait_for_lock_waiter(&db.pool).await?;
     wait_for_committed_lapse(&db.pool, campaign).await?;
     locker.commit().await?;
@@ -1147,7 +1350,7 @@ async fn a_renewal_that_waits_on_a_locked_item_past_its_lease_isnt_renewed() -> 
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_failure_committed_while_a_lease_waits_counts_against_the_budget() -> TestResult {
-    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(5).await?
     else {
         return Ok(());
     };
@@ -1164,8 +1367,8 @@ async fn a_failure_committed_while_a_lease_waits_counts_against_the_budget() -> 
     pending_on(&db, campaign, None, 1).await?;
     let failing = lease(&db, campaign).await?.remove(0);
     pending_on(&db, campaign, None, 1).await?;
-    // Another campaign's open renewal holds the handoff lock, so the lease
-    // below reads its in-flight count and then waits.
+    // Another campaign's renewal, stopped at its item, holds the handoff
+    // lock, so the lease below waits for it.
     let other = insert_campaign(
         &db.pool,
         CampaignSeed {
@@ -1175,23 +1378,19 @@ async fn a_failure_committed_while_a_lease_waits_counts_against_the_budget() -> 
     )
     .await?;
     pending_on(&db, other, None, 1).await?;
-    let renewing = lease(&db, other).await?.remove(0);
-    let mut caller = db.pool.begin().await?;
-    assert!(renew_lease(&mut *caller, &renewing, LEASE).await?);
+    let renewal = hold_renewal(&db, &lease(&db, other).await?.remove(0)).await?;
 
     let pool = db.pool.clone();
-    let leasing = tokio::spawn(async move {
-        let mut conn = pool.acquire().await?;
-        lease_items(&mut *conn, campaign, LEASE, SCAN).await
-    });
-    wait_for_lock_waiter(&db.pool).await?;
+    let leasing =
+        tokio::spawn(async move { lease_items(&Db::from(pool), campaign, LEASE, SCAN).await });
+    wait_for_lock_waiters(&db.pool, 2).await?;
     finish_item(
         &db.pool,
         &failing,
         &ItemOutcome::Failed(ItemError::new("boot failed")),
     )
     .await?;
-    caller.commit().await?;
+    assert!(renewal.release().await?);
     let leased = leasing.await??;
     assert!(
         leased.is_empty(),
@@ -1219,15 +1418,14 @@ async fn renewals_of_one_kind_dont_wait_on_each_other() -> TestResult {
         pending_on(&db, campaign, None, 1).await?;
         held.push(lease(&db, campaign).await?.remove(0));
     }
-    let mut first = db.pool.begin().await?;
-    assert!(renew_lease(&mut *first, &held[0], LEASE).await?);
-    // Still inside the first renewal's transaction, so it holds its locks.
+    // The first renewal stops at its item, holding its locks.
+    let first = hold_renewal(&db, &held[0]).await?;
     let second = tokio::time::timeout(
         Duration::from_secs(5),
-        renew_lease(&db.pool, &held[1], LEASE),
+        renew_lease(&Db::from(db.pool.clone()), &held[1], LEASE),
     )
     .await;
-    first.rollback().await?;
+    assert!(first.release().await?, "the first renewal renewed");
     assert!(
         second.expect("the second renewal didn't wait for the first")?,
         "the second renewal renewed"
@@ -1241,17 +1439,22 @@ async fn completion_inside_a_transaction_older_than_the_campaign_succeeds() -> T
     else {
         return Ok(());
     };
-    // The caller's transaction starts first, so its now() is from before the
-    // campaign's created_at.
-    let mut caller = db.pool.begin().await?;
-    sqlx::query(sql!("SELECT now()"))
-        .execute(&mut *caller)
-        .await?;
-    tokio::time::sleep(Duration::from_millis(10)).await;
     let campaign = insert_campaign(&db.pool, CampaignSeed::default()).await?;
+    // The completion's transaction starts first and waits for the campaign
+    // row, which is then given a later created_at, so the transaction's
+    // now() is from before it.
+    let mut locked = lock_campaign(&db.pool, campaign).await?;
+    let pool = db.pool.clone();
+    let completing =
+        tokio::spawn(async move { complete_if_drained(&Db::from(pool), campaign).await });
+    wait_for_lock_waiter(&db.pool).await?;
+    assert!(
+        created_after_the_waiter(&mut locked, campaign).await?,
+        "the campaign is younger than the completion's transaction"
+    );
+    locked.commit().await?;
 
-    assert!(complete_if_drained(&mut *caller, campaign).await?);
-    caller.commit().await?;
+    assert!(completing.await??);
     let record = get_record(&db.pool, campaign).await?.expect("exists");
     assert_eq!(record.campaign.phase, CampaignPhase::Completed);
     assert!(record.finished_at.expect("finished") >= record.created_at);
@@ -1448,16 +1651,16 @@ async fn a_campaign_pauses_itself_when_failures_reach_its_budget() -> TestResult
         &ItemOutcome::Skipped(ItemError::new("gone")),
     )
     .await?;
-    assert!(!pause_if_over_budget(&db.pool, campaign).await?);
+    assert!(!pause_if_over_budget(&Db::from(db.pool.clone()), campaign).await?);
 
     finish_item(&db.pool, &leased[2], &failed).await?;
-    assert!(pause_if_over_budget(&db.pool, campaign).await?);
+    assert!(pause_if_over_budget(&Db::from(db.pool.clone()), campaign).await?);
     assert_eq!(
         campaign_phase(&db.pool, campaign).await?,
         ("paused".to_owned(), false)
     );
     // Already paused: nothing more to do.
-    assert!(!pause_if_over_budget(&db.pool, campaign).await?);
+    assert!(!pause_if_over_budget(&Db::from(db.pool.clone()), campaign).await?);
     Ok(())
 }
 
@@ -1489,7 +1692,7 @@ async fn an_operator_phase_isnt_overwritten_by_the_budget() -> TestResult {
     .execute(&db.pool)
     .await?;
 
-    assert!(!pause_if_over_budget(&db.pool, campaign).await?);
+    assert!(!pause_if_over_budget(&Db::from(db.pool.clone()), campaign).await?);
     assert_eq!(
         campaign_phase(&db.pool, campaign).await?,
         ("aborted".to_owned(), true)
@@ -1523,19 +1726,18 @@ async fn only_a_drained_rolling_campaign_completes() -> TestResult {
     )
     .await?;
     pending_on(&db, campaign, None, 1).await?;
-    let mut conn = db.pool.acquire().await?;
 
     assert!(
-        !complete_if_drained(&mut *conn, canary).await?,
+        !complete_if_drained(&Db::from(db.pool.clone()), canary).await?,
         "a canary waits for resume"
     );
     assert!(
-        !complete_if_drained(&mut *conn, campaign).await?,
+        !complete_if_drained(&Db::from(db.pool.clone()), campaign).await?,
         "an item is pending"
     );
     let leased = lease(&db, campaign).await?;
     assert!(
-        !complete_if_drained(&mut *conn, campaign).await?,
+        !complete_if_drained(&Db::from(db.pool.clone()), campaign).await?,
         "an item is in flight"
     );
     finish_item(
@@ -1545,12 +1747,12 @@ async fn only_a_drained_rolling_campaign_completes() -> TestResult {
     )
     .await?;
 
-    assert!(complete_if_drained(&mut *conn, campaign).await?);
+    assert!(complete_if_drained(&Db::from(db.pool.clone()), campaign).await?);
     assert_eq!(
         campaign_phase(&db.pool, campaign).await?,
         ("completed".to_owned(), true)
     );
-    assert!(!complete_if_drained(&mut *conn, campaign).await?);
+    assert!(!complete_if_drained(&Db::from(db.pool.clone()), campaign).await?);
     Ok(())
 }
 
@@ -1622,7 +1824,7 @@ async fn retiring_skipped_items_leaves_other_sandboxes_phases_and_campaigns_alon
     for max_attempts in [MAX_ATTEMPTS + 1, u64::MAX] {
         assert_eq!(
             insert_pending(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 campaign,
                 SubjectKind::Sandbox,
                 &[sandbox],
@@ -1693,8 +1895,7 @@ async fn only_items_on_reachable_nodes_with_environment_evidence_are_leased() ->
     expected.extend(pending_on(&db, campaign, None, 1).await?);
     expected.sort();
 
-    let mut conn = db.pool.acquire().await?;
-    let mut leased: Vec<Uuid> = lease_items(&mut *conn, campaign, LEASE, 2)
+    let mut leased: Vec<Uuid> = lease_items(&Db::from(db.pool.clone()), campaign, LEASE, 2)
         .await?
         .into_iter()
         .map(|item| item.subject_id)
@@ -1754,7 +1955,7 @@ async fn a_campaign_over_its_budget_doesnt_complete_or_lease() -> TestResult {
     )
     .await?;
     pending_on(&db, campaign, None, 2).await?;
-    let first = lease_items(&db.pool, campaign, LEASE, 1).await?;
+    let first = lease_items(&Db::from(db.pool.clone()), campaign, LEASE, 1).await?;
     finish_item(
         &db.pool,
         &first[0],
@@ -1772,8 +1973,8 @@ async fn a_campaign_over_its_budget_doesnt_complete_or_lease() -> TestResult {
     .bind(campaign)
     .execute(&db.pool)
     .await?;
-    assert!(!complete_if_drained(&db.pool, campaign).await?);
-    assert!(pause_if_over_budget(&db.pool, campaign).await?);
+    assert!(!complete_if_drained(&Db::from(db.pool.clone()), campaign).await?);
+    assert!(pause_if_over_budget(&Db::from(db.pool.clone()), campaign).await?);
     Ok(())
 }
 
@@ -1797,15 +1998,31 @@ async fn one_unfinished_campaign_per_kind_and_source() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let first = create_campaign(&db.pool, &new_campaign(10, CampaignKind::Sandboxes)).await?;
-    let second = create_campaign(&db.pool, &new_campaign(10, CampaignKind::Sandboxes)).await;
+    let first = create_campaign(
+        &Db::from(db.pool.clone()),
+        &new_campaign(10, CampaignKind::Sandboxes),
+    )
+    .await?;
+    let second = create_campaign(
+        &Db::from(db.pool.clone()),
+        &new_campaign(10, CampaignKind::Sandboxes),
+    )
+    .await;
     assert!(
         matches!(&second, Err(CreateCampaignError::AlreadyUnfinished(id)) if *id == first),
         "{second:?}"
     );
     // Another kind or another source is free.
-    create_campaign(&db.pool, &new_campaign(10, CampaignKind::Templates)).await?;
-    create_campaign(&db.pool, &new_campaign(11, CampaignKind::Sandboxes)).await?;
+    create_campaign(
+        &Db::from(db.pool.clone()),
+        &new_campaign(10, CampaignKind::Templates),
+    )
+    .await?;
+    create_campaign(
+        &Db::from(db.pool.clone()),
+        &new_campaign(11, CampaignKind::Sandboxes),
+    )
+    .await?;
 
     // Once the first finishes, the source is free again.
     sqlx::query(sql!(
@@ -1815,7 +2032,7 @@ async fn one_unfinished_campaign_per_kind_and_source() -> TestResult {
     .execute(&db.pool)
     .await?;
     let next = create_campaign(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         &NewCampaign {
             canary: true,
             ..new_campaign(10, CampaignKind::Sandboxes)
@@ -1841,24 +2058,34 @@ async fn one_unfinished_campaign_per_kind_and_source() -> TestResult {
 
 #[tokio::test(flavor = "current_thread")]
 async fn of_two_concurrent_creates_for_one_source_exactly_one_succeeds() -> TestResult {
-    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(5).await?
     else {
         return Ok(());
     };
     let campaign = new_campaign(20, CampaignKind::Sandboxes);
-    // Hold the first create's transaction open across the second, so the
-    // second runs while the first hasn't committed.
-    let mut first_tx = db.pool.begin().await?;
-    let first = create_campaign(&mut *first_tx, &campaign).await?;
-    let second = create_campaign(&db.pool, &campaign);
-    tokio::pin!(second);
+    // The first create stops after its insert, so its transaction stays open
+    // across the second, which runs while the first hasn't committed.
+    let gate = close_gate(
+        &db.pool,
+        sql!(
+            "CREATE TRIGGER gate_creates AFTER INSERT ON runtime_upgrade_campaigns
+                 FOR EACH ROW EXECUTE FUNCTION wait_at_gate()"
+        ),
+    )
+    .await?;
+    let start_create = || {
+        let pool = db.pool.clone();
+        let campaign = campaign.clone();
+        tokio::spawn(async move { create_campaign(&Db::from(pool), &campaign).await })
+    };
+    let first = start_create();
+    wait_for_lock_waiter(&db.pool).await?;
     // The second blocks on the advisory lock the first still holds.
-    tokio::select! {
-        second = &mut second => panic!("the second create didn't wait for the first: {second:?}"),
-        waited = wait_for_lock_waiter(&db.pool) => waited?,
-    }
-    first_tx.commit().await?;
-    let second = second.await;
+    let second = start_create();
+    wait_for_lock_waiters(&db.pool, 2).await?;
+    gate.commit().await?;
+    let first = first.await??;
+    let second = second.await?;
     assert!(
         matches!(&second, Err(CreateCampaignError::AlreadyUnfinished(id)) if *id == first),
         "the second waited on the lock and then saw the first: {second:?}"
@@ -1980,31 +2207,79 @@ async fn a_verb_that_fails_after_locking_the_campaign_releases_it() -> TestResul
     ))
     .execute(&db.pool)
     .await?;
-    let mut held = db.pool.acquire().await?;
+    // Checked out first, so the check below runs on another session than the
+    // lease's.
+    let mut other = db.pool.acquire().await?;
 
-    let refused = lease_items(&mut *held, campaign, LEASE, SCAN)
+    let refused = lease_items(&Db::from(db.pool.clone()), campaign, LEASE, SCAN)
         .await
         .expect_err("the trigger refuses the lease");
     // The trigger fires on the item update, after the campaign is locked.
+    let LeaseError::Database(refused) = refused else {
+        panic!("{refused:?}");
+    };
+    let refused = sqlx::Error::from(refused);
     assert!(
         matches!(
             &refused,
-            LeaseError::Database(sqlx::Error::Database(error))
-                if error.message() == "leases are down"
+            sqlx::Error::Database(error) if error.message() == "leases are down"
         ),
         "{refused:?}"
     );
 
-    // `held` is still checked out and unused: its transaction must already
-    // have ended, or this lock waits on it.
+    // The lease's transaction must already have ended, or this lock waits
+    // on it.
     let locked = sqlx::query_scalar::<_, i32>(sql!(
         "SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 FOR UPDATE NOWAIT"
     ))
     .bind(campaign)
-    .fetch_one(&db.pool)
+    .fetch_one(&mut *other)
     .await;
     locked.unwrap_or_else(|error| panic!("the campaign is still locked: {error}"));
-    drop(held);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_lease_that_fails_in_rust_after_locking_the_campaign_rolls_back_before_it_returns()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    // A kind this build doesn't know: the lease locks the campaign row, then
+    // fails reading its kind. A database error would abort the transaction
+    // and release its locks on the server, rollback or not; this error leaves
+    // the transaction open, so only the verb's own rollback releases the row.
+    let campaign =
+        insert_campaign_with_kind(&db.pool, CampaignSeed::default(), "future_kind").await?;
+
+    let refused = lease_items(&Db::from(db.pool.clone()), campaign, LEASE, SCAN).await;
+    assert!(
+        matches!(&refused, Err(LeaseError::UnknownValue(_))),
+        "{refused:?}"
+    );
+
+    // Probe from another thread while this runtime is blocked: the pool
+    // can't take the lease's connection back, which would send a dropped
+    // transaction's queued ROLLBACK, before the probe runs.
+    let url = db.database_url.clone();
+    let locked = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("probe runtime")
+            .block_on(async move {
+                let mut probe = <sqlx::PgConnection as sqlx::Connection>::connect(&url).await?;
+                sqlx::query_scalar::<_, i32>(sql!(
+                    "SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 FOR UPDATE NOWAIT"
+                ))
+                .bind(campaign)
+                .fetch_one(&mut probe)
+                .await
+            })
+    })
+    .join()
+    .expect("probe thread");
+    locked.unwrap_or_else(|error| panic!("the campaign is still locked: {error}"));
     Ok(())
 }
 

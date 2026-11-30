@@ -8,6 +8,7 @@ use pplx_space_db_test_fixtures::{
 use pplx_space_firewall_rules_model::{
     FirewallRuleRevision, Match, Name, PayloadHeader, Read, Rule, RuleId, Value, diff,
 };
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::{PgConnection, PgPool};
@@ -68,14 +69,15 @@ struct Fixture {
 }
 
 impl Targets for Fixture {
-    async fn enrolled(&mut self, tx: &mut PgConnection) -> Result<Vec<NodeId>, StartError> {
+    async fn enrolled(&mut self, tx: &mut Tx<'_>) -> Result<Vec<NodeId>, StartError> {
         if let Some(hold) = self.hold.take() {
             hold.wait().await;
             hold.wait().await;
         }
         Ok(sqlx::query_scalar(sql!("SELECT id FROM nodes ORDER BY id"))
-            .fetch_all(tx)
-            .await?)
+            .fetch_all(tx.into_sqlx())
+            .await
+            .map_err(DbError::from)?)
     }
 
     fn qualify(
@@ -104,8 +106,7 @@ async fn start_by(
         revision: revision.clone(),
         expected_adopted,
     };
-    let mut conn = pool.acquire().await?;
-    start_with(&mut conn, &start, &mut targets).await
+    start_with(&Db::from(pool.clone()), &start, &mut targets).await
 }
 
 async fn start(
@@ -301,14 +302,13 @@ async fn a_start_matches_exactly_the_expected_default() -> TestResult {
         ),
         "{refused:?}"
     );
-    let mut conn = pool.acquire().await?;
     let production = StartRollout {
         actor: UserId::from_uuid(SEED_USER_ID),
         reason: REASON.to_owned(),
         revision: candidate.clone(),
         expected_adopted: AdoptedRevision::NoRevision,
     };
-    let refused = start_rollout(&mut conn, &production).await;
+    let refused = start_rollout(&Db::from(pool.clone()), &production).await;
     assert!(
         matches!(refused, Err(StartError::NotEnabled)),
         "{refused:?}"
@@ -338,7 +338,10 @@ async fn a_start_matches_exactly_the_expected_default() -> TestResult {
         .await?;
     let refused = start(pool, a, &candidate).await;
     assert!(
-        matches!(refused, Err(StartError::MissingControlRow)),
+        matches!(
+            refused,
+            Err(StartError::Stored(StoredStateError::MissingControlRow))
+        ),
         "{refused:?}"
     );
     Ok(())
@@ -548,7 +551,7 @@ async fn the_whole_candidate_is_validated_and_stored_exactly() -> TestResult {
     .await?;
     let unreadable = start(pool, AdoptedRevision::Revision(newer), &reordered).await;
     assert!(
-        matches!(unreadable, Err(StartError::StoredRevision { id, .. }) if id == newer),
+        matches!(unreadable, Err(StartError::Stored(StoredStateError::StoredRevision { id, .. })) if id == newer),
         "{unreadable:?}"
     );
     Ok(())
@@ -585,7 +588,13 @@ async fn a_failed_write_leaves_nothing_behind() -> TestResult {
     ] {
         sqlx::raw_sql(table).execute(pool).await?;
         let failed = start(pool, AdoptedRevision::NoRevision, &candidate).await;
-        assert!(matches!(failed, Err(StartError::Database(_))), "{failed:?}");
+        assert!(
+            matches!(
+                failed,
+                Err(StartError::Stored(StoredStateError::Database(_)))
+            ),
+            "{failed:?}"
+        );
         assert_eq!(state(pool).await?, before);
         sqlx::raw_sql(sql!(
             "DROP TRIGGER IF EXISTS fail_insert ON firewall_rules_rollouts;
@@ -595,5 +604,33 @@ async fn a_failed_write_leaves_nothing_behind() -> TestResult {
         .await?;
     }
     start(pool, AdoptedRevision::NoRevision, &candidate).await?;
+    Ok(())
+}
+
+/// Catches a reason the schema refuses reaching the write as a database
+/// error, or checked after the production gate, which would report a bad
+/// request as disabled; and a bound counted in bytes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reason_the_schema_refuses_is_invalid_before_anything_else() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(db.pool.clone());
+    let start = |reason: String| StartRollout {
+        actor: UserId::from_uuid(SEED_USER_ID),
+        reason,
+        revision: revision(&[dns()]),
+        expected_adopted: AdoptedRevision::NoRevision,
+    };
+    let longest = "é".repeat(REASON_MAX_CHARS);
+    for reason in [String::new(), format!("{longest}é"), "a\0b".to_owned()] {
+        let refused = start_rollout(&db, &start(reason)).await;
+        assert!(
+            matches!(refused, Err(StartError::InvalidReason)),
+            "{refused:?}"
+        );
+    }
+    // The schema stores the longest reason.
+    start_with(&db, &start(longest), &mut Fixture::default()).await?;
     Ok(())
 }

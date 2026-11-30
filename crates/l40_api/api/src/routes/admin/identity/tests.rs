@@ -1,6 +1,8 @@
 use super::*;
 use axum::body::to_bytes;
 use pplx_space_accounts::OrgId;
+use pplx_space_sql_locator::sql;
+use uuid::Uuid;
 
 #[tokio::test(flavor = "current_thread")]
 async fn password_update_revokes_existing_sessions_but_profile_update_does_not()
@@ -264,7 +266,7 @@ async fn identity_handlers_take_the_admin_surface_contention_disposition()
     ];
     for (sqlstate, status) in expected {
         let error = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await;
-        let via_enum = IdentityAdminError::from(error).status();
+        let via_enum = IdentityAdminError::from(DbError::from(error)).status();
         assert_eq!(via_enum, status, "{sqlstate} disposition");
 
         // The same input through the shared helper: this enum must not invent
@@ -283,9 +285,9 @@ async fn identity_handlers_take_the_admin_surface_contention_disposition()
     // And the divergence from `db_error` is real, not incidental: a `40P01`
     // earns the 409 there because that path hardcodes `Writing`. If this ever
     // stops holding, the two have converged and the doc above is stale.
-    let (via_db_error, _) = super::super::support::db_error(
+    let (via_db_error, _) = super::super::support::db_error(DbError::from(
         pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "40P01").await,
-    );
+    ));
     assert_eq!(via_db_error, StatusCode::CONFLICT);
     Ok(())
 }
@@ -686,7 +688,7 @@ async fn insert_orphaned_encrypted_location(
 /// the delete of the master key an organization's delete cascades to, which
 /// the database reports only if it checks them before the sandbox or template
 /// row itself. Each is classified from the database's own error, one for each
-/// of the five constraints that restrict a master key's delete.
+/// constraint the classifier maps that restricts a master key's delete.
 #[tokio::test(flavor = "current_thread")]
 async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_test_env::TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
@@ -719,28 +721,6 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
 
     let mut tx = db.pool.begin().await?;
     sqlx::query(sql!(
-        "INSERT INTO sandbox_encrypted_fields (
-             sandbox_id, org_id, master_key_id, wrapped_dek, env, metadata
-         ) VALUES ($1, $2, $3, '\\x00', '\\x00', '\\x00')"
-    ))
-    .bind(sandbox_id)
-    .bind(org_id)
-    .bind(master_key_id)
-    .execute(tx.as_mut())
-    .await?;
-    let error = sqlx::query(delete_master_key)
-        .bind(master_key_id)
-        .execute(tx.as_mut())
-        .await
-        .expect_err("encrypted fields restrict their master key's delete");
-    assert_eq!(
-        OrgDeleteBlocker::from_delete_error(&error),
-        Some(OrgDeleteBlocker::Sandboxes)
-    );
-    tx.rollback().await?;
-
-    let mut tx = db.pool.begin().await?;
-    sqlx::query(sql!(
         "INSERT INTO sandbox_volume_encryption (sandbox_id, org_id, master_key_id, wrapped_dek)
          VALUES ($1, $2, $3, '\\x00')"
     ))
@@ -755,7 +735,7 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
         .await
         .expect_err("volume encryption restricts its master key's delete");
     assert_eq!(
-        OrgDeleteBlocker::from_delete_error(&error),
+        OrgDeleteBlocker::from_delete_error(&DbError::from(error)),
         Some(OrgDeleteBlocker::Sandboxes)
     );
     tx.rollback().await?;
@@ -777,7 +757,7 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
         .await
         .expect_err("template encrypted fields restrict their master key's delete");
     assert_eq!(
-        OrgDeleteBlocker::from_delete_error(&error),
+        OrgDeleteBlocker::from_delete_error(&DbError::from(error)),
         Some(OrgDeleteBlocker::Templates)
     );
     tx.rollback().await?;
@@ -790,7 +770,7 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
         .await
         .expect_err("encrypted snapshot storage restricts its master key's delete");
     assert_eq!(
-        OrgDeleteBlocker::from_delete_error(&error),
+        OrgDeleteBlocker::from_delete_error(&DbError::from(error)),
         Some(OrgDeleteBlocker::OrphanedSnapshotStorage)
     );
     tx.rollback().await?;
@@ -832,7 +812,7 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
         .await
         .expect_err("encrypted template release storage restricts its master key's delete");
     assert_eq!(
-        OrgDeleteBlocker::from_delete_error(&error),
+        OrgDeleteBlocker::from_delete_error(&DbError::from(error)),
         Some(OrgDeleteBlocker::Templates)
     );
     tx.rollback().await?;
@@ -858,7 +838,7 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
         .await
         .expect_err("the managing organization cannot be deleted");
     assert_eq!(
-        OrgDeleteBlocker::from_delete_error(&error),
+        OrgDeleteBlocker::from_delete_error(&DbError::from(error)),
         Some(OrgDeleteBlocker::ManagesCluster)
     );
     tx.rollback().await?;
@@ -1028,6 +1008,14 @@ async fn org_branding_updates_answer_a_field_error_for_invalid_values()
         org["logo_url"],
         serde_json::Value::Null,
         "null still clears"
+    );
+    assert_eq!(
+        org["theme_primary"], "#0a7",
+        "a field the patch omits is kept"
+    );
+    assert_eq!(
+        org["theme_secondary"], "#00AA77",
+        "a field the patch omits is kept"
     );
 
     // A value stored before validation existed is re-sent unchanged by the

@@ -8,6 +8,7 @@
 use std::sync::LazyLock;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxTransitionTargetState};
 use pplx_space_sandbox_portability::restore_retry_suspended_revert_snapshot_exists;
 use pplx_space_sql_locator::sql;
@@ -24,14 +25,18 @@ use pplx_space_sql_locator::sql;
 /// the caller fences the receipt by first retiring the exact execution
 /// generation and activation attempt it names, and its candidate selection
 /// holds the row `FOR UPDATE` in the same transaction. The caller treats
-/// `false` as lost ownership and rolls back.
-pub async fn converge_activation_rollback(
-    executor: impl sqlx::PgExecutor<'_>,
+/// `false` as lost ownership and rolls back. The caller must pass its open
+/// transaction.
+pub async fn converge_activation_rollback<C>(
+    tx: &mut C,
     node_id: NodeId,
     sandbox_id: SandboxId,
     target_state: SandboxTransitionTargetState,
     clear_placement_changed_at: bool,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let converged = sqlx::query(sql!(
         "UPDATE sandboxes
                 SET lifecycle = $3,
@@ -49,7 +54,7 @@ pub async fn converge_activation_rollback(
     .bind(node_id)
     .bind(target_state.as_str())
     .bind(clear_placement_changed_at)
-    .execute(executor)
+    .execute(tx.into_sqlx())
     .await?;
     Ok(converged.rows_affected() == 1)
 }
@@ -65,10 +70,10 @@ pub async fn converge_activation_rollback(
 /// this separate statement reads the snapshots and executions as of after
 /// that lock.
 pub async fn rollback_restore_retirable(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     generation: i64,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let proof = restore_retry_suspended_revert_snapshot_exists("s");
         sql!(
@@ -88,9 +93,9 @@ pub async fn rollback_restore_retirable(
             .as_str()
         )
     });
-    sqlx::query_scalar(sqlx::AssertSqlSafe(QUERY.as_str()))
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(sandbox_id)
         .bind(generation)
-        .fetch_one(executor)
-        .await
+        .fetch_one(executor.into_sqlx())
+        .await?)
 }

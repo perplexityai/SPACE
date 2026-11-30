@@ -27,6 +27,7 @@ use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{
     insert_ready_worker_node, pg_test_db, pg_test_db_with_max_connections,
 };
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineReasonCode};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
@@ -79,7 +80,7 @@ async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
 
 /// Publish `state` from `node_id` in one transaction and commit it.
 async fn publish(pool: &PgPool, node_id: NodeId, state: PublishedSandboxState) -> TestResult {
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     publish_sandbox_states(&mut tx, node_id, &[state]).await?;
     tx.commit().await?;
     Ok(())
@@ -724,7 +725,7 @@ async fn activation_rollback_converges_past_a_receipt_skipped_for_its_stored_lif
             SandboxQuarantineReasonCode::ColdActivationInterrupted.as_str(),
         ));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     Box::pin(publish_sandbox_states(&mut tx, node_id, &reports)).await?;
     tx.commit().await?;
 
@@ -855,7 +856,7 @@ async fn pin_snapshot_artifact(
 /// Run the ready-backup projection for `snapshot_id` in one transaction, as
 /// `finalize_artifact_backup` runs it, and commit.
 async fn project_ready_backup(pool: &PgPool, snapshot_id: SnapshotId) -> TestResult<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let projected = super::super::project_ready_suspend_snapshot(&mut tx, snapshot_id)
         .await?
         .is_some();
@@ -1276,12 +1277,11 @@ async fn publication_waiting_on_a_row_lock_decides_on_the_committed_row() -> Tes
 
             // The publication's own connection, so the backend that has to
             // block is known.
-            let mut publication_conn = pool.acquire().await?;
+            let mut tx = Db::from(pool.clone()).begin().await?;
             let publication_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-                .fetch_one(&mut *publication_conn)
+                .fetch_one((&mut tx).into_sqlx())
                 .await?;
             let publication = tokio::spawn(async move {
-                let mut tx = sqlx::Connection::begin(&mut *publication_conn).await?;
                 publish_sandbox_states(&mut tx, node_id, &[report]).await?;
                 tx.commit().await?;
                 TestResult::Ok(())

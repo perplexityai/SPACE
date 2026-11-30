@@ -3,23 +3,33 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shlex
+import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from space_smoke.registry import SUBSTRATES, TIERS, Scenario
-from space_smoke.runtime import SmokeConfigurationError, execute_scenario
+from space_smoke.runtime import SmokeConfigurationError, _sigterm_raises, execute_scenario
 from space_smoke.scenarios import REGISTRY
 from space_smoke.services import (
     SUITE_BOOTSTRAPPED_ENV,
+    SUITE_ECW_API_KEY_ENV,
     MissingToolError,
     SmokeServices,
     repair_orphaned_kind_faults,
 )
-from space_smoke.sharding import JOINT_SURFACES, joint_inventories, select_shard
+from space_smoke.sharding import (
+    JOINT_SURFACES,
+    joint_inventories,
+    named_withheld,
+    select_shard,
+    shard_positions,
+)
 from space_smoke.suite import (
     KNOWN_FAILURES_ENV,
     RESULT_PREFIX,
@@ -47,6 +57,7 @@ def _describe(scenario_id: str) -> int:
         "telemetry_mode": scenario.telemetry_mode,
         "storage_credentials": scenario.storage_credentials,
         "test_hooks": scenario.test_hooks,
+        "drain_v1": scenario.drain_v1,
         "browser": scenario.browser,
         "selected_api_surface": os.environ.get("SPACE_SMOKE_API_SURFACE", "ecw"),
         "sandbox": {
@@ -103,10 +114,30 @@ def _run(scenario_id: str) -> int:
     except SmokeConfigurationError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
+    # Named on its own, a v1 drain scenario is skipped on a drain v2 bench as
+    # a suite run skips it, not run into the API's refusal: nothing runs, and
+    # the run ends incomplete (2) with the reason, never as a pass.
+    if _drain_v1_skipped(scenario, services):
+        print(f"SKIPPED {scenario_id}: {DRAIN_V1_SKIP_REASON}", flush=True)
+        print(
+            RESULT_PREFIX
+            + json.dumps(
+                {
+                    "scenario_id": scenario_id,
+                    "verdict": "skipped",
+                    "summary": f"skipped: {DRAIN_V1_SKIP_REASON}",
+                    "evidence": {},
+                    "cleanup_failures": [],
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+        return 2
     # Outside the scenario's budget: the repair may wait out two rollouts.
     try:
         if repair_orphaned_kind_faults(os.environ):
-            print("REPAIRED: a limiter fault or rollout pace an earlier run left recorded", flush=True)
+            print("REPAIRED: a limiter fault, environment placement gate or rollout pace an earlier run left recorded", flush=True)
     except Exception as error:  # noqa: BLE001 - a fault left up makes any verdict untrustworthy
         print(f"ERROR: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
@@ -306,6 +337,15 @@ def _print_known_failures(
     ran = tuple(result for result in results if result.scenario_id in known_failures)
     excused = tuple(result for result in ran if is_known_failure(result, known_failures))
     passed = tuple(result for result in ran if result.exit_code == 0)
+    # A scenario the pass ran more than once names which run each line
+    # excuses, so a reader of the log (kind_parallel_report.py) excuses that
+    # attempt alone.
+    runs = Counter(result.scenario_id for result in results)
+    attempt: dict[int, int] = {}
+    seen: Counter[str] = Counter()
+    for result in results:
+        seen[result.scenario_id] += 1
+        attempt[id(result)] = seen[result.scenario_id]
     print(
         f"KNOWN FAILURES ({path}): {len(excused)} failed as listed, "
         f"{len(ran) - len(excused) - len(passed)} failed otherwise, "
@@ -313,7 +353,8 @@ def _print_known_failures(
     )
     for result in excused:
         reason = known_failures[result.scenario_id].reason
-        print(f"  KNOWN FAILURE {result.scenario_id}: {reason}")
+        which = f" (run {attempt[id(result)]})" if runs[result.scenario_id] > 1 else ""
+        print(f"  KNOWN FAILURE {result.scenario_id}{which}: {reason}")
     for result in passed:
         reason = known_failures[result.scenario_id].reason
         print(
@@ -385,21 +426,25 @@ def _run_all(
         for part in os.environ.get("SPACE_SMOKE_INCLUDE_SCENARIOS", "").split(",")
         if part.strip()
     )
+    named = _run_scenarios()
     try:
-        if "manual" in selected_tiers:
+        if "manual" in selected_tiers and not named:
             raise ValueError("manual scenarios run only by name, not through --all or --category")
         eligible = REGISTRY.select(
             category=category, template=template, tiers=selected_tiers,
             include_scenarios=included,
         )
+        if named:
+            eligible = _named_selection(named, category=category, template=template)
     except (ValueError, KeyError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
-    print(f"TIERS: {', '.join(selected_tiers)}")
-    if included:
+    print(f"NAMED SCENARIOS: {', '.join(named)}" if named else f"TIERS: {', '.join(selected_tiers)}")
+    if included and not named:
         print(f"ADDITIONAL MAIN SCENARIOS: {', '.join(included)}")
-    # Withheld cases are visible holes in coverage, never passes.
-    for held in REGISTRY.select(
+    # Withheld cases are visible holes in coverage, never passes. A named run
+    # withholds nothing it names (below), and lists nothing else.
+    for held in () if named else REGISTRY.select(
         category=category, template=template, include_quarantined=True, tiers=TIERS,
     ):
         if held.quarantined is not None:
@@ -446,6 +491,18 @@ def _run_all(
             if withheld.browser is not None:
                 print(f"SKIPPED {withheld.id}: withheld from this run ({BROWSER_SCENARIOS_ENV}=withhold)")
         scenarios = tuple(scenario for scenario in scenarios if scenario.browser is None)
+    # A named run runs every occurrence it names: one withheld here, by its
+    # template, backend or browser, fails the pass before anything runs.
+    withheld = named_withheld(
+        REGISTRY, named, template=template, backend=backend, browser_selection=browser_selection
+    )
+    if withheld:
+        print(
+            f"ERROR: {RUN_SCENARIOS_ENV} names scenarios this run cannot run: "
+            + "; ".join(f"{scenario_id} ({reason})" for scenario_id, reason in withheld),
+            file=sys.stderr,
+        )
+        return 2
     # A misspelt substrate is refused before the bootstrap; on Kind the bench's
     # own substrate is read once it has run (_apply_substrate).
     for variable, substrate in _substrate_requests(backend).items():
@@ -472,6 +529,7 @@ def _run_all(
                 include_scenarios=included,
                 backend=backend,
                 browser_selection=browser_selection,
+                run_scenarios=named,
             )
         inventory = scenarios
         scenarios = select_shard(
@@ -481,7 +539,24 @@ def _run_all(
             api_surface=api_surface,
             inventories=inventories,
         )
+        if named:
+            # A named run's share keeps each occurrence apart, in the order the
+            # run named them, so a caller can put last one that disturbs the
+            # bench, and `A, B, A` runs in that order. That holds within this
+            # pass's surface: smoke-kind-typed.sh `all` runs the ECW pass,
+            # then the native one.
+            scenarios = tuple(
+                inventory[position]
+                for position in shard_positions(
+                    inventory, index=index, count=count, api_surface=api_surface,
+                    inventories=inventories,
+                )
+            )
         print(f"SHARD {index}/{count}: {len(scenarios)} scenarios ({api_surface})")
+        # Fewer named runs than shards leave some shards nothing, which is
+        # their whole share.
+        if not scenarios and named:
+            return 0
         # The joint partition need not give a shard work on every surface: a
         # long scenario can fill one shard's load by itself. That pass has
         # nothing to run while the shard's other pass covers its share. A
@@ -525,6 +600,7 @@ def _run_all(
         # caller's environment says; its scenarios rely on that.
         suite_environment = dict(os.environ)
         suite_environment.pop(SUITE_BOOTSTRAPPED_ENV, None)
+        suite_environment.pop(SUITE_ECW_API_KEY_ENV, None)
         services = SmokeServices.from_environment(
             scenarios[0], suite_environment, required_tools=required_tools
         )
@@ -539,6 +615,7 @@ def _run_all(
         print(f"ERROR: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
 
+    share = scenarios
     scenarios, substrate_error = _apply_substrate(scenarios, services, backend)
     if substrate_error is not None:
         print(f"ERROR: {substrate_error}", file=sys.stderr)
@@ -556,12 +633,26 @@ def _run_all(
     telemetry_error = telemetry_error or rust_build_error
     if not scenarios:
         return _mode_emptied(selection, "Rust build", shard, telemetry_error)
+    scenarios = _apply_drain_v1(scenarios, services)
+    if not scenarios:
+        return _mode_emptied(selection, "drain v2 state", shard, telemetry_error)
     scenarios, browser_error = _apply_browser(scenarios, browser_selection, services)
     telemetry_error = telemetry_error or browser_error
     if not scenarios:
         return _mode_emptied(selection, "browser state", shard, telemetry_error)
 
+    # A named occurrence a bench mode skipped did not run: the pass runs the
+    # rest and ends incomplete.
+    not_run = Counter(scenario.id for scenario in share) - Counter(scenario.id for scenario in scenarios)
+    if named and not_run:
+        telemetry_error = telemetry_error or (
+            f"{RUN_SCENARIOS_ENV} names scenarios this bench's modes skipped: "
+            + ", ".join(f"{scenario_id} x{count}" for scenario_id, count in sorted(not_run.items()))
+        )
+
     environment = dict(os.environ)
+    # Only this suite's own bootstrap may vouch for its scenarios.
+    environment.pop(SUITE_BOOTSTRAPPED_ENV, None)
     if environment.get("SPACE_SMOKE_BACKEND", "kind") == "kind":
         environment["SKIP_BOOTSTRAP"] = "1"
         # The scenarios skip the checks this bootstrap ran only if it ran the
@@ -574,15 +665,54 @@ def _run_all(
                 "NOTE: the image provenance check did not run (Tilt was still updating); "
                 "each scenario runs the full bootstrap"
             )
-    label = f" {category}" if category is not None else ""
-    print(f"Running {len(scenarios)}{label} smoke scenarios sequentially.")
-    results = run_scenarios(
-        scenarios,
-        environment=environment,
-        on_start=_print_started,
-        line_sink=_print_line,
-        on_result=_print_finished,
+    environment.pop(SUITE_ECW_API_KEY_ENV, None)
+    # One run-owned ECW credential for every scenario, seeded once here and
+    # deleted once they end, where each scenario would seed and delete its own.
+    # It is deleted only once no scenario process is running: one still
+    # cleaning up after an interrupt deletes its sandboxes with it.
+    suite_key = (
+        services.api_key
+        if environment.get("SPACE_SMOKE_BACKEND", "kind") == "kind"
+        and services.kind is not None
+        and services.owns_api_key
+        else None
     )
+    processes: list[subprocess.Popen[str]] = []
+    # From the seed on, SIGTERM unwinds into the `finally` too; a second
+    # interrupt, which ends the wait for a running scenario, still unwinds.
+    with _sigterm_raises():
+        try:
+            if suite_key is not None:
+                try:
+                    services.kind.seed_api_key(suite_key)
+                except Exception as error:  # noqa: BLE001 - suite setup boundary
+                    # The `finally` deletes it: the insert may have committed
+                    # without kubectl seeing it.
+                    print(f"ERROR: seed the suite's ECW credential: {type(error).__name__}: {error}", file=sys.stderr)
+                    return 2
+                environment[SUITE_ECW_API_KEY_ENV] = suite_key
+            label = f" {category}" if category is not None else ""
+            print(f"Running {len(scenarios)}{label} smoke scenarios sequentially.")
+            results = run_scenarios(
+                scenarios,
+                environment=environment,
+                on_start=_print_started,
+                line_sink=_print_line,
+                on_result=_print_finished,
+                processes=processes,
+            )
+        finally:
+            if suite_key is not None:
+                if any(process.poll() is None for process in processes):
+                    # Its reader may have gone with the interrupt.
+                    with contextlib.suppress(OSError):
+                        print(
+                            "NOTE: the suite's ECW credential was left for a scenario still running",
+                            flush=True,
+                        )
+                    raise SystemExit(2)
+                if not _delete_suite_key(services, suite_key):
+                    telemetry_error = telemetry_error or "the suite's ECW credential was not deleted"
     _write_failure_details(results)
 
     passed = sum(result.exit_code == 0 for result in results)
@@ -616,6 +746,18 @@ def _run_all(
     return exit_code
 
 
+def _delete_suite_key(services: SmokeServices, api_key: str) -> bool:
+    """Delete the suite's ECW credential; whether that succeeded, a failure printed."""
+
+    assert services.kind is not None
+    try:
+        services.kind.delete_api_key(api_key)
+    except Exception as error:  # noqa: BLE001 - reported, then the suite's status decides
+        print(f"ERROR: delete the suite's ECW credential: {type(error).__name__}: {error}", file=sys.stderr)
+        return False
+    return True
+
+
 def _mode_emptied(
     selection: str, mode: str, shard: tuple[int, int] | None, error: str | None = None
 ) -> int:
@@ -633,6 +775,14 @@ def _mode_emptied(
 
     if error is not None:
         print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+    # A named run's share holds only what it named, so a shard left empty
+    # skipped named occurrences: they did not run.
+    if _run_scenarios():
+        print(
+            f"ERROR: this bench's {mode} skipped every scenario {RUN_SCENARIOS_ENV} gave {selection}",
+            file=sys.stderr,
+        )
         return 2
     if shard is None or shard[1] == 1:
         print(
@@ -774,7 +924,91 @@ def _apply_rust_build(
     return tuple(scenario for scenario in scenarios if scenario.test_hooks is None), None
 
 
+def _apply_drain_v1(
+    scenarios: tuple[Scenario, ...], services: SmokeServices
+) -> tuple[Scenario, ...]:
+    """Skip the scenarios that drive v1 drains on a bench running drain v2.
+
+    With SPACE_DRAIN_V2_ENABLED on, the admin API refuses every v1 `:drain`
+    (v1 and v2 drains never run together), so a v1 drain scenario can only
+    fail there. The switch is read from the bench's public API, which is
+    what refuses; a bench the read cannot classify keeps the scenarios, whose
+    own drains then report it.
+    """
+
+    declared = tuple(scenario for scenario in scenarios if scenario.drain_v1)
+    if not declared:
+        return scenarios
+    try:
+        drain_v2 = services.drain_v2_enabled()
+    except Exception as error:  # noqa: BLE001 - the scenarios report their own reads
+        names = ", ".join(scenario.id for scenario in declared)
+        print(
+            f"WARN: could not read whether the bench runs drain v2, so {names} will run: "
+            f"{type(error).__name__}: {error}",
+            file=sys.stderr,
+        )
+        return scenarios
+    if not drain_v2:
+        return scenarios
+    for skipped in declared:
+        print(f"SKIPPED {skipped.id}: {DRAIN_V1_SKIP_REASON}")
+    return tuple(scenario for scenario in scenarios if not scenario.drain_v1)
+
+
+# Why a v1 drain scenario does not run on a drain v2 bench, as a suite run
+# and a run of the one scenario both say it.
+DRAIN_V1_SKIP_REASON = (
+    "drives v1 drains, which this bench's API refuses: the bench runs drain v2 "
+    "(SPACE_DRAIN_V2_ENABLED=true on its public API); run it on a bench with drain v2 off"
+)
+
+
+def _drain_v1_skipped(scenario: Scenario[Any], services: SmokeServices) -> bool:
+    """Whether a run of `scenario` alone skips it as a suite run would
+    (`_apply_drain_v1`): it drives v1 drains and the Kind bench runs drain v2.
+    A bench the read cannot classify runs it, and its drain reports why."""
+
+    if not scenario.drain_v1 or os.environ.get("SPACE_SMOKE_BACKEND", "kind") != "kind":
+        return False
+    try:
+        return services.drain_v2_enabled()
+    except Exception as error:  # noqa: BLE001 - the scenario reports its own reads
+        print(
+            f"WARN: could not read whether the bench runs drain v2, so {scenario.id} will run: "
+            f"{type(error).__name__}: {error}",
+            file=sys.stderr,
+        )
+        return False
+
+
 BROWSER_SCENARIOS_ENV = "SPACE_SMOKE_BROWSER_SCENARIOS"
+# The scenarios an `--all` pass runs instead of its tier selection, comma
+# separated, as often as listed and, within each API surface's pass, in the
+# order listed, manual ones included
+# (scripts/tests/smoke-kind-parallel.sh --scenario and --repeat).
+RUN_SCENARIOS_ENV = "SPACE_SMOKE_RUN_SCENARIOS"
+
+
+def _run_scenarios() -> tuple[str, ...]:
+    return tuple(
+        part.strip() for part in os.environ.get(RUN_SCENARIOS_ENV, "").split(",") if part.strip()
+    )
+
+
+def _named_selection(
+    named: tuple[str, ...], *, category: str | None, template: str | None
+) -> tuple[Scenario[Any], ...]:
+    """A named run's selection, in place of the tier selection: exactly
+    these, in this order and as often as listed, manual ones included, but
+    each only where its templates allow, as naming one scenario (`_run`)
+    keeps them. An unknown ID is a `KeyError`."""
+
+    if category is not None:
+        raise ValueError(f"{RUN_SCENARIOS_ENV} selects for --all, not --category")
+    return tuple(
+        scenario for scenario in map(REGISTRY.get, named) if scenario.applies_to(template)
+    )
 BROWSER_SELECTIONS = ("run", "require", "withhold")
 
 
@@ -893,6 +1127,20 @@ def main() -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     inventory = subparsers.add_parser("list")
     inventory.add_argument("--tier", action="append", choices=sorted(TIERS))
+    inventory.add_argument("--prefix", help="only scenarios whose ID starts with this")
+    inventory.add_argument(
+        "--shard",
+        type=_parse_shard,
+        metavar="INDEX/COUNT",
+        help="only one duration-balanced partition of the listed scenarios, for runs by name "
+        "on several benches (1-based)",
+    )
+    inventory.add_argument(
+        "--api-surface",
+        choices=JOINT_SURFACES,
+        default="native",
+        help="the surface whose duration hints weigh the partition (default: native)",
+    )
     describe = subparsers.add_parser("describe")
     describe.add_argument("scenario")
     run = subparsers.add_parser("run")
@@ -912,9 +1160,17 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.command == "list":
-        for scenario in REGISTRY:
-            if args.tier is None or scenario.tier in args.tier:
-                print(f"{scenario.id}\t{scenario.invariant}")
+        listed = tuple(
+            scenario
+            for scenario in REGISTRY
+            if (args.tier is None or scenario.tier in args.tier)
+            and (args.prefix is None or scenario.id.startswith(args.prefix))
+        )
+        if args.shard is not None:
+            index, count = args.shard
+            listed = select_shard(listed, index=index, count=count, api_surface=args.api_surface)
+        for scenario in listed:
+            print(f"{scenario.id}\t{scenario.invariant}")
         return 0
     if args.command == "describe":
         return _describe(args.scenario)

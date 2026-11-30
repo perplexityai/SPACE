@@ -58,7 +58,7 @@ async fn execution_currency_is_answered_to_the_execution_node() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_source_node(pool).await?;
     name_node(pool, source_ip, "worker-a").await?;
     name_node(pool, other_ip, "worker-b").await?;

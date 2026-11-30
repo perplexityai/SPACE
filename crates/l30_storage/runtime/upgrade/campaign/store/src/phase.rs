@@ -9,9 +9,9 @@
 //! [`pplx_space_rollout_queue::pause_if_over_budget`] and
 //! [`pplx_space_rollout_queue::complete_if_drained`] on these tables.
 
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_rollout_queue::{Drain, FailedItems, Leasing, PhaseStore};
 use pplx_space_sql_locator::sql;
-use sqlx::{Acquire, PgConnection, Postgres};
 
 use crate::{CampaignId, CampaignPhase, ItemPhase, end_transaction};
 
@@ -23,12 +23,9 @@ use crate::{CampaignId, CampaignPhase, ItemPhase, end_transaction};
 /// waited for the lock: Postgres rechecks the campaign row it waited on, but
 /// not the items, so a resume that returned the failures to pending while it
 /// waited would be paused again on the failures it just cleared. Opens a
-/// transaction, or a savepoint inside the caller's.
-pub async fn pause_if_over_budget(
-    conn: impl Acquire<'_, Database = Postgres>,
-    campaign_id: CampaignId,
-) -> Result<bool, sqlx::Error> {
-    let mut tx = conn.begin().await?;
+/// transaction on `db`.
+pub async fn pause_if_over_budget(db: &Db, campaign_id: CampaignId) -> Result<bool, DbError> {
+    let mut tx = db.begin().await?;
     let mut reconciling = Reconciling {
         tx: &mut tx,
         campaign_id,
@@ -61,14 +58,11 @@ pub async fn pause_if_over_budget(
 /// own: a single `UPDATE` would read the items from a snapshot taken before
 /// it waited for the lock, and could complete a campaign under items that
 /// [`crate::insert_pending`] committed meanwhile. That holds at `READ
-/// COMMITTED`, where each statement takes a new snapshot; a caller's
-/// `REPEATABLE READ` transaction would read the items as they were before
-/// the lock. Opens a transaction, or a savepoint inside the caller's.
-pub async fn complete_if_drained(
-    conn: impl Acquire<'_, Database = Postgres>,
-    campaign_id: CampaignId,
-) -> Result<bool, sqlx::Error> {
-    let mut tx = conn.begin().await?;
+/// COMMITTED`, Postgres's default, where each statement takes a new
+/// snapshot; `db.begin()` sets no isolation level of its own. Opens a
+/// transaction on `db`.
+pub async fn complete_if_drained(db: &Db, campaign_id: CampaignId) -> Result<bool, DbError> {
+    let mut tx = db.begin().await?;
     let mut reconciling = Reconciling {
         tx: &mut tx,
         campaign_id,
@@ -78,10 +72,7 @@ pub async fn complete_if_drained(
 }
 
 /// How many of `campaign_id`'s items have failed.
-pub(crate) async fn count_failed(
-    tx: &mut PgConnection,
-    campaign_id: CampaignId,
-) -> Result<u64, sqlx::Error> {
+pub(crate) async fn count_failed(tx: &mut Tx<'_>, campaign_id: CampaignId) -> Result<u64, DbError> {
     let failed = sqlx::query_scalar::<_, i64>(sql!(
         "SELECT count(*)
          FROM runtime_upgrade_items
@@ -90,28 +81,28 @@ pub(crate) async fn count_failed(
     ))
     .bind(campaign_id)
     .bind(ItemPhase::Failed.as_str())
-    .fetch_one(&mut *tx)
+    .fetch_one(tx.into_sqlx())
     .await?;
     // count(*) is never negative.
     Ok(u64::try_from(failed).unwrap_or(0))
 }
 
 /// [`pause_if_over_budget`]'s and [`complete_if_drained`]'s steps.
-struct Reconciling<'c> {
-    tx: &'c mut PgConnection,
+struct Reconciling<'c, 't> {
+    tx: &'c mut Tx<'t>,
     campaign_id: CampaignId,
 }
 
-impl FailedItems for Reconciling<'_> {
-    type Error = sqlx::Error;
+impl FailedItems for Reconciling<'_, '_> {
+    type Error = DbError;
 
-    async fn failed(&mut self) -> Result<u64, sqlx::Error> {
-        count_failed(self.tx, self.campaign_id).await
+    async fn failed(&mut self) -> Result<u64, DbError> {
+        count_failed(&mut *self.tx, self.campaign_id).await
     }
 }
 
-impl PhaseStore for Reconciling<'_> {
-    async fn lock_leasing(&mut self) -> Result<Option<Leasing>, sqlx::Error> {
+impl PhaseStore for Reconciling<'_, '_> {
+    async fn lock_leasing(&mut self) -> Result<Option<Leasing>, DbError> {
         let leasing: Vec<&str> = CampaignPhase::ALL
             .iter()
             .filter(|phase| phase.leases())
@@ -127,7 +118,7 @@ impl PhaseStore for Reconciling<'_> {
         .bind(self.campaign_id)
         .bind(&leasing)
         .bind(CampaignPhase::Canary.as_str())
-        .fetch_optional(&mut *self.tx)
+        .fetch_optional((&mut *self.tx).into_sqlx())
         .await?;
         Ok(locked.map(|(failure_budget, canary)| Leasing {
             canary,
@@ -136,7 +127,7 @@ impl PhaseStore for Reconciling<'_> {
         }))
     }
 
-    async fn drain(&mut self) -> Result<Drain, sqlx::Error> {
+    async fn drain(&mut self) -> Result<Drain, DbError> {
         let open: Vec<&str> = [ItemPhase::Pending, ItemPhase::InFlight]
             .iter()
             .map(|phase| phase.as_str())
@@ -163,7 +154,7 @@ impl PhaseStore for Reconciling<'_> {
         .bind(&open)
         .bind(ItemPhase::Failed.as_str())
         .bind(ItemPhase::Done.as_str())
-        .fetch_one(&mut *self.tx)
+        .fetch_one((&mut *self.tx).into_sqlx())
         .await?;
         Ok(Drain {
             open,
@@ -173,7 +164,7 @@ impl PhaseStore for Reconciling<'_> {
         })
     }
 
-    async fn write_paused(&mut self) -> Result<(), sqlx::Error> {
+    async fn write_paused(&mut self) -> Result<(), DbError> {
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_campaigns
              SET phase = $2,
@@ -182,13 +173,13 @@ impl PhaseStore for Reconciling<'_> {
         ))
         .bind(self.campaign_id)
         .bind(CampaignPhase::Paused.as_str())
-        .execute(&mut *self.tx)
+        .execute((&mut *self.tx).into_sqlx())
         .await?;
         Ok(())
     }
 
     /// A drained campaign needs no further evidence to complete.
-    async fn write_completed(&mut self) -> Result<bool, sqlx::Error> {
+    async fn write_completed(&mut self) -> Result<bool, DbError> {
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_campaigns
              SET phase = $2,
@@ -198,7 +189,7 @@ impl PhaseStore for Reconciling<'_> {
         ))
         .bind(self.campaign_id)
         .bind(CampaignPhase::Completed.as_str())
-        .execute(&mut *self.tx)
+        .execute((&mut *self.tx).into_sqlx())
         .await?;
         Ok(true)
     }

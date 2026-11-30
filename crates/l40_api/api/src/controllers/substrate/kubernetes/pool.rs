@@ -6,8 +6,8 @@ use pplx_space_cluster_pool::{
 };
 use pplx_space_execution_spec::VcpuCount;
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_node_registration_store::lookup as node_lookup;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -50,7 +50,7 @@ fn i64_count_to_u32(value: i64, field: &'static str) -> Result<u32, ControllerEr
 pub(super) async fn list_pool_configs(
     store: &K8sStore,
 ) -> Result<Vec<ClusterPoolConfigResponse>, ControllerError> {
-    let rows = WarmPoolStore::new(store.pool().clone())
+    let rows = WarmPoolStore::new(pplx_space_postgres_pool::Db::from(store.pool().clone()))
         .list_configs_with_counts()
         .await
         .map_err(|err| pool_store_error("failed to load cluster pool configs", &err))?;
@@ -122,13 +122,21 @@ pub(super) async fn upsert_pool_config(
         )),
         None => ControllerError::not_found("template release not found"),
     })?;
+    // After the release lookup, which reads no config row, and before the
+    // config write: a template whose first release registered after a lock
+    // taken earlier found no row would otherwise go unlocked.
+    if boots_template_twins {
+        store
+            .lock_template_against_twin_inserts(&mut tx, &request.template_name)
+            .await?;
+    }
     let upsert_error = |err: pplx_space_cluster_pool::PoolError| match err {
         pplx_space_cluster_pool::PoolError::EncryptableConfigFenced => {
             ControllerError::bad_request(err.to_string())
         }
         err => pool_store_error("failed to upsert cluster pool config", &err),
     };
-    let id = WarmPoolStore::upsert_manual_config(&mut tx, release.id, &spec)
+    let id = WarmPoolStore::upsert_manual_config(&mut *tx, release.id, &spec)
         .await
         .map_err(upsert_error)?;
     // Creates of the release may resolve to one of its twins
@@ -161,7 +169,7 @@ pub(super) async fn upsert_pool_config(
         // takes the original's disk I/O limits too: a config this upsert
         // makes would get the platform defaults, and once it's
         // operator-managed the autoscaler no longer sets them from policy.
-        let disk_mib = WarmPoolStore::config_disk_mib(&mut tx, id)
+        let disk_mib = WarmPoolStore::config_disk_mib(&mut *tx, id)
             .await
             .map_err(|err| pool_store_error("failed to read cluster pool config", &err))?;
         let twin_spec = ManualPoolConfigSpec {
@@ -169,10 +177,10 @@ pub(super) async fn upsert_pool_config(
             reset_disk_to_template_default: disk_mib.is_none(),
             ..spec
         };
-        let twin_config = WarmPoolStore::upsert_manual_config(&mut tx, twin, &twin_spec)
+        let twin_config = WarmPoolStore::upsert_manual_config(&mut *tx, twin, &twin_spec)
             .await
             .map_err(upsert_error)?;
-        WarmPoolStore::copy_config_disk_io_limits(&mut tx, id, twin_config)
+        WarmPoolStore::copy_config_disk_io_limits(&mut *tx, id, twin_config)
             .await
             .map_err(|err| pool_store_error("failed to copy cluster pool config", &err))?;
     }
@@ -206,7 +214,16 @@ pub(super) async fn disable_pool_config(
         .begin()
         .await
         .map_err(|err| db_contention_error("failed to start transaction", &err))?;
-    let disabled = WarmPoolStore::disable_config(&mut tx, id)
+    // Before the config's row, as the upsert takes it: a twin insert holds
+    // the template's row and then locks the twin's config rows, and a twin
+    // it hasn't committed yet is one this disable's read of the twins below
+    // can't see.
+    if let Some(template_name) = store.pool_config_template(&mut tx, id).await? {
+        store
+            .lock_template_against_twin_inserts(&mut tx, &template_name)
+            .await?;
+    }
+    let disabled = WarmPoolStore::disable_config(&mut *tx, id)
         .await
         .map_err(disable_error)?
         .ok_or_else(|| ControllerError::not_found("cluster pool config not found"))?;
@@ -234,7 +251,7 @@ pub(super) async fn disable_pool_config(
         .await
         .map_err(|err| db_contention_error("failed to read the release's twins", &err))?;
         for twin in twins {
-            WarmPoolStore::disable_shape_config(&mut tx, twin, &disabled)
+            WarmPoolStore::disable_shape_config(&mut *tx, twin, &disabled)
                 .await
                 .map_err(disable_error)?;
         }
@@ -434,7 +451,7 @@ pub(super) async fn lookup_admitted_pooled_execution(
     let mut tx = pool.begin().await.map_err(|err| {
         db_contention_error("failed to start admitted pool claim transaction", &err)
     })?;
-    let reserved = WarmPoolStore::lock_reserved_slot(&mut tx, sandbox_id)
+    let reserved = WarmPoolStore::lock_reserved_slot(&mut *tx, sandbox_id)
         .await
         .map_err(|err| pool_store_error("failed to read admitted pool slot", &err))?;
     let (lookup, result) = match reserved {
@@ -464,7 +481,7 @@ pub(super) async fn lookup_admitted_pooled_execution(
                     "claimed",
                 )
             } else {
-                WarmPoolStore::invalidate_claimed_slot_in(&mut tx, admitted.claim_id, sandbox_id)
+                WarmPoolStore::invalidate_claimed_slot_in(&mut *tx, admitted.claim_id, sandbox_id)
                     .await
                     .map_err(|err| {
                         pool_store_error("failed to invalidate admitted pool slot", &err)
@@ -473,7 +490,7 @@ pub(super) async fn lookup_admitted_pooled_execution(
             }
         }
         Some(reserved) if reserved.state == PoolSlotState::Ready => {
-            WarmPoolStore::fence_ready_slot(&mut tx, reserved.slot.id)
+            WarmPoolStore::fence_ready_slot(&mut *tx, reserved.slot.id)
                 .await
                 .map_err(|err| pool_store_error("failed to fence admitted pool slot", &err))?;
             (AdmittedPoolClaimLookup::ReleasePending, "slot_ready")
@@ -508,9 +525,12 @@ fn admitted_slot_matches_request(
         && request
             .template_release_id
             .is_none_or(|release_id| release_id == reserved.template_release_id)
-        && request
-            .content_hash
-            .is_none_or(|content_hash| content_hash == reserved.content_hash)
+        // Either spelling of the digest: a create resolves a digest stored
+        // bare to its canonical `sha256:` form, and the slot records the
+        // release's stored spelling.
+        && request.content_hash.is_none_or(|content_hash| {
+            content_hash.trim_prefix("sha256:") == reserved.content_hash.trim_prefix("sha256:")
+        })
         && shape_matches
 }
 
@@ -535,7 +555,7 @@ pub(super) async fn claim_admission_pool_slot(
 ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
     let claim_id = Uuid::now_v7();
     let slot = WarmPoolStore::claim_ready_slot_for_release(
-        tx,
+        &mut **tx,
         template_release_id,
         namespace,
         claim_id,
@@ -559,7 +579,7 @@ pub(super) async fn admitted_pool_cleanup_pending(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> Result<bool, ControllerError> {
-    WarmPoolStore::new(pool.clone())
+    WarmPoolStore::new(pplx_space_postgres_pool::Db::from(pool.clone()))
         .reserved_slot_cleanup_pending(sandbox_id)
         .await
         .map_err(|err| pool_store_error("failed to read admitted pool slot cleanup", &err))
@@ -593,7 +613,7 @@ async fn claim_ready_pool_slot(
                 ))
             })?;
             let shape = WarmPoolStore::preferred_enabled_shape_for_release(
-                tx,
+                &mut **tx,
                 template_release_id,
                 namespace,
                 Some((pool_vcpu, pool_memory)),
@@ -606,7 +626,7 @@ async fn claim_ready_pool_slot(
             };
             (
                 WarmPoolStore::claim_ready_slot(
-                    tx,
+                    &mut **tx,
                     template_release_id,
                     pool_vcpu,
                     pool_memory,
@@ -620,7 +640,7 @@ async fn claim_ready_pool_slot(
         }
         (None, None) => {
             let slot = WarmPoolStore::claim_ready_slot_for_release(
-                tx,
+                &mut **tx,
                 template_release_id,
                 namespace,
                 claim_id,
@@ -632,7 +652,7 @@ async fn claim_ready_pool_slot(
                 return Ok((slot, None));
             };
             let miss_shape = WarmPoolStore::preferred_enabled_shape_for_release(
-                tx,
+                &mut **tx,
                 template_release_id,
                 namespace,
                 None,
@@ -663,7 +683,7 @@ pub(super) async fn persist_pooled_execution_claim(
     // Stamp the slot bound first: it row-locks the slot for the rest of the
     // transaction and is the marker the stale-claimed sweep uses to tell a
     // committed handoff from one that died between claim and bind.
-    let bound = WarmPoolStore::bind_claimed_slot(tx, claim.claim_id, claim.sandbox_id)
+    let bound = WarmPoolStore::bind_claimed_slot(&mut **tx, claim.claim_id, claim.sandbox_id)
         .await
         .map_err(|err| pool_store_error("failed to stamp pool slot bound", &err))?;
     if !bound {
@@ -672,31 +692,19 @@ pub(super) async fn persist_pooled_execution_claim(
         ));
     }
 
-    let source = WarmPoolStore::bind_source(tx, claim.claim_id, claim.sandbox_id)
+    let source = WarmPoolStore::bind_source(&mut **tx, claim.claim_id, claim.sandbox_id)
         .await
         .map_err(|err| pool_store_error("failed to read pool slot bind source", &err))?
         .ok_or_else(|| {
             ControllerError::internal("claimed pool slot missing during execution bind")
         })?;
 
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-             k8s_node_name, state, active, route_activation_id, pod_materialized_at
-         )
-         VALUES (
-             $1, 1, $2, $3, $4, $5::inet, $6, 'running', TRUE, $7,
-             CASE WHEN NULLIF(BTRIM($4::TEXT), '') IS NOT NULL THEN NOW() END
-         )"
-    ))
-    .bind(claim.sandbox_id)
-    .bind(&source.pod_name)
-    .bind(&source.pod_namespace)
-    .bind(source.pod_uid.as_deref())
-    .bind(source.pod_ip.as_deref())
-    .bind(source.k8s_node_name.as_deref())
-    .bind(route_activation_id)
-    .execute(&mut **tx)
+    pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation(
+        &mut **tx,
+        claim.sandbox_id,
+        &source,
+        route_activation_id,
+    )
     .await
     .map_err(|err| db_contention_error("failed to bind pool execution", &err))?;
 
@@ -709,7 +717,7 @@ pub(super) async fn invalidate_claimed_pool_slot(
     pool: &PgPool,
     claim: &PooledExecutionClaim,
 ) -> Result<bool, ControllerError> {
-    WarmPoolStore::new(pool.clone())
+    WarmPoolStore::new(pplx_space_postgres_pool::Db::from(pool.clone()))
         .invalidate_claimed_slot(claim.claim_id, claim.sandbox_id)
         .await
         .map_err(|err| pool_store_error("failed to invalidate claimed pool slot", &err))
@@ -725,12 +733,13 @@ pub(super) async fn mark_claimed_pool_slot_cleanup_pending(
             &err,
         )
     })?;
-    let marked =
-        WarmPoolStore::mark_claimed_slot_cleanup_pending(&mut tx, claim.claim_id, claim.sandbox_id)
-            .await
-            .map_err(|err| {
-                pool_store_error("failed to mark claimed pool slot cleanup_pending", &err)
-            })?;
+    let marked = WarmPoolStore::mark_claimed_slot_cleanup_pending(
+        &mut *tx,
+        claim.claim_id,
+        claim.sandbox_id,
+    )
+    .await
+    .map_err(|err| pool_store_error("failed to mark claimed pool slot cleanup_pending", &err))?;
     if !marked {
         return Err(ControllerError::internal(
             "claimed pool slot missing during cleanup-pending mark",
@@ -749,53 +758,40 @@ pub(super) async fn release_claimed_pool_slot(
     pool: &PgPool,
     claim: &PooledExecutionClaim,
 ) -> Result<(), ControllerError> {
-    WarmPoolStore::new(pool.clone())
+    WarmPoolStore::new(pplx_space_postgres_pool::Db::from(pool.clone()))
         .release_claimed_slot(claim.claim_id, claim.sandbox_id)
         .await
         .map_err(|err| pool_store_error("failed to release claimed pool slot", &err))?;
     Ok(())
 }
 
-#[derive(sqlx::FromRow)]
 struct PoolTemplateReleaseRow {
     id: Uuid,
     content_hash: String,
 }
 
-/// Resolve the template release a pool claim or config upsert targets: the
-/// release matching the requested content hash when one is pinned, otherwise
-/// the tagged-`latest` release, otherwise the newest release of the template.
-/// Only original releases are candidates (no older release of the same
-/// template and hash): a twin bound to another environment is registered
-/// after its original and would otherwise be the newest.
-/// Template-domain logic; deliberately not part of the warm-pool store.
+/// Resolve the template release a pool claim or config upsert targets
+/// (`pplx_space_template_release_store::lookup::pool_target_release`): with
+/// a pinned content hash, that digest's original, if it has one; without
+/// one, the `latest`-tagged digest's original, else the template's newest
+/// digest original.
 async fn resolve_pool_template_release(
     tx: &mut Transaction<'_, Postgres>,
     template_name: &str,
     content_hash: Option<&str>,
 ) -> Result<Option<PoolTemplateReleaseRow>, ControllerError> {
-    sqlx::query_as::<_, PoolTemplateReleaseRow>(sql!(
-        "SELECT r.id, r.hash AS content_hash
-         FROM template_releases r
-         LEFT JOIN template_release_tags t
-           ON t.template_release_id = r.id
-          AND t.template_name = r.template_name
-          AND t.tag = 'latest'
-         WHERE r.template_name = $1
-           AND ($2::TEXT IS NULL OR r.hash = $2)
-           AND NOT EXISTS (
-               SELECT 1
-               FROM template_releases o
-               WHERE o.template_name = r.template_name
-                 AND o.hash = r.hash
-                 AND (o.created_at, o.id) < (r.created_at, r.id))
-         ORDER BY (t.tag IS NOT NULL) DESC, r.created_at DESC
-         LIMIT 1"
-    ))
-    .bind(template_name)
-    .bind(content_hash)
-    .fetch_optional(&mut **tx)
+    pplx_space_template_release_store::lookup::pool_target_release(
+        &mut **tx,
+        template_name,
+        content_hash,
+    )
     .await
+    .map(|release| {
+        release.map(|release| PoolTemplateReleaseRow {
+            id: release.id,
+            content_hash: release.content_hash,
+        })
+    })
     .map_err(|err| db_contention_error("failed to resolve pool template release", &err))
 }
 
@@ -807,24 +803,23 @@ async fn named_pool_template_release(
     template_name: &str,
     content_hash: Option<&str>,
 ) -> Result<Option<PoolTemplateReleaseRow>, ControllerError> {
-    sqlx::query_as::<_, PoolTemplateReleaseRow>(sql!(
-        "SELECT r.id, r.hash AS content_hash
-         FROM template_releases r
-         WHERE r.id = $1
-           AND r.template_name = $2
-           AND ($3::TEXT IS NULL OR r.hash = $3)"
-    ))
-    .bind(release_id)
-    .bind(template_name)
-    .bind(content_hash)
-    .fetch_optional(&mut **tx)
+    pplx_space_template_release_store::lookup::named_release(
+        &mut **tx,
+        release_id,
+        template_name,
+        content_hash,
+    )
     .await
+    .map(|release| {
+        release.map(|release| PoolTemplateReleaseRow {
+            id: release.id,
+            content_hash: release.content_hash,
+        })
+    })
     .map_err(|err| db_contention_error("failed to read the named pool template release", &err))
 }
 
-/// The worker registered under the slot pod's Kubernetes node name. Node ids
-/// are scoped by role, so a builder on the same host has its own row under
-/// that name.
+/// The worker registered under the slot pod's Kubernetes node name.
 async fn resolve_pool_slot_node_id(
     tx: &mut Transaction<'_, Postgres>,
     node_name: Option<&str>,
@@ -832,23 +827,16 @@ async fn resolve_pool_slot_node_id(
     let Some(node_name) = node_name else {
         return Ok(None);
     };
-    sqlx::query_scalar::<_, NodeId>(sql!(
-        "SELECT nk.node_id
-         FROM node_k8s nk
-         JOIN nodes n ON n.id = nk.node_id
-         WHERE nk.k8s_node_name = $1
-           AND n.role = 'worker'"
-    ))
-    .bind(node_name)
-    .fetch_optional(&mut **tx)
-    .await
+    node_lookup::worker_for_k8s_node_name(&mut **tx, node_name)
+        .await
+        .map_err(sqlx::Error::from)
 }
 
 async fn fetch_pool_config(
     store: &K8sStore,
     id: Uuid,
 ) -> Result<Option<ClusterPoolConfigResponse>, ControllerError> {
-    let row = WarmPoolStore::new(store.pool().clone())
+    let row = WarmPoolStore::new(pplx_space_postgres_pool::Db::from(store.pool().clone()))
         .config_with_counts(id)
         .await
         .map_err(|err| pool_store_error("failed to load cluster pool config", &err))?;

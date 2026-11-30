@@ -156,6 +156,7 @@ async fn cloning_preserves_guest_contract_and_requires_current_checkpoint() {
             .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
                 Ok(CloneCapabilitiesResponse {
                     prepared_clone_disposal: true,
+                    staged_checkpoint_disk: false,
                 })
             })
             .unary("CaptureVmState", move |_: CaptureVmStateRequest| {
@@ -372,12 +373,14 @@ async fn pool_clone_restart_preserves_disposal_ownership() {
     }
     let persisted = tempfile::tempdir().unwrap();
     let database = persisted.path().join("sandbox.sqlite");
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute("VACUUM INTO ?1", [database.to_str().unwrap()])
-        .unwrap();
+    {
+        let db = service.db.lock().unwrap();
+        // `VACUUM INTO` syncs the file it writes at the source's level. The
+        // restart below is a process restart, not a host crash.
+        db.pragma_update(None, "synchronous", "OFF").unwrap();
+        db.execute("VACUUM INTO ?1", [database.to_str().unwrap()])
+            .unwrap();
+    }
     drop(service);
     let service =
         SandboxManagerService::for_test(crate::db::Connection::open_at(database).unwrap());
@@ -643,6 +646,7 @@ impl<B> tower::Service<http::Request<B>> for CleanupPeer {
             use prost::Message;
             let response = pplx_space_node_mgr_client::proto::CloneCapabilitiesResponse {
                 prepared_clone_disposal: supported,
+                staged_checkpoint_disk: false,
             }
             .encode_to_vec();
             let mut frame = vec![0];

@@ -1,4 +1,6 @@
-//! Plan-cost regression for [`SANDBOXES_HELD`].
+//! Plan-cost regression for [`SANDBOXES_HELD`], which
+//! `pplx-space-public-operation-store` runs; the plan helpers it reads rows
+//! with are this crate's.
 //!
 //! The count's behaviour is covered in `tests`; this covers how much it
 //! reads. A cached statement can switch to a generic plan, which knows no
@@ -22,16 +24,16 @@
 //! bounds the rows every plan node handles, under both plan modes, by a few
 //! passes over those inputs, and [`seed`] sizes the fixture so each of the
 //! four costs above exceeds that bound on its own. It reads rows off the
-//! plan through [`super::super::plan_explain`].
+//! plan through [`pplx_space_db_test_fixtures::plan`].
 
 use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, PlanNode, explain_prepared};
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use super::super::plan_explain::{PLAN_CACHE_MODES, PlanNode, explain_prepared};
-use super::SANDBOXES_HELD;
+use pplx_space_public_operation_store::test_support::SANDBOXES_HELD;
 
 /// How many plan nodes may handle each input row. The count's linear plans
 /// handle an org row in its scan (the bitmap index entry and the heap row),
@@ -43,20 +45,24 @@ const PASSES: u64 = 6;
 /// The small orgs filling the cluster, each with this many sandboxes, one
 /// in-flight create, this many other in-flight operations and this much
 /// retained history.
+///
+/// Both plan modes choose the same plans here as with every count but the
+/// number of orgs five times larger, node for node, with and without
+/// `idx_public_operations_org_state`. A smaller fixture has to keep them.
 const SMALL_ORGS: i32 = 300;
-const SMALL_ORG_SANDBOXES: i32 = 80;
-const SMALL_ORG_BACKLOG: i32 = 60;
-const SMALL_ORG_HISTORY: i32 = 20;
+const SMALL_ORG_SANDBOXES: i32 = 16;
+const SMALL_ORG_BACKLOG: i32 = 12;
+const SMALL_ORG_HISTORY: i32 = 4;
 
 /// The org counted: live rows, `deleted` tombstones, in-flight creates of
 /// which some already have their `creating` row, other in-flight
 /// operations, and retained history.
-const ORG_LIVE: i32 = 1_000;
-const ORG_TOMBSTONES: i32 = 500;
-const ORG_CREATES: i32 = 200;
-const ORG_CREATES_WITH_ROWS: i32 = 50;
-const ORG_BACKLOG: i32 = 100;
-const ORG_HISTORY: i32 = 30_000;
+const ORG_LIVE: i32 = 200;
+const ORG_TOMBSTONES: i32 = 100;
+const ORG_CREATES: i32 = 40;
+const ORG_CREATES_WITH_ROWS: i32 = 10;
+const ORG_BACKLOG: i32 = 20;
+const ORG_HISTORY: i32 = 6_000;
 
 struct Fixture {
     org_id: OrgId,
@@ -116,7 +122,7 @@ async fn the_count_reads_only_the_orgs_rows_and_in_flight_operations() -> TestRe
             handled <= bound as f64,
             "the count must handle no more rows than {PASSES} passes over the org's {} rows \
              and its {} in-flight operations ({bound}) ({plan_cache_mode}); it handled \
-             {handled}. Rows handled by node, children included:{outline}",
+             {handled}. Rows handled by each node, per loop:{outline}",
             fixture.org_rows,
             fixture.org_in_flight,
         );
@@ -145,6 +151,11 @@ async fn explain_count(
 
 /// A cluster of [`SMALL_ORGS`] small orgs and the counted org, analyzed so
 /// both plan modes see its statistics.
+///
+/// The sandbox and operation inserts run with `session_replication_role =
+/// replica`, which turns off their foreign-key checks, most of the seed's
+/// cost. Every org and user they reference is inserted first, and neither
+/// table has an insert trigger that the setting would also skip.
 async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     let org_id = OrgId::new();
     let user_id = UserId::new();
@@ -169,6 +180,10 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     .bind(user_id)
     .execute(pool)
     .await?;
+    let mut bulk = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL session_replication_role = replica"))
+        .execute(&mut *bulk)
+        .await?;
     // Small orgs: sandboxes, one in-flight create each, a backlog of other
     // in-flight operations, and short histories.
     sqlx::query(sql!(
@@ -179,7 +194,7 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     ))
     .bind(org_id)
     .bind(SMALL_ORG_SANDBOXES)
-    .execute(pool)
+    .execute(&mut *bulk)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO public_operations
@@ -200,7 +215,7 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     .bind(org_id)
     .bind(SMALL_ORG_HISTORY)
     .bind(SMALL_ORG_BACKLOG)
-    .execute(pool)
+    .execute(&mut *bulk)
     .await?;
     // The counted org: live rows and tombstones, the rows of the creates
     // past their insert, and those creates' operations.
@@ -219,7 +234,7 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     .bind(ORG_LIVE)
     .bind(ORG_TOMBSTONES)
     .bind(ORG_CREATES_WITH_ROWS)
-    .execute(pool)
+    .execute(&mut *bulk)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO public_operations
@@ -249,8 +264,9 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     .bind(ORG_CREATES_WITH_ROWS)
     .bind(ORG_BACKLOG)
     .bind(ORG_HISTORY)
-    .execute(pool)
+    .execute(&mut *bulk)
     .await?;
+    bulk.commit().await?;
     sqlx::query(sql!("ANALYZE sandboxes")).execute(pool).await?;
     sqlx::query(sql!("ANALYZE public_operations"))
         .execute(pool)

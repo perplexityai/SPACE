@@ -130,11 +130,12 @@ pub(super) async fn resolve_ecw_route_uncached(
         crate::cluster_api_retry::retry_cluster_api_transport(
             ECW_ROUTE_RESOLVE_OPERATION,
             deadline.min(started_at + crate::cluster_api_retry::CLUSTER_API_TRANSPORT_RETRY_WINDOW),
-            || {
+            |mark| {
                 let mut client = client.clone();
                 let mut request = Request::new(message.clone());
                 request
                     .set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                mark.mark(&mut request);
                 async move { client.unstable_resolve_sandbox_service_route(request).await }
             },
         ),

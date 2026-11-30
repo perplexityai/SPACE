@@ -77,9 +77,8 @@ async fn snapshot_staging_reaper_preserves_live_owner_and_unrelated_entries() {
     std::fs::create_dir(&path).unwrap();
     std::fs::write(path.join("partial"), b"not published").unwrap();
     let guard = service
-        .auto_lifecycle
-        .artifact_lock(&sandbox)
-        .lock_owned()
+        .write_gate
+        .lock_for_read(&sandbox, crate::service::write_gate::Reader::Test)
         .await;
     assert!(
         !service
@@ -777,4 +776,55 @@ fn import_refuses_the_reserved_staging_marker() {
         import_target_name(Some("f-user"), "d").unwrap_err().code(),
         tonic::Code::InvalidArgument
     );
+}
+
+/// On a sealed node, a snapshot import into a stopped or suspended sandbox,
+/// which has no VM, is refused with the sealed refusal once it holds the
+/// sandbox's locks, before its body is read or anything is staged or
+/// published.
+#[tokio::test]
+async fn a_sealed_node_refuses_a_snapshot_import_into_a_sandbox_without_a_vm() {
+    for state in [SandboxState::Stopped, SandboxState::Suspended] {
+        let conn = crate::db::test_conn();
+        let id = uuid::Uuid::now_v7().to_string();
+        crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, state);
+        let service = SandboxManagerService::for_test(conn);
+        service.activation_seal.seal(&service.db, 3).unwrap();
+        let stream = tokio_stream::iter([Ok(ImportSnapshotRequest {
+            payload: Some(crate::proto::import_snapshot_request::Payload::Header(
+                crate::proto::ImportSnapshotHeader {
+                    sandbox_id: id.clone(),
+                    template_id: "seed".into(),
+                    content_hash: "hash".into(),
+                    snapshot_type: crate::proto::SnapshotType::Disk as i32,
+                    target_name: Some("d-imported".into()),
+                    ..Default::default()
+                },
+            )),
+        })]);
+        let refused = service.import_snapshot_owned(stream).await.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            tonic::Code::FailedPrecondition,
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .message()
+                .starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+            "{refused:?}"
+        );
+        let artifacts: i64 = service
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM local_artifacts WHERE sandbox_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(artifacts, 0, "{state}");
+        service.activation_seal.assert_quiesced();
+    }
 }

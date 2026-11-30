@@ -356,8 +356,12 @@ pub struct SpaceApiRouteIdentity {
     pub sandbox_id: Option<SandboxId>,
     pub route_generation: Option<RouteGeneration>,
     pub current_node_id: Option<NodeId>,
+    // TODO: replace with a caller-declared supervisor (node or external), so
+    // the sandbox manager branches on who supervises the VM, not on a substrate.
     pub substrate_kind: Option<NodeManagedBy>,
     pub execution_generation: Option<ExecutionGeneration>,
+    // TODO: rename to an opaque `instance_id` that the sandbox manager compares
+    // and never interprets.
     pub pod_uid: Option<PodUid>,
     pub activation_attempt_id: Option<SandboxActivationAttemptId>,
 }
@@ -373,9 +377,13 @@ impl SpaceApiRouteIdentity {
             && self.activation_attempt_id.is_none()
     }
 
-    /// Resolve the substrate for migration-era identities that predate the
-    /// explicit substrate field. A pod UID unambiguously identifies the
-    /// Kubernetes substrate; identities without either field remain unknown.
+    /// Resolve the substrate for identities that carry none: migration-era
+    /// identities that predate the explicit substrate field, and the teardown
+    /// provenance a stop or suspend can keep, which clears the substrate but
+    /// keeps a Kubernetes execution's pod UID. A pod UID implies the Kubernetes
+    /// substrate, which holds while Kubernetes is the only substrate that hosts
+    /// sandboxes in pods, as it is today; identities without either field
+    /// remain unknown.
     pub fn effective_substrate_kind(&self) -> Option<NodeManagedBy> {
         Self::effective_substrate_kind_for(self.substrate_kind, self.pod_uid.as_ref())
     }
@@ -486,6 +494,7 @@ impl SandboxRouteIdentity {
         activation_attempt_id: SandboxActivationAttemptId,
         pod_uid: Option<PodUid>,
     ) -> Result<Self, SandboxRouteIdentityInvariantError> {
+        // Tying the pod UID to the substrate assumes substrate == hosting today.
         match (substrate_kind, pod_uid.as_ref()) {
             (NodeManagedBy::Kubernetes, None) => {
                 return Err(SandboxRouteIdentityInvariantError::MissingPodUid);
@@ -1170,86 +1179,6 @@ pub enum SandboxTransitionReceiptInvariantError {
 }
 
 #[cfg(feature = "sqlx")]
-impl pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres> for SandboxCleanupEpisodeId {
-    fn type_info() -> pplx_space_sql_codec::postgres::PgTypeInfo {
-        <Uuid as pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres>>::type_info()
-    }
-
-    fn compatible(ty: &pplx_space_sql_codec::postgres::PgTypeInfo) -> bool {
-        <Uuid as pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres>>::compatible(ty)
-    }
-}
-
-#[cfg(feature = "sqlx")]
-impl<'q> pplx_space_sql_codec::Encode<'q, pplx_space_sql_codec::Postgres>
-    for SandboxCleanupEpisodeId
-{
-    fn encode_by_ref(
-        &self,
-        buf: &mut pplx_space_sql_codec::postgres::PgArgumentBuffer,
-    ) -> Result<pplx_space_sql_codec::encode::IsNull, pplx_space_sql_codec::error::BoxDynError>
-    {
-        <Uuid as pplx_space_sql_codec::Encode<'q, pplx_space_sql_codec::Postgres>>::encode_by_ref(
-            &self.0, buf,
-        )
-    }
-}
-
-#[cfg(feature = "sqlx")]
-impl<'r> pplx_space_sql_codec::Decode<'r, pplx_space_sql_codec::Postgres>
-    for SandboxCleanupEpisodeId
-{
-    fn decode(
-        value: pplx_space_sql_codec::postgres::PgValueRef<'r>,
-    ) -> Result<Self, pplx_space_sql_codec::error::BoxDynError> {
-        Ok(Self(<Uuid as pplx_space_sql_codec::Decode<
-            'r,
-            pplx_space_sql_codec::Postgres,
-        >>::decode(value)?))
-    }
-}
-
-#[cfg(feature = "sqlx")]
-impl pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres> for SandboxActivationAttemptId {
-    fn type_info() -> pplx_space_sql_codec::postgres::PgTypeInfo {
-        <Uuid as pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres>>::type_info()
-    }
-
-    fn compatible(ty: &pplx_space_sql_codec::postgres::PgTypeInfo) -> bool {
-        <Uuid as pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres>>::compatible(ty)
-    }
-}
-
-#[cfg(feature = "sqlx")]
-impl<'q> pplx_space_sql_codec::Encode<'q, pplx_space_sql_codec::Postgres>
-    for SandboxActivationAttemptId
-{
-    fn encode_by_ref(
-        &self,
-        buf: &mut pplx_space_sql_codec::postgres::PgArgumentBuffer,
-    ) -> Result<pplx_space_sql_codec::encode::IsNull, pplx_space_sql_codec::error::BoxDynError>
-    {
-        <Uuid as pplx_space_sql_codec::Encode<'q, pplx_space_sql_codec::Postgres>>::encode_by_ref(
-            &self.0, buf,
-        )
-    }
-}
-
-#[cfg(feature = "sqlx")]
-impl<'r> pplx_space_sql_codec::Decode<'r, pplx_space_sql_codec::Postgres>
-    for SandboxActivationAttemptId
-{
-    fn decode(
-        value: pplx_space_sql_codec::postgres::PgValueRef<'r>,
-    ) -> Result<Self, pplx_space_sql_codec::error::BoxDynError> {
-        Ok(Self(<Uuid as pplx_space_sql_codec::Decode<
-            'r,
-            pplx_space_sql_codec::Postgres,
-        >>::decode(value)?))
-    }
-}
-
-#[cfg(feature = "sqlx")]
 impl pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres> for EcwCredentialEpoch {
     fn type_info() -> pplx_space_sql_codec::postgres::PgTypeInfo {
         <i64 as pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres>>::type_info()
@@ -1284,42 +1213,6 @@ impl<'r> pplx_space_sql_codec::Decode<'r, pplx_space_sql_codec::Postgres> for Ec
                 value,
             )?;
         Ok(Self::try_from(value)?)
-    }
-}
-
-#[cfg(feature = "sqlx")]
-impl pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres> for SandboxId {
-    fn type_info() -> pplx_space_sql_codec::postgres::PgTypeInfo {
-        <Uuid as pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres>>::type_info()
-    }
-
-    fn compatible(ty: &pplx_space_sql_codec::postgres::PgTypeInfo) -> bool {
-        <Uuid as pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres>>::compatible(ty)
-    }
-}
-
-#[cfg(feature = "sqlx")]
-impl<'q> pplx_space_sql_codec::Encode<'q, pplx_space_sql_codec::Postgres> for SandboxId {
-    fn encode_by_ref(
-        &self,
-        buf: &mut pplx_space_sql_codec::postgres::PgArgumentBuffer,
-    ) -> Result<pplx_space_sql_codec::encode::IsNull, pplx_space_sql_codec::error::BoxDynError>
-    {
-        <Uuid as pplx_space_sql_codec::Encode<'q, pplx_space_sql_codec::Postgres>>::encode_by_ref(
-            &self.0, buf,
-        )
-    }
-}
-
-#[cfg(feature = "sqlx")]
-impl<'r> pplx_space_sql_codec::Decode<'r, pplx_space_sql_codec::Postgres> for SandboxId {
-    fn decode(
-        value: pplx_space_sql_codec::postgres::PgValueRef<'r>,
-    ) -> Result<Self, pplx_space_sql_codec::error::BoxDynError> {
-        Ok(Self(<Uuid as pplx_space_sql_codec::Decode<
-            'r,
-            pplx_space_sql_codec::Postgres,
-        >>::decode(value)?))
     }
 }
 

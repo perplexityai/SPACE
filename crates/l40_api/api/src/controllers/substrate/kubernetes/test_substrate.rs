@@ -154,6 +154,9 @@ pub(super) fn assemble_substrate(
         wake_coalescer: Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
             task_tracker.clone(),
         )),
+        pod_get_coalescer: Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
+            task_tracker.clone(),
+        )),
         store: K8sStore::new(
             pool.clone(),
             TEST_SANDBOX_NAMESPACE.to_string(),
@@ -163,6 +166,7 @@ pub(super) fn assemble_substrate(
         pod_network_slots: pod_indexes.network_slots,
         pod_client_index: pod_indexes.client_pods,
         pod_events: pod_reflector::PodEvents::for_test(),
+        pod_sandbox_rejections: pod_sandbox_rejections::PodSandboxRejections::default(),
         pod_reflector_ready: ReflectorReady::always_ready(),
         cancel_tracker: Arc::new(CancelRateTracker::with_budget(64)),
         // Gate closed: a closed gate issues no query, so a lazily-connected
@@ -178,6 +182,116 @@ pub(super) fn assemble_substrate(
         },
         shutdown_token,
         task_tracker,
+    }
+}
+
+#[cfg(test)]
+pub(super) struct PodCacheFeed {
+    writer: sandbox_pod_view::SandboxPodWriter,
+    events_tx: tokio::sync::broadcast::Sender<String>,
+    subscribed: Arc<tokio::sync::Notify>,
+    ready: pod_reflector::ReflectorReady,
+}
+
+#[cfg(test)]
+impl PodCacheFeed {
+    pub(super) fn subscribed(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.subscribed)
+    }
+
+    pub(super) fn apply(&mut self, pod: Pod) {
+        let view = SandboxPodView::from(pod);
+        let name = view.name().to_string();
+        self.writer.apply_watcher_event(&Event::Apply(view));
+        let _ = self.events_tx.send(name);
+    }
+
+    pub(super) fn mark_watch_error(&self) {
+        self.writer.mark_watch_error();
+        let _ = self.events_tx.send(String::new());
+    }
+
+    pub(super) fn start_relist(&mut self) {
+        self.writer.apply_watcher_event(&Event::Init);
+        let _ = self.events_tx.send(String::new());
+    }
+
+    pub(super) fn relist_apply(&mut self, pod: Pod) {
+        let view = SandboxPodView::from(pod);
+        let name = view.name().to_string();
+        self.writer.apply_watcher_event(&Event::InitApply(view));
+        let _ = self.events_tx.send(name);
+    }
+
+    pub(super) fn finish_relist(&mut self) {
+        self.writer.apply_watcher_event(&Event::InitDone);
+        if !self.ready.is_ready() {
+            self.ready.mark_ready();
+        }
+        let _ = self.events_tx.send(String::new());
+    }
+}
+
+#[cfg(test)]
+pub(super) fn substrate_with_pod_cache_feed(
+    pool: PgPool,
+    client: Client,
+    sandbox_proxy_port: u16,
+    initial_pods: Vec<Pod>,
+    initial_ready: bool,
+) -> (KubernetesSubstrate, PodCacheFeed) {
+    let (node_api_pod_store, mut node_api_pod_writer) = reflector::store::<Pod>();
+    node_api_pod_writer.apply_watcher_event(&Event::Init);
+    node_api_pod_writer.apply_watcher_event(&Event::InitDone);
+
+    let (node_store, mut node_writer) = reflector::store::<Node>();
+    node_writer.apply_watcher_event(&Event::Init);
+    node_writer.apply_watcher_event(&Event::InitDone);
+
+    let (pod_store, pod_indexes, mut writer) = sandbox_pod_view::sandbox_pod_cache();
+    let ready = pod_reflector::ReflectorReady::new();
+    if initial_ready {
+        writer.apply_watcher_event(&Event::Init);
+        for pod in initial_pods {
+            writer.apply_watcher_event(&Event::InitApply(SandboxPodView::from(pod)));
+        }
+        writer.apply_watcher_event(&Event::InitDone);
+        ready.mark_ready();
+    }
+
+    let (pod_events, events_tx, subscribed) = pod_reflector::PodEvents::for_test_with_sender();
+    let caches = Arc::new(K8sCaches::for_test(node_api_pod_store, node_store, true));
+    let mut substrate = assemble_substrate(
+        pool,
+        client,
+        sandbox_proxy_port,
+        SandboxPodConfigValues::default(),
+        caches,
+        (pod_store, pod_indexes),
+    );
+    substrate.pod_events = pod_events;
+    substrate.pod_reflector_ready = ready.clone();
+    (
+        substrate,
+        PodCacheFeed {
+            writer,
+            events_tx,
+            subscribed,
+            ready,
+        },
+    )
+}
+
+#[cfg(test)]
+impl KubernetesSubstrate {
+    /// This substrate with the process's watch of sandbox refusals running on
+    /// its apiserver client, as [`Self::try_from_env`] starts it.
+    pub(crate) fn with_pod_sandbox_rejection_watch(mut self) -> Self {
+        self.pod_sandbox_rejections = pod_sandbox_rejections::PodSandboxRejections::start(
+            self.k8s.client.clone(),
+            &self.k8s.sandbox_namespace,
+        );
+        self
     }
 }
 
@@ -198,5 +312,26 @@ pub async fn retire_executions_predating_current_stop(
         ActivationClientAttribution::Enabled,
     )
     .retire_executions_predating_current_stop(sandbox_id)
+    .await
+}
+
+/// The node release that ends
+/// [`KubernetesSubstrate::delete_execution_with_no_active_execution`]: release
+/// `source_node_id` for a `stopped` sandbox the drain has evacuated. It runs the
+/// production statement and transaction
+/// ([`K8sStore::release_stopped_evacuation_placement`]), so another crate's test
+/// that fakes only the pod delete still exercises the real release guard.
+/// `Ok(false)` when the guard refused and nothing changed.
+pub async fn release_stopped_evacuation_placement(
+    pool: PgPool,
+    sandbox_id: SandboxId,
+    source_node_id: pplx_space_accounts::NodeId,
+) -> Result<bool, SubstrateError> {
+    K8sStore::new(
+        pool,
+        TEST_SANDBOX_NAMESPACE.to_string(),
+        ActivationClientAttribution::Enabled,
+    )
+    .release_stopped_evacuation_placement(sandbox_id, source_node_id)
     .await
 }

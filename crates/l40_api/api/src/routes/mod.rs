@@ -31,9 +31,10 @@ pub struct AppState {
     /// on the credential-fenced tables.
     pub pool: PgPool,
     /// Pool pinned to `space_creds`, the login holding grants on the
-    /// credential-fenced tables (`user_credentials`, `org_credentials`,
-    /// `org_master_keys`). Fenced statements — and any transaction that
-    /// mixes them with unfenced ones — must run here instead of `pool`.
+    /// credential-fenced tables (such as `org_master_keys` and the
+    /// `*_encrypted_fields` sidecars). Fenced statements — and any
+    /// transaction that mixes them with unfenced ones — must run here
+    /// instead of `pool`.
     pub credentials_pool: pplx_space_postgres_pool::CredentialsPool,
     pub sandbox_controller: crate::controllers::sandbox::SandboxController,
     pub template_controller: crate::controllers::template::TemplateController,
@@ -80,6 +81,17 @@ pub struct AppState {
     /// [`admin::RUNTIME_UPGRADE_DRIVEN_KINDS`].
     pub runtime_upgrade_driven_kinds:
         &'static [pplx_space_runtime_upgrade_campaign_store::CampaignKind],
+    /// Whether `:drain` may start a v2 drain (`SPACE_DRAIN_V2_ENABLED`, read
+    /// once at startup).
+    pub drain_v2_enabled: bool,
+    /// How many nodes v2 drains may evacuate at once, which `:drain` counts
+    /// when it starts one (`SPACE_DRAIN_V2_MAX_EVACUATING_NODES`, read once
+    /// at startup).
+    pub drain_v2_max_evacuating: usize,
+    /// The node call the admin API makes of a v2 node: the `PreviewDrainNode`
+    /// call `GET /nodes/{node_id}/drain-v2-preview` and `:drain`'s up-front
+    /// stopped-sandbox check make.
+    pub v2_drain_probe: std::sync::Arc<dyn admin::nodes::V2DrainProbe>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -106,6 +118,8 @@ pub enum AppStateError {
     CommandStream(#[from] crate::command_stream::CommandStreamConfigError),
     #[error(transparent)]
     NativeHiddenOperations(#[from] public::hidden_operations::HiddenOperationsConfigError),
+    #[error("{0}")]
+    DrainV2MaxEvacuatingNodes(String),
 }
 
 impl AppState {
@@ -141,7 +155,10 @@ impl AppState {
     pub(crate) async fn session_user(
         &self,
         raw_token: &str,
-    ) -> Result<Option<(crate::models::User, crate::models::Organization)>, sqlx::Error> {
+    ) -> Result<
+        Option<(crate::models::User, crate::models::Organization)>,
+        crate::auth::AuthLookupError,
+    > {
         let Some((user, organization)) =
             crate::auth::get_session_user(&self.pool, raw_token).await?
         else {
@@ -217,6 +234,9 @@ impl AppState {
             .with_route_ed25519_authority(route_ed25519_authority)
             .with_federated_grant_audience(federated_identity.policy.grant_audience.clone())
             .with_egress_profiles(egress_profiles)
+            .with_fork_egress_profile_additions(
+                crate::egress_profiles::fork_additions_enabled_from_env(),
+            )
             .with_tls_interception_exemptions(tls_interception_exemptions);
         let template_controller =
             crate::controllers::template::TemplateController::new(substrate.clone(), pool.clone());
@@ -245,6 +265,7 @@ impl AppState {
             crate::public_operation_driver::OperationExecutionConfig::from_env(),
             route_signing,
         );
+        crate::routes::public::sandboxes::log_inline_configuration(&inline_operations);
         task_tracker.spawn(inline_operations.report_slots(shutdown_token.child_token()));
         let inline_lifecycle = crate::inline_operations::InlineLifecycle::with_native_executors(
             inline_operations.clone(),
@@ -261,6 +282,15 @@ impl AppState {
         let ecw_credential_keyring =
             std::sync::Arc::new(pplx_space_ecw_credential::EcwCredentialKeyring::load_from_env()?);
 
+        let drain_v2_enabled =
+            pplx_space_env_vars::env_flag_var(admin::nodes::DRAIN_V2_ENABLED_ENV, false);
+        let drain_v2_max_evacuating = admin::nodes::drain_v2_max_evacuating_nodes(
+            drain_v2_enabled,
+            std::env::var(admin::nodes::DRAIN_V2_MAX_EVACUATING_NODES_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .map_err(AppStateError::DrainV2MaxEvacuatingNodes)?;
         Ok(Self {
             pool,
             credentials_pool,
@@ -283,6 +313,9 @@ impl AppState {
             native_hidden_operations,
             ecw_credential_keyring,
             runtime_upgrade_driven_kinds: admin::RUNTIME_UPGRADE_DRIVEN_KINDS,
+            drain_v2_enabled,
+            drain_v2_max_evacuating,
+            v2_drain_probe: std::sync::Arc::new(admin::nodes::NodeApiV2DrainProbe),
         })
     }
 

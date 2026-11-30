@@ -9,7 +9,9 @@ use std::time::Duration;
 use pplx_space_content_digest::Digest;
 use pplx_space_db_test_fixtures::{TestDb, try_pg_test_db_with_max_connections};
 use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_runtime_upgrade_campaign_store::test_support::{CampaignSeed, insert_campaign};
+use pplx_space_runtime_upgrade_campaign_store::test_support::{
+    CampaignSeed, insert_campaign, insert_campaign_with_kind,
+};
 use pplx_space_runtime_upgrade_campaign_store::{ItemCounts, ItemError, SubjectKind};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::{TestEnv, TestResult};
@@ -513,6 +515,49 @@ async fn a_campaign_whose_kind_has_no_driver_is_left_alone() -> TestResult {
     Ok(())
 }
 
+// Store-level read and page behavior for unknown kinds lives in
+// `pplx-space-runtime-upgrade-campaign-store`.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unknown_campaign_kind_does_not_stop_the_reconciler() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let unknown = insert_campaign_with_kind(&db.pool, seed(), "kind_from_a_newer_build").await?;
+    let untouched = Uuid::now_v7();
+    sqlx::query(sql!(
+        "INSERT INTO runtime_upgrade_items (
+             campaign_id, subject_kind, subject_id, phase, attempts, lease_token,
+             lease_expires_at
+         )
+         VALUES ($1, $2, $3, 'in_flight', 1, $4, now() - interval '1 second')"
+    ))
+    .bind(unknown)
+    .bind(SubjectKind::Sandbox.as_str())
+    .bind(untouched)
+    .bind(Uuid::now_v7())
+    .execute(&db.pool)
+    .await?;
+    let templates = insert_campaign(
+        &db.pool,
+        CampaignSeed {
+            from: environment(2),
+            ..seed()
+        },
+    )
+    .await?;
+    let found = subjects(1);
+    let driver = FakeDriver::with_subjects(&found);
+    let reconciler = reconciler(&db.pool, driver);
+
+    let report = tick(&reconciler).await;
+
+    assert_eq!(report.leased, 1);
+    assert_eq!(counts(&db.pool, templates).await?.done, 1);
+    assert_eq!(campaign_phase(&db.pool, unknown).await?, "rolling");
+    assert_eq!(item(&db.pool, unknown, untouched).await?.0, "in_flight");
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_plan_that_changes_mid_pass_restarts_the_pass() -> TestResult {
     let Some(db) = test_db().await? else {
@@ -633,12 +678,138 @@ async fn a_subject_skipped_after_its_page_is_upgraded_before_the_campaign_comple
     Ok(())
 }
 
-#[test]
-fn the_api_starts_campaigns_of_exactly_the_kinds_this_build_drives() {
+/// A pool that never connects: building the drivers touches no database.
+fn lazy_pool() -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .expect("a lazy pool parses its URL")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_api_starts_campaigns_of_exactly_the_kinds_this_build_drives() {
     assert_eq!(
-        cluster_drivers().kinds(),
+        cluster_drivers(
+            lazy_pool(),
+            lazy_pool(),
+            false,
+            "k8s",
+            TemplateStorageOrigins::default()
+        )
+        .kinds(),
         pplx_space_api::routes::admin::RUNTIME_UPGRADE_DRIVEN_KINDS
     );
+}
+
+fn loop_on() -> ReconcilerConfig {
+    ReconcilerConfig {
+        enabled: true,
+        ..ReconcilerConfig::default()
+    }
+}
+
+#[test]
+fn the_trusted_template_buckets_are_the_internal_apis() {
+    let mut env = TestEnv::default();
+    env.set(
+        TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV,
+        " trusted-templates, ,mirror",
+    );
+    let mut on = loop_on();
+    assert_eq!(
+        template_storage_origins(&mut on, &env),
+        TemplateStorageOrigins {
+            trusted: TrustedStorageBuckets::from_buckets(["trusted-templates", "mirror"]),
+            allow_endpoint_overrides: false,
+            allow_plaintext_endpoints: false,
+        }
+    );
+    assert!(on.enabled);
+}
+
+/// With the loop on and no trusted buckets, the driver's client refuses a
+/// location that overrides the endpoint, unless an operator opts in.
+#[tokio::test(flavor = "current_thread")]
+async fn without_trusted_buckets_the_driver_refuses_endpoint_overrides_unless_allowed() {
+    let mut env = TestEnv::default();
+    let origins = template_storage_origins(&mut loop_on(), &env);
+    assert_eq!(origins, TemplateStorageOrigins::default());
+    let hash = format!("sha256:{}", "ab".repeat(32));
+    let overridden = pplx_space_template_release_store::TwinMetadataTarget::parse(
+        &format!(
+            "s3://templates-bucket/space/templates/seed/{hash}?region=us-east-1\
+             &endpoint=https://object-store.example:8443"
+        ),
+        "seed",
+        &hash,
+    )
+    .expect("a storage location");
+    use pplx_space_template_release_store::{ObjectAccessError, ReleaseObjects as _};
+    assert!(matches!(
+        origins.client().read_metadata(&overridden).await,
+        Err(ObjectAccessError::UntrustedOrigin { .. })
+    ));
+
+    env.set(ALLOW_TEMPLATE_STORAGE_ENDPOINT_OVERRIDES_ENV, "true");
+    assert!(template_storage_origins(&mut loop_on(), &env).allow_endpoint_overrides);
+}
+
+/// The driver's client refuses a plain `http://` storage endpoint unless an
+/// operator opts in for local S3-compatible storage; the opt-in allows
+/// endpoint overrides too.
+#[tokio::test(flavor = "current_thread")]
+async fn the_driver_refuses_plaintext_endpoints_unless_allowed() {
+    use pplx_space_template_release_store::{ObjectAccessError, ReleaseObjects as _};
+    let mut env = TestEnv::default();
+    let hash = format!("sha256:{}", "ab".repeat(32));
+    let plaintext = pplx_space_template_release_store::TwinMetadataTarget::parse(
+        &format!(
+            "s3://templates-bucket/space/templates/seed/{hash}?region=us-east-1\
+             &endpoint=http://object-store:8333&path_style=true"
+        ),
+        "seed",
+        &hash,
+    )
+    .expect("a storage location");
+    let origins = template_storage_origins(&mut loop_on(), &env);
+    assert!(!origins.allow_plaintext_endpoints);
+    assert!(matches!(
+        origins.client().read_metadata(&plaintext).await,
+        Err(ObjectAccessError::PlaintextEndpoint { .. })
+    ));
+
+    env.set(ALLOW_TEMPLATE_STORAGE_PLAINTEXT_ENDPOINTS_ENV, "true");
+    let origins = template_storage_origins(&mut loop_on(), &env);
+    assert!(origins.allow_plaintext_endpoints);
+    assert!(
+        origins.allow_endpoint_overrides,
+        "a plaintext endpoint is an override"
+    );
+}
+
+/// A list that isn't UTF-8 keeps the loop off rather than stopping the
+/// controller, and a disabled loop doesn't read the variables at all.
+#[test]
+fn unreadable_trusted_template_buckets_keep_the_loop_off() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut env = TestEnv::default();
+    env.set(
+        TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV,
+        std::ffi::OsStr::from_bytes(b"trusted-\xff"),
+    );
+    let mut on = loop_on();
+    assert_eq!(
+        template_storage_origins(&mut on, &env),
+        TemplateStorageOrigins::default()
+    );
+    assert!(!on.enabled, "the loop stays off");
+    env.set(ALLOW_TEMPLATE_STORAGE_ENDPOINT_OVERRIDES_ENV, "true");
+    let mut off = ReconcilerConfig::default();
+    assert_eq!(
+        template_storage_origins(&mut off, &env),
+        TemplateStorageOrigins::default()
+    );
+    assert!(!off.enabled);
 }
 
 #[test]

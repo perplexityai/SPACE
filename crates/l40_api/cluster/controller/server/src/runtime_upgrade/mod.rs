@@ -47,7 +47,9 @@
 //! is the one every aborted campaign gets, returning in-flight items whose
 //! leases lapsed to pending. The admin API refuses to start one, so only a
 //! campaign started some other way, or by a newer API during a rollout, can
-//! be in that state.
+//! be in that state. A campaign whose kind this build doesn't know at all is
+//! logged and skipped by the store before the loop sees it, though an aborted
+//! one's lapsed in-flight items are still returned to pending.
 //!
 //! An operator's abort leaves a campaign's in-flight items to drain: their
 //! workers can't renew a finished campaign's lease, so each drops its work
@@ -67,6 +69,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pplx_space_artifact_model::{TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV, TrustedStorageBuckets};
+use pplx_space_env_vars::Environment;
+use pplx_space_postgres_pool::Db;
 use pplx_space_runtime_upgrade_campaign_store::{
     self as store, Campaign, CampaignId, CampaignKind, CampaignPhase, ItemOutcome, ItemPhase,
     LeasedItem,
@@ -79,14 +84,33 @@ use crate::env_config::EnvConfig;
 use crate::metrics::cluster_reconciler::{self as reconciler_metrics, Loop};
 use crate::metrics::runtime_upgrade::{self as metrics, RedriveResult};
 
+mod sandboxes;
+mod templates;
 mod worker;
 
 #[cfg(test)]
 mod tests;
 
+pub use sandboxes::{
+    DispatchError, GuardedStop, SandboxDriver, SandboxUpgradeDispatcher, StoppedUpgrade,
+};
+
 /// The switch: `1`, `true`, `yes`, `on` or `enabled` turns the loop on;
 /// unset or anything else keeps it off.
 pub const ENABLED_ENV: &str = "SPACE_RUNTIME_UPGRADE_RECONCILER_ENABLED";
+/// Lets the template driver use a storage location's `https://` endpoint
+/// override while [`TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV`] is empty, for
+/// S3-compatible storage. Off by default. A plain `http://` endpoint needs
+/// [`ALLOW_TEMPLATE_STORAGE_PLAINTEXT_ENDPOINTS_ENV`] instead.
+pub const ALLOW_TEMPLATE_STORAGE_ENDPOINT_OVERRIDES_ENV: &str =
+    "SPACE_TEMPLATE_STORAGE_ALLOW_ENDPOINT_OVERRIDES";
+/// Lets the template driver use a storage location's plain `http://`
+/// endpoint, for local S3-compatible storage such as the Kind object store.
+/// Off by default; it allows endpoint overrides too, since a plaintext
+/// endpoint is always one. A configured trusted list still refuses every
+/// override.
+pub const ALLOW_TEMPLATE_STORAGE_PLAINTEXT_ENDPOINTS_ENV: &str =
+    "SPACE_TEMPLATE_STORAGE_ALLOW_PLAINTEXT_ENDPOINTS";
 /// Test-hook override of the tick, in seconds.
 const TICK_TEST_ENV: &str = "SPACE_RUNTIME_UPGRADE_RECONCILER_TICK_SECS";
 
@@ -267,11 +291,127 @@ impl Drivers {
     }
 }
 
-/// The drivers this build runs: none yet. A driver added here adds its kind
-/// to `pplx_space_api::routes::admin::RUNTIME_UPGRADE_DRIVEN_KINDS` too, so
-/// the admin API starts campaigns of it; a test holds the two equal.
-pub fn cluster_drivers() -> Drivers {
-    Drivers::default()
+/// The drivers this build runs: templates ([`templates::TemplateDriver`]).
+/// The sandbox driver ([`SandboxDriver`]) isn't one of them until a
+/// production [`SandboxUpgradeDispatcher`] exists. A driver added here adds
+/// its kind to
+/// `pplx_space_api::routes::admin::RUNTIME_UPGRADE_DRIVEN_KINDS` too, so the
+/// admin API starts campaigns of it; a test holds the two equal. Building
+/// them reads nothing: a disabled loop never asks them anything.
+/// `boots_twins` is whether this cluster's pods boot the environment a
+/// template twin is bound to; without it template campaigns are held.
+/// `managed_by` is the substrate's nodes' `managed_by`. `origins` is which
+/// storage locations the template driver uses ([`template_storage_origins`]).
+pub fn cluster_drivers(
+    pool: PgPool,
+    credentials_pool: PgPool,
+    boots_twins: bool,
+    managed_by: &'static str,
+    origins: TemplateStorageOrigins,
+) -> Drivers {
+    Drivers::default().with(templates::TemplateDriver::new(
+        pool,
+        credentials_pool,
+        boots_twins,
+        managed_by,
+        origins,
+    ))
+}
+
+/// Which storage locations the template driver uses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TemplateStorageOrigins {
+    /// The deployment's trusted template buckets; empty trusts every bucket.
+    pub trusted: TrustedStorageBuckets,
+    /// Whether, with no trusted buckets, a location's endpoint override is
+    /// used rather than refused.
+    pub allow_endpoint_overrides: bool,
+    /// Whether a location's plain `http://` endpoint is used rather than
+    /// refused. Implies `allow_endpoint_overrides`.
+    pub allow_plaintext_endpoints: bool,
+}
+
+impl TemplateStorageOrigins {
+    /// The S3 client for these origins. It refuses a location the trusted
+    /// buckets refuse, and, unless allowed, a plaintext endpoint and an
+    /// endpoint override while no trusted buckets are configured.
+    pub fn client(&self) -> pplx_space_template_release_store::S3ReleaseObjects {
+        if self.allow_plaintext_endpoints {
+            return pplx_space_template_release_store::S3ReleaseObjects::allowing_plaintext_endpoints()
+                .trusting(self.trusted.clone());
+        }
+        let client = pplx_space_template_release_store::S3ReleaseObjects::new()
+            .trusting(self.trusted.clone());
+        if self.allow_endpoint_overrides {
+            client.allowing_endpoint_overrides()
+        } else {
+            client
+        }
+    }
+}
+
+/// The template driver's storage origins for a loop `config` turns on:
+/// [`TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV`], the internal API's registration
+/// policy, and [`ALLOW_TEMPLATE_STORAGE_ENDPOINT_OVERRIDES_ENV`]. A disabled
+/// loop asks its drivers nothing, so neither is read then. An empty bucket
+/// list admits every bucket but, unless overrides are allowed, no endpoint
+/// override, and is logged as a warning: set the list here as well as on the
+/// internal API. A list that
+/// isn't UTF-8, which the internal API refuses to start with, turns the loop
+/// off and is logged, rather than stopping the controller's other loops.
+pub fn template_storage_origins(
+    config: &mut ReconcilerConfig,
+    env: &dyn Environment,
+) -> TemplateStorageOrigins {
+    if !config.enabled {
+        return TemplateStorageOrigins::default();
+    }
+    let trusted = match env.var(TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV) {
+        Ok(list) => TrustedStorageBuckets::from_list(&list),
+        Err(std::env::VarError::NotPresent) => TrustedStorageBuckets::default(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            tracing::error!(
+                "runtime_upgrade: {TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV} must contain UTF-8 \
+                 bucket names; the loop stays off"
+            );
+            config.enabled = false;
+            return TemplateStorageOrigins::default();
+        }
+    };
+    let allow_plaintext_endpoints =
+        EnvConfig(env).flag(ALLOW_TEMPLATE_STORAGE_PLAINTEXT_ENDPOINTS_ENV, false);
+    let allow_endpoint_overrides = allow_plaintext_endpoints
+        || EnvConfig(env).flag(ALLOW_TEMPLATE_STORAGE_ENDPOINT_OVERRIDES_ENV, false);
+    if allow_plaintext_endpoints {
+        tracing::warn!(
+            "runtime_upgrade: {ALLOW_TEMPLATE_STORAGE_PLAINTEXT_ENDPOINTS_ENV} is set, so the \
+             template driver sends its requests to plain http storage endpoints; use it only for \
+             local S3-compatible storage"
+        );
+    }
+    if trusted == TrustedStorageBuckets::default() {
+        if allow_endpoint_overrides {
+            tracing::warn!(
+                "runtime_upgrade: {TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV} is empty and \
+                 {ALLOW_TEMPLATE_STORAGE_ENDPOINT_OVERRIDES_ENV} is set, so the template driver \
+                 uses storage locations' endpoint overrides; set the trusted buckets here as \
+                 well as on the internal API"
+            );
+        } else {
+            tracing::warn!(
+                "runtime_upgrade: {TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV} is empty, so the \
+                 template driver refuses storage locations that override the endpoint; set the \
+                 trusted buckets here as well as on the internal API, or set \
+                 {ALLOW_TEMPLATE_STORAGE_ENDPOINT_OVERRIDES_ENV} for S3-compatible storage at an \
+                 https endpoint"
+            );
+        }
+    }
+    TemplateStorageOrigins {
+        trusted,
+        allow_endpoint_overrides,
+        allow_plaintext_endpoints,
+    }
 }
 
 /// Where one campaign's scan of subjects is.
@@ -470,7 +610,7 @@ impl Reconciler {
     /// Pause `campaign` if it's over its failure budget. `true` when it's
     /// paused now, or the check failed and nothing should be leased.
     async fn pause_if_over_budget(&self, campaign: &Campaign, report: &mut TickReport) -> bool {
-        match store::pause_if_over_budget(&self.pool, campaign.id).await {
+        match store::pause_if_over_budget(&Db::from(self.pool.clone()), campaign.id).await {
             Ok(true) => {
                 metrics::campaign_auto_paused(campaign.kind.as_str());
                 tracing::warn!(
@@ -541,7 +681,7 @@ impl Reconciler {
             return PassProgress::Continues;
         }
         match store::insert_pending(
-            &self.pool,
+            &Db::from(self.pool.clone()),
             campaign.id,
             subject_kind,
             &page.on_source,
@@ -625,7 +765,8 @@ impl Reconciler {
     }
 
     async fn lease(&self, campaign: &Campaign) -> Vec<LeasedItem> {
-        store::lease_items(&self.pool, campaign.id, self.config.lease, LEASE_SCAN)
+        let db = Db::from(self.pool.clone());
+        store::lease_items(&db, campaign.id, self.config.lease, LEASE_SCAN)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(campaign_id = %campaign.id, %error, "runtime_upgrade: leasing items failed");
@@ -638,7 +779,7 @@ impl Reconciler {
     /// source when its page was read been examined with nothing changing
     /// underneath. `true` when this call completed it.
     async fn complete_if_done(&self, campaign: &Campaign, report: &mut TickReport) -> bool {
-        match store::complete_if_drained(&self.pool, campaign.id).await {
+        match store::complete_if_drained(&Db::from(self.pool.clone()), campaign.id).await {
             Ok(true) => {
                 tracing::info!(campaign_id = %campaign.id, "runtime_upgrade: the campaign completed");
                 report.completed.push(campaign.id);

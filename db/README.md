@@ -459,9 +459,13 @@ A release that applies these migrations without writing either leaves the
 column NULL and the table empty, so both downs go through. A non-NULL
 `attempt_id` doesn't hold back `20261114030001`'s down: it drops the ids, which
 a release without the column never reads. Once a node has recorded a guarded
-row, the down that guards it refuses while the row stays. No store code deletes
-attempt outcomes, so `20261114030002`'s down refuses on that node until an
-operator deletes them. An image-only rollback runs no down, so after a node
+row, the down that guards it refuses while the row stays. Sandbox-manager's
+idle retention pruner (`SPACE_SBXMGR_RUNTIME_UPGRADE_RETENTION_SECS`, 7 days by
+default) deletes idle attempt outcomes once neither their sandbox nor their
+operation holds local state; rows for sandboxes that remain on the node are
+never pruned, so long-lived sandboxes keep accumulating rows and blocking
+`20261114030002`'s down until the sandbox leaves the node or an operator deletes
+them. An image-only rollback runs no down, so after a node
 records an outcome the older release can't parse, such as `refused`, roll it
 back only to a release whose store parses that outcome. Bundling these
 migrations isn't enough: at the commit that adds them, the store's
@@ -483,6 +487,64 @@ the rows that hold it back:
 SELECT COUNT(*) FROM sandbox_runtime_upgrade_outcomes
  WHERE outcome NOT IN ('rolled_back', 'already_on_target');
 ```
+
+`20261120180000_sandbox_runtime_upgrade_attempt_identity` adds nullable
+`target_environment`, `target_state` and `authorization_id` columns to
+`sandbox_runtime_upgrade_attempt_outcomes`: what the operation an attempt
+outcome belongs to asked for, kept after the sandbox's row is deleted. A row
+that has them is final for its attempt; one without them is final for no
+attempt. Its down refuses, before it changes the schema, while any row has
+them, since dropping the columns would leave every final outcome final for no
+attempt and let a retry of an attempt its caller gave up run again. It goes
+through over rows without them, and keeps those. This read-only query counts
+the rows that hold it back:
+
+```sql
+SELECT COUNT(*) FROM sandbox_runtime_upgrade_attempt_outcomes
+ WHERE target_environment IS NOT NULL;
+```
+
+Those rows also need `20261114030002`'s down to wait, which it does while the
+table holds any row. An image-only rollback runs no down, so once that count
+is nonzero, roll the binary back only to a release that honors recorded
+finality (see "Upgrading a sandbox's runtime" in
+`docs/execution-environments.md`).
+
+`20261120230000_sandbox_runtime_upgrade_abandoned` adds
+`sandbox_runtime_upgrade_abandoned`, which records each operation the control
+plane abandoned. It has no foreign key to `sandboxes`, so a record outlives its
+sandbox's row and can precede it. Its down refuses, before it changes the
+schema, while the table holds any row: a release without it doesn't know an
+operation was abandoned, so a late call for one could change a disk the
+control plane has already captured. This read-only query counts the rows that
+hold it back:
+
+```sql
+SELECT COUNT(*) FROM sandbox_runtime_upgrade_abandoned;
+```
+
+An image-only rollback runs no down, so once that count is nonzero, roll the
+binary back only to a release that enforces abandonment, or keep every caller
+of the abandoned operations quiet first.
+
+`20261124190900_sandbox_runtime_upgrade_retention` adds nullable
+`last_seen_at TEXT` to `sandbox_runtime_upgrade_attempt_outcomes` and
+`sandbox_runtime_upgrade_abandoned` for bounded idle retention
+(`SPACE_SBXMGR_RUNTIME_UPGRADE_RETENTION_SECS`) and backfills `NULL` rows to
+`strftime('%s', 'now')` without changing `recorded_at`, `recorded_seq`, or
+`rowid`. Initial writes stamp `last_seen_at = recorded_at`, and refusal or
+repeat-abandon hits refresh matching rows monotonically without changing
+`recorded_at`. Rows whose sandbox still has a local `sandboxes` row (or local
+artifact, transfer, or delete-outbox state) are never pruned, so long-lived
+sandboxes keep accumulating rows and blocking `20261114030002`'s and
+`20261120230000`'s downs until the sandbox leaves the node or an operator
+deletes them. Rows written during an image-only rollback to a pre-retention
+build leave `last_seen_at` `NULL` (falling back to `recorded_at`), whereas hits
+during that rollback on rows that already carry a non-`NULL` `last_seen_at`
+don't advance `last_seen_at`, so rolling forward measures their idle age from
+before the rollback. Its down migration drops `last_seen_at` from both tables
+without deleting rows, and re-applying `up` stamps a fresh `last_seen_at` across
+surviving rows.
 
 ## Console password provisioning
 
@@ -607,6 +669,27 @@ which is safe because SQLx rolls the file and its `_sqlx_migrations` row back
 together. A `-- no-transaction` migration is not retried at all, because a
 failed `CREATE INDEX CONCURRENTLY` can leave an INVALID index behind with no
 history row, and recovering that needs a `DROP INDEX CONCURRENTLY` and a rerun.
+A failed `DROP INDEX CONCURRENTLY` can leave one too, and so can a
+`-- no-transaction` down, whose failure keeps the up's history row. When the
+statement of a `-- no-transaction` file fails under `control-plane up`,
+`reset` or `down`, the migrator logs one error per INVALID index in the
+database before it exits, with the `failed_version`, the `index`, its `table`,
+`ready` (whether writes still maintain it) and `in_progress`. The list is not
+capped or filtered to the failed file, so it can name an index from an earlier
+failure or another session's build; check which file names it before
+recovering.
+A Job killed partway through such a file logs none of this, and its statement
+keeps running on the server: the index it leaves is INVALID while the build or
+drop runs, and stays INVALID only if that statement later fails or is
+terminated. So `control-plane up`, and `reset` after it drops the schema, also
+run the same query before they apply anything, and log a warning per INVALID
+index with the same fields but no `failed_version`; the run goes on either way.
+`in_progress` is true when another session holds `SHARE UPDATE EXCLUSIVE` on
+the table, as a running `CONCURRENTLY` build or drop does. `VACUUM`, `ANALYZE`
+and a build or drop of another index on that table hold it too, so true means
+it may be running. Do not drop an index while it is true: wait for the
+statement to end, then check again. When it is false, no build or drop holds
+the table now; one still waiting for the lock also shows false.
 
 [The migration lint guard](../scripts/check-postgres-migrations-squawk.sh)
 checks changed `db/postgres/*.up.sql` files with Squawk. Squawk catches generic
@@ -629,8 +712,13 @@ semantics; only its exact reviewed content is exempt from the new-migration lint
 The same guard lane also rejects PRs that combine `db/postgres/*.sql`
 migrations with runtime/deployable app changes. Land Postgres migrations in a
 separate PR from application behavior changes so lock risk, rollout, and
-rollback are reviewed independently. Docs, tests, and migration-guard
-maintenance can travel with migration-only PRs.
+rollback are reviewed independently. Docs, tests under `scripts/tests/`, the
+SQL files directly in `crates/test_support/db/test/fixtures/schema-variants/`,
+and the migration guards under `scripts/` with their tests can travel with
+migration-only PRs. Apart from the bootstrap-role exceptions below, every other
+file under `crates/`, Rust tests included, counts as a runtime change, so a
+migration must keep every existing Rust test passing: tighten a constraint
+they violate only after a separate PR updates them.
 
 The sole production-code exception is the credential fence required by a
 credential-table migration. That PR may change the canonical table-name entries
@@ -638,6 +726,12 @@ inside the multiline `CREDENTIAL_TABLES` declaration in
 `crates/l30_storage/db/migrate/src/bootstrap_roles.rs`; formatting-only changes and
 changes outside that list remain blocked. Removing an entry also requires a
 matching standalone `DROP TABLE` statement in a changed Postgres up migration.
+Before that PR, a code PR adds the table to `RETIRED_CREDENTIAL_TABLES` in the
+same file. Every bootstrap run then fences it while it exists, without
+requiring it to exist: the provisioning Job's first bootstrap runs before the
+drop applies, and a rollback's down migration re-creates it. No bootstrap runs
+right after a down, so that down migration revokes the default-privilege
+grants `space_user` and `space_ro` get on the re-created table itself.
 
 The same PR may also change entries inside `RO_COLUMN_DENYLIST`, because the
 bootstrap-role test requires every hash/bearer column to be fenced from
@@ -880,13 +974,14 @@ the caller, not of the statement:
 Inside the substrate the classification is reached through an extension trait,
 `DbContext::db_context`, rather than a bare `map_err` at each site. That is
 partly ergonomics — one line per call site instead of a five-line closure — but
-mostly a type check: the trait is implemented only for `Result<_, sqlx::Error>`
-and for the warm-pool store's error, so reaching for it on a `kube` or `tonic`
-result does not compile, and the compiler rather than review is what keeps the
-classification on database errors. A `SubstrateError::Failed` built directly
-from a `sqlx::Error` is the regression to look for. `direct.rs` keeps one
-hand-written mapper on top of it, because its route reservation classifies
-`Io`/`PoolTimedOut`/`57014` as retryable-but-not-contention.
+mostly a type check: the trait is implemented only for `Result<_, sqlx::Error>`,
+for the warm-pool store's error and for postgres-pool's `DbError`, so reaching
+for it on a `kube` or `tonic` result does not compile, and the compiler rather
+than review is what keeps the classification on database errors. A
+`SubstrateError::Failed` built directly from a `sqlx::Error` or a `DbError` is
+the regression to look for. `direct.rs` keeps one hand-written mapper on top of
+it, because its route reservation classifies `Io`/`PoolTimedOut`/`57014` as
+retryable-but-not-contention.
 
 Finding a gap like this is a matter of reading the error mapping, not the SQL:
 the statement looks ordinary and the disposition lives at the boundary, often
@@ -929,9 +1024,9 @@ Two shapes need care when adding code:
 ### Application pools
 
 Long-running services connect only as the managed logins, with no selector
-and no fallback to the connecting admin. `pplx-space-postgres-pool`
-exposes three constructors: `connect_space_user_pool` (the service's
-general-purpose pool, as `space_user`), `CredentialsPool::connect` (the
+and no fallback to the connecting admin. They build their pools with three
+`pplx-space-postgres-pool` constructors: `connect_space_user_pool_lazy` (the service's
+general-purpose pool, as `space_user`), `CredentialsPool::connect_lazy` (the
 credential-fenced lane, as `space_creds`), and
 `connect_space_user_sideline_pool_lazy` (a *sideline* pool, also `space_user`,
 with an explicit connection cap). A sideline pool exists for one reason: a

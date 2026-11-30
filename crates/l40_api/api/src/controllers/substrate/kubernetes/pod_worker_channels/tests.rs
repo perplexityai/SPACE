@@ -153,24 +153,44 @@ async fn a_new_entry_sweeps_retired_ones_and_the_map_is_bounded() {
     );
     assert_eq!(channels.len(), 1, "the closed entry is swept");
 
-    for index in 1..MAX_ENTRIES {
-        let ip = u32::try_from(index).unwrap().to_be_bytes();
-        channels.keep(
-            key([11, ip[1], ip[2], ip[3]], "uid", 1),
-            channel(),
-            ConnectionWatch::default(),
-            start,
-        );
+    // Filling the map through `keep` would sweep it once per new entry,
+    // about 8.4 million liveness checks in all, which at opt-level 0 (CI's
+    // Linux test build) took most of this test's run. So the slots between
+    // the entry `keep` stored above and the last one are filled directly,
+    // with one shared lazy channel. The `keep` that fills the last slot still
+    // sweeps the full map of live entries and must keep every one, and the
+    // `keep` past it still meets the bound.
+    let lazy = channel();
+    {
+        let mut entries = channels.lock();
+        for index in 1..MAX_ENTRIES - 1 {
+            let ip = u32::try_from(index).unwrap().to_be_bytes();
+            let key = key([11, ip[1], ip[2], ip[3]], "uid", 1);
+            let endpoint =
+                pplx_space_common_grpc::internal_transport::qualify_endpoint(&key.addr.to_string());
+            entries.insert(
+                key,
+                Entry {
+                    channel: lazy.clone(),
+                    endpoint: endpoint.into(),
+                    watch: ConnectionWatch::default(),
+                    created_at: start,
+                    last_used: start,
+                },
+            );
+        }
     }
-    assert_eq!(channels.len(), MAX_ENTRIES);
-    // Past the bound a caller still gets a client, just not a kept one.
-    let overflow = key([12, 0, 0, 1], "uid", 1);
+    let ip = u32::try_from(MAX_ENTRIES - 1).unwrap().to_be_bytes();
     channels.keep(
-        overflow.clone(),
-        channel(),
+        key([11, ip[1], ip[2], ip[3]], "uid", 1),
+        lazy.clone(),
         ConnectionWatch::default(),
         start,
     );
+    assert_eq!(channels.len(), MAX_ENTRIES);
+    // Past the bound a caller still gets a client, just not a kept one.
+    let overflow = key([12, 0, 0, 1], "uid", 1);
+    channels.keep(overflow.clone(), lazy, ConnectionWatch::default(), start);
     assert_eq!(channels.len(), MAX_ENTRIES);
     assert!(channels.live(&overflow, start).is_none());
 }

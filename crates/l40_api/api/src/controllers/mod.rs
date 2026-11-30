@@ -119,7 +119,7 @@ impl SnapshotUploadInFlight {
     }
 
     /// How long the stalest blocking upload has gone without activity, as
-    /// [`crate::reconcile_queue::in_flight_snapshot_upload_idle_for`] reports it.
+    /// [`pplx_space_snapshot_store::upload::in_flight_idle_for`] reports it.
     pub(crate) fn idle_for(self) -> Duration {
         Duration::from_secs(u64::from(self.idle_secs))
     }
@@ -469,6 +469,58 @@ pub(crate) fn internal_error(message: &'static str, error: impl fmt::Display) ->
     ControllerError::internal(format!("{message}: {error}"))
 }
 
+/// A database error the crate's shared classification helpers accept:
+/// [`db_contention_error`], [`substrate::substrate_db_error`] and
+/// [`substrate::DbContext`], `routes::public::error`'s `lock_contention_error`
+/// and `database_error`, and `routes::admin::support`'s
+/// `contention_disposition`.
+///
+/// Transitional, for the store conversions: callers holding postgres-pool's
+/// [`DbError`] pass it as is, and callers still holding the driver's
+/// `sqlx::Error` keep passing that. The two impls answer every question
+/// identically for the same failure, and `DbError` displays as the driver's
+/// error does, so which one a caller holds changes no status, message or log
+/// line. The `sqlx::Error` impl is removed in this crate's final conversion
+/// slice, once no caller holds a driver error.
+///
+/// A third impl, [`crate::auth::AuthLookupError`], delegates to the
+/// [`DbError`] it wraps and answers `false` for its `MissingOrganization`
+/// variant, which has no [`DbError`] beneath it. Callers holding one must
+/// handle its missing-organization case themselves, passing on only the
+/// wrapped [`DbError`], before the helper signatures can narrow to take
+/// [`DbError`] alone.
+///
+/// [`DbError`]: pplx_space_postgres_pool::DbError
+pub(crate) trait DbErrorLike: fmt::Display {
+    /// `40001`, `40P01` or `55P03`: the statement lost a race and can succeed
+    /// on retry.
+    fn is_lock_contention(&self) -> bool;
+
+    /// `55P03`: a lock wait exceeded `lock_timeout`, or a `NOWAIT` acquisition
+    /// found the lock held.
+    fn is_lock_not_available(&self) -> bool;
+}
+
+impl DbErrorLike for sqlx::Error {
+    fn is_lock_contention(&self) -> bool {
+        pplx_space_postgres_pool::contention::is_lock_contention(self)
+    }
+
+    fn is_lock_not_available(&self) -> bool {
+        pplx_space_postgres_pool::contention::is_lock_not_available(self)
+    }
+}
+
+impl DbErrorLike for pplx_space_postgres_pool::DbError {
+    fn is_lock_contention(&self) -> bool {
+        pplx_space_postgres_pool::DbError::is_lock_contention(self)
+    }
+
+    fn is_lock_not_available(&self) -> bool {
+        self.kind() == pplx_space_postgres_pool::DbErrorKind::LockNotAvailable
+    }
+}
+
 /// [`internal_error`]'s contention-aware sibling, for statements that acquire a
 /// lock.
 ///
@@ -559,7 +611,7 @@ pub(crate) fn internal_error(message: &'static str, error: impl fmt::Display) ->
 /// wait is an expected outcome of enabling the bound, not something to page on.
 /// The client-facing message deliberately carries no database detail — the log
 /// has it.
-pub(crate) fn db_contention_error(message: &str, error: &sqlx::Error) -> ControllerError {
+pub(crate) fn db_contention_error(message: &str, error: &impl DbErrorLike) -> ControllerError {
     // SQLSTATEs only — deliberately *not* `Io`/`PoolTimedOut`, even though the
     // sibling predicates in `direct.rs` and `lifecycle.rs` accept them. Those
     // two gate bounded in-process retry loops, where a transport failure is
@@ -570,7 +622,7 @@ pub(crate) fn db_contention_error(message: &str, error: &sqlx::Error) -> Control
     // unjittered one-second tick, re-arriving as a synchronised wave against a
     // pool that is still exhausted. That is the failure this bound exists to
     // prevent, made self-amplifying. A pool timeout stays a 500.
-    if pplx_space_postgres_pool::contention::is_lock_contention(error) {
+    if error.is_lock_contention() {
         tracing::warn!(%error, message, "database statement lost a lock race; retryable");
         return ControllerError::lock_contention();
     }
@@ -589,7 +641,7 @@ pub(crate) fn db_contention_error(message: &str, error: &sqlx::Error) -> Control
 /// the build qualifies, so the caller keeps the release its tag or digest
 /// names.
 pub(crate) async fn resolved_create_release(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
     template: &str,
     content_hash: &str,
     boots_template_twins: bool,
@@ -629,9 +681,51 @@ pub(crate) fn pool_store_error(
     substrate::pool_error(message, error).into()
 }
 
+/// The process switch that lets the admin API's `:drain` start a v2 node
+/// drain, which the cluster controller also reads at startup: with it on,
+/// the controller starts none of v1's drain writers (its node-drain loop and
+/// the drained-node terminator). The drain gates don't read it: they follow
+/// the drain a node records.
+pub struct DrainV2Switch;
+
+impl DrainV2Switch {
+    /// The environment variable that turns the switch on.
+    pub const ENV: &'static str = "SPACE_DRAIN_V2_ENABLED";
+}
+
+/// How long a call refused while its sandbox's node drain still makes the
+/// sandbox durable is told to wait before it asks again: once the drain has,
+/// the same call lands on another node.
+pub(crate) const NODE_DRAIN_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+impl ControllerError {
+    /// The retryable 503 of a call a node drain refuses for now, with
+    /// [`NODE_DRAIN_RETRY_AFTER`].
+    pub(crate) fn node_draining(message: impl Into<String>) -> Self {
+        Self::service_unavailable(message).with_retry_after_header(NODE_DRAIN_RETRY_AFTER)
+    }
+}
+
+/// Whether `status` is a node's refusal of a VM activation because a drain
+/// sealed it ([`pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER`]).
+pub(crate) fn is_activation_sealed(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status
+            .message()
+            .contains(pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER)
+}
+
 impl From<tonic::Status> for ControllerError {
     fn from(status: tonic::Status) -> Self {
         use pplx_space_native_files::FileCallFailure as _;
+        // A sealed node refuses before any VM work, so the call is retried,
+        // as the drain gate's own refusal is.
+        if is_activation_sealed(&status) {
+            return Self::node_draining(format!(
+                "sandbox cannot be activated yet: a node drain sealed its node; retry shortly: {}",
+                status.message()
+            ));
+        }
         let failure = pplx_space_native_files::WorkerFailure::from_status(&status);
         let http_status = failure.status();
         let retry_after = failure.retry_after();

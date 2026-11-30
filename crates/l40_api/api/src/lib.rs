@@ -7,7 +7,7 @@
 //! deployment that needs private wiring can supply its own `main` against
 //! this library without copying any of the service.
 
-pub mod api_surface;
+pub(crate) mod api_surface;
 pub mod auth;
 pub mod client_classification;
 pub mod client_concurrency;
@@ -25,6 +25,7 @@ mod fork_operation_store;
 pub mod fork_operations;
 mod ingress_activation;
 pub mod inline_operations;
+pub(crate) mod limiter_flags;
 pub(crate) mod limiter_liveness;
 pub mod metrics;
 pub mod middleware;
@@ -44,7 +45,6 @@ pub mod public_sessions;
 mod public_store;
 pub mod public_template_operations;
 pub mod reconcile_queue;
-pub mod reconcile_trigger;
 pub(crate) mod redis_otel;
 pub mod retry_deferral;
 pub mod routes;

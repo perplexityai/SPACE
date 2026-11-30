@@ -189,11 +189,12 @@ impl KubernetesSubstrate {
             return Ok(None);
         };
         let Some(pod) = self
-            .read_sandbox_pod(&execution.pod_name)
-            .await
-            .map_err(|err| SubstrateError::Failed {
-                message: format!("failed to query Kubernetes restore pod: {err}"),
-            })?
+            .read_sandbox_pod_settled_bounded(
+                &execution.pod_name,
+                execution.pod_uid.as_ref().map(PodUid::as_str),
+                "failed to query Kubernetes restore pod",
+            )
+            .await?
         else {
             return Ok(None);
         };
@@ -367,10 +368,10 @@ impl KubernetesSubstrate {
     /// sandbox with: the exact URI of its durable disk artifact and the
     /// artifact id it holds, and no source node.
     ///
-    /// No source node because the drain released it: the teardown cleared the
-    /// placement, and the node is cordoned and on its way out with whatever
-    /// rootfs it still holds, so the pod is placed the way any evacuation pod
-    /// is, from the URI alone.
+    /// No source node because the drain released it: its teardown's release
+    /// cleared the placement, and the node is cordoned and on its way out with
+    /// whatever rootfs it still holds, so the pod is placed the way any
+    /// evacuation pod is, from the URI alone.
     ///
     /// No pod-annotation reuse, unlike [`Self::suspend_restore_plan`]: the
     /// annotation carries only the URI, and the node needs the artifact id too.

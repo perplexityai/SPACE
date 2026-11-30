@@ -63,8 +63,14 @@ impl From<crate::public_sessions::PublicSessionStoreError> for PublicApiError {
 /// which keep their own per-site `error!` (it carries the actor and target ids
 /// this one does not) and so branch on this rather than going through
 /// [`database_error`].
-pub(crate) fn lock_contention_error(error: &sqlx::Error) -> Option<PublicApiError> {
-    if !pplx_space_postgres_pool::contention::is_lock_contention(error) {
+///
+/// This and [`database_error`] take the driver's `sqlx::Error` or a
+/// converted store's `DbError` ([`crate::controllers::DbErrorLike`]); both
+/// error types classify and log identically.
+pub(crate) fn lock_contention_error(
+    error: &impl crate::controllers::DbErrorLike,
+) -> Option<PublicApiError> {
+    if !error.is_lock_contention() {
         return None;
     }
     tracing::warn!(error = %error, "public api statement lost a lock race; retryable");
@@ -73,7 +79,7 @@ pub(crate) fn lock_contention_error(error: &sqlx::Error) -> Option<PublicApiErro
 
 /// The public answer for a failed database statement: a retryable 503 for a
 /// lost lock race, otherwise a logged 500.
-pub(crate) fn database_error(error: sqlx::Error) -> PublicApiError {
+pub(crate) fn database_error(error: impl crate::controllers::DbErrorLike) -> PublicApiError {
     if let Some(contended) = lock_contention_error(&error) {
         return contended;
     }

@@ -1,7 +1,7 @@
 //! Inserting a release's twin.
 
+use pplx_space_postgres_pool::{DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
-use sqlx::{Acquire, PgConnection, Postgres};
 use uuid::Uuid;
 
 use crate::{PartitionSelector, end_transaction};
@@ -20,10 +20,12 @@ pub enum InsertTwin {
     /// The insert conflicted and no usable release is in the target's
     /// partition: a unique index still admits only one release per
     /// `(template_name, hash)` (`idx_template_releases_template_name_hash_unique`,
-    /// which the contract migration drops), or a release without storage under
-    /// `original`'s exact spelling already occupies the target partition's
-    /// `(template_name, hash, environment)` slot.
+    /// which the contract migration drops).
     Refused,
+    /// A release without storage under `original`'s exact spelling already
+    /// occupies the target partition's `(template_name, hash, environment)`
+    /// slot, so no twin fits there until it's removed. Carries its id.
+    SlotTaken(Uuid),
 }
 
 /// Insert the twin of `original` bound to `target`, carrying
@@ -36,12 +38,13 @@ pub enum InsertTwin {
 /// one, so the caller checks [`crate::has_encrypted_storage_locations`] on the
 /// credentials pool first and never twins a release with encrypted locations.
 ///
-/// Fails with [`sqlx::Error::InvalidArgument`], writing nothing, when
-/// `execution_metadata` doesn't bind `target.environment`, or when it would
-/// insert the twin and none of `locations` is one of the original's: a twin
-/// with no location would hold the environment's release slot with nothing
-/// fetchable and turn a retry into [`InsertTwin::Refused`]. `locations` isn't
-/// checked when nothing is inserted.
+/// Fails with the [`DbError`] of [`sqlx::Error::InvalidArgument`], writing
+/// nothing, when `execution_metadata` doesn't bind `target.environment`, or
+/// when it would insert the twin and none of `locations` is one of the
+/// original's: a twin with no location would hold the environment's release
+/// slot with nothing fetchable and turn a retry into
+/// [`InsertTwin::SlotTaken`]. `locations` isn't checked when nothing is
+/// inserted.
 ///
 /// The twin's `created_at` is never earlier than its original's, so the
 /// original stays first even if the database clock steps back. Each copied
@@ -61,8 +64,8 @@ pub enum InsertTwin {
 /// target's partition, nothing is written and that release is returned.
 ///
 /// Locks the template's row (`FOR NO KEY UPDATE`) first, serializing with
-/// release registration and with the admin release delete. Opens a
-/// transaction, or a savepoint inside the caller's.
+/// release registration and with the admin release delete. Opens a savepoint
+/// inside the caller's transaction.
 ///
 /// A caller's transaction must be `READ COMMITTED`, Postgres's default. Under
 /// `REPEATABLE READ` or `SERIALIZABLE`, the queries after the lock read the
@@ -71,12 +74,12 @@ pub enum InsertTwin {
 /// lock raises no serialization error, and the twin would outlive its
 /// original.
 pub async fn insert_twin(
-    conn: impl Acquire<'_, Database = Postgres>,
+    tx: &mut Tx<'_>,
     original: Uuid,
     target: PartitionSelector,
     execution_metadata: &serde_json::Value,
     locations: &[String],
-) -> Result<InsertTwin, sqlx::Error> {
+) -> Result<InsertTwin, DbError> {
     let bound = execution_metadata
         .get("environment")
         .and_then(serde_json::Value::as_str);
@@ -84,20 +87,28 @@ pub async fn insert_twin(
         return Err(sqlx::Error::InvalidArgument(format!(
             "a twin bound to {} needs execution_metadata binding that environment, not {bound:?}",
             target.environment
-        )));
+        ))
+        .into());
     }
-    let mut tx = conn.begin().await?;
-    let inserted = insert_in(&mut tx, original, target, execution_metadata, locations).await;
-    end_transaction(tx, inserted).await
+    let mut savepoint = tx.savepoint().await?;
+    let inserted = insert_in(
+        &mut savepoint,
+        original,
+        target,
+        execution_metadata,
+        locations,
+    )
+    .await;
+    end_transaction(savepoint, inserted).await
 }
 
 async fn insert_in(
-    tx: &mut PgConnection,
+    tx: &mut Tx<'_>,
     original: Uuid,
     target: PartitionSelector,
     execution_metadata: &serde_json::Value,
     locations: &[String],
-) -> Result<InsertTwin, sqlx::Error> {
+) -> Result<InsertTwin, DbError> {
     let Some((template_name, hash)) = sqlx::query_as::<_, (String, String)>(sql!(
         "SELECT r.template_name, r.hash
          FROM template_releases r
@@ -107,7 +118,7 @@ async fn insert_in(
          FOR NO KEY UPDATE OF t"
     ))
     .bind(original)
-    .fetch_optional(&mut *tx)
+    .fetch_optional((&mut *tx).into_sqlx())
     .await?
     else {
         return Ok(InsertTwin::OriginalGone);
@@ -132,7 +143,7 @@ async fn insert_in(
     ))
     .bind(original)
     .bind(execution_metadata)
-    .fetch_optional(&mut *tx)
+    .fetch_optional((&mut *tx).into_sqlx())
     .await?
     else {
         // Nothing inserted: the original went away while this waited on the
@@ -140,8 +151,9 @@ async fn insert_in(
         // updating it, so the locking read above still returned it), or the
         // old index refused the row, or an inserter that doesn't take the
         // template lock filled the partition since the check above.
-        // Registration and this store take it; the Kind bootstrap script
-        // (`scripts/bootstrap-templates.sh`) inserts without it. Looking again
+        // Registration, this store and the Kind bootstrap script
+        // (`scripts/bootstrap-templates.sh`) take it, but a checkout of that
+        // script from before it took the lock inserts without it. Looking again
         // reports that last case as `Existing` rather than as the old index.
         if let Some(existing) =
             crate::release_of_hash_in_partition(&mut *tx, &template_name, &hash, target).await?
@@ -152,12 +164,28 @@ async fn insert_in(
             "SELECT EXISTS (SELECT 1 FROM template_releases WHERE id = $1)"
         ))
         .bind(original)
-        .fetch_one(&mut *tx)
+        .fetch_one((&mut *tx).into_sqlx())
         .await?;
-        return Ok(if original_present {
-            InsertTwin::Refused
-        } else {
-            InsertTwin::OriginalGone
+        if !original_present {
+            return Ok(InsertTwin::OriginalGone);
+        }
+        // The target slot under the exact spelling, which the partition
+        // lookup above skips when it has no storage: that release, rather
+        // than the old index, is what refused the row.
+        let occupant = sqlx::query_scalar::<_, Uuid>(sql!(
+            "SELECT id FROM template_releases
+             WHERE template_name = $1
+               AND hash = $2
+               AND (execution_metadata->>'environment') IS NOT DISTINCT FROM $3"
+        ))
+        .bind(&template_name)
+        .bind(&hash)
+        .bind(target.environment.to_string())
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?;
+        return Ok(match occupant {
+            Some(occupant) => InsertTwin::SlotTaken(occupant),
+            None => InsertTwin::Refused,
         });
     };
     let copied = sqlx::query(sql!(
@@ -173,14 +201,15 @@ async fn insert_in(
     .bind(original)
     .bind(twin)
     .bind(locations)
-    .execute(&mut *tx)
+    .execute((&mut *tx).into_sqlx())
     .await?
     .rows_affected();
     if copied == 0 {
         return Err(sqlx::Error::InvalidArgument(format!(
             "none of the {} named storage locations is one of release {original}'s",
             locations.len()
-        )));
+        ))
+        .into());
     }
     Ok(InsertTwin::Inserted(twin))
 }

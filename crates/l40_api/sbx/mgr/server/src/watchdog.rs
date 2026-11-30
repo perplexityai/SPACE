@@ -29,15 +29,16 @@ use pplx_space_node_runtime_core::vm_state::VmState;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_semver::SemVer;
 
-use crate::auto_lifecycle::AutoLifecycleCoordinator;
 use crate::db::guest_health_scan::SandboxGuestHealthRow;
 use crate::node_manager_transport::NodeManagerConnector;
 use crate::node_state_sync::mark_sandbox_dirty;
 use crate::service::network_policy::NetworkPolicyReconcileQueue;
+use crate::service::write_gate::{DrainCompatible, NodeWriteGate};
 use crate::sidecar::{sidecar_alive, sidecar_live_pid};
 use crate::snapshot_scheduler::SnapshotScheduler;
 
 mod diagnostics;
+mod vm_memory;
 
 /// Health transition lines keep the watchdog's target, which log searches
 /// already select on, though `diagnostics` writes them.
@@ -59,6 +60,16 @@ const HEALTH_FAILURE_THRESHOLD: usize = 2;
 const HEALTH_SUCCESS_THRESHOLD: usize = 2;
 const GUEST_HEALTH_FAILURE_THRESHOLD: u32 = 3;
 const HEALTH_STALE_AFTER: Duration = Duration::from_secs(72);
+/// From this many consecutive Firecracker state timeouts on, the sandbox's
+/// next composed probe waits an extra [`HEALTH_PROBE_TIMEOUT_BACKOFF_EXTRA`]
+/// on top of the regular jittered interval.
+/// Node-manager answers a timed-out state read only after its own deadline,
+/// so repeating it on the regular cadence adds load to a host that is already
+/// slow. The backed-off interval leaves a wide margin below
+/// [`HEALTH_STALE_AFTER`] for a slow sweep, so backed-off health is not
+/// reported stale.
+const HEALTH_PROBE_TIMEOUT_BACKOFF_STREAK: u32 = 2;
+const HEALTH_PROBE_TIMEOUT_BACKOFF_EXTRA: Duration = Duration::from_secs(12);
 const HEALTH_PROBE_CONCURRENCY: usize = 32;
 const SPACED_HOST_HEALTH_TIMEOUT: Duration = Duration::from_millis(250);
 const SPACED_GUEST_HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
@@ -289,6 +300,7 @@ pub struct SidecarInfo {
     pub guest_image: pplx_space_execution_spec::guest_image::GuestImageContract,
     pub node_execution_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     pub sandbox_id: String,
+    pub(crate) created_at: Option<crate::db::timestamps::EpochSeconds>,
     pub template: String,
     pub uid: Option<u32>,
     pub runtime_pid: Option<u32>,
@@ -305,6 +317,7 @@ fn sidecar_info_from_row(row: &crate::db::SandboxRow) -> SidecarInfo {
         guest_image: row.guest_image,
         node_execution_id: row.node_execution_id,
         sandbox_id: row.id.clone(),
+        created_at: crate::db::timestamps::EpochSeconds::parse(&row.created_at).ok(),
         template: row.template.clone(),
         uid: row.uid,
         runtime_pid: row.pid,
@@ -550,6 +563,8 @@ pub struct SandboxHealth {
     lifecycle_epoch: u64,
     next_health_probe_at: Instant,
     health_probe_sequence: u64,
+    /// Consecutive composed probes whose Firecracker state read timed out.
+    firecracker_timeout_streak: u32,
     /// When a degraded transition last carried console tails, so a flapping
     /// sandbox cannot repeat them more often than
     /// `diagnostics::CONSOLE_TAIL_MIN_INTERVAL`.
@@ -845,7 +860,7 @@ impl SandboxWatchdog {
         db: crate::db::SharedConnection,
         network_policy_reconcile_queue: NetworkPolicyReconcileQueue,
         snapshot_scheduler: Arc<SnapshotScheduler>,
-        auto_lifecycle: AutoLifecycleCoordinator,
+        write_gate: NodeWriteGate,
         lifecycle_epochs: HealthLifecycleEpochs,
         feature_flags: pplx_space_feature_flags::FeatureFlagClient,
         shutdown_token: CancellationToken,
@@ -894,16 +909,25 @@ impl SandboxWatchdog {
             drain_state,
         );
         let restored_guests = crate::vm_diagnostics::RestoredGuests::default();
+        let host_reads = diagnostics::host_reads();
+        if pplx_space_observability::metrics_enabled() {
+            task_tracker.spawn(vm_memory::run(
+                Arc::clone(&sidecars),
+                host_reads.clone(),
+                shutdown_token.child_token(),
+            ));
+        }
         let health = composed_health_loop(
             state.clone(),
             sidecars.clone(),
             db.clone(),
             task_snapshot_scheduler,
-            auto_lifecycle,
+            write_gate,
             lifecycle_epochs,
             shutdown_token.child_token(),
             node_manager.clone(),
             restored_guests.clone(),
+            host_reads,
         );
         task_tracker.spawn(async move {
             let _guard = health_guard;
@@ -929,23 +953,25 @@ impl SandboxWatchdog {
         shutdown_token: CancellationToken,
         task_tracker: &TaskTracker,
     ) -> Self {
-        let auto_lifecycle = AutoLifecycleCoordinator::default();
+        let auto_lifecycle = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
+        let write_gate = NodeWriteGate::unsealed_for_test(auto_lifecycle.clone());
         let lifecycle_epochs = HealthLifecycleEpochs::default();
         // The loops tick immediately; their node-manager is an absent socket.
         let node_manager = crate::node_manager_transport::fake::unbound_in_absent_dir();
         let snapshot_scheduler = Arc::new(SnapshotScheduler::new(Arc::new(
             crate::snapshot_scheduler::CheckpointContext {
                 db: db.clone(),
-                auto_lifecycle: auto_lifecycle.clone(),
+                auto_lifecycle,
                 health_lifecycle: lifecycle_epochs.clone(),
                 node_manager: node_manager.clone(),
+                write_gate: write_gate.clone(),
             },
         )));
         Self::new(
             db,
             network_policy_reconcile_queue,
             snapshot_scheduler,
-            auto_lifecycle,
+            write_gate,
             lifecycle_epochs,
             pplx_space_feature_flags::FeatureFlagClient::disabled(),
             shutdown_token,
@@ -998,6 +1024,7 @@ impl SandboxWatchdog {
             lifecycle_epoch: 0,
             next_health_probe_at: now + initial_health_probe_delay(&id),
             health_probe_sequence: 0,
+            firecracker_timeout_streak: 0,
             last_console_tail_at: None,
             guest_unresponsive: None,
             node_lease_backoff: None,
@@ -2497,11 +2524,12 @@ async fn composed_health_loop(
     sidecars: Arc<Mutex<HashMap<String, SidecarInfo>>>,
     db: crate::db::SharedConnection,
     snapshot_scheduler: Arc<SnapshotScheduler>,
-    auto_lifecycle: AutoLifecycleCoordinator,
+    write_gate: NodeWriteGate,
     lifecycle_epochs: HealthLifecycleEpochs,
     shutdown_token: CancellationToken,
     node_manager: NodeManagerConnector,
     restored_guests: crate::vm_diagnostics::RestoredGuests,
+    host_reads: diagnostics::HostReads,
 ) {
     let mut interval = tokio::time::interval(HEALTH_SCHEDULER_TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2511,8 +2539,12 @@ async fn composed_health_loop(
     let evidence_queue = Arc::new(diagnostics::admission::EvidenceQueue::new(
         diagnostics::admission::EVIDENCE_QUEUE_CAPACITY,
     ));
-    let host_reads = diagnostics::host_reads();
     let cgroup_parent = diagnostics::sandbox_cgroup_parent().await;
+    tracing::info!(
+        target: LOG_TARGET,
+        cgroup_parent = %cgroup_parent.display(),
+        "guest-health evidence samples VM jailer cgroups under this parent"
+    );
     let mut evidence_collectors = tokio::task::JoinSet::new();
     for _ in 0..diagnostics::admission::EVIDENCE_COLLECTORS {
         evidence_collectors.spawn(diagnostics::run_evidence_collector(
@@ -2587,7 +2619,7 @@ async fn composed_health_loop(
                     &state,
                     &db,
                     snapshot_scheduler.as_ref(),
-                    &auto_lifecycle,
+                    &write_gate,
                     &lifecycle_epochs,
                     pending.join_next().await,
                 )
@@ -2614,7 +2646,7 @@ async fn composed_health_loop(
                 &state,
                 &db,
                 snapshot_scheduler.as_ref(),
-                &auto_lifecycle,
+                &write_gate,
                 &lifecycle_epochs,
                 pending.join_next().await,
             )
@@ -2727,13 +2759,11 @@ async fn probe_firecracker_health(
         }
     };
     match crate::runtime_via_nodemgr::get_vm_state(sandbox_id, node_manager).await {
-        Err(crate::runtime_via_nodemgr::RuntimeStateReadError::Timeout { .. }) => {
-            health_observation(
-                started,
-                HealthProbeOutcome::Timeout,
-                "Firecracker state request timed out",
-            )
-        }
+        Err(error) if error.is_timeout() => health_observation(
+            started,
+            HealthProbeOutcome::Timeout,
+            "Firecracker state request timed out",
+        ),
         Err(error) => health_observation(
             started,
             HealthProbeOutcome::Unavailable,
@@ -3008,7 +3038,7 @@ async fn apply_and_reconcile_composed_health_result(
     state: &Arc<Mutex<HashMap<String, SandboxHealth>>>,
     db: &crate::db::SharedConnection,
     snapshot_scheduler: &SnapshotScheduler,
-    auto_lifecycle: &AutoLifecycleCoordinator,
+    write_gate: &NodeWriteGate,
     lifecycle_epochs: &HealthLifecycleEpochs,
     result: Option<CompletedHealthProbe>,
 ) -> Option<diagnostics::HealthTransition> {
@@ -3034,7 +3064,7 @@ async fn apply_and_reconcile_composed_health_result(
         reconcile_pause_failed_quarantine(
             db,
             snapshot_scheduler,
-            auto_lifecycle,
+            write_gate,
             lifecycle_epochs,
             &sandbox_id,
             lifecycle_epoch,
@@ -3042,6 +3072,28 @@ async fn apply_and_reconcile_composed_health_result(
         .await;
     }
     accepted.and_then(|accepted| accepted.transition)
+}
+
+/// Tracks consecutive Firecracker state timeouts and pushes the sandbox's
+/// next probe out while they continue.
+fn record_firecracker_probe_outcome(
+    health: &mut SandboxHealth,
+    sandbox_id: &str,
+    outcome: HealthProbeOutcome,
+) {
+    if outcome != HealthProbeOutcome::Timeout {
+        health.firecracker_timeout_streak = 0;
+        return;
+    }
+    health.firecracker_timeout_streak = health.firecracker_timeout_streak.saturating_add(1);
+    if health.firecracker_timeout_streak >= HEALTH_PROBE_TIMEOUT_BACKOFF_STREAK {
+        let backoff = timeout_backoff_probe_delay(sandbox_id, health.health_probe_sequence);
+        health.next_health_probe_at = health.next_health_probe_at.max(Instant::now() + backoff);
+    }
+}
+
+fn timeout_backoff_probe_delay(sandbox_id: &str, sequence: u64) -> Duration {
+    HEALTH_PROBE_TIMEOUT_BACKOFF_EXTRA + next_health_probe_delay(sandbox_id, sequence)
 }
 
 /// Apply a completed probe unless it is from an older lifecycle epoch or its
@@ -3084,6 +3136,9 @@ async fn apply_composed_health_result(
             ));
         }
         let outcome = observation.outcome;
+        if component == HealthComponent::Firecracker {
+            record_firecracker_probe_outcome(health, &sandbox_id, outcome);
+        }
         crate::metrics::sandbox::worker::sandbox_health_probe(
             component.as_metric(),
             outcome.as_metric(),
@@ -3156,14 +3211,15 @@ async fn apply_composed_health_result(
 async fn reconcile_pause_failed_quarantine(
     db: &crate::db::SharedConnection,
     snapshot_scheduler: &SnapshotScheduler,
-    auto_lifecycle: &AutoLifecycleCoordinator,
+    write_gate: &NodeWriteGate,
     lifecycle_epochs: &HealthLifecycleEpochs,
     sandbox_id: &SandboxId,
     lifecycle_epoch: u64,
 ) {
     let sandbox_id_string = sandbox_id.to_string();
-    let artifact_lock = auto_lifecycle.artifact_lock(&sandbox_id_string);
-    let _artifact_guard = artifact_lock.lock().await;
+    let _artifact_guard = write_gate
+        .lock(&sandbox_id_string, DrainCompatible::WatchdogRecovery)
+        .await;
     let target = {
         let map = lifecycle_epochs.state.lock().await;
         let Some(health) = map.get(&sandbox_id_string) else {

@@ -14,7 +14,6 @@
 pub use pplx_space_node_api_client::proto;
 pub use pplx_space_rpc_auth as auth;
 
-mod api_key_store;
 pub mod metrics;
 pub mod node_info;
 pub use node_info::ClusterNodeInfoService;
@@ -35,7 +34,6 @@ pub use run::{
     DEFAULT_LISTEN_ADDR, InternalApiRunConfig, NodeIdError, RunInternalApiError, SERVICE_NAME,
 };
 
-use pplx_space_sql_locator::sql;
 use std::net::IpAddr;
 use std::str::FromStr;
 
@@ -43,13 +41,12 @@ use pplx_space_net_common::{
     NetworkPolicyV1,
     proto::{NetworkPolicySource, NetworkPolicyV1 as NetworkPolicyProto},
 };
+use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_snapshot_store as snapshot_store;
-use sqlx::FromRow;
-use sqlx::types::Json;
 use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 
-use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_accounts::NodeId;
 use pplx_space_artifact_model::{ExactStorageUri, SnapshotArtifact as SnapshotArtifactFile};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_content_digest::Digest;
@@ -58,8 +55,10 @@ use pplx_space_events::{
 };
 use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_node_model::{NodeRole as SpaceNodeRole, SubstrateKind};
-use pplx_space_rpc_contracts::node_drain_signals::EVACUATION_RESTORE_READY_CHANNEL;
+use pplx_space_node_registration_store::direct::registry as direct_registry;
+use pplx_space_node_registration_store::lookup as node_lookup;
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
+use pplx_space_sandbox_store::snapshot_capture_fields::{self, SnapshotSandboxRow};
 use pplx_space_snapshot_model::{
     ArtifactKind, ArtifactOrigin, BackupAttemptId, LocalArtifactId, SnapshotContentHash,
     SnapshotId, SnapshotKind, SnapshotName, SnapshotState,
@@ -130,49 +129,39 @@ struct BackupAttemptFinalization<'a> {
     suspend_uncommitted: bool,
 }
 
-/// The `snapshots` row [`ClusterApiService::finalize_backup_attempt`] flips,
-/// exactly as that statement's `RETURNING` produces it.
-#[derive(Debug, FromRow)]
-struct FinalizedSnapshotRow {
-    sandbox_id: SandboxId,
-    source_node_id: Option<NodeId>,
-    local_artifact_id: Option<LocalArtifactId>,
-    artifact_kind: Option<String>,
-}
-
-impl FinalizedSnapshotRow {
-    /// The pending-backup queue identity this finalize is entitled to delete,
-    /// if the row carries a complete one.
-    ///
-    /// `source_node_id` is NULL on rows that predate node attribution and
-    /// `local_artifact_id` on rollout-skew rows with no artifact identity; a
-    /// row missing either cannot name a queue row, since every mirrored row
-    /// carries both, so `None` costs nothing the census set-replace does not
-    /// heal.
-    ///
-    /// The `artifact_kind` arm is unreachable rather than lenient:
-    /// `snapshots_artifact_identity_check` makes the column non-NULL whenever
-    /// `local_artifact_id` is, and its own `CHECK` admits only `disk` and
-    /// `full`. It is written as a fallible parse anyway because the type
-    /// system cannot see either constraint.
-    fn artifact(&self) -> Option<node_local_backup_pending::FinalizedArtifact> {
-        Some(node_local_backup_pending::FinalizedArtifact {
-            source_node_id: self.source_node_id?,
-            sandbox_id: self.sandbox_id,
-            artifact_id: self.local_artifact_id?,
-            artifact_kind: ArtifactKind::from_str(self.artifact_kind.as_deref()?).ok()?,
-        })
-    }
+/// The pending-backup queue identity a finalize is entitled to delete, if the
+/// row [`ClusterApiService::finalize_backup_attempt`] flipped carries a
+/// complete one.
+///
+/// `source_node_id` is NULL on rows that predate node attribution and
+/// `local_artifact_id` on rollout-skew rows with no artifact identity; a row
+/// missing either cannot name a queue row, since every mirrored row carries
+/// both, so `None` costs nothing the census set-replace does not heal.
+///
+/// The `artifact_kind` arm is unreachable rather than lenient:
+/// `snapshots_artifact_identity_check` makes the column non-NULL whenever
+/// `local_artifact_id` is, and its own `CHECK` admits only `disk` and `full`.
+/// It is written as a fallible parse anyway because the type system cannot
+/// see either constraint.
+fn finalized_artifact(
+    row: &snapshot_store::upload::FinalizedAttempt,
+) -> Option<node_local_backup_pending::FinalizedArtifact> {
+    Some(node_local_backup_pending::FinalizedArtifact {
+        source_node_id: row.source_node_id?,
+        sandbox_id: row.sandbox_id,
+        artifact_id: row.local_artifact_id?,
+        artifact_kind: ArtifactKind::from_str(row.artifact_kind.as_deref()?).ok()?,
+    })
 }
 
 #[path = "published_state.rs"]
 mod published_state;
-/// Re-exported so Space's Datadog DBM query tests (private to Space) can drive the publish path.
+/// Re-exported so integration tests, this crate's and pplx-space-api's, can drive the publish path.
 pub use published_state::{publish_sandbox_states, publish_sandbox_states_with_retirement};
 mod sandbox_quarantine_store;
 use published_state::{
-    capture_host_cpu, project_ready_suspend_snapshot, prune_absent_node_templates,
-    publish_template_states, snapshot_execution_metadata,
+    capture_host_cpu, project_ready_suspend_snapshot, publish_template_states,
+    snapshot_execution_metadata,
 };
 
 const SUPPORTED_TEMPLATE_RUNTIMES: &[RuntimeKind] = &[RuntimeKind::Firecracker];
@@ -232,10 +221,15 @@ fn scheduling_status_label(status: i32) -> &'static str {
     }
 }
 
+/// The `node_status_snapshots.node_ctl` document. A field a publication
+/// leaves out is written as `null`, so a publication from a node that no
+/// longer reports one clears it. `reads_twin_metadata` is read by
+/// `pplx_space_node_status_store::reads_twin_metadata`.
 fn node_ctl_status_json(status: NodeCtlStatus) -> serde_json::Value {
     serde_json::json!({
         "reachable": status.reachable,
         "error": status.error,
+        "reads_twin_metadata": status.reads_twin_metadata,
         "reconciliations": status
             .reconciliations
             .into_iter()
@@ -304,18 +298,18 @@ pub struct ClusterApiService {
     ingress_activation: Option<std::sync::Arc<dyn ingress_activation::IngressActivation>>,
     reserved_template_names: template_publication::ReservedTemplateNames,
     trusted_template_storage: trusted_storage::TrustedTemplateStorageBuckets,
-    pool: sqlx::PgPool,
+    db: Db,
     /// Pool for the best-effort template-visibility lookup, kept separate from
-    /// `pool` so that lookup can never starve release resolution.
+    /// `db` so that lookup can never starve release resolution.
     ///
     /// The release queries never read `templates`, so DDL on that table cannot
     /// block them directly — but the visibility lookup does read it, and a
     /// blocked statement holds its connection until the role's
-    /// `statement_timeout`. Sharing `pool` would therefore let an
+    /// `statement_timeout`. Sharing `db` would therefore let an
     /// `ALTER TABLE templates` drain it and fail the *release* query on acquire,
     /// which is exactly the "never take down release resolution" property the
     /// lookup is designed around. A small dedicated pool bounds the damage to
-    /// the lookup itself: its acquires fail and `pool` is untouched. Note the
+    /// the lookup itself: its acquires fail and `db` is untouched. Note the
     /// second half is *not* "and it degrades to `Unspecified`" — that was true
     /// before the cache. An acquire failure carries no `DatabaseError`, so it
     /// takes the serve-stale arm, and with a warm entry the request is answered
@@ -323,17 +317,17 @@ pub struct ClusterApiService {
     /// visible as `template.visibility_lookup.cache{outcome:served_stale}`;
     /// degradation only begins once the cache can no longer cover.
     ///
-    /// Defaults to a clone of `pool`; the service binary replaces it via
+    /// Defaults to a clone of `db`; the service binary replaces it via
     /// [`ClusterApiService::with_visibility_pool`]. Tests share one pool because
     /// the isolation is a pool-configuration property, not request logic.
-    visibility_pool: sqlx::PgPool,
+    visibility_db: Db,
     /// Pool for the best-effort runtime environment catalog read behind
     /// `GetNodeRuntimeDesiredState`'s provisioning recipe, sidelined for the
-    /// same reason as `visibility_pool`: a blocked catalog read pins only its
+    /// same reason as `visibility_db`: a blocked catalog read pins only its
     /// own connections, never the general pool the policy and auth reads use.
-    /// Defaults to a clone of `pool`; the service binary replaces it via
+    /// Defaults to a clone of `db`; the service binary replaces it via
     /// [`ClusterApiService::with_runtime_catalog_pool`].
-    runtime_catalog_pool: sqlx::PgPool,
+    runtime_catalog_db: Db,
     visibility_observations: std::sync::Arc<visibility_observations::Observations>,
     template_releases_store: template_releases_store::TemplateReleasesStore,
     route_ed25519_authority:
@@ -341,7 +335,7 @@ pub struct ClusterApiService {
     ecw_credential_keyring: std::sync::Arc<pplx_space_ecw_credential::EcwCredentialKeyring>,
     /// Last-known `templates.visibility` per template, so one database problem
     /// cannot suppress visibility-gated prefetch warming fleet-wide. Sits in
-    /// front of `visibility_pool`, which is the complementary half: the pool
+    /// front of `visibility_db`, which is the complementary half: the pool
     /// keeps this lookup from harming release resolution, the cache keeps a
     /// failed lookup from harming the lookup's consumers. Per-service rather
     /// than a `static` so each instance — and each test fixture — owns its own.
@@ -358,9 +352,11 @@ pub struct ClusterApiService {
     /// its execution as `replaced`. Off unless `from_env_with_security_state`
     /// reads it on, for the same reason.
     abandoned_restore_retirement: pplx_space_sandbox_model::AbandonedRestoreRetirement,
+    /// Which workers `FetchFirewallRules` serves: none outside tests.
+    firewall_enrollment: firewall_rules::Enrollment,
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 struct NodeRow {
     id: String,
     name: Option<String>,
@@ -376,11 +372,23 @@ struct NodeRow {
     metadata_json: String,
 }
 
-#[derive(Debug, Clone, FromRow)]
-struct OriginNodeRow {
-    id: NodeId,
-    address: Option<String>,
-    role: String,
+impl From<direct_registry::ListedNodeRow> for NodeRow {
+    fn from(row: direct_registry::ListedNodeRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            address: row.address,
+            node_api_endpoint: row.node_api_endpoint,
+            role: row.role,
+            managed_by: row.managed_by,
+            state: row.state,
+            last_heartbeat: row.last_heartbeat,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            deleted_at: row.deleted_at,
+            metadata_json: row.metadata_json,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -391,60 +399,48 @@ struct OriginNode {
     role: SpaceNodeRole,
 }
 
-/// Capture-time fields the `snapshots` row inherits from the source sandbox.
-#[derive(FromRow)]
-struct SnapshotSandboxRow {
-    org_id: OrgId,
-    active_node_id: Option<NodeId>,
-    target_node_id: Option<NodeId>,
-    vcpu: Option<i32>,
-    memory_mib: Option<i32>,
-    template_id: Option<String>,
-    content_hash: Option<String>,
+/// The node the snapshot is physically uploading **from**, recorded as
+/// `snapshots.source_node_id`. For a fresh suspend the VM is still placed,
+/// so `active_node_id` is the source. For a **reupload** of an
+/// already-suspended sandbox, `active_node_id` is NULL (cleared at
+/// suspend), but the on-disk artifacts and the reupload worker live on
+/// `target_node_id` (preserved across suspend) — so fall back to it.
+/// Without this, reupload snapshots get a NULL `source_node_id` and the
+/// node-scoped in-flight-upload drain guard can't attribute them to the
+/// node actually running the upload, letting that node be terminated
+/// mid-reupload.
+fn snapshot_source_node_id(sandbox: &SnapshotSandboxRow) -> Option<NodeId> {
+    sandbox.active_node_id.or(sandbox.target_node_id)
 }
 
-impl SnapshotSandboxRow {
-    /// The node the snapshot is physically uploading **from**, recorded as
-    /// `snapshots.source_node_id`. For a fresh suspend the VM is still placed,
-    /// so `active_node_id` is the source. For a **reupload** of an
-    /// already-suspended sandbox, `active_node_id` is NULL (cleared at
-    /// suspend), but the on-disk artifacts and the reupload worker live on
-    /// `target_node_id` (preserved across suspend) — so fall back to it.
-    /// Without this, reupload snapshots get a NULL `source_node_id` and the
-    /// node-scoped in-flight-upload drain guard can't attribute them to the
-    /// node actually running the upload, letting that node be terminated
-    /// mid-reupload.
-    fn source_node_id(&self) -> Option<NodeId> {
-        self.active_node_id.or(self.target_node_id)
-    }
-
-    fn new_snapshot(
-        &self,
-        id: SnapshotId,
-        sandbox_id: SandboxId,
-        kind: SnapshotKind,
-        state: SnapshotState,
-        storage_uri: ExactStorageUri,
-    ) -> Result<snapshot_store::NewSnapshot, Status> {
-        let template_id = self
-            .template_id
-            .as_deref()
-            .map(TemplateName::parse)
-            .transpose()
-            .map_err(|error| {
-                Status::failed_precondition(format!("sandbox has invalid template_id: {error}"))
-            })?;
-        let content_hash = self
-            .content_hash
-            .clone()
-            .map(SnapshotContentHash::from_stored);
-        Ok(
-            snapshot_store::NewSnapshot::new(id, sandbox_id, kind, state, self.org_id, storage_uri)
-                .with_source_node_id(self.source_node_id())
-                .with_resources(self.vcpu, self.memory_mib)
-                .with_template(template_id, content_hash),
-        )
-    }
+/// The `snapshots` row a backup of `sandbox` registers, carrying the
+/// capture-time fields it inherits.
+fn new_snapshot_from_sandbox(
+    sandbox: &SnapshotSandboxRow,
+    id: SnapshotId,
+    sandbox_id: SandboxId,
+    kind: SnapshotKind,
+    state: SnapshotState,
+    storage_uri: ExactStorageUri,
+) -> Result<snapshot_store::NewSnapshot, Status> {
+    let template_id = sandbox
+        .template_id
+        .as_deref()
+        .map(TemplateName::parse)
+        .transpose()
+        .map_err(|error| {
+            Status::failed_precondition(format!("sandbox has invalid template_id: {error}"))
+        })?;
+    let content_hash = sandbox
+        .content_hash
+        .clone()
+        .map(SnapshotContentHash::from_stored);
+    Ok(
+        snapshot_store::NewSnapshot::new(id, sandbox_id, kind, state, sandbox.org_id, storage_uri)
+            .with_source_node_id(snapshot_source_node_id(sandbox))
+            .with_resources(sandbox.vcpu, sandbox.memory_mib)
+            .with_template(template_id, content_hash),
+    )
 }
 
 /// What a `GetArtifactBackupLocation` request asks. The two wire shapes are
@@ -596,7 +592,7 @@ fn storage_uri_names_backup_attempt(
 }
 
 impl ClusterApiService {
-    pub fn new(pool: sqlx::PgPool) -> Self {
+    pub fn new(db: impl Into<Db>) -> Self {
         let route_ed25519_authority =
             pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority::load_from_env()
                 .ok()
@@ -606,35 +602,35 @@ impl ClusterApiService {
             pplx_space_ecw_credential::EcwCredentialKeyring::load_from_env()
                 .expect("ClusterApiService ECW credential configuration must be valid"),
         );
-        let trusted_template_storage = trusted_storage::TrustedTemplateStorageBuckets::from_env()
+        let trusted_template_storage = trusted_storage::from_env()
             .expect("ClusterApiService template storage configuration must be valid");
         Self {
             trusted_template_storage,
-            ..Self::with_security_state(pool, route_ed25519_authority, ecw_credential_keyring)
+            ..Self::with_security_state(db.into(), route_ed25519_authority, ecw_credential_keyring)
         }
     }
 
     fn with_security_state(
-        pool: sqlx::PgPool,
+        db: Db,
         route_ed25519_authority: Option<
             std::sync::Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>,
         >,
         ecw_credential_keyring: std::sync::Arc<pplx_space_ecw_credential::EcwCredentialKeyring>,
     ) -> Self {
         let template_releases_store =
-            template_releases_store::TemplateReleasesStore::new(pool.clone());
+            template_releases_store::TemplateReleasesStore::new(db.clone());
         Self {
             ingress_activation: None,
             reserved_template_names: template_publication::ReservedTemplateNames::default(),
             trusted_template_storage: trusted_storage::TrustedTemplateStorageBuckets::default(),
-            visibility_pool: pool.clone(),
-            runtime_catalog_pool: pool.clone(),
+            visibility_db: db.clone(),
+            runtime_catalog_db: db.clone(),
             visibility_observations: std::sync::Arc::new(
                 visibility_observations::Observations::new(),
             ),
             template_visibility_cache: template_visibility_cache::TemplateVisibilityCache::from_env(
             ),
-            pool,
+            db,
             template_releases_store,
             route_ed25519_authority,
             ecw_credential_keyring,
@@ -643,18 +639,19 @@ impl ClusterApiService {
                 runtime_provisioning_cohort::RuntimeProvisioningCohort::Disabled,
             abandoned_restore_retirement:
                 pplx_space_sandbox_model::AbandonedRestoreRetirement::Disabled,
+            firewall_enrollment: firewall_rules::Enrollment::Unapproved,
         }
     }
 
     /// Point the template-visibility lookup at its own pool.
     ///
-    /// See [`ClusterApiService::visibility_pool`]. Call this with a small
+    /// See `ClusterApiService::visibility_db`. Call this with a small
     /// dedicated pool in any deployment that serves sandbox-create pulls;
     /// without it the lookup shares the load-bearing pool and an
     /// `ALTER TABLE templates` can starve release resolution.
     #[must_use]
-    pub fn with_visibility_pool(mut self, visibility_pool: sqlx::PgPool) -> Self {
-        self.visibility_pool = visibility_pool;
+    pub fn with_visibility_pool(mut self, visibility_db: impl Into<Db>) -> Self {
+        self.visibility_db = visibility_db.into();
         self
     }
 
@@ -667,13 +664,13 @@ impl ClusterApiService {
 
     /// Point the runtime environment catalog read at its own pool.
     ///
-    /// See [`ClusterApiService::runtime_catalog_pool`]. Call this with a small
+    /// See `ClusterApiService::runtime_catalog_db`. Call this with a small
     /// dedicated pool in any deployment that admits nodes to the provisioning
     /// recipe; without it a blocked `runtime_environments` read shares the
     /// load-bearing pool.
     #[must_use]
-    pub fn with_runtime_catalog_pool(mut self, runtime_catalog_pool: sqlx::PgPool) -> Self {
-        self.runtime_catalog_pool = runtime_catalog_pool;
+    pub fn with_runtime_catalog_pool(mut self, runtime_catalog_db: impl Into<Db>) -> Self {
+        self.runtime_catalog_db = runtime_catalog_db.into();
         self
     }
 
@@ -696,18 +693,17 @@ impl ClusterApiService {
     }
 
     pub async fn from_env_with_security_state(
-        pool: sqlx::PgPool,
+        db: impl Into<Db>,
         route_ed25519_authority: Option<
             std::sync::Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>,
         >,
         ecw_credential_keyring: std::sync::Arc<pplx_space_ecw_credential::EcwCredentialKeyring>,
     ) -> Result<Self, Status> {
         let mut service =
-            Self::with_security_state(pool, route_ed25519_authority, ecw_credential_keyring);
+            Self::with_security_state(db.into(), route_ed25519_authority, ecw_credential_keyring);
         service.reserved_template_names = template_publication::ReservedTemplateNames::from_env()?;
-        service.trusted_template_storage =
-            trusted_storage::TrustedTemplateStorageBuckets::from_env()
-                .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        service.trusted_template_storage = trusted_storage::from_env()
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
         service.runtime_desired_state = runtime_desired_state::RuntimeDesiredState::from_env();
         service.runtime_provisioning_cohort =
             runtime_provisioning_cohort::RuntimeProvisioningCohort::from_env()
@@ -757,7 +753,7 @@ impl ClusterApiService {
             .ok_or_else(|| Status::not_found(format!("snapshot {snapshot_id} not found")))?;
         let source_node = self
             .authorize_backup_source_node(
-                &self.pool,
+                &self.db,
                 attempt.source_node_id(),
                 remote_addr,
                 "backup attempt",
@@ -776,7 +772,7 @@ impl ClusterApiService {
         };
 
         let mut tx = self
-            .pool
+            .db
             .begin()
             .await
             .map_err(|e| Status::internal(format!("begin finalize snapshot tx: {e}")))?;
@@ -787,23 +783,13 @@ impl ClusterApiService {
         // the node's pending-backup mirror. Taking all four from the row this
         // statement just flipped is what makes that delete safe: nothing else
         // here knows which artifact the caller finalized.
-        let finalized_snapshot: Option<FinalizedSnapshotRow> = sqlx::query_as(sql!(
-            "UPDATE snapshots
-                SET state = $2,
-                    size_bytes = COALESCE($3, size_bytes),
-                    failure_reason = CASE
-                        WHEN $2 = 'failed' THEN COALESCE($4, failure_reason)
-                        ELSE NULL
-                    END
-              WHERE id = $1
-                AND state IN ('creating', $2)
-            RETURNING sandbox_id, source_node_id, local_artifact_id, artifact_kind"
-        ))
-        .bind(snapshot_id)
-        .bind(target_state.as_str())
-        .bind(size_bytes)
-        .bind(failure_reason)
-        .fetch_optional(&mut *tx)
+        let finalized_snapshot = snapshot_store::upload::finalize_attempt(
+            &mut tx,
+            snapshot_id,
+            target_state,
+            size_bytes,
+            failure_reason,
+        )
         .await
         .map_err(|e| Status::internal(format!("finalize snapshot: {e}")))?;
 
@@ -812,12 +798,9 @@ impl ClusterApiService {
             // terminal state. Disambiguate so the caller gets the right
             // gRPC code: NOT_FOUND for missing, FAILED_PRECONDITION for
             // crossed terminal states.
-            let current_state: Option<String> =
-                sqlx::query_scalar(sql!("SELECT state FROM snapshots WHERE id = $1"))
-                    .bind(snapshot_id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| Status::internal(format!("snapshot state lookup: {e}")))?;
+            let current_state = snapshot_store::attempt::state(&mut tx, snapshot_id)
+                .await
+                .map_err(|e| Status::internal(format!("snapshot state lookup: {e}")))?;
             return match current_state {
                 None => Err(Status::not_found(format!(
                     "snapshot {snapshot_id} not found"
@@ -872,8 +855,10 @@ impl ClusterApiService {
         // every mirrored row carries a non-null node and artifact — so the
         // fast path skips it and the census set-replace stays the backstop for
         // every row this path does not reach.
-        let cleared_pending_backup = match (target_state.is_ready(), finalized_snapshot.artifact())
-        {
+        let cleared_pending_backup = match (
+            target_state.is_ready(),
+            finalized_artifact(&finalized_snapshot),
+        ) {
             (true, Some(artifact)) => {
                 node_local_backup_pending::clear_finalized(&mut tx, artifact).await?
             }
@@ -923,16 +908,9 @@ impl ClusterApiService {
     /// no value in distinguishing "missing" from "already terminal" with an
     /// error the caller would only swallow.
     async fn touch_backup_attempt(&self, snapshot_id: SnapshotId) -> Result<(), Status> {
-        sqlx::query(sql!(
-            "UPDATE snapshots
-                SET last_attempt_at = NOW()
-              WHERE id = $1
-                AND state = 'creating'"
-        ))
-        .bind(snapshot_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| Status::internal(format!("touch snapshot: {e}")))?;
+        snapshot_store::upload::touch_attempt(&self.db, snapshot_id)
+            .await
+            .map_err(|e| Status::internal(format!("touch snapshot: {e}")))?;
 
         Ok(())
     }
@@ -1014,23 +992,21 @@ impl ClusterApiService {
             .transpose()
             .map_err(|e| Status::invalid_argument(format!("invalid execution_generation: {e}")))?;
         let sandbox = self.lookup_snapshot_sandbox(sandbox_id).await?;
-        let snapshot = sandbox
-            .new_snapshot(
-                snapshot_id,
-                sandbox_id,
-                snapshot_kind,
-                SnapshotState::Creating,
-                storage_uri,
-            )?
-            .with_artifact(artifact)
-            .with_execution_metadata(execution_metadata)
-            // Orders captures only when the node vouches that the generation
-            // is the capturing execution's; it fences either way.
-            .with_generation(
-                execution_generation.filter(|_| req.execution_generation_names_capture),
-            );
+        let snapshot = new_snapshot_from_sandbox(
+            &sandbox,
+            snapshot_id,
+            sandbox_id,
+            snapshot_kind,
+            SnapshotState::Creating,
+            storage_uri,
+        )?
+        .with_artifact(artifact)
+        .with_execution_metadata(execution_metadata)
+        // Orders captures only when the node vouches that the generation
+        // is the capturing execution's; it fences either way.
+        .with_generation(execution_generation.filter(|_| req.execution_generation_names_capture));
         let mut tx = self
-            .pool
+            .db
             .begin()
             .await
             .map_err(|e| Status::internal(format!("begin tx: {e}")))?;
@@ -1053,7 +1029,7 @@ impl ClusterApiService {
         if outcome == snapshot_store::InsertOutcome::Created
             && let Some(execution_generation) = execution_generation
             && !snapshot_store::artifact_registered_by_another_attempt(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 local_artifact_id,
                 persisted.id(),
@@ -1074,7 +1050,7 @@ impl ClusterApiService {
         // and a read before the transaction could see a row retention
         // deletes before the insert. A refusal rolls the insert back.
         self.authorize_backup_source_node(
-            &mut *tx,
+            &mut tx,
             persisted.source_node_id(),
             remote_addr,
             "backup attempt",
@@ -1165,7 +1141,7 @@ impl ClusterApiService {
         let mut tx = self.begin_restore_lookup().await?;
 
         let row = snapshot_store::ready_backup_location_placed_on(
-            &mut *tx,
+            &mut tx,
             sandbox_id,
             local_artifact_id,
             artifact_kind,
@@ -1213,7 +1189,7 @@ impl ClusterApiService {
         let ready = match readiness {
             BackupReadiness::Artifact(local_artifact_id, artifact_kind) => {
                 snapshot_store::artifact_backup_ready(
-                    &self.pool,
+                    &self.db,
                     sandbox_id,
                     local_artifact_id,
                     artifact_kind,
@@ -1222,17 +1198,17 @@ impl ClusterApiService {
                 .map_err(|e| readiness_error(&e))?
             }
             BackupReadiness::LatestReadySuspend(snapshot_id) => {
-                snapshot_store::is_latest_ready_suspend(&self.pool, sandbox_id, snapshot_id)
+                snapshot_store::is_latest_ready_suspend(&self.db, sandbox_id, snapshot_id)
                     .await
                     .map_err(|e| readiness_error(&e))?
             }
             BackupReadiness::DurablyRestorable => {
-                pplx_space_sandbox_store::durably_restorable(&self.pool, sandbox_id)
+                pplx_space_sandbox_store::durably_restorable(&self.db, sandbox_id)
                     .await
                     .map_err(|e| readiness_error(&e))?
             }
             BackupReadiness::CapturedAfter { later, earlier } => {
-                snapshot_store::artifact_captured_after(&self.pool, sandbox_id, later, earlier)
+                snapshot_store::artifact_captured_after(&self.db, sandbox_id, later, earlier)
                     .await
                     .map_err(|e| readiness_error(&e))?
             }
@@ -1254,10 +1230,9 @@ impl ClusterApiService {
             .await?;
         let sandbox_id = SandboxId::from_str(request.get_ref().sandbox_id.trim())
             .map_err(|error| Status::invalid_argument(format!("invalid sandbox_id: {error}")))?;
-        let plan = sandbox_quarantine_store::get_quarantine_recovery_plan(
-            &self.pool, sandbox_id, origin.id,
-        )
-        .await?;
+        let plan =
+            sandbox_quarantine_store::get_quarantine_recovery_plan(&self.db, sandbox_id, origin.id)
+                .await?;
 
         Ok(Response::new(GetQuarantineRecoveryPlanResponse {
             recovery_id: plan.recovery_id.to_string(),
@@ -1284,11 +1259,10 @@ impl ClusterApiService {
     /// restored), and the periodic sweep is the correctness fallback, so a
     /// failed or spurious NOTIFY only affects latency.
     async fn notify_evacuation_restore_ready(&self, sandbox_id: SandboxId) {
-        if let Err(err) = sqlx::query(sql!("SELECT pg_notify($1, $2)"))
-            .bind(EVACUATION_RESTORE_READY_CHANNEL)
-            .bind(sandbox_id.to_string())
-            .execute(&self.pool)
-            .await
+        if let Err(err) = pplx_space_cluster_trigger_queue::signal::notify_evacuation_restore_ready(
+            &self.db, sandbox_id,
+        )
+        .await
         {
             tracing::warn!(
                 error = %err,
@@ -1307,20 +1281,10 @@ impl ClusterApiService {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<SnapshotSandboxRow, Status> {
-        sqlx::query_as::<_, SnapshotSandboxRow>(sql!(
-            // A primary-key fetch is sufficient: `snapshot_execution_metadata`
-            // requires caller-supplied execution metadata, so no template or
-            // runtime-guest lookup is needed here.
-            "SELECT org_id, active_node_id, target_node_id, vcpu, memory_mib,
-                    template_id, content_hash
-             FROM sandboxes
-             WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| Status::internal(format!("sandbox lookup: {e}")))?
-        .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))
+        snapshot_capture_fields::get(&self.db, sandbox_id)
+            .await
+            .map_err(|e| Status::internal(format!("sandbox lookup: {e}")))?
+            .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))
     }
 
     pub(crate) async fn get_sandbox_snapshot_storage_uri(
@@ -1337,7 +1301,7 @@ impl ClusterApiService {
         // (`Some` with an empty URI), so callers can tell "wrong id" from
         // "no override; use env default".
         let storage =
-            pplx_space_sandbox_store::snapshot_storage_placed_on(&self.pool, sandbox_id, &node_ids)
+            pplx_space_sandbox_store::snapshot_storage_placed_on(&self.db, sandbox_id, &node_ids)
                 .await
                 .map_err(|e| Status::internal(format!("org snapshot uri lookup: {e}")))?
                 .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))?;
@@ -1360,16 +1324,15 @@ impl ClusterApiService {
 
         // TODO: [legacy] Remove once all restore callers look up exact artifact
         // backups with `GetArtifactBackupLocation`.
-        let row = snapshot_store::latest_ready_suspend_location_placed_on(
-            &mut *tx, sandbox_id, &node_ids,
-        )
-        .await
-        .map_err(|e| Status::internal(format!("snapshot lookup: {e}")))?
-        .ok_or_else(|| {
-            Status::not_found(format!(
-                "no suspend snapshot registered for sandbox {sandbox_id}"
-            ))
-        })?;
+        let row =
+            snapshot_store::latest_ready_suspend_location_placed_on(&mut tx, sandbox_id, &node_ids)
+                .await
+                .map_err(|e| Status::internal(format!("snapshot lookup: {e}")))?
+                .ok_or_else(|| {
+                    Status::not_found(format!(
+                        "no suspend snapshot registered for sandbox {sandbox_id}"
+                    ))
+                })?;
 
         let artifact_digests = Self::artifact_digests_for_restore(&mut tx, row.snapshot_id).await?;
         tx.commit()
@@ -1412,20 +1375,18 @@ impl ClusterApiService {
     // Catalog deletion cascades to digests before object cleanup. Both reads
     // must see the same snapshot so deletion cannot look like a legacy backup
     // without digests; READ COMMITTED would take a fresh snapshot per query.
-    async fn begin_restore_lookup(
-        &self,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Status> {
-        self.pool
-            .begin_with(sql!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+    async fn begin_restore_lookup(&self) -> Result<Tx<'static>, Status> {
+        self.db
+            .begin_snapshot()
             .await
             .map_err(|e| Status::internal(format!("begin snapshot restore lookup: {e}")))
     }
 
     async fn artifact_digests_for_restore(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut Tx<'_>,
         snapshot_id: SnapshotId,
     ) -> Result<Vec<crate::proto::SnapshotArtifactDigest>, Status> {
-        let digests = snapshot_store::artifact_digests(&mut **tx, snapshot_id)
+        let digests = snapshot_store::artifact_digests(&mut *tx, snapshot_id)
             .await
             .map_err(|e| Status::internal(format!("artifact digest lookup: {e}")))?;
         Ok(digests
@@ -1443,32 +1404,10 @@ impl ClusterApiService {
         role: Option<SpaceNodeRole>,
         include_deleted: bool,
     ) -> Result<Vec<NodeRow>, Status> {
-        sqlx::query_as::<_, NodeRow>(sql!(
-            "SELECT n.id::TEXT AS id,
-                    nd.name,
-                    host(n.address) AS address,
-                    nd.node_api_endpoint,
-                    n.role,
-                    n.managed_by,
-                    n.state,
-                    n.last_heartbeat,
-                    n.created_at,
-                    nd.updated_at,
-                    nd.deleted_at,
-                    nd.metadata::TEXT AS metadata_json
-             FROM nodes n
-             JOIN node_direct nd ON nd.node_id = n.id
-             WHERE ($1::TEXT IS NULL OR n.role = $1)
-               AND ($2::BOOL OR nd.deleted_at IS NULL)
-               AND n.managed_by = $3
-             ORDER BY n.role ASC, nd.name ASC NULLS LAST, nd.node_api_endpoint ASC"
-        ))
-        .bind(role.map(SpaceNodeRole::as_str))
-        .bind(include_deleted)
-        .bind(SubstrateKind::Space)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| Status::internal(format!("query nodes: {err}")))
+        direct_registry::listed_nodes(&self.db, role, include_deleted, SubstrateKind::Space)
+            .await
+            .map(|rows| rows.into_iter().map(NodeRow::from).collect())
+            .map_err(|err| Status::internal(format!("query nodes: {err}")))
     }
 
     /// Resolve a caller-named node to its existing registration. Rows are
@@ -1482,7 +1421,7 @@ impl ClusterApiService {
     ) -> Result<OriginNode, Status> {
         let value = trimmed_required(value, "origin_node_id")?;
         if let Ok(node_id) = value.parse::<NodeId>() {
-            return registered_origin_node(&self.pool, &value, node_id, role_hint).await;
+            return registered_origin_node(&self.db, &value, node_id, role_hint).await;
         }
 
         let Some(role_hint) = role_hint else {
@@ -1490,26 +1429,9 @@ impl ClusterApiService {
                 "node role is required when origin_node_id is a Kubernetes node name",
             ));
         };
-        let role_hint_str = role_hint.as_str();
-        let row = sqlx::query_as::<_, OriginNodeRow>(sql!(
-            "SELECT n.id,
-                    host(n.address) AS address,
-                    n.role
-             FROM nodes n
-             JOIN node_k8s nk ON nk.node_id = n.id
-             WHERE nk.k8s_node_name = $1
-               AND n.managed_by = $3
-               AND n.role = $2
-               AND COALESCE(n.state, 'registered') != 'deleted'
-             ORDER BY nk.updated_at DESC, n.created_at DESC
-             LIMIT 1"
-        ))
-        .bind(&value)
-        .bind(role_hint_str)
-        .bind(SubstrateKind::Kubernetes)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|err| Status::internal(format!("resolve Kubernetes origin node: {err}")))?;
+        let row = node_lookup::live_k8s_node_by_name(&self.db, &value, role_hint)
+            .await
+            .map_err(|err| Status::internal(format!("resolve Kubernetes origin node: {err}")))?;
         let Some(row) = row else {
             return Err(Status::not_found(format!(
                 "origin_node_id {value} is not registered"
@@ -1544,7 +1466,7 @@ impl ClusterApiService {
         &self,
         snapshot_id: SnapshotId,
     ) -> Result<Option<snapshot_store::SnapshotRecord>, Status> {
-        snapshot_store::get(&self.pool, snapshot_id)
+        snapshot_store::get(&self.db, snapshot_id)
             .await
             .map_err(|e| Status::internal(format!("snapshot lookup: {e}")))
     }
@@ -1554,7 +1476,7 @@ impl ClusterApiService {
     /// name a node. No source node fails closed. Returns the admitted node.
     async fn authorize_backup_source_node(
         &self,
-        executor: impl sqlx::PgExecutor<'_>,
+        executor: impl pplx_space_postgres_pool::Executor<'_>,
         source_node_id: Option<NodeId>,
         remote_addr: Option<std::net::SocketAddr>,
         subject: &str,
@@ -1573,29 +1495,14 @@ impl ClusterApiService {
 /// Look up a registered node by ID on `executor`, so a caller holding a
 /// transaction does not need a second pooled connection.
 async fn registered_origin_node(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
     display_id: &str,
     node_id: NodeId,
     role_hint: Option<SpaceNodeRole>,
 ) -> Result<OriginNode, Status> {
-    let row = sqlx::query_as::<_, OriginNodeRow>(sql!(
-        "SELECT n.id,
-                host(n.address) AS address,
-                n.role
-         FROM nodes n
-         WHERE n.id = $1
-           AND ($2::TEXT IS NULL OR n.role = $2)
-           AND n.managed_by IN ($3, $4)
-           AND COALESCE(n.state, 'registered') != 'deleted'
-         LIMIT 1"
-    ))
-    .bind(node_id.as_uuid())
-    .bind(role_hint.map(SpaceNodeRole::as_str))
-    .bind(SubstrateKind::Space)
-    .bind(SubstrateKind::Kubernetes)
-    .fetch_optional(executor)
-    .await
-    .map_err(|err| Status::internal(format!("resolve origin node: {err}")))?;
+    let row = node_lookup::live_node(executor, node_id, role_hint)
+        .await
+        .map_err(|err| Status::internal(format!("resolve origin node: {err}")))?;
     let Some(row) = row else {
         return Err(Status::not_found(format!(
             "origin_node_id {display_id} is not registered"
@@ -1665,6 +1572,7 @@ mod backup_generation_fence;
 mod environment_observation;
 mod execution_currency;
 mod execution_observation;
+mod firewall_rules;
 mod metadata;
 mod node_local_backup_pending;
 mod publish;
@@ -1674,7 +1582,6 @@ mod template_publication;
 mod template_registration_store;
 mod template_releases_store;
 mod template_system_publication_grants;
-mod template_tenant_publication_grants;
 mod template_visibility_cache;
 #[cfg(test)]
 mod tests;

@@ -147,10 +147,14 @@ fn checkpoint_context(state: impl Into<SandboxStatus>) -> (CheckpointContext, St
         crate::db::fixture::params![sandbox_id, lifecycle, cleanup_state],
     )
     .unwrap();
+    let auto_lifecycle = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
     (
         CheckpointContext {
             db: crate::db::SharedConnection::new(conn),
-            auto_lifecycle: crate::auto_lifecycle::AutoLifecycleCoordinator::default(),
+            write_gate: crate::service::write_gate::NodeWriteGate::unsealed_for_test(
+                auto_lifecycle.clone(),
+            ),
+            auto_lifecycle,
             health_lifecycle: crate::watchdog::HealthLifecycleEpochs::default(),
             node_manager: crate::node_manager_transport::fake::unbound_in_absent_dir(),
         },
@@ -681,7 +685,7 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
         // Whether the sandbox's artifact lock was free while each staging
         // delete ran, and whether it was held while the capture ran.
         let lock_free_at_staging_delete = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let coordinator = ctx.auto_lifecycle.clone();
+        let gate = ctx.write_gate.clone();
         let deleted_by_name = Arc::new(std::sync::Mutex::new(Vec::new()));
         let deleted_by_path = Arc::new(std::sync::Mutex::new(Vec::new()));
         let listed = names.clone();
@@ -711,17 +715,18 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
             .unary("DeleteCacheArtifact", {
                 let (deleted_by_path, root) =
                     (Arc::clone(&deleted_by_path), root.path().to_owned());
-                let (lock_free, coordinator, sandbox_id) = (
+                let (lock_free, gate, sandbox_id) = (
                     Arc::clone(&lock_free_at_staging_delete),
-                    coordinator.clone(),
+                    gate.clone(),
                     sandbox_id.clone(),
                 );
                 move |request: DeleteCacheArtifactRequest| {
                     lock_free.lock().unwrap().push(
-                        coordinator
-                            .artifact_lock(&sandbox_id)
-                            .try_lock_owned()
-                            .is_ok(),
+                        gate.try_lock_for_read(
+                            &sandbox_id,
+                            crate::service::write_gate::Reader::Test,
+                        )
+                        .is_some(),
                     );
                     let path = Path::new(&request.local_path);
                     assert!(path.starts_with(&root));
@@ -755,18 +760,16 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
             1,
             &mut recorded,
             async |_| {
-                let free = coordinator
-                    .artifact_lock(&sandbox_id)
-                    .try_lock_owned()
-                    .is_ok();
+                let free = gate
+                    .try_lock_for_read(&sandbox_id, crate::service::write_gate::Reader::Test)
+                    .is_some();
                 *prepared.lock().unwrap() = Some((free, deleted_by_path.lock().unwrap().len()));
                 Ok(())
             },
             async |_, ()| {
-                let held = coordinator
-                    .artifact_lock(&sandbox_id)
-                    .try_lock_owned()
-                    .is_err();
+                let held = gate
+                    .try_lock_for_read(&sandbox_id, crate::service::write_gate::Reader::Test)
+                    .is_none();
                 *captured_under_lock.lock().unwrap() = Some(held);
                 Ok(())
             },
@@ -1654,3 +1657,85 @@ fn gc_staging_ids_are_canonical() {
 }
 
 mod incomplete_checkpoint;
+
+/// `ctx` with its own seal, read from its database, sealed when `sealed`.
+fn with_seal(mut ctx: CheckpointContext, sealed: bool) -> CheckpointContext {
+    let seal = Arc::new(crate::activation_seal::ActivationSeal::load(
+        &ctx.db.lock().unwrap(),
+    ));
+    if sealed {
+        seal.seal(&ctx.db, 3).unwrap();
+    }
+    ctx.write_gate = crate::service::write_gate::NodeWriteGate::new(
+        seal,
+        ctx.db.clone(),
+        ctx.auto_lifecycle.clone(),
+    );
+    ctx
+}
+
+/// On a sealed node, the scheduler's disk capture and its checkpoint of a
+/// sandbox that no longer has a VM are refused once they hold the artifact
+/// lock, before anything is captured or published. A started sandbox's
+/// capture runs, its producer in flight meanwhile.
+#[tokio::test]
+async fn a_sealed_node_refuses_the_scheduled_capture_of_a_sandbox_without_a_vm() {
+    use pplx_space_node_mgr_client::proto::{
+        ListBtrfsSnapshotsRequest, ListBtrfsSnapshotsResponse,
+    };
+
+    let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary("ListBtrfsSnapshots", |_: ListBtrfsSnapshotsRequest| {
+            Ok(ListBtrfsSnapshotsResponse::default())
+        })
+        .serve();
+    for state in [
+        SandboxState::Stopped,
+        SandboxState::Suspended,
+        SandboxState::Started,
+    ] {
+        let root = tempfile::TempDir::new().unwrap();
+        let (ctx, sandbox_id) = checkpoint_context(state);
+        let ctx = with_seal(ctx, true);
+        let before = crate::db::test_fixtures::database_rows(&ctx.db.lock().unwrap());
+        let mut in_flight = None;
+        let captured = super::retention::prune_and_capture(
+            &mut node_manager.connector().lazy(),
+            &ctx,
+            &sandbox_id,
+            root.path().to_str().unwrap(),
+            1,
+            &mut None,
+            async |_| Ok(()),
+            async |_, ()| {
+                in_flight = Some(ctx.write_gate.seal().status().producers_in_flight);
+                Ok(())
+            },
+        )
+        .await;
+        if state == SandboxState::Started {
+            captured.unwrap();
+            assert_eq!(in_flight, Some(vec![sandbox_id.clone()]));
+        } else {
+            let refused = captured.unwrap_err();
+            assert!(
+                refused.starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+                "{state}: {refused}"
+            );
+            assert_eq!(in_flight, None, "{state}");
+            let refused = do_scheduled_checkpoint(&ctx, &sandbox_id, "f-10m-20260916T120000Z")
+                .await
+                .unwrap_err();
+            assert!(
+                refused.starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+                "{state}: {refused}"
+            );
+            assert_eq!(
+                crate::db::test_fixtures::database_rows(&ctx.db.lock().unwrap()),
+                before,
+                "{state}"
+            );
+        }
+        ctx.write_gate.seal().assert_quiesced();
+    }
+}

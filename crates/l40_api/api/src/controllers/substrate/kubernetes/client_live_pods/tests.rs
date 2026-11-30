@@ -251,15 +251,20 @@ fn a_cold_or_failing_reflector_answers_unknown() {
         index.count(&alpha, &exclusions, false),
         LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheCold)
     );
+    assert_eq!(index.healthy_watch_generation(false), None);
     assert_eq!(
         index.count(&alpha, &exclusions, true),
         LiveSandboxCount::Known(1)
     );
+    let gen_seeded = index
+        .healthy_watch_generation(true)
+        .expect("seeded ready watch is healthy");
     index.mark_watch_error();
     assert_eq!(
         index.count(&alpha, &exclusions, true),
         LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheStale)
     );
+    assert_eq!(index.healthy_watch_generation(true), None);
     index.apply(&Event::Apply(pod(
         "b-1",
         SandboxId::new(),
@@ -272,8 +277,27 @@ fn a_cold_or_failing_reflector_answers_unknown() {
         LiveSandboxCount::Known(2),
         "an event after the error shows the watch is delivering again"
     );
+    let gen_recovered = index
+        .healthy_watch_generation(true)
+        .expect("live Apply clears watch_failing with a bumped generation");
+    assert!(gen_recovered > gen_seeded);
+    // A live Delete after a watch fault also restores watch health with a new generation.
+    index.mark_watch_error();
+    assert_eq!(index.healthy_watch_generation(true), None);
+    index.apply(&Event::Delete(pod(
+        "b-1",
+        SandboxId::new(),
+        Some("alpha"),
+        "Pending",
+        false,
+    )));
+    let gen_after_delete = index
+        .healthy_watch_generation(true)
+        .expect("live Delete clears watch_failing with a bumped generation");
+    assert!(gen_after_delete > gen_recovered);
     // A re-list keeps the count untrusted until its rebuilt index is in.
     index.apply(&Event::Init);
+    assert_eq!(index.healthy_watch_generation(true), None);
     index.apply(&Event::InitApply(pod(
         "c-1",
         SandboxId::new(),
@@ -286,11 +310,16 @@ fn a_cold_or_failing_reflector_answers_unknown() {
         LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheStale),
         "the old index serves until the re-list completes"
     );
+    assert_eq!(index.healthy_watch_generation(true), None);
     index.apply(&Event::InitDone);
     assert_eq!(
         index.count(&alpha, &exclusions, true),
         LiveSandboxCount::Known(1)
     );
+    let gen_relisted = index
+        .healthy_watch_generation(true)
+        .expect("completed re-list restores healthy watch generation");
+    assert!(gen_relisted > gen_after_delete);
 }
 
 /// A drain's stopped re-placement pod runs no VM, so it never counts while

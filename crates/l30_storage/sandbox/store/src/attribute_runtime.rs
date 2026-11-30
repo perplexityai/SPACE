@@ -13,14 +13,18 @@
 //! is locked first either way.
 
 use pplx_space_accounts::ClientId;
-use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_sandbox_model::SandboxId;
+#[cfg(test)]
+use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_sql_locator::sql;
 
 /// Lifecycles in which no activation can be creating a runtime. The record
 /// isn't written in them, so a teardown, a stop or a suspend that observes a
 /// pod doesn't re-attribute the sandbox. The typed lifecycles here are exactly
-/// those [`attributes_runtime`] rejects; `deleted` and `cleanup_required` are
-/// stored states with no [`SandboxLifecycle`] variant.
+/// those `attributes_runtime` rejects; `deleted` and `cleanup_required` are
+/// stored states with no
+/// [`SandboxLifecycle`](pplx_space_sandbox_model::SandboxLifecycle) variant.
 pub const UNATTRIBUTED_LIFECYCLES: [&str; 7] = [
     "deleting",
     "deleted",
@@ -35,7 +39,8 @@ pub const UNATTRIBUTED_LIFECYCLES: [&str; 7] = [
 /// `lifecycle`, so pod tracking may write its record. Exhaustive, so a new
 /// lifecycle has to be classified here; a test keeps
 /// [`UNATTRIBUTED_LIFECYCLES`] in step with it.
-pub const fn attributes_runtime(lifecycle: SandboxLifecycle) -> bool {
+#[cfg(test)]
+pub(crate) const fn attributes_runtime(lifecycle: SandboxLifecycle) -> bool {
     match lifecycle {
         SandboxLifecycle::Created
         | SandboxLifecycle::Creating
@@ -59,12 +64,16 @@ pub const fn attributes_runtime(lifecycle: SandboxLifecycle) -> bool {
 /// Set the record to `client_id`, or to `NULL` for a runtime that carries no
 /// attribution. Returns whether the row changed: `false` when the record
 /// already holds that value, or the sandbox is in one of the
-/// [`UNATTRIBUTED_LIFECYCLES`] or gone.
-pub async fn set_activating_client(
-    executor: impl sqlx::PgExecutor<'_>,
+/// [`UNATTRIBUTED_LIFECYCLES`] or gone. The caller must pass its open
+/// transaction.
+pub async fn set_activating_client<C>(
+    tx: &mut C,
     sandbox_id: SandboxId,
     client_id: Option<&ClientId>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let changed = sqlx::query(sql!(
         "UPDATE sandboxes
             SET activating_client_id = $2
@@ -75,7 +84,7 @@ pub async fn set_activating_client(
     .bind(sandbox_id)
     .bind(client_id)
     .bind(&UNATTRIBUTED_LIFECYCLES[..])
-    .execute(executor)
+    .execute(tx.into_sqlx())
     .await?
     .rows_affected();
     Ok(changed == 1)
@@ -83,16 +92,18 @@ pub async fn set_activating_client(
 
 /// The sandbox's current record, read without a lock: `Ok(None)` when the
 /// sandbox is gone, `Ok(Some(None))` when nothing is recorded.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn activating_client(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-) -> Result<Option<Option<ClientId>>, sqlx::Error> {
+) -> Result<Option<Option<ClientId>>, DbError> {
     sqlx::query_scalar::<_, Option<ClientId>>(sql!(
         "SELECT activating_client_id FROM sandboxes WHERE id = $1"
     ))
     .bind(sandbox_id)
-    .fetch_optional(executor)
+    .fetch_optional(executor.into_sqlx())
     .await
+    .map_err(DbError::from)
 }
 
 #[cfg(test)]

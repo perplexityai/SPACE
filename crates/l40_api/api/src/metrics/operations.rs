@@ -219,6 +219,15 @@ metric_vocabulary!(
     /// the operation queued for the dispatcher.
     InlineAdmissionReason {
         Admitted => "admitted",
+        /// Not offered: `SPACE_NATIVE_INLINE_OPERATIONS_ENABLED` is off or
+        /// `SPACE_NATIVE_INLINE_KINDS` does not list the kind, or, for a
+        /// `warm_pool_create`, `SPACE_NATIVE_CREATE_INLINE_ENABLED` is off.
+        /// Counted only for a kind that can run inline, once admission
+        /// records the operation new.
+        EnvOff => "env_off",
+        /// Not offered: the `space-native-inline-operations` flag holds the
+        /// organization back. Counted as `env_off` is.
+        FlagOff => "flag_off",
         /// `SPACE_NATIVE_INLINE_MAX_CONCURRENT` is `0`.
         Disabled => "disabled",
         /// The process has no route-signing authority to execute with.
@@ -239,8 +248,9 @@ metric_vocabulary!(
     }
 );
 
-/// One operation the API was offered for inline execution, and whether it
-/// ran it inline or left it queued.
+/// One operation the API could run inline, and whether it ran it inline or
+/// left it queued: `env_off` and `flag_off` count the ones the switches
+/// kept from being offered, every other reason the ones offered.
 pub fn inline_admission(path: InlineAdmissionPath, reason: InlineAdmissionReason) {
     counter(
         "operations.inline.admission",

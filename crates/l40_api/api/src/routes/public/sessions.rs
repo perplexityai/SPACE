@@ -33,7 +33,7 @@ use crate::{
         },
         substrate::ExecutionActivityKind,
     },
-    inline_operations::InlineLifecycle,
+    inline_operations::{InlineLifecycle, count_not_offered},
     middleware::auth::{AuthOrg, AuthUser},
     models::Sandbox,
     public_operations::{HttpOperationMethod, OperationPathTemplate, PublicOperationStore},
@@ -151,7 +151,7 @@ pub async fn create_process_session(
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
     let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
     let lifecycle = sandbox_lifecycle(&sandbox)?;
-    let admission = command_admission(lifecycle, &sandbox.auto_lifecycle.0);
+    let admission = command_admission(lifecycle, &sandbox.auto_lifecycle);
     let request_json = serde_json::to_value(&request).map_err(|error| {
         tracing::error!(error = %error, "failed to serialize process session request");
         PublicApiError::internal()
@@ -214,7 +214,7 @@ pub async fn create_command(
         reject_streamed_pty(&request)?;
     }
     let lifecycle = sandbox_lifecycle(&sandbox)?;
-    let admission = command_admission(lifecycle, &sandbox.auto_lifecycle.0);
+    let admission = command_admission(lifecycle, &sandbox.auto_lifecycle);
     let command = create_command_session(
         &state.public_session_store(),
         org.id,
@@ -386,18 +386,22 @@ async fn enqueue_implicit_wake(
     let target_id = sandbox_id.to_string();
     let traceparent = crate::public_operations::request_traceparent();
     let path = InlineAdmissionPath::ImplicitWake;
-    let offered = inline.and_then(|inline| {
+    let kind = OperationKind::WakeSandbox;
+    let offered = inline.map(|inline| {
         inline
-            .offer(org_id, OperationKind::WakeSandbox, path)
+            .offer(org_id, kind, path)
             .map(|offer| (inline, offer))
     });
     match offered {
-        None => {
-            store
+        None | Some(Err(_)) => {
+            let result = store
                 .create_or_join_active_sandbox_wake(org_id, &target_id, payload, traceparent)
                 .await?;
+            if let Some(Err(refusal)) = offered {
+                count_not_offered(path, kind, refusal, &result);
+            }
         }
-        Some((inline, offer)) => {
+        Some(Ok((inline, offer))) => {
             let recorded = store
                 .create_or_join_active_sandbox_wake_claimed_if_sole_active(
                     org_id,
@@ -434,7 +438,7 @@ pub(crate) async fn queue_implicit_wake(
     let mut admission = activity_admission(
         activity,
         sandbox_lifecycle(sandbox)?,
-        &sandbox.auto_lifecycle.0,
+        &sandbox.auto_lifecycle,
     );
     if admission == CommandAdmission::Refuse {
         // Read the sandbox again before answering no, with its pending
@@ -464,7 +468,7 @@ pub(crate) async fn queue_implicit_wake(
         let Ok(lifecycle) = observed.lifecycle.parse::<SandboxLifecycle>() else {
             return Ok(false);
         };
-        admission = activity_admission(activity, lifecycle, &observed.auto_lifecycle.0);
+        admission = activity_admission(activity, lifecycle, &observed.auto_lifecycle);
     }
     match admission {
         CommandAdmission::Admit => Ok(true),

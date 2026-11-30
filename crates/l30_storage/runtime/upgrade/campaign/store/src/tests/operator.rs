@@ -46,7 +46,7 @@ async fn pause_and_resume_raise_the_generation_and_record_the_actor() -> TestRes
     let campaign = insert_campaign(&db.pool, CampaignSeed::default()).await?;
     assert_eq!(generation(&db.pool, campaign).await?, 0);
 
-    let paused = pause_campaign(&db.pool, campaign, &change(Some(0))).await?;
+    let paused = pause_campaign(&Db::from(db.pool.clone()), campaign, &change(Some(0))).await?;
     assert_eq!(
         paused,
         PhaseChanged {
@@ -69,7 +69,7 @@ async fn pause_and_resume_raise_the_generation_and_record_the_actor() -> TestRes
         actor: other,
         ..change(Some(1))
     };
-    let resumed = resume_campaign(&db.pool, campaign, &resume, false).await?;
+    let resumed = resume_campaign(&Db::from(db.pool.clone()), campaign, &resume, false).await?;
     assert_eq!(resumed.phase, CampaignPhase::Canary);
     assert_eq!(resumed.generation, 2);
     let record = get_record(&db.pool, campaign).await?.expect("exists");
@@ -87,10 +87,11 @@ async fn a_stale_generation_is_refused_and_changes_nothing() -> TestResult {
     // The reconciler's budget pause moved the campaign after an operator
     // read it at generation 0.
     fail_items(&db, campaign, 3).await?;
-    assert!(pause_if_over_budget(&db.pool, campaign).await?);
+    assert!(pause_if_over_budget(&Db::from(db.pool.clone()), campaign).await?);
     assert_eq!(generation(&db.pool, campaign).await?, 1);
 
-    let refused = resume_campaign(&db.pool, campaign, &change(Some(0)), true).await;
+    let refused =
+        resume_campaign(&Db::from(db.pool.clone()), campaign, &change(Some(0)), true).await;
     assert!(
         matches!(
             refused,
@@ -117,9 +118,9 @@ async fn a_resume_at_the_failure_budget_needs_the_failed_items_retried() -> Test
     };
     let campaign = insert_campaign(&db.pool, CampaignSeed::default()).await?;
     fail_items(&db, campaign, 3).await?;
-    assert!(pause_if_over_budget(&db.pool, campaign).await?);
+    assert!(pause_if_over_budget(&Db::from(db.pool.clone()), campaign).await?);
 
-    let refused = resume_campaign(&db.pool, campaign, &change(None), false).await;
+    let refused = resume_campaign(&Db::from(db.pool.clone()), campaign, &change(None), false).await;
     assert!(
         matches!(
             refused,
@@ -131,7 +132,8 @@ async fn a_resume_at_the_failure_budget_needs_the_failed_items_retried() -> Test
         "{refused:?}"
     );
 
-    let resumed = resume_campaign(&db.pool, campaign, &change(None), true).await?;
+    let resumed =
+        resume_campaign(&Db::from(db.pool.clone()), campaign, &change(None), true).await?;
     assert_eq!(resumed.retried, 3);
     assert_eq!(resumed.phase, CampaignPhase::Canary);
     let rows = sqlx::query_as::<_, (String, i64, Option<String>)>(sql!(
@@ -168,7 +170,7 @@ async fn a_resume_with_a_done_item_rolls() -> TestResult {
     .await?;
     pending_on(&db, canary, None, 2).await?;
 
-    let refused = resume_campaign(&db.pool, canary, &change(None), false).await;
+    let refused = resume_campaign(&Db::from(db.pool.clone()), canary, &change(None), false).await;
     assert!(
         matches!(
             refused,
@@ -178,12 +180,12 @@ async fn a_resume_with_a_done_item_rolls() -> TestResult {
     );
     let leased = lease(&db, canary).await?;
     finish_item(&db.pool, &leased[0], &ItemOutcome::Done).await?;
-    let resumed = resume_campaign(&db.pool, canary, &change(None), false).await?;
+    let resumed = resume_campaign(&Db::from(db.pool.clone()), canary, &change(None), false).await?;
     assert_eq!(resumed.phase, CampaignPhase::Rolling);
 
     // Paused and resumed again: an item is done, so it keeps rolling.
-    pause_campaign(&db.pool, canary, &change(None)).await?;
-    let resumed = resume_campaign(&db.pool, canary, &change(None), false).await?;
+    pause_campaign(&Db::from(db.pool.clone()), canary, &change(None)).await?;
+    let resumed = resume_campaign(&Db::from(db.pool.clone()), canary, &change(None), false).await?;
     assert_eq!(resumed.phase, CampaignPhase::Rolling);
     assert_eq!(resumed.generation, 3);
     Ok(())
@@ -241,9 +243,11 @@ async fn each_verb_is_allowed_or_refused_in_every_phase() -> TestResult {
         };
         let (pause, resume, abort) = (seed().await?, seed().await?, seed().await?);
         let got = (
-            outcome(pause_campaign(&db.pool, pause, &change(Some(0))).await),
-            outcome(resume_campaign(&db.pool, resume, &change(Some(0)), false).await),
-            outcome(abort_campaign(&db.pool, abort, &change(Some(0))).await),
+            outcome(pause_campaign(&Db::from(db.pool.clone()), pause, &change(Some(0))).await),
+            outcome(
+                resume_campaign(&Db::from(db.pool.clone()), resume, &change(Some(0)), false).await,
+            ),
+            outcome(abort_campaign(&Db::from(db.pool.clone()), abort, &change(Some(0))).await),
         );
         assert_eq!(got, expected, "{phase:?}");
         // A refusal changes nothing; an allowed change raises the generation.
@@ -272,15 +276,15 @@ async fn a_missing_campaign_is_not_found_and_a_refusal_wins_over_a_stale_generat
     };
     let missing = CampaignId(Uuid::now_v7());
     assert!(matches!(
-        pause_campaign(&db.pool, missing, &change(None)).await,
+        pause_campaign(&Db::from(db.pool.clone()), missing, &change(None)).await,
         Err(ChangePhaseError::NotFound)
     ));
     assert!(matches!(
-        resume_campaign(&db.pool, missing, &change(None), true).await,
+        resume_campaign(&Db::from(db.pool.clone()), missing, &change(None), true).await,
         Err(ChangePhaseError::NotFound)
     ));
     assert!(matches!(
-        abort_campaign(&db.pool, missing, &change(None)).await,
+        abort_campaign(&Db::from(db.pool.clone()), missing, &change(None)).await,
         Err(ChangePhaseError::NotFound)
     ));
     // A refused transition wins over a stale generation, so the caller
@@ -295,7 +299,7 @@ async fn a_missing_campaign_is_not_found_and_a_refusal_wins_over_a_stale_generat
     )
     .await?;
     assert!(matches!(
-        pause_campaign(&db.pool, paused, &change(Some(9))).await,
+        pause_campaign(&Db::from(db.pool.clone()), paused, &change(Some(9))).await,
         Err(ChangePhaseError::AlreadyPaused)
     ));
     assert_eq!(generation(&db.pool, paused).await?, 0);
@@ -427,7 +431,7 @@ async fn item_progress_leaves_the_generation_alone() -> TestResult {
     pending_on(&db, campaign, None, 2).await?;
     let leased = lease(&db, campaign).await?;
     assert_eq!(leased.len(), 2, "both items leased");
-    assert!(renew_lease(&db.pool, &leased[0], LEASE).await?);
+    assert!(renew_lease(&Db::from(db.pool.clone()), &leased[0], LEASE).await?);
     assert!(finish_item(&db.pool, &leased[0], &ItemOutcome::Done).await?);
     lapse_leases(&db.pool, campaign).await?;
     assert_eq!(
@@ -439,7 +443,7 @@ async fn item_progress_leaves_the_generation_alone() -> TestResult {
     );
     let counts = item_counts(&db.pool, campaign).await?;
     assert_eq!((counts.done, counts.pending), (1, 1), "{counts:?}");
-    assert!(!pause_if_over_budget(&db.pool, campaign).await?);
+    assert!(!pause_if_over_budget(&Db::from(db.pool.clone()), campaign).await?);
     assert_eq!(generation(&db.pool, campaign).await?, 0);
     Ok(())
 }
@@ -449,9 +453,13 @@ async fn records_list_in_id_order_and_page() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let first = create_campaign(&db.pool, &new_campaign(30, CampaignKind::Sandboxes)).await?;
+    let first = create_campaign(
+        &Db::from(db.pool.clone()),
+        &new_campaign(30, CampaignKind::Sandboxes),
+    )
+    .await?;
     let second = create_campaign(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         &NewCampaign {
             created_by: Some(pplx_space_accounts::UserId::from_uuid(SEED_USER_ID)),
             ..new_campaign(31, CampaignKind::Templates)
@@ -512,17 +520,126 @@ async fn records_list_in_id_order_and_page() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn an_unknown_kind_is_skipped_by_campaign_reads_without_shrinking_pages() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let created = [
+        insert_campaign(&db.pool, CampaignSeed::default()).await?,
+        insert_campaign(
+            &db.pool,
+            CampaignSeed {
+                from: environment(10),
+                ..CampaignSeed::default()
+            },
+        )
+        .await?,
+        insert_campaign(
+            &db.pool,
+            CampaignSeed {
+                from: environment(11),
+                kind: CampaignKind::Templates,
+                ..CampaignSeed::default()
+            },
+        )
+        .await?,
+    ];
+    let mut by_id = created;
+    by_id.sort();
+    let [first, unknown_unfinished, last] = by_id;
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_campaigns SET kind = 'kind_from_a_newer_build' WHERE id = $1"
+    ))
+    .bind(unknown_unfinished)
+    .execute(&db.pool)
+    .await?;
+    let unknown_finished = insert_campaign_with_kind(
+        &db.pool,
+        CampaignSeed {
+            from: environment(12),
+            phase: CampaignPhase::Completed,
+            ..CampaignSeed::default()
+        },
+        "kind_from_a_newer_build",
+    )
+    .await?;
+
+    let expected_unfinished: Vec<_> = created
+        .into_iter()
+        .filter(|&id| id != unknown_unfinished)
+        .collect();
+    let unfinished = list_unfinished(&db.pool).await?;
+    assert_eq!(
+        unfinished.iter().map(|c| c.id).collect::<Vec<_>>(),
+        expected_unfinished
+    );
+
+    assert_eq!(get_record(&db.pool, unknown_unfinished).await?, None);
+    assert_eq!(get_record(&db.pool, unknown_finished).await?, None);
+    assert!(get_record(&db.pool, first).await?.is_some());
+
+    let ids = |records: Vec<CampaignRecord>| -> Vec<CampaignId> {
+        records.into_iter().map(|r| r.campaign.id).collect()
+    };
+    assert_eq!(
+        ids(list_records(&db.pool, false, None, 0).await?),
+        Vec::<CampaignId>::new()
+    );
+    assert_eq!(
+        ids(list_records(&db.pool, false, None, 2).await?),
+        [first, last]
+    );
+    // `unknown_unfinished` sits immediately after `first` in id order; a
+    // one-record page past `first` must walk past it and still fill `limit`.
+    assert_eq!(
+        ids(list_records(&db.pool, false, Some(first), 1).await?),
+        [last]
+    );
+    assert_eq!(
+        ids(list_records(&db.pool, true, None, 10).await?),
+        [first, last]
+    );
+
+    // Known kinds still fail closed when another column is unreadable.
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_campaigns SET phase = 'warming' WHERE id = $1"
+    ))
+    .bind(last)
+    .execute(&db.pool)
+    .await?;
+    let error = get_record(&db.pool, last)
+        .await
+        .expect_err("an unknown phase on a known kind must fail get_record");
+    assert!(
+        matches!(&error, ReadCampaignError::UnknownValue { campaign_id, .. } if *campaign_id == last),
+        "{error:?}"
+    );
+    let error = list_records(&db.pool, false, None, 10)
+        .await
+        .expect_err("an unknown phase on a known kind must fail list_records");
+    assert!(
+        matches!(&error, ReadCampaignError::UnknownValue { campaign_id, .. } if *campaign_id == last),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn an_abort_ends_the_campaign_and_fences_its_leases() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let campaign = create_campaign(&db.pool, &new_campaign(40, CampaignKind::Sandboxes)).await?;
+    let campaign = create_campaign(
+        &Db::from(db.pool.clone()),
+        &new_campaign(40, CampaignKind::Sandboxes),
+    )
+    .await?;
     pending_on(&db, campaign, None, 4).await?;
     let leased = lease(&db, campaign).await?;
     assert_eq!(leased.len(), 4);
     finish_item(&db.pool, &leased[0], &ItemOutcome::Done).await?;
 
-    let aborted = abort_campaign(&db.pool, campaign, &change(Some(0))).await?;
+    let aborted = abort_campaign(&Db::from(db.pool.clone()), campaign, &change(Some(0))).await?;
     assert_eq!(
         aborted,
         PhaseChanged {
@@ -541,7 +658,7 @@ async fn an_abort_ends_the_campaign_and_fences_its_leases() -> TestResult {
     // The workers can't renew a finished campaign's lease, so they stop at
     // their next renewal. One that finishes first still records the truth.
     for item in &leased[1..] {
-        assert!(!renew_lease(&db.pool, item, LEASE).await?);
+        assert!(!renew_lease(&Db::from(db.pool.clone()), item, LEASE).await?);
     }
     assert!(finish_item(&db.pool, &leased[1], &ItemOutcome::Done).await?);
     // Nothing adds work to the campaign again, even a subject it never had.
@@ -554,7 +671,7 @@ async fn an_abort_ends_the_campaign_and_fences_its_leases() -> TestResult {
     .await?];
     assert_eq!(
         insert_pending(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             campaign,
             SubjectKind::Sandbox,
             &new_subject,
@@ -611,13 +728,13 @@ async fn completion_and_the_budget_pause_leave_an_aborted_campaign_alone() -> Te
     .await?;
     fail_items(&db, at_budget, 3).await?;
     for campaign in [drained, at_budget] {
-        abort_campaign(&db.pool, campaign, &change(None)).await?;
+        abort_campaign(&Db::from(db.pool.clone()), campaign, &change(None)).await?;
     }
     let counts = item_counts(&db.pool, drained).await?;
     assert_eq!((counts.pending, counts.in_flight, counts.failed), (0, 0, 1));
-    assert!(!complete_if_drained(&db.pool, drained).await?);
+    assert!(!complete_if_drained(&Db::from(db.pool.clone()), drained).await?);
     assert_eq!(item_counts(&db.pool, at_budget).await?.failed, 3);
-    assert!(!pause_if_over_budget(&db.pool, at_budget).await?);
+    assert!(!pause_if_over_budget(&Db::from(db.pool.clone()), at_budget).await?);
     for campaign in [drained, at_budget] {
         let record = get_record(&db.pool, campaign).await?.expect("exists");
         assert_eq!(record.campaign.phase, CampaignPhase::Aborted);
@@ -635,18 +752,33 @@ async fn a_subject_an_aborted_campaign_holds_isnt_leased_to_a_new_campaign() -> 
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let first = create_campaign(&db.pool, &new_campaign(44, CampaignKind::Sandboxes)).await?;
+    let first = create_campaign(
+        &Db::from(db.pool.clone()),
+        &new_campaign(44, CampaignKind::Sandboxes),
+    )
+    .await?;
     let subjects = pending_on(&db, first, None, 1).await?;
     let held = lease(&db, first).await?;
     assert_eq!(held.len(), 1);
-    abort_campaign(&db.pool, first, &change(None)).await?;
+    abort_campaign(&Db::from(db.pool.clone()), first, &change(None)).await?;
 
     // A new campaign starts at once and records the same subject, plus one
     // more that nobody holds.
-    let second = create_campaign(&db.pool, &new_campaign(44, CampaignKind::Sandboxes)).await?;
+    let second = create_campaign(
+        &Db::from(db.pool.clone()),
+        &new_campaign(44, CampaignKind::Sandboxes),
+    )
+    .await?;
     let free = Uuid::now_v7();
     let both = [subjects[0], free];
-    insert_pending(&db.pool, second, SubjectKind::Sandbox, &both, MAX_ATTEMPTS).await?;
+    insert_pending(
+        &Db::from(db.pool.clone()),
+        second,
+        SubjectKind::Sandbox,
+        &both,
+        MAX_ATTEMPTS,
+    )
+    .await?;
     let leased = lease(&db, second).await?;
     assert_eq!(
         leased
@@ -659,7 +791,7 @@ async fn a_subject_an_aborted_campaign_holds_isnt_leased_to_a_new_campaign() -> 
     assert_eq!(item_phase(&db.pool, second, subjects[0]).await?, "pending");
 
     // The old worker can't extend its hold past the lease it has.
-    assert!(!renew_lease(&db.pool, &held[0], LEASE).await?);
+    assert!(!renew_lease(&Db::from(db.pool.clone()), &held[0], LEASE).await?);
     lapse_leases(&db.pool, first).await?;
     let leased = lease(&db, second).await?;
     assert_eq!(
@@ -707,7 +839,7 @@ async fn a_live_lease_in_any_other_campaign_holds_the_subject_and_a_lapsed_one_d
     .await?;
     for target in [other, campaign] {
         insert_pending(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             target,
             SubjectKind::Sandbox,
             &[subject],
@@ -732,7 +864,7 @@ async fn a_live_lease_in_any_other_campaign_holds_the_subject_and_a_lapsed_one_d
     )
     .await?;
     insert_pending(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         releases,
         SubjectKind::TemplateRelease,
         &[subject],
@@ -775,7 +907,7 @@ async fn an_aborted_campaigns_lease_isnt_renewed_and_holds_its_subject_until_it_
     .await?;
     for target in [aborted, campaign] {
         insert_pending(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             target,
             SubjectKind::Sandbox,
             &[subject],
@@ -784,10 +916,10 @@ async fn an_aborted_campaigns_lease_isnt_renewed_and_holds_its_subject_until_it_
         .await?;
     }
     let held = lease(&db, aborted).await?.remove(0);
-    abort_campaign(&db.pool, aborted, &change(None)).await?;
+    abort_campaign(&Db::from(db.pool.clone()), aborted, &change(None)).await?;
 
     assert!(
-        !renew_lease(&db.pool, &held, LEASE).await?,
+        !renew_lease(&Db::from(db.pool.clone()), &held, LEASE).await?,
         "a finished campaign's lease isn't renewed"
     );
     assert!(
@@ -819,9 +951,9 @@ async fn an_abort_at_a_stale_generation_changes_nothing() -> TestResult {
     let campaign = insert_campaign(&db.pool, CampaignSeed::default()).await?;
     pending_on(&db, campaign, None, 1).await?;
     let leased = lease(&db, campaign).await?;
-    pause_campaign(&db.pool, campaign, &change(None)).await?;
+    pause_campaign(&Db::from(db.pool.clone()), campaign, &change(None)).await?;
 
-    let refused = abort_campaign(&db.pool, campaign, &change(Some(0))).await;
+    let refused = abort_campaign(&Db::from(db.pool.clone()), campaign, &change(Some(0))).await;
     assert!(
         matches!(
             refused,
@@ -836,7 +968,7 @@ async fn an_abort_at_a_stale_generation_changes_nothing() -> TestResult {
     assert_eq!(record.campaign.phase, CampaignPhase::Paused);
     assert_eq!(record.finished_at, None);
     assert!(
-        renew_lease(&db.pool, &leased[0], LEASE).await?,
+        renew_lease(&Db::from(db.pool.clone()), &leased[0], LEASE).await?,
         "the lease is untouched"
     );
     Ok(())
@@ -848,18 +980,23 @@ async fn an_abort_inside_a_transaction_older_than_the_campaign_succeeds() -> Tes
     else {
         return Ok(());
     };
-    // The caller's transaction starts first, so its now() is from before the
-    // campaign's created_at.
-    let mut caller = db.pool.begin().await?;
-    sqlx::query(sql!("SELECT now()"))
-        .execute(&mut *caller)
-        .await?;
-    tokio::time::sleep(Duration::from_millis(10)).await;
     let campaign = insert_campaign(&db.pool, CampaignSeed::default()).await?;
+    // The abort's transaction starts first and waits for the campaign row,
+    // which is then given a later created_at, so the transaction's now() is
+    // from before it.
+    let mut locked = lock_campaign(&db.pool, campaign).await?;
+    let pool = db.pool.clone();
+    let aborting =
+        tokio::spawn(async move { abort_campaign(&Db::from(pool), campaign, &change(None)).await });
+    wait_for_lock_waiter(&db.pool).await?;
+    assert!(
+        created_after_the_waiter(&mut locked, campaign).await?,
+        "the campaign is younger than the abort's transaction"
+    );
+    locked.commit().await?;
 
-    let aborted = abort_campaign(&mut *caller, campaign, &change(None)).await?;
+    let aborted = aborting.await??;
     assert_eq!(aborted.phase, CampaignPhase::Aborted);
-    caller.commit().await?;
     let record = get_record(&db.pool, campaign).await?.expect("exists");
     assert_eq!(record.campaign.phase, CampaignPhase::Aborted);
     assert!(record.finished_at.expect("finished") >= record.created_at);
@@ -879,7 +1016,7 @@ async fn a_drained_canary_with_nothing_done_completes_and_one_with_a_done_item_w
     };
     // No subjects at all.
     let empty = insert_campaign(&db.pool, canary(50)).await?;
-    assert!(complete_if_drained(&db.pool, empty).await?);
+    assert!(complete_if_drained(&Db::from(db.pool.clone()), empty).await?);
     // Every subject skipped.
     let skipped = insert_campaign(&db.pool, canary(51)).await?;
     pending_on(&db, skipped, None, 1).await?;
@@ -890,14 +1027,14 @@ async fn a_drained_canary_with_nothing_done_completes_and_one_with_a_done_item_w
         &ItemOutcome::Skipped(ItemError::new("gone")),
     )
     .await?;
-    assert!(complete_if_drained(&db.pool, skipped).await?);
+    assert!(complete_if_drained(&Db::from(db.pool.clone()), skipped).await?);
     // A done canary waits for the operator's resume.
     let done = insert_campaign(&db.pool, canary(52)).await?;
     pending_on(&db, done, None, 1).await?;
     let leased = lease(&db, done).await?;
     assert!(finish_item(&db.pool, &leased[0], &ItemOutcome::Done).await?);
     assert_eq!(item_counts(&db.pool, done).await?.done, 1);
-    assert!(!complete_if_drained(&db.pool, done).await?);
+    assert!(!complete_if_drained(&Db::from(db.pool.clone()), done).await?);
     // One whose subject failed, under its budget, completes like a rolling
     // campaign would, with the failure in its counts.
     let failed = insert_campaign(&db.pool, canary(54)).await?;
@@ -909,7 +1046,7 @@ async fn a_drained_canary_with_nothing_done_completes_and_one_with_a_done_item_w
         &ItemOutcome::Failed(ItemError::new("boot failed")),
     )
     .await?;
-    assert!(complete_if_drained(&db.pool, failed).await?);
+    assert!(complete_if_drained(&Db::from(db.pool.clone()), failed).await?);
     assert_eq!(item_counts(&db.pool, failed).await?.failed, 1);
 
     for (campaign, phase) in [
@@ -939,10 +1076,11 @@ async fn a_locked_read_of_a_source_holds_off_a_create_until_its_transaction_ends
     let campaign = new_campaign(53, CampaignKind::Templates);
     let mut reader = db.pool.begin().await?;
     assert_eq!(
-        unfinished_from_locked(&mut reader, CampaignKind::Templates, campaign.from).await?,
+        unfinished_from_locked(&mut *reader, CampaignKind::Templates, campaign.from).await?,
         None
     );
-    let create = create_campaign(&db.pool, &campaign);
+    let store = Db::from(db.pool.clone());
+    let create = create_campaign(&store, &campaign);
     tokio::pin!(create);
     // The create blocks on the lock the reader's transaction holds.
     tokio::select! {
@@ -992,7 +1130,8 @@ async fn a_budget_pause_waiting_on_a_retry_counts_the_failures_after_it() -> Tes
     .rows_affected();
     assert_eq!(retried, 3, "the retry returns every failure");
 
-    let pause = pause_if_over_budget(&db.pool, campaign);
+    let pool = Db::from(db.pool.clone());
+    let pause = pause_if_over_budget(&pool, campaign);
     tokio::pin!(pause);
     tokio::select! {
         paused = &mut pause => panic!("the pause didn't wait for the retry: {paused:?}"),

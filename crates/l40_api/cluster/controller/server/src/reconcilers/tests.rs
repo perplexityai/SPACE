@@ -1,5 +1,6 @@
 use super::{
-    ReconcilerRuntimeError, Supervision, TerminatorKind, build_if_enabled, supervise_reconcilers,
+    DrainWriters, ReconcilerRuntimeError, Supervision, TerminatorBackend, TerminatorKind,
+    build_if_enabled, ensure_drain_v2_has_its_loop, supervise_reconcilers,
 };
 use std::future::Future;
 use tokio::task::JoinError;
@@ -125,4 +126,102 @@ fn terminator_kind_rejects_unrecognized_value() {
         err,
         ReconcilerRuntimeError::InvalidTerminatorKind(ref value) if value == "kube_delete"
     ));
+}
+
+/// New v2 drains are admitted only with the node drain running; off,
+/// nothing is refused.
+#[test]
+fn the_drain_v2_runs_only_with_the_node_drain() {
+    let mut env = pplx_space_test_env::TestEnv::default();
+    for (flag, node_drain, runs) in [
+        (None, false, true),
+        (Some("false"), false, true),
+        (Some("true"), false, false),
+        (Some("true"), true, true),
+    ] {
+        match flag {
+            Some(flag) => env.set(pplx_space_api::controllers::DrainV2Switch::ENV, flag),
+            None => env.remove(pplx_space_api::controllers::DrainV2Switch::ENV),
+        }
+        let got = ensure_drain_v2_has_its_loop(&env, node_drain);
+        let case = format!("{flag:?} node_drain={node_drain}");
+        if runs {
+            assert!(got.is_ok(), "{case}");
+        } else {
+            assert!(
+                matches!(got, Err(ReconcilerRuntimeError::DrainV2NeedsNodeDrain)),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// The drain v2 switch picks the drain writers: v1's, its node-drain loop
+/// and the drained-node terminator, only with it off; on, the v2 loop alone.
+#[test]
+fn drain_writers_follow_the_drain_v2_switch() {
+    let mut env = pplx_space_test_env::TestEnv::default();
+    for (flag, runs_v1) in [
+        (None, true),
+        (Some("false"), true),
+        (Some("0"), true),
+        (Some("true"), false),
+        (Some("1"), false),
+    ] {
+        match flag {
+            Some(flag) => env.set(pplx_space_api::controllers::DrainV2Switch::ENV, flag),
+            None => env.remove(pplx_space_api::controllers::DrainV2Switch::ENV),
+        }
+        assert_eq!(
+            DrainWriters::from_environment(&env).runs_v1(),
+            runs_v1,
+            "{flag:?}"
+        );
+    }
+}
+
+/// Each terminator kind loads its own backend, and only `aws` loads the
+/// AWS config, so a cluster that runs another terminator never initializes
+/// the AWS SDK for it.
+#[tokio::test]
+async fn each_terminator_kind_loads_its_backend() {
+    for name in ["aws", "kube-delete", "noop"] {
+        let kind = TerminatorKind::parse(Some(name)).unwrap();
+        let loaded = std::cell::Cell::new(false);
+        let backend = TerminatorBackend::load_with(kind, || async {
+            loaded.set(true);
+            aws_config::SdkConfig::builder().build()
+        })
+        .await;
+        let backend = match backend {
+            TerminatorBackend::Aws(_) => "aws",
+            TerminatorBackend::KubeDelete => "kube-delete",
+            TerminatorBackend::Noop => "noop",
+        };
+        assert_eq!(backend, name);
+        assert_eq!(loaded.get(), name == "aws", "{name}");
+    }
+}
+
+/// The v2 loop terminates a node only through EC2: the `aws` backend's
+/// authority is EC2 and Auto Scaling, every other backend's refuses.
+#[test]
+fn the_v2_loop_terminates_only_through_ec2() {
+    use crate::node_drain::v2::V2Terminator;
+    for (case, backend, terminates) in [
+        (
+            "aws",
+            TerminatorBackend::Aws(Box::new(aws_config::SdkConfig::builder().build())),
+            true,
+        ),
+        ("kube-delete", TerminatorBackend::KubeDelete, false),
+        ("noop", TerminatorBackend::Noop, false),
+    ] {
+        let terminator = backend.v2_terminator();
+        assert_eq!(
+            matches!(terminator, V2Terminator::Ec2 { .. }),
+            terminates,
+            "{case}"
+        );
+    }
 }

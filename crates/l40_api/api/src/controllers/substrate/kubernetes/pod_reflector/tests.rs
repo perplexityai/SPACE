@@ -66,12 +66,14 @@ async fn reflect_sandbox_pods_updates_store_and_slots_then_broadcasts_touched_na
 
     let (store, indexes, writer) = sandbox_pod_view::sandbox_pod_cache();
     let network_slots = indexes.network_slots;
+    let client_pods = indexes.client_pods;
     let (_events, tx) = PodEvents::new();
+    let ready = ReflectorReady::new();
     let mut rx = tx.subscribe();
 
-    // The broadcast must fire for re-list (`InitApply`), applied and deleted
-    // pods alike, so a suspend-side waiter can observe pod absence without
-    // polling. `Init`/`InitDone` carry no pod and broadcast nothing.
+    // Named broadcasts fire for `InitApply`, `Apply`, and `Delete`; nameless
+    // (`""`) broadcasts fire on `Init`, `InitDone`, watch errors, and stream
+    // end so watch-health-aware cache waiters wake immediately.
     let raw = stream::iter(
         [
             Event::Init,
@@ -83,10 +85,27 @@ async fn reflect_sandbox_pods_updates_store_and_slots_then_broadcasts_touched_na
         .into_iter()
         .map(|event| Ok::<_, watcher::Error>(sandbox_pod_view::sandbox_pod_view_event(event))),
     );
-    reflect_sandbox_pods(raw.boxed(), writer, tx, TEST_NS).await;
+    reflect_sandbox_pods(
+        raw.boxed(),
+        writer,
+        store.clone(),
+        ready.clone(),
+        tx,
+        TEST_NS,
+    )
+    .await;
 
+    assert!(ready.is_ready(), "InitDone marks the reflector ready");
+    assert_eq!(
+        client_pods.healthy_watch_generation(ready.is_ready()),
+        None,
+        "stream end marks the watch faulted"
+    );
     let seen: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-    assert_eq!(seen, ["pod-listed", "pod-applied", "pod-listed"]);
+    assert_eq!(
+        seen,
+        ["", "pod-listed", "", "pod-applied", "pod-listed", ""]
+    );
     let cached: Vec<String> = store
         .state()
         .iter()
@@ -94,6 +113,122 @@ async fn reflect_sandbox_pods_updates_store_and_slots_then_broadcasts_touched_na
         .collect();
     assert_eq!(cached, ["pod-applied"]);
     assert_eq!(network_slots.requested_on("node-a"), 1);
+}
+
+#[tokio::test]
+async fn reflect_sandbox_pods_tracks_watch_health_and_wakes_subscribers_on_relist_and_error() {
+    use kube::runtime::watcher::Event;
+
+    let (store, indexes, writer) = sandbox_pod_view::sandbox_pod_cache();
+    let client_pods = indexes.client_pods;
+    let (events, tx) = PodEvents::new();
+    let ready = ReflectorReady::new();
+    let mut rx = events.subscribe();
+    let (feed_tx, feed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let feed = futures_util::stream::unfold(feed_rx, |mut feed_rx| async move {
+        let item = feed_rx.recv().await?;
+        Some((item, feed_rx))
+    });
+
+    let reflector = tokio::spawn({
+        let store = store.clone();
+        let ready = ready.clone();
+        async move {
+            reflect_sandbox_pods(feed.boxed(), writer, store, ready, tx, TEST_NS).await;
+        }
+    });
+    let watch_healthy = || {
+        client_pods
+            .healthy_watch_generation(ready.is_ready())
+            .is_some()
+    };
+
+    feed_tx
+        .send(Ok(sandbox_pod_view::sandbox_pod_view_event(Event::Init)))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "");
+    assert!(!watch_healthy());
+    feed_tx
+        .send(Ok(sandbox_pod_view::sandbox_pod_view_event(
+            Event::InitApply(slot_pod("pod-relisted", "node-a", 1)),
+        )))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "pod-relisted");
+    assert!(!watch_healthy());
+
+    // `wait_for` for another pod ignores the empty `InitDone` control signal,
+    // while `subscribe()` wakes immediately after the store swaps.
+    let named_wait = tokio::spawn({
+        let events = events.clone();
+        async move {
+            events
+                .wait_for("other-pod", Duration::from_millis(60))
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+
+    feed_tx
+        .send(Ok(sandbox_pod_view::sandbox_pod_view_event(
+            Event::InitDone,
+        )))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "");
+    assert!(watch_healthy());
+    assert_eq!(store.state().len(), 1);
+    assert!(!named_wait.await.unwrap());
+
+    feed_tx
+        .send(Err(watcher::Error::WatchStartFailed(
+            kube::Error::LinesCodecMaxLineLengthExceeded,
+        )))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "");
+    assert!(!watch_healthy());
+
+    feed_tx
+        .send(Ok(sandbox_pod_view::sandbox_pod_view_event(Event::Apply(
+            slot_pod("pod-live", "node-a", 1),
+        ))))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "pod-live");
+    assert!(watch_healthy());
+
+    // A 410-Gone relist starts with `Event::Init` while healthy; subscribers
+    // must wake immediately as `ClientLivePods` flips watch health back to false.
+    feed_tx
+        .send(Ok(sandbox_pod_view::sandbox_pod_view_event(Event::Init)))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "");
+    assert!(!watch_healthy());
+
+    drop(feed_tx);
+    reflector.await.unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "");
+    assert!(!watch_healthy());
+}
+#[tokio::test]
+async fn reflect_sandbox_pods_marks_writer_dropped_when_stream_ends_before_init_done() {
+    use futures_util::stream;
+    use kube::runtime::watcher::Event;
+
+    let (store, _indexes, writer) = sandbox_pod_view::sandbox_pod_cache();
+    let (_events, tx) = PodEvents::new();
+    let ready = ReflectorReady::new();
+    let raw = stream::iter([Ok::<_, watcher::Error>(
+        sandbox_pod_view::sandbox_pod_view_event(Event::Init),
+    )]);
+
+    reflect_sandbox_pods(raw.boxed(), writer, store, ready.clone(), tx, TEST_NS).await;
+
+    assert!(!ready.is_ready());
+    assert!(
+        matches!(
+            ready.wait_until_ready().await,
+            Err(ReflectorReadyError::WriterDropped)
+        ),
+        "dropping before InitDone transitions ReflectorReady to WriterDropped"
+    );
 }
 
 const TEST_NS: &str = "test-ns";

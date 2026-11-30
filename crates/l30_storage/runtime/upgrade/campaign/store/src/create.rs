@@ -13,8 +13,8 @@
 
 use pplx_space_accounts::UserId;
 use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
-use sqlx::{Acquire, PgConnection, Postgres};
 
 use crate::{CampaignId, CampaignKind, CampaignPhase, end_transaction};
 
@@ -56,7 +56,7 @@ pub enum CreateCampaignError {
     #[error("invalid campaign: {0}")]
     Invalid(&'static str),
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 }
 
 /// The most characters a reason may hold, matching the schema's `CHECK`.
@@ -97,23 +97,24 @@ pub fn validate(campaign: &NewCampaign) -> Result<(), &'static str> {
 }
 
 /// Start `campaign`, refusing while an unfinished campaign of the same kind
-/// moves the same source. Opens a transaction, or a savepoint inside the
-/// caller's; run inside a caller's transaction, the advisory lock lasts until
-/// that transaction ends. The checks read after the lock, so they're race
-/// free only at `READ COMMITTED`: a caller's `REPEATABLE READ` snapshot from
-/// before the lock would miss a campaign another creator committed.
+/// moves the same source. Opens a transaction on `db`.
+///
+/// The checks read after the lock, so they're race free only at `READ
+/// COMMITTED`, Postgres's default; `db.begin()` sets no isolation level of
+/// its own. A `REPEATABLE READ` snapshot from before the lock would miss a
+/// campaign another creator committed.
 pub async fn create_campaign(
-    conn: impl Acquire<'_, Database = Postgres>,
+    db: &Db,
     campaign: &NewCampaign,
 ) -> Result<CampaignId, CreateCampaignError> {
     validate(campaign).map_err(CreateCampaignError::Invalid)?;
-    let mut tx = conn.begin().await?;
+    let mut tx = db.begin().await?;
     let created = create_in(&mut tx, campaign).await;
     end_transaction(tx, created).await
 }
 
 async fn create_in(
-    tx: &mut PgConnection,
+    tx: &mut Tx<'_>,
     campaign: &NewCampaign,
 ) -> Result<CampaignId, CreateCampaignError> {
     let count = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
@@ -142,6 +143,7 @@ async fn create_in(
     .bind(campaign.include_running)
     .bind(&campaign.reason)
     .bind(campaign.created_by)
-    .fetch_one(&mut *tx)
-    .await?)
+    .fetch_one(tx.into_sqlx())
+    .await
+    .map_err(DbError::from)?)
 }

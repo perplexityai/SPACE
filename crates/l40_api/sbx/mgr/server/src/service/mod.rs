@@ -93,6 +93,10 @@ mod template_apps;
 
 /// Enables the network-credential authority path (off by default).
 const NETWORK_CREDENTIALS_ENABLED_ENV: &str = "SPACE_SBXMGR_NETWORK_CREDENTIALS_ENABLED";
+/// Lets a start of a suspended encrypted sandbox lay its pinned suspend
+/// checkpoint's COW, and a runtime upgrade finish the disk of a checkpoint
+/// staged without a launch. Off by default; see `docs/configuration.md`.
+pub(crate) const STAGED_CHECKPOINT_DISK_ENV: &str = "SPACE_SBXMGR_STAGED_CHECKPOINT_DISK";
 
 use self::drain::DrainState;
 pub use self::drain::{
@@ -307,6 +311,14 @@ const ALLOW_LOCAL_BACKUP_INVENTORY: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
 ];
+// A drain seals the node and evacuates every resident, and its cancel
+// unseals it. A preview changes nothing but answers what a drain would find
+// on the whole node. node-api relays both for the control plane and
+// authorizes that caller first; root may drive them by hand.
+const ALLOW_NODE_DRAIN: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
+];
 const ALLOW_SANDBOX_ADMIN_OR_TMPLMGR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Admin),
@@ -399,6 +411,9 @@ pub struct SandboxManagerService {
     /// Guest maintenance leaves excess intent durable instead of queueing
     /// unbounded transfer/activation tasks alongside customer work.
     guest_update_sem: Arc<tokio::sync::Semaphore>,
+    /// Concurrent Stats calls. Stats takes no state-writer slot; excess polls
+    /// are rejected rather than queued, and the next poll retries.
+    stats_admission: Arc<tokio::sync::Semaphore>,
     guest_auto_updates: Arc<guest_update::automatic::Automatic>,
     automatic_guest_updates: bool,
     /// Shared blocking cleanup I/O budget, acquired before task allocation.
@@ -415,10 +430,19 @@ pub struct SandboxManagerService {
     /// Node-wide admission for Firecracker process launches. Cold starts and
     /// restores share one capacity bucket.
     activation_admission_limiter: Arc<ActivationAdmissionLimiter>,
+    /// Refuses every VM activation while the node is sealed, and tracks the
+    /// activation work in flight, which a drain reports as pending.
+    activation_seal: Arc<crate::activation_seal::ActivationSeal>,
+    /// The node's one admission point: every artifact-lock writer and VM
+    /// activation is admitted through it.
+    write_gate: write_gate::NodeWriteGate,
+    /// The node drain's work in flight in this process.
+    drain_actions: Arc<drain_node::DrainActions>,
     /// At most one in-process driver may advance a persisted teardown suspend
     /// for a sandbox. The durable operation itself lives in SQLite; this map
     /// only bounds concurrent reattachment attempts from shim polling.
     teardown_suspend_drivers: TeardownSuspendDrivers,
+    external_addresses: Arc<external_addresses::ExternalAddresses>,
     /// Node-wide admission for background durable-suspend drivers. A full
     /// semaphore returns `Pending` to the shim, whose next poll retries
     /// admission without leaving an unbounded queue of tasks on this node.
@@ -443,6 +467,15 @@ pub struct SandboxManagerService {
     credential_manager_client:
         Arc<tokio::sync::OnceCell<pplx_space_credmgr_client::CredentialManagerGrpcClient>>,
     network_credentials_enabled: bool,
+    /// [`STAGED_CHECKPOINT_DISK_ENV`], read once at startup.
+    staged_checkpoint_disk: bool,
+    /// Whether runtime upgrade attempts are final
+    /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
+    runtime_upgrade_attempt_finality: bool,
+    /// Idle retention window for settled runtime-upgrade attempt outcomes and
+    /// abandonments ([`runtime_upgrade::retention::RETENTION_ENV`]); `None`
+    /// disables pruning.
+    runtime_upgrade_retention: Option<Duration>,
     node_manager: NodeManagerConnector,
     /// See [`SandboxManagerServiceOptions::volume_manager_socket_path`].
     volume_manager_socket_path: PathBuf,
@@ -1777,8 +1810,21 @@ impl SandboxManagerService {
                 ),
             }
         }
+        // Read before anything is spawned that could admit an activation.
+        let activation_seal = Arc::new(crate::activation_seal::ActivationSeal::load(&conn));
         let db = crate::db::SharedConnection::new(conn);
+        // A startup read that failed refuses activations until this reads it.
+        activation_seal.spawn_recovery(
+            db.clone(),
+            options.shutdown_token.clone(),
+            &options.task_tracker,
+        );
         let auto_lifecycle = AutoLifecycleCoordinator::default();
+        let write_gate = write_gate::NodeWriteGate::new(
+            Arc::clone(&activation_seal),
+            db.clone(),
+            auto_lifecycle.clone(),
+        );
         let network_policy_reconcile_queue = NetworkPolicyReconcileQueue::default();
         let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
         // Force the lazy known-egress env parse here rather than on the first
@@ -1792,6 +1838,7 @@ impl SandboxManagerService {
             auto_lifecycle: auto_lifecycle.clone(),
             health_lifecycle: health_lifecycle.clone(),
             node_manager: options.node_manager.clone(),
+            write_gate: write_gate.clone(),
         });
         let snapshot_scheduler = Arc::new(
             crate::snapshot_scheduler::SnapshotScheduler::new_with_ownership(
@@ -1805,7 +1852,7 @@ impl SandboxManagerService {
             db.clone(),
             network_policy_reconcile_queue.clone(),
             snapshot_scheduler.clone(),
-            auto_lifecycle.clone(),
+            write_gate.clone(),
             health_lifecycle,
             feature_flags.clone(),
             options.shutdown_token.clone(),
@@ -1863,6 +1910,9 @@ impl SandboxManagerService {
             ),
             cleanup_sem: Arc::new(tokio::sync::Semaphore::new(DEFAULT_CLEANUP_CONCURRENCY_CAP)),
             guest_update_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            stats_admission: Arc::new(tokio::sync::Semaphore::new(
+                grpc_spaced_files::STATS_CONCURRENCY_CAP,
+            )),
             guest_auto_updates: Arc::default(),
             automatic_guest_updates: options.automatic_guest_updates,
             cleanup_io: Arc::new(tokio::sync::Semaphore::new(CLEANUP_IO_CONCURRENCY_CAP)),
@@ -1876,7 +1926,13 @@ impl SandboxManagerService {
                 recovery::QUARANTINE_RECOVERY_ORPHAN_RESTORE_PERMITS,
             )),
             activation_admission_limiter: Arc::new(ActivationAdmissionLimiter::from_env()),
+            activation_seal,
+            write_gate,
+            drain_actions: Arc::new(drain_node::DrainActions::with_window(
+                drain_node::drain_node_window_from_env(),
+            )),
             teardown_suspend_drivers: Arc::new(dashmap::DashMap::new()),
+            external_addresses: Arc::default(),
             teardown_suspend_driver_sem: Arc::new(tokio::sync::Semaphore::new(
                 teardown_suspend_driver_concurrency,
             )),
@@ -1905,6 +1961,15 @@ impl SandboxManagerService {
                     .as_deref(),
                 false,
             ),
+            staged_checkpoint_disk: pplx_space_env_vars::env_flag_var(
+                STAGED_CHECKPOINT_DISK_ENV,
+                false,
+            ),
+            runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(
+                runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV,
+                false,
+            ),
+            runtime_upgrade_retention: runtime_upgrade::retention::retention_from_env(),
             gateway_caller_client: options.node_manager.lazy(),
             gateway_authority,
             snapshot_upload_config: {
@@ -2010,6 +2075,7 @@ impl SandboxManagerService {
         let cfg = crate::snapshot_gc::GcConfig::from_env();
         let ownership = crate::snapshot_gc::GcOwnership {
             coordinator: self.auto_lifecycle.clone(),
+            write_gate: self.write_gate.clone(),
             drain: Arc::clone(&self.drain_state),
             shutdown: shutdown_token,
             node_manager: self.node_manager.clone(),
@@ -2144,10 +2210,17 @@ pub(crate) use guest_image::profile_for_sandbox;
 pub(crate) mod drain;
 mod eviction;
 pub(crate) mod snapshot_capture;
+pub(crate) mod write_gate;
 pub(crate) use eviction::{EvictionClaim, is_unrecorded_snapshot_refusal};
+mod drain_node;
+mod external_addresses;
 mod grpc_auto_lifecycle_delete_receipts;
 mod grpc_core;
 mod grpc_lifecycle;
+/// Answers one gRPC request with a handler, for test stubs served as a
+/// `tower::Service`.
+#[cfg(test)]
+pub(crate) use grpc_lifecycle::answer;
 mod grpc_local_backup_inventory;
 mod grpc_memory_policy;
 mod grpc_net_gateway;

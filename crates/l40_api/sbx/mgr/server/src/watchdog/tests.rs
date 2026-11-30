@@ -89,6 +89,7 @@ pub(super) fn test_health() -> SandboxHealth {
         lifecycle_epoch: 0,
         next_health_probe_at: Instant::now(),
         health_probe_sequence: 0,
+        firecracker_timeout_streak: 0,
         last_console_tail_at: None,
         guest_unresponsive: None,
         node_lease_backoff: None,
@@ -149,6 +150,7 @@ fn restart_test_info(sandbox_id: &str) -> SidecarInfo {
         guest_image: Default::default(),
         node_execution_id: None,
         sandbox_id: sandbox_id.to_string(),
+        created_at: None,
         uid: Some(20_001),
         runtime_pid: Some(30_001),
         spaced_host_pid: Some(30_002),
@@ -296,6 +298,7 @@ async fn clear_netgtw_probe_state_drops_cached_process_observations() {
             guest_image: Default::default(),
             node_execution_id: None,
             sandbox_id: "0199c1e0-0000-7000-8000-000000000001".to_string(),
+            created_at: None,
             uid: Some(20001),
             runtime_pid: None,
             spaced_host_pid: None,
@@ -529,6 +532,21 @@ async fn recover_all_monitors_running_vm_without_consulting_cache_dir() {
         watchdog.get_health(&sandbox_id).await.is_some(),
         "running VM with a DB row must be re-registered for monitoring \
          regardless of cache-dir readability"
+    );
+    let persisted_created_at = {
+        let db = watchdog.db.lock().expect("database lock");
+        crate::db::read::sandbox(&db, &sandbox_id)
+            .expect("read sandbox row")
+            .expect("sandbox row")
+            .created_at
+    };
+    let info = watchdog
+        .sidecar_info_for_test(&sandbox_id)
+        .await
+        .expect("recovered VM");
+    assert_eq!(
+        info.created_at.expect("recovered creation time").get(),
+        persisted_created_at.parse::<i64>().expect("epoch seconds"),
     );
 }
 
@@ -1102,7 +1120,7 @@ async fn pause_failed_recovery_fixture(
 ) -> (
     crate::db::SharedConnection,
     Arc<SnapshotScheduler>,
-    AutoLifecycleCoordinator,
+    NodeWriteGate,
     HealthLifecycleEpochs,
     SandboxId,
 ) {
@@ -1127,14 +1145,16 @@ async fn pause_failed_recovery_fixture(
         .expect("pause-failed quarantine must be recorded")
     );
     let db = crate::db::SharedConnection::new(conn);
-    let auto_lifecycle = AutoLifecycleCoordinator::default();
+    let auto_lifecycle = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
+    let write_gate = NodeWriteGate::unsealed_for_test(auto_lifecycle.clone());
     let lifecycle_epochs = HealthLifecycleEpochs::default();
     let snapshot_scheduler = Arc::new(SnapshotScheduler::new(Arc::new(
         crate::snapshot_scheduler::CheckpointContext {
             db: db.clone(),
-            auto_lifecycle: auto_lifecycle.clone(),
+            auto_lifecycle,
             health_lifecycle: lifecycle_epochs.clone(),
             node_manager: crate::node_manager_transport::fake::unbound_in_absent_dir(),
+            write_gate: write_gate.clone(),
         },
     )));
     snapshot_scheduler
@@ -1156,7 +1176,7 @@ async fn pause_failed_recovery_fixture(
     (
         db,
         snapshot_scheduler,
-        auto_lifecycle,
+        write_gate,
         lifecycle_epochs,
         sandbox_id,
     )
@@ -1164,12 +1184,12 @@ async fn pause_failed_recovery_fixture(
 
 #[tokio::test]
 async fn pause_failed_recovery_applies_node_side_effects() {
-    let (db, snapshot_scheduler, auto_lifecycle, lifecycle_epochs, sandbox_id) =
+    let (db, snapshot_scheduler, write_gate, lifecycle_epochs, sandbox_id) =
         pause_failed_recovery_fixture(VmState::Paused).await;
     reconcile_pause_failed_quarantine(
         &db,
         snapshot_scheduler.as_ref(),
-        &auto_lifecycle,
+        &write_gate,
         &lifecycle_epochs,
         &sandbox_id,
         0,
@@ -1202,23 +1222,22 @@ async fn pause_failed_recovery_applies_node_side_effects() {
 
 #[tokio::test]
 async fn pause_failed_recovery_revalidates_epoch_after_artifact_lock() {
-    let (db, snapshot_scheduler, auto_lifecycle, lifecycle_epochs, sandbox_id) =
+    let (db, snapshot_scheduler, write_gate, lifecycle_epochs, sandbox_id) =
         pause_failed_recovery_fixture(VmState::Paused).await;
     let sandbox_id_string = sandbox_id.to_string();
-    let artifact_guard = auto_lifecycle
-        .artifact_lock(&sandbox_id_string)
-        .lock_owned()
+    let artifact_guard = write_gate
+        .lock_for_read(&sandbox_id_string, crate::service::write_gate::Reader::Test)
         .await;
     let recovery = {
         let db = db.clone();
         let snapshot_scheduler = snapshot_scheduler.clone();
-        let auto_lifecycle = auto_lifecycle.clone();
+        let write_gate = write_gate.clone();
         let lifecycle_epochs = lifecycle_epochs.clone();
         tokio::spawn(async move {
             reconcile_pause_failed_quarantine(
                 &db,
                 snapshot_scheduler.as_ref(),
-                &auto_lifecycle,
+                &write_gate,
                 &lifecycle_epochs,
                 &sandbox_id,
                 0,
@@ -1999,6 +2018,40 @@ async fn other_launch_failures_retry_every_sweep_without_backoff() {
 
     assert_eq!(fixture.sweep_for(6).await.len(), 6);
     assert!(fixture.backoff().await.is_none());
+}
+
+#[test]
+fn timeout_backoff_probe_delay_stays_below_stale_window() {
+    for sequence in 0..64 {
+        let delay = timeout_backoff_probe_delay("sbx", sequence);
+        assert!(delay >= HEALTH_PROBE_MIN_INTERVAL + HEALTH_PROBE_TIMEOUT_BACKOFF_EXTRA);
+        // Leave at least a few sweeps of slack before health would read stale.
+        assert!(delay + 3 * HEALTH_SCHEDULER_TICK < HEALTH_STALE_AFTER);
+    }
+}
+
+#[test]
+fn firecracker_probe_outcome_extends_next_probe_only_while_timeouts_repeat() {
+    let mut health = test_health();
+    let scheduled = Instant::now() + HEALTH_PROBE_MIN_INTERVAL;
+    health.next_health_probe_at = scheduled;
+
+    record_firecracker_probe_outcome(&mut health, "sbx", HealthProbeOutcome::Timeout);
+    assert_eq!(health.firecracker_timeout_streak, 1);
+    assert_eq!(health.next_health_probe_at, scheduled);
+
+    let before = Instant::now();
+    record_firecracker_probe_outcome(&mut health, "sbx", HealthProbeOutcome::Timeout);
+    let after = Instant::now();
+    assert_eq!(health.firecracker_timeout_streak, 2);
+    // One regular jittered interval plus the extra backoff, from the second timeout.
+    let shortest = HEALTH_PROBE_MIN_INTERVAL + HEALTH_PROBE_TIMEOUT_BACKOFF_EXTRA;
+    let longest = shortest + Duration::from_secs(HEALTH_PROBE_JITTER_RANGE_SECS);
+    assert!(health.next_health_probe_at >= before + shortest);
+    assert!(health.next_health_probe_at <= after + longest);
+
+    record_firecracker_probe_outcome(&mut health, "sbx", HealthProbeOutcome::Success);
+    assert_eq!(health.firecracker_timeout_streak, 0);
 }
 
 #[tokio::test]

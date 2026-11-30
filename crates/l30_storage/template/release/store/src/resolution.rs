@@ -26,9 +26,11 @@
 //! E1 twins until each build's E2 twin exists, rather than sending them back
 //! to the E0 originals.
 
+use std::sync::LazyLock;
+
 use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
-use sqlx::PgExecutor;
 use uuid::Uuid;
 
 /// A scalar subquery evaluating to the id of the release a create of
@@ -41,7 +43,9 @@ use uuid::Uuid;
 /// build owns a storage location; those in the environment of the build's
 /// preferred original — its earliest release, preferring one that owns a
 /// storage location — are originals; and between candidates of the same
-/// rank and catalog version `hash`'s own spelling wins), and
+/// rank and catalog version the spelling of the build's digest original
+/// (`pplx_space_template_release_original::digest_original`, which tags and
+/// the warm pool resolve the digest to) wins, whichever spelling `hash` is), and
 /// `initial_environment` the initial environment's reference as text, which
 /// unbound releases count as.
 /// The fragment's own aliases start with `resolve_`, and its tables have
@@ -56,6 +60,7 @@ use uuid::Uuid;
 pub fn resolved_release_sql(template_name: &str, hash: &str, initial_environment: &str) -> String {
     let candidate_spellings = sha256_spellings("resolve_r.hash");
     let query_spellings = sha256_spellings(hash);
+    let digest_original = pplx_space_template_release_original::digest_original("resolve_d_r");
     format!(
         "(SELECT resolve_r.id
           FROM template_releases resolve_r
@@ -66,6 +71,18 @@ pub fn resolved_release_sql(template_name: &str, hash: &str, initial_environment
           LEFT JOIN runtime_environments resolve_c
             ON resolve_c.environment_ref =
                COALESCE(resolve_r.execution_metadata->>'environment', ({initial_environment}))
+          -- The spelling of the build's digest original
+          -- (`pplx_space_template_release_original::digest_original`), the
+          -- release a lookup without an environment, a tag and the warm pool
+          -- resolve the digest to: it breaks ties between spellings.
+          LEFT JOIN LATERAL (
+              SELECT resolve_d_r.hash
+              FROM template_releases resolve_d_r
+              WHERE resolve_d_r.template_name = resolve_r.template_name
+                AND resolve_d_r.hash IN {candidate_spellings}
+                AND {digest_original}
+              LIMIT 1
+          ) resolve_d ON TRUE
           CROSS JOIN LATERAL (
               SELECT
                   COALESCE(resolve_r.execution_metadata->>'environment', ({initial_environment}))
@@ -112,7 +129,7 @@ pub fn resolved_release_sql(template_name: &str, hash: &str, initial_environment
                   ELSE 2
               END,
               resolve_c.version_sort_key DESC NULLS LAST,
-              (resolve_r.hash = ({hash})) DESC,
+              (resolve_r.hash = resolve_d.hash) DESC,
               resolve_r.created_at,
               resolve_r.id
           LIMIT 1)"
@@ -135,28 +152,33 @@ fn sha256_spellings(expr: &str) -> String {
     )
 }
 
+/// The statement [`resolved_release`] runs, built once; the plan tests
+/// explain it.
+pub(crate) static RESOLVED_RELEASE: LazyLock<String> = LazyLock::new(|| {
+    sql!(format!(
+        "SELECT r.id, r.execution_metadata->>'environment'
+         FROM template_releases r
+         WHERE r.id = {resolved}",
+        resolved = resolved_release_sql("$1", "$2", "$3"),
+    ))
+});
+
 /// The release a create of `template_name` at `hash` resolves to
 /// ([`resolved_release_sql`]), with the environment it records, unparsed;
 /// `None` when no release qualifies. `initial_environment` is the initial
 /// environment, which unbound releases count as. Takes no lock.
 pub async fn resolved_release(
-    executor: impl PgExecutor<'_>,
+    executor: impl Executor<'_>,
     template_name: &str,
     hash: &str,
     initial_environment: EnvironmentReference,
-) -> Result<Option<(Uuid, Option<String>)>, sqlx::Error> {
-    static STATEMENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        sql!(format!(
-            "SELECT r.id, r.execution_metadata->>'environment'
-             FROM template_releases r
-             WHERE r.id = {resolved}",
-            resolved = resolved_release_sql("$1", "$2", "$3"),
-        ))
-    });
-    sqlx::query_as::<_, (Uuid, Option<String>)>(sqlx::AssertSqlSafe(STATEMENT.as_str()))
-        .bind(template_name)
-        .bind(hash)
-        .bind(initial_environment.to_string())
-        .fetch_optional(executor)
-        .await
+) -> Result<Option<(Uuid, Option<String>)>, DbError> {
+    Ok(
+        sqlx::query_as::<_, (Uuid, Option<String>)>(sqlx::AssertSqlSafe(RESOLVED_RELEASE.as_str()))
+            .bind(template_name)
+            .bind(hash)
+            .bind(initial_environment.to_string())
+            .fetch_optional(executor.into_sqlx())
+            .await?,
+    )
 }

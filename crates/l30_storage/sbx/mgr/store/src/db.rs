@@ -42,6 +42,7 @@ pub use handle::OptionalExtension;
 use handle::db_private_outside_tests;
 pub use handle::{Connection, ConnectionGuard, Error, Result, SharedConnection, Transaction};
 
+pub mod activation_seal;
 pub mod auto_lifecycle_delete_receipts;
 pub mod cleanup_jobs;
 pub mod cleanup_target_scan;
@@ -55,6 +56,7 @@ pub mod local_artifact_leases;
 pub mod migration;
 pub mod quarantine_history;
 pub mod route_activation_claims;
+pub mod runtime_upgrade_retention;
 pub mod snapshot_gc;
 pub mod snapshot_upload_jobs;
 pub mod timestamps;
@@ -140,6 +142,7 @@ pub mod read {
     pub use suspend_attempt::*;
     mod guest_update;
     pub use guest_update::*;
+    mod activation_seal;
     mod cleanup_job;
     mod counts;
     mod eviction;
@@ -148,6 +151,7 @@ pub mod read {
     mod sandbox;
     mod sandbox_view;
     mod state_page;
+    pub use activation_seal::*;
     pub use cleanup_job::*;
     pub use counts::*;
     pub use eviction::*;
@@ -172,6 +176,7 @@ pub mod scan {
     mod eviction_candidates;
     mod list_page;
     mod local_artifacts;
+    mod local_only_artifacts;
     mod node_dirty_batch;
     mod pending_backups;
     mod pool_donor;
@@ -179,6 +184,7 @@ pub mod scan {
     mod resolve_selector;
     mod rowless_restore_scopes;
     mod sandbox_pages;
+    mod status_entered;
     mod teardown_owned_suspending;
     mod unbound_executions;
     mod unsettled_runtime_upgrades;
@@ -188,6 +194,7 @@ pub mod scan {
     pub use eviction_candidates::*;
     pub use list_page::*;
     pub use local_artifacts::*;
+    pub use local_only_artifacts::*;
     pub use node_dirty_batch::*;
     pub use pending_backups::*;
     pub use pool_donor::*;
@@ -195,6 +202,7 @@ pub mod scan {
     pub use resolve_selector::*;
     pub use rowless_restore_scopes::*;
     pub use sandbox_pages::*;
+    pub use status_entered::*;
     pub use teardown_owned_suspending::*;
     pub use unbound_executions::*;
     pub use unsettled_runtime_upgrades::*;
@@ -580,7 +588,11 @@ fn delete_sandbox_child_rows(tx: &Connection, id: &str) -> Result<()> {
     )?;
     // `sandbox_runtime_upgrade_attempt_outcomes` is kept, with no foreign
     // key: a delayed retry of an attempt whose outcome is final can arrive
-    // after the sandbox was staged again, and must still be refused.
+    // after the sandbox was staged again, and must still be refused until
+    // `runtime_upgrade_retention` prunes idle rows past the retention window.
+    // `sandbox_runtime_upgrade_abandoned` is kept for the same reason: a late
+    // call for an abandoned operation can stage the sandbox again, and must
+    // still be refused until its retention window elapses.
     Ok(())
 }
 
@@ -717,10 +729,16 @@ fn is_row_decode_error(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// An in-memory database with every up migration replayed onto it, from
+/// which [`test_schema_image`] is taken.
+///
+/// It opens its own in-memory connection rather than taking one, so the
+/// replay's per-statement commits never journal or sync a file.
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::unwrap_used)]
-pub fn create_test_schema(conn: &mut Connection) {
+fn migrated_in_memory() -> Connection {
     use pplx_space_sbx_mgr_migrations::{COMMON_SCHEMA_MIGRATOR, SANDBOX_MANAGER_MIGRATOR};
+    let conn = Connection::from_raw(rusqlite::Connection::open_in_memory().unwrap());
     for migration in COMMON_SCHEMA_MIGRATOR
         .iter()
         .chain(SANDBOX_MANAGER_MIGRATOR.iter())
@@ -728,6 +746,7 @@ pub fn create_test_schema(conn: &mut Connection) {
     {
         conn.execute_batch(migration.sql.as_ref()).unwrap();
     }
+    conn
 }
 
 /// Byte image of a freshly migrated database, built once per nextest run of
@@ -754,8 +773,7 @@ fn test_schema_image() -> &'static [u8] {
         if let Some(image) = cache.as_ref().and_then(|cache| cache.read()) {
             return image;
         }
-        let mut conn = Connection::from_raw(rusqlite::Connection::open_in_memory().unwrap());
-        create_test_schema(&mut conn);
+        let mut conn = migrated_in_memory();
         let image = conn.serialize_main_database().unwrap();
         if let Some(cache) = &cache {
             cache.write(&image);
@@ -767,8 +785,9 @@ fn test_schema_image() -> &'static [u8] {
 /// Create a file-backed database carrying the migrated schema at `db_path`.
 ///
 /// For tests that need durability across a close and reopen: the file left
-/// behind is the one `create_test_schema` would have produced on that path, so
-/// the connections the test then opens are ordinary file connections.
+/// behind carries the schema that replaying the migrations on that path would
+/// have produced, so the connections the test then opens are ordinary file
+/// connections.
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::unwrap_used)]
 pub fn create_test_schema_on_disk(db_path: &std::path::Path) {

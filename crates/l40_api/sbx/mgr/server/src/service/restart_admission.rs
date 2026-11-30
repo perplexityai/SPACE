@@ -219,6 +219,14 @@ restart_rpcs! {
     SandboxListAutoLifecycleDeleteReceipts => ("/space.sandbox.manager.v1.SandboxManager/ListAutoLifecycleDeleteReceipts", ReadOnlyWithNarrowStateWrites),
     SandboxAcknowledgeAutoLifecycleDeleteReceipts => ("/space.sandbox.manager.v1.SandboxManager/AcknowledgeAutoLifecycleDeleteReceipts", StateWriter),
     SandboxListPendingLocalBackups => ("/space.sandbox.manager.v1.SandboxManager/ListPendingLocalBackups", ReadOnly),
+    // The call itself writes only the seal row, under its own state-writer
+    // lease, so its reads and the orphan inventory don't hold one. Each
+    // suspend, disk publication or upload it starts runs as a detached state
+    // writer.
+    SandboxDrainNode => ("/space.sandbox.manager.v1.SandboxManager/DrainNode", ReadOnlyWithNarrowStateWrites),
+    // Reads the rows, the drain's memory and node-manager's orphan
+    // inventory, and starts nothing.
+    SandboxPreviewDrainNode => ("/space.sandbox.manager.v1.SandboxManager/PreviewDrainNode", ReadOnly),
     SandboxState => ("/space.sandbox.manager.v1.SandboxManager/State", ReadOnly),
     SandboxGetHealth => ("/space.sandbox.manager.v1.SandboxManager/GetSandboxHealth", ReadOnly),
     SandboxGetEnv => ("/space.sandbox.manager.v1.SandboxManager/GetEnv", ReadOnly),
@@ -246,7 +254,10 @@ restart_rpcs! {
     SandboxListSnapshots => ("/space.sandbox.manager.v1.SandboxManager/ListSnapshots", ReadOnly),
     SandboxDeleteSnapshots => ("/space.sandbox.manager.v1.SandboxManager/DeleteSnapshots", StateWriter),
     SandboxRollback => ("/space.sandbox.manager.v1.SandboxManager/Rollback", StateWriter),
-    SandboxStats => ("/space.sandbox.manager.v1.SandboxManager/Stats", StateWriter),
+    // Container stats polls read cgroup and gateway counters. The only write
+    // raises the persisted network counters monotonically, so polls neither
+    // take nor wait for a lifecycle state-writer slot.
+    SandboxStats => ("/space.sandbox.manager.v1.SandboxManager/Stats", ReadOnlyWithNarrowStateWrites),
     SandboxUpdate => ("/space.sandbox.manager.v1.SandboxManager/Update", StateWriter),
     SandboxSetAutoLifecyclePolicy => ("/space.sandbox.manager.v1.SandboxManager/SetAutoLifecyclePolicy", StateWriter),
     SandboxTouchAutoLifecycle => ("/space.sandbox.manager.v1.SandboxManager/TouchAutoLifecycle", StateWriter),

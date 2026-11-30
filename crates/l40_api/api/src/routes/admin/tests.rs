@@ -209,7 +209,9 @@ fn admin_route_patterns_are_valid() {
 #[tokio::test(flavor = "current_thread")]
 async fn admin_db_errors_separate_a_lock_wait_from_a_write_interleave()
 -> pplx_space_test_env::TestResult {
-    type Classifier = fn(sqlx::Error) -> (axum::http::StatusCode, axum::Json<serde_json::Value>);
+    type Classifier = fn(
+        pplx_space_postgres_pool::DbError,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>);
 
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
@@ -232,8 +234,9 @@ async fn admin_db_errors_separate_a_lock_wait_from_a_write_interleave()
     ];
 
     for (name, classify, unique_violation_status) in classifiers {
-        let (status, _) =
-            classify(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await);
+        let (status, _) = classify(pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+        ));
         assert_eq!(
             status,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -241,8 +244,9 @@ async fn admin_db_errors_separate_a_lock_wait_from_a_write_interleave()
         );
 
         for sqlstate in ["40001", "40P01"] {
-            let (status, _) =
-                classify(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await);
+            let (status, _) = classify(pplx_space_postgres_pool::DbError::from(
+                pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+            ));
             assert_eq!(
                 status,
                 axum::http::StatusCode::CONFLICT,
@@ -250,8 +254,9 @@ async fn admin_db_errors_separate_a_lock_wait_from_a_write_interleave()
             );
         }
 
-        let (status, _) =
-            classify(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await);
+        let (status, _) = classify(pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+        ));
         assert_eq!(
             status, unique_violation_status,
             "{name}: a unique violation is a real conflict, not contention"
@@ -408,7 +413,8 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
         return Ok(());
     };
 
-    let lock_wait = raise_sqlstate(&db.pool, "55P03").await;
+    let lock_wait =
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "55P03").await);
     let response = super::read_contention_response(&lock_wait)
         .expect("a lock timeout on the admin gate is contention");
     assert_eq!(
@@ -423,7 +429,7 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
         "the gate's 503 tells the caller when to come back"
     );
 
-    let deadlock = raise_sqlstate(&db.pool, "40P01").await;
+    let deadlock = pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "40P01").await);
     assert_eq!(
         super::read_contention_response(&deadlock).map(|response| response.status()),
         Some(StatusCode::SERVICE_UNAVAILABLE),
@@ -431,10 +437,36 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
     );
 
     // Outside the contention set, so the gate still answers a real 500.
-    let violation = raise_sqlstate(&db.pool, "23505").await;
+    let violation =
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "23505").await);
     assert!(
         super::read_contention_response(&violation).is_none(),
         "a unique violation in the gate is a real failure"
+    );
+
+    // The gate classifies `session_user`'s `AuthLookupError` as it comes, so
+    // a lock wait it wraps is still the retryable 503, and a missing
+    // organization, which no retry creates, is a real failure.
+    let wrapped_lock_wait = crate::auth::AuthLookupError::Db(
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "55P03").await),
+    );
+    let response = super::read_contention_response(&wrapped_lock_wait)
+        .expect("a lock timeout in the session lookup is contention");
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a lock wait in the session lookup is retryable, not internal"
+    );
+    assert!(
+        response
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER),
+        "the session lookup's 503 tells the caller when to come back"
+    );
+    assert!(
+        super::read_contention_response(&crate::auth::AuthLookupError::MissingOrganization)
+            .is_none(),
+        "a user without an organization is a real failure"
     );
 
     // Closed for the reason on the disposition table above: each

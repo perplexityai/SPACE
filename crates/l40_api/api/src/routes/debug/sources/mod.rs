@@ -16,14 +16,10 @@ pub(super) mod timeline;
 /// that already records its release.
 pub(in crate::routes::debug) async fn begin_read_only(
     pool: &PgPool,
-) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query(sql!(
-        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
-    ))
-    .execute(&mut *tx)
-    .await?;
-    Ok(tx)
+) -> Result<Transaction<'_, Postgres>, pplx_space_postgres_pool::DbError> {
+    pool.begin_with(sql!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        .await
+        .map_err(pplx_space_postgres_pool::DbError::from)
 }
 
 pub(in crate::routes::debug) fn source_error(error: impl std::fmt::Display) -> String {

@@ -11,6 +11,7 @@ use pplx_space_node_api_sim::{SandboxRecord, SimState, SimWorkerHarness};
 use pplx_space_node_model::{NodeManagedBy, NodePoolName};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
+use pplx_space_sql_locator::sql;
 use pplx_space_template_model::TemplateName;
 use sqlx::PgPool;
 
@@ -318,7 +319,7 @@ fn invalid_key_reference_status(message: &'static str) -> tonic::Status {
 
 #[test]
 fn transient_route_generation_reservation_failure_is_unavailable() {
-    let error = direct_route_generation_reservation_error(sqlx::Error::PoolTimedOut);
+    let error = direct_route_generation_reservation_error(DbError::from(sqlx::Error::PoolTimedOut));
     assert!(matches!(error, SubstrateError::Unavailable { .. }));
 }
 
@@ -4089,12 +4090,14 @@ async fn cross_node_restore_handles_candidate_failures(
         "9.0.0",
     )
     .await?;
+    let mut transaction = fixture.pool.begin().await?;
     pplx_space_sandbox_store::attribute_runtime::set_activating_client(
-        &fixture.pool,
+        &mut *transaction,
         sandbox_id,
         Some(&pplx_space_accounts::ClientId::parse("previous-client")?),
     )
     .await?;
+    transaction.commit().await?;
     insert_ready_worker(
         &fixture.pool,
         alternate_node_id,

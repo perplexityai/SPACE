@@ -1,6 +1,7 @@
 use super::*;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
+use pplx_space_sql_locator::sql;
 use pplx_space_template_model::TemplateId;
 
 mod activation_timeout_tests {
@@ -1022,9 +1023,11 @@ mod template_release_resolution_postgres_tests {
         .bind(template_name)
         .fetch_one(&db.pool)
         .await?;
-        let protected = pplx_space_cluster_pool::WarmPoolStore::new(db.pool.clone())
-            .protected_template_releases()
-            .await?;
+        let protected = pplx_space_cluster_pool::WarmPoolStore::new(
+            pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        )
+        .protected_template_releases()
+        .await?;
 
         assert_eq!(resolved, (newer_release_id, newer_hash.to_string()));
         assert_eq!(latest.0, newer_release_id);
@@ -1089,7 +1092,7 @@ mod template_release_resolution_postgres_tests {
                 Some((release_id, content_hash.to_string())),
             ),
         ] {
-            let resolved = crate::template_releases_store::resolve_template_release_by_digest(
+            let resolved = pplx_space_template_release_store::lookup::resolve_by_digest(
                 &db.pool,
                 &TemplateName::parse("tenant-secret")?,
                 content_hash.parse()?,
@@ -1148,7 +1151,7 @@ mod template_release_resolution_postgres_tests {
         .execute(&db.pool)
         .await?;
 
-        let resolved = crate::template_releases_store::resolve_template_release_by_digest(
+        let resolved = pplx_space_template_release_store::lookup::resolve_by_digest(
             &db.pool,
             &TemplateName::parse("tenant-twin")?,
             content_hash.parse()?,
@@ -1233,7 +1236,7 @@ mod template_release_resolution_postgres_tests {
             async move {
                 let mut tx = pool.begin().await?;
                 set_default(
-                    &mut tx,
+                    &mut *tx,
                     environment,
                     &PolicyChange {
                         actor: None,
@@ -1453,9 +1456,9 @@ mod template_release_resolution_postgres_tests {
                 OTHER,
                 None,
             ),
-            // Both forms stored: the row stored in the requested form wins over
-            // the newer bare row with the larger id, and over the older bare
-            // row with the smaller id.
+            // Both forms stored, neither with a storage location: the digest's
+            // original is the older row whichever form the request names,
+            // answered in the requested canonical form.
             (
                 format!("resolver-fixture@{}", sha('9')),
                 fc,
@@ -1466,7 +1469,7 @@ mod template_release_resolution_postgres_tests {
                 format!("resolver-fixture@{}", sha('8')),
                 fc,
                 OTHER,
-                hit(w.late_prefixed, sha('8')),
+                hit(w.early_bare, sha('8')),
             ),
             // `latest` moved from `newest_created` to `latest_holder`.
             (
@@ -1661,8 +1664,6 @@ mod response_tests {
     use pplx_space_node_model::NodeManagedBy;
     use pplx_space_sandbox_model::SandboxId;
 
-    use sqlx::types::Json;
-
     fn sandbox_with_network_policy(
         override_policy: Option<NetworkPolicyV1>,
         override_generation: i64,
@@ -1702,13 +1703,13 @@ mod response_tests {
             disk_mib: None,
             disk_io_max_operations_per_sec: 1_000,
             disk_io_max_bandwidth_mib_per_sec: 100,
-            env: Json(Default::default()),
-            metadata: Json(Default::default()),
-            auto_lifecycle: Json(AutoLifecyclePolicy::disabled()),
-            auto_lifecycle_state: Json(AutoLifecycleRuntimeState::default()),
-            network_policy: override_policy.map(Json),
+            env: Default::default(),
+            metadata: Default::default(),
+            auto_lifecycle: AutoLifecyclePolicy::disabled(),
+            auto_lifecycle_state: AutoLifecycleRuntimeState::default(),
+            network_policy: override_policy,
             network_policy_generation: override_generation,
-            template_network_policy: template_policy.map(Json),
+            template_network_policy: template_policy,
             template_network_policy_generation: template_generation,
             next_auto_event_at: None,
             snapshots_enabled_desired: false,
@@ -1770,7 +1771,7 @@ mod response_tests {
             observed_network_policy_source: Some(source.to_string()),
             observed_network_policy_authority: Some("cluster".to_string()),
             observed_network_policy_at: None,
-            network_policy_conditions: Json(Vec::new()),
+            network_policy_conditions: Vec::new(),
         }
     }
 

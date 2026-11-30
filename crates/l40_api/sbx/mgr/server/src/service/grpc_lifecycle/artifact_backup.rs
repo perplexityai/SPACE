@@ -2,6 +2,7 @@
 //! by eviction, with their artifact-format and precondition helpers.
 
 use super::*;
+use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible, LockedWriter, Producer};
 
 /// Precondition for durable artifact backup: the node must
 /// have both cluster-api env vars wired so the durable worker can
@@ -257,6 +258,17 @@ pub(super) fn artifact_backup_lookup_error(status: Status, full_current_instance
     } else {
         status
     }
+}
+
+/// Who asks [`SandboxManagerService::enqueue_artifact_backup_authorized`] for
+/// a backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::service) enum BackupCaller {
+    /// The `EnqueueArtifactBackup` RPC. An artifact it publishes first is a
+    /// node-local artifact producer's ([`Producer::BackupPublication`]).
+    Rpc,
+    /// The node drain, whose publications and uploads are its own work.
+    NodeDrain,
 }
 
 /// Which caller a backup file preflight answers for. The drain reconciler
@@ -648,7 +660,23 @@ impl SandboxManagerService {
         request: Request<EnqueueArtifactBackupRequest>,
     ) -> Result<Response<EnqueueArtifactBackupResponse>, Status> {
         self.authorize_peer(&request, "EnqueueArtifactBackup", ALLOW_SANDBOX_OPERATOR)?;
-        let req = request.into_inner();
+        self.enqueue_artifact_backup_authorized(request.into_inner(), BackupCaller::Rpc)
+            .await
+    }
+
+    /// [`Self::enqueue_artifact_backup`] once its peer is authorized, or for a
+    /// caller this process already trusts: the node drain, which publishes
+    /// the snapshot of a suspended sandbox whose row pins no artifact and
+    /// finishes a local-only artifact's upload through it. For the RPC, an
+    /// artifact the backup publishes first, from a named snapshot or the
+    /// current instance, asks the activation seal under the artifact lock,
+    /// which refuses it on a sealed node when the sandbox has no VM; the
+    /// drain's own publications don't ask.
+    pub(in crate::service) async fn enqueue_artifact_backup_authorized(
+        &self,
+        req: EnqueueArtifactBackupRequest,
+        caller: BackupCaller,
+    ) -> Result<Response<EnqueueArtifactBackupResponse>, Status> {
         let sandbox_id = req.sandbox_id.trim();
         if sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id is required"));
@@ -675,8 +703,14 @@ impl SandboxManagerService {
                 Some(crate::proto::enqueue_artifact_backup_request::Source::CurrentInstance(_))
                     | None
             );
-        let (sandbox, _guard) = self
-            .lock_artifact_for_sandbox(sandbox_id)
+        let (sandbox, mut guard) = self
+            .lock_artifact_for_sandbox(
+                sandbox_id,
+                match caller {
+                    BackupCaller::Rpc => DrainCompatible::BackupUpload,
+                    BackupCaller::NodeDrain => DrainCompatible::DrainPublication,
+                },
+            )
             .await
             .map_err(|status| artifact_backup_lookup_error(status, full_current_instance))?;
         // An eviction claims a row under this lock, so a backup that waited
@@ -698,6 +732,12 @@ impl SandboxManagerService {
         if full_current_instance {
             self.ensure_snapshot_restore_supported("enqueue_artifact_backup")?;
         }
+        // An RPC that publishes what it adopts is a producer too, admitted
+        // under the lock it already holds, which it keeps until it answers.
+        let admit_producer = |guard: &mut ArtifactWriteGuard| match caller {
+            BackupCaller::Rpc => guard.admit(LockedWriter::Producer(Producer::BackupPublication)),
+            BackupCaller::NodeDrain => Ok(()),
+        };
         // Outer Some means the destination was already resolved before adopting
         // an unpinned suspend; its inner None selects the configured env default.
         let mut pre_adoption_upload_config = None;
@@ -757,6 +797,7 @@ impl SandboxManagerService {
                             "snapshot {name} has no published local artifact"
                         )));
                     }
+                    admit_producer(&mut guard)?;
                     let local_artifact_id = LocalArtifactId::new();
                     self.local_artifacts
                         .publish_named_snapshot(
@@ -785,6 +826,7 @@ impl SandboxManagerService {
                 let current_id = match (sandbox.state.unowned(), sandbox.current_local_artifact_id)
                 {
                     (Some(SandboxState::Suspended), None) => {
+                        admit_producer(&mut guard)?;
                         let sandbox_dir =
                             std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
                         let local_path = canonical_suspend_snapshot_dir(&sandbox_dir)
@@ -815,6 +857,7 @@ impl SandboxManagerService {
                         current_id
                     }
                     (Some(SandboxState::Stopped), None) => {
+                        admit_producer(&mut guard)?;
                         let id = LocalArtifactId::new();
                         let snapshot_name = format!("d-stop-{id}");
                         let mut node_client =
@@ -1065,16 +1108,13 @@ impl SandboxManagerService {
         .await
     }
 
+    /// `selector`'s sandbox, read again under its artifact lock, which
+    /// `writer` holds.
     pub(super) async fn lock_artifact_for_sandbox(
         &self,
         selector: &str,
-    ) -> Result<
-        (
-            crate::db::SandboxRow,
-            crate::auto_lifecycle::LifecycleMutexGuard,
-        ),
-        Status,
-    > {
+        writer: DrainCompatible,
+    ) -> Result<(crate::db::SandboxRow, ArtifactWriteGuard), Status> {
         let id = self.lookup_sandbox(selector)?.id;
         #[cfg(test)]
         if let Some(hook) = self
@@ -1088,7 +1128,7 @@ impl SandboxManagerService {
         }
         let guard = super::restart_admission::wait_for_activation_admission(
             &id,
-            self.auto_lifecycle.artifact_lock(&id).lock_owned(),
+            self.write_gate.lock(&id, writer),
         )
         .await?;
         // Re-resolve only the canonical identity: the selector may match a
@@ -1126,7 +1166,7 @@ impl SandboxManagerService {
         // failures as `SubstrateError::NotFound`, which must stay
         // retryable.
         let (sandbox, _guard) =
-            self.lock_artifact_for_sandbox(sandbox_id)
+            self.lock_artifact_for_sandbox(sandbox_id, DrainCompatible::SuspendReupload)
                 .await
                 .map_err(|status| {
                     if status.code() == tonic::Code::NotFound {

@@ -7,47 +7,49 @@ use pplx_space_sandbox_residency::ResidencyEvidence;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use serde::Deserialize;
-use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row as _};
 
 use super::super::{AdminNodeStore, OccupancyRow};
 
 const AGE: Duration = Duration::from_secs(86_400);
 const UNRELATED_ROWS: i32 = 10_000;
+/// A UUIDv7-shaped ID per row, as `space_uuid_v7()` makes one: the clock's
+/// milliseconds, the version, random digits, the variant, random digits.
+const UUID_V7: &str = "(lpad(to_hex(FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT), 12, '0')
+    || '7' || substr(md5(random()::TEXT), 1, 3) || '8' || substr(md5(random()::TEXT), 1, 15))::UUID";
 
 async fn fixture(pool: &PgPool) -> TestResult<[NodeId; 3]> {
     let nodes = [NodeId::new(), NodeId::new(), NodeId::new()];
-    let [node, other, _] = nodes;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         SELECT id, '10.0.0.12'::INET, 'worker', 'space', 'registered'
-         FROM UNNEST($1::UUID[]) id"
-    ))
-    .bind(nodes.as_slice())
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, services,
-             sandbox_inventory_pruned_at, updated_at
-         ) SELECT id, NOW(), NOW() + INTERVAL '1 hour', TRUE, '[]'::JSONB, NOW(), NOW()
-           FROM UNNEST($1::UUID[]) id"
-    ))
-    .bind(nodes.as_slice())
-    .execute(pool)
-    .await?;
+    let [node, other, third] = nodes;
+    // One simple query, so one round trip instead of seven. The node IDs are
+    // typed UUIDs.
+    //
     // The matrix varies lifecycle, target/source drift, evacuation, exact vs
     // legacy identity, mismatched artifacts, freshness, and missing/orphaned
     // storage. Duplicate uploads and a newer failed snapshot exercise both
     // deduplication and the evacuation latest-snapshot rule.
-    sqlx::query(sql!(
-        "CREATE TABLE occupancy_cases AS
+    //
+    // Without statistics the planner guesses these tables' sizes from their
+    // page counts with default selectivities, and plans the legacy oracle as
+    // nested loops over every sandbox and snapshot, many times slower. The
+    // tests compare rows, which do not depend on the plan.
+    let seed = format!(
+        "INSERT INTO nodes (id, address, role, managed_by, state)
+         SELECT id, '10.0.0.12'::INET, 'worker', 'space', 'registered'
+         FROM UNNEST(ARRAY['{node}', '{other}', '{third}']::UUID[]) id
+         ;
+         INSERT INTO node_status_snapshots (
+             node_id, observed_at, stale_after, reachable, services,
+             sandbox_inventory_pruned_at, updated_at
+         ) SELECT id, NOW(), NOW() + INTERVAL '1 hour', TRUE, '[]'::JSONB, NOW(), NOW()
+           FROM UNNEST(ARRAY['{node}', '{other}', '{third}']::UUID[]) id
+         ;
+         CREATE TABLE occupancy_cases AS
          SELECT i, space_uuid_v7() AS id, space_uuid_v7() AS artifact_id
-         FROM generate_series(0, 767) i"
-    ))
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
+         FROM generate_series(0, 767) i
+         ;
+         INSERT INTO sandboxes (
              id, user_id, org_id, lifecycle, placement, managed_by,
              active_node_id, target_node_id, placement_changed_at, lifecycle_changed_at,
              evacuation_restore_target, current_local_artifact_id,
@@ -57,27 +59,22 @@ async fn fixture(pool: &PgPool) -> TestResult<[NodeId; 3]> {
                   '00000000-0000-0000-0000-000000000001',
                   (ARRAY['started','suspended','suspending','restoring','stopped','quarantined'])[i % 6 + 1],
                   'unplaced', 'k8s',
-                  CASE WHEN i % 6 IN (0,2,4,5) THEN $1::UUID END,
-                  CASE WHEN i / 6 % 2 = 0 THEN $1::UUID ELSE $2::UUID END,
+                  CASE WHEN i % 6 IN (0,2,4,5) THEN '{node}'::UUID END,
+                  CASE WHEN i / 6 % 2 = 0 THEN '{node}'::UUID ELSE '{other}'::UUID END,
                   NOW() - INTERVAL '1 hour', NOW() - INTERVAL '2 days',
                   CASE WHEN i / 12 % 2 = 0 THEN 'started' END,
                   CASE WHEN i / 24 % 2 = 0 THEN artifact_id END,
                   CASE WHEN i / 24 % 2 = 0 THEN 'full' END,
                   CASE WHEN i / 24 % 2 = 0 THEN 'suspend' END, 1
-           FROM occupancy_cases"
-    ))
-    .bind(node)
-    .bind(other)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
+           FROM occupancy_cases
+         ;
+         INSERT INTO snapshots (
              id, sandbox_id, type, state, source_node_id, timestamp,
              local_artifact_id, artifact_kind, artifact_origin
          ) SELECT space_uuid_v7(), c.id, 'full',
                   CASE WHEN version = 0 THEN 'ready'
                        WHEN version = 3 THEN 'failed' ELSE 'creating' END,
-                  CASE WHEN i / 48 % 2 = 0 THEN $1::UUID ELSE $2::UUID END,
+                  CASE WHEN i / 48 % 2 = 0 THEN '{node}'::UUID ELSE '{other}'::UUID END,
                   NOW() - CASE WHEN i / 96 % 2 = 0 THEN INTERVAL '2 hours'
                                ELSE INTERVAL '30 minutes' END
                         + version * INTERVAL '1 minute',
@@ -85,21 +82,19 @@ async fn fixture(pool: &PgPool) -> TestResult<[NodeId; 3]> {
                       CASE WHEN i / 192 % 2 = 0 THEN artifact_id ELSE space_uuid_v7() END END,
                   CASE WHEN i / 24 % 2 = 0 THEN 'full' END,
                   CASE WHEN i / 24 % 2 = 0 THEN 'suspend' END
-           FROM occupancy_cases c CROSS JOIN generate_series(0,3) version"
-    ))
-    .bind(node)
-    .bind(other)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, orphaned_at)
+           FROM occupancy_cases c CROSS JOIN generate_series(0,3) version
+         ;
+         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, orphaned_at)
          SELECT sn.id, 's3://test-occupancy/snapshot',
                 CASE WHEN c.i / 384 % 2 = 0 THEN NOW() END
          FROM snapshots sn JOIN occupancy_cases c ON c.id = sn.sandbox_id
-         WHERE sn.state = 'ready' AND c.i % 3 <> 0"
-    ))
-    .execute(pool)
-    .await?;
+         WHERE sn.state = 'ready' AND c.i % 3 <> 0
+         ;
+         ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(seed)))
+        .execute(pool)
+        .await?;
     Ok(nodes)
 }
 
@@ -120,10 +115,10 @@ async fn single(
 /// The legacy batched rows for every ranking and residency combination,
 /// sorted by node.
 ///
-/// This is the differential tests' oracle and by far their most expensive
-/// statement. A statement's rows do not depend on the plan Postgres picks for
-/// it, so the oracle runs once per combination, under the session's default
-/// plan mode, rather than once per mode. What the tests vary by plan mode is
+/// This is the differential tests' oracle. A statement's rows do not depend
+/// on the plan Postgres picks for it, so the oracle runs once per
+/// combination, under the session's default plan mode, rather than once per
+/// mode. What the tests vary by plan mode is
 /// the statement under test, which still runs, and is compared, under every
 /// mode.
 async fn legacy_oracle(
@@ -244,40 +239,62 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
     let Some(db) = try_pg_test_db_with_max_connections(1).await? else {
         return Ok(());
     };
-    let pool = &db.pool;
+    // The store and the test share this pool's one session, because prepared
+    // statements and `plan_cache_mode` belong to it. Unlike the test
+    // database's own pool, which is closed unused, it does not ping the
+    // connection before handing it out: on a loaded server each round trip
+    // costs more than most of these statements. JIT is off: the single-node
+    // statement's custom plans are estimated past `jit_above_cost`, and
+    // compiling them took most of their time. Postgres decides on JIT after
+    // planning, so the plans are the same.
+    let pool = &PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(
+            db.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("jit", "off")]),
+        )
+        .await?;
+    db.pool.close().await;
     let nodes = fixture(pool).await?;
     let [node, _, _] = nodes;
     // Keep a sizable unrelated catalog to make an accidental global hash build
-    // observable in actual rows, without a wall-clock assertion in CI.
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by, network_policy_generation)
-         SELECT space_uuid_v7(), '00000000-0000-0000-0000-000000000010',
+    // observable in actual rows, without a wall-clock assertion in CI. Its
+    // inserts skip their foreign-key checks, about half their cost: each row
+    // references a row that exists, and none of the three tables has an insert
+    // trigger that `replica` would also skip. Their IDs, the storage rows'
+    // included (that column defaults to `space_uuid_v7()`), are `UUID_V7`:
+    // `space_uuid_v7()` is a PL/pgSQL call per row and took about 30% of their
+    // time. The inserts and the `ANALYZE` after them
+    // are one simple query, so one round trip.
+    let unrelated = format!(
+        "BEGIN
+         ;
+         SET LOCAL session_replication_role = replica
+         ;
+         INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by, network_policy_generation)
+         SELECT {UUID_V7}, '00000000-0000-0000-0000-000000000010',
                 '00000000-0000-0000-0000-000000000001', 'failed', 'unplaced', 'k8s', 1
-         FROM generate_series(1, $1)"
-    ))
-    .bind(UNRELATED_ROWS)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, source_node_id, type, state, timestamp)
-         SELECT space_uuid_v7(), id, $1, 'full', 'ready', NOW() - INTERVAL '1 day'
-         FROM sandboxes WHERE lifecycle = 'failed'"
-    ))
-    .bind(node)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         SELECT sn.id, 's3://test-occupancy/unrelated'
-         FROM snapshots sn WHERE NOT EXISTS (SELECT 1 FROM occupancy_cases c WHERE c.id=sn.sandbox_id)"
-    ))
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
-    ))
-    .execute(pool)
-    .await?;
+         FROM generate_series(1, {UNRELATED_ROWS})
+         ;
+         INSERT INTO snapshots (id, sandbox_id, source_node_id, type, state, timestamp)
+         SELECT {UUID_V7}, id, '{node}'::UUID, 'full', 'ready', NOW() - INTERVAL '1 day'
+         FROM sandboxes WHERE lifecycle = 'failed'
+         ;
+         INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string)
+         SELECT {UUID_V7}, sn.id, 's3://test-occupancy/unrelated'
+         FROM snapshots sn WHERE NOT EXISTS (SELECT 1 FROM occupancy_cases c WHERE c.id=sn.sandbox_id)
+         ;
+         COMMIT
+         ;
+         ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(unrelated)))
+        .execute(pool)
+        .await?;
     let store = AdminNodeStore::new(pool.clone());
     for _ in 0..5 {
         store
@@ -338,10 +355,14 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
                 .await?,
         ));
     }
+    // The cached statements' names, by `ranked`, looked up once each: a
+    // session's statement keeps its name.
+    let mut cached = [None, None];
     for mode in ["auto", "force_custom_plan", "force_generic_plan"] {
+        let mut conn = pool.acquire().await?;
         sqlx::query(sql!("SELECT set_config('plan_cache_mode', $1, false)"))
             .bind(mode)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         let query = format!(
             "EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) {}",
@@ -351,8 +372,9 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
             sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
                 .bind(node)
                 .bind(i64::try_from(AGE.as_secs())?)
-                .fetch_one(pool)
+                .fetch_one(&mut *conn)
                 .await?;
+        drop(conn);
         let explained: Vec<Explained> = serde_json::from_value(value)?;
         assert!(
             explained
@@ -380,9 +402,12 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
                     (row.active, row.local_snapshots)
                 );
             }
-            let before = explain_cached_legacy(pool, &nodes, ranked).await?;
+            let names = match &cached[usize::from(ranked)] {
+                Some(names) => names,
+                None => cached[usize::from(ranked)].insert(cached_statements(pool, ranked).await?),
+            };
+            let [before, value] = explain_cached(pool, names, &nodes, ranked).await?;
             let before: Vec<Explained> = serde_json::from_value(before)?;
-            let value = explain_cached_fleet(pool, &nodes, ranked).await?;
             let explained: Vec<Explained> = serde_json::from_value(value)?;
             println!(
                 "{mode} ranked={ranked} actual snapshot/storage rows: legacy={} candidate={}",
@@ -400,7 +425,53 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
             );
         }
     }
+    // Closed before the database is dropped, so the drop finds none of this
+    // pool's sessions.
+    pool.close().await;
     Ok(())
+}
+
+/// The names of the session's cached legacy and fleet statements for
+/// `ranked`, in one round trip.
+async fn cached_statements(pool: &PgPool, ranked: bool) -> TestResult<(String, String)> {
+    let query = super::super::fleet_occupancy::query(ranked, ResidencyEvidence::LifecycleOnly);
+    Ok(sqlx::query_as(sql!(
+        "SELECT
+             (SELECT quote_ident(name) FROM pg_prepared_statements
+              WHERE statement LIKE '%WITH scope AS (%' AND statement NOT LIKE '%EXPLAIN%'
+                AND parameter_types[1] = 'uuid[]'::regtype
+                AND cardinality(parameter_types) = $1
+              ORDER BY custom_plans + generic_plans DESC LIMIT 1),
+             (SELECT quote_ident(name) FROM pg_prepared_statements
+              WHERE strpos(statement, $2) > 0 AND statement NOT LIKE '%EXPLAIN%'
+              ORDER BY custom_plans + generic_plans DESC LIMIT 1)"
+    ))
+    .bind(if ranked { 2_i32 } else { 1 })
+    .bind(query)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// `EXPLAIN EXECUTE` of the cached legacy statement, then of the cached fleet
+/// statement, named by `names`, in one round trip: their plans, in that order.
+async fn explain_cached(
+    pool: &PgPool,
+    (legacy, fleet): &(String, String),
+    nodes: &[NodeId],
+    ranked: bool,
+) -> TestResult<[serde_json::Value; 2]> {
+    let batch = format!(
+        "{}\n;\n{}",
+        explain_execute(legacy, nodes, ranked.then_some(AGE)),
+        explain_execute(fleet, nodes, Some(AGE))
+    );
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(batch)))
+        .fetch_all(pool)
+        .await?;
+    let [before, after] = rows.as_slice() else {
+        return Err(format!("two explains returned {} rows", rows.len()).into());
+    };
+    Ok([before.try_get(0)?, after.try_get(0)?])
 }
 
 // EXPLAIN EXECUTE observes the actual cached statement, including AUTO's
@@ -446,6 +517,18 @@ async fn explain_fleet_statement(
     nodes: &[NodeId],
     age: Option<Duration>,
 ) -> TestResult<serde_json::Value> {
+    let explain = explain_execute(name, nodes, age);
+    Ok(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(explain.as_str())))
+            .persistent(false)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// `EXPLAIN (ANALYZE)` of `EXECUTE name` for `nodes` and, if the statement
+/// takes it, `age`.
+fn explain_execute(name: &str, nodes: &[NodeId], age: Option<Duration>) -> String {
     // The name is server-quoted; values are typed UUIDs and a fixed duration.
     let ids = nodes
         .iter()
@@ -455,14 +538,8 @@ async fn explain_fleet_statement(
     let age_bind = age
         .map(|value| format!(", {}", value.as_secs()))
         .unwrap_or_default();
-    let explain = format!(
+    format!(
         "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) EXECUTE {name}(ARRAY[{ids}]::UUID[]{age_bind})"
-    );
-    Ok(
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(explain.as_str())))
-            .persistent(false)
-            .fetch_one(pool)
-            .await?,
     )
 }
 

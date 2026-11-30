@@ -20,16 +20,16 @@
 //! stops the releases the campaign hasn't given a twin on its target yet. As
 //! for bound work, a block of an environment that already doesn't execute
 //! stops nothing new and needs no `strand`, unless another policy write lands
-//! while it waits, when the check runs in full.
+//! while it waits, when the check runs in full. The first default needs
+//! `strand: true` the same way while such a campaign moves any environment it
+//! stops.
 //!
 //! Not yet checked: that every node can run a new default (per-node usable
 //! environments are recorded, but a default change doesn't consult them yet),
-//! that no unfinished template runtime upgrade campaign moves releases off an
-//! environment the first default stops (only a block checks campaigns), or
-//! onto the environment a block stops (a block checks a campaign's source,
-//! not its target), and
-//! which nodes can't enforce a block (node status reports each node's
-//! applied generation; refusing on it is a later change).
+//! that no unfinished template runtime upgrade campaign moves releases onto
+//! the environment a block stops (a block checks a campaign's source, not its
+//! target), and which nodes can't enforce a block (node status reports each
+//! node's applied generation; refusing on it is a later change).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +44,7 @@ use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_admin_protocol::ListAdminNodesFilters;
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionPolicyObservation};
 use pplx_space_node_model::NodeRole;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_runtime_environment_policy_store::{
     self as policy_store, GetPolicyError, PolicyChange, PolicyChangeReason, RecordedChange,
     RuntimeEnvironmentPolicy, RuntimeEnvironmentPolicyRecord, RuntimeEnvironmentState,
@@ -55,8 +56,9 @@ use time::OffsetDateTime;
 use pplx_space_runtime_upgrade_campaign_store::{self as campaign_store, CampaignId, CampaignKind};
 
 use super::audit::{self, AdminRuntimeEnvironmentAuditEntry};
-use super::node_store::{AdminNodeRow, AdminNodeStore};
+use super::node_store::{self, AdminNodeRow, AdminNodeStore};
 use super::runtime_environment_store as store;
+use super::runtime_upgrade_campaigns::campaign_read_error;
 use super::support::{
     ApiError, api_error, db_error, format_time, parse_environment_ref, parse_if_match_generation,
     parse_json_body, read_db_error, require_managing_org_admin,
@@ -178,7 +180,8 @@ struct SetDefaultRequest {
     environment_ref: String,
     reason: String,
     /// Set the first default even though work may depend on an environment
-    /// it stops: see [`AtRisk::of_first_default`].
+    /// it stops (see [`AtRisk::of_first_default`]), or an unfinished template
+    /// campaign moves one.
     #[serde(default)]
     strand: bool,
 }
@@ -310,20 +313,35 @@ impl AuditContext<'_> {
             .into_response()
     }
 
-    /// Audit and answer a block refused because an unfinished template
-    /// campaign still moves `environment`'s releases. `at_risk` is the work
-    /// the block would also stop, if any, since the `strand: true` that
-    /// overrides this refusal waives that check too.
+    /// Audit and answer a write refused because an unfinished template
+    /// campaign still moves the releases of `environment`, which the write
+    /// stops. `at_risk` is the work the write would also stop, if any, since
+    /// the `strand: true` that overrides this refusal waives that check too.
     fn refuse_template_campaign(
         &self,
         campaign_id: CampaignId,
         environment: EnvironmentReference,
+        write: StoppingWrite,
         at_risk: Option<AtRisk>,
     ) -> Response {
+        // A first default the campaign waits on (its target) can't wait for
+        // the campaign to complete, so the way through is keeping the source
+        // executing: a state for it.
+        let (stops, remedy, verb) = match write {
+            StoppingWrite::Block => ("", "let it complete or abort it first".to_owned(), "block"),
+            StoppingWrite::FirstDefault => (
+                ", which the cluster's first default stops",
+                format!(
+                    "record a state for {environment} first (allowed or deprecated keeps it \
+                     executing), or abort the campaign"
+                ),
+                "set the default",
+            ),
+        };
         let message = format!(
             "template runtime upgrade campaign {campaign_id} still moves environment \
-             {environment}'s releases; let it complete or abort it before blocking, or pass \
-             strand: true to block anyway{}",
+             {environment}'s releases{stops}; {remedy}, or pass strand: true to {verb} \
+             anyway{}",
             if at_risk.is_some() {
                 ", which also stops the work at_risk counts"
             } else {
@@ -381,7 +399,7 @@ impl AuditContext<'_> {
 /// node reconciles.
 async fn enqueue_policy_reconcile(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     requeue_reconcile_targets_tx(
         tx,
         &[ReconcileRef::full(ReconcileFacet::RuntimeProvisioning)],
@@ -417,7 +435,7 @@ async fn block_check(
     let mut conn = pool
         .acquire()
         .await
-        .map_err(|err| Box::new(read_db_error(err)))?;
+        .map_err(|err| Box::new(read_db_error(DbError::from(err))))?;
     let mut generation = None;
     match policy_store::get(&mut *conn).await {
         Ok(policy) => {
@@ -432,7 +450,9 @@ async fn block_check(
                 });
             }
         }
-        Err(GetPolicyError::Database(err)) => return Err(Box::new(read_db_error(err))),
+        Err(GetPolicyError::Database(err)) => {
+            return Err(Box::new(read_db_error(err)));
+        }
         // A stored value this build can't read, possibly this environment's
         // own, which this write repairs. Whether it executes can't be told,
         // so check as for any block.
@@ -461,7 +481,7 @@ async fn first_default_at_risk(
     let mut conn = pool
         .acquire()
         .await
-        .map_err(|err| Box::new(read_db_error(err)))?;
+        .map_err(|err| Box::new(read_db_error(DbError::from(err))))?;
     // Only the default: a state row this build can't read mustn't refuse a
     // later default, which stops nothing.
     let existing = policy_store::get_default(&mut *conn)
@@ -482,6 +502,75 @@ async fn first_default_at_risk(
         Some(AtRisk::of_first_default(&population, &policy, default))
             .filter(|at_risk| !at_risk.is_empty()),
     )
+}
+
+/// A policy write that stops environments executing, as a refusal names it.
+#[derive(Clone, Copy)]
+enum StoppingWrite {
+    Block,
+    FirstDefault,
+}
+
+/// The unfinished template campaign, and its source, that moves an
+/// environment the cluster's first default `default` stops, if any. Runs on
+/// the write's transaction after the store's write, so it reads the policy as
+/// the write leaves it: every environment with no executing state, other than
+/// `default`, stops.
+///
+/// The candidate sources are every environment a template release is bound
+/// to, and every unfinished template campaign's source. Each one that stops
+/// is read under the advisory lock every campaign start for it takes
+/// ([`campaign_store::unfinished_from_locked`]), so none can start between the
+/// read and the commit. A campaign on any other environment had no release to
+/// move when the candidates were read; one started there afterwards, on a
+/// release registered after that read, isn't caught. The locks are taken in
+/// order; a campaign start takes only one, and another policy write waits on
+/// the policy row this transaction holds.
+async fn first_default_template_campaign(
+    tx: &mut sqlx::PgConnection,
+    default: EnvironmentReference,
+) -> Result<Option<(CampaignId, EnvironmentReference)>, Box<Response>> {
+    let policy = policy_store::get(&mut *tx)
+        .await
+        .map_err(|error| Box::new(policy_read_error(error)))?;
+    // An environment reference that doesn't parse can't be a campaign's
+    // source.
+    let mut sources: BTreeSet<EnvironmentReference> =
+        pplx_space_template_release_store::lookup::release_environments(
+            &mut *tx,
+            pplx_space_execution_catalog::catalog::initial_environment_reference(),
+        )
+        .await
+        .map_err(|err| Box::new(read_db_error(err)))?
+        .iter()
+        .filter_map(|environment| environment.parse().ok())
+        .collect();
+    sources.extend(
+        campaign_store::list_unfinished(&mut *tx)
+            .await
+            .map_err(|error| Box::new(campaign_read_error(error)))?
+            .into_iter()
+            .filter(|campaign| campaign.kind == CampaignKind::Templates)
+            .map(|campaign| campaign.from),
+    );
+    for source in sources {
+        let stops = source != default
+            && policy
+                .environments
+                .get(&source)
+                .is_none_or(|state| !state.executes());
+        if !stops {
+            continue;
+        }
+        if let Some(campaign_id) =
+            campaign_store::unfinished_from_locked(&mut *tx, CampaignKind::Templates, source)
+                .await
+                .map_err(|err| Box::new(read_db_error(err)))?
+        {
+            return Ok(Some((campaign_id, source)));
+        }
+    }
+    Ok(None)
 }
 
 /// `PUT /runtime-environments/default`: make an environment the cluster
@@ -539,9 +628,25 @@ pub(super) async fn set_default_runtime_environment(
 
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
-        Err(err) => return audit.fail("the write failed", db_error(err).into_response()),
+        Err(err) => {
+            return audit.fail(
+                "the write failed",
+                db_error(DbError::from(err)).into_response(),
+            );
+        }
     };
-    let generation = match policy_store::set_default(&mut tx, environment, &change).await {
+    // Whether this is the first default, read before the store's write takes
+    // the policy row lock: a default set concurrently only makes the
+    // campaign check below run when it needn't. Only the default, as for
+    // `at_risk`.
+    let first_default = if request.strand {
+        Ok(false)
+    } else {
+        policy_store::get_default(&mut *tx)
+            .await
+            .map(|existing| existing.is_none())
+    };
+    let generation = match policy_store::set_default(&mut *tx, environment, &change).await {
         Ok(generation) => generation,
         Err(SetDefaultError::Blocked(environment)) => {
             return audit.refuse(
@@ -579,16 +684,43 @@ pub(super) async fn set_default_runtime_environment(
         return audit.refuse_stale(expected, generation);
     }
     // After the store's own refusals, as for a block.
-    match at_risk {
-        Ok(None) => {}
-        Ok(Some(at_risk)) => {
-            drop(tx);
-            return audit.refuse_strand(at_risk);
-        }
+    let at_risk = match at_risk {
+        Ok(at_risk) => at_risk,
         Err(response) => {
             drop(tx);
             return audit.fail("couldn't check what the write would stop", *response);
         }
+    };
+    // As for a block: under the campaign start lock of each source the
+    // default stops, after the read of what else it stops, so the refusal
+    // reports that work too.
+    let template_campaign = match first_default {
+        Ok(true) => first_default_template_campaign(&mut tx, environment).await,
+        Ok(false) => Ok(None),
+        Err(error) => Err(Box::new(policy_read_error(error))),
+    };
+    match template_campaign {
+        Ok(None) => {}
+        Ok(Some((campaign_id, source))) => {
+            drop(tx);
+            return audit.refuse_template_campaign(
+                campaign_id,
+                source,
+                StoppingWrite::FirstDefault,
+                at_risk,
+            );
+        }
+        Err(response) => {
+            drop(tx);
+            return audit.fail(
+                "couldn't check for an unfinished template campaign",
+                *response,
+            );
+        }
+    }
+    if let Some(at_risk) = at_risk {
+        drop(tx);
+        return audit.refuse_strand(at_risk);
     }
     // A refusal drops the transaction, which discards anything queued in it,
     // and so does a failed enqueue, rolling the write back with it. The
@@ -600,7 +732,7 @@ pub(super) async fn set_default_runtime_environment(
     if let Err(err) = tx.commit().await {
         return audit.fail(
             "the commit failed; the write may have landed",
-            db_error(err).into_response(),
+            db_error(DbError::from(err)).into_response(),
         );
     }
     audit.record(Some(generation), None);
@@ -679,7 +811,12 @@ pub(super) async fn set_runtime_environment_state(
 
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
-        Err(err) => return audit.fail("the write failed", db_error(err).into_response()),
+        Err(err) => {
+            return audit.fail(
+                "the write failed",
+                db_error(DbError::from(err)).into_response(),
+            );
+        }
     };
     // A block rechecks if another write landed since its check: one that
     // read its environment as already stopped, since the write may have let
@@ -724,38 +861,44 @@ pub(super) async fn set_runtime_environment_state(
         }
         None => None,
     };
-    let generation =
-        match policy_store::set_environment_state(&mut tx, environment, requested, &change).await {
-            Ok(generation) => generation,
-            Err(SetEnvironmentStateError::DefaultMustStayAllowed {
-                environment,
-                requested,
-            }) => {
-                return audit.refuse(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "environment {environment} is the cluster default and must stay \
+    let generation = match policy_store::set_environment_state(
+        &mut *tx,
+        environment,
+        requested,
+        &change,
+    )
+    .await
+    {
+        Ok(generation) => generation,
+        Err(SetEnvironmentStateError::DefaultMustStayAllowed {
+            environment,
+            requested,
+        }) => {
+            return audit.refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "environment {environment} is the cluster default and must stay \
                          allowed, not {requested}; make another environment the default first"
-                    ),
-                );
-            }
-            Err(SetEnvironmentStateError::BlockRequiresDefault(environment)) => {
-                return audit.refuse(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "blocking environment {environment} requires a cluster default; set \
+                ),
+            );
+        }
+        Err(SetEnvironmentStateError::BlockRequiresDefault(environment)) => {
+            return audit.refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "blocking environment {environment} requires a cluster default; set \
                          one with PUT /runtime-environments/default first"
-                    ),
-                );
-            }
-            Err(error @ SetEnvironmentStateError::PolicyRowMissing) => {
-                tracing::error!(%error, "set runtime environment state");
-                return audit.refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-            }
-            Err(SetEnvironmentStateError::Database(err)) => {
-                return audit.fail("the write failed", db_error(err).into_response());
-            }
-        };
+                ),
+            );
+        }
+        Err(error @ SetEnvironmentStateError::PolicyRowMissing) => {
+            tracing::error!(%error, "set runtime environment state");
+            return audit.refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+        Err(SetEnvironmentStateError::Database(err)) => {
+            return audit.fail("the write failed", db_error(err).into_response());
+        }
+    };
 
     // As for the default: after the store's refusals, before the strand check.
     if let Some(expected) = expected.filter(|_| !precondition_holds(expected, generation)) {
@@ -797,7 +940,7 @@ pub(super) async fn set_runtime_environment_state(
     // stop, so the refusal reports that work too: `strand: true` waives both.
     let template_campaign =
         if requested == RuntimeEnvironmentState::Blocked && !request.strand && !stops_nothing_new {
-            campaign_store::unfinished_from_locked(&mut tx, CampaignKind::Templates, environment)
+            campaign_store::unfinished_from_locked(&mut *tx, CampaignKind::Templates, environment)
                 .await
         } else {
             Ok(None)
@@ -806,7 +949,12 @@ pub(super) async fn set_runtime_environment_state(
         Ok(None) => {}
         Ok(Some(campaign_id)) => {
             drop(tx);
-            return audit.refuse_template_campaign(campaign_id, environment, at_risk);
+            return audit.refuse_template_campaign(
+                campaign_id,
+                environment,
+                StoppingWrite::Block,
+                at_risk,
+            );
         }
         Err(err) => {
             drop(tx);
@@ -827,7 +975,7 @@ pub(super) async fn set_runtime_environment_state(
     if let Err(err) = tx.commit().await {
         return audit.fail(
             "the commit failed; the write may have landed",
-            db_error(err).into_response(),
+            db_error(DbError::from(err)).into_response(),
         );
     }
     audit.record(Some(generation), None);
@@ -956,7 +1104,7 @@ fn node_status(
     row: AdminNodeRow,
     now: OffsetDateTime,
 ) -> NodeRuntimePolicyStatus {
-    let enforced = row.execution_policy();
+    let enforced = node_store::execution_policy(&row);
     let applied_generation = enforced
         .as_ref()
         .and_then(|(policy, _)| policy.applied_generation());
@@ -1189,7 +1337,7 @@ async fn recheck_block(
     expected: Option<u64>,
     boots_template_twins: bool,
 ) -> Result<Option<Recheck>, Box<Response>> {
-    let generation = policy_store::lock_generation(tx)
+    let generation = policy_store::lock_generation(&mut **tx)
         .await
         .map_err(|error| Box::new(policy_read_error(error)))?;
     if checked_at == Some(generation) || expected.is_some_and(|expected| expected != generation) {
@@ -1251,7 +1399,7 @@ fn block_at_risk(
 async fn read_population(
     conn: &mut sqlx::PgConnection,
     boots_template_twins: bool,
-) -> Result<Population, sqlx::Error> {
+) -> Result<Population, DbError> {
     let sandboxes = store::sandbox_population(&mut *conn).await?;
     let template_releases =
         store::template_release_population(&mut *conn, boots_template_twins).await?;
@@ -1424,7 +1572,7 @@ pub(super) async fn get_runtime_environment_population(
     };
     let mut conn = match state.pool.acquire().await {
         Ok(conn) => conn,
-        Err(err) => return read_db_error(err),
+        Err(err) => return read_db_error(DbError::from(err)),
     };
     match read_population(&mut conn, state.sandbox_controller.boots_template_twins()).await {
         Ok(population) => Json(population_response(&policy, population)).into_response(),

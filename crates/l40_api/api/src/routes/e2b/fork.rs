@@ -66,6 +66,10 @@ pub(super) async fn fork_sandbox(
     // Malformed federated material is rejected up front even when the source
     // turns out to be a legacy local row that persists no grant.
     super::lifecycle::request_federated_service_grant(&headers, federated_owner)?;
+    let egress_profile_additions = state
+        .sandbox_controller
+        .parse_fork_egress_profile_additions(&headers, federated_owner.is_some())
+        .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
 
     // Replay before reading the source row. A completed fork remains valid for
     // the operation TTL even if its source sandbox has since been deleted.
@@ -93,6 +97,7 @@ pub(super) async fn fork_sandbox(
             request,
             replay_subject,
             &idempotency_key,
+            &egress_profile_additions,
         )
         .await
         // Through the admission mapper, not `fork_internal_error`: this probe
@@ -116,6 +121,13 @@ pub(super) async fn fork_sandbox(
         }
         ReplayProbe::Conflicts(namespaces) => namespaces,
     };
+    // Not a replay: the added names must be configured here before admission.
+    // Checked after the replay probe so an exact retry still returns its
+    // recorded outcome after an operator removes a profile.
+    state
+        .sandbox_controller
+        .ensure_egress_profiles_configured(&egress_profile_additions)
+        .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
 
     let scope = super::ecw_access_scope(&org, &federated);
     let source =
@@ -125,6 +137,12 @@ pub(super) async fn fork_sandbox(
     // A legacy local source keeps local semantics through the bridge: the fork
     // stays in the key org with no federated owner, grant, or subject.
     let federated_owner = fork_owner_for_source(federated_owner, source.owner_source);
+    if federated_owner.is_none() && !egress_profile_additions.is_empty() {
+        // Profiles are federated-only; a legacy local source forks with local semantics.
+        return Err(E2bApiError::bad_request(
+            "X-Space-Egress-Profiles requires a federated source sandbox",
+        ));
+    }
     let (request_owner_org_id, federated_service_grant) = match federated_owner {
         Some(_) => {
             prepare_fork_owner(
@@ -148,6 +166,7 @@ pub(super) async fn fork_sandbox(
         request,
         federated_owner.map(|owner| &owner.subject_id),
         &idempotency_key,
+        &egress_profile_additions,
     )
     .await
     .map_err(|error| fork_admission_error("begin fork admission", error))?;
@@ -200,6 +219,7 @@ pub(super) async fn fork_sandbox(
                     request,
                     federated_owner.map(|owner| &owner.subject_id),
                     &idempotency_key,
+                    &egress_profile_additions,
                 )
                 .await
                 .map_err(|error| fork_admission_error("begin final fork admission", error))?;
@@ -238,6 +258,7 @@ pub(super) async fn fork_sandbox(
                                 client_id: &pplx_space_accounts::ClientId::from_header(
                                     client_id.as_deref(),
                                 ),
+                                egress_profile_additions: &egress_profile_additions,
                             },
                         )
                         .await
@@ -361,7 +382,10 @@ pub(super) fn fork_store_error_for_test(
 /// Test-only handle on [`fork_sql_error`], which the replay-owner and deadline
 /// reads take.
 #[cfg(test)]
-pub(super) fn fork_sql_error_for_test(context: &'static str, error: &sqlx::Error) -> E2bApiError {
+pub(super) fn fork_sql_error_for_test(
+    context: &'static str,
+    error: &pplx_space_postgres_pool::DbError,
+) -> E2bApiError {
     fork_sql_error(context, error)
 }
 
@@ -374,14 +398,14 @@ pub(super) fn fork_admission_error_for_test(
     fork_admission_error(context, error)
 }
 
-/// [`fork_internal_error`] for a bare `sqlx` error on the fork path.
+/// [`fork_internal_error`] for a bare database error on the fork path.
 ///
 /// The statements here take no lock of their own, which is why they were left
 /// on the 500 — nothing in the SQL says they can block. They still can: a plain
 /// `SELECT` waits on `ACCESS EXCLUSIVE` from DDL on the table it reads, and
 /// under the role-level bound that wait aborts with `55P03`.
-fn fork_sql_error(context: &'static str, error: &sqlx::Error) -> E2bApiError {
-    if pplx_space_postgres_pool::contention::is_lock_contention(error) {
+fn fork_sql_error(context: &'static str, error: &pplx_space_postgres_pool::DbError) -> E2bApiError {
+    if error.is_lock_contention() {
         tracing::warn!(context, error = %error, "fork statement lost a lock race; retryable");
         return E2bApiError::lock_contention();
     }
@@ -392,7 +416,7 @@ fn fork_sql_error(context: &'static str, error: &sqlx::Error) -> E2bApiError {
 /// error directly.
 fn fork_store_error(context: &'static str, error: PublicOperationStoreError) -> E2bApiError {
     if let PublicOperationStoreError::Sql(sql) = &error
-        && pplx_space_postgres_pool::contention::is_lock_contention(sql)
+        && crate::controllers::DbErrorLike::is_lock_contention(sql)
     {
         tracing::warn!(context, error = %error, "fork admission lost a lock race; retryable");
         return E2bApiError::lock_contention();
@@ -619,16 +643,11 @@ async fn resolve_fork_replay_org_id(
         return Ok(Some(api_key_org_id));
     };
 
-    sqlx::query_scalar(pplx_space_sql_locator::sql!(
-        "SELECT id
-         FROM organizations
-         WHERE owner_source = 'federated_identity'
-           AND upstream_issuer = $1
-           AND upstream_org_id = $2"
-    ))
-    .bind(owner.issuer.as_str())
-    .bind(owner.org_id.as_str())
-    .fetch_optional(pool)
+    pplx_space_accounts_store::organizations::federated_organization_id(
+        pool,
+        owner.issuer.as_str(),
+        owner.org_id.as_str(),
+    )
     .await
     .map_err(|error| fork_sql_error("resolve fork replay owner", &error))
 }

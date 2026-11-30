@@ -2,16 +2,10 @@
 
 use super::*;
 
-#[derive(Debug, Clone, FromRow)]
-pub(super) struct NodeStatusRow {
-    pub(super) node_id: NodeId,
-    pub(super) stale_after: OffsetDateTime,
-    pub(super) reachable: bool,
-    pub(super) error: Option<String>,
-    pub(super) health_healthy: Option<bool>,
-    pub(super) services: sqlx::types::Json<Vec<ServiceHealthResponse>>,
-    pub(super) node_ctl: Option<sqlx::types::Json<NodeCtlStatusResponse>>,
-}
+pub(super) type NodeStatusRow = pplx_space_node_status_store::NodeStatusSummary<
+    Vec<ServiceHealthResponse>,
+    NodeCtlStatusResponse,
+>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ServiceHealthResponse {
@@ -156,30 +150,17 @@ pub(super) async fn fetch_inventory_node(
 pub(super) async fn fetch_node_status_map(
     pool: &sqlx::PgPool,
     node_ids: &[NodeId],
-) -> Result<Vec<NodeStatusRow>, sqlx::Error> {
+) -> Result<Vec<NodeStatusRow>, DbError> {
     if node_ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as::<_, NodeStatusRow>(sql!(
-        "SELECT node_id,
-                stale_after,
-                reachable,
-                error,
-                health_healthy,
-                services,
-                node_ctl
-         FROM node_status_snapshots
-         WHERE node_id = ANY($1)"
-    ))
-    .bind(node_ids)
-    .fetch_all(pool)
-    .await
+    pplx_space_node_status_store::status_summaries(pool, node_ids).await
 }
 
 pub(super) async fn node_status_refresh_needed(
     pool: &sqlx::PgPool,
     nodes: &[NodeRow],
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     let node_ids = nodes
         .iter()
         .filter(|node| node_supports_state_reconciliation(node.role))
@@ -231,8 +212,8 @@ pub(super) async fn fetch_cached_node_health(
                 reachable: status.reachable,
                 healthy: status.health_healthy.unwrap_or(false),
                 error: status.error,
-                services: status.services.0,
-                node_ctl: status.node_ctl.map(|node_ctl| node_ctl.0),
+                services: status.services,
+                node_ctl: status.node_ctl,
             }
         }
         Err(err) => NodeHealthStatusResponse {
@@ -500,6 +481,6 @@ pub async fn reconcile_node_network_policy(
     .await
     {
         Ok(_) => Json(ReconcileNodeNetworkPolicyResponse { queued: true }).into_response(),
-        Err(err) => db_error(err).into_response(),
+        Err(err) => db_error(DbError::from(err)).into_response(),
     }
 }

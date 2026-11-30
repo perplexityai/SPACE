@@ -88,3 +88,150 @@ fn a_contended_wake_does_not_revert_the_row_to_suspended() {
          one path reverts a live VM the other preserved"
     );
 }
+
+#[tokio::test]
+async fn pre_wake_restore_annotation_get_503_keeps_restoring_and_releases_lease()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::sync::atomic::AtomicUsize;
+
+    use axum::http::{Method, StatusCode};
+    use pplx_space_sql_locator::sql;
+
+    use crate::controllers::substrate::RecoveryCharge;
+    use crate::controllers::substrate::kubernetes::sandbox_pod_view::SandboxPodKey;
+    use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
+        kube_status, pod_reply, scripted_kube_client,
+    };
+    use crate::controllers::substrate::kubernetes::test_substrate::{
+        TEST_SANDBOX_NAMESPACE, substrate_with_pod_cache_feed,
+    };
+    use crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row;
+    use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_test_sandbox_row(&db.pool, sandbox_id, "suspended").await?;
+
+    let pod_uid = Uuid::now_v7().to_string();
+    let pod_uid_for_api = pod_uid.clone();
+    let storage_uri = "s3://space-test/snap?region=us-east-1";
+    let pod_gets = Arc::new(AtomicUsize::new(0));
+    let pod_gets_for_api = Arc::clone(&pod_gets);
+    let pods_prefix = format!("/api/v1/namespaces/{TEST_SANDBOX_NAMESPACE}/pods/");
+    let (client, _log) = scripted_kube_client(move |req| {
+        if req.method == Method::GET && req.path.starts_with(&pods_prefix) {
+            if pod_gets_for_api.fetch_add(1, Ordering::SeqCst) == 0 {
+                kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+            } else {
+                let pod: k8s_openapi::api::core::v1::Pod =
+                    serde_json::from_value(serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "metadata": {
+                            "name": req.path.rsplit('/').next().unwrap_or("pod"),
+                            "namespace": TEST_SANDBOX_NAMESPACE,
+                            "uid": pod_uid_for_api,
+                            "annotations": {
+                                SandboxPodKey::SuspendRestoreStorageUri.as_str(): storage_uri,
+                            },
+                        },
+                        "status": {
+                            "phase": "Running",
+                            "podIP": "10.244.0.10",
+                        },
+                    }))
+                    .expect("valid pod fixture");
+                pod_reply(&pod)
+            }
+        } else {
+            kube_status(StatusCode::FORBIDDEN, "Forbidden")
+        }
+    });
+    let (substrate, _feed) =
+        substrate_with_pod_cache_feed(db.pool.clone(), client, 9090, Vec::new(), true);
+
+    let initial_claim = substrate
+        .store
+        .begin_restore_lifecycle(sandbox_id, false)
+        .await?;
+    let initial_token = initial_claim
+        .restore_lease_token()
+        .expect("fresh restore claim carries a lease token");
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(&db.pool)
+    .await?;
+    let exec = substrate
+        .store
+        .ensure_active_execution_row(sandbox_id)
+        .await?;
+    substrate
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            exec.generation,
+            Some(&pod_uid),
+            Some("10.244.0.10"),
+            None,
+        )
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET updated_at = NOW() - INTERVAL '301 seconds'
+          WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(sandbox_id)
+    .bind(exec.generation)
+    .execute(&db.pool)
+    .await?;
+    let sandbox = substrate.store.require_sandbox(sandbox_id).await?;
+
+    let err = substrate
+        .wake_execution_with_metric_identity(
+            &sandbox,
+            Duration::from_secs(5),
+            SandboxApiMetricIdentity::ecw("connect"),
+            RecoveryCharge::exempt_for_tests(),
+        )
+        .await
+        .expect_err("503 restore-annotation GET fails before Wake");
+    assert!(
+        matches!(&err, SubstrateError::Unavailable { message } if has_kube_api_error_marker(message)),
+        "expected Kubernetes-API Unavailable, got {err:?}"
+    );
+    assert_eq!(pod_gets.load(Ordering::SeqCst), 1);
+
+    let after_503 = substrate.store.require_sandbox(sandbox_id).await?;
+    assert_eq!(after_503.lifecycle, "restoring");
+    let failed_redrive_token: Option<Uuid> = sqlx::query_scalar(sql!(
+        "SELECT restore_lease_token FROM sandboxes WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_ne!(failed_redrive_token, Some(initial_token));
+
+    // Once the scripted pod GET recovers, the next attempt immediately claims a
+    // fresh redrive lease rather than joining the exited attempt's 60s TTL.
+    let next_claim = substrate
+        .store
+        .begin_restore_lifecycle(sandbox_id, false)
+        .await?;
+    let next_token = match next_claim {
+        RestoreClaim::RedroveRestoring {
+            restore_lease_token: Some(token),
+        } => token,
+        other => panic!("expected RedroveRestoring with lease token, got {other:?}"),
+    };
+    assert_ne!(Some(next_token), failed_redrive_token);
+    let recovered_plan = substrate
+        .suspend_restore_plan(&after_503, RestoreSnapshotChoice::SourceNodeOrFresh)
+        .await?;
+    assert_eq!(recovered_plan.storage_uri.as_deref(), Some(storage_uri));
+    assert_eq!(pod_gets.load(Ordering::SeqCst), 2);
+    Ok(())
+}

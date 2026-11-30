@@ -19,12 +19,13 @@ use pplx_space_internal_api_server::{
     ClusterApiService,
     proto::{
         GetQuarantineRecoveryPlanRequest, NodeRole as ProtoNodeRole, PublishNodeStateRequest,
-        PublishedSandboxState, cluster_api_server::ClusterApi,
+        PublishedSandboxState, PublishedTemplateState, cluster_api_server::ClusterApi,
     },
     publish_sandbox_states, publish_sandbox_states_with_retirement,
 };
 use pplx_space_net_common::proto::NetworkPolicySource;
 use pplx_space_policy_authority::PolicyAuthority;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{
     AbandonedRestoreRetirement, AutoLifecycleDeleteReceiptId, SandboxActivationAttemptId,
     SandboxId, SandboxLifecycle, SandboxQuarantineHistoryAction, SandboxQuarantineNextAction,
@@ -431,9 +432,9 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     failed.pod_uid = Some("pod-attempt-a".to_string());
     failed.activation_attempt_id = Some(k8s_attempt_id.to_string());
     failed.failure_reason = Some("internal runtime diagnostics".to_string());
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[failed]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[failed]).await?;
+    tx.commit().await?;
 
     let sqlx::types::Json(payload): sqlx::types::Json<serde_json::Value> =
         sqlx::query_scalar(sql!(
@@ -459,9 +460,9 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
 
     let mut degraded = published_sandbox_state(sandbox_id, "failed");
     degraded.state_degraded = true;
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[degraded]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[degraded]).await?;
+    tx.commit().await?;
 
     let preserved_generation: Option<i64> = sqlx::query_scalar(sql!(
         "SELECT jsonb_extract_path_text(observed_payload, $4::TEXT, $5::TEXT)::BIGINT
@@ -480,9 +481,9 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     let mut malformed = published_sandbox_state(sandbox_id, "failed");
     malformed.execution_generation = Some(8);
     malformed.pid = Some(u32::MAX);
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[malformed.clone()]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[malformed.clone()]).await?;
+    tx.commit().await?;
 
     let preserved_generation: Option<i64> = sqlx::query_scalar(sql!(
         "SELECT jsonb_extract_path_text(observed_payload, $4::TEXT, $5::TEXT)::BIGINT
@@ -499,9 +500,9 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     assert_eq!(preserved_generation, Some(7));
 
     malformed.status = Some("started".to_string());
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[malformed]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[malformed]).await?;
+    tx.commit().await?;
 
     let has_episode: bool = sqlx::query_scalar(sql!(
         "SELECT observed_payload ? $4::TEXT
@@ -543,9 +544,9 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     let mut direct_failed = published_sandbox_state(sandbox_id, "failed");
     direct_failed.execution_generation = Some(9);
     direct_failed.activation_attempt_id = Some(direct_attempt_id.to_string());
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[direct_failed.clone()]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[direct_failed.clone()]).await?;
+    tx.commit().await?;
 
     let (direct_generation, observed_attempt): (Option<i64>, Option<String>) =
         sqlx::query_as(sql!(
@@ -575,9 +576,9 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     assert_eq!(direct_status.as_deref(), Some("failed"));
 
     direct_failed.status = Some("started".to_string());
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[direct_failed]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[direct_failed]).await?;
+    tx.commit().await?;
 
     let has_episode: bool = sqlx::query_scalar(sql!(
         "SELECT observed_payload ? $4::TEXT
@@ -637,9 +638,9 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
             ..Default::default()
         },
     );
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[state.clone()]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
+    tx.commit().await?;
 
     let (payload, observed_generation, first_observed_at, first_updated_at): (
         serde_json::Value,
@@ -671,9 +672,9 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     assert_eq!(payload["other"]["value"], 1);
     assert_eq!(observed_generation, Some(42));
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[state.clone()]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
+    tx.commit().await?;
     let (unchanged_payload, unchanged_observed_at, unchanged_updated_at): (
         serde_json::Value,
         time::OffsetDateTime,
@@ -719,9 +720,9 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     .bind(sandbox_id.to_string())
     .fetch_one(&db.pool)
     .await?;
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[state.clone()]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
+    tx.commit().await?;
     let (refreshed_payload, refreshed_observed_at): (serde_json::Value, time::OffsetDateTime) =
         sqlx::query_as(
             "SELECT observed_payload, observed_at
@@ -745,9 +746,9 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
             ..Default::default()
         },
     );
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[state.clone()]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
+    tx.commit().await?;
     let preserved: Option<String> = sqlx::query_scalar(
         "SELECT observed_payload #>> '{quarantine_recovery,local_quarantine_id}'
            FROM node_facet_observed_status
@@ -769,9 +770,9 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
             ..Default::default()
         },
     );
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[state.clone()]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
+    tx.commit().await?;
     let (preserved_after_degraded_worker_pass, updated_network_tx_bytes): (
         Option<String>,
         Option<i64>,
@@ -798,9 +799,9 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     assert_eq!(updated_network_tx_bytes, Some(8_675_309));
 
     state.quarantine_recovery = None;
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[state]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[state]).await?;
+    tx.commit().await?;
     let cleared: bool = sqlx::query_scalar(
         "SELECT observed_payload ? 'quarantine_recovery'
            FROM node_facet_observed_status
@@ -853,9 +854,9 @@ async fn quarantine_recovery_observation_is_node_scoped_not_canonical_state() ->
             ..Default::default()
         },
     );
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, publishing_node_id, &[state]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, publishing_node_id, &[state]).await?;
+    tx.commit().await?;
 
     let observed_local_quarantine_id: Option<String> = sqlx::query_scalar(
         "SELECT observed_payload #>> '{quarantine_recovery,local_quarantine_id}'
@@ -881,14 +882,14 @@ async fn quarantine_recovery_observation_is_node_scoped_not_canonical_state() ->
             .await?;
     assert_ne!(canonical_node_id, Some(publishing_node_id));
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         publishing_node_id,
         &[absent_sandbox_state(sandbox_id)],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     let (payload, observed_generation): (serde_json::Value, Option<i64>) = sqlx::query_as(
         "SELECT observed_payload, observed_generation
@@ -935,9 +936,9 @@ async fn quarantine_recovery_observation_persists_and_clears_without_central_san
             ..Default::default()
         },
     );
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[state.clone()]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
+    tx.commit().await?;
 
     let observed_local_quarantine_id: Option<String> = sqlx::query_scalar(
         "SELECT observed_payload #>> '{quarantine_recovery,local_quarantine_id}'
@@ -958,9 +959,9 @@ async fn quarantine_recovery_observation_persists_and_clears_without_central_san
     );
 
     state.quarantine_recovery = None;
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[state]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[state]).await?;
+    tx.commit().await?;
 
     let recovery_key_present: Option<bool> = sqlx::query_scalar(
         "SELECT observed_payload ? 'quarantine_recovery'
@@ -994,10 +995,10 @@ async fn publish_updates_observed_state_without_writing_component_rows() -> Test
 
     let mut initial = published_sandbox_state(sandbox_id, "started");
     initial.execution = Some((&test_execution()).into());
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_sandbox_states(&mut conn, node_id, &[initial]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_sandbox_states(&mut tx, node_id, &[initial]).await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
-    drop(conn);
 
     let mut suspended = published_sandbox_state(sandbox_id, "suspended");
     suspended.execution = Some(
@@ -1013,10 +1014,10 @@ async fn publish_updates_observed_state_without_writing_component_rows() -> Test
         ))
             .into(),
     );
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_sandbox_states(&mut conn, node_id, &[suspended]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_sandbox_states(&mut tx, node_id, &[suspended]).await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
-    drop(conn);
 
     let (status, guest_arch, execution_metadata): (String, String, serde_json::Value) =
         sqlx::query_as(
@@ -1062,15 +1063,15 @@ async fn unknown_sandbox_publish_does_not_enqueue_desired_state() -> TestResult 
     let sandbox_id = SandboxId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "suspended")],
     )
     .await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
-    drop(conn);
 
     let observed_node_id: NodeId = sqlx::query_scalar(
         "SELECT node_id
@@ -1111,15 +1112,15 @@ async fn invalid_spaced_version_does_not_fail_sandbox_publish_batch() -> TestRes
     let mut valid_version_state = published_sandbox_state(valid_version_sandbox_id, "started");
     valid_version_state.spaced_version = Some("0.1.2".to_string());
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[invalid_version_state, valid_version_state],
     )
     .await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 2);
-    drop(conn);
 
     let invalid_stored_version: Option<String> = sqlx::query_scalar(
         "SELECT spaced_version
@@ -1153,15 +1154,15 @@ async fn assigned_sandbox_publish_enqueues_desired_state_once() -> TestResult {
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "started")],
     )
     .await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
-    drop(conn);
 
     let desired_state_queued: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)
@@ -1191,15 +1192,15 @@ async fn assigned_sandbox_publish_enqueues_desired_state_once() -> TestResult {
     .await?;
     assert_eq!(network_policy_queued, 1);
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "started")],
     )
     .await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
-    drop(conn);
 
     let queue_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)
@@ -1226,11 +1227,11 @@ async fn repeated_sandbox_publish_does_not_rewrite_observed_state() -> TestResul
     let mut state = published_sandbox_state(sandbox_id, "started");
     state.execution = Some((&test_execution()).into());
     state.state_changed_at = Some(timestamp(1_234_567));
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_sandbox_states(&mut conn, node_id, &[state.clone()]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
     assert_eq!(accepted.post_commit_state_convergence.len(), 1);
-    drop(conn);
 
     sqlx::query(
         "UPDATE sandbox_observed_states
@@ -1241,11 +1242,11 @@ async fn repeated_sandbox_publish_does_not_rewrite_observed_state() -> TestResul
     .execute(&db.pool)
     .await?;
 
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_sandbox_states(&mut conn, node_id, &[state]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_sandbox_states(&mut tx, node_id, &[state]).await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
     assert!(accepted.post_commit_state_convergence.is_empty());
-    drop(conn);
 
     let updated_at: String = sqlx::query_scalar(
         "SELECT updated_at::TEXT
@@ -1274,9 +1275,9 @@ async fn sandbox_publish_without_disk_usage_preserves_last_measurement() -> Test
 
     let mut measured = published_sandbox_state(sandbox_id, "started");
     measured.disk_usage_bytes = Some(42);
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[measured]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[measured]).await?;
+    tx.commit().await?;
 
     sqlx::query(
         "UPDATE sandbox_observed_states
@@ -1287,14 +1288,14 @@ async fn sandbox_publish_without_disk_usage_preserves_last_measurement() -> Test
     .execute(&db.pool)
     .await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "started")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     let unchanged: (Option<i64>, String) = sqlx::query_as(
         "SELECT disk_usage_bytes, updated_at::TEXT
@@ -1307,14 +1308,14 @@ async fn sandbox_publish_without_disk_usage_preserves_last_measurement() -> Test
     assert_eq!(unchanged.0, Some(42));
     assert!(unchanged.1.starts_with("2026-01-01 00:00:00"));
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "suspended")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     let observed: (Option<i64>, Option<String>) = sqlx::query_as(
         "SELECT disk_usage_bytes, status
@@ -1338,15 +1339,15 @@ async fn inventory_publish_without_policy_does_not_write_network_policy_facet() 
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "started")],
     )
     .await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
-    drop(conn);
 
     assert_eq!(
         network_policy_facet_count(&db.pool, node_id, sandbox_id).await?,
@@ -1375,14 +1376,14 @@ async fn inventory_publish_preserves_existing_network_policy_projection() -> Tes
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     let element = NetworkPolicyTarget::sandbox(sandbox_id).as_element_string();
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state_with_network_policy(sandbox_id, 7)],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     sqlx::query(
         "UPDATE node_facet_observed_status
@@ -1397,14 +1398,14 @@ async fn inventory_publish_preserves_existing_network_policy_projection() -> Tes
     .execute(&db.pool)
     .await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "started")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     let (generation, updated_at, observed_authority): (Option<i64>, String, Option<String>) =
         sqlx::query_as(
@@ -1442,22 +1443,22 @@ async fn absent_sandbox_publish_removes_network_policy_facet() -> TestResult {
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state_with_network_policy(sandbox_id, 7)],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
     assert_eq!(
         network_policy_facet_count(&db.pool, node_id, sandbox_id).await?,
         1
     );
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[absent_sandbox_state(sandbox_id)]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[absent_sandbox_state(sandbox_id)]).await?;
+    tx.commit().await?;
 
     assert_eq!(
         network_policy_facet_count(&db.pool, node_id, sandbox_id).await?,
@@ -1477,10 +1478,10 @@ async fn changed_sandbox_publish_updates_observed_state() -> TestResult {
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let state = published_sandbox_state(sandbox_id, "started");
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_sandbox_states(&mut conn, node_id, &[state]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_sandbox_states(&mut tx, node_id, &[state]).await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
-    drop(conn);
 
     sqlx::query(
         "UPDATE sandbox_observed_states
@@ -1493,10 +1494,10 @@ async fn changed_sandbox_publish_updates_observed_state() -> TestResult {
 
     let mut changed = published_sandbox_state(sandbox_id, "started");
     changed.content_hash = Some("sha256:changed".to_string());
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_sandbox_states(&mut conn, node_id, &[changed]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_sandbox_states(&mut tx, node_id, &[changed]).await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
-    drop(conn);
 
     let (image_hash, updated_at): (Option<String>, String) = sqlx::query_as(
         "SELECT image_hash, updated_at::TEXT
@@ -1534,15 +1535,15 @@ async fn sandbox_publish_claims_observed_row_from_previous_node() -> TestResult 
     .execute(&db.pool)
     .await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         active_node_id,
         &[published_sandbox_state(sandbox_id, "started")],
     )
     .await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
-    drop(conn);
 
     let observed_node_id: NodeId = sqlx::query_scalar(
         "SELECT node_id
@@ -1612,16 +1613,18 @@ async fn concurrent_unknown_sandbox_publish_applies_losing_insert_as_update() ->
     let fast_publish = tokio::spawn(async move {
         let mut state = published_sandbox_state(sandbox_id, "started");
         state.content_hash = Some("sha256:fast".to_string());
-        let mut conn = fast_pool.acquire().await?;
-        publish_sandbox_states(&mut conn, fast_node_id, &[state]).await?;
+        let mut tx = Db::from(fast_pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, fast_node_id, &[state]).await?;
+        tx.commit().await?;
         TestResult::Ok(())
     });
     let slow_pool = db.pool.clone();
     let slow_publish = tokio::spawn(async move {
         let mut state = published_sandbox_state(sandbox_id, "started");
         state.content_hash = Some("sha256:slow".to_string());
-        let mut conn = slow_pool.acquire().await?;
-        publish_sandbox_states(&mut conn, slow_node_id, &[state]).await?;
+        let mut tx = Db::from(slow_pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, slow_node_id, &[state]).await?;
+        tx.commit().await?;
         TestResult::Ok(())
     });
 
@@ -1679,13 +1682,14 @@ async fn publishing_owned_suspended_sandbox_without_durable_snapshot_preserves_c
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.1")).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "suspended")],
     )
     .await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 1);
     let (sandbox_lifecycle, placement, active_node_id, observed_status) =
@@ -1749,13 +1753,14 @@ async fn publishing_owned_suspended_sandbox_with_current_durable_snapshot_projec
     .await?;
     insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "suspended")],
     )
     .await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 1);
     let (sandbox_lifecycle, placement, active_node_id, target_node_id, observed_status) =
@@ -1850,9 +1855,9 @@ async fn publishing_owned_suspended_sandbox_retires_warm_pool_receipt() -> TestR
     insert_pool_slot_receipt(&db.pool, retired_sandbox_id, "bound").await?;
     insert_pool_slot_receipt(&db.pool, cleanup_pending_sandbox_id, "cleanup_pending").await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[
             published_sandbox_state(retired_sandbox_id, "suspended"),
@@ -1860,6 +1865,7 @@ async fn publishing_owned_suspended_sandbox_retires_warm_pool_receipt() -> TestR
         ],
     )
     .await?;
+    tx.commit().await?;
     assert_eq!(accepted.accepted, 2);
 
     let lifecycles: Vec<String> = sqlx::query_scalar(
@@ -1898,14 +1904,14 @@ async fn publishing_suspended_node_state_does_not_finalize_api_owned_suspend() -
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.3")).await?;
     insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "suspended")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     // A crash-suspend publish without an accompanying durable snapshot must
     // not finalize: lifecycle stays `suspending` and the execution stays
@@ -1939,9 +1945,9 @@ async fn publishing_suspended_node_state_cannot_pin_a_deleting_snapshot() -> Tes
     published.current_local_artifact_origin =
         Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[published]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[published]).await?;
+    tx.commit().await?;
 
     let (lifecycle, execution_active, execution_state, current_artifact): (
         String,
@@ -2000,9 +2006,9 @@ async fn publishing_suspended_node_state_accepts_a_ready_copy_of_a_deleting_arti
     published.current_local_artifact_origin =
         Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[published]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[published]).await?;
+    tx.commit().await?;
 
     let row = sandbox_execution_artifact_row(&db.pool, sandbox_id).await?;
     assert_eq!(row.lifecycle, "suspended");
@@ -2037,9 +2043,9 @@ async fn publishing_suspended_node_state_with_mismatched_execution_identity_pres
     published.current_local_artifact_origin =
         Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[published]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[published]).await?;
+    tx.commit().await?;
 
     // A mismatched execution identity must not finalize: lifecycle stays
     // `suspending` and the execution stays owned (`active`).
@@ -2073,9 +2079,9 @@ async fn publishing_local_suspend_handoff_records_only_kubernetes_rows() -> Test
         sandboxes.push((sandbox_id, managed_by == "k8s"));
     }
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &published).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &published).await?;
+    tx.commit().await?;
 
     for (sandbox_id, recorded) in sandboxes {
         let handoff: bool = sqlx::query_scalar(sql!(
@@ -2120,9 +2126,9 @@ async fn publishing_local_suspend_handoff_clears_once_node_reports_running() -> 
 
     let mut handoffs = Vec::new();
     for published in [suspended, running] {
-        let mut conn = db.pool.acquire().await?;
-        publish_sandbox_states(&mut conn, node_id, &[published]).await?;
-        drop(conn);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[published]).await?;
+        tx.commit().await?;
         let handoff: bool = sqlx::query_scalar(sql!(
             "SELECT EXISTS (
                  SELECT 1 FROM node_facet_observed_status
@@ -2171,9 +2177,9 @@ async fn publishing_exact_suspend_recovers_execution_with_cleared_pod_uid() -> T
     published.current_local_artifact_origin =
         Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[published]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[published]).await?;
+    tx.commit().await?;
 
     // The exact-generation match recovers and finalizes the execution:
     // `suspended`/inactive/`suspended` state, with the (now cleared) pod uid
@@ -2202,9 +2208,9 @@ async fn publishing_suspended_node_state_finalizes_committed_suspend() -> TestRe
     published.current_local_artifact_origin =
         Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[published]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[published]).await?;
+    tx.commit().await?;
 
     // A committed suspend must finalize AND release placement: `suspended`,
     // `unplaced`, no `active_node_id`, execution inactive/`suspended`. None
@@ -2243,9 +2249,9 @@ async fn publishing_suspended_node_state_with_mismatched_artifact_preserves_susp
         published.current_local_artifact_kind = Some(kind as i32);
         published.current_local_artifact_origin = Some(origin as i32);
 
-        let mut conn = db.pool.acquire().await?;
-        publish_sandbox_states(&mut conn, node_id, &[published]).await?;
-        drop(conn);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[published]).await?;
+        tx.commit().await?;
 
         // A mismatched artifact (wrong kind or origin) must preserve the
         // in-flight suspend: `suspending`/still-`active` execution, for
@@ -2268,14 +2274,14 @@ async fn publishing_suspended_node_state_without_committed_artifact_preserves_su
     insert_k8s_execution(&db.pool, sandbox_id, 1, "suspended", Some("100.64.0.5")).await?;
     insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "suspended")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     // Without a committed artifact, the suspend cannot finalize: lifecycle
     // stays `suspending` with the execution still `active`.
@@ -2294,14 +2300,14 @@ async fn publishing_stopped_node_state_does_not_override_api_owned_suspend() -> 
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.6")).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let outcome = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "stopped")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     assert_eq!(outcome.accepted, 1);
     // A `stopped` node publish must not override an API-owned suspend:
@@ -2321,13 +2327,14 @@ async fn publishing_owned_stopped_sandbox_promotes_central_lifecycle() -> TestRe
     insert_active_sandbox_with_managed_by(&db.pool, sandbox_id, node_id, "suspended", "space")
         .await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "stopped")],
     )
     .await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 1);
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "stopped");
@@ -2352,9 +2359,9 @@ async fn publishing_absent_stopped_space_sandbox_deletes_central_row() -> TestRe
     insert_pool_slot_receipt(&db.pool, sandbox_id, "bound").await?;
     insert_pool_slot_receipt(&db.pool, k8s_sandbox_id, "bound").await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[
             published_sandbox_state(sandbox_id, "stopped"),
@@ -2362,8 +2369,10 @@ async fn publishing_absent_stopped_space_sandbox_deletes_central_row() -> TestRe
         ],
     )
     .await?;
+    tx.commit().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[
             absent_sandbox_state(sandbox_id),
@@ -2371,6 +2380,7 @@ async fn publishing_absent_stopped_space_sandbox_deletes_central_row() -> TestRe
         ],
     )
     .await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 2);
     assert!(!sandbox_exists(&db.pool, sandbox_id).await?);
@@ -2411,9 +2421,9 @@ async fn publishing_absent_released_stopped_sandbox_keeps_it_and_its_artifact() 
     )
     .await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[
             absent_sandbox_state(released_id),
@@ -2421,7 +2431,7 @@ async fn publishing_absent_released_stopped_sandbox_keeps_it_and_its_artifact() 
         ],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     assert_eq!(sandbox_lifecycle(&db.pool, released_id).await?, "stopped");
     let live_locations: i64 = sqlx::query_scalar(
@@ -2454,9 +2464,9 @@ async fn publish_sandbox_state_updates_central_last_used_at() -> TestResult {
     let mut state = published_sandbox_state(sandbox_id, "started");
     state.last_used_at = Some(timestamp(1_800_000_000));
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[state]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[state]).await?;
+    tx.commit().await?;
 
     let last_used_at = sandbox_last_used_at(&db.pool, sandbox_id)
         .await?
@@ -2483,14 +2493,14 @@ async fn publish_sandbox_state_updates_activity_clocks_without_touching_updated_
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     set_sandbox_updated_at_for_test(&db.pool, sandbox_id, original_updated_at).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "started")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
     assert_eq!(
         sandbox_activity_at(&db.pool, sandbox_id).await?,
         (None, None, None),
@@ -2501,9 +2511,9 @@ async fn publish_sandbox_state_updates_activity_clocks_without_touching_updated_
     state.last_access_at = Some(timestamp(1_800_000_000));
     state.last_command_at = Some(timestamp(1_800_000_120));
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[state]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[state]).await?;
+    tx.commit().await?;
 
     let (last_used_at, last_access_at, last_command_at) =
         sandbox_activity_at(&db.pool, sandbox_id).await?;
@@ -2531,9 +2541,9 @@ async fn publish_sandbox_state_updates_activity_clocks_without_touching_updated_
     foreign_state.last_used_at = Some(timestamp(1_900_000_000));
     foreign_state.last_access_at = Some(timestamp(1_900_000_000));
     foreign_state.last_command_at = Some(timestamp(1_900_000_000));
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, foreign_node, &[foreign_state]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, foreign_node, &[foreign_state]).await?;
+    tx.commit().await?;
     assert_eq!(
         sandbox_activity_at(&db.pool, sandbox_id).await?,
         (last_used_at, last_access_at, last_command_at),
@@ -2600,9 +2610,9 @@ async fn publish_sandbox_state_records_the_idle_deadline_without_touching_update
     ] {
         let mut state = published_sandbox_state(sandbox_id, "started");
         state.next_auto_event_at = published.map(timestamp);
-        let mut conn = db.pool.acquire().await?;
-        publish_sandbox_states(&mut conn, node_id, &[state]).await?;
-        drop(conn);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[state]).await?;
+        tx.commit().await?;
         assert_eq!(
             sandbox_idle_deadline(&db.pool, sandbox_id).await?,
             recorded,
@@ -2614,9 +2624,9 @@ async fn publish_sandbox_state_records_the_idle_deadline_without_touching_update
     insert_ready_worker_node(&db.pool, foreign_node).await?;
     let mut foreign_state = published_sandbox_state(sandbox_id, "started");
     foreign_state.next_auto_event_at = Some(timestamp(1_900_000_000));
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, foreign_node, &[foreign_state]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, foreign_node, &[foreign_state]).await?;
+    tx.commit().await?;
     assert_eq!(
         sandbox_idle_deadline(&db.pool, sandbox_id).await?,
         None,
@@ -2652,12 +2662,18 @@ async fn publish_sandbox_state_throttles_central_last_used_at() -> TestResult {
     let mut older = published_sandbox_state(sandbox_id, "started");
     older.last_used_at = Some(timestamp(1_799_999_000));
 
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[initial]).await?;
-    publish_sandbox_states(&mut conn, node_id, &[fresh]).await?;
-    publish_sandbox_states(&mut conn, node_id, &[newer]).await?;
-    publish_sandbox_states(&mut conn, node_id, &[older]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[initial]).await?;
+    tx.commit().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[fresh]).await?;
+    tx.commit().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[newer]).await?;
+    tx.commit().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[older]).await?;
+    tx.commit().await?;
 
     let last_used_at = sandbox_last_used_at(&db.pool, sandbox_id)
         .await?
@@ -2676,9 +2692,10 @@ async fn publishing_owned_failed_sandbox_marks_central_lifecycle_failed() -> Tes
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_sandbox_states(&mut conn, node_id, &[failed_sandbox_state(sandbox_id)]).await?;
+        publish_sandbox_states(&mut tx, node_id, &[failed_sandbox_state(sandbox_id)]).await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 1);
     let (sandbox_lifecycle, observed_status, failure_reason) =
@@ -2712,10 +2729,10 @@ async fn publishing_owned_quarantined_sandbox_marks_central_lifecycle_and_record
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_sandbox_states(&mut conn, node_id, &[quarantined_sandbox_state(sandbox_id)])
-            .await?;
+        publish_sandbox_states(&mut tx, node_id, &[quarantined_sandbox_state(sandbox_id)]).await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 1);
     let (
@@ -2796,8 +2813,9 @@ async fn publishing_unknown_quarantine_reason_downgrades_without_rejecting_batch
 
     let mut state = quarantined_sandbox_state(sandbox_id);
     state.quarantine_reason_code = Some("reason_added_by_newer_node".to_string());
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_sandbox_states(&mut conn, node_id, &[state]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_sandbox_states(&mut tx, node_id, &[state]).await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 1);
     let (lifecycle, source, reason_code) = sqlx::query_as::<_, (String, String, String)>(
@@ -2830,11 +2848,11 @@ async fn node_inventory_recovers_pause_failed_quarantine_to_reported_lifecycle()
         let mut quarantined = quarantined_sandbox_state(sandbox_id);
         quarantined.quarantine_reason_code =
             Some(SandboxQuarantineReasonCode::PauseFailed.to_string());
-        let mut conn = db.pool.acquire().await?;
-        publish_sandbox_states(&mut conn, node_id, &[quarantined]).await?;
-        drop(conn);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
+        tx.commit().await?;
 
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         let outcome = publish_sandbox_states(
             &mut tx,
             node_id,
@@ -2844,7 +2862,7 @@ async fn node_inventory_recovers_pause_failed_quarantine_to_reported_lifecycle()
         tx.commit().await?;
         assert_eq!(outcome.post_commit_events.len(), 1);
 
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         let replay = publish_sandbox_states(
             &mut tx,
             node_id,
@@ -2942,8 +2960,9 @@ async fn node_inventory_only_recovers_sbx_manager_pause_failed_quarantines() -> 
         insert_active_sandbox(&db.pool, sandbox_id, owner_node_id, "started").await?;
         let mut quarantined = quarantined_sandbox_state(sandbox_id);
         quarantined.quarantine_reason_code = Some(reason_code.to_string());
-        let mut conn = db.pool.acquire().await?;
-        publish_sandbox_states(&mut conn, owner_node_id, &[quarantined]).await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, owner_node_id, &[quarantined]).await?;
+        tx.commit().await?;
         sqlx::query(sql!(
             "UPDATE sandbox_quarantine_state
                 SET source = $2
@@ -2951,10 +2970,9 @@ async fn node_inventory_only_recovers_sbx_manager_pause_failed_quarantines() -> 
         ))
         .bind(sandbox_id)
         .bind(source.as_str())
-        .execute(&mut *conn)
+        .execute(&db.pool)
         .await?;
-        drop(conn);
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         let outcome = publish_sandbox_states(
             &mut tx,
             node_id,
@@ -2989,8 +3007,9 @@ async fn node_publish_recovers_pause_failed_rows_past_a_non_canonical_one() -> T
         let mut quarantined = quarantined_sandbox_state(sandbox_id);
         quarantined.quarantine_reason_code =
             Some(SandboxQuarantineReasonCode::PauseFailed.to_string());
-        let mut conn = db.pool.acquire().await?;
-        publish_sandbox_states(&mut conn, node_id, &[quarantined]).await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
+        tx.commit().await?;
     }
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle = ' Quarantined' WHERE id = $1"
@@ -3088,16 +3107,18 @@ async fn recovery_receipt_converges_each_safe_pre_resume_failure_to_suspended() 
 
         let mut quarantined = quarantined_sandbox_state(sandbox_id);
         quarantined.quarantine_reason_code = Some(reason_code.to_string());
-        let mut conn = db.pool.acquire().await?;
-        publish_sandbox_states(&mut conn, node_id, &[quarantined]).await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
+        tx.commit().await?;
         let receipt_id = sqlx::query_scalar::<_, Uuid>(
             "SELECT quarantine_id FROM sandbox_quarantine_state WHERE sandbox_id = $1",
         )
         .bind(sandbox_id)
         .fetch_one(&db.pool)
         .await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_sandbox_states(
-            &mut conn,
+            &mut tx,
             node_id,
             &[recovered_suspended_state(
                 sandbox_id,
@@ -3109,6 +3130,7 @@ async fn recovery_receipt_converges_each_safe_pre_resume_failure_to_suspended() 
             )],
         )
         .await?;
+        tx.commit().await?;
 
         assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "suspended");
         let quarantine_exists = sqlx::query_scalar::<_, bool>(
@@ -3147,8 +3169,9 @@ async fn recovery_plan_binds_node_episode_generation_and_exact_artifact() -> Tes
     let reason_code = SandboxQuarantineReasonCode::RestorePrepareFailed;
     let mut quarantined = quarantined_sandbox_state(sandbox_id);
     quarantined.quarantine_reason_code = Some(reason_code.to_string());
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[quarantined]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
+    tx.commit().await?;
     let quarantine_id = sqlx::query_scalar::<_, Uuid>(
         "SELECT quarantine_id FROM sandbox_quarantine_state WHERE sandbox_id = $1",
     )
@@ -3240,8 +3263,9 @@ async fn recovery_plan_preserves_known_rejection_distinctions() -> TestResult {
     let mut quarantined = quarantined_sandbox_state(sandbox_id);
     quarantined.quarantine_reason_code =
         Some(SandboxQuarantineReasonCode::RestorePrepareFailed.to_string());
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[quarantined]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
+    tx.commit().await?;
 
     sqlx::query("UPDATE sandboxes SET active_node_id = NULL WHERE id = $1")
         .bind(sandbox_id)
@@ -3416,8 +3440,9 @@ async fn pre_quarantine_recovery_ignores_only_failed_retry_of_same_artifact() ->
     let reason_code = SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let mut quarantined = quarantined_sandbox_state(sandbox_id);
     quarantined.quarantine_reason_code = Some(reason_code.to_string());
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[quarantined]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
+    tx.commit().await?;
     let service = ClusterApiService::new(db.pool.clone());
 
     let plan = service
@@ -3470,8 +3495,9 @@ async fn recovery_plan_supports_current_legacy_snapshot_without_artifact_identit
     let reason_code = SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let mut quarantined = quarantined_sandbox_state(sandbox_id);
     quarantined.quarantine_reason_code = Some(reason_code.to_string());
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[quarantined]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
+    tx.commit().await?;
 
     let service = ClusterApiService::new(db.pool.clone());
     let plan = service
@@ -3514,8 +3540,9 @@ async fn legacy_recovery_receipt_converges_orphan_quarantine_to_suspended() -> T
     let mut quarantined = quarantined_sandbox_state(sandbox_id);
     quarantined.quarantine_reason_code =
         Some(SandboxQuarantineReasonCode::OrphanedSandboxRowMissing.to_string());
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[quarantined]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
+    tx.commit().await?;
     let receipt_id = sqlx::query_scalar::<_, Uuid>(
         "SELECT quarantine_id FROM sandbox_quarantine_state WHERE sandbox_id = $1",
     )
@@ -3523,12 +3550,14 @@ async fn legacy_recovery_receipt_converges_orphan_quarantine_to_suspended() -> T
     .fetch_one(&db.pool)
     .await?;
 
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[recovered_legacy_suspended_state(sandbox_id, receipt_id, 13)],
     )
     .await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 1);
     let (lifecycle, current_local_artifact_id): (String, Option<LocalArtifactId>) = sqlx::query_as(
@@ -3580,9 +3609,9 @@ async fn unfenced_recovery_receipt_preserves_new_restore_without_blocking_ordina
     let local_artifact_id = snapshot_local_artifact_id(&db.pool, snapshot_id).await?;
     pin_suspend_snapshot_artifact(&db.pool, sandbox_id, snapshot_id).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[recovered_suspended_state(
             sandbox_id,
@@ -3594,6 +3623,7 @@ async fn unfenced_recovery_receipt_preserves_new_restore_without_blocking_ordina
         )],
     )
     .await?;
+    tx.commit().await?;
 
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "restoring");
     let active_generation = sqlx::query_scalar::<_, i64>(
@@ -3619,8 +3649,9 @@ async fn unfenced_recovery_receipt_preserves_new_restore_without_blocking_ordina
         insert_ready_suspend_snapshot(&db.pool, missed_quarantine_id, node_id).await?;
     let missed_local_artifact_id = snapshot_local_artifact_id(&db.pool, snapshot_id).await?;
     pin_suspend_snapshot_artifact(&db.pool, missed_quarantine_id, snapshot_id).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[recovered_suspended_state(
             missed_quarantine_id,
@@ -3632,6 +3663,7 @@ async fn unfenced_recovery_receipt_preserves_new_restore_without_blocking_ordina
         )],
     )
     .await?;
+    tx.commit().await?;
     assert_eq!(
         sandbox_lifecycle(&db.pool, missed_quarantine_id).await?,
         "restoring",
@@ -3645,8 +3677,9 @@ async fn unfenced_recovery_receipt_preserves_new_restore_without_blocking_ordina
         insert_ready_suspend_snapshot(&db.pool, ordinary_id, node_id).await?;
     let ordinary_local_artifact_id =
         snapshot_local_artifact_id(&db.pool, ordinary_snapshot_id).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[recovered_suspended_state(
             ordinary_id,
@@ -3658,6 +3691,7 @@ async fn unfenced_recovery_receipt_preserves_new_restore_without_blocking_ordina
         )],
     )
     .await?;
+    tx.commit().await?;
 
     assert_eq!(sandbox_lifecycle(&db.pool, ordinary_id).await?, "suspended");
     Ok(())
@@ -3700,9 +3734,10 @@ async fn forward_compatible_transition_reason_does_not_wedge_rollback_or_healthy
     let mut malformed_core = published_sandbox_state(SandboxId::new(), "started");
     malformed_core.pid = Some(u32::MAX);
     let healthy = published_sandbox_state(healthy_id, "started");
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let outcome =
-        publish_sandbox_states(&mut conn, node_id, &[malformed, malformed_core, healthy]).await?;
+        publish_sandbox_states(&mut tx, node_id, &[malformed, malformed_core, healthy]).await?;
+    tx.commit().await?;
 
     assert_eq!(outcome.accepted, 3);
     let still_active = sqlx::query_scalar::<_, bool>(
@@ -3732,8 +3767,9 @@ async fn degraded_publication_updates_presence_and_state_without_erasing_richer_
     insert_ready_worker_node(&db.pool, node_id).await?;
 
     let initial = published_sandbox_state(sandbox_id, "started");
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[initial]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[initial]).await?;
+    tx.commit().await?;
 
     let degraded = PublishedSandboxState {
         sandbox_id: sandbox_id.to_string(),
@@ -3742,7 +3778,9 @@ async fn degraded_publication_updates_presence_and_state_without_erasing_richer_
         state_degraded: true,
         ..PublishedSandboxState::default()
     };
-    let outcome = publish_sandbox_states(&mut conn, node_id, &[degraded]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let outcome = publish_sandbox_states(&mut tx, node_id, &[degraded]).await?;
+    tx.commit().await?;
     assert_eq!(outcome.accepted, 1);
 
     let observed =
@@ -3950,14 +3988,15 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
             activation_attempt_id,
             reason_code,
         );
-        let mut conn = db.pool.acquire().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         let outcome = publish_sandbox_states_with_retirement(
-            &mut conn,
+            &mut tx,
             node_id,
             std::slice::from_ref(&receipt),
             retirement,
         )
         .await?;
+        tx.commit().await?;
         assert_eq!(outcome.post_commit_events.len(), 1);
         assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, target);
         let (placement, active_node_id, target_node_id) =
@@ -4007,9 +4046,11 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
         }
         assert!(pod_ip.is_none());
 
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         let replay =
-            publish_sandbox_states_with_retirement(&mut conn, node_id, &[receipt], retirement)
+            publish_sandbox_states_with_retirement(&mut tx, node_id, &[receipt], retirement)
                 .await?;
+        tx.commit().await?;
         assert!(replay.post_commit_events.is_empty());
     }
 
@@ -4034,8 +4075,9 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
         Uuid::now_v7(),
         SandboxQuarantineReasonCode::ColdActivationInterrupted,
     );
-    let mut conn = db.pool.acquire().await?;
-    let outcome = publish_sandbox_states(&mut conn, node_id, &[stale_receipt]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let outcome = publish_sandbox_states(&mut tx, node_id, &[stale_receipt]).await?;
+    tx.commit().await?;
     assert!(outcome.post_commit_events.is_empty());
     assert_eq!(sandbox_lifecycle(&db.pool, stale_id).await?, "stopped");
     let newer_execution_active = sqlx::query_scalar::<_, bool>(
@@ -4322,8 +4364,9 @@ async fn split_operation_receipt_expiry_does_not_converge_proof() -> TestResult 
         };
         // Repeated inventory and expired ownership do not turn route A into evidence for B.
         for _ in 0..3 {
-            let mut conn = db.pool.acquire().await?;
-            publish_sandbox_states(&mut conn, node_id, &[receipt(route_a)]).await?;
+            let mut tx = Db::from(db.pool.clone()).begin().await?;
+            publish_sandbox_states(&mut tx, node_id, &[receipt(route_a)]).await?;
+            tx.commit().await?;
         }
         let read = || {
             sqlx::query_as::<_, (bool, Option<Uuid>, Option<Uuid>)>(sql!(
@@ -4335,8 +4378,9 @@ async fn split_operation_receipt_expiry_does_not_converge_proof() -> TestResult 
         };
         assert_eq!(read().await?, (true, Some(route_a), Some(operation_b)));
         assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "stopped");
-        let mut conn = db.pool.acquire().await?;
-        publish_sandbox_states(&mut conn, node_id, &[receipt(operation_b)]).await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[receipt(operation_b)]).await?;
+        tx.commit().await?;
         let (active, route, operation) = read().await?;
         assert_eq!(route, Some(route_a));
         if rollback {
@@ -4386,8 +4430,9 @@ async fn activation_completion_receipt_converges_and_releases_only_its_attempt()
         activation_completed_state(sandbox_id, Uuid::now_v7(), "started", 7, attempt_a);
     receipt.transition_receipt.as_mut().unwrap().reason_code =
         "diagnostic_added_by_newer_worker".to_string();
-    let mut conn = db.pool.acquire().await?;
-    publish_sandbox_states(&mut conn, node_id, &[receipt.clone()]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[receipt.clone()]).await?;
+    tx.commit().await?;
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "stopped");
     let still_owned = sqlx::query_scalar::<_, Option<Uuid>>(
         "SELECT activation_attempt_id
@@ -4426,7 +4471,9 @@ async fn activation_completion_receipt_converges_and_releases_only_its_attempt()
     );
     // A legacy route-less resident must retain its operation until the API's
     // post-ack route publication CAS can still match that operation owner.
-    publish_sandbox_states(&mut conn, node_id, &[receipt.clone()]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[receipt.clone()]).await?;
+    tx.commit().await?;
     let unpublished_owner: Option<Uuid> = sqlx::query_scalar(sql!(
         "SELECT activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 7"
     )).bind(sandbox_id).fetch_one(&db.pool).await?;
@@ -4439,7 +4486,9 @@ async fn activation_completion_receipt_converges_and_releases_only_its_attempt()
     .bind(attempt_a)
     .execute(&db.pool)
     .await?;
-    publish_sandbox_states(&mut conn, node_id, &[receipt.clone()]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[receipt.clone()]).await?;
+    tx.commit().await?;
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "started");
     let released = sqlx::query_scalar::<_, Option<Uuid>>(
         "SELECT activation_attempt_id
@@ -4463,7 +4512,9 @@ async fn activation_completion_receipt_converges_and_releases_only_its_attempt()
     .bind(attempt_b)
     .execute(&db.pool)
     .await?;
-    publish_sandbox_states(&mut conn, node_id, &[receipt]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[receipt]).await?;
+    tx.commit().await?;
     let current = sqlx::query_scalar::<_, Option<Uuid>>(
         "SELECT activation_attempt_id
            FROM sandbox_k8s_executions
@@ -4508,9 +4559,9 @@ async fn activation_completion_receipt_cannot_overwrite_a_newer_suspend_claim() 
             7,
             activation_attempt_id,
         );
-        let mut conn = db.pool.acquire().await?;
-        publish_sandbox_states(&mut conn, node_id, &[receipt]).await?;
-        drop(conn);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[receipt]).await?;
+        tx.commit().await?;
 
         assert_eq!(
             sandbox_lifecycle(&db.pool, sandbox_id).await?,
@@ -4546,13 +4597,14 @@ async fn publishing_failed_sandbox_from_non_active_node_does_not_mark_central_li
     insert_ready_worker_node(&db.pool, publishing_node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, active_node_id, "started").await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         publishing_node_id,
         &[failed_sandbox_state(sandbox_id)],
     )
     .await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 0);
     let sandbox_lifecycle =
@@ -4576,9 +4628,10 @@ async fn publishing_direct_failed_sandbox_does_not_mark_central_lifecycle_failed
     insert_active_sandbox_with_managed_by(&db.pool, sandbox_id, node_id, "started", "space")
         .await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_sandbox_states(&mut conn, node_id, &[failed_sandbox_state(sandbox_id)]).await?;
+        publish_sandbox_states(&mut tx, node_id, &[failed_sandbox_state(sandbox_id)]).await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 1);
     let (sandbox_lifecycle, observed_status) = sqlx::query_as::<_, (String, String)>(
@@ -4606,9 +4659,10 @@ async fn publishing_failed_sandbox_does_not_override_deleting() -> TestResult {
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "deleting").await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_sandbox_states(&mut conn, node_id, &[failed_sandbox_state(sandbox_id)]).await?;
+        publish_sandbox_states(&mut tx, node_id, &[failed_sandbox_state(sandbox_id)]).await?;
+    tx.commit().await?;
 
     assert_eq!(accepted.accepted, 1);
     let (sandbox_lifecycle, observed_status) = sqlx::query_as::<_, (String, String)>(
@@ -4645,9 +4699,9 @@ async fn publishing_owned_started_sandbox_leaves_unroutable_restoring_lifecycle(
         insert_k8s_execution(&db.pool, id, 7, "creating", None).await?;
     }
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[
             published_sandbox_state(sandbox_id, "started"),
@@ -4655,7 +4709,7 @@ async fn publishing_owned_started_sandbox_leaves_unroutable_restoring_lifecycle(
         ],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "restoring");
     assert_eq!(
@@ -4679,14 +4733,14 @@ async fn publishing_owned_started_sandbox_converges_restoring_lifecycle() -> Tes
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 7, "running", Some("100.64.10.7")).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "started")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "started");
     Ok(())
@@ -4707,14 +4761,14 @@ async fn publishing_owned_suspended_sandbox_promotes_restoring_lifecycle() -> Te
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "suspended")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "suspended");
     Ok(())
@@ -4735,14 +4789,14 @@ async fn publishing_started_sandbox_from_non_active_node_does_not_converge() -> 
     insert_ready_worker_node(&db.pool, publishing_node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, active_node_id, "restoring").await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         publishing_node_id,
         &[published_sandbox_state(sandbox_id, "started")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "restoring");
     Ok(())
@@ -4765,14 +4819,14 @@ async fn publishing_started_sandbox_spares_evacuation_marked_restoring_row() -> 
         .execute(&db.pool)
         .await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
-        &mut conn,
+        &mut tx,
         node_id,
         &[published_sandbox_state(sandbox_id, "started")],
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "restoring");
     Ok(())
@@ -4891,5 +4945,96 @@ async fn only_a_pruned_inventory_stamps_the_census_timestamp() -> TestResult {
         "a later accepted inventory must advance the timestamp: \
          {advanced} is not after {backdated}"
     );
+    Ok(())
+}
+
+/// A complete template inventory that lists a template under a new build
+/// drops the old build, and keeps the template's network-policy row when it
+/// lists the template with a network-policy generation; the row goes when
+/// it lists the template with none, and once the template leaves the node.
+#[tokio::test(flavor = "current_thread")]
+async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild() -> TestResult {
+    let db = pg_test_db().await?;
+    let node_id = NodeId::new();
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    sqlx::query(sql!(
+        "INSERT INTO templates (id, name, network_policy_generation)
+         VALUES (space_uuid_v7(), 'rebuilt', 7)"
+    ))
+    .execute(&db.pool)
+    .await?;
+
+    let service = ClusterApiService::new(db.pool.clone());
+    let build = |content_hash: &str, network_policy_generation: u64| PublishedTemplateState {
+        template: "rebuilt".to_string(),
+        present: true,
+        content_hash: Some(content_hash.to_string()),
+        network_policy_generation,
+        network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+        ..PublishedTemplateState::default()
+    };
+    let publish = async |templates: Vec<PublishedTemplateState>| {
+        let mut request = Request::new(PublishNodeStateRequest {
+            node_id: node_id.to_string(),
+            role: Some(ProtoNodeRole::Worker as i32),
+            template_inventory_complete: true,
+            templates,
+            ..PublishNodeStateRequest::default()
+        });
+        request
+            .extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: None,
+                remote_addr: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 49000))),
+            });
+        service.publish_node_state(request).await
+    };
+    let builds = async || {
+        sqlx::query_scalar::<_, String>(sql!(
+            "SELECT content_hash FROM node_template_inventory
+             WHERE node_id = $1 AND template_name = 'rebuilt'
+             ORDER BY content_hash"
+        ))
+        .bind(node_id)
+        .fetch_all(&db.pool)
+        .await
+    };
+    let policy_generation = async || {
+        sqlx::query_scalar::<_, Option<i64>>(sql!(
+            "SELECT observed_generation FROM node_facet_observed_status
+             WHERE node_id = $1 AND facet = $2 AND element = 'template:rebuilt'"
+        ))
+        .bind(node_id)
+        .bind(FACET_NETWORK_POLICY)
+        .fetch_optional(&db.pool)
+        .await
+    };
+
+    publish(vec![build("sha256:h1", 7)]).await?;
+    assert_eq!(builds().await?, ["sha256:h1"]);
+    assert_eq!(policy_generation().await?, Some(Some(7)));
+
+    publish(vec![build("sha256:h2", 7)]).await?;
+    assert_eq!(builds().await?, ["sha256:h2"]);
+    assert_eq!(
+        policy_generation().await?,
+        Some(Some(7)),
+        "a rebuild must not drop the template's network-policy row"
+    );
+
+    publish(vec![build("sha256:h3", 0)]).await?;
+    assert_eq!(builds().await?, ["sha256:h3"]);
+    assert_eq!(
+        policy_generation().await?,
+        None,
+        "a rebuild reported with no generation must not keep the old one"
+    );
+
+    publish(vec![build("sha256:h3", 7)]).await?;
+    assert_eq!(policy_generation().await?, Some(Some(7)));
+
+    publish(Vec::new()).await?;
+    assert!(builds().await?.is_empty());
+    assert_eq!(policy_generation().await?, None);
     Ok(())
 }

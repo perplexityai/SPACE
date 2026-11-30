@@ -38,6 +38,13 @@ async fn suspend_attempt_rollback_preserves_ownership_and_migration_history() {
             .await
             .unwrap();
     }
+    let newest: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT MAX(version) FROM _sqlx_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(newest, 20261112160000, "suspend_attempt is the newest");
     let conn = Connection::open(&path).unwrap();
     conn.execute(
         "INSERT INTO sandboxes (id, uuid8, state, template, created_at, updated_at,
@@ -227,14 +234,40 @@ async fn capture_time_marker_round_trips_and_reupgrades_as_not_comparable() {
     );
 }
 
-/// The two runtime-upgrade migrations: the attempt id and the attempt outcomes.
-const RUNTIME_UPGRADE_MIGRATIONS: [i64; 2] = [20261114030001, 20261114030002];
+/// The five runtime-upgrade migrations: the attempt id, the attempt outcomes,
+/// the attempt identity, abandoned operations and retention tracking.
+const RUNTIME_UPGRADE_MIGRATIONS: [i64; 5] = [
+    20261114030001,
+    20261114030002,
+    ATTEMPT_IDENTITY_MIGRATION,
+    20261120230000,
+    20261124190900,
+];
+/// Another change's migration that sorts between them: the node's activation
+/// seal.
+const ACTIVATION_SEAL_MIGRATION: i64 = 20261117234108;
+/// The runtime-upgrade migrations with the one that sorts between them, in
+/// order: a database at the earlier head takes these as its next six, and a
+/// `down` reverts them newest first.
+const RUNTIME_UPGRADE_SPAN: [i64; 6] = [
+    RUNTIME_UPGRADE_MIGRATIONS[0],
+    RUNTIME_UPGRADE_MIGRATIONS[1],
+    ACTIVATION_SEAL_MIGRATION,
+    RUNTIME_UPGRADE_MIGRATIONS[2],
+    RUNTIME_UPGRADE_MIGRATIONS[3],
+    RUNTIME_UPGRADE_MIGRATIONS[4],
+];
 /// The newest sandbox-manager migration that shipped before them.
 const BEFORE_RUNTIME_UPGRADE_MIGRATIONS: i64 = 20261114020000;
 /// The tables 20261114030001 adds `attempt_id` to.
 const ATTEMPT_ID_TABLES: [&str; 2] = [
     "sandbox_runtime_upgrades",
     "sandbox_runtime_upgrade_outcomes",
+];
+/// The tables 20261124190900 adds `last_seen_at` to.
+const LAST_SEEN_AT_TABLES: [&str; 2] = [
+    "sandbox_runtime_upgrade_attempt_outcomes",
+    "sandbox_runtime_upgrade_abandoned",
 ];
 
 /// Whether `table` exists in the SQLite database at `path`.
@@ -267,10 +300,28 @@ fn tables_with_attempt_id(path: &Path) -> usize {
         .count()
 }
 
+/// The `LAST_SEEN_AT_TABLES` that have a `last_seen_at` column.
+fn tables_with_last_seen_at(path: &Path) -> usize {
+    let conn = Connection::open(path).unwrap();
+    LAST_SEEN_AT_TABLES
+        .iter()
+        .filter(|table| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_xinfo(?1) WHERE name = 'last_seen_at'",
+                [table],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+                == 1
+        })
+        .count()
+}
+
 /// The runtime-upgrade migrations come after every migration that shipped
-/// before them, next to each other, so a database at that earlier head takes
-/// them as its next two and a `down` reverts them, newest first, before it
-/// reaches any earlier migration. Up, down and up again round-trip; newer
+/// before them, next to each other but for the activation seal, so a database
+/// at that earlier head takes them and the seal as its next six
+/// ([`RUNTIME_UPGRADE_SPAN`]) and a `down` reverts them, newest first, before
+/// it reaches any earlier migration. Up, down and up again round-trip; newer
 /// migrations are rolled back first. The attempt-outcome table has no foreign
 /// key to `sandboxes`, and the downs drop that table and both `attempt_id`
 /// columns.
@@ -292,9 +343,9 @@ async fn runtime_upgrade_migrations_follow_their_predecessors_and_round_trip() {
         .position(|version| *version == RUNTIME_UPGRADE_MIGRATIONS[0])
         .unwrap();
     assert_eq!(
-        bundled[first..first + RUNTIME_UPGRADE_MIGRATIONS.len()],
-        RUNTIME_UPGRADE_MIGRATIONS,
-        "the runtime-upgrade migrations are adjacent, in order"
+        bundled[first..first + RUNTIME_UPGRADE_SPAN.len()],
+        RUNTIME_UPGRADE_SPAN,
+        "the runtime-upgrade migrations and the seal are adjacent, in order"
     );
     let earlier = bundled[..first].to_vec();
     assert_eq!(
@@ -302,7 +353,7 @@ async fn runtime_upgrade_migrations_follow_their_predecessors_and_round_trip() {
         Some(&BEFORE_RUNTIME_UPGRADE_MIGRATIONS),
         "nothing sits between the newest earlier migration and them"
     );
-    let newer = bundled.len() - first - RUNTIME_UPGRADE_MIGRATIONS.len();
+    let newer = bundled.len() - first - RUNTIME_UPGRADE_SPAN.len();
     let applied = || async {
         let pool = sqlite_pool(&path).await.unwrap();
         applied_versions_sqlite(&pool, migrator).await.unwrap()
@@ -346,7 +397,12 @@ async fn runtime_upgrade_migrations_follow_their_predecessors_and_round_trip() {
             ATTEMPT_ID_TABLES.len(),
             "round {round}: both tables have `attempt_id`"
         );
-        for reverted in RUNTIME_UPGRADE_MIGRATIONS.iter().rev() {
+        assert_eq!(
+            tables_with_last_seen_at(&path),
+            LAST_SEEN_AT_TABLES.len(),
+            "round {round}: both retained tables have `last_seen_at`"
+        );
+        for reverted in RUNTIME_UPGRADE_SPAN.iter().rev() {
             rollback().await;
             assert!(
                 !applied().await.contains(reverted),
@@ -356,13 +412,14 @@ async fn runtime_upgrade_migrations_follow_their_predecessors_and_round_trip() {
         assert_eq!(
             applied().await,
             earlier,
-            "round {round}: only the runtime-upgrade migrations were reverted"
+            "round {round}: only the runtime-upgrade migrations and the seal were reverted"
         );
         let conn = Connection::open(&path).unwrap();
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (
-                     'sandbox_runtime_upgrade_attempt_outcomes'
+                     'sandbox_runtime_upgrade_attempt_outcomes',
+                     'sandbox_runtime_upgrade_abandoned'
                  )",
                 [],
                 |row| row.get(0),
@@ -387,6 +444,318 @@ async fn runtime_upgrade_migrations_follow_their_predecessors_and_round_trip() {
     }
 }
 
+/// The release before this one, which predates the abandoned-operations
+/// migration, starts on a database that holds it: an image-only rollback
+/// leaves the migration applied and every abandonment in place. That release
+/// never reads them, so a late call for an abandoned operation can stage,
+/// fence and boot under it; rolling forward applies nothing new, and the
+/// recorded abandonments refuse late calls again.
+#[tokio::test]
+async fn an_image_rollback_past_the_abandoned_migration_keeps_every_abandonment() {
+    static OLDER: std::sync::LazyLock<Migrator> = std::sync::LazyLock::new(|| {
+        Migrator::with_migrations(
+            pplx_space_sbx_mgr_store::db::migration::target()
+                .service
+                .migrations
+                .iter()
+                .filter(|migration| migration.version < RUNTIME_UPGRADE_MIGRATIONS[3])
+                .cloned()
+                .collect(),
+        )
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sandbox.sqlite");
+    let current = SqliteDatabase::from(pplx_space_sbx_mgr_store::db::migration::target());
+    let older = SqliteDatabase {
+        migrator: &OLDER,
+        ..current
+    };
+    // A database the older release created takes this release's migration,
+    // and this release records an abandonment.
+    migrate_sqlite_up(older, &path).await.unwrap();
+    migrate_sqlite_up(current, &path).await.unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO sandbox_runtime_upgrade_abandoned
+             (operation_id, sandbox_id, recorded_at)
+         VALUES ('op', 'sandbox', '0')",
+        [],
+    )
+    .unwrap();
+    let kept = |conn: &Connection| -> (bool, i64) {
+        let applied = conn
+            .query_row(
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = ?1 AND success",
+                [RUNTIME_UPGRADE_MIGRATIONS[3]],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        let abandoned = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sandbox_runtime_upgrade_abandoned
+                  WHERE operation_id = 'op' AND sandbox_id = 'sandbox'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        (applied == 1, abandoned)
+    };
+
+    // The image rollback.
+    migrate_sqlite_up(older, &path).await.unwrap();
+    assert_eq!(
+        kept(&conn),
+        (true, 1),
+        "the older release keeps the abandonment"
+    );
+
+    // Rolling forward again.
+    migrate_sqlite_up(current, &path).await.unwrap();
+    assert_eq!(kept(&conn), (true, 1), "the roll-forward finds it recorded");
+}
+
+/// Upgrading past the retention migration stamps pre-existing rows'
+/// `last_seen_at` to the migration's Unix epoch second without touching
+/// `recorded_at`. An image rollback leaves `last_seen_at` in place, lets the
+/// prior release insert rows with `last_seen_at IS NULL`, and preserves both on
+/// roll-forward. Running `down`, re-`up`, and `down` on the retention migration
+/// drops and re-stamps `last_seen_at` without deleting rows, changing
+/// `recorded_at`, or renumbering `recorded_seq` / `rowid`, so a refreshed row
+/// keeps a full retention window across schema rollback and roll-forward and
+/// the earlier migrations' row guards still protect them.
+#[tokio::test]
+async fn retention_migration_keeps_rows_across_image_rollback_and_down() {
+    static PRIOR: std::sync::LazyLock<Migrator> = std::sync::LazyLock::new(|| {
+        Migrator::with_migrations(
+            pplx_space_sbx_mgr_store::db::migration::target()
+                .service
+                .migrations
+                .iter()
+                .filter(|migration| migration.version < RUNTIME_UPGRADE_MIGRATIONS[4])
+                .cloned()
+                .collect(),
+        )
+    });
+    type RowKeys = Vec<(i64, String, String)>;
+    let row_identities = |path: &Path| -> (RowKeys, RowKeys) {
+        let conn = Connection::open(path).unwrap();
+        let attempts = conn
+            .prepare(
+                "SELECT recorded_seq, operation_id, recorded_at
+                   FROM sandbox_runtime_upgrade_attempt_outcomes
+                  ORDER BY recorded_seq",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let abandoned = conn
+            .prepare(
+                "SELECT rowid, operation_id, recorded_at
+                   FROM sandbox_runtime_upgrade_abandoned
+                  ORDER BY rowid",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        (attempts, abandoned)
+    };
+    let op_seen = "00000000-0000-4000-8000-000000000001";
+    let op_prior = "00000000-0000-4000-8000-000000000002";
+    let op_abandoned_seen = "00000000-0000-4000-8000-000000000003";
+    let op_abandoned_prior = "00000000-0000-4000-8000-000000000004";
+    let sandbox_id = "00000000-0000-4000-8000-000000000010";
+    let expected_identities = (
+        vec![
+            (7, op_seen.to_string(), "10".to_string()),
+            (42, op_prior.to_string(), "40".to_string()),
+        ],
+        vec![
+            (11, op_abandoned_seen.to_string(), "10".to_string()),
+            (99, op_abandoned_prior.to_string(), "40".to_string()),
+        ],
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sandbox.sqlite");
+    let current = SqliteDatabase::from(pplx_space_sbx_mgr_store::db::migration::target());
+    let prior = SqliteDatabase {
+        migrator: &PRIOR,
+        ..current
+    };
+
+    // Pre-retention rows exist with ancient `recorded_at = '10'` before `up` runs.
+    migrate_sqlite_up(prior, &path).await.unwrap();
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO sandbox_runtime_upgrade_attempt_outcomes
+                 (recorded_seq, operation_id, attempt_id, sandbox_id, outcome, failure,
+                  recorded_at, target_environment, target_state, authorization_id)
+             VALUES (7, ?1, 'attempt-a', ?2, 'rolled_back', NULL, '10',
+                     'env', 'started', 'auth')",
+            params![op_seen, sandbox_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sandbox_runtime_upgrade_abandoned
+                 (rowid, operation_id, sandbox_id, recorded_at)
+             VALUES (11, ?1, ?2, '10')",
+            params![op_abandoned_seen, sandbox_id],
+        )
+        .unwrap();
+    }
+
+    let before_initial_up = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    migrate_sqlite_up(current, &path).await.unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let initial_stamped: (String, String) = conn
+        .query_row(
+            "SELECT
+                 (SELECT last_seen_at FROM sandbox_runtime_upgrade_attempt_outcomes
+                   WHERE operation_id = ?1),
+                 (SELECT last_seen_at FROM sandbox_runtime_upgrade_abandoned
+                   WHERE operation_id = ?2)",
+            params![op_seen, op_abandoned_seen],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(initial_stamped.0.parse::<u64>().unwrap() >= before_initial_up.saturating_sub(1));
+    assert!(initial_stamped.1.parse::<u64>().unwrap() >= before_initial_up.saturating_sub(1));
+
+    // Set distinct refreshed timestamps, then simulate an image-only rollback to
+    // the prior release, which writes new rows without `last_seen_at`.
+    conn.execute(
+        "UPDATE sandbox_runtime_upgrade_attempt_outcomes
+            SET last_seen_at = '25'
+          WHERE operation_id = ?1",
+        params![op_seen],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE sandbox_runtime_upgrade_abandoned
+            SET last_seen_at = '30'
+          WHERE operation_id = ?1",
+        params![op_abandoned_seen],
+    )
+    .unwrap();
+
+    migrate_sqlite_up(prior, &path).await.unwrap();
+    conn.execute(
+        "INSERT INTO sandbox_runtime_upgrade_attempt_outcomes
+             (recorded_seq, operation_id, attempt_id, sandbox_id, outcome, failure,
+              recorded_at, target_environment, target_state, authorization_id)
+         VALUES (42, ?1, 'attempt-b', ?2, 'rolled_back', NULL, '40',
+                 'env', 'started', 'auth')",
+        params![op_prior, sandbox_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sandbox_runtime_upgrade_abandoned
+             (rowid, operation_id, sandbox_id, recorded_at)
+         VALUES (99, ?1, ?2, '40')",
+        params![op_abandoned_prior, sandbox_id],
+    )
+    .unwrap();
+
+    // Image roll-forward runs no migration, so stamped `last_seen_at` and NULL rows survive.
+    migrate_sqlite_up(current, &path).await.unwrap();
+    let seen_quad: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT
+                 (SELECT last_seen_at FROM sandbox_runtime_upgrade_attempt_outcomes
+                   WHERE operation_id = ?1),
+                 (SELECT last_seen_at FROM sandbox_runtime_upgrade_attempt_outcomes
+                   WHERE operation_id = ?2),
+                 (SELECT last_seen_at FROM sandbox_runtime_upgrade_abandoned
+                   WHERE operation_id = ?3),
+                 (SELECT last_seen_at FROM sandbox_runtime_upgrade_abandoned
+                   WHERE operation_id = ?4)",
+            params![op_seen, op_prior, op_abandoned_seen, op_abandoned_prior],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        seen_quad,
+        (Some("25".to_string()), None, Some("30".to_string()), None,)
+    );
+    drop(conn);
+    assert_eq!(row_identities(&path), expected_identities);
+
+    // Roll back newer migrations, if any, then revert the retention migration,
+    // re-apply it, verify every surviving row gets a fresh `last_seen_at` that
+    // holds off the retention pruner despite ancient `recorded_at`, and revert again.
+    let revert_to_before_retention = || async {
+        let newer = current
+            .migrator
+            .iter()
+            .filter(|migration| {
+                migration.migration_type.is_up_migration()
+                    && migration.version > RUNTIME_UPGRADE_MIGRATIONS[4]
+            })
+            .count();
+        for _ in 0..newer {
+            rollback_last_sqlite_database(current, &path, &COMMON_SCHEMA_MIGRATOR)
+                .await
+                .unwrap();
+        }
+        rollback_last_sqlite_database(current, &path, &COMMON_SCHEMA_MIGRATOR)
+            .await
+            .unwrap();
+    };
+    revert_to_before_retention().await;
+    assert_eq!(tables_with_last_seen_at(&path), 0);
+    assert_eq!(row_identities(&path), expected_identities);
+
+    let before_reup = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    migrate_sqlite_up(current, &path).await.unwrap();
+    assert_eq!(tables_with_last_seen_at(&path), LAST_SEEN_AT_TABLES.len());
+    {
+        let conn = Connection::open(&path).unwrap();
+        for table in LAST_SEEN_AT_TABLES {
+            let stamps: Vec<String> = conn
+                .prepare(&format!("SELECT last_seen_at FROM {table}"))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(stamps.len(), 2);
+            for stamp in stamps {
+                assert!(stamp.parse::<u64>().unwrap() >= before_reup.saturating_sub(1));
+            }
+        }
+    }
+    assert_eq!(row_identities(&path), expected_identities);
+
+    revert_to_before_retention().await;
+    assert_eq!(tables_with_last_seen_at(&path), 0);
+    assert_eq!(row_identities(&path), expected_identities);
+
+    // And the abandoned migration's own guard still blocks the next down.
+    let guarded = rollback_last_sqlite_database(current, &path, &COMMON_SCHEMA_MIGRATOR)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{guarded:?}").contains("CHECK constraint failed"),
+        "{guarded:?}"
+    );
+}
+
 /// Each runtime-upgrade down refuses while a row it guards is recorded (an
 /// attempt outcome it would drop, or a per-operation outcome an older release
 /// can't parse), leaves its migration applied and its schema in place, and
@@ -405,7 +774,7 @@ async fn runtime_upgrade_downs_refuse_while_a_row_an_older_release_misreads_is_r
         .iter()
         .filter(|migration| {
             migration.migration_type.is_up_migration()
-                && migration.version > RUNTIME_UPGRADE_MIGRATIONS[1]
+                && migration.version > RUNTIME_UPGRADE_MIGRATIONS[3]
         })
         .count();
     let applied = || async {
@@ -486,6 +855,21 @@ async fn runtime_upgrade_downs_refuse_while_a_row_an_older_release_misreads_is_r
     // cleared.
     let guarded = [
         (
+            RUNTIME_UPGRADE_MIGRATIONS[3],
+            vec![
+                "INSERT INTO sandbox_runtime_upgrade_abandoned
+                 (operation_id, sandbox_id, recorded_at)
+             VALUES ('op', 'sandbox', '0')"
+                    .to_string(),
+            ],
+            "DELETE FROM sandbox_runtime_upgrade_abandoned",
+        ),
+        // The attempt identity's guard has its own test below; here it only
+        // has to go through, over a table with no rows.
+        (RUNTIME_UPGRADE_MIGRATIONS[2], vec![], ""),
+        // The seal, which sorts between them, guards none of their rows.
+        (ACTIVATION_SEAL_MIGRATION, vec![], ""),
+        (
             RUNTIME_UPGRADE_MIGRATIONS[1],
             vec![attempt_outcome("op", "'attempt-a'")],
             "DELETE FROM sandbox_runtime_upgrade_attempt_outcomes",
@@ -552,6 +936,98 @@ async fn runtime_upgrade_downs_refuse_while_a_row_an_older_release_misreads_is_r
         parsed.len() as i64,
         "the outcomes an older release parses are kept"
     );
+}
+
+/// Records the request with each final attempt outcome.
+const ATTEMPT_IDENTITY_MIGRATION: i64 = 20261120180000;
+
+/// The attempt-identity down refuses while a final attempt outcome (one that
+/// records its request) is recorded, since a release without the columns
+/// would take it as final for no attempt and run a retry its caller gave up.
+/// It leaves its migration and columns in place, and goes through over rows
+/// that don't record their request, which it keeps.
+#[tokio::test]
+async fn attempt_identity_down_refuses_while_a_final_attempt_outcome_is_recorded() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sandbox.sqlite");
+    let database = SqliteDatabase::from(pplx_space_sbx_mgr_store::db::migration::target());
+    let migrator = pplx_space_sbx_mgr_store::db::migration::target().service;
+    let newer = migrator
+        .iter()
+        .filter(|migration| {
+            migration.migration_type.is_up_migration()
+                && migration.version > ATTEMPT_IDENTITY_MIGRATION
+        })
+        .count();
+    let applied = || async {
+        let pool = sqlite_pool(&path).await.unwrap();
+        applied_versions_sqlite(&pool, migrator).await.unwrap()
+    };
+    let execute = |sql: &str| {
+        Connection::open(&path).unwrap().execute(sql, []).unwrap();
+    };
+    let identity_columns = || -> i64 {
+        Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_xinfo('sandbox_runtime_upgrade_attempt_outcomes')
+                  WHERE name IN ('target_environment', 'target_state', 'authorization_id')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    migrate_sqlite_up(database, &path).await.unwrap();
+    for _ in 0..newer {
+        rollback_last_sqlite_database(database, &path, &COMMON_SCHEMA_MIGRATOR)
+            .await
+            .unwrap();
+    }
+    assert_eq!(identity_columns(), 3);
+    execute(
+        "INSERT INTO sandbox_runtime_upgrade_attempt_outcomes
+             (operation_id, attempt_id, sandbox_id, outcome, failure, recorded_at)
+         VALUES ('legacy-op', 'attempt-a', 'sandbox', 'rolled_back', NULL, '0')",
+    );
+    execute(
+        "INSERT INTO sandbox_runtime_upgrade_attempt_outcomes
+             (operation_id, attempt_id, sandbox_id, outcome, failure, recorded_at,
+              target_environment, target_state, authorization_id)
+         VALUES ('final-op', 'attempt-a', 'sandbox', 'rolled_back', NULL, '0',
+                 'env', 'started', 'auth')",
+    );
+
+    let refused = rollback_last_sqlite_database(database, &path, &COMMON_SCHEMA_MIGRATOR)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("CHECK constraint failed"),
+        "{refused:?}"
+    );
+    assert!(applied().await.contains(&ATTEMPT_IDENTITY_MIGRATION));
+    assert_eq!(identity_columns(), 3, "the refused down keeps the columns");
+
+    execute(
+        "DELETE FROM sandbox_runtime_upgrade_attempt_outcomes
+          WHERE target_environment IS NOT NULL",
+    );
+    rollback_last_sqlite_database(database, &path, &COMMON_SCHEMA_MIGRATOR)
+        .await
+        .unwrap();
+    assert!(!applied().await.contains(&ATTEMPT_IDENTITY_MIGRATION));
+    assert_eq!(identity_columns(), 0);
+    let legacy: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM sandbox_runtime_upgrade_attempt_outcomes",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy, 1, "the row without a request is kept");
+    migrate_sqlite_up(database, &path).await.unwrap();
+    assert_eq!(identity_columns(), 3, "up again");
 }
 
 const DIRTY_REF_REVISIONS: i64 = 20261031050126;

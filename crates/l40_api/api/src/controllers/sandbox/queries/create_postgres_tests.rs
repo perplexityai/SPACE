@@ -10,6 +10,7 @@ use crate::federated_identity::{
     FederatedServiceGrant,
 };
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_sql_locator::sql;
 
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
@@ -43,12 +44,12 @@ type InsertedFederatedPooledSandboxRow = (
     Option<NodeId>,
     Option<NodeId>,
 );
-use crate::models::{SandboxMetadata, SandboxMetadataValue};
 use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, TestDb, insert_ready_worker_node, pg_test_db,
 };
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_sandbox_store::{SandboxMetadata, SandboxMetadataValue};
 use pplx_space_state_reconciliation::ReconcileFacet;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{
@@ -1088,7 +1089,7 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
             ))
         })?;
         let marked = pplx_space_cluster_pool::WarmPoolStore::mark_claimed_slot_cleanup_pending(
-            &mut tx,
+            &mut *tx,
             claim.claim_id,
             claim.sandbox_id,
         )
@@ -3306,6 +3307,7 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
             &req,
             SandboxApiMetricIdentity::native("fork"),
             RestoreForkDiskAsNewContext {
+                added_egress_profiles: &Default::default(),
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
                 federated: FederatedSandboxCreateContext::new(Some(&owner), Some(&grant))
@@ -3328,6 +3330,95 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
             .to_string()
             .contains("observed correct federated restore ownership"),
         "federated restore insert did not preserve restore ownership: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestResult {
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let release_id = insert_template_release(&db.pool, "seed", "sha256:fork-added-profile").await?;
+    insert_template_release_tag(&db.pool, release_id, "seed", "latest").await?;
+    // The insert carries the composed policy; the trigger reports what it saw.
+    sqlx::query(sql!(
+        "CREATE OR REPLACE FUNCTION verify_fork_added_profile_insert()
+             RETURNS trigger
+             LANGUAGE plpgsql
+             AS $$
+             BEGIN
+                 IF NEW.lifecycle = 'restoring'
+                    AND NEW.egress_profiles = ARRAY['audit', 'sensor']::text[]
+                    AND NEW.network_policy_override_json->'egress'->'allow' @> '[{\"domain\":\"audit.example.test\"}]'::jsonb
+                    AND NEW.network_policy_override_json->'egress'->'allow' @> '[{\"domain\":\"source-only.example.test\"}]'::jsonb
+                    AND NOT NEW.network_policy_override_json->'egress'->'allow' @> '[{\"domain\":\"sensor-current.example.test\"}]'::jsonb THEN
+                     RAISE EXCEPTION 'observed composed fork policy';
+                 END IF;
+                 RAISE EXCEPTION 'fork policy missing added profile: %', NEW.network_policy_override_json;
+             END
+             $$"
+    ))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "CREATE TRIGGER verify_fork_added_profile_insert
+             BEFORE INSERT ON sandboxes
+             FOR EACH ROW
+             EXECUTE FUNCTION verify_fork_added_profile_insert()"
+    ))
+    .execute(&db.pool)
+    .await?;
+
+    // The source saved `sensor` with a destination the current definition no
+    // longer lists; restore must keep the saved allow and not re-resolve `sensor`.
+    let source_profiles = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{"sensor":{"allow":[{"domain":"source-only.example.test"}]}}"#,
+    )?;
+    let current = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{
+            "sensor":{"allow":[{"domain":"sensor-current.example.test"}]},
+            "audit":{"allow":[{"domain":"audit.example.test"}]}
+        }"#,
+    )?;
+    let source_selection = current.select(Some("+sensor"), true)?;
+    let (selection, added) =
+        source_selection.extend_with(&current.parse_fork_additions(Some("+audit"))?);
+    let controller = direct_sandbox_controller(&db.pool).with_egress_profiles(current);
+    let mut req = pooled_create_request("fork-added-profile-sandbox", None);
+    req.boot_mode = Some("cold".to_string());
+    req.network_policy =
+        Some(source_profiles.compose(&pplx_space_net_common::NetworkPolicyV1::deny_all()));
+    req.template = Some("seed:latest".parse()?);
+    let owner = test_federated_owner("federated-fork-added-profile-org")?;
+    let grant = test_service_grant()?;
+    let error = controller
+        .restore_fork_disk_as_new(
+            &db.pool,
+            &actor,
+            &req,
+            SandboxApiMetricIdentity::native("fork"),
+            RestoreForkDiskAsNewContext {
+                added_egress_profiles: &added,
+                volume_encryption: false,
+                sandbox_id: SandboxId::new(),
+                federated: FederatedSandboxCreateContext::new(Some(&owner), Some(&grant))
+                    .with_egress_profiles(Some(&selection)),
+                operation_id: pplx_space_public_api::OperationId::new(),
+                restore_lease_seconds: 300,
+                snapshot: crate::controllers::substrate::SnapshotRef {
+                    snapshot_id: "snapshot-1",
+                    storage_uri: Some("s3://bucket/snapshot-1"),
+                    source_sandbox_id: SandboxId::new(),
+                },
+                activating_client: crate::controllers::substrate::ActivationClient::Inherit,
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("observed composed fork policy"),
+        "fork restore did not compose the added profile: {error}"
     );
     Ok(())
 }

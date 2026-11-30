@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) async fn validate_unstable_sandbox_service_route_authorization(
-    pool: &sqlx::PgPool,
+    db: &Db,
     row: &SandboxServiceRouteRow,
     route_kind: SandboxServiceRouteKind,
     ecw_credential_keyring: &EcwCredentialKeyring,
@@ -21,7 +21,7 @@ pub(super) async fn validate_unstable_sandbox_service_route_authorization(
                 ),
                 EcwCredentialKind::Envd,
             )? || api_key_belongs_to_org(
-                pool,
+                db,
                 credential_proof_sha256(request, SandboxServiceRouteCredentialKind::OrgApiKey),
                 row.org_id,
             )
@@ -72,7 +72,7 @@ pub(super) fn credential_proof_sha256(
 }
 
 pub(super) async fn api_key_belongs_to_org(
-    pool: &sqlx::PgPool,
+    db: &Db,
     api_key_sha256: Option<&str>,
     org_id: OrgId,
 ) -> Result<bool, Status> {
@@ -83,7 +83,7 @@ pub(super) async fn api_key_belongs_to_org(
         return Ok(false);
     };
 
-    crate::api_key_store::authorizes_ecw_sandbox(pool, api_key_sha256, org_id)
+    pplx_space_accounts_store::api_keys::ecw_api_key_authorizes_org(db, api_key_sha256, org_id)
         .await
         .map_err(|error| {
             Status::internal(format!("validate sandbox service route api key: {error}"))

@@ -340,9 +340,9 @@ async fn a_lost_lock_race_on_login_is_a_paced_retryable_503() -> TestResult {
     };
 
     for sqlstate in ["55P03", "40001", "40P01"] {
-        let error = super::AuthRouteError::from(
+        let error = super::AuthRouteError::from(pplx_space_postgres_pool::DbError::from(
             pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
-        );
+        ));
         let response = axum::response::IntoResponse::into_response(error);
         assert_eq!(
             response.status(),
@@ -359,9 +359,9 @@ async fn a_lost_lock_race_on_login_is_a_paced_retryable_503() -> TestResult {
     }
 
     // A real failure keeps the 500 and gains no retry hint.
-    let error = super::AuthRouteError::from(
+    let error = super::AuthRouteError::from(pplx_space_postgres_pool::DbError::from(
         pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
-    );
+    ));
     let response = axum::response::IntoResponse::into_response(error);
     assert_eq!(
         response.status(),

@@ -3,6 +3,7 @@
 use super::{FederatedOwner, store};
 use crate::models::{Organization, User};
 use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_postgres_pool::DbError;
 use sqlx::PgPool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,17 +16,17 @@ pub(crate) struct FederatedOwnerRecord {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MaterializeOwnerError {
     #[error("failed to start federated sandbox owner transaction: {0}")]
-    Begin(#[source] sqlx::Error),
+    Begin(#[source] DbError),
     #[error("failed to resolve federated organization owner: {0}")]
-    Organization(#[source] sqlx::Error),
+    Organization(#[source] DbError),
     #[error("failed to resolve federated user owner: {0}")]
-    User(#[source] sqlx::Error),
+    User(#[source] DbError),
     #[error("failed to commit federated sandbox owner transaction: {0}")]
-    Commit(#[source] sqlx::Error),
+    Commit(#[source] DbError),
 }
 
 impl MaterializeOwnerError {
-    pub(crate) fn database_error(&self) -> &sqlx::Error {
+    pub(crate) fn database_error(&self) -> &DbError {
         match self {
             Self::Begin(error)
             | Self::Organization(error)
@@ -44,7 +45,7 @@ impl MaterializeOwnerError {
     }
 
     pub(crate) fn is_lock_contention(&self) -> bool {
-        pplx_space_postgres_pool::contention::is_lock_contention(self.database_error())
+        self.database_error().is_lock_contention()
     }
 }
 
@@ -82,9 +83,14 @@ pub(crate) async fn materialize_owner(
     pool: &PgPool,
     owner: &FederatedOwner,
 ) -> Result<FederatedOwnerRecord, MaterializeOwnerError> {
-    let mut tx = pool.begin().await.map_err(MaterializeOwnerError::Begin)?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|error| MaterializeOwnerError::Begin(DbError::from(error)))?;
     let result = store::materialize_owner_in_tx(&mut tx, owner).await?;
-    tx.commit().await.map_err(MaterializeOwnerError::Commit)?;
+    tx.commit()
+        .await
+        .map_err(|error| MaterializeOwnerError::Commit(DbError::from(error)))?;
     Ok(result)
 }
 

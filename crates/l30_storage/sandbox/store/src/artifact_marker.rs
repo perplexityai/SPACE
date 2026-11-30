@@ -7,6 +7,7 @@
 //! takes the sandbox row lock (`SELECT ... FOR UPDATE`) first and refuses an
 //! artifact already claimed for snapshot deletion before calling here.
 
+use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
@@ -17,13 +18,16 @@ use pplx_space_sql_locator::sql;
 ///
 /// No guard beyond the id: no lifecycle predicate of its own. It relies on
 /// the caller's row lock and deleting-snapshot check in the same
-/// transaction.
-pub async fn set_current_local_artifact(
-    executor: impl sqlx::PgExecutor<'_>,
+/// transaction. The caller must pass its open transaction.
+pub async fn set_current_local_artifact<C>(
+    tx: &mut C,
     sandbox_id: SandboxId,
     artifact: Option<(LocalArtifactId, ArtifactKind)>,
     origin: ArtifactOrigin,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     sqlx::query(sql!(
         "UPDATE sandboxes
             SET current_local_artifact_id = $2,
@@ -35,7 +39,7 @@ pub async fn set_current_local_artifact(
     .bind(artifact.map(|(id, _)| id.as_uuid()))
     .bind(artifact.map(|(_, kind)| kind.as_str()))
     .bind(origin.as_str())
-    .execute(executor)
+    .execute(tx.into_sqlx())
     .await?;
     Ok(())
 }

@@ -18,7 +18,7 @@ async fn pending_releases(
 ) -> TestResult<Vec<Uuid>> {
     let releases: Vec<Uuid> = (0..count).map(|_| Uuid::now_v7()).collect();
     let recorded = insert_pending(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         campaign,
         SubjectKind::TemplateRelease,
         &releases,
@@ -40,7 +40,7 @@ async fn items_go_only_into_campaigns_of_their_subject_kind() -> TestResult {
 
     assert_eq!(
         insert_pending(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             sandboxes,
             SubjectKind::TemplateRelease,
             &subjects,
@@ -51,7 +51,7 @@ async fn items_go_only_into_campaigns_of_their_subject_kind() -> TestResult {
     );
     assert_eq!(
         insert_pending(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             releases,
             SubjectKind::Sandbox,
             &subjects,
@@ -62,7 +62,7 @@ async fn items_go_only_into_campaigns_of_their_subject_kind() -> TestResult {
     );
     assert_eq!(
         insert_pending(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             releases,
             SubjectKind::TemplateRelease,
             &subjects,
@@ -134,7 +134,7 @@ async fn a_template_item_renews_finishes_and_redrives_under_its_own_kind() -> Te
     let leased = lease(&db, campaign).await?;
     assert_eq!(leased.len(), 2);
 
-    assert!(renew_lease(&db.pool, &leased[0], LEASE).await?);
+    assert!(renew_lease(&Db::from(db.pool.clone()), &leased[0], LEASE).await?);
     assert!(finish_item(&db.pool, &leased[0], &ItemOutcome::Done).await?);
     lapse_leases(&db.pool, campaign).await?;
     assert_eq!(
@@ -195,7 +195,7 @@ async fn completion_ignores_skipped_items_and_raises_the_generation() -> TestRes
     )
     .await?;
 
-    assert!(complete_if_drained(&db.pool, campaign).await?);
+    assert!(complete_if_drained(&Db::from(db.pool.clone()), campaign).await?);
     let record = get_record(&db.pool, campaign).await?.expect("exists");
     assert_eq!(record.campaign.phase, CampaignPhase::Completed);
     assert_eq!(record.campaign.generation, 1);

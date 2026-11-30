@@ -9,7 +9,7 @@ impl KubernetesSubstrate {
         sandbox: &Sandbox,
     ) -> Result<pplx_space_net_common::NetworkPolicy, SubstrateError> {
         if let Some(policy) = sandbox.network_policy.as_ref() {
-            return Ok(policy.0.clone());
+            return Ok(policy.clone());
         }
         let Some(template) = sandbox.template_id.as_deref() else {
             return Ok(pplx_space_net_common::NetworkPolicyV1::default());
@@ -369,7 +369,7 @@ impl KubernetesSubstrate {
             activation_attempt_id: execution.bootstrap_route_activation_id(),
             template: sandbox_template_name(sandbox),
             content_hash: sandbox.content_hash.as_deref(),
-            env: &sandbox.env.0,
+            env: &sandbox.env,
             traceparent: pplx_space_observability::trace_propagation::current_traceparent(),
             environment,
         };
@@ -476,6 +476,19 @@ impl KubernetesSubstrate {
         }
     }
 
+    /// [`parse_pod_create_context`] for `claim`, refusing the two contexts a
+    /// v2 drain makes retryable rather than placed or terminal, and retiring
+    /// a create claim this context can't build.
+    ///
+    /// * A restore whose only source is a node under a v2 drain, or a drain
+    ///   this build can't decode, would be pre-bound to a node that refuses
+    ///   the activation. It answers the drain's retryable refusal instead
+    ///   ([`SubstrateError::NodeSealed`]), and the retried call restores
+    ///   elsewhere once the snapshot is uploaded.
+    /// * [`SubstrateError::RestoreContextUnavailable`] for a row whose node
+    ///   is under a v2 drain answers the same refusal: the drain is still
+    ///   making the sandbox durable. A drain engine this build doesn't know
+    ///   does not count here, and outside a v2 drain it stays terminal.
     pub(super) async fn pod_create_context_for_claim<'a>(
         &self,
         sandbox: &'a Sandbox,
@@ -485,7 +498,7 @@ impl KubernetesSubstrate {
         suspend_restore_storage_uri: Option<&'a str>,
     ) -> Result<PodCreateContext<'a>, SubstrateError> {
         let sandbox_id = sandbox.id;
-        match parse_pod_create_context(
+        let context = match parse_pod_create_context(
             sandbox_id,
             claim.row.generation,
             &sandbox.lifecycle,
@@ -494,6 +507,25 @@ impl KubernetesSubstrate {
             suspend_restore_source_node,
             suspend_restore_storage_uri,
         ) {
+            Ok(context) => {
+                self.refuse_restore_pinned_under_v2_drain(sandbox_id, context)
+                    .await
+            }
+            Err(SubstrateError::RestoreContextUnavailable { message }) => {
+                match self.store.home_node_in_v2_drain(sandbox_id).await {
+                    Ok(true) => Err(SubstrateError::NodeSealed {
+                        message: format!(
+                            "{message}; the sandbox's node is in a v2 drain, which may still \
+                             be making it durable; retry shortly"
+                        ),
+                    }),
+                    Ok(false) => Err(SubstrateError::RestoreContextUnavailable { message }),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        match context {
             Ok(context) => Ok(context),
             Err(err) => {
                 if execution_pod_create_in_flight(claim.row.state) {
@@ -512,6 +544,34 @@ impl KubernetesSubstrate {
                 }
                 Err(err)
             }
+        }
+    }
+
+    /// `context`, unless it pre-binds a restore to a node under a v2 drain
+    /// or a drain this build can't decode, which answers
+    /// [`SubstrateError::NodeSealed`]. Only a node-only restore reads the
+    /// node's drain.
+    async fn refuse_restore_pinned_under_v2_drain<'a>(
+        &self,
+        sandbox_id: SandboxId,
+        context: PodCreateContext<'a>,
+    ) -> Result<PodCreateContext<'a>, SubstrateError> {
+        let PodCreateContext::Restore(RestoreContext::UserRestore {
+            direct_node_name: Some(node_name),
+            ..
+        }) = context
+        else {
+            return Ok(context);
+        };
+        match self.store.restore_pin_v2_drain(node_name).await? {
+            Some(drain) => Err(SubstrateError::NodeSealed {
+                message: format!(
+                    "sandbox {sandbox_id} can restore only from node {node_name}, which is \
+                     {drain} in a v2 drain and refuses activations; it is not placed there; \
+                     retry shortly, once its snapshot is uploaded and it can restore elsewhere"
+                ),
+            }),
+            None => Ok(context),
         }
     }
 }

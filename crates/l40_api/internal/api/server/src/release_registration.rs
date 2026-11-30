@@ -7,7 +7,7 @@
 //! is dropped.
 
 use pplx_space_accounts::OrgId;
-use pplx_space_sql_locator::sql;
+use pplx_space_postgres_pool::{DbError, DbErrorKind, Tx};
 use tonic::Status;
 use uuid::Uuid;
 
@@ -74,13 +74,13 @@ pub(super) fn validated_execution_metadata(
 /// before twins: it's refused as different execution metadata, or fills an
 /// original recorded without evidence.
 pub(super) async fn ensure_template_release(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     template_name: &str,
     runtime: &str,
     hash: &str,
     org_id: Option<OrgId>,
     execution: Option<&ReleaseExecution>,
-) -> Result<TemplateReleaseRow, Status> {
+) -> Result<EnsuredRelease, Status> {
     // The original decides which of the digest's spellings (bare or
     // `sha256:`) the release lives under, as before twins. The partition
     // lookup prefers that stored spelling, and the insert uses it only, so a
@@ -102,7 +102,9 @@ pub(super) async fn ensure_template_release(
     )
     .await?
     {
-        return accept_existing_release(tx, existing, runtime, org_id, execution).await;
+        return accept_existing_release(tx, existing, runtime, org_id, execution)
+            .await
+            .map(EnsuredRelease::existing);
     }
     // A twin has its original's runtime and owner. The owner can differ: the
     // `(template_name, org_id)` foreign key doesn't check a release recorded
@@ -111,8 +113,8 @@ pub(super) async fn ensure_template_release(
         check_release_identity(original, runtime, org_id)?;
     }
 
-    if let Some(inserted) = super::template_releases_store::insert_release(
-        &mut **tx,
+    if let Some(inserted) = pplx_space_template_release_store::registration::insert_release(
+        &mut *tx,
         template_name,
         runtime,
         &release_hash,
@@ -123,7 +125,10 @@ pub(super) async fn ensure_template_release(
     .map_err(|error| {
         crate::template_publication::storage_status("insert template release", &error)
     })? {
-        return Ok(inserted);
+        return Ok(EnsuredRelease {
+            release: TemplateReleaseRow::from(inserted),
+            twin_of: original.map(|original| original.id),
+        });
     }
 
     // The insert conflicted: with a concurrent registration of the same
@@ -146,7 +151,27 @@ pub(super) async fn ensure_template_release(
             ))
         })?,
     };
-    accept_existing_release(tx, existing, runtime, org_id, execution).await
+    accept_existing_release(tx, existing, runtime, org_id, execution)
+        .await
+        .map(EnsuredRelease::existing)
+}
+
+/// The release [`ensure_template_release`] attached to or inserted.
+pub(super) struct EnsuredRelease {
+    pub(super) release: TemplateReleaseRow,
+    /// The original release's id when this registration inserted `release`
+    /// as its twin, which only a schema without the `(template_name, hash)`
+    /// index admits.
+    pub(super) twin_of: Option<Uuid>,
+}
+
+impl EnsuredRelease {
+    fn existing(release: TemplateReleaseRow) -> Self {
+        Self {
+            release,
+            twin_of: None,
+        }
+    }
 }
 
 /// The existing release a registration attaches to: with execution metadata,
@@ -175,7 +200,7 @@ pub(super) async fn ensure_template_release(
 /// the preferred spelling has both, the recorded one is where filling the
 /// other would have led ([`MetadataCheck::BindingTaken`]).
 async fn find_registration_target(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     template_name: &str,
     release_hash: &str,
     original: Option<TemplateReleaseRow>,
@@ -221,19 +246,15 @@ async fn find_registration_target(
 /// The first registered release of `template_name` stored under exactly
 /// `hash`: that spelling's original.
 async fn first_registered_release_id(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     template_name: &str,
     hash: &str,
 ) -> Result<Option<Uuid>, Status> {
-    sqlx::query_scalar(sql!(
-        "SELECT id FROM template_releases
-         WHERE template_name = $1 AND hash = $2
-         ORDER BY created_at ASC, id ASC
-         LIMIT 1"
-    ))
-    .bind(template_name)
-    .bind(hash)
-    .fetch_optional(&mut **tx)
+    pplx_space_template_release_store::registration::first_registered_release_id(
+        &mut *tx,
+        template_name,
+        hash,
+    )
     .await
     .map_err(|err| crate::template_publication::storage_status("query template_release", &err))
 }
@@ -282,7 +303,7 @@ fn check_release_identity(
 }
 
 pub(super) async fn accept_existing_release(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     existing: TemplateReleaseRow,
     runtime: &str,
     org_id: Option<OrgId>,
@@ -337,43 +358,25 @@ pub(super) async fn accept_existing_release(
 /// republication of one of those must attach its tags to that row rather than
 /// create a second, artifact-less release beside it.
 ///
-/// Where both spellings already exist, the row that owns a recorded storage
-/// location wins regardless of age: tags attached to an artifact-less
-/// duplicate would resolve to a release nothing can pull. Age breaks ties.
-/// Each spelling's candidate is its original (no older release of the same
-/// template and hash), so a twin, registered after its original, never wins,
-/// even with a storage location its original lacks.
+/// The choice is `pplx_space_template_release_original::digest_original`, the
+/// rule the API and the warm pool resolve the digest with too: where both
+/// spellings exist, the original that owns a recorded storage location wins,
+/// then the older. A twin never wins.
 async fn find_original_release_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     template_name: &str,
     hash: &str,
 ) -> Result<Option<TemplateReleaseRow>, Status> {
     let bare_hash = hash.trim_prefix("sha256:");
     let canonical_hash = format!("sha256:{bare_hash}");
-    sqlx::query_as::<_, TemplateReleaseRow>(sql!(
-        "SELECT r.id, r.template_name, r.type, r.hash, r.org_id, r.created_at,
-                r.execution_metadata->>'environment' AS environment
-         FROM template_releases r
-         WHERE r.template_name = $1
-           AND r.hash IN ($2, $3)
-           AND NOT EXISTS (
-                SELECT 1 FROM template_releases o
-                WHERE o.template_name = r.template_name
-                  AND o.hash = r.hash
-                  AND (o.created_at, o.id) < (r.created_at, r.id))
-         ORDER BY EXISTS (
-                      SELECT 1
-                      FROM template_release_storage_locations l
-                      WHERE l.template_release_id = r.id) DESC,
-                  r.created_at ASC,
-                  r.id ASC
-         LIMIT 1"
-    ))
-    .bind(template_name)
-    .bind(&canonical_hash)
-    .bind(bare_hash)
-    .fetch_optional(&mut **tx)
+    pplx_space_template_release_store::registration::original_release(
+        &mut *tx,
+        template_name,
+        &canonical_hash,
+        bare_hash,
+    )
     .await
+    .map(|release| release.map(TemplateReleaseRow::from))
     .map_err(|err| crate::template_publication::storage_status("query template_release", &err))
 }
 
@@ -389,7 +392,7 @@ async fn find_original_release_row(
 /// under the digest's other spelling is never chosen. Releases with a storage
 /// location come first, then those with evidence, then by age.
 async fn find_partition_release_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     template_name: &str,
     hash: &str,
     partition: pplx_space_template_model::TemplateCachePartition,
@@ -397,37 +400,21 @@ async fn find_partition_release_row(
 ) -> Result<Option<TemplateReleaseRow>, Status> {
     // The legacy partition matches an unbound release or one bound to the
     // initial environment.
-    let legacy = partition.environment().is_none();
-    let environment = partition
-        .environment()
-        .unwrap_or_else(pplx_space_execution_catalog::catalog::initial_environment_reference)
-        .to_string();
-    sqlx::query_as::<_, TemplateReleaseRow>(sql!(
-        "SELECT r.id, r.template_name, r.type, r.hash, r.org_id, r.created_at,
-                r.execution_metadata->>'environment' AS environment
-         FROM template_releases r
-         WHERE r.template_name = $1
-           AND r.hash = $2
-           AND ((r.execution_metadata IS NULL AND $5 AND $3)
-                OR (r.execution_metadata IS NOT NULL
-                    AND (r.execution_metadata->>'environment' = $4
-                         OR ($3 AND r.execution_metadata->>'environment' IS NULL))))
-         ORDER BY EXISTS (
-                      SELECT 1
-                      FROM template_release_storage_locations l
-                      WHERE l.template_release_id = r.id) DESC,
-                  (r.execution_metadata IS NOT NULL) DESC,
-                  r.created_at ASC,
-                  r.id ASC
-         LIMIT 1"
-    ))
-    .bind(template_name)
-    .bind(hash)
-    .bind(legacy)
-    .bind(&environment)
-    .bind(evidence == Evidence::Any)
-    .fetch_optional(&mut **tx)
+    let selector = pplx_space_template_release_store::PartitionSelector {
+        environment: partition
+            .environment()
+            .unwrap_or_else(pplx_space_execution_catalog::catalog::initial_environment_reference),
+        includes_unbound: partition.environment().is_none(),
+    };
+    pplx_space_template_release_store::registration::partition_release(
+        &mut *tx,
+        template_name,
+        hash,
+        selector,
+        evidence == Evidence::Any,
+    )
     .await
+    .map(|release| release.map(TemplateReleaseRow::from))
     .map_err(|err| crate::template_publication::storage_status("query template_release", &err))
 }
 
@@ -440,17 +427,15 @@ async fn find_partition_release_row(
 /// and the caller attaches to that release instead
 /// ([`MetadataCheck::BindingTaken`]).
 async fn check_template_release_execution_metadata(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     release_id: Uuid,
     execution: &serde_json::Value,
 ) -> Result<MetadataCheck, Status> {
     // Fence the check and backfill against node publication and other writers,
     // including those that do not take the parent-template publication lock.
-    let existing: Option<serde_json::Value> = sqlx::query_scalar(sql!(
-        "SELECT execution_metadata FROM template_releases WHERE id = $1 FOR UPDATE"
-    ))
-    .bind(release_id)
-    .fetch_one(&mut **tx)
+    let existing = pplx_space_template_release_store::registration::lock_execution_metadata(
+        &mut *tx, release_id,
+    )
     .await
     .map_err(|error| {
         crate::template_publication::storage_status("lock release execution metadata", &error)
@@ -465,28 +450,26 @@ async fn check_template_release_execution_metadata(
 }
 
 async fn fill_release_execution_metadata(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     release_id: Uuid,
     execution: &serde_json::Value,
 ) -> Result<MetadataCheck, Status> {
-    let storage = |error: &sqlx::Error| {
+    let storage = |error: &DbError| {
         crate::template_publication::storage_status("fill release execution metadata", error)
     };
-    let mut savepoint = sqlx::Acquire::begin(&mut **tx)
-        .await
-        .map_err(|error| storage(&error))?;
-    match super::template_releases_store::fill_execution_metadata(
-        &mut *savepoint,
+    let mut savepoint = tx.savepoint().await.map_err(|error| storage(&error))?;
+    match pplx_space_template_release_store::registration::fill_execution_metadata(
+        &mut savepoint,
         release_id,
         execution,
     )
     .await
     {
-        Ok(()) => {
+        Ok(_) => {
             savepoint.commit().await.map_err(|error| storage(&error))?;
             Ok(MetadataCheck::Accepted)
         }
-        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+        Err(error) if error.kind() == DbErrorKind::UniqueViolation => {
             savepoint
                 .rollback()
                 .await
@@ -506,7 +489,7 @@ async fn fill_release_execution_metadata(
 /// with no environment resolves the original, and one with an environment
 /// reaches the twin through the hash.
 pub(super) async fn tag_release(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     release: &TemplateReleaseRow,
 ) -> Result<TemplateReleaseRow, Status> {
     find_original_release_row(tx, &release.template_name, &release.hash)
@@ -536,7 +519,7 @@ pub(super) async fn tag_release(
 /// waits for it, and a delete that commits first leaves the tag missing here
 /// and the registration refused, rather than returning a deleted tag.
 pub(super) async fn twin_tags(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     original: &TemplateReleaseRow,
     tags: &[String],
 ) -> Result<Vec<TemplateReleaseTagRow>, Status> {
@@ -544,21 +527,13 @@ pub(super) async fn twin_tags(
         .hash
         .strip_prefix("sha256:")
         .unwrap_or(&original.hash);
-    let rows = sqlx::query_as::<_, TemplateReleaseTagRow>(sql!(
-        "SELECT t.id, t.tag, t.created_at
-         FROM template_release_tags t
-         JOIN template_releases r ON r.id = t.template_release_id
-         WHERE t.template_name = $1
-           AND t.tag = ANY($2)
-           AND r.hash IN ($3, $4, 'sha256:' || $4)
-         ORDER BY t.tag
-         FOR SHARE OF t"
-    ))
-    .bind(&original.template_name)
-    .bind(tags)
-    .bind(&original.hash)
-    .bind(bare_hash)
-    .fetch_all(&mut **tx)
+    let rows = pplx_space_template_store::release_tags::share_lock_tags_of_digest(
+        &mut *tx,
+        &original.template_name,
+        tags,
+        &original.hash,
+        bare_hash,
+    )
     .await
     .map_err(|err| crate::template_publication::storage_status("check twin tags", &err))?;
     match tags
@@ -569,6 +544,13 @@ pub(super) async fn twin_tags(
             "tag '{tag}' doesn't name this release; a registration that attaches to a release \
              other than its hash's original confirms tags already on the hash and writes none"
         ))),
-        None => Ok(rows),
+        None => Ok(rows
+            .into_iter()
+            .map(|row| TemplateReleaseTagRow {
+                id: row.id,
+                tag: row.tag,
+                created_at: row.created_at,
+            })
+            .collect()),
     }
 }

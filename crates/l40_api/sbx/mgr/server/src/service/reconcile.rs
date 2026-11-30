@@ -2,6 +2,7 @@ use super::activation_support::auto_lifecycle_request;
 use super::cleanup_support::{StateWriteRejected, state_write_result};
 use super::grpc_lifecycle::SuspendRequestContext;
 use super::network_runtime::*;
+use super::write_gate::{DrainCompatible, UnlockedWriter};
 use super::*;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
@@ -519,6 +520,40 @@ impl SandboxManagerService {
             self.defer_gated_auto_lifecycle_row(&sandbox.id, now)?;
             return Ok(());
         }
+        // A v2 drain doesn't move a stopped sandbox, so a node known sealed
+        // doesn't stop a sandbox on its idle policy, whether suspended,
+        // started or paused: held like the stages above, the row keeps its
+        // state, and the first pass after the node is unsealed stops it. An
+        // admitted stop holds a producer token until its state write commits:
+        // it takes only the wake lock, which a drain's artifact-lock confirm
+        // doesn't exclude, so a drain that seals the node meanwhile reports
+        // the sandbox pending instead of finding it where it was. The stop
+        // leaves the sandbox without a VM, so the gate refuses it on a node
+        // known sealed whatever its lifecycle ([`NodeWriter::IdleStop`]). An
+        // idle suspend isn't held, since the drain wants it. The node's Stop
+        // RPC isn't refused: the Kubernetes teardown calls it first in every
+        // delete.
+        let idle_stop = if action == AutoLifecycleIdleAction::Stop
+            && matches!(
+                sandbox.state.unowned(),
+                Some(SandboxState::Suspended | SandboxState::Started | SandboxState::Paused)
+            ) {
+            match self.write_gate.admit(&sandbox.id, UnlockedWriter::IdleStop) {
+                Ok(admission) => Some(admission),
+                Err(sealed) => {
+                    tracing::debug!(
+                        sandbox_id = %sandbox.id,
+                        state = %sandbox.state,
+                        reason = %sealed,
+                        "holding a due auto-stop while the node is sealed; nothing recorded"
+                    );
+                    self.defer_gated_auto_lifecycle_row(&sandbox.id, now)?;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
         // Join the writer set only after wake arbitration and due-policy
         // revalidation; keep the supervisor pinned through the transition.
         let _state_writer = self.state_writer_lease("AutoLifecycle")?;
@@ -551,8 +586,10 @@ impl SandboxManagerService {
                     sandbox.state.unowned(),
                     Some(SandboxState::Started | SandboxState::Paused)
                 ) {
-                    let artifact_lock = self.auto_lifecycle.artifact_lock(&sandbox.id);
-                    let artifact_guard = artifact_lock.lock_owned().await;
+                    let artifact_guard = self
+                        .write_gate
+                        .lock(&sandbox.id, DrainCompatible::IdleSuspend)
+                        .await;
                     let context = SuspendRequestContext::new(
                         sandbox.id.clone(),
                         true,
@@ -592,6 +629,9 @@ impl SandboxManagerService {
                     }
                     _ => {}
                 }
+                // The stop's state write has committed: a drain's next read
+                // finds the row where the stop left it.
+                drop(idle_stop);
                 AutoLifecycleTransition::Stop
             }
             AutoLifecycleIdleAction::Delete => {
@@ -1173,4 +1213,4 @@ fn network_policy_reconcile_entry_decision(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

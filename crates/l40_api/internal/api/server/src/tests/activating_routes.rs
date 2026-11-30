@@ -23,7 +23,7 @@ async fn a_placed_route_waits_for_an_activation_queued_for_its_sandbox() -> Test
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = fixture.service.pool.clone();
+    let pool = fixture.db.pool.clone();
     let node_id = NodeId::new();
     insert_data_plane_worker_node(&pool, node_id, "10.0.0.48").await?;
     for (lifecycle, operation, held) in [

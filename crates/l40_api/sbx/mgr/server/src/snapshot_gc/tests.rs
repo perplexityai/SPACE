@@ -11,8 +11,12 @@ fn open_test_db() -> Connection {
 }
 
 fn test_ownership() -> GcOwnership {
+    let coordinator = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
     GcOwnership {
-        coordinator: crate::auto_lifecycle::AutoLifecycleCoordinator::default(),
+        write_gate: crate::service::write_gate::NodeWriteGate::unsealed_for_test(
+            coordinator.clone(),
+        ),
+        coordinator,
         drain: Arc::new(crate::service::drain::DrainState::default()),
         shutdown: CancellationToken::new(),
         node_manager: crate::node_manager_transport::fake::unbound_in_absent_dir(),
@@ -682,11 +686,23 @@ async fn gc_defers_to_publication_staging_drain_and_shutdown_ownership() {
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
     let ownership = test_ownership();
-    for lock in [
-        ownership.coordinator.artifact_lock("sbx1"),
-        ownership.coordinator.staging_lock("sbx1"),
-    ] {
-        let guard = lock.lock_owned().await;
+    for artifact in [true, false] {
+        let guard: Box<dyn Send> = if artifact {
+            Box::new(
+                ownership
+                    .write_gate
+                    .lock_for_read("sbx1", crate::service::write_gate::Reader::Test)
+                    .await,
+            )
+        } else {
+            Box::new(
+                ownership
+                    .coordinator
+                    .staging_lock("sbx1")
+                    .lock_owned()
+                    .await,
+            )
+        };
         let report = gc_tick(
             artifacts.clone(),
             db.clone(),
@@ -705,6 +721,7 @@ async fn gc_defers_to_publication_staging_drain_and_shutdown_ownership() {
     }
     let closed = GcOwnership {
         coordinator: ownership.coordinator.clone(),
+        write_gate: ownership.write_gate.clone(),
         drain: crate::service::tests::closed_drain_for_test(),
         shutdown: CancellationToken::new(),
         node_manager: ownership.node_manager.clone(),
@@ -1064,4 +1081,123 @@ fn reaper_evicts_artifacts_whose_names_are_long() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn orphan_scan_reopens_listings_across_pages_without_stale_enoent_warnings() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for LogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|err| std::io::Error::other(err.to_string()))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for LogBuffer {
+        type Writer = LogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    for i in 0..80 {
+        let sbx = tmp.path().join(format!("sbx-{i:03}"));
+        fs::create_dir_all(sbx.join("instance")).unwrap();
+        fs::write(sbx.join("metadata.json"), b"{}").unwrap();
+    }
+    let surviving_orphan = tmp
+        .path()
+        .join(format!("sbx-079/.gc-pending-{}", LocalArtifactId::new()));
+    fs::create_dir_all(&surviving_orphan).unwrap();
+
+    let fork_root = crate::service::fork_artifact::copy_staging_root_under(tmp.path());
+    for i in 0..150 {
+        fs::create_dir_all(fork_root.join(format!("op-{i:03}"))).unwrap();
+    }
+
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
+    let active = crate::service::fork_artifact::CopyOperationReservations::default();
+    let stale_now = now_secs().saturating_add(FORK_COPY_ORPHAN_MIN_AGE_SECS + 1);
+
+    let (gc_found, fork_found) = tracing::subscriber::with_default(subscriber, || {
+        let mut gc_scan = OrphanScan::default();
+        let mut gc_found = std::collections::HashSet::new();
+        gc_found.extend(
+            gc_scan
+                .next_page(tmp.path(), OrphanKind::GcPending, &active, stale_now)
+                .unwrap(),
+        );
+
+        let mut fork_scan = OrphanScan::default();
+        let mut fork_found = std::collections::HashSet::new();
+        fork_found.extend(
+            fork_scan
+                .next_page(&fork_root, OrphanKind::ForkCopy, &active, stale_now)
+                .unwrap(),
+        );
+
+        // Delete directories between pages and create new ones that sort after the cursor.
+        for i in 0..79 {
+            fs::remove_dir_all(tmp.path().join(format!("sbx-{i:03}"))).unwrap();
+        }
+        let added_orphan = tmp.path().join(format!(
+            "sbx-080/snapshots/.gc-pending-{}",
+            LocalArtifactId::new()
+        ));
+        fs::create_dir_all(&added_orphan).unwrap();
+
+        for i in 0..149 {
+            fs::remove_dir_all(fork_root.join(format!("op-{i:03}"))).unwrap();
+        }
+        let added_fork = fork_root.join("op-150");
+        fs::create_dir_all(&added_fork).unwrap();
+
+        let next_gc_page: std::collections::HashSet<_> = gc_scan
+            .next_page(tmp.path(), OrphanKind::GcPending, &active, stale_now)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let next_fork_page: std::collections::HashSet<_> = fork_scan
+            .next_page(&fork_root, OrphanKind::ForkCopy, &active, stale_now)
+            .unwrap()
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            next_gc_page,
+            std::collections::HashSet::from([surviving_orphan.clone(), added_orphan])
+        );
+        assert_eq!(
+            next_fork_page,
+            std::collections::HashSet::from([fork_root.join("op-149"), added_fork])
+        );
+        gc_found.extend(next_gc_page);
+        fork_found.extend(next_fork_page);
+        (gc_found, fork_found)
+    });
+
+    assert!(gc_found.contains(&surviving_orphan));
+    assert!(fork_found.contains(&fork_root.join("op-149")));
+    let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        output.is_empty(),
+        "expected no WARN logs for entries removed between pages, got:\n{output}"
+    );
 }

@@ -25,6 +25,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, put},
 };
+use pplx_space_postgres_pool::DbError;
 
 use super::{AppState, authz, debug};
 use crate::{
@@ -34,10 +35,10 @@ use crate::{
 };
 pub use runtime_upgrade_campaigns::RUNTIME_UPGRADE_DRIVEN_KINDS;
 
-mod api_key_store;
 mod api_keys;
 pub mod audit;
 mod docs;
+mod firewall_rules;
 mod identity;
 mod node_group_store;
 pub mod node_groups;
@@ -146,6 +147,10 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             get(node_maintenance::node_health),
         )
         .route(
+            "/nodes/{node_id}/drain-v2-preview",
+            get(nodes::preview_node_drain),
+        )
+        .route(
             "/nodes/{node_id}/network-policy:reconcile",
             axum::routing::post(node_maintenance::reconcile_node_network_policy),
         )
@@ -163,6 +168,11 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             get(operations::get_admin_operation),
         )
         .route("/audit-events", get(audit::list_audit_events))
+        .route("/firewall-rules", get(firewall_rules::get_adopted))
+        .route(
+            "/firewall-rollouts",
+            axum::routing::post(firewall_rules::start_rollout),
+        )
         .route(
             "/runtime-environments",
             get(runtime_environments::get_runtime_environments),
@@ -354,7 +364,7 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
 /// handlers about what counts as contention; the *response* is
 /// `PublicApiError` because that is what the rest of this middleware speaks,
 /// and it carries the `Retry-After` the admin envelope has no field for.
-fn read_contention_response(error: &sqlx::Error) -> Option<Response> {
+fn read_contention_response(error: &impl crate::controllers::DbErrorLike) -> Option<Response> {
     // Every status the disposition can return is answered as the retryable
     // 503, which is the only one `ReadOnly` produces today — an invariant
     // asserted in `tests::a_read_only_statement_is_never_blamed_for_a_write_interleave`
@@ -423,7 +433,10 @@ async fn require_admin_auth(
         }
     };
 
-    match authz::is_managing_org_admin(&state.pool, &user).await {
+    match authz::is_managing_org_admin(&state.pool, &user)
+        .await
+        .map_err(DbError::from)
+    {
         Ok(true) => {}
         Ok(false) => {
             return PublicApiError::forbidden("Caller is not a managing organization admin")

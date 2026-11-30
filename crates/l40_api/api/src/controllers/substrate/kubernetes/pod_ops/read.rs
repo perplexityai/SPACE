@@ -2,12 +2,139 @@
 //! and remembering the node a resolved pod landed on.
 
 use super::*;
+use crate::controllers::substrate::kubernetes::wait_ready::{PodGet, PodProxyWaitTarget};
 
 const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(180);
 
-enum PodGet {
-    Observed(Option<Arc<SandboxPodView>>),
-    TimedOut,
+#[derive(Clone, Copy)]
+enum ReadinessLookupMode<'a> {
+    SettledOrGet {
+        deadline: Option<Instant>,
+    },
+    CachedPrecheck {
+        deadline: Instant,
+        target: &'a PodProxyWaitTarget<'a>,
+    },
+    ImmediateGetFallback {
+        deadline: Instant,
+        target: &'a PodProxyWaitTarget<'a>,
+        observed: &'a tokio::sync::watch::Sender<Option<SandboxPodView>>,
+    },
+}
+
+impl ReadinessLookupMode<'_> {
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::SettledOrGet { deadline } => deadline,
+            Self::CachedPrecheck { deadline, .. } | Self::ImmediateGetFallback { deadline, .. } => {
+                Some(deadline)
+            }
+        }
+    }
+}
+
+/// Failure observed by a shared in-flight single-pod `GET` in
+/// `KubernetesSubstrate::pod_get_coalescer`.
+#[derive(Debug)]
+pub(in crate::controllers::substrate::kubernetes) enum PodGetFailure {
+    Kube(KubeError),
+    TimedOut(Duration),
+}
+
+enum CoalescedPodGetError {
+    Shared(Arc<PodGetFailure>),
+    CallerDeadlineElapsed,
+}
+
+enum CoalescedPodGet {
+    Owned(Option<Arc<SandboxPodView>>),
+    Joined(Option<Arc<SandboxPodView>>),
+}
+
+impl CoalescedPodGet {
+    fn into_pod(self) -> Option<Arc<SandboxPodView>> {
+        match self {
+            Self::Owned(pod) | Self::Joined(pod) => pod,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolutionGetKind<'a> {
+    /// Normal cache-miss fallback: shares an in-flight per-pod `GET` via
+    /// [`KubernetesSubstrate::fetch_sandbox_pod_bounded`], reconfirming with a
+    /// fresh `GET` when `expected_uid` disagrees with the coalesced `Some(pod)`
+    /// or when a `SettledOnly` caller joined a `GET` that observed an unsettled
+    /// `Pending` pod before the caller entered.
+    CoalescedFallback {
+        expected_uid: Option<&'a str>,
+        policy: CacheTrustPolicy,
+    },
+    /// Lifecycle confirmation before mutating tracking or deleting a terminal
+    /// pod: issues a fresh bounded `GET` started after the observation being
+    /// verified so it never inherits a pre-create or pre-replacement response
+    /// from an earlier coalesced caller.
+    FreshConfirmation,
+}
+
+/// How [`KubernetesSubstrate::lookup_cached_pod`] decides whether a cached
+/// [`SandboxPodView`] is authoritative while the reflector watch is healthy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::controllers::substrate::kubernetes) enum CacheTrustPolicy {
+    /// Trusts settled entries (`status.podIP`, terminal phase, or unbound
+    /// `Pending+Unschedulable`) on a healthy watch; unsettled `Pending` waits
+    /// on `pod_events` up to `reflector_wait` and then falls through to `GET`.
+    SettledOnly,
+    /// Trusts all cached entries (including `Pending`) while the reflector
+    /// watch is healthy; degraded or mid-re-list watches fall through to `GET`.
+    SettledOrHealthyWatch,
+}
+
+/// Whether a [`CacheTrustPolicy::SettledOnly`] caller that joined an already
+/// in-flight `GET` must reconfirm with a fresh `GET`. Unlike a post-entry
+/// reflector observation, a pre-caller `Pending` response — including unbound
+/// `Pending + Unschedulable` — could bind before the caller entered; only an
+/// assigned `PodIp` or terminal phase is monotone across that window.
+fn settled_only_join_needs_recheck(pod: &SandboxPodView) -> bool {
+    assigned_pod_ip(pod).ok().flatten().is_none() && terminal_pod_phase(pod).is_none()
+}
+
+pub(super) fn classify_kube_read_error(err: &KubeError, error_context: &str) -> SubstrateError {
+    if is_kube_api_throttling_error(err) {
+        kube_api_unavailable(error_context, format_args!("throttling: {err}"))
+    } else if is_transient_kube_read_error(err) {
+        kube_api_unavailable(error_context, format_args!("transient failure: {err}"))
+    } else {
+        SubstrateError::Failed {
+            message: format!("{error_context}: {err}"),
+        }
+    }
+}
+
+fn pod_get_timeout_kube_error(budget: Duration) -> KubeError {
+    KubeError::Service(Box::new(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("pod read timed out after {budget:?}"),
+    )))
+}
+
+fn shared_pod_get_kube_error(err: Arc<PodGetFailure>) -> KubeError {
+    match Arc::try_unwrap(err) {
+        Ok(PodGetFailure::Kube(kube_err)) => kube_err,
+        Ok(PodGetFailure::TimedOut(budget)) => pod_get_timeout_kube_error(budget),
+        Err(shared) => match shared.as_ref() {
+            PodGetFailure::Kube(KubeError::Api(status)) => KubeError::Api(status.clone()),
+            PodGetFailure::Kube(other) if is_transient_kube_read_error(other) => {
+                KubeError::Service(Box::new(std::io::Error::other(other.to_string())))
+            }
+            PodGetFailure::Kube(other) => KubeError::Api(
+                kube::core::Status::failure(&other.to_string(), "ClientError")
+                    .with_code(400)
+                    .boxed(),
+            ),
+            PodGetFailure::TimedOut(budget) => pod_get_timeout_kube_error(*budget),
+        },
+    }
 }
 
 pub(super) fn terminal_cleanup_phase_after_uncached_check(
@@ -74,64 +201,216 @@ impl KubernetesSubstrate {
         fetch_sandbox_pod_uncached_in(&self.k8s, namespace, pod_name).await
     }
 
-    /// Reads a sandbox pod with cache-first, event-wait, kube-apiserver-
-    /// fallback semantics.
+    /// Reads a sandbox pod with cache-first, event-wait, bounded-and-coalesced
+    /// kube-apiserver `GET` fallback semantics, trusting `Pending` entries
+    /// while the reflector watch is healthy.
     ///
-    /// 1. **Cache hit + settled** → return cached.
-    /// 2. **Cache miss or unsettled** → wait briefly (`REFLECTOR_WAIT_BUDGET`,
-    ///    carried as `SubstrateBudgets::reflector_wait`)
-    ///    for a reflector event referencing this pod. On event, re-check the
-    ///    cache; if now settled, return cached.
-    /// 3. **Event budget elapsed** or **event arrived but still unsettled** →
-    ///    fall through to a direct `GET /pods/{name}` (the pre-A4 behavior).
-    ///
-    /// "Settled" means the cached entry has reached a status that callers
-    /// branch on: assigned IP, terminal phase, or scheduler-marked
-    /// unschedulable.
-    ///
-    /// The reflector watch is independent from the per-pod watches used by
-    /// `wait_for_pod_proxy_reachable`, so it can briefly lag a Modified event
-    /// that the per-pod watch already observed. The bounded event wait closes
-    /// most of that window without putting load on the kube apiserver under
-    /// burst; the GET fallback preserves correctness when the reflector
-    /// genuinely lags or the pod is unknown to the cache.
-    ///
-    /// Steady-state behavior is unchanged: once a pod is running with an IP
-    /// (or terminal/unschedulable), the cache is authoritative and no GET
-    /// happens. Extra GETs are bounded to the brief window between pod
-    /// creation/scheduling and the reflector observing the bind event.
+    /// Callers that require an IP-settled view even on a healthy watch (such as
+    /// warm-pool claim checks, unfenced teardown runtime probes, and legacy
+    /// wake binding) call [`Self::read_sandbox_pod_settled`] or
+    /// [`Self::resolve_pod_instance_settled`].
     pub async fn read_sandbox_pod(
         &self,
         pod_name: &str,
     ) -> Result<Option<Arc<SandboxPodView>>, KubeError> {
+        self.read_sandbox_pod_with_policy(pod_name, CacheTrustPolicy::SettledOrHealthyWatch)
+            .await
+    }
+
+    /// Reads `pod_name` trusting the reflector cache only once the cached
+    /// status is settled on a healthy watch, falling back to a bounded,
+    /// coalesced `GET` on unsettled `Pending` entries or an unhealthy watch.
+    pub(in crate::controllers::substrate::kubernetes) async fn read_sandbox_pod_settled(
+        &self,
+        pod_name: &str,
+    ) -> Result<Option<Arc<SandboxPodView>>, KubeError> {
+        self.read_sandbox_pod_with_policy(pod_name, CacheTrustPolicy::SettledOnly)
+            .await
+    }
+
+    async fn read_sandbox_pod_with_policy(
+        &self,
+        pod_name: &str,
+        policy: CacheTrustPolicy,
+    ) -> Result<Option<Arc<SandboxPodView>>, KubeError> {
         if let Some(pod) = self
-            .read_settled_sandbox_pod(pod_name, self.budgets.reflector_wait)
+            .read_cached_sandbox_pod_for_uid(pod_name, None, self.budgets.reflector_wait, policy)
             .await
         {
             return Ok(Some(pod));
         }
-        fetch_sandbox_pod_uncached(&self.k8s, pod_name).await
+        let budget = self.budgets.readiness_pod_get;
+        let outcome = self
+            .coalesced_pod_get(pod_name, Instant::now() + budget)
+            .await
+            .map_err(|err| match err {
+                CoalescedPodGetError::Shared(shared) => {
+                    if let PodGetFailure::TimedOut(elapsed) = shared.as_ref() {
+                        tracing::warn!(
+                            pod_name,
+                            timeout_ms = elapsed.as_millis(),
+                            "bounded Kubernetes pod GET timed out; failing fast"
+                        );
+                    }
+                    shared_pod_get_kube_error(shared)
+                }
+                CoalescedPodGetError::CallerDeadlineElapsed => {
+                    tracing::warn!(
+                        pod_name,
+                        timeout_ms = budget.as_millis(),
+                        "bounded Kubernetes pod GET timed out; failing fast"
+                    );
+                    pod_get_timeout_kube_error(budget)
+                }
+            })?;
+        if let CoalescedPodGet::Joined(Some(ref pod)) = outcome
+            && policy == CacheTrustPolicy::SettledOnly
+            && settled_only_join_needs_recheck(pod)
+        {
+            return match timeout(budget, fetch_sandbox_pod_uncached(&self.k8s, pod_name)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        pod_name,
+                        timeout_ms = budget.as_millis(),
+                        "bounded Kubernetes pod GET timed out; failing fast"
+                    );
+                    Err(pod_get_timeout_kube_error(budget))
+                }
+            };
+        }
+        Ok(outcome.into_pod())
     }
 
-    async fn read_settled_sandbox_pod(
+    /// Cache-first pod read under [`CacheTrustPolicy::SettledOnly`] whose
+    /// fallback is a fresh bounded `GET`, filtered to `expected_uid` when set.
+    ///
+    /// Used before reusing annotations stamped on an existing restore pod so a
+    /// deleted `Pending` pod still lingering in the reflector cache cannot mask
+    /// a newer remote snapshot in Postgres.
+    pub(in crate::controllers::substrate::kubernetes) async fn read_sandbox_pod_settled_bounded(
         &self,
         pod_name: &str,
-        reflector_wait: Duration,
-    ) -> Option<Arc<SandboxPodView>> {
-        if let Some(pod) = self.lookup_sandbox_pod(pod_name)
-            && pod_status_is_settled(&pod)
+        expected_uid: Option<&str>,
+        error_context: &str,
+    ) -> Result<Option<Arc<SandboxPodView>>, SubstrateError> {
+        if let Some(pod) = self
+            .read_cached_sandbox_pod_for_uid(
+                pod_name,
+                expected_uid,
+                self.budgets.reflector_wait,
+                CacheTrustPolicy::SettledOnly,
+            )
+            .await
         {
+            return Ok(Some(pod));
+        }
+        Ok(self
+            .fetch_sandbox_pod_fresh_bounded(pod_name, error_context)
+            .await?
+            .filter(|pod| expected_uid.is_none_or(|uid| pod.uid() == Some(uid))))
+    }
+
+    fn healthy_pod_watch_generation(&self) -> Option<u64> {
+        self.pod_client_index
+            .healthy_watch_generation(self.pod_reflector_ready.is_ready())
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) fn pod_reflector_watch_healthy(
+        &self,
+    ) -> bool {
+        self.healthy_pod_watch_generation().is_some()
+    }
+
+    /// Look up a cached pod under `policy`, bracketing `pod_store` with
+    /// `healthy_pod_watch_generation` so a watch fault or re-list between the
+    /// two samples invalidates cache trust. Retries once if a re-list finished
+    /// mid-sample (`InitDone` updates `pod_store` before bumping generation).
+    fn lookup_cached_pod(
+        &self,
+        pod_name: &str,
+        expected_uid: Option<&str>,
+        policy: CacheTrustPolicy,
+    ) -> Option<Arc<SandboxPodView>> {
+        for _ in 0..2 {
+            let gen_before = self.healthy_pod_watch_generation();
+            let pod = self.lookup_sandbox_pod(pod_name);
+            let gen_after = self.healthy_pod_watch_generation();
+            if gen_before.is_some()
+                && gen_before == gen_after
+                && let Some(pod) = pod
+                && expected_uid.is_none_or(|expected| pod.uid() == Some(expected))
+                && (policy == CacheTrustPolicy::SettledOrHealthyWatch
+                    || pod_status_is_settled(&pod))
+            {
+                return Some(pod);
+            }
+            if gen_before == gen_after || gen_after.is_none() {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Re-evaluates `probe` when the reflector signals `pod_name`, a nameless
+    /// watch-state change, or `Lagged` until it yields, the watch turns
+    /// unhealthy, or `wait` elapses; probes once more before giving up.
+    async fn await_cached<T>(
+        &self,
+        pod_name: &str,
+        wait: Duration,
+        mut probe: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        let mut rx = self.pod_events.subscribe();
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(found) = probe() {
+                return Some(found);
+            }
+            if !self.pod_reflector_watch_healthy() || Instant::now() >= deadline {
+                break;
+            }
+            loop {
+                match timeout_at(deadline, rx.recv()).await {
+                    Ok(Ok(event_pod_name))
+                        if !event_pod_name.is_empty() && event_pod_name != pod_name =>
+                    {
+                        if !self.pod_reflector_watch_healthy() || Instant::now() >= deadline {
+                            return probe();
+                        }
+                    }
+                    Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                        break;
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {
+                        return probe();
+                    }
+                }
+            }
+        }
+        probe()
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) async fn read_cached_sandbox_pod_for_uid(
+        &self,
+        pod_name: &str,
+        expected_uid: Option<&str>,
+        reflector_wait: Duration,
+        policy: CacheTrustPolicy,
+    ) -> Option<Arc<SandboxPodView>> {
+        if let Some(pod) = self.lookup_cached_pod(pod_name, expected_uid, policy) {
             crate::metrics::sandbox::api::read_sandbox_pod_outcome("cache_settled");
             return Some(pod);
         }
-        // Wait for either a matching reflector event or the budget to elapse.
-        // The boolean is informational — re-check the cache regardless. The
-        // reflector store is updated by the same task that drives the event
-        // broadcast, so even on a `Lagged`-then-timeout path the store may
-        // already have the assignment we were waiting for.
-        let _ = self.pod_events.wait_for(pod_name, reflector_wait).await;
-        if let Some(pod) = self.lookup_sandbox_pod(pod_name)
-            && pod_status_is_settled(&pod)
+        if !self.pod_reflector_watch_healthy() || reflector_wait.is_zero() {
+            crate::metrics::sandbox::api::read_sandbox_pod_outcome("get_fallback");
+            return None;
+        }
+        if let Some(pod) = self
+            .await_cached(pod_name, reflector_wait, || {
+                self.lookup_cached_pod(pod_name, expected_uid, policy)
+            })
+            .await
         {
             crate::metrics::sandbox::api::read_sandbox_pod_outcome("event_settled");
             return Some(pod);
@@ -140,32 +419,191 @@ impl KubernetesSubstrate {
         None
     }
 
-    /// A budget expiry is an unknown observation, never an authoritative 404.
+    async fn coalesced_pod_get(
+        &self,
+        pod_name: &str,
+        caller_deadline: Instant,
+    ) -> Result<CoalescedPodGet, CoalescedPodGetError> {
+        let owner_budget = self.budgets.readiness_pod_get;
+        for _ in 0..2 {
+            if Instant::now() >= caller_deadline {
+                return Err(CoalescedPodGetError::CallerDeadlineElapsed);
+            }
+            let k8s = self.k8s.clone();
+            let name = pod_name.to_owned();
+            match self
+                .pod_get_coalescer
+                .join_or_start(pod_name.to_owned(), caller_deadline, move || async move {
+                    match timeout(owner_budget, fetch_sandbox_pod_uncached(&k8s, &name)).await {
+                        Ok(Ok(pod)) => Ok(pod),
+                        Ok(Err(err)) => Err(PodGetFailure::Kube(err)),
+                        Err(_) => Err(PodGetFailure::TimedOut(owner_budget)),
+                    }
+                })
+                .await
+            {
+                Ok(pplx_space_work_coalescer::WorkOutcome::Owned(pod)) => {
+                    return Ok(CoalescedPodGet::Owned(pod));
+                }
+                Ok(pplx_space_work_coalescer::WorkOutcome::Joined(pod)) => {
+                    return Ok(CoalescedPodGet::Joined(pod));
+                }
+                Ok(pplx_space_work_coalescer::WorkOutcome::Failed { error, .. }) => {
+                    return Err(CoalescedPodGetError::Shared(error));
+                }
+                Err(pplx_space_work_coalescer::JoinError::DeadlineElapsed) => {
+                    return Err(CoalescedPodGetError::CallerDeadlineElapsed);
+                }
+                Err(pplx_space_work_coalescer::JoinError::RunAbandoned)
+                    if Instant::now() < caller_deadline => {}
+                Err(pplx_space_work_coalescer::JoinError::RunAbandoned) => {
+                    return Err(CoalescedPodGetError::CallerDeadlineElapsed);
+                }
+            }
+        }
+        Err(CoalescedPodGetError::CallerDeadlineElapsed)
+    }
+
+    async fn fetch_sandbox_pod_coalesced(
+        &self,
+        pod_name: &str,
+        error_context: &str,
+    ) -> Result<CoalescedPodGet, SubstrateError> {
+        let budget = self.budgets.readiness_pod_get;
+        self.coalesced_pod_get(pod_name, Instant::now() + budget)
+            .await
+            .map_err(|err| match err {
+                CoalescedPodGetError::Shared(shared) => match shared.as_ref() {
+                    PodGetFailure::Kube(kube_err) => {
+                        classify_kube_read_error(kube_err, error_context)
+                    }
+                    PodGetFailure::TimedOut(elapsed) => {
+                        self.bounded_pod_get_timed_out(pod_name, error_context, *elapsed)
+                    }
+                },
+                CoalescedPodGetError::CallerDeadlineElapsed => {
+                    self.bounded_pod_get_timed_out(pod_name, error_context, budget)
+                }
+            })
+    }
+
+    fn bounded_pod_get_timed_out(
+        &self,
+        pod_name: &str,
+        error_context: &str,
+        budget: Duration,
+    ) -> SubstrateError {
+        tracing::warn!(
+            pod_name,
+            error_context,
+            timeout_ms = budget.as_millis(),
+            "bounded Kubernetes pod GET timed out; failing fast"
+        );
+        kube_api_unavailable(
+            error_context,
+            format_args!("pod read timed out after {budget:?}"),
+        )
+    }
+
+    async fn fetch_sandbox_pod_fresh_bounded(
+        &self,
+        pod_name: &str,
+        error_context: &str,
+    ) -> Result<Option<Arc<SandboxPodView>>, SubstrateError> {
+        let budget = self.budgets.readiness_pod_get;
+        match timeout(budget, fetch_sandbox_pod_uncached(&self.k8s, pod_name)).await {
+            Ok(Ok(pod)) => Ok(pod),
+            Ok(Err(kube_err)) => Err(classify_kube_read_error(&kube_err, error_context)),
+            Err(_) => Err(self.bounded_pod_get_timed_out(pod_name, error_context, budget)),
+        }
+    }
+
+    /// Bounded (`budgets.readiness_pod_get`), per-pod-coalesced single-pod
+    /// `GET` that maps `429`/`408`/`5xx`/transport errors and `GET` timeouts to
+    /// [`SubstrateError::Unavailable`] via [`kube_api_unavailable`], reconfirming
+    /// via a fresh bounded `GET` on UID mismatch or when a `SettledOnly` caller
+    /// joins a pre-caller non-terminal pod without an assigned IP (including an
+    /// unbound `Pending + Unschedulable` pod that could bind before the caller
+    /// arrived).
+    pub(in crate::controllers::substrate::kubernetes) async fn fetch_sandbox_pod_bounded(
+        &self,
+        pod_name: &str,
+        expected_uid: Option<&str>,
+        policy: CacheTrustPolicy,
+        error_context: &str,
+    ) -> Result<Option<Arc<SandboxPodView>>, SubstrateError> {
+        let coalesced = self
+            .fetch_sandbox_pod_coalesced(pod_name, error_context)
+            .await?;
+        let uid_mismatch = match &coalesced {
+            CoalescedPodGet::Owned(Some(pod)) | CoalescedPodGet::Joined(Some(pod)) => {
+                expected_uid.is_some_and(|expected| pod.uid() != Some(expected))
+            }
+            _ => false,
+        };
+        let joined_unsettled = matches!(
+            &coalesced,
+            CoalescedPodGet::Joined(Some(pod))
+                if policy == CacheTrustPolicy::SettledOnly
+                    && settled_only_join_needs_recheck(pod)
+        );
+        if uid_mismatch || joined_unsettled {
+            return self
+                .fetch_sandbox_pod_fresh_bounded(pod_name, error_context)
+                .await;
+        }
+        Ok(coalesced.into_pod())
+    }
+
+    /// A readiness-slice budget expiry is an unknown observation (`PodGet::TimedOut`),
+    /// never an authoritative 404 — cancelling the hung readiness request at
+    /// `deadline` so post-budget cleanup reads observe fresh apiserver state, and
+    /// keeping `kube_error_for_substrate`'s `Timeout` classification so create
+    /// readiness still preserves an already-reachable node runtime on transient
+    /// apiserver faults — while non-readiness reads fail fast as `Unavailable`
+    /// (coalesced via [`Self::fetch_sandbox_pod_bounded`] on cache-miss reads,
+    /// or fresh via [`Self::fetch_sandbox_pod_fresh_bounded`] on lifecycle
+    /// confirmation checks).
     async fn get_pod_for_resolution(
         &self,
         pod_name: &str,
         readiness_deadline: Option<Instant>,
+        kind: ResolutionGetKind<'_>,
         error_context: &str,
     ) -> Result<PodGet, SubstrateError> {
-        let get = fetch_sandbox_pod_uncached(&self.k8s, pod_name);
-        let observed = if let Some(deadline) = readiness_deadline {
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(PodGet::TimedOut);
-            }
-            match timeout_at(deadline.min(now + self.budgets.readiness_pod_get), get).await {
-                Ok(observed) => observed,
-                Err(_) => {
-                    tracing::debug!(pod_name, "readiness pod GET timed out");
-                    return Ok(PodGet::TimedOut);
+        let Some(deadline) = readiness_deadline else {
+            let observed = match kind {
+                ResolutionGetKind::CoalescedFallback {
+                    expected_uid,
+                    policy,
+                } => {
+                    self.fetch_sandbox_pod_bounded(pod_name, expected_uid, policy, error_context)
+                        .await?
                 }
-            }
-        } else {
-            get.await
+                ResolutionGetKind::FreshConfirmation => {
+                    self.fetch_sandbox_pod_fresh_bounded(pod_name, error_context)
+                        .await?
+                }
+            };
+            return Ok(PodGet::Observed(observed));
         };
-        observed
-            .map(PodGet::Observed)
-            .map_err(|err| kube_error_for_substrate(error_context, err))
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(PodGet::TimedOut);
+        }
+        match tokio::time::timeout_at(
+            deadline.min(now + self.budgets.readiness_pod_get),
+            fetch_sandbox_pod_uncached(&self.k8s, pod_name),
+        )
+        .await
+        {
+            Ok(Ok(observed)) => Ok(PodGet::Observed(observed)),
+            Ok(Err(kube_err)) => Err(kube_error_for_substrate(error_context, kube_err)),
+            Err(_) => {
+                tracing::debug!(pod_name, "readiness pod GET timed out");
+                Ok(PodGet::TimedOut)
+            }
+        }
     }
 
     /// `retry` states what the calling operation's retry would do; see
@@ -174,7 +612,7 @@ impl KubernetesSubstrate {
     /// `start`/`wake`/`access` (whose retry converges).
     ///
     /// Two call sites pass a constant that is not their operation's:
-    /// `resolve_pod_ip` and `wait_ready`'s `watch_until_pod_ip_assigned` are
+    /// `resolve_pod_ip` and `wait_ready`'s `reflect_until_pod_ip_assigned` are
     /// each reached from create readiness *and* from wake/access/delete, and
     /// both pass `RetryDuplicatesExecution`. That is the safe direction — it
     /// costs a converging caller a 500 where a 503 would have done, rather
@@ -260,35 +698,66 @@ impl KubernetesSubstrate {
         if is_suspended_lifecycle(&row.lifecycle)
             || is_restoring_lifecycle(&row.lifecycle)
             || execution_pod_lookup_in_flight(row.state)
+            || row.pod_uid.is_none()
+            || row.pod_ip.is_none()
         {
             return Ok(None);
         }
-        let Some(pod) = self
-            .read_sandbox_pod(&row.pod_name)
+        let expected_uid = row.pod_uid.as_ref().map(PodUid::as_str);
+        let pod = match self
+            .read_cached_sandbox_pod_for_uid(
+                &row.pod_name,
+                expected_uid,
+                self.budgets.reflector_wait,
+                CacheTrustPolicy::SettledOrHealthyWatch,
+            )
             .await
-            .map_err(|error| {
-                kube_error_for_substrate("failed to read reachable sandbox pod", error)
-            })?
-        else {
-            return Ok(None);
+        {
+            Some(pod) => pod,
+            None => match self
+                .fetch_sandbox_pod_bounded(
+                    &row.pod_name,
+                    expected_uid,
+                    CacheTrustPolicy::SettledOrHealthyWatch,
+                    "failed to read reachable sandbox pod",
+                )
+                .await?
+            {
+                Some(pod) => pod,
+                None => return Ok(None),
+            },
         };
         if pod.is_deleting()
             || terminal_pod_phase(&pod).is_some()
-            || pod.unschedulable_message().is_some()
-            || row.pod_uid.is_none()
-            || row.pod_uid.as_ref().map(PodUid::as_str) != pod.uid()
+            || unbound_unschedulable_message(&pod).is_some()
+            || expected_uid != pod.uid()
         {
             return Ok(None);
         }
-        let pod_ip = assigned_pod_ip(&pod)?;
+        let address =
+            current_pod_ip_with_source(&pod, row.pod_uid.as_ref(), row.pod_ip.as_deref())?;
         // Let the owned path publish changed routing evidence before returning
         // a client; otherwise ingress would repeatedly resolve stale metadata.
-        if row.pod_ip != pod_ip.map(|ip| ip.to_string())
+        if row.pod_ip != address.map(|(ip, _)| ip.to_string())
             || row.k8s_node_name.as_deref() != assigned_pod_node_name(&pod)
         {
             return Ok(None);
         }
-        Ok(pod_ip)
+        let Some(address) = address else {
+            return Ok(None);
+        };
+        // An address kubelet has not published is reachable only while the
+        // worker behind it reports this execution.
+        let target = PodProxyWaitTarget {
+            pod_name: row.pod_name.as_str(),
+            pod_uid: row.pod_uid.as_ref().map(PodUid::as_str),
+            generation: row.generation,
+        };
+        Ok(self
+            .verified_runtime_pod_ip(sandbox_id, address, &target)
+            .await
+            .ok()
+            .flatten())
     }
 
     pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_ip(
@@ -301,18 +770,97 @@ impl KubernetesSubstrate {
             .map(|pod| pod.ip))
     }
 
+    pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_ip_settled(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<Option<PodIp>, SubstrateError> {
+        Ok(self
+            .resolve_pod_instance_settled(sandbox_id)
+            .await?
+            .map(|pod| pod.ip))
+    }
+
     /// Bound direct pod GETs without putting the store mutations in the
     /// resolver under the shorter GET timeout. A timed-out read leaves the
-    /// IP unresolved so readiness can keep observing the reflector or watch.
+    /// IP unresolved so readiness can keep observing the shared reflector.
+    /// Only an address for the execution and pod `target` names is returned,
+    /// with where it comes from.
     pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_ip_for_readiness(
         &self,
         sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
-    ) -> Result<Option<PodIp>, SubstrateError> {
+    ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
+        self.resolve_pod_ip_with_mode(
+            sandbox_id,
+            target,
+            ReadinessLookupMode::SettledOrGet {
+                deadline: Some(deadline),
+            },
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) async fn resolve_cached_pod_ip_for_readiness(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'_>,
+        deadline: Instant,
+    ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
+        self.resolve_pod_ip_with_mode(
+            sandbox_id,
+            target,
+            ReadinessLookupMode::CachedPrecheck { deadline, target },
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) async fn fallback_resolve_pod_ip_for_readiness(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'_>,
+        deadline: Instant,
+        observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
+    ) -> Result<PodGet<(PodIp, PodIpSource)>, SubstrateError> {
+        let mut timed_out = false;
+        let resolved = self
+            .resolve_pod_ip_with_mode(
+                sandbox_id,
+                target,
+                ReadinessLookupMode::ImmediateGetFallback {
+                    deadline,
+                    target,
+                    observed,
+                },
+                Some(&mut timed_out),
+            )
+            .await?;
+        Ok(if timed_out {
+            PodGet::TimedOut
+        } else {
+            PodGet::Observed(resolved)
+        })
+    }
+
+    async fn resolve_pod_ip_with_mode<'a>(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'a>,
+        mode: ReadinessLookupMode<'a>,
+        timed_out: Option<&mut bool>,
+    ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
         Ok(self
-            .resolve_pod_instance_inner(sandbox_id, Some(deadline))
+            .resolve_pod_instance_inner(sandbox_id, mode, timed_out, CacheTrustPolicy::SettledOnly)
             .await?
-            .map(|pod| pod.ip))
+            .filter(|pod| {
+                pod.generation == target.generation
+                    && target
+                        .pod_uid
+                        .is_none_or(|uid| pod.pod_uid.as_ref().map(PodUid::as_str) == Some(uid))
+            })
+            .map(|pod| (pod.ip, pod.source)))
     }
 
     /// [`Self::resolve_pod_ip`], with the identity of the pod the address
@@ -321,59 +869,180 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
-        self.resolve_pod_instance_inner(sandbox_id, None).await
+        self.resolve_pod_instance_inner(
+            sandbox_id,
+            ReadinessLookupMode::SettledOrGet { deadline: None },
+            None,
+            CacheTrustPolicy::SettledOrHealthyWatch,
+        )
+        .await
+    }
+
+    /// Like [`Self::resolve_pod_instance`], but requires an IP-settled view on
+    /// cached `Pending` entries so callers that treat `Ok(None)` as "no live
+    /// runtime" re-verify via `pod_events` / bounded `GET` before skipping RPCs.
+    pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_instance_settled(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
+        self.resolve_pod_instance_inner(
+            sandbox_id,
+            ReadinessLookupMode::SettledOrGet { deadline: None },
+            None,
+            CacheTrustPolicy::SettledOnly,
+        )
+        .await
     }
 
     async fn resolve_pod_instance_inner(
         &self,
         sandbox_id: SandboxId,
-        readiness_deadline: Option<Instant>,
+        mode: ReadinessLookupMode<'_>,
+        timed_out: Option<&mut bool>,
+        policy: CacheTrustPolicy,
     ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
+        let readiness_deadline = mode.deadline();
         let Some(row) = self.store.active_execution_status(sandbox_id).await? else {
             return Ok(None);
         };
         if is_suspended_lifecycle(&row.lifecycle) {
             return Ok(None);
         }
+        let observe_in_flight_readiness_only = match mode {
+            ReadinessLookupMode::CachedPrecheck { target, .. }
+            | ReadinessLookupMode::ImmediateGetFallback { target, .. } => {
+                if row.generation != target.generation {
+                    return Ok(None);
+                }
+                if let (Some(expected_uid), Some(row_uid)) = (target.pod_uid, row.pod_uid.as_ref())
+                    && row_uid.as_str() != expected_uid
+                {
+                    return Ok(None);
+                }
+                (row.state == ActiveExecutionState::Creating
+                    && target.pod_uid.is_some()
+                    && row.pod_uid.is_none())
+                    || row.state == ActiveExecutionState::Recovering
+            }
+            ReadinessLookupMode::SettledOrGet { .. } => false,
+        };
 
-        let pod = if execution_pod_lookup_in_flight(row.state) {
+        let pod = if execution_pod_lookup_in_flight(row.state) && !observe_in_flight_readiness_only
+        {
             if !stale_restore_execution_create(&row.lifecycle, row.state, row.create_age_expired) {
                 return Ok(None);
             }
             self.get_pod_for_resolution(
                 &row.pod_name,
                 readiness_deadline,
+                ResolutionGetKind::FreshConfirmation,
                 "failed to verify stale creating restore pod",
             )
             .await?
         } else {
-            let reflector_wait =
-                readiness_deadline.map_or(self.budgets.reflector_wait, |deadline| {
-                    self.budgets
-                        .reflector_wait
-                        .min(deadline.saturating_duration_since(Instant::now()))
-                });
-            if let Some(pod) = self
-                .read_settled_sandbox_pod(&row.pod_name, reflector_wait)
-                .await
-            {
-                PodGet::Observed(Some(pod))
-            } else {
-                self.get_pod_for_resolution(
-                    &row.pod_name,
-                    readiness_deadline,
-                    "failed to query K8s pod",
-                )
-                .await?
+            match mode {
+                ReadinessLookupMode::SettledOrGet { deadline } => {
+                    let reflector_wait = deadline.map_or(self.budgets.reflector_wait, |deadline| {
+                        self.budgets
+                            .reflector_wait
+                            .min(deadline.saturating_duration_since(Instant::now()))
+                    });
+                    let expected_uid = row.pod_uid.as_ref().map(PodUid::as_str);
+                    if let Some(pod) = self
+                        .read_cached_sandbox_pod_for_uid(
+                            &row.pod_name,
+                            expected_uid,
+                            reflector_wait,
+                            policy,
+                        )
+                        .await
+                    {
+                        PodGet::Observed(Some(pod))
+                    } else {
+                        self.get_pod_for_resolution(
+                            &row.pod_name,
+                            readiness_deadline,
+                            ResolutionGetKind::CoalescedFallback {
+                                expected_uid,
+                                policy,
+                            },
+                            "failed to query K8s pod",
+                        )
+                        .await?
+                    }
+                }
+                ReadinessLookupMode::CachedPrecheck { deadline, target } => {
+                    if let Some(pod) = self.lookup_sandbox_pod(&row.pod_name) {
+                        if !target.names(&pod) {
+                            return Ok(None);
+                        }
+                        let has_ip = current_pod_ip_with_source(
+                            &pod,
+                            row.pod_uid.as_ref(),
+                            row.pod_ip.as_deref(),
+                        )?
+                        .is_some();
+                        if has_ip
+                            || terminal_pod_phase(&pod).is_some()
+                            || unbound_unschedulable_message(&pod).is_some()
+                        {
+                            PodGet::Observed(Some(pod))
+                        } else {
+                            return Ok(None);
+                        }
+                    } else if row.pod_ip.is_some() {
+                        let expected_uid = row.pod_uid.as_ref().map(PodUid::as_str);
+                        self.get_pod_for_resolution(
+                            &row.pod_name,
+                            Some(deadline),
+                            ResolutionGetKind::CoalescedFallback {
+                                expected_uid,
+                                policy,
+                            },
+                            "failed to query K8s pod",
+                        )
+                        .await?
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                ReadinessLookupMode::ImmediateGetFallback {
+                    deadline, target, ..
+                } => {
+                    if let Some(pod) = self.lookup_sandbox_pod(&row.pod_name)
+                        && target.names(&pod)
+                        && pod_status_is_settled(&pod)
+                    {
+                        PodGet::Observed(Some(pod))
+                    } else {
+                        let expected_uid = row.pod_uid.as_ref().map(PodUid::as_str);
+                        self.get_pod_for_resolution(
+                            &row.pod_name,
+                            Some(deadline),
+                            ResolutionGetKind::CoalescedFallback {
+                                expected_uid,
+                                policy,
+                            },
+                            "failed to query K8s pod",
+                        )
+                        .await?
+                    }
+                }
             }
         };
 
         let PodGet::Observed(pod) = pod else {
+            if let Some(flag) = timed_out {
+                *flag = true;
+            }
             return Ok(None);
         };
         let pod = match pod {
             Some(pod) => pod,
             None => {
+                if observe_in_flight_readiness_only {
+                    return Ok(None);
+                }
                 // The filtered reflector store excludes terminal pods. During
                 // suspend that creates a cache miss before a finalizer-blocked
                 // Kubernetes object is actually absent, so a cache miss alone
@@ -382,10 +1051,14 @@ impl KubernetesSubstrate {
                     .get_pod_for_resolution(
                         &row.pod_name,
                         readiness_deadline,
+                        ResolutionGetKind::FreshConfirmation,
                         "failed to verify missing Kubernetes sandbox pod",
                     )
                     .await?
                 else {
+                    if let Some(flag) = timed_out {
+                        *flag = true;
+                    }
                     return Ok(None);
                 };
                 match pod {
@@ -459,17 +1132,45 @@ impl KubernetesSubstrate {
             }
         };
 
+        if let ReadinessLookupMode::CachedPrecheck { target, .. }
+        | ReadinessLookupMode::ImmediateGetFallback { target, .. } = mode
+            && !target.names(&pod)
+        {
+            return Ok(None);
+        }
+        if observe_in_flight_readiness_only
+            && let Some(row_uid) = row.pod_uid.as_ref()
+            && pod.uid() != Some(row_uid.as_str())
+        {
+            return Ok(None);
+        }
+
         let pod = if let Some(cached_phase) = terminal_pod_phase(&pod) {
+            if observe_in_flight_readiness_only {
+                return Ok(None);
+            }
             let PodGet::Observed(authoritative_pod) = self
                 .get_pod_for_resolution(
                     &row.pod_name,
                     readiness_deadline,
+                    ResolutionGetKind::FreshConfirmation,
                     "failed to verify terminal Kubernetes sandbox pod",
                 )
                 .await?
             else {
+                if let Some(flag) = timed_out {
+                    *flag = true;
+                }
                 return Ok(None);
             };
+            if let ReadinessLookupMode::CachedPrecheck { target, .. }
+            | ReadinessLookupMode::ImmediateGetFallback { target, .. } = mode
+                && authoritative_pod
+                    .as_deref()
+                    .is_some_and(|auth_pod| !target.names(auth_pod))
+            {
+                return Ok(None);
+            }
             if let Some(phase) = terminal_cleanup_phase_after_uncached_check(
                 cached_phase,
                 authoritative_pod.as_deref(),
@@ -524,7 +1225,7 @@ impl KubernetesSubstrate {
             pod
         };
 
-        if let Some(message) = pod.unschedulable_message() {
+        if let Some(message) = unbound_unschedulable_message(&pod) {
             return Err(SubstrateError::Unschedulable {
                 message: format!("sandbox pod is unschedulable: {message}"),
             });
@@ -540,14 +1241,26 @@ impl KubernetesSubstrate {
                 )
                 .await?;
         }
+        if let ReadinessLookupMode::ImmediateGetFallback { observed, .. } = mode
+            && current_node_name.is_some()
+        {
+            observed.send_replace(Some((*pod).clone()));
+        }
 
         let pod_uid = pod.uid().map(str::to_owned);
-        let pod_ip = assigned_pod_ip(&pod)?;
+        let resolved =
+            current_pod_ip_with_source(&pod, row.pod_uid.as_ref(), row.pod_ip.as_deref())?;
+        let pod_ip = resolved.map(|(ip, _)| ip);
         let pod_ip_string = pod_ip.map(|ip| ip.to_string());
         let pod_client = pod.client_id();
-        if row.pod_uid.as_ref().map(PodUid::as_str) != pod_uid.as_deref()
-            || row.pod_ip.as_deref() != pod_ip_string.as_deref()
-        {
+        let should_persist_metadata =
+            if observe_in_flight_readiness_only && row.state == ActiveExecutionState::Creating {
+                pod_ip_string.is_some()
+            } else {
+                row.pod_uid.as_ref().map(PodUid::as_str) != pod_uid.as_deref()
+                    || row.pod_ip.as_deref() != pod_ip_string.as_deref()
+            };
+        if should_persist_metadata {
             match self
                 .store
                 .persist_pod_metadata(
@@ -605,11 +1318,15 @@ impl KubernetesSubstrate {
             }
         }
 
-        Ok(pod_ip.map(|ip| ResolvedPodInstance {
+        Ok(resolved.map(|(ip, source)| ResolvedPodInstance {
             ip,
+            source,
             pod_uid: pod_uid.as_deref().and_then(|uid| PodUid::parse(uid).ok()),
             generation: row.generation,
             sandbox_restoring: is_restoring_lifecycle(&row.lifecycle),
         }))
     }
 }
+
+#[cfg(test)]
+mod tests;

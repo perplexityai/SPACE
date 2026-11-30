@@ -6,8 +6,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use pplx_space_accounts_store::{NewSession, clusters, organizations, sessions, users};
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_sql_locator::sql;
+use pplx_space_postgres_pool::DbError;
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -17,7 +18,7 @@ use crate::{
     auth::{generate_session_token, hash_token},
     external_console::{ConsoleAuthConfig, is_console_request},
     middleware::auth::{AuthOrg, AuthUser, bearer_token, require_auth},
-    models::{Cluster, LoginRequest, LoginResponse, Organization, User},
+    models::{Cluster, ConsoleSignIn, LoginRequest, LoginResponse, Organization, User},
 };
 
 const SESSION_TTL_SECONDS: i64 = 60 * 60 * 24 * 7;
@@ -57,7 +58,13 @@ enum AuthRouteError {
     #[error("Password sign-in is disabled; sign in through the console's identity provider")]
     PasswordLoginDisabled,
     #[error("Internal server error")]
-    Internal(#[source] sqlx::Error),
+    Internal(#[source] DbError),
+    /// The signed-in user's organization row is missing at login.
+    #[error("Internal server error")]
+    MissingOrganization(#[source] MissingRow),
+    /// The `clusters` row is missing.
+    #[error("Internal server error")]
+    MissingCluster(#[source] MissingRow),
     #[error("Internal server error")]
     Password(#[from] bcrypt::BcryptError),
     #[error("Internal server error")]
@@ -75,11 +82,18 @@ enum AuthRouteError {
     Contended,
 }
 
+/// A row these routes read unconditionally is missing: the organization of
+/// the user signing in, or the `clusters` row. It displays as the driver's
+/// missing-row error.
+#[derive(Debug, thiserror::Error)]
+#[error("no rows returned by a query that expected to return at least one row")]
+struct MissingRow;
+
 /// Classify rather than derive `#[from]`: the derive would send every SQLSTATE
 /// to `Internal`, and a lost lock race is not an internal failure.
-impl From<sqlx::Error> for AuthRouteError {
-    fn from(error: sqlx::Error) -> Self {
-        if pplx_space_postgres_pool::contention::is_lock_contention(&error) {
+impl From<DbError> for AuthRouteError {
+    fn from(error: DbError) -> Self {
+        if error.is_lock_contention() {
             tracing::warn!(%error, "session auth statement lost a lock race; retryable");
             return Self::Contended;
         }
@@ -92,9 +106,11 @@ impl AuthRouteError {
         match self {
             Self::InvalidCredentials | Self::MissingBearerToken => StatusCode::UNAUTHORIZED,
             Self::PasswordLoginDisabled => StatusCode::FORBIDDEN,
-            Self::Internal(_) | Self::Password(_) | Self::Verifier(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::Internal(_)
+            | Self::MissingOrganization(_)
+            | Self::MissingCluster(_)
+            | Self::Password(_)
+            | Self::Verifier(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Contended => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -226,15 +242,10 @@ async fn create_session_for_password(
     // Taken before the transaction, so a login waiting for a slot holds no
     // connection or lock; released when the password check ends.
     let slot = crate::auth::password_verification_slot().await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
     // Hold the password read through session insertion so resets revoke every
     // session authenticated with the old password.
-    let Some(user) =
-        sqlx::query_as::<_, User>(sql!("SELECT * FROM users WHERE email = $1 FOR SHARE"))
-            .bind(&request.email)
-            .fetch_optional(&mut *tx)
-            .await?
-    else {
+    let Some(user) = users::share_lock_user_by_email(&mut *tx, &request.email).await? else {
         return Err(AuthRouteError::InvalidCredentials);
     };
 
@@ -249,42 +260,36 @@ async fn create_session_for_password(
         return Err(AuthRouteError::InvalidCredentials);
     }
 
-    let org = sqlx::query_as::<_, Organization>(sql!("SELECT * FROM organizations WHERE id = $1"))
-        .bind(user.org_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let org = organizations::get_organization(&mut *tx, user.org_id)
+        .await?
+        .ok_or(AuthRouteError::MissingOrganization(MissingRow))?;
 
     let (token, token_hash) = generate_session_token();
-    sqlx::query(sql!(
-        "INSERT INTO sessions (id, user_id, token_hash, expires_at)
-         VALUES ($1, $2, $3, NOW() + ($4::bigint * INTERVAL '1 second'))"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(user.id)
-    .bind(&token_hash)
-    .bind(SESSION_TTL_SECONDS)
-    .execute(&mut *tx)
+    sessions::create_session(
+        &mut *tx,
+        NewSession {
+            id: Uuid::now_v7(),
+            user_id: user.id,
+            token_hash: &token_hash,
+            ttl_seconds: SESSION_TTL_SECONDS,
+        },
+    )
     .await?;
-    tx.commit().await?;
+    tx.commit().await.map_err(DbError::from)?;
 
     Ok(LoginResponse { token, user, org })
 }
 
 async fn delete_session(pool: &PgPool, raw_token: &str) -> Result<(), AuthRouteError> {
     let token_hash = hash_token(raw_token);
-    sqlx::query(sql!("DELETE FROM sessions WHERE token_hash = $1"))
-        .bind(token_hash)
-        .execute(pool)
-        .await?;
+    sessions::delete_session_by_token_hash(pool, &token_hash).await?;
     Ok(())
 }
 
 async fn fetch_cluster(pool: &PgPool) -> Result<Cluster, AuthRouteError> {
-    Ok(
-        sqlx::query_as::<_, Cluster>(sql!("SELECT * FROM clusters WHERE singleton"))
-            .fetch_one(pool)
-            .await?,
-    )
+    clusters::get_cluster(pool)
+        .await?
+        .ok_or(AuthRouteError::MissingCluster(MissingRow))
 }
 
 #[cfg(test)]

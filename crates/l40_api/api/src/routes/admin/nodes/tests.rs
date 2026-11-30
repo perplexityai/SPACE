@@ -43,6 +43,8 @@ fn test_admin_node_row() -> AdminNodeRow {
         drain_mode: None,
         drain_started_at: None,
         drain_last_error: None,
+        drain_engine: None,
+        drain_status: None,
         terminate_decrement_capacity: false,
         node_group_id: None,
         metadata: None,
@@ -302,21 +304,6 @@ fn force_upload_local_snapshots_never_changes_drain_phase() {
     }
 }
 
-/// `:force-upload-local-snapshots` may only run while the user-API drain gate is
-/// refusing wakes, because the legacy reupload it triggers reads the live
-/// `/space/cache/<id>/snapshot/` directory and a concurrent wake plus re-suspend
-/// would let it register a torn snapshot.
-///
-/// The handler expresses that as `NodeDrainState::blocks_placement`, the same
-/// predicate the gate itself uses — sharing it is the point, since the hazard is
-/// precisely a reader that believes wakes are blocked when they are not. This
-/// test pins the truth table that makes the sharing correct: a **gentle**
-/// `draining` node is the one non-NULL phase the endpoint must refuse.
-///
-/// Coverage gap, stated rather than papered over: this asserts the predicate, not
-/// the handler wiring — `apply_force_upload_local_snapshots` needs a full
-/// `AppState` (pool + substrate + auth) that this module has no harness for. What
-/// it does catch is the predicate drifting out from under the endpoint.
 /// The refusal text an operator actually reads must not carry the source
 /// indentation of the literal that produced it.
 ///
@@ -328,15 +315,20 @@ fn force_upload_local_snapshots_never_changes_drain_phase() {
 /// on the source is what gives this an oracle.
 #[test]
 fn force_upload_refusal_text_has_no_embedded_indentation() {
-    use pplx_space_node_model::{NodeDrainPhase, NodeDrainState};
+    use pplx_space_node_drain::V2DrainPhase;
+    use pplx_space_node_model::{NodeDrain, NodeDrainPhase};
 
     let states = [
         None,
-        NodeDrainState::from_columns(Some(NodeDrainPhase::Draining), Some("gentle")),
+        NodeDrain::from_v1_columns(Some(NodeDrainPhase::Draining), Some("gentle")),
+        Some(NodeDrain::V2 {
+            phase: V2DrainPhase::Cancelling,
+        }),
+        Some(NodeDrain::Unknown),
     ];
     for state in states {
-        let (error, detail) = super::force_upload_gate_open_message(state);
-        for text in [error, detail] {
+        let refusal = super::force_upload_refusal(state).expect("refused");
+        for text in [refusal.audit, refusal.detail] {
             assert!(
                 !text.contains("  "),
                 "operator-facing text carries embedded indentation: {text:?}"
@@ -345,25 +337,114 @@ fn force_upload_refusal_text_has_no_embedded_indentation() {
     }
 }
 
+/// `:force-upload-local-snapshots` may only run while the user-API drain gate is
+/// refusing wakes, because the legacy reupload it triggers reads the live
+/// `/space/cache/<id>/snapshot/` directory and a concurrent wake plus re-suspend
+/// would let it register a torn snapshot.
+///
+/// The handler expresses that as `force_upload_refusal`, which admits a v1
+/// drain only through `NodeDrain::refuses_activations`, the same predicate the
+/// gate itself uses — sharing it is the point, since the hazard is precisely a
+/// reader that believes wakes are blocked when they are not. A **gentle**
+/// `draining` node is the one non-NULL v1 phase the endpoint must refuse.
+///
+/// Under a v2 drain, in every phase and while its cancel is pending, it is
+/// refused with its own code: the cancel can unseal the node before the row
+/// says so, and the upload reads the live snapshot directory. A v1 drain whose
+/// gate is open, no drain, and a drain this build can't read are refused
+/// without a code, as before v2. The handler's wiring is covered by
+/// `drain_handler_tests::force_upload_is_refused_under_a_v2_drain_and_runs_under_v1`.
+#[test]
+fn force_upload_runs_only_under_a_v1_drain_that_refuses_activations() {
+    use pplx_space_node_drain::V2DrainPhase;
+    use pplx_space_node_model::NodeDrain;
+
+    let v1 = |phase, mode| NodeDrain::from_columns(None, Some(phase), mode);
+    let v2 = |phase| Some(NodeDrain::V2 { phase });
+    for (name, drain) in [
+        ("v1 forced draining", v1(PHASE_DRAINING, Some("forced"))),
+        ("v1 drained", v1(PHASE_DRAINED, Some("gentle"))),
+        ("v1 terminating", v1(PHASE_TERMINATING, None)),
+    ] {
+        assert_eq!(super::force_upload_refusal(drain), None, "{name}");
+    }
+    for (name, drain, code) in [
+        ("no drain", None, None),
+        (
+            "v1 gentle draining",
+            v1(PHASE_DRAINING, Some("gentle")),
+            None,
+        ),
+        ("v1 draining, no mode", v1(PHASE_DRAINING, None), None),
+        ("unknown", Some(NodeDrain::Unknown), None),
+        (
+            "v2 draining",
+            v2(V2DrainPhase::Draining),
+            Some(super::FORCE_UPLOAD_DRAIN_V2_CODE),
+        ),
+        (
+            "v2 drained",
+            v2(V2DrainPhase::Drained),
+            Some(super::FORCE_UPLOAD_DRAIN_V2_CODE),
+        ),
+        (
+            "v2 terminating",
+            v2(V2DrainPhase::Terminating),
+            Some(super::FORCE_UPLOAD_DRAIN_V2_CODE),
+        ),
+        (
+            "v2 cancel pending",
+            v2(V2DrainPhase::Cancelling),
+            Some(super::FORCE_UPLOAD_DRAIN_V2_CODE),
+        ),
+    ] {
+        let refusal = super::force_upload_refusal(drain).unwrap_or_else(|| panic!("{name} runs"));
+        assert_eq!(refusal.code, code, "{name}");
+    }
+}
+
+/// The force-upload gate aborts on an engine or a phase this build doesn't
+/// know, as an unknown phase did before v2, rather than reading the drain:
+/// it can't tell whether such a drain refuses wakes. Known drains read as
+/// they are.
+#[test]
+fn force_upload_aborts_on_an_unknown_drain() {
+    use pplx_space_node_drain::V2DrainPhase;
+    for (engine, phase, expected) in [
+        (Some("v9"), Some("drained"), "unrecognized drain engine"),
+        (None, Some("unrecognized"), "unrecognized drain phase"),
+        (Some("v2"), Some("unrecognized"), "unrecognized drain phase"),
+    ] {
+        let err = super::force_upload_drain_state(engine, phase, None)
+            .expect_err("an unknown drain aborts the upload");
+        assert!(err.contains(expected), "{err}");
+    }
+    assert_eq!(
+        super::force_upload_drain_state(Some("v2"), Some("drained"), None),
+        Ok(Some(NodeDrain::V2 {
+            phase: V2DrainPhase::Drained
+        }))
+    );
+    assert_eq!(super::force_upload_drain_state(None, None, None), Ok(None));
+}
+
 #[test]
 fn force_upload_requires_a_closed_wake_gate() {
-    use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, NodeDrainState};
+    use pplx_space_node_model::{NodeDrain, NodeDrainMode, NodeDrainPhase};
 
     // No drain at all: the gate is open, so the action is refused.
-    assert!(
-        !NodeDrainState::from_columns(None, None).is_some_and(NodeDrainState::blocks_placement)
-    );
+    assert!(!NodeDrain::from_v1_columns(None, None).is_some_and(NodeDrain::blocks_placement));
 
     // Gentle + draining: non-NULL phase, but the gate is deliberately open.
     let gentle_draining =
-        NodeDrainState::from_columns(Some(NodeDrainPhase::Draining), Some("gentle"))
+        NodeDrain::from_v1_columns(Some(NodeDrainPhase::Draining), Some("gentle"))
             .expect("a phase was supplied");
     assert!(
         !gentle_draining.blocks_placement(),
         "a gentle drain must not satisfy the force-upload precondition"
     );
     // ...and the same is true when nobody set a mode, since that reads as gentle.
-    let unset_mode = NodeDrainState::from_columns(Some(NodeDrainPhase::Draining), None)
+    let unset_mode = NodeDrain::from_v1_columns(Some(NodeDrainPhase::Draining), None)
         .expect("a phase was supplied");
     assert!(!unset_mode.blocks_placement());
 
@@ -376,7 +457,7 @@ fn force_upload_requires_a_closed_wake_gate() {
         (NodeDrainPhase::Terminating, NodeDrainMode::Forced),
         (NodeDrainPhase::Terminating, NodeDrainMode::Gentle),
     ] {
-        let state = NodeDrainState::from_columns(Some(phase), Some(mode.as_str()))
+        let state = NodeDrain::from_v1_columns(Some(phase), Some(mode.as_str()))
             .expect("a phase was supplied");
         assert!(
             state.blocks_placement(),
@@ -1594,8 +1675,9 @@ async fn fleet_http_inventory_preserves_legacy_counts_and_explicit_opt_out() -> 
     .bind(nodes[0])
     .execute(&db.pool)
     .await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let app = axum::Router::new()
         .route("/admin/api/v1/nodes", axum::routing::get(list_admin_nodes))
         .layer(Extension(AuthUser(actor)))
@@ -1661,8 +1743,9 @@ async fn inventory_reads_skip_locked_sandbox_accounting_but_diagnostics_do_not()
         )
         .await?;
     let state = AppState::from_pool(pool).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let node_id = NodeId::new();
     sqlx::query(sql!(
         "INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.1', 'worker'),
@@ -1747,12 +1830,13 @@ async fn inventory_reads_skip_locked_sandbox_accounting_but_diagnostics_do_not()
     sqlx::query(sql!("SET LOCAL lock_timeout = '20ms'"))
         .execute(&mut *guard_tx)
         .await?;
-    let error = node_store::sandbox_occupancy_for_node_in_tx(
-        &mut guard_tx,
+    let error = pplx_space_sandbox_store::admin_occupancy::terminate_occupancy(
+        &mut *guard_tx,
         node_id,
         ResidencyEvidence::LifecycleOnly,
     )
     .await
+    .map_err(sqlx::Error::from)
     .unwrap_err();
     assert_eq!(
         error.as_database_error().unwrap().code().as_deref(),
@@ -1804,8 +1888,9 @@ async fn node_sandbox_pages_are_scoped_deduplicated_and_complete() -> TestResult
         return Ok(());
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let node_id = NodeId::new();
     let other_node = Uuid::now_v7();
     sqlx::query(sql!("INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.1', 'worker'), ($2, '127.0.0.2', 'worker')"))
@@ -1926,8 +2011,9 @@ async fn node_sandbox_history_filters_orders_and_pages_by_change() -> TestResult
         return Ok(());
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let node_id = NodeId::new();
     let other_node = NodeId::new();
     sqlx::query(sql!("INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.3', 'worker'), ($2, '127.0.0.4', 'worker')"))
@@ -2347,8 +2433,9 @@ async fn direct_refuses_node_drain_and_cordon_before_writing() -> TestResult {
         return Ok(());
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let refused = serde_json::json!({
         "error": "node drain and cordon are not supported on the Direct substrate"
     });
@@ -2412,8 +2499,9 @@ async fn direct_undrain_clears_a_phase_an_earlier_drain_left() -> TestResult {
         return Ok(());
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let node_id =
         insert_drain_test_node(&db.pool, NodeManagedBy::Space, Some(PHASE_DRAINING)).await?;
 
@@ -2485,8 +2573,9 @@ async fn kubernetes_node_drain_and_cordon_converge_the_node() -> TestResult {
             ),
         ),
     );
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
 
     for (action, phase, unschedulable, phase_after) in [
         (DrainAction::Drain, None, Some(true), Some(PHASE_DRAINING)),
@@ -2575,8 +2664,9 @@ async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() 
         return Ok(());
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let node_id = NodeId::new();
     pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
     for collection in [None, Some("complete"), Some("unavailable"), Some("legacy")] {
@@ -2669,11 +2759,8 @@ async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() 
         assert_eq!(observation.policy.is_some(), expected);
         assert_eq!(observation.policy_received_at.is_some(), expected);
         let mut tx = db.pool.begin().await?;
-        assert!(
-            node_store::lock_node_for_update(&mut tx, node_id)
-                .await?
-                .is_some()
-        );
+        let row: Option<AdminNodeRow> = direct::lock_admin_node(&mut *tx, node_id).await?;
+        assert!(row.is_some());
         tx.rollback().await?;
     }
     Ok(())
@@ -2762,7 +2849,7 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
     .bind(busy)
     .execute(&db.pool)
     .await?;
-    crate::reconcile_trigger::enqueue_triggers(
+    pplx_space_cluster_trigger_queue::enqueue_triggers(
         &db.pool,
         [busy],
         pplx_space_state_reconciliation::ReconcileReason::ManualNodeReconcile,
@@ -2800,8 +2887,9 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
             ],
         )),
     );
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     for (state, busy_cordoned, idle_cordoned) in
         [(direct, None, None), (kubernetes, Some(true), Some(false))]
     {
@@ -2899,10 +2987,11 @@ async fn node_reads_survive_a_failed_read_state_read() -> TestResult {
         )
         .await?;
     let state = AppState::from_pool(pool).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let node_id = insert_drain_test_node(&db.pool, NodeManagedBy::Space, None).await?;
-    crate::reconcile_trigger::enqueue_triggers(
+    pplx_space_cluster_trigger_queue::enqueue_triggers(
         &db.pool,
         [node_id],
         pplx_space_state_reconciliation::ReconcileReason::ManualNodeReconcile,
@@ -2983,8 +3072,9 @@ async fn node_holds_reports_each_row_with_its_gates_and_refuses_as_its_siblings(
         return Ok(());
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let node_id = NodeId::new();
     sqlx::query(sql!(
         "INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.6', 'worker')"
@@ -3076,4 +3166,26 @@ async fn node_holds_reports_each_row_with_its_gates_and_refuses_as_its_siblings(
     member.role = UserRole::Member;
     assert_eq!(holds(member, node_id).await.status(), StatusCode::FORBIDDEN);
     Ok(())
+}
+
+#[test]
+fn the_evacuation_cap_is_validated_only_while_drain_v2_is_on() {
+    for raw in ["0", "1025", "four", ""] {
+        assert!(
+            drain_v2_max_evacuating_nodes(true, Some(raw)).is_err(),
+            "{raw:?} must stop an API with drain v2 on from starting"
+        );
+        assert_eq!(
+            drain_v2_max_evacuating_nodes(false, Some(raw)),
+            Ok(drain_v2::DEFAULT_DRAIN_V2_MAX_EVACUATING_NODES),
+            "{raw:?} must be ignored while drain v2 is off"
+        );
+    }
+    for enabled in [true, false] {
+        assert_eq!(drain_v2_max_evacuating_nodes(enabled, Some(" 2 ")), Ok(2));
+        assert_eq!(
+            drain_v2_max_evacuating_nodes(enabled, None),
+            Ok(drain_v2::DEFAULT_DRAIN_V2_MAX_EVACUATING_NODES)
+        );
+    }
 }

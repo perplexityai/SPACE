@@ -56,6 +56,36 @@ struct SucceedingWake {
 
 #[tonic::async_trait]
 impl WorkerApiInternal for SucceedingWake {
+    async fn drain_node(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::DrainNodeRequest>,
+    ) -> Result<tonic::Response<pplx_space_sbx_mgr_client::proto::DrainNodeResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn preview_drain_node(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest>,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn abandon_runtime_upgrade(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeRequest>,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented(
+            "a restore runs no runtime upgrade",
+        ))
+    }
+
     async fn get_runtime_upgrade(
         &self,
         _request: tonic::Request<pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeRequest>,
@@ -121,6 +151,36 @@ struct StoppedWake {
 
 #[tonic::async_trait]
 impl WorkerApiInternal for StoppedWake {
+    async fn drain_node(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::DrainNodeRequest>,
+    ) -> Result<tonic::Response<pplx_space_sbx_mgr_client::proto::DrainNodeResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn preview_drain_node(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest>,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn abandon_runtime_upgrade(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeRequest>,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented(
+            "a restore runs no runtime upgrade",
+        ))
+    }
+
     async fn get_runtime_upgrade(
         &self,
         _request: tonic::Request<pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeRequest>,
@@ -627,17 +687,12 @@ async fn a_re_placement_every_worker_excludes_waits_unschedulable_and_backs_off(
         )
         .await?;
     assert_eq!(attempts, Some(1), "the failure must arm the backoff");
-    let sweep = restore_pending_evacuations_query(true);
-    let swept: Vec<(SandboxId, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql!(sweep.as_str())))
-        .fetch_all(pool)
-        .await?;
+    let swept = pplx_space_sandbox_store::evacuation_restores::pending(pool, true).await?;
     assert!(
-        !swept.iter().any(|(id, _)| *id == sandbox_id),
+        !swept.iter().any(|row| row.id == sandbox_id),
         "the backoff must keep the re-placement out of the next sweep: {swept:?}"
     );
-    let pending: i64 = sqlx::query_scalar(stopped_replacements_pending_query())
-        .fetch_one(pool)
-        .await?;
+    let pending = pplx_space_sandbox_store::stopped_replacements::pending(pool).await?;
     assert_eq!(
         pending, 1,
         "the pending gauge must count the stuck re-placement"

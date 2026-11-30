@@ -7,19 +7,21 @@ import json
 import secrets
 import shlex
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from functools import cached_property
 from http.client import IncompleteRead
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from space_smoke.capabilities import (
+    DrainV2Control,
     ConcurrentRestoreControl,
     ConsoleControl,
     DrainGateControl,
@@ -105,6 +107,7 @@ from space_smoke.adapters import (
     SUSPEND_ROOTFS_OBJECTS,
     template_received_uuid,
 )
+from space_smoke.drain_v2 import DrainV2Assertions
 from space_smoke.concurrent_restore import ConcurrentRestoreAssertions
 from space_smoke.node_drain import NodeDrainAssertions
 from space_smoke.node_groups import NodeGroupAssertions
@@ -118,8 +121,26 @@ from space_smoke.teardown_restart import TeardownRestartAssertions
 from space_smoke.reconcile_queue_gc import ReconcileQueueGcAssertions
 from space_smoke.template_build import TemplateBuildAssertions
 from space_smoke.console import ConsoleAssertions
-from space_smoke.execution_environment import ExecutionEnvironmentAdmission
+from space_smoke.environment_placement_gate import (
+    EnvironmentPlacementGate,
+    EnvironmentPlacementGateControl,
+)
+from space_smoke.execution_environment import (
+    BoundSeed,
+    ExecutionEnvironmentAdmission,
+    ExecutionEnvironmentControl,
+    SelectableEnvironment,
+    catalog_reference,
+    expect_runtime,
+)
+from space_smoke.runtime_upgrade_campaign import CampaignControl, TemplateCampaignAssertions
+from space_smoke.warm_pool_policy import (
+    WarmPoolPolicyAssertions,
+    WarmPoolPolicyControl,
+    WarmPoolPolicyEcw,
+)
 from space_smoke.drain_gate import DrainGateAssertions
+from space_smoke.no_free_slot import NoFreeSlotAssertions
 from space_smoke.rate_limiters import RateLimiterAssertions
 from space_smoke.sandbox_network_isolation import SandboxNetworkIsolationAssertions
 from space_smoke.storage_exchange import StorageExchangeScopingAssertions
@@ -867,14 +888,20 @@ class EcwSandboxCollection(SandboxCollection):
         metadata: Mapping[str, str] | None = None,
         allow_internet_access: bool | None = None,
         network: NetworkConfig | None = None,
+        template: str | None = None,
     ) -> EcwSandbox:
-        """Create another run-owned sandbox with critical cleanup pre-armed."""
+        """Create another run-owned sandbox with critical cleanup pre-armed.
 
-        options = {}
+        `template` overrides the scenario's template for this create.
+        """
+
+        options: dict[str, Any] = {}
         if allow_internet_access is not None:
             options["allow_internet_access"] = allow_internet_access
         if network is not None:
             options["network"] = network
+        if template is not None:
+            options["template"] = template
         return self._sandboxes.create(metadata, **options)
 
     def attempt_create(
@@ -882,13 +909,21 @@ class EcwSandboxCollection(SandboxCollection):
         *,
         allow_internet_access: bool | None = None,
         network: NetworkConfig | None = None,
+        template: str | None = None,
+        refused_statuses: Collection[int] = (),
     ) -> EcwCreateAttempt:
-        """Observe a raw create using this scenario's template and timeout."""
+        """Observe a raw create using this scenario's template (or `template`) and timeout.
+
+        A status in `refused_statuses` is a server refusal the scenario
+        expects; its cleanup is dropped once the run's markers list no sandbox.
+        """
 
         with self._context.phase("attempt sandbox creation"):
             return self._sandboxes.attempt_create(
                 allow_internet_access=allow_internet_access,
                 network=network,
+                template=template,
+                refused_statuses=refused_statuses,
             )
 
     def fork(
@@ -965,12 +1000,17 @@ class CommandSandboxFixture(ScenarioFixture):
     _node_ctl_facet_control: NodeCtlFacetControl | None = None
     _encrypted_resuspend_control: EncryptedResuspendControl | None = None
     _stopped_replacement_control: StoppedReplacementControl | None = None
+    _drain_v2_control: DrainV2Control | None = None
+    _create_sandbox: Callable[..., DurableLifecycleSandbox] | None = None
     _processes: ProcessSandbox | None = None
 
     fixture_name: ClassVar[str] = "command_sandbox"
     timeout_minutes: ClassVar[int] = 30
     lifecycle_transition_timeout: ClassVar[int] = 60
-    lifecycle_poll_interval: ClassVar[float] = 1
+    # Each poll is one public API read or one guest command; most transitions
+    # it waits out take well under a second, so a coarser poll would mostly
+    # be idle time.
+    lifecycle_poll_interval: ClassVar[float] = 0.2
     process_transition_timeout: ClassVar[float] = 60
     sandbox_delete_failure_message: ClassVar[str] = "sandbox deletion did not complete"
 
@@ -1009,6 +1049,23 @@ class CommandSandboxFixture(ScenarioFixture):
             )
         return StoppedReplacementAssertions(
             self, self._stopped_replacement_control, self._context.scope
+        )
+
+    @property
+    def drain_v2(self) -> DrainV2Assertions:
+        """Drain the sandbox's worker with the v2 engine and judge what follows.
+
+        Each access builds fresh assertions that own the scenario's cordon,
+        drain and unseal compensations, so a scenario takes it once.
+        """
+
+        if self._drain_v2_control is None or self._create_sandbox is None:
+            raise SmokeConfigurationError(
+                "drain v2 control is only available on the kind backend "
+                "with a native sandbox collection"
+            )
+        return DrainV2Assertions(
+            self, self._drain_v2_control, self._create_sandbox, self._context.scope
         )
 
     def delete_sandbox(self, sandbox: CommandSandbox | None = None) -> int:
@@ -2869,12 +2926,119 @@ class KindAdmin(ScenarioFixture):
             )
         return self._console_assertions
 
+    _execution_environment_control: ExecutionEnvironmentControl | None = None
+
+    def _environment_control(self) -> ExecutionEnvironmentControl:
+        if self._execution_environment_control is None:
+            raise SmokeConfigurationError(
+                "execution-environment control is only available on the kind backend"
+            )
+        return self._execution_environment_control
+
+    def admit_execution_environment(self, name: str) -> ExecutionEnvironmentAdmission:
+        """An admission of `name` the scenario drives itself, stage by stage.
+
+        For a scenario that needs some nodes to run the environment and others
+        not; nothing is admitted until it calls `admit(roles)`. It withdraws
+        the admission after deleting what runs it, as setup's admission does.
+        """
+
+        return ExecutionEnvironmentAdmission(
+            self, self._environment_control(), self._context.scope, name
+        )
+
+    _environment_placement_gate_control: EnvironmentPlacementGateControl | None = None
+    _environment_placement_gate: EnvironmentPlacementGate | None = None
+
+    @property
+    def environment_placement_gate(self) -> EnvironmentPlacementGate:
+        """Turn the environment placement gate on for this scenario, and put it back."""
+
+        if self._environment_placement_gate_control is None:
+            raise SmokeConfigurationError(
+                "environment placement gate control is only available on the kind backend"
+            )
+        if self._environment_placement_gate is None:
+            self._environment_placement_gate = EnvironmentPlacementGate(
+                self, self._environment_placement_gate_control, self._context.scope
+            )
+        return self._environment_placement_gate
+
+    _ecw_creator: Any = None
+
+    def create_ecw_sandbox(self) -> str:
+        """A sandbox of this scenario's template created through the ECW API; its bare id.
+
+        It names no shape, so it can claim a default-shape warm-pool slot,
+        which an admin or native create doesn't. Until the create answers,
+        cleanup finds what it made by this call's own metadata, so a lost
+        reply leaves nothing behind; once it answers, cleanup kills that
+        sandbox by ID, which also succeeds once its timeout has removed it.
+        """
+
+        if self._ecw_creator is None:
+            raise SmokeConfigurationError("ECW creates need the ECW SDK surface")
+        creator = self._ecw_creator
+        metadata = {"space_smoke_ecw_create": uuid.uuid4().hex}
+        by_metadata = self._context.scope.defer(
+            "kill the ECW sandbox", lambda: creator.kill_matching(metadata), critical=True
+        )
+        sandbox = creator.create(template=self.sandbox_template_name(), timeout=600, metadata=metadata)
+        sandbox_id = str(sandbox.sandbox_id)
+        self._context.scope.defer(
+            f"kill ECW sandbox {sandbox_id}", lambda: creator.kill_sandbox(sandbox_id), critical=True
+        )
+        by_metadata.disarm()
+        return sandbox_id
+
+    _campaign_control: CampaignControl | None = None
+    _campaign_assertions: TemplateCampaignAssertions | None = None
+
+    @property
+    def template_campaigns(self) -> TemplateCampaignAssertions:
+        """Template runtime-upgrade campaigns, driven and read through the admin API."""
+
+        if self._campaign_control is None:
+            raise SmokeConfigurationError("campaign control is only available on the kind backend")
+        if self._campaign_assertions is None:
+            self._campaign_assertions = TemplateCampaignAssertions(
+                self, self._campaign_control, self._context.scope
+            )
+        return self._campaign_assertions
+
+    _warm_pool_policy_control: WarmPoolPolicyControl | None = None
+    _warm_pool_policy_ecw: WarmPoolPolicyEcw | None = None
+    _warm_pool_policy_assertions: WarmPoolPolicyAssertions | None = None
+
+    @property
+    def warm_pool_policy(self) -> WarmPoolPolicyAssertions:
+        """A run-owned template, built through the SDK, and a rolling warm-pool policy on it."""
+
+        if self._warm_pool_policy_control is None or self._warm_pool_policy_ecw is None:
+            raise SmokeConfigurationError(
+                "warm-pool policy control needs the kind backend and the ECW SDK surface"
+            )
+        if self._warm_pool_policy_assertions is None:
+            self._warm_pool_policy_assertions = WarmPoolPolicyAssertions(
+                self,
+                self._warm_pool_policy_control,
+                self._warm_pool_policy_ecw,
+                self._context.scope,
+                retry_delete=retry_sandbox_delete,
+            )
+        return self._warm_pool_policy_assertions
+
     def sandbox_template_name(self) -> str:
         """The bare template name (no tag or digest) selected for this scenario."""
 
+        return self.sandbox_template_selector().split("@", 1)[0].split(":", 1)[0]
+
+    def sandbox_template_selector(self) -> str:
+        """The full template selector (including any `:tag` or `@digest`) for this scenario."""
+
         if not self._template_selector:
             raise SmokeConfigurationError("the fixture template is unknown")
-        return self._template_selector.split("@", 1)[0].split(":", 1)[0]
+        return self._template_selector
 
 
 class KindNetworkEcw(Ecw):
@@ -3271,6 +3435,55 @@ class KindEcw(Ecw, KindAdmin):
                 "this scenario's sandbox config names no kind_execution_environment"
             )
         return self._execution_environment
+
+    def bound_seed(self, environment: SelectableEnvironment) -> BoundSeed:
+        """Seed bound to an environment every node already runs (E0), built under no tag.
+
+        Its release is deleted by `delete()`, or in cleanup.
+        """
+
+        control = self._environment_control()
+        return BoundSeed(
+            self,
+            control,
+            self._context.scope,
+            name=environment.name,
+            reference=catalog_reference(self, control, environment),
+            evidence=f"{environment.name}_seed",
+        )
+
+    def node_manager_nodes(self, roles: Collection[str]) -> tuple[str, ...]:
+        """The kube nodes running a node-manager of `roles` (`execution_environment.NODE_ROLES`)."""
+
+        return self._environment_control().node_manager_nodes(roles)
+
+    def nodes_carrying_label(self, key: str, value: str | None = None) -> list[str]:
+        """The kube nodes carrying label `key`, with `value` when one is given."""
+
+        return self._environment_control().nodes_carrying_label(key, value)
+
+    def expect_running_environment(
+        self, sandbox_id: str, environment: SelectableEnvironment, *, step: str
+    ) -> None:
+        """The sandbox's running VM reports `environment`'s Firecracker."""
+
+        expect_runtime(self, self._environment_control(), environment, sandbox_id, step=step)
+
+    _no_free_slot_assertions: NoFreeSlotAssertions | None = None
+
+    @property
+    def no_free_slot(self) -> NoFreeSlotAssertions:
+        """Privileged assertions for the activation limiter's network-slot check."""
+
+        if self._rate_limiter_control is None or self._rate_limit_probe is None:
+            raise SmokeConfigurationError(
+                "slot-check control is only available on the kind backend"
+            )
+        if self._no_free_slot_assertions is None:
+            self._no_free_slot_assertions = NoFreeSlotAssertions(
+                self, self._rate_limiter_control, self._rate_limit_probe, self._context.scope
+            )
+        return self._no_free_slot_assertions
 
     _cross_node_control: CrossNodeRestoreControl | None = None
     _cross_node_assertions: CrossNodeRestoreAssertions | None = None
@@ -4587,9 +4800,10 @@ class RecoveredBuild:
     build_state: str | None
 
 
-# The decision-table branch a plant took, keyed on what it held when the daemon
-# restarted and what it holds after recovery, each as (catalog row, digest
-# directory). With the precondition fixed, every branch ends in its own state.
+# The decision-table branch a plant took, keyed on the fault the fixture gave it
+# and what it holds after recovery, each as (catalog row, digest directory). A
+# row-less plant the tick decides before the restart keeps its planted value.
+# With the precondition fixed, every branch ends in its own state.
 _RECOVERY_OUTCOMES = {
     ((True, True), (True, True)): "confirmed",
     ((False, True), (True, True)): "registered",
@@ -4600,7 +4814,7 @@ _RECOVERY_OUTCOMES = {
 
 
 def recovery_outcome(held: tuple[bool, bool], digest: str, after: RecoveredBuild) -> str:
-    """The branch a plant holding `held` at restart took, from its state after recovery.
+    """The branch a plant given the fault `held` took, from its state after recovery.
 
     A row counts when `space-tmplmgr get` answers for it at all; a row beside
     its directory must be `ready`. `untouched` is a plant other than a
@@ -4629,10 +4843,19 @@ class StartupRecoveryAssertions:
     the node. So the scenario plants one throwaway build per branch of the
     table on the sandbox-pool worker that is *not* running its sandbox, puts
     each into the on-disk/catalog state that branch handles, and restarts that
-    worker's template-manager once. Each plant's outcome follows from what it
-    held at the restart and what it holds after recovery: its `sha256:*`
+    worker's template-manager once. Each plant's outcome follows from the fault
+    the fixture gave it and what it holds after recovery: its `sha256:*`
     directories on disk and the daemon's `space-tmplmgr get` answer (safe here
     because the plants have no cluster release, so a miss cannot re-pull).
+
+    The GC tick applies recovery's check to build directories without a row
+    (`reconcile_rowless_build_dirs`): on the running daemon every
+    `SPACE_TEMPLATE_GC_INTERVAL_SECS`, and on the restarted one from its first
+    tick, which starts beside startup recovery. So the tick rather than the
+    startup pass may adopt or remove a row-less plant, before or after the
+    restart; both run the same check, so the outcome is the same whichever
+    decides. Plants with a row reach recovery's check only through the
+    restart.
 
     Recovery is over once the stale plant's row is gone: rows whose bytes are
     missing are pruned in one pass after every digest directory has been
@@ -4661,7 +4884,8 @@ class StartupRecoveryAssertions:
         self._node: str | None = None
         self._pod: str | None = None
         self._plants: dict[str, PlantedBuild] = {}
-        # What each plant holds when the daemon restarts: (catalog row, digest directory).
+        # The fault the fixture gave each plant: (catalog row, digest directory).
+        # A row-less plant the tick decides before the restart keeps its planted value.
         self._held: dict[str, tuple[bool, bool]] = {}
         self._recovered: dict[str, RecoveredBuild] = {}
 
@@ -4758,16 +4982,33 @@ class StartupRecoveryAssertions:
         )
         self._held[planted.name] = (True, False)
 
-    def orphan(self, planted: PlantedBuild) -> None:
-        """Bytes kept, row gone — the state a crash between rename and DB commit leaves."""
+    def orphan(self, planted: PlantedBuild, *, decided: str = "registered") -> None:
+        """Bytes kept, row gone — the state a crash between rename and DB commit leaves.
+
+        The adapter's orphaning fails unless the row was deleted and the bytes
+        are back in place. From then on the running daemon's GC tick may
+        already apply recovery's check to them (see the class docstring), so
+        the read that follows may find the plant untouched or already in
+        `decided`, the outcome its branch leaves; any other state fails here.
+        """
 
         node = self._current_node()
         self._control.orphan_template_digest_dir(node, planted.name, planted.digest)
-        self._fixture.verify(
-            self._control.template_digest_dirs(node, planted.name) == (planted.digest,),
-            "the digest directory did not survive being orphaned",
-            template=planted.name,
+        now = RecoveredBuild(
+            self._control.template_digest_dirs(node, planted.name),
+            self._control.template_build_state(node, planted.name, planted.digest),
         )
+        outcome = recovery_outcome((False, True), planted.digest, now)
+        self._fixture.verify(
+            outcome in ("untouched", decided),
+            "orphaning left the plant in a state its branch does not leave",
+            template=planted.name,
+            expected=decided,
+            outcome=outcome,
+            digest_dirs=list(now.digest_dirs),
+            build_state=now.build_state,
+        )
+        self._fixture.record(f"orphaned_{planted.case}", outcome)
         self._held[planted.name] = (False, True)
 
     def tamper(self, planted: PlantedBuild) -> None:
@@ -4777,7 +5018,7 @@ class StartupRecoveryAssertions:
         # row-less bytes first lets background recovery register them before
         # the later corruption, which defeats this fixture's precondition.
         self._control.corrupt_template_rootfs(self._current_node(), planted.name, planted.digest)
-        self.orphan(planted)
+        self.orphan(planted, decided="rejected")
 
     def drift(self, planted: PlantedBuild, *, bytes_removed: int = 4096) -> None:
         """Row kept, but the artifact on disk is shorter than the manifest declares."""
