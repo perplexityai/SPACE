@@ -3073,8 +3073,9 @@ pub(crate) mod service_tests {
                 .execute("UPDATE sandboxes SET state = ?1", [state])
                 .unwrap();
         };
-        // A sandbox at rest released its external network. The address
-        // returns once the row is started again, so the state alone hides it.
+        // These states suppress the reported address even while the
+        // execution's allocation remains recorded. The address returns once
+        // the row is started again, so the state alone hides it.
         for state in ["stopped", "suspended", "failed", "quarantined"] {
             set_state(state);
             assert_eq!(reported_ip(started).await, None, "{state}");
