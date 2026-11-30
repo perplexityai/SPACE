@@ -171,7 +171,8 @@ impl std::fmt::Display for SuspendExecutionClaim {
 }
 
 /// Why generation-scoped pod-tracking cleanup is running. Only a
-/// missing/terminal-pod *observation* defers to suspend finalization:
+/// missing/terminal-pod *observation* defers to a suspend, the sandbox's own
+/// or its node's v2 drain's (`K8sStore::suspend_or_v2_drain_owns_pod_teardown`):
 /// explicit teardown and activation-attempt cleanup delete the pod
 /// themselves and have no suspend finalizer behind them, so they must
 /// always retire tracking.
@@ -179,6 +180,37 @@ impl std::fmt::Display for SuspendExecutionClaim {
 pub(super) enum PodTrackingCleanupCause {
     ExplicitTeardown,
     MissingPodObservation,
+}
+
+/// Who owns the teardown of a missing or terminal pod, so that its tracking
+/// cleanup leaves the execution active and the row placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PodTeardownOwner {
+    /// The sandbox's own suspend: the row reads `suspending`.
+    Suspend,
+    /// The drain of the node a `started` or `paused` row is active on, which
+    /// may be suspending the sandbox there.
+    NodeDrain(NodeId),
+}
+
+/// What a generation-scoped pod-tracking cleanup did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PodTrackingCleanup {
+    /// It retired the execution and cleared the row's pod tracking.
+    Retired,
+    /// The row is absent, or no active execution at the generation was left
+    /// to retire.
+    Unmatched,
+    /// It left the execution active and the row placed for the pod's
+    /// teardown owner.
+    Deferred(PodTeardownOwner),
+}
+
+impl PodTrackingCleanup {
+    /// Whether it retired the execution.
+    pub(super) fn retired(self) -> bool {
+        self == Self::Retired
+    }
 }
 
 /// Whether a pod-tracking teardown bumps `sandboxes.placement_changed_at`.

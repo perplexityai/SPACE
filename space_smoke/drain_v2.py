@@ -250,6 +250,11 @@ COMMAND_SECONDS = 90
 # checkpoint it passes through on the way back to `started` (sandbox-manager's
 # state machine has no checkpoint-to-suspend edge).
 HELD_NODE_STATES = frozenset({"started", "checkpointing"})
+# The pod of a sandbox whose VM the node took down: kubelet reports it
+# terminal a few seconds after its runtime exits, with a minute's margin.
+POD_ENDED_SECONDS = 90
+# The phases of a pod whose runtime has exited.
+_ENDED_POD_PHASES = frozenset({"Succeeded", "Failed"})
 # One probe of a running sandbox around its deadline: the node's own state,
 # a command, and the node's state again. About 0.4 s measured on Kind
 # (26-30 probes in the 12 s before a deadline); 4 s allows for a bench ten
@@ -576,6 +581,16 @@ GATE_DRAIN_TEXT = "node drain"
 # An operation the dispatcher retried on that refusal until its retry budget
 # ran out fails with this `terminal_error.reason`; its client asks again.
 RETRIES_EXHAUSTED_REASON = "retry_attempts_exhausted"
+# What the API's recovery gate says in its 503's JSON `message`, beside
+# `GATE_RETRY_TEXT`, when a call would recover a `started` sandbox's runtime
+# while the node its row is active on is under a v2 drain. The gate reads
+# the drain through the row's active node, so only a row still placed on the
+# drained node is refused this way.
+RECOVERY_REFUSAL_TEXT = "is not recovered elsewhere"
+# What a call through the API's non-recovering runtime client (stats) says in
+# its 503's JSON `message` once it resolved the sandbox's pod and found no
+# runtime to reach.
+RUNTIME_UNREACHABLE_TEXT = "runtime is not currently reachable"
 # With drain v2 on, a stop or kill of a sandbox whose node, active or target,
 # is under a v2 drain, in any phase, its cancel pending included: the user's
 # `:stop` and `:kill` and an operator's `:force-stop` and `:force-kill`. Each
@@ -703,6 +718,34 @@ def drain_refused_the_call(call: Mapping[str, Any]) -> bool:
         and GATE_DRAIN_TEXT in error
         and GATE_RETRY_TEXT in error
     )
+
+
+def _message(call: Mapping[str, Any]) -> str:
+    """A native answer's JSON `message`, or `""`."""
+
+    body = call.get("body")
+    return str(body.get("message") or "") if isinstance(body, Mapping) else ""
+
+
+def recovery_refused_by_the_drain(call: Mapping[str, Any]) -> bool:
+    """A call the API's recovery gate refused: the 503 with a valid
+    `Retry-After` whose JSON `message` says the sandbox is not recovered
+    elsewhere (`RECOVERY_REFUSAL_TEXT`) and to retry (`GATE_RETRY_TEXT`)."""
+
+    message = _message(call)
+    return (
+        call.get("status") == GATE_REFUSAL_STATUS
+        and _valid_retry_after(call.get("retry_after"))
+        and RECOVERY_REFUSAL_TEXT in message
+        and GATE_RETRY_TEXT in message
+    )
+
+
+def runtime_unreachable(call: Mapping[str, Any]) -> bool:
+    """A non-recovering call that found no runtime to reach: the 503 whose
+    JSON `message` says so (`RUNTIME_UNREACHABLE_TEXT`)."""
+
+    return call.get("status") == GATE_REFUSAL_STATUS and RUNTIME_UNREACHABLE_TEXT in _message(call)
 
 
 def stop_refused_by_the_drain(answer: Mapping[str, Any]) -> bool:
@@ -2773,6 +2816,58 @@ class DrainV2Assertions:
                 break
             self._fixture.wait(5)
         self._fixture.record(f"no_second_execution_readings_{bare}", readings)
+
+    def expect_execution_pod_ended(
+        self,
+        sandbox_id: str,
+        *,
+        probe: Callable[[], object] | None = None,
+        timeout: float = POD_ENDED_SECONDS,
+    ) -> list[object]:
+        """Once the node has taken the sandbox's VM down, its execution pod
+        on the drained worker ends: every pod of it bound there is terminal
+        or gone. With `probe`, it is called between reads and its answers are
+        returned. A pod still running past `timeout` ends the run
+        inconclusive: the calls that follow would not meet the pod the
+        suspend ended, so nothing they answer judges that path."""
+
+        bare = self.bare_id(sandbox_id)
+        until = time.monotonic() + timeout
+        answers: list[object] = []
+        while True:
+            live = [
+                {"pod": pod.pod_name, "phase": pod.phase}
+                for pod in self._control.sandbox_pods(bare)
+                if pod.node_name == self.node_name and pod.phase not in _ENDED_POD_PHASES
+            ]
+            if not live:
+                break
+            if time.monotonic() >= until:
+                raise InconclusiveSmoke(
+                    f"the pod of {bare} on the drained worker was neither terminal nor gone "
+                    f"{timeout:.0f} s after the node took its VM down ({live}), so no call met "
+                    "the pod the suspend ended; rerun"
+                )
+            if probe is not None:
+                answers.append(probe())
+            self._fixture.wait(2)
+        self._fixture.record(f"execution_pod_ended_{bare}", {"probes_before_it_ended": len(answers)})
+        return answers
+
+    def expect_placed_on_the_drained_node(self, sandbox_id: str, lifecycle: str) -> None:
+        """The sandbox's row still reads `lifecycle` and is active on the
+        drained worker: the end of its pod didn't unplace it."""
+
+        current, node = self.residency(sandbox_id)
+        self._fixture.verify(
+            current == lifecycle and (node or "").lower() == self.node_id.lower(),
+            "the sandbox's row left the drained worker once its pod ended",
+            sandbox_id=self.bare_id(sandbox_id),
+            lifecycle=current,
+            expected_lifecycle=lifecycle,
+            active_node_id=node,
+            drained_node_id=self.node_id,
+        )
 
     def node_states(self, sandbox_ids: Sequence[str]) -> dict[str, str | None]:
         """Each sandbox's row state in the drained worker's sandbox-manager,

@@ -260,6 +260,10 @@ class RawCallSandbox(OperationLifecycleSandbox, Protocol):
         as it came; the command's output is not attached."""
         ...
 
+    def stats_answer(self) -> CallAnswer:
+        """`GET /v1/sandboxes/{id}/stats`, answered as it came."""
+        ...
+
 
 class ProcessHandle(Protocol):
     @property

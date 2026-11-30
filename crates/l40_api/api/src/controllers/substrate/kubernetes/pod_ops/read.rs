@@ -473,19 +473,23 @@ impl KubernetesSubstrate {
                             );
                             return Ok(None);
                         }
-                        tracing::warn!(
-                            sandbox_id = %sandbox_id,
-                            pod_name = %row.pod_name,
-                            cached_pod_ip = ?row.pod_ip,
-                            "tracked Kubernetes sandbox pod is authoritatively absent; clearing cached pod IP"
-                        );
-                        self.store
-                            .forget_pod_tracking_if_generation(
-                                sandbox_id,
-                                row.generation,
-                                PodTrackingCleanupCause::MissingPodObservation,
-                            )
-                            .await?;
+                        // A drain-held cleanup clears nothing and logs that itself.
+                        if !matches!(
+                            self.store
+                                .forget_absent_pod_tracking_if_generation(
+                                    sandbox_id,
+                                    row.generation
+                                )
+                                .await?,
+                            PodTrackingCleanup::Deferred(PodTeardownOwner::NodeDrain(_))
+                        ) {
+                            tracing::warn!(
+                                sandbox_id = %sandbox_id,
+                                pod_name = %row.pod_name,
+                                cached_pod_ip = ?row.pod_ip,
+                                "tracked Kubernetes sandbox pod is authoritatively absent; clearing cached pod IP"
+                            );
+                        }
                         return Ok(None);
                     }
                 }

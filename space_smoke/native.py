@@ -532,6 +532,9 @@ class NativeSandboxFactory:
             mutation="command",
         )
 
+    def stats_answer(self, sandbox_id: str) -> CallAnswer:
+        return self._answer("GET", f"/v1/sandboxes/{quote(sandbox_id, safe='')}/stats")
+
     def _answer(
         self,
         method: str,
@@ -817,6 +820,9 @@ class _NativeSandbox:
 
     def command_answer(self, command: str) -> CallAnswer:
         return self._factory.command_answer(self.sandbox_id, command)
+
+    def stats_answer(self) -> CallAnswer:
+        return self._factory.stats_answer(self.sandbox_id)
 
     def operation(self, operation_id: str) -> dict[str, object]:
         return self._factory.operation(operation_id)

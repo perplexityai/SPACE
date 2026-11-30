@@ -2,6 +2,7 @@
 //! committed artifact, and finalizing the suspended execution.
 
 use super::*;
+use pplx_space_node_model::NodeDrain;
 
 impl K8sStore {
     pub(in crate::controllers::substrate::kubernetes) async fn finish_suspended_execution(
@@ -364,23 +365,55 @@ impl K8sStore {
         .transpose()
     }
 
-    /// A pod that dies while its sandbox is `suspending` belongs to the
-    /// suspend flow: finalization retires the execution as `suspended`, and
-    /// the transient-lifecycle sweeper ages out suspends that never finish.
-    /// Forgetting the execution here instead clears `active_node_id`, which
-    /// makes the publish ingest drop the node's final `suspended` record —
-    /// the projector requires an actively-placed publisher — and strands
-    /// the row in `suspending`. Read inside the caller's transaction, after
-    /// the per-sandbox lock, so the answer cannot race a lifecycle change.
-    pub(super) async fn suspend_owns_pod_teardown_in(
-        tx: &mut Transaction<'_, Postgres>,
-        sandbox_id: SandboxId,
-    ) -> Result<bool, SubstrateError> {
-        let suspending =
-            pplx_space_sandbox_store::suspend_reads::lifecycle_is_suspending(&mut **tx, sandbox_id)
-                .await
-                .db_context("failed to read sandbox lifecycle for pod tracking cleanup")?;
-        Ok(suspending.unwrap_or(false))
+    /// Who, if anyone, owns the teardown of a pod that went missing or
+    /// terminal, so its tracking cleanup must leave the execution active and
+    /// the row placed. `lifecycle` (stored, unparsed) and `drained_node`, the
+    /// node the row is active on with its drain when it has one, come from
+    /// the cleanup's own row lock
+    /// ([`Self::lock_sandbox_for_pod_teardown_in`]), so the answer can't race
+    /// a lifecycle or placement change.
+    ///
+    /// - A `suspending` row: the pod belongs to the suspend flow. Finalization
+    ///   retires the execution as `suspended`, and the transient-lifecycle
+    ///   sweeper ages out suspends that never finish. Forgetting the
+    ///   execution here instead clears `active_node_id`, which makes the
+    ///   publish ingest drop the node's final `suspended` record — the
+    ///   projector requires an actively-placed publisher — and strands the
+    ///   row in `suspending`.
+    /// - A `started` or `paused` row on a node whose drain may be suspending
+    ///   it ([`super::execution_rows::drain_may_be_suspending_resident`]): a
+    ///   v2 drain's node suspends the sandbox itself and tears the VM down
+    ///   before the snapshot is durable, so the pod exits while the row
+    ///   still reads `started` or `paused`. Clearing `active_node_id` would
+    ///   hide the drain from the recovery gate, which reads it through that
+    ///   column, so a started row's own call would recover it elsewhere; and
+    ///   the ready backup's projection, which needs the row active on the
+    ///   snapshot's node, would never finalize either row, so the drain's
+    ///   evacuation verdict would hold it. Kept, a started row's claim
+    ///   answers the drain's retryable 503, a paused row's activations are
+    ///   refused by the drain as they were, and the projection finalizes the
+    ///   row `suspended`. A VM that died on the node without a capture stays
+    ///   placed the same way until the node is undrained.
+    ///
+    /// The lifecycle is compared trimmed and case-insensitively; a value
+    /// this build doesn't know owns nothing.
+    pub(super) fn suspend_or_v2_drain_owns_pod_teardown(
+        lifecycle: &str,
+        drained_node: Option<(NodeId, NodeDrain)>,
+    ) -> Option<PodTeardownOwner> {
+        match lifecycle.parse::<pplx_space_sandbox_store::StoredSandboxLifecycle>() {
+            Ok(pplx_space_sandbox_store::StoredSandboxLifecycle::Live(
+                SandboxLifecycle::Suspending,
+            )) => Some(PodTeardownOwner::Suspend),
+            Ok(pplx_space_sandbox_store::StoredSandboxLifecycle::Live(
+                SandboxLifecycle::Started | SandboxLifecycle::Paused,
+            )) => drained_node
+                .filter(|(_, drain)| {
+                    super::execution_rows::drain_may_be_suspending_resident(*drain)
+                })
+                .map(|(node_id, _)| PodTeardownOwner::NodeDrain(node_id)),
+            _ => None,
+        }
     }
 
     pub(in crate::controllers::substrate::kubernetes) async fn finalize_missing_suspending_pod_with_current_snapshot(

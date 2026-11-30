@@ -21,20 +21,6 @@ use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{FACET_SANDBOX_DESIRED_STATE, SANDBOX_LOCAL_SUSPEND_KEY};
 use uuid::Uuid;
 
-/// Whether `sandbox_id` is `suspending` (compared trimmed and
-/// case-insensitively); `None` when the row is gone.
-pub async fn lifecycle_is_suspending(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-) -> Result<Option<bool>, DbError> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT LOWER(TRIM(lifecycle)) = 'suspending' FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(executor.into_sqlx())
-    .await?)
-}
-
 /// Whether `sandbox_id` is `suspending` with an active execution at
 /// `generation` tracking `pod_uid` that is `running` or `suspended`: a
 /// suspend claim already held by that execution.
