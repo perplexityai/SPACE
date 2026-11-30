@@ -1,4 +1,6 @@
 mod connected_command_ready;
+#[cfg(test)]
+mod tests;
 
 pub(super) use connected_command_ready::CommandReadyPod;
 #[cfg(test)]
@@ -9,114 +11,302 @@ use super::support::*;
 use super::*;
 
 const LOG_TARGET: &str = module_path!();
+/// Grace window for a newly created pod to enter the shared reflector store
+/// while the reflector watch reports healthy before falling back to a bounded
+/// direct `GET /pods/{name}`. Once the pod is observed in the reflector store,
+/// healthy readiness waits strictly on `PodEvents` without polling `GET`.
+const UNSEEN_POD_FALLBACK_DELAY: Duration = Duration::from_secs(5);
+
+enum PodEventWake {
+    Signal,
+    TimedOut,
+    Closed,
+}
+
+pub(in crate::controllers::substrate::kubernetes) enum PodGet<T = std::sync::Arc<SandboxPodView>> {
+    Observed(Option<T>),
+    TimedOut,
+}
 
 impl KubernetesSubstrate {
-    /// Watch the pod until Kubernetes publishes its IP, sending each view of
-    /// it to `observed` once its placement is recorded. A pod other than the
-    /// one `target` names is ignored.
-    async fn watch_until_pod_ip_assigned(
+    async fn recv_relevant_pod_event(
+        rx: &mut tokio::sync::broadcast::Receiver<String>,
+        pod_name: &str,
+        wait_until: Instant,
+    ) -> PodEventWake {
+        loop {
+            match timeout_at(wait_until, rx.recv()).await {
+                Ok(Ok(name)) if name.is_empty() || name == pod_name => {
+                    return PodEventWake::Signal;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                    tracing::debug!(
+                        pod_name,
+                        skipped,
+                        "sandbox pod reflector event broadcast lagged during readiness wait; re-checking cache"
+                    );
+                    return PodEventWake::Signal;
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    return PodEventWake::Closed;
+                }
+                Err(_) => return PodEventWake::TimedOut,
+            }
+        }
+    }
+
+    /// Wait on the shared pod reflector until Kubernetes publishes `target`'s
+    /// IP, sending scheduled views of `target` to `observed` once placement is
+    /// recorded so [`Self::node_reported_pod_ip`] can race ahead of kubelet.
+    /// Bounded `GET /pods/{name}` fallback resolution (including terminal or
+    /// absence reconciliation) runs only when the reflector watch is unhealthy,
+    /// when a previously cached pod disappears or turns terminal, or when a
+    /// newly created pod never enters the store within
+    /// [`UNSEEN_POD_FALLBACK_DELAY`].
+    async fn reflect_until_pod_ip_assigned(
         &self,
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
+        deadline: Instant,
         observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
-    ) -> Result<Option<PodIp>, SubstrateError> {
+    ) -> Result<Option<((PodIp, PodIpSource), &'static str)>, SubstrateError> {
         let PodProxyWaitTarget {
             pod_name,
             generation,
             ..
         } = *target;
-        let sandbox_uuid = sandbox_id;
-        let pods: Api<Pod> = Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
-        let watch_params = WatchParams::default()
-            .fields(&format!("metadata.name={pod_name}"))
-            .timeout(POD_IP_WATCH_TIMEOUT_SECS);
-        let stream =
-            pods.watch(&watch_params, "0")
-                .await
-                .map_err(|err| SubstrateError::Failed {
-                    message: format!("failed to watch K8s pod: {err}"),
-                })?;
-        pin_mut!(stream);
+        let mut rx = self.pod_events.subscribe();
+        let started_at = Instant::now();
+        let unseen_fallback_at = started_at + UNSEEN_POD_FALLBACK_DELAY;
+        let mut seen_in_store = false;
+        let mut verified_terminal_or_absent = false;
+        let mut terminal_retry_at: Option<Instant> = None;
+        let mut in_degraded_mode = false;
+        let mut fallback_polled = false;
+        let mut next_fallback_at: Option<Instant> = None;
+        let mut placed_node: Option<String> = None;
+        let mut channel_closed = false;
 
-        loop {
-            let event = match stream.try_next().await {
-                Ok(Some(event)) => event,
-                Ok(None) => return Ok(None),
-                Err(err) => {
-                    return Err(SubstrateError::Failed {
-                        message: format!("failed to watch K8s pod event: {err}"),
-                    });
-                }
-            };
-
-            let pod = match event {
-                WatchEvent::Added(pod) | WatchEvent::Modified(pod) => SandboxPodView::from(pod),
-                WatchEvent::Deleted(_) => return Ok(None),
-                WatchEvent::Bookmark(_) => continue,
-                WatchEvent::Error(status) => {
-                    let message = if status.message.is_empty() {
-                        "unknown error".to_string()
+        while Instant::now() < deadline {
+            let mut unverified_terminal_or_absent = false;
+            match self.lookup_sandbox_pod(pod_name) {
+                Some(pod) if target.names(&pod) => {
+                    seen_in_store = true;
+                    if let Some(message) = pod.unschedulable_message() {
+                        return Err(SubstrateError::Unschedulable {
+                            message: format!("sandbox pod is unschedulable: {message}"),
+                        });
+                    }
+                    if terminal_pod_phase(&pod).is_some() {
+                        unverified_terminal_or_absent = !verified_terminal_or_absent;
                     } else {
-                        status.message
-                    };
-                    return Err(SubstrateError::Failed {
-                        message: format!("K8s pod watch error: {message}"),
-                    });
+                        verified_terminal_or_absent = false;
+                        terminal_retry_at = None;
+                        let pod_ip = assigned_pod_ip(&pod)?;
+                        let node_name = assigned_pod_node_name(&pod);
+                        if placed_node.as_deref() != node_name {
+                            let _ = self
+                                .remember_pod_node_placement(
+                                    sandbox_id,
+                                    &pod,
+                                    PlacementRetryDisposition::RetryDuplicatesExecution,
+                                )
+                                .await?;
+                            placed_node = node_name.map(str::to_owned);
+                        }
+                        if node_name.is_some() {
+                            observed.send_replace(Some((*pod).clone()));
+                        }
+                        if let Some(pod_ip) = pod_ip {
+                            let pod_uid = pod.uid().map(str::to_owned);
+                            let pod_ip_string = pod_ip.to_string();
+                            match self
+                                .store
+                                .persist_pod_metadata(
+                                    sandbox_id,
+                                    generation,
+                                    pod_uid.as_deref(),
+                                    Some(pod_ip_string.as_str()),
+                                    pod.client_id().as_ref(),
+                                )
+                                .await
+                            {
+                                Ok(Some(_)) => {}
+                                Ok(None) => tracing::warn!(
+                                    sandbox_id = %sandbox_id,
+                                    generation,
+                                    "pod metadata write no-oped after pod IP assignment: the execution \
+                                     was retired or replaced mid-flight"
+                                ),
+                                Err(err) => tracing::warn!(
+                                    sandbox_id = %sandbox_id,
+                                    generation,
+                                    error = %err,
+                                    "failed to persist Kubernetes pod metadata after pod IP assignment"
+                                ),
+                            }
+                            return Ok(Some(((pod_ip, PodIpSource::Published), "reflector")));
+                        }
+                    }
                 }
-            };
-
-            if !target.names(&pod) {
-                continue;
+                Some(_) => {}
+                None if seen_in_store => {
+                    unverified_terminal_or_absent = !verified_terminal_or_absent;
+                }
+                None => {}
             }
-            if let Some(message) = pod.unschedulable_message() {
-                return Err(SubstrateError::Unschedulable {
-                    message: format!("sandbox pod is unschedulable: {message}"),
+
+            if unverified_terminal_or_absent
+                && terminal_retry_at.is_none_or(|due| Instant::now() >= due)
+            {
+                fallback_polled = true;
+                match self
+                    .fallback_resolve_pod_ip_for_readiness(sandbox_id, target, deadline, observed)
+                    .await?
+                {
+                    PodGet::Observed(Some(resolved)) => {
+                        return Ok(Some((resolved, "fallback_get")));
+                    }
+                    PodGet::Observed(None) => {
+                        verified_terminal_or_absent = true;
+                        unverified_terminal_or_absent = false;
+                        terminal_retry_at = None;
+                        next_fallback_at = None;
+                    }
+                    PodGet::TimedOut => {
+                        let retry_at =
+                            deadline.min(Instant::now() + start_wait_poll_interval(started_at));
+                        terminal_retry_at = Some(retry_at);
+                        next_fallback_at = Some(retry_at);
+                    }
+                }
+                if let Some(pod) = observed.borrow().as_ref() {
+                    placed_node = assigned_pod_node_name(pod).map(str::to_owned);
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let healthy = !channel_closed && self.pod_events.is_watch_healthy();
+            if !healthy {
+                if !in_degraded_mode {
+                    in_degraded_mode = true;
+                    let delay = if fallback_polled {
+                        start_wait_poll_interval(started_at)
+                    } else {
+                        self.budgets.reflector_wait
+                    };
+                    let degraded_due = deadline.min(now + delay);
+                    next_fallback_at =
+                        Some(next_fallback_at.map_or(degraded_due, |due| due.min(degraded_due)));
+                } else if next_fallback_at.is_none() {
+                    next_fallback_at =
+                        Some(deadline.min(now + start_wait_poll_interval(started_at)));
+                }
+            } else if seen_in_store && !unverified_terminal_or_absent {
+                in_degraded_mode = false;
+                next_fallback_at = None;
+            } else if seen_in_store {
+                in_degraded_mode = false;
+                next_fallback_at = terminal_retry_at;
+            } else {
+                if in_degraded_mode {
+                    in_degraded_mode = false;
+                    if !fallback_polled {
+                        next_fallback_at = None;
+                    }
+                }
+                next_fallback_at.get_or_insert_with(|| {
+                    if fallback_polled {
+                        deadline.min(now + start_wait_poll_interval(started_at))
+                    } else {
+                        deadline.min(unseen_fallback_at)
+                    }
                 });
             }
 
-            let pod_uid = pod.uid().map(str::to_owned);
-            let pod_ip = assigned_pod_ip(&pod)?;
-            let _ = self
-                .remember_pod_node_placement(
-                    sandbox_uuid,
-                    &pod,
-                    PlacementRetryDisposition::RetryDuplicatesExecution,
+            let wait_until = next_fallback_at.map_or(deadline, |due| deadline.min(due));
+            if channel_closed {
+                tokio::time::sleep_until(wait_until).await;
+            } else if Instant::now() < wait_until
+                && matches!(
+                    Self::recv_relevant_pod_event(&mut rx, pod_name, wait_until).await,
+                    PodEventWake::Closed
                 )
-                .await?;
-            observed.send_replace(Some(pod.clone()));
-            if pod_ip.is_none() {
+            {
+                channel_closed = true;
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if next_fallback_at.is_none_or(|due| now < due) {
                 continue;
             }
 
-            let pod_ip_string = pod_ip.map(|ip| ip.to_string());
-            match self
-                .store
-                .persist_pod_metadata(
-                    sandbox_uuid,
-                    generation,
-                    pod_uid.as_deref(),
-                    pod_ip_string.as_deref(),
-                    pod.client_id().as_ref(),
-                )
-                .await
+            let cached = self
+                .lookup_sandbox_pod(pod_name)
+                .filter(|pod| target.names(pod));
+            if cached.as_deref().is_some_and(|pod| {
+                assigned_pod_ip(pod).ok().flatten().is_some()
+                    || pod.unschedulable_message().is_some()
+                    || (terminal_pod_phase(pod).is_some() && verified_terminal_or_absent)
+            }) {
+                next_fallback_at = None;
+                continue;
+            }
+            if cached
+                .as_deref()
+                .is_some_and(|pod| terminal_pod_phase(pod).is_none())
+                && !channel_closed
+                && self.pod_events.is_watch_healthy()
             {
-                Ok(Some(_)) => {}
-                Ok(None) => tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    generation,
-                    "pod metadata write no-oped after pod IP assignment: the execution \
-                     was retired or replaced mid-flight"
-                ),
-                Err(err) => tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    generation,
-                    error = %err,
-                    "failed to persist Kubernetes pod metadata after pod IP assignment"
-                ),
+                next_fallback_at = None;
+                continue;
             }
 
-            return Ok(pod_ip);
+            fallback_polled = true;
+            match self
+                .fallback_resolve_pod_ip_for_readiness(sandbox_id, target, deadline, observed)
+                .await?
+            {
+                PodGet::Observed(Some(resolved)) => {
+                    return Ok(Some((resolved, "fallback_get")));
+                }
+                PodGet::Observed(None) => {
+                    if unverified_terminal_or_absent
+                        || cached
+                            .as_deref()
+                            .is_some_and(|pod| terminal_pod_phase(pod).is_some())
+                    {
+                        verified_terminal_or_absent = true;
+                        terminal_retry_at = None;
+                    }
+                }
+                PodGet::TimedOut => {
+                    if unverified_terminal_or_absent
+                        || cached
+                            .as_deref()
+                            .is_some_and(|pod| terminal_pod_phase(pod).is_some())
+                    {
+                        terminal_retry_at = Some(
+                            deadline.min(Instant::now() + start_wait_poll_interval(started_at)),
+                        );
+                    }
+                }
+            }
+            if let Some(pod) = observed.borrow().as_ref() {
+                placed_node = assigned_pod_node_name(pod).map(str::to_owned);
+            }
+            next_fallback_at =
+                Some(deadline.min(Instant::now() + start_wait_poll_interval(started_at)));
         }
+
+        Ok(None)
     }
 
     /// The pod IP the pod's node reports for it, once `observed` places the
@@ -185,35 +375,12 @@ impl KubernetesSubstrate {
         }
     }
 
-    async fn poll_until_pod_ip_assigned(
-        &self,
-        sandbox_id: SandboxId,
-        target: &PodProxyWaitTarget<'_>,
-        deadline: Instant,
-    ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
-        let started_at = Instant::now();
-        while Instant::now() < deadline {
-            if let Some(resolved) = self
-                .resolve_pod_ip_for_readiness(sandbox_id, target, deadline)
-                .await?
-            {
-                return Ok(Some(resolved));
-            }
-            tokio::time::sleep_until(
-                deadline.min(Instant::now() + start_wait_poll_interval(started_at)),
-            )
-            .await;
-        }
-        Ok(None)
-    }
-
     pub(super) async fn wait_for_pod_ip_assignment(
         &self,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
-        phase: &'static str,
         refusal: Option<&(super::pod_sandbox_rejections::RejectionWait, bool)>,
     ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
         let PodProxyWaitTarget {
@@ -261,7 +428,7 @@ impl KubernetesSubstrate {
                 } => return Err(invalid),
             }
         } else {
-            let resolve = self.resolve_pod_ip_for_readiness(sandbox_id, target, deadline);
+            let resolve = self.resolve_cached_pod_ip_for_readiness(sandbox_id, target, deadline);
             tokio::pin!(resolve);
             let first = tokio::select! {
                 biased;
@@ -303,10 +470,10 @@ impl KubernetesSubstrate {
             // whichever answers first binds the execution.
             let (observed, observed_by_node) = tokio::sync::watch::channel(None);
             // Both waits are large futures; keep them off the caller's stack.
-            let watched = Box::pin(
-                self.watch_until_pod_ip_assigned(sandbox_id, target, &observed)
+            let kubernetes = Box::pin(
+                self.reflect_until_pod_ip_assigned(sandbox_id, target, deadline, &observed)
                     .instrument(tracing::info_span!(
-                        "substrate.k8s.watch_pod_ip",
+                        "substrate.k8s.reflect_pod_ip",
                         sandbox_id = %sandbox_id,
                         pod_name = %pod_name,
                         namespace = %self.k8s.sandbox_namespace,
@@ -319,51 +486,6 @@ impl KubernetesSubstrate {
                         sandbox_id = %sandbox_id,
                     )),
             );
-            // Kubernetes' answer: the watch, then polling if the watch ends or fails.
-            let kubernetes = Box::pin(async {
-                match watched.await {
-                    Ok(Some(pod_ip)) => Ok(Some(((pod_ip, PodIpSource::Published), "watch"))),
-                    Ok(None) => {
-                        let pod_ip = self
-                            .poll_until_pod_ip_assigned(sandbox_id, target, deadline)
-                            .instrument(tracing::info_span!(
-                                "substrate.k8s.poll_pod_ip",
-                                sandbox_id = %sandbox_id,
-                                pod_name = %pod_name,
-                                namespace = %self.k8s.sandbox_namespace,
-                            ))
-                            .await?;
-                        Ok(pod_ip.map(|pod_ip| (pod_ip, "poll")))
-                    }
-                    Err(err) => {
-                        crate::metrics::sandbox::api::create_step_error(
-                            sandbox_id,
-                            metric_identity,
-                            "fc",
-                            None,
-                            "execution_watch",
-                            "watch_error",
-                            Some(phase),
-                        );
-                        tracing::warn!(
-                            sandbox_id = %sandbox_id,
-                            error = %err,
-                            "pod IP watch failed; falling back to polling"
-                        );
-                        let pod_ip = self
-                            .poll_until_pod_ip_assigned(sandbox_id, target, deadline)
-                            .instrument(tracing::info_span!(
-                                "substrate.k8s.poll_pod_ip",
-                                sandbox_id = %sandbox_id,
-                                pod_name = %pod_name,
-                                namespace = %self.k8s.sandbox_namespace,
-                                fallback_reason = "watch_error",
-                            ))
-                            .await?;
-                        Ok(pod_ip.map(|pod_ip| (pod_ip, "poll_after_watch_error")))
-                    }
-                }
-            });
             tokio::select! {
                 kubernetes = kubernetes => kubernetes,
                 Some(pod_ip) = node_reported => {
@@ -431,11 +553,11 @@ impl KubernetesSubstrate {
                 sandbox_id,
                 &target,
                 deadline,
-                phase,
                 refusal.as_ref(),
             )
             .instrument(tracing::info_span!(
                 "substrate.k8s.wait_pod_ip",
+                phase = %phase,
                 sandbox_id = %sandbox_id,
                 pod_name = %target.pod_name,
                 namespace = %self.k8s.sandbox_namespace,

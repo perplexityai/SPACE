@@ -18,11 +18,10 @@ use std::{
 
 use time::OffsetDateTime;
 
-use futures_util::{TryStreamExt, pin_mut};
 use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::{
     Api, Client, Error as KubeError,
-    api::{DeleteParams, PostParams, WatchEvent, WatchParams},
+    api::{DeleteParams, PostParams},
     runtime::reflector::{ObjectRef, Store},
 };
 use pplx_space_artifact_model::StorageUri;
@@ -201,7 +200,6 @@ const ACTIVATION_ATTEMPT_LEASE_TTL_SECS: i64 = RESTORE_EXECUTION_OWNERSHIP_TTL_S
 /// timeout is a soft outcome (a timeout after an accepted delete still
 /// finalizes the suspend), so the bounded overrun is acceptable.
 const K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT: Duration = Duration::from_secs(2);
-const POD_IP_WATCH_TIMEOUT_SECS: u32 = 55;
 /// Wall-clock budget for `read_sandbox_pod` to wait on a reflector event for
 /// the target pod before falling through to a direct `GET /pods/{name}`.
 /// A short wait can avoid an apiserver GET when the reflector is catching up,

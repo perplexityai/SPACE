@@ -66,12 +66,13 @@ async fn reflect_sandbox_pods_updates_store_and_slots_then_broadcasts_touched_na
 
     let (store, indexes, writer) = sandbox_pod_view::sandbox_pod_cache();
     let network_slots = indexes.network_slots;
-    let (_events, tx) = PodEvents::new();
-    let mut rx = tx.subscribe();
+    let (events, tx, health_tx) = PodEvents::new_with_health();
+    assert!(!events.is_watch_healthy());
+    let mut rx = events.subscribe();
 
-    // The broadcast must fire for re-list (`InitApply`), applied and deleted
-    // pods alike, so a suspend-side waiter can observe pod absence without
-    // polling. `Init`/`InitDone` carry no pod and broadcast nothing.
+    // Touch events broadcast the pod name; `Init`, `InitDone`, and stream end
+    // broadcast an empty control wakeup after updating `Store<SandboxPodView>`
+    // and health.
     let raw = stream::iter(
         [
             Event::Init,
@@ -83,10 +84,14 @@ async fn reflect_sandbox_pods_updates_store_and_slots_then_broadcasts_touched_na
         .into_iter()
         .map(|event| Ok::<_, watcher::Error>(sandbox_pod_view::sandbox_pod_view_event(event))),
     );
-    reflect_sandbox_pods(raw.boxed(), writer, tx, TEST_NS).await;
+    reflect_sandbox_pods(raw.boxed(), writer, tx, health_tx, TEST_NS).await;
 
     let seen: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-    assert_eq!(seen, ["pod-listed", "pod-applied", "pod-listed"]);
+    assert_eq!(
+        seen,
+        ["", "pod-listed", "", "pod-applied", "pod-listed", ""]
+    );
+    assert!(!events.is_watch_healthy());
     let cached: Vec<String> = store
         .state()
         .iter()
@@ -94,6 +99,88 @@ async fn reflect_sandbox_pods_updates_store_and_slots_then_broadcasts_touched_na
         .collect();
     assert_eq!(cached, ["pod-applied"]);
     assert_eq!(network_slots.requested_on("node-a"), 1);
+}
+
+#[tokio::test]
+async fn reflect_sandbox_pods_tracks_watch_health_and_wakes_subscribers_on_relist_and_error() {
+    use kube::runtime::watcher::Event;
+
+    let (store, _indexes, writer) = sandbox_pod_view::sandbox_pod_cache();
+    let (events, tx, health_tx) = PodEvents::new_with_health();
+    let mut rx = events.subscribe();
+    let (feed_tx, feed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let feed = futures_util::stream::unfold(feed_rx, |mut feed_rx| async move {
+        let item = feed_rx.recv().await?;
+        Some((item, feed_rx))
+    });
+
+    let reflector = tokio::spawn(async move {
+        reflect_sandbox_pods(feed.boxed(), writer, tx, health_tx, TEST_NS).await;
+    });
+
+    feed_tx
+        .send(Ok(sandbox_pod_view::sandbox_pod_view_event(Event::Init)))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "");
+    assert!(!events.is_watch_healthy());
+    feed_tx
+        .send(Ok(sandbox_pod_view::sandbox_pod_view_event(
+            Event::InitApply(slot_pod("pod-relisted", "node-a", 1)),
+        )))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "pod-relisted");
+    assert!(!events.is_watch_healthy());
+
+    // `wait_for` for another pod ignores the empty `InitDone` control signal,
+    // while `subscribe()` wakes immediately after the store swaps.
+    let named_wait = tokio::spawn({
+        let events = events.clone();
+        async move {
+            events
+                .wait_for("other-pod", Duration::from_millis(60))
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+
+    feed_tx
+        .send(Ok(sandbox_pod_view::sandbox_pod_view_event(
+            Event::InitDone,
+        )))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "");
+    assert!(events.is_watch_healthy());
+    assert_eq!(store.state().len(), 1);
+    assert!(!named_wait.await.unwrap());
+
+    feed_tx
+        .send(Err(watcher::Error::WatchStartFailed(
+            kube::Error::LinesCodecMaxLineLengthExceeded,
+        )))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "");
+    assert!(!events.is_watch_healthy());
+
+    feed_tx
+        .send(Ok(sandbox_pod_view::sandbox_pod_view_event(Event::Apply(
+            slot_pod("pod-live", "node-a", 1),
+        ))))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "pod-live");
+    assert!(events.is_watch_healthy());
+
+    // A 410-Gone relist starts with `Event::Init` while healthy; subscribers
+    // must wake immediately as `is_watch_healthy()` flips back to false.
+    feed_tx
+        .send(Ok(sandbox_pod_view::sandbox_pod_view_event(Event::Init)))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "");
+    assert!(!events.is_watch_healthy());
+
+    drop(feed_tx);
+    reflector.await.unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "");
+    assert!(!events.is_watch_healthy());
 }
 
 const TEST_NS: &str = "test-ns";

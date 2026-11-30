@@ -128,14 +128,14 @@ async fn active_attempt(pool: &PgPool, sandbox_id: SandboxId) -> Result<Option<U
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StalledGetOutcome {
-    ReadyOnWatch,
-    ReadyOnPoll,
+    ReadyOnReflector,
+    ReadyOnFallbackGet,
     PhaseElapsed,
 }
 
 #[rstest::rstest]
-#[case::watch_observes_the_running_pod(StalledGetOutcome::ReadyOnWatch)]
-#[case::polling_recovers_when_the_watch_ends(StalledGetOutcome::ReadyOnPoll)]
+#[case::reflector_observes_the_running_pod_without_pod_get(StalledGetOutcome::ReadyOnReflector)]
+#[case::degraded_fallback_recovers_after_a_stalled_get(StalledGetOutcome::ReadyOnFallbackGet)]
 #[case::the_phase_deadline_preempts_the_get(StalledGetOutcome::PhaseElapsed)]
 #[tokio::test(flavor = "current_thread")]
 async fn create_bounds_stalled_readiness_pod_gets(
@@ -148,23 +148,52 @@ async fn create_bounds_stalled_readiness_pod_gets(
     let sandbox_id = SandboxId::new();
     insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
     let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
+    let writer = Arc::new(Mutex::new(writer));
+    let (pod_events, events_tx, health_tx) =
+        super::super::pod_reflector::PodEvents::for_test_with_sender();
+    if expected == StalledGetOutcome::ReadyOnReflector {
+        let mut guard = writer.lock().unwrap();
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::Init);
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
+        let _ = health_tx.send(true);
+    }
     let pod_name = Arc::new(Mutex::new(String::new()));
     let reply_pod_name = Arc::clone(&pod_name);
+    let reply_writer = Arc::clone(&writer);
+    let reply_events_tx = events_tx.clone();
     let pod_gets = AtomicUsize::new(0);
-    let stalled_gets = if expected == StalledGetOutcome::ReadyOnPoll {
-        2
-    } else {
-        1
-    };
     let (client, log) = scripted_kube_client(move |request| {
         let mut pod_name = reply_pod_name.lock().unwrap();
         match request.method {
             Method::POST if request.path == PODS_PATH => {
                 *pod_name = requested_pod_name(request);
-                pod_reply(&running_pod(&pod_name, sandbox_id, None))
+                let created_name = pod_name.clone();
+                let pending = sandbox_pod(
+                    &created_name,
+                    &format!("{created_name}-uid"),
+                    sandbox_id,
+                    1,
+                    "Pending",
+                    None,
+                );
+                if expected == StalledGetOutcome::ReadyOnReflector {
+                    let writer = Arc::clone(&reply_writer);
+                    let events_tx = reply_events_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::task::yield_now().await;
+                        let ready = running_pod(&created_name, sandbox_id, Some(WORKER_NODE));
+                        writer.lock().unwrap().apply_watcher_event(
+                            &kube::runtime::watcher::Event::Apply(ready.into()),
+                        );
+                        let _ = events_tx.send(created_name);
+                    });
+                }
+                pod_reply(&pending)
             }
             Method::GET if request.path == pod_path(&pod_name) => {
-                if pod_gets.fetch_add(1, Ordering::Relaxed) < stalled_gets {
+                let attempt = pod_gets.fetch_add(1, Ordering::Relaxed);
+                if attempt == 0 {
                     KubeReply::Hang
                 } else if expected == StalledGetOutcome::PhaseElapsed {
                     kube_status(StatusCode::NOT_FOUND, "NotFound")
@@ -172,21 +201,14 @@ async fn create_bounds_stalled_readiness_pod_gets(
                     pod_reply(&running_pod(&pod_name, sandbox_id, Some(WORKER_NODE)))
                 }
             }
-            Method::GET
-                if request.path == PODS_PATH && expected == StalledGetOutcome::ReadyOnPoll =>
-            {
-                KubeReply::WatchEvents(vec![])
-            }
-            Method::GET if request.path == PODS_PATH => {
-                KubeReply::WatchEvents(vec![serde_json::json!({
-                    "type": "MODIFIED",
-                    "object": running_pod(&pod_name, sandbox_id, Some(WORKER_NODE)),
-                })])
-            }
             _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
         }
     });
     let mut substrate = substrate_on(db.pool.clone(), client, &worker);
+    substrate.pod_store = pod_store;
+    substrate.pod_network_slots = pod_indexes.network_slots;
+    substrate.pod_client_index = pod_indexes.client_pods;
+    substrate.pod_events = pod_events;
     if expected == StalledGetOutcome::PhaseElapsed {
         substrate.budgets.readiness_pod_get = Duration::from_secs(1);
     } else {
@@ -203,34 +225,55 @@ async fn create_bounds_stalled_readiness_pod_gets(
         .map_err(|_| "create exceeded its readiness and cleanup budgets")?;
     let gets = requests_matching(&log, &Method::GET);
     let watched = gets.iter().any(|r| r.path == PODS_PATH);
-    if expected == StalledGetOutcome::PhaseElapsed {
-        let Err(error) = outcome else {
-            panic!("expected the IP readiness phase to expire, but create succeeded");
-        };
-        assert!(
-            matches!(
-                error,
-                SubstrateError::Timeout {
-                    phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
-                    ..
-                }
-            ),
-            "expected the IP readiness phase to expire: {error:?}"
-        );
-        assert!(!watched, "the elapsed phase has no time left to watch");
-    } else {
-        let outcome = outcome?;
-        assert_eq!(outcome.active_node_id, Some(worker_node_id()));
-        assert!(
-            outcome.binding.is_some(),
-            "create must observe a reachable pod"
-        );
-        assert!(watched, "start the pod watch after the stalled GET");
-    }
-    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    assert!(!watched, "pre-IP readiness must never open a per-pod watch");
     let pod_name = pod_name.lock().unwrap();
     let named_pod_path = pod_path(&pod_name);
-    assert!(gets.iter().filter(|r| r.path == named_pod_path).count() > stalled_gets);
+    let pod_get_count = gets.iter().filter(|r| r.path == named_pod_path).count();
+    match expected {
+        StalledGetOutcome::PhaseElapsed => {
+            let Err(error) = outcome else {
+                panic!("expected the IP readiness phase to expire, but create succeeded");
+            };
+            assert!(
+                matches!(
+                    error,
+                    SubstrateError::Timeout {
+                        phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
+                        ..
+                    }
+                ),
+                "expected the IP readiness phase to expire: {error:?}"
+            );
+            // 1 readiness fallback GET preempted by the phase deadline + 1
+            // preserve-decision GET (`NotFound`) on the failure path.
+            assert_eq!(pod_get_count, 2);
+        }
+        StalledGetOutcome::ReadyOnReflector => {
+            let outcome = outcome?;
+            assert_eq!(outcome.active_node_id, Some(worker_node_id()));
+            assert!(
+                outcome.binding.is_some(),
+                "create must observe a reachable pod"
+            );
+            assert_eq!(
+                pod_get_count, 0,
+                "healthy reflector readiness must not GET the pod"
+            );
+        }
+        StalledGetOutcome::ReadyOnFallbackGet => {
+            let outcome = outcome?;
+            assert_eq!(outcome.active_node_id, Some(worker_node_id()));
+            assert!(
+                outcome.binding.is_some(),
+                "create must observe a reachable pod"
+            );
+            assert!(
+                pod_get_count >= 2,
+                "degraded fallback must retry after the stalled GET: {pod_get_count}"
+            );
+        }
+    }
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
     Ok(())
 }
 
@@ -722,8 +765,6 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
                         )),
                     }
                 }
-                // The per-pod watch never reports an IP.
-                (Method::GET, _) if request.path == PODS_PATH => KubeReply::Hang,
                 _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
             }
         }

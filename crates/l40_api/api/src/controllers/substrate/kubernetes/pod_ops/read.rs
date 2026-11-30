@@ -2,13 +2,35 @@
 //! and remembering the node a resolved pod landed on.
 
 use super::*;
-use crate::controllers::substrate::kubernetes::wait_ready::PodProxyWaitTarget;
+use crate::controllers::substrate::kubernetes::wait_ready::{PodGet, PodProxyWaitTarget};
 
 const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(180);
 
-enum PodGet {
-    Observed(Option<Arc<SandboxPodView>>),
-    TimedOut,
+#[derive(Clone, Copy)]
+enum ReadinessLookupMode<'a> {
+    SettledOrGet {
+        deadline: Option<Instant>,
+    },
+    CachedPrecheck {
+        deadline: Instant,
+        target: &'a PodProxyWaitTarget<'a>,
+    },
+    ImmediateGetFallback {
+        deadline: Instant,
+        target: &'a PodProxyWaitTarget<'a>,
+        observed: &'a tokio::sync::watch::Sender<Option<SandboxPodView>>,
+    },
+}
+
+impl ReadinessLookupMode<'_> {
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::SettledOrGet { deadline } => deadline,
+            Self::CachedPrecheck { deadline, .. } | Self::ImmediateGetFallback { deadline, .. } => {
+                Some(deadline)
+            }
+        }
+    }
 }
 
 pub(super) fn terminal_cleanup_phase_after_uncached_check(
@@ -90,10 +112,8 @@ impl KubernetesSubstrate {
     /// branch on: assigned IP, terminal phase, or scheduler-marked
     /// unschedulable.
     ///
-    /// The reflector watch is independent from the per-pod watches used by
-    /// `wait_for_pod_proxy_reachable`, so it can briefly lag a Modified event
-    /// that the per-pod watch already observed. The bounded event wait closes
-    /// most of that window without putting load on the kube apiserver under
+    /// The bounded event wait absorbs brief reflector lag right after pod
+    /// creation or scheduling without putting load on the kube apiserver under
     /// burst; the GET fallback preserves correctness when the reflector
     /// genuinely lags or the pod is unknown to the cache.
     ///
@@ -175,7 +195,7 @@ impl KubernetesSubstrate {
     /// `start`/`wake`/`access` (whose retry converges).
     ///
     /// Two call sites pass a constant that is not their operation's:
-    /// `resolve_pod_ip` and `wait_ready`'s `watch_until_pod_ip_assigned` are
+    /// `resolve_pod_ip` and `wait_ready`'s `reflect_until_pod_ip_assigned` are
     /// each reached from create readiness *and* from wake/access/delete, and
     /// both pass `RetryDuplicatesExecution`. That is the safe direction — it
     /// costs a converging caller a 500 where a 503 would have done, rather
@@ -327,7 +347,7 @@ impl KubernetesSubstrate {
 
     /// Bound direct pod GETs without putting the store mutations in the
     /// resolver under the shorter GET timeout. A timed-out read leaves the
-    /// IP unresolved so readiness can keep observing the reflector or watch.
+    /// IP unresolved so readiness can keep observing the shared reflector.
     /// Only an address for the execution and pod `target` names is returned,
     /// with where it comes from.
     pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_ip_for_readiness(
@@ -336,8 +356,68 @@ impl KubernetesSubstrate {
         target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
     ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
+        self.resolve_pod_ip_with_mode(
+            sandbox_id,
+            target,
+            ReadinessLookupMode::SettledOrGet {
+                deadline: Some(deadline),
+            },
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) async fn resolve_cached_pod_ip_for_readiness(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'_>,
+        deadline: Instant,
+    ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
+        self.resolve_pod_ip_with_mode(
+            sandbox_id,
+            target,
+            ReadinessLookupMode::CachedPrecheck { deadline, target },
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) async fn fallback_resolve_pod_ip_for_readiness(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'_>,
+        deadline: Instant,
+        observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
+    ) -> Result<PodGet<(PodIp, PodIpSource)>, SubstrateError> {
+        let mut timed_out = false;
+        let resolved = self
+            .resolve_pod_ip_with_mode(
+                sandbox_id,
+                target,
+                ReadinessLookupMode::ImmediateGetFallback {
+                    deadline,
+                    target,
+                    observed,
+                },
+                Some(&mut timed_out),
+            )
+            .await?;
+        Ok(if timed_out {
+            PodGet::TimedOut
+        } else {
+            PodGet::Observed(resolved)
+        })
+    }
+
+    async fn resolve_pod_ip_with_mode<'a>(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'a>,
+        mode: ReadinessLookupMode<'a>,
+        timed_out: Option<&mut bool>,
+    ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
         Ok(self
-            .resolve_pod_instance_inner(sandbox_id, Some(deadline))
+            .resolve_pod_instance_inner(sandbox_id, mode, timed_out)
             .await?
             .filter(|pod| {
                 pod.generation == target.generation
@@ -354,22 +434,48 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
-        self.resolve_pod_instance_inner(sandbox_id, None).await
+        self.resolve_pod_instance_inner(
+            sandbox_id,
+            ReadinessLookupMode::SettledOrGet { deadline: None },
+            None,
+        )
+        .await
     }
 
     async fn resolve_pod_instance_inner(
         &self,
         sandbox_id: SandboxId,
-        readiness_deadline: Option<Instant>,
+        mode: ReadinessLookupMode<'_>,
+        timed_out: Option<&mut bool>,
     ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
+        let readiness_deadline = mode.deadline();
         let Some(row) = self.store.active_execution_status(sandbox_id).await? else {
             return Ok(None);
         };
         if is_suspended_lifecycle(&row.lifecycle) {
             return Ok(None);
         }
+        let observe_in_flight_readiness_only = match mode {
+            ReadinessLookupMode::CachedPrecheck { target, .. }
+            | ReadinessLookupMode::ImmediateGetFallback { target, .. } => {
+                if row.generation != target.generation {
+                    return Ok(None);
+                }
+                if let (Some(expected_uid), Some(row_uid)) = (target.pod_uid, row.pod_uid.as_ref())
+                    && row_uid.as_str() != expected_uid
+                {
+                    return Ok(None);
+                }
+                (row.state == ActiveExecutionState::Creating
+                    && target.pod_uid.is_some()
+                    && row.pod_uid.is_none())
+                    || row.state == ActiveExecutionState::Recovering
+            }
+            ReadinessLookupMode::SettledOrGet { .. } => false,
+        };
 
-        let pod = if execution_pod_lookup_in_flight(row.state) {
+        let pod = if execution_pod_lookup_in_flight(row.state) && !observe_in_flight_readiness_only
+        {
             if !stale_restore_execution_create(&row.lifecycle, row.state, row.create_age_expired) {
                 return Ok(None);
             }
@@ -380,33 +486,89 @@ impl KubernetesSubstrate {
             )
             .await?
         } else {
-            let reflector_wait =
-                readiness_deadline.map_or(self.budgets.reflector_wait, |deadline| {
-                    self.budgets
-                        .reflector_wait
-                        .min(deadline.saturating_duration_since(Instant::now()))
-                });
-            if let Some(pod) = self
-                .read_settled_sandbox_pod(&row.pod_name, reflector_wait)
-                .await
-            {
-                PodGet::Observed(Some(pod))
-            } else {
-                self.get_pod_for_resolution(
-                    &row.pod_name,
-                    readiness_deadline,
-                    "failed to query K8s pod",
-                )
-                .await?
+            match mode {
+                ReadinessLookupMode::SettledOrGet { deadline } => {
+                    let reflector_wait = deadline.map_or(self.budgets.reflector_wait, |deadline| {
+                        self.budgets
+                            .reflector_wait
+                            .min(deadline.saturating_duration_since(Instant::now()))
+                    });
+                    if let Some(pod) = self
+                        .read_settled_sandbox_pod(&row.pod_name, reflector_wait)
+                        .await
+                    {
+                        PodGet::Observed(Some(pod))
+                    } else {
+                        self.get_pod_for_resolution(
+                            &row.pod_name,
+                            readiness_deadline,
+                            "failed to query K8s pod",
+                        )
+                        .await?
+                    }
+                }
+                ReadinessLookupMode::CachedPrecheck { deadline, target } => {
+                    if let Some(pod) = self.lookup_sandbox_pod(&row.pod_name) {
+                        if !target.names(&pod) {
+                            return Ok(None);
+                        }
+                        let has_ip = current_pod_ip_with_source(
+                            &pod,
+                            row.pod_uid.as_ref(),
+                            row.pod_ip.as_deref(),
+                        )?
+                        .is_some();
+                        if has_ip
+                            || terminal_pod_phase(&pod).is_some()
+                            || pod.unschedulable_message().is_some()
+                        {
+                            PodGet::Observed(Some(pod))
+                        } else {
+                            return Ok(None);
+                        }
+                    } else if row.pod_ip.is_some() {
+                        self.get_pod_for_resolution(
+                            &row.pod_name,
+                            Some(deadline),
+                            "failed to query K8s pod",
+                        )
+                        .await?
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                ReadinessLookupMode::ImmediateGetFallback {
+                    deadline, target, ..
+                } => {
+                    if let Some(pod) = self.lookup_sandbox_pod(&row.pod_name)
+                        && target.names(&pod)
+                        && pod_status_is_settled(&pod)
+                    {
+                        PodGet::Observed(Some(pod))
+                    } else {
+                        self.get_pod_for_resolution(
+                            &row.pod_name,
+                            Some(deadline),
+                            "failed to query K8s pod",
+                        )
+                        .await?
+                    }
+                }
             }
         };
 
         let PodGet::Observed(pod) = pod else {
+            if let Some(flag) = timed_out {
+                *flag = true;
+            }
             return Ok(None);
         };
         let pod = match pod {
             Some(pod) => pod,
             None => {
+                if observe_in_flight_readiness_only {
+                    return Ok(None);
+                }
                 // The filtered reflector store excludes terminal pods. During
                 // suspend that creates a cache miss before a finalizer-blocked
                 // Kubernetes object is actually absent, so a cache miss alone
@@ -419,6 +581,9 @@ impl KubernetesSubstrate {
                     )
                     .await?
                 else {
+                    if let Some(flag) = timed_out {
+                        *flag = true;
+                    }
                     return Ok(None);
                 };
                 match pod {
@@ -492,7 +657,23 @@ impl KubernetesSubstrate {
             }
         };
 
+        if let ReadinessLookupMode::CachedPrecheck { target, .. }
+        | ReadinessLookupMode::ImmediateGetFallback { target, .. } = mode
+            && !target.names(&pod)
+        {
+            return Ok(None);
+        }
+        if observe_in_flight_readiness_only
+            && let Some(row_uid) = row.pod_uid.as_ref()
+            && pod.uid() != Some(row_uid.as_str())
+        {
+            return Ok(None);
+        }
+
         let pod = if let Some(cached_phase) = terminal_pod_phase(&pod) {
+            if observe_in_flight_readiness_only {
+                return Ok(None);
+            }
             let PodGet::Observed(authoritative_pod) = self
                 .get_pod_for_resolution(
                     &row.pod_name,
@@ -501,8 +682,19 @@ impl KubernetesSubstrate {
                 )
                 .await?
             else {
+                if let Some(flag) = timed_out {
+                    *flag = true;
+                }
                 return Ok(None);
             };
+            if let ReadinessLookupMode::CachedPrecheck { target, .. }
+            | ReadinessLookupMode::ImmediateGetFallback { target, .. } = mode
+                && authoritative_pod
+                    .as_deref()
+                    .is_some_and(|auth_pod| !target.names(auth_pod))
+            {
+                return Ok(None);
+            }
             if let Some(phase) = terminal_cleanup_phase_after_uncached_check(
                 cached_phase,
                 authoritative_pod.as_deref(),
@@ -573,6 +765,11 @@ impl KubernetesSubstrate {
                 )
                 .await?;
         }
+        if let ReadinessLookupMode::ImmediateGetFallback { observed, .. } = mode
+            && current_node_name.is_some()
+        {
+            observed.send_replace(Some((*pod).clone()));
+        }
 
         let pod_uid = pod.uid().map(str::to_owned);
         let resolved =
@@ -580,9 +777,14 @@ impl KubernetesSubstrate {
         let pod_ip = resolved.map(|(ip, _)| ip);
         let pod_ip_string = pod_ip.map(|ip| ip.to_string());
         let pod_client = pod.client_id();
-        if row.pod_uid.as_ref().map(PodUid::as_str) != pod_uid.as_deref()
-            || row.pod_ip.as_deref() != pod_ip_string.as_deref()
-        {
+        let should_persist_metadata =
+            if observe_in_flight_readiness_only && row.state == ActiveExecutionState::Creating {
+                pod_ip_string.is_some()
+            } else {
+                row.pod_uid.as_ref().map(PodUid::as_str) != pod_uid.as_deref()
+                    || row.pod_ip.as_deref() != pod_ip_string.as_deref()
+            };
+        if should_persist_metadata {
             match self
                 .store
                 .persist_pod_metadata(
