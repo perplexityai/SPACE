@@ -198,6 +198,10 @@ impl InlineOperationsConfig {
 /// Why a route left an operation queued instead of running it inline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineRefusal {
+    /// Not offered: the env switches keep the kind from running inline.
+    EnvOff,
+    /// Not offered: the flag holds the organization back.
+    FlagOff,
     /// `SPACE_NATIVE_INLINE_MAX_CONCURRENT` is `0`.
     Disabled,
     /// The process has no route-signing authority, which the executors
@@ -221,6 +225,8 @@ pub enum InlineRefusal {
 impl InlineRefusal {
     const fn reason(self) -> InlineAdmissionReason {
         match self {
+            Self::EnvOff => InlineAdmissionReason::EnvOff,
+            Self::FlagOff => InlineAdmissionReason::FlagOff,
             Self::Disabled => InlineAdmissionReason::Disabled,
             Self::RouteSigningMissing => InlineAdmissionReason::RouteSigningMissing,
             Self::Draining => InlineAdmissionReason::Draining,
@@ -287,6 +293,31 @@ impl InlineOperations {
                 drain_signal,
                 execution,
             }),
+        }
+    }
+
+    /// The environment's inline switches, as they took effect.
+    pub fn config(&self) -> &InlineOperationsConfig {
+        &self.inner.config
+    }
+
+    /// The settings inline executions run under.
+    pub fn execution(&self) -> OperationExecutionConfig {
+        self.inner.execution
+    }
+
+    /// Whether the process has a route-signing authority to execute with.
+    pub fn route_signing(&self) -> bool {
+        self.inner.route_signing
+    }
+
+    /// How many operations the process can run inline at once: `0` without
+    /// a route-signing authority, whatever the permits.
+    pub fn capacity(&self) -> usize {
+        if self.inner.route_signing {
+            self.inner.config.max_concurrent
+        } else {
+            0
         }
     }
 
@@ -375,11 +406,7 @@ impl InlineOperations {
         shutdown_token: CancellationToken,
     ) -> impl Future<Output = ()> + Send + 'static {
         let inner = Arc::clone(&self.inner);
-        let capacity = if inner.route_signing {
-            inner.config.max_concurrent
-        } else {
-            0
-        };
+        let capacity = self.capacity();
         crate::limiter_liveness::run_heartbeat(SLOT_REPORT_INTERVAL, shutdown_token, move || {
             crate::metrics::operations::inline_slots(
                 inner.in_flight.load(Ordering::Acquire),
@@ -639,30 +666,50 @@ impl InlineLifecycle {
         )
     }
 
-    /// Whether operations of `kind` for `org_id` are offered for inline
-    /// execution: the env switches allow the kind, and the flag, evaluated
-    /// on the organization under the env master, allows the organization.
-    pub fn enabled_for(&self, org_id: OrgId, kind: OperationKind) -> bool {
+    /// Why operations of `kind` for `org_id` are not offered for inline
+    /// execution, or `None` when they are: the env switches allow the kind,
+    /// and the flag, evaluated on the organization under the env master,
+    /// allows the organization.
+    pub(crate) fn offer_refusal(
+        &self,
+        org_id: OrgId,
+        kind: OperationKind,
+    ) -> Option<InlineRefusal> {
+        if !self.runner.kind_enabled(kind) {
+            return Some(InlineRefusal::EnvOff);
+        }
         let org_enabled = self.feature_flags.gate_enabled(
             self.runner.inner.config.enabled,
             SPACE_NATIVE_INLINE_OPERATIONS_FLAG,
             &org_id.to_string(),
         );
-        org_enabled && self.runner.kind_enabled(kind)
+        (!org_enabled).then_some(InlineRefusal::FlagOff)
+    }
+
+    /// Whether operations of `kind` for `org_id` are offered for inline
+    /// execution; see [`Self::offer_refusal`].
+    pub fn enabled_for(&self, org_id: OrgId, kind: OperationKind) -> bool {
+        self.offer_refusal(org_id, kind).is_none()
     }
 
     /// The offer admission claims an operation of `kind` for `org_id` on
-    /// `path` under, or `None` when it is not offered for inline execution
-    /// and is recorded as without it. The offer's permit is taken only once
-    /// the operation is otherwise claimable, and a refusal is counted then.
+    /// `path` under, or why it is not offered for inline execution and is
+    /// recorded as without it; pass that to [`count_not_offered`] once it is
+    /// recorded. The offer's permit is taken only once the operation is
+    /// otherwise claimable, and a refusal is counted then.
     pub(crate) fn offer(
         &self,
         org_id: OrgId,
         kind: OperationKind,
         path: InlineAdmissionPath,
-    ) -> Option<InlineClaimOffer<impl FnOnce() -> Option<InlinePermit> + Send + 'static>> {
-        self.enabled_for(org_id, kind)
-            .then(|| self.runner.claim_offer(path))
+    ) -> Result<
+        InlineClaimOffer<impl FnOnce() -> Option<InlinePermit> + Send + 'static>,
+        InlineRefusal,
+    > {
+        match self.offer_refusal(org_id, kind) {
+            None => Ok(self.runner.claim_offer(path)),
+            Some(refusal) => Err(refusal),
+        }
     }
 
     /// Count a replay of an operation of `kind` that would have been offered.
@@ -719,6 +766,26 @@ impl InlineLifecycle {
             }
         }
     }
+}
+
+/// Count an operation of `kind` on `path` that `refusal` kept from being
+/// offered for inline execution, once admission recorded `result`. Only a
+/// new operation of a kind that can run inline counts: a replay or a join
+/// records nothing new, and the other kinds never run inline.
+pub(crate) fn count_not_offered(
+    path: InlineAdmissionPath,
+    kind: OperationKind,
+    refusal: InlineRefusal,
+    result: &CreatePublicOperationResult,
+) {
+    if counts_as_not_offered(kind, result) {
+        crate::metrics::operations::inline_admission(path, refusal.reason());
+    }
+}
+
+fn counts_as_not_offered(kind: OperationKind, result: &CreatePublicOperationResult) -> bool {
+    INLINE_CAPABLE_KINDS.contains(&kind)
+        && matches!(result, CreatePublicOperationResult::Created(_))
 }
 
 /// The execution driver renews the claim while this future is pending. A

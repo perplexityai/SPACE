@@ -33,7 +33,7 @@ use crate::{
         },
         substrate::ExecutionActivityKind,
     },
-    inline_operations::InlineLifecycle,
+    inline_operations::{InlineLifecycle, count_not_offered},
     middleware::auth::{AuthOrg, AuthUser},
     models::Sandbox,
     public_operations::{HttpOperationMethod, OperationPathTemplate, PublicOperationStore},
@@ -386,18 +386,22 @@ async fn enqueue_implicit_wake(
     let target_id = sandbox_id.to_string();
     let traceparent = crate::public_operations::request_traceparent();
     let path = InlineAdmissionPath::ImplicitWake;
-    let offered = inline.and_then(|inline| {
+    let kind = OperationKind::WakeSandbox;
+    let offered = inline.map(|inline| {
         inline
-            .offer(org_id, OperationKind::WakeSandbox, path)
+            .offer(org_id, kind, path)
             .map(|offer| (inline, offer))
     });
     match offered {
-        None => {
-            store
+        None | Some(Err(_)) => {
+            let result = store
                 .create_or_join_active_sandbox_wake(org_id, &target_id, payload, traceparent)
                 .await?;
+            if let Some(Err(refusal)) = offered {
+                count_not_offered(path, kind, refusal, &result);
+            }
         }
-        Some((inline, offer)) => {
+        Some(Ok((inline, offer))) => {
             let recorded = store
                 .create_or_join_active_sandbox_wake_claimed_if_sole_active(
                     org_id,

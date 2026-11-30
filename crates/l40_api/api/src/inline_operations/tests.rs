@@ -224,7 +224,8 @@ impl pplx_space_feature_flags::FeatureFlagProvider for HoldsBack {
 /// the kind listed, and the flag, read with the organization as its
 /// subject, allowing it. With no flag backend, or no assignment, the master
 /// decides; a backend can hold one organization back but never turn inline
-/// execution on under a master that is off.
+/// execution on under a master that is off. What holds it back is named:
+/// the env switches before the flag.
 #[test]
 fn the_flag_holds_an_organization_back_under_the_env_master() {
     let wake = OperationKind::WakeSandbox;
@@ -252,19 +253,41 @@ fn the_flag_holds_an_organization_back_under_the_env_master() {
         || FeatureFlagClient::fixed_bools([(SPACE_NATIVE_INLINE_OPERATIONS_FLAG.key(), true)]);
     let no_backend = FeatureFlagClient::disabled;
     let start = OperationKind::StartSandbox;
+    let env_off = Some(InlineRefusal::EnvOff);
+    let flag_off = Some(InlineRefusal::FlagOff);
     for (enabled, kinds, flags, org, expected) in [
-        (true, &[wake][..], no_backend(), held_back, true),
-        (true, &[wake], holds_back(), held_back, false),
-        (true, &[wake], holds_back(), other, true),
-        (true, &[start], holds_back(), other, false),
-        (false, &[wake], all_on(), other, false),
-        (false, &[wake], no_backend(), other, false),
+        (true, &[wake][..], no_backend(), held_back, None),
+        (true, &[wake], holds_back(), held_back, flag_off),
+        (true, &[wake], holds_back(), other, None),
+        (true, &[start], holds_back(), other, env_off),
+        (true, &[start], holds_back(), held_back, env_off),
+        (false, &[wake], all_on(), other, env_off),
+        (false, &[wake], no_backend(), other, env_off),
     ] {
+        let lifecycle = lifecycle(enabled, kinds, flags);
+        assert_eq!(lifecycle.enabled_for(org, wake), expected.is_none());
         assert_eq!(
-            lifecycle(enabled, kinds, flags).enabled_for(org, wake),
+            lifecycle.offer_refusal(org, wake),
             expected,
             "master {enabled}, kinds {kinds:?}, held back {}",
             org == held_back
         );
     }
+}
+
+/// Only a new operation of a kind that can run inline is counted as not
+/// offered: a replay or a join records nothing new, and a kind such as a
+/// delete never runs inline whatever the switches say.
+#[test]
+fn only_a_new_inline_capable_operation_counts_as_not_offered() {
+    let created = CreatePublicOperationResult::Created(OperationId::new());
+    let existing = CreatePublicOperationResult::Existing(OperationId::new());
+    for kind in INLINE_CAPABLE_KINDS {
+        assert!(counts_as_not_offered(*kind, &created), "{kind}");
+        assert!(!counts_as_not_offered(*kind, &existing), "{kind}");
+    }
+    assert!(!counts_as_not_offered(
+        OperationKind::DeleteSandbox,
+        &created
+    ));
 }
