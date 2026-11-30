@@ -253,11 +253,7 @@ fn net_gateway_relaunch_args_keep_pool_gateway_no_identity() {
     let id = "0199c1e0-0000-7000-8000-000000000003";
     let conn = crate::db::test_conn();
     insert_test_sandbox(&conn, id, crate::state::SandboxState::Started);
-    conn.execute(
-        "UPDATE sandboxes SET pool_template = 'seed' WHERE id = ?1",
-        crate::db::fixture::params![id],
-    )
-    .expect("pool template update");
+    crate::db::set_pool_template(&conn, id, Some("seed")).expect("pool template update");
     set_runtime_fields(&conn, id, test_route_identity());
 
     let db = crate::db::SharedConnection::new(conn);
@@ -456,15 +452,8 @@ async fn successful_gateway_commit_updates_authority_and_clears_probe_state() {
 async fn rejected_gateway_commit_preserves_probe_state() {
     let sandbox_id = "0199c1e0-0000-7000-8000-000000000006";
     let (watchdog, _tracker) = watchdog_with_committed_gateway(sandbox_id).await;
-    watchdog
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET netgtw_pid = ?1 WHERE id = ?2",
-            crate::db::fixture::params![50_003, sandbox_id],
-        )
-        .unwrap();
+    // The row's own uid (set_runtime_fields); only the gateway pid moves on.
+    crate::db::update_netgtw_pid(&watchdog.db.lock().unwrap(), sandbox_id, 20_001, 50_003).unwrap();
 
     commit_netgtw_replacement(
         sandbox_id,

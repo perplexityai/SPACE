@@ -671,8 +671,14 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                 }
                 // As a failed row commit leaves it.
                 Setup::AlreadyDeleting => {
-                    db.execute("UPDATE local_artifacts SET state = 'deleting'", [])
-                        .unwrap();
+                    let changed = crate::db::local_artifact_leases::mark_artifact_deleting(
+                        &db,
+                        &artifact.to_string(),
+                    )
+                    .unwrap();
+                    if changed != 1 {
+                        panic!("the catalogued snapshot was not ready to delete");
+                    }
                 }
                 // An id that is not a UUID does not decode.
                 Setup::UnreadableRow => {
@@ -947,11 +953,7 @@ async fn snapshot_rpcs_refuse_gc_staging() {
 fn root_owned_sandbox(conn: &crate::db::Connection, state: SandboxState) -> String {
     let sandbox = SandboxId::new().to_string();
     crate::db::fixture::insert_test_sandbox(conn, &sandbox, state);
-    conn.execute(
-        "UPDATE sandboxes SET user = ?1 WHERE id = ?2",
-        crate::db::fixture::params![pplx_space_accounts::ROOT_SANDBOX_OWNER.as_str(), sandbox],
-    )
-    .unwrap();
+    crate::db::update_user(conn, &sandbox, &pplx_space_accounts::ROOT_SANDBOX_OWNER).unwrap();
     sandbox
 }
 

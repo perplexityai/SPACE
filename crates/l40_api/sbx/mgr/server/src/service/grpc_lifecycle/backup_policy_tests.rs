@@ -1216,9 +1216,18 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
     let conn = crate::db::test_conn();
     let [overridden, inherited, orphaned] =
         std::array::from_fn::<_, 3, _>(|_| SandboxId::new().to_string());
-    for id in [&overridden, &inherited, &orphaned] {
+    for id in [&overridden, &inherited] {
         insert_test_sandbox(&conn, id, SandboxState::Stopped);
     }
+    crate::service::reconcile::tests::insert_created_test_sandbox(
+        &conn,
+        &orphaned,
+        SandboxState::Stopped,
+        &crate::service::reconcile::tests::TestCreate {
+            template: Some(pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE),
+            ..Default::default()
+        },
+    );
     crate::db::set_network_policy_fields(
         &conn,
         &overridden,
@@ -1236,14 +1245,6 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
         )
         .unwrap()
     );
-    conn.execute(
-        "UPDATE sandboxes SET template = ?1 WHERE id = ?2",
-        crate::db::fixture::params![
-            pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE,
-            orphaned
-        ],
-    )
-    .unwrap();
     let service = service_with_template_policy(conn, Egress::Allow, 5).await;
 
     let response = service

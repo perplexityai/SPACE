@@ -1355,17 +1355,15 @@ fn claim_cas_binds_to_the_checked_updated_at() {
             .unwrap(),
         "a stale updated_at must fail the claim"
     );
-    let state: String = conn
-        .query_row(
-            &format!(
-                "SELECT {} FROM sandboxes WHERE id = 'sbx-version'",
-                crate::db::fixture::STATUS_LABEL_SQL
-            ),
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(state, "suspended", "failed claim must not mutate the row");
+    let state = crate::db::read::sandbox(&conn, "sbx-version")
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(
+        state,
+        crate::state::SandboxStatus::from(crate::state::SandboxState::Suspended),
+        "failed claim must not mutate the row"
+    );
     assert!(
         crate::db::claim_suspended_sandbox_for_eviction(&conn, "sbx-version", None, Some("1000"),)
             .unwrap(),
@@ -1384,17 +1382,14 @@ fn claim_cas_rejects_non_suspended_rows() {
     assert!(
         !crate::db::claim_suspended_sandbox_for_eviction(&conn, "sbx-claim", None, None).unwrap()
     );
-    let state: String = conn
-        .query_row(
-            &format!(
-                "SELECT {} FROM sandboxes WHERE id = 'sbx-claim'",
-                crate::db::fixture::STATUS_LABEL_SQL
-            ),
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(state, "deleting");
+    let state = crate::db::read::sandbox(&conn, "sbx-claim")
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(
+        state,
+        crate::state::SandboxStatus::from(crate::state::SandboxState::Deleting)
+    );
 }
 
 /// The claim must re-assert the proven identity: if the pin moved
@@ -1417,17 +1412,15 @@ fn claim_cas_binds_the_proven_pin() {
             .unwrap(),
         "claim must fail when the pin no longer matches the proven artifact"
     );
-    let state: String = conn
-        .query_row(
-            &format!(
-                "SELECT {} FROM sandboxes WHERE id = 'sbx-bind'",
-                crate::db::fixture::STATUS_LABEL_SQL
-            ),
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(state, "suspended", "a failed claim must change nothing");
+    let state = crate::db::read::sandbox(&conn, "sbx-bind")
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(
+        state,
+        crate::state::SandboxStatus::from(crate::state::SandboxState::Suspended),
+        "a failed claim must change nothing"
+    );
 
     // Claiming with the now-current pin succeeds.
     assert!(

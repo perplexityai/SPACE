@@ -62,6 +62,18 @@ pub(in crate::service) fn insert_due_sandbox(
     action: AutoLifecycleIdleAction,
     overdue_by_secs: u64,
 ) {
+    insert_due_sandbox_where(service, storage_id, state, action, overdue_by_secs, false);
+}
+
+/// [`insert_due_sandbox`], on an encrypted volume when `volume_encryption`.
+fn insert_due_sandbox_where(
+    service: &SandboxManagerService,
+    storage_id: &str,
+    state: SandboxState,
+    action: AutoLifecycleIdleAction,
+    overdue_by_secs: u64,
+    volume_encryption: bool,
+) {
     use pplx_space_auto_lifecycle::{
         AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleStage,
     };
@@ -85,11 +97,97 @@ pub(in crate::service) fn insert_due_sandbox(
     );
     recompute_runtime_state(&mut runtime_state, &policy);
     let db = service.db.lock().expect("mutex poisoned");
-    crate::service::tests::service_tests::insert_test_sandbox_with_policy(
-        &db, storage_id, state, &policy,
-    );
+    if volume_encryption {
+        insert_created_test_sandbox(
+            &db,
+            storage_id,
+            state,
+            &TestCreate {
+                volume_encryption: true,
+                auto_lifecycle: Some(&policy),
+                ..TestCreate::default()
+            },
+        );
+    } else {
+        crate::service::tests::service_tests::insert_test_sandbox_with_policy(
+            &db, storage_id, state, &policy,
+        );
+    }
     crate::db::update_auto_lifecycle_state(&db, storage_id, &runtime_state)
         .expect("make scheduler test sandbox due");
+}
+
+/// `insert_test_sandbox`'s row on an encrypted volume, which skips the
+/// plaintext-COW probe of the host cache directory.
+pub(in crate::service) fn insert_encrypted_test_sandbox(
+    conn: &crate::db::Connection,
+    id: &str,
+    state: impl Into<SandboxStatus>,
+) {
+    insert_created_test_sandbox(
+        conn,
+        id,
+        state,
+        &TestCreate {
+            volume_encryption: true,
+            ..TestCreate::default()
+        },
+    );
+}
+
+/// The `insert_sandbox` columns a test sets at insert where
+/// `insert_test_sandbox` writes its defaults, so the test need not patch
+/// them afterwards.
+#[derive(Default)]
+pub(in crate::service) struct TestCreate<'a> {
+    pub(in crate::service) template: Option<&'a str>,
+    pub(in crate::service) template_hash: Option<&'a str>,
+    pub(in crate::service) pool_template: Option<&'a str>,
+    pub(in crate::service) volume_encryption: bool,
+    pub(in crate::service) auto_lifecycle: Option<&'a AutoLifecyclePolicy>,
+    pub(in crate::service) network_policy_override:
+        Option<&'a pplx_space_net_common::NetworkPolicy>,
+    pub(in crate::service) network_policy_authority: Option<crate::db::PolicyAuthority>,
+}
+
+/// `insert_test_sandbox`'s create with `create`'s columns.
+pub(in crate::service) fn insert_created_test_sandbox(
+    conn: &crate::db::Connection,
+    id: &str,
+    state: impl Into<SandboxStatus>,
+    create: &TestCreate<'_>,
+) {
+    crate::db::insert_sandbox(
+        conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id,
+            uuid8: &pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(
+                id.parse().unwrap(),
+            ),
+            state: crate::db::InsertedStatus::try_from(state.into()).unwrap(),
+            template: create.template.unwrap_or("seed"),
+            template_hash: Some(create.template_hash.unwrap_or("hash")),
+            user: &pplx_space_accounts::SandboxOwner::parse("user").unwrap(),
+            runtime: "fc",
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: create.pool_template,
+            volume_encryption: create.volume_encryption,
+            process_env: &BTreeMap::new(),
+            auto_lifecycle: create
+                .auto_lifecycle
+                .unwrap_or(&AutoLifecyclePolicy::disabled()),
+            network_policy_override: create.network_policy_override,
+            network_policy_generation: 0,
+            network_policy_authority: create
+                .network_policy_authority
+                .unwrap_or(crate::db::PolicyAuthority::Cluster),
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+    )
+    .unwrap();
 }
 
 // Each held test lock has two owners: this test's `locks` vector and its
@@ -1099,16 +1197,7 @@ fn service_with_a_live_runtime(
             ..SandboxManagerServiceOptions::for_test_in(run_dir)
         },
     );
-    insert_due_sandbox(&service, id, state, action, 10);
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-            [id],
-        )
-        .unwrap();
+    insert_due_sandbox_where(&service, id, state, action, 10, true);
     (service, calls, node_manager)
 }
 

@@ -175,19 +175,9 @@ fn snapshot_publication_rechecks_identity_and_never_replaces() {
         ]);
     for (state, identity, admitted) in cases {
         let case = format!("{state:?} {identity:?}");
-        let fixture = import_fixture(state);
+        let fixture = import_fixture_where(state, matches!(identity, Identity::Encrypted));
         let result = match identity {
-            Identity::Seed => fixture.publish(false),
-            Identity::Encrypted => {
-                fixture
-                    .db
-                    .execute(
-                        "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-                        [&fixture.id],
-                    )
-                    .unwrap();
-                fixture.publish(false)
-            }
+            Identity::Seed | Identity::Encrypted => fixture.publish(false),
             Identity::OtherTemplate => fixture.publish_as("other", "hash", false),
             Identity::OtherHash => fixture.publish_as("seed", "different", false),
         };
@@ -396,13 +386,45 @@ struct ImportFixture {
 
 const STAGED_ROOTFS: &[u8] = b"complete";
 
+/// Move the `ready` artifact `id` to `state` the way a lease checkout does;
+/// `ready` leaves it as it is.
+fn hold_ready_artifact(conn: &crate::db::Connection, id: LocalArtifactId, state: ArtifactState) {
+    let id = id.to_string();
+    let changed = match state {
+        ArtifactState::Ready => return,
+        ArtifactState::Restoring => {
+            crate::db::local_artifact_leases::mark_artifact_restoring(conn, &id)
+        }
+        ArtifactState::Deleting => {
+            crate::db::local_artifact_leases::mark_artifact_deleting(conn, &id)
+        }
+    }
+    .unwrap();
+    if changed != 1 {
+        panic!("artifact {id} was not ready to move to {}", state.as_str());
+    }
+}
+
 /// A sandbox in `state` with the seed identity and a fully staged import of
 /// `d-imported`.
 fn import_fixture(state: impl Into<SandboxStatus>) -> ImportFixture {
+    import_fixture_where(state, false)
+}
+
+/// [`import_fixture`], on an encrypted volume when `volume_encryption`.
+fn import_fixture_where(state: impl Into<SandboxStatus>, volume_encryption: bool) -> ImportFixture {
     let root = tempfile::TempDir::new().unwrap();
     let db = crate::db::test_conn();
     let id = uuid::Uuid::now_v7().to_string();
-    crate::service::tests::service_tests::insert_test_sandbox(&db, &id, state);
+    crate::service::reconcile::tests::insert_created_test_sandbox(
+        &db,
+        &id,
+        state,
+        &crate::service::reconcile::tests::TestCreate {
+            volume_encryption,
+            ..Default::default()
+        },
+    );
     let binding = TransferBinding {
         sandbox_id: id.clone(),
         template: "seed".into(),
@@ -637,22 +659,17 @@ fn snapshot_publication_refuses_a_catalog_entry_it_does_not_own() {
             fixture.destination.clone()
         };
         let existing_path = existing_path.to_str().unwrap().to_owned();
+        let existing = LocalArtifactId::new();
         crate::db::publish_named_local_artifact(
             &fixture.db,
             &fixture.id,
-            LocalArtifactId::new(),
+            existing,
             kind,
             &"d-imported".parse().unwrap(),
             &existing_path,
         )
         .unwrap();
-        fixture
-            .db
-            .execute(
-                "UPDATE local_artifacts SET state = ?1 WHERE sandbox_id = ?2",
-                crate::db::fixture::params![state.as_str(), fixture.id],
-            )
-            .unwrap();
+        hold_ready_artifact(&fixture.db, existing, state);
 
         assert_eq!(fixture.publish(false), expected, "{case}");
         assert_eq!(

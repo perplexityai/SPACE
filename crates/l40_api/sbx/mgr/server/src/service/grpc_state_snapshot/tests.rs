@@ -149,14 +149,10 @@ async fn candidate_snapshot_admission_uses_durable_execution_before_checkpointin
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &id, SandboxState::Paused);
-    conn.execute(
-        "UPDATE sandboxes SET user = ?1 WHERE id = ?2",
-        crate::db::fixture::params![
-            SandboxOwnerKind::TemplateManager
-                .reserved_owner_label()
-                .unwrap(),
-            id
-        ],
+    crate::db::update_user(
+        &conn,
+        &id,
+        SandboxOwnerKind::TemplateManager.reserved_owner().unwrap(),
     )
     .unwrap();
     let execution = ExecutionMetadata::new(
@@ -205,14 +201,10 @@ async fn template_snapshot_refuses_its_partition_before_checkpointing() {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &id, SandboxState::Paused);
-    conn.execute(
-        "UPDATE sandboxes SET user = ?1 WHERE id = ?2",
-        crate::db::fixture::params![
-            SandboxOwnerKind::TemplateManager
-                .reserved_owner_label()
-                .unwrap(),
-            id
-        ],
+    crate::db::update_user(
+        &conn,
+        &id,
+        SandboxOwnerKind::TemplateManager.reserved_owner().unwrap(),
     )
     .unwrap();
     let execution = ExecutionMetadata::new(

@@ -924,15 +924,10 @@ fn submitted_transfer_ids_replace_the_durable_prepared_intent() {
     ] {
         persist_submitted_transfer_ids(&db, &job_id.parse().unwrap(), &payload).unwrap();
 
-        let persisted: String = db
-            .lock()
+        let persisted = crate::db::read::cleanup_job(&db.lock().unwrap(), &job_id.parse().unwrap())
             .unwrap()
-            .query_row(
-                "SELECT payload FROM jobs WHERE job_id = ?1",
-                [job_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+            .unwrap()
+            .payload;
         let recovered: SnapshotUploadJobs = serde_json::from_str(&persisted).unwrap();
         assert_eq!(recovered.job_ids, payload.job_ids);
         assert!(recovered.deferred_metadata);
@@ -945,15 +940,10 @@ fn submitted_transfer_ids_replace_the_durable_prepared_intent() {
         let mut finalized = recovered;
         finalized.job_ids.push(JobId::new());
         persist_submitted_transfer_ids(&db, &job_id.parse().unwrap(), &finalized).unwrap();
-        let saved: String = db
-            .lock()
+        let saved = crate::db::read::cleanup_job(&db.lock().unwrap(), &job_id.parse().unwrap())
             .unwrap()
-            .query_row(
-                "SELECT payload FROM jobs WHERE job_id = ?1",
-                [job_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+            .unwrap()
+            .payload;
         let restarted: SnapshotUploadJobs = serde_json::from_str(&saved).unwrap();
         assert_eq!(restarted.job_ids, finalized.job_ids);
     }

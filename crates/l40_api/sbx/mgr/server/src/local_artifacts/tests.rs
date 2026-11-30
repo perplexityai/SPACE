@@ -58,11 +58,7 @@ fn gc_checkout_serializes_eligibility_with_a_concurrent_restore_release() {
     conn.pragma_update(None, "journal_mode", "WAL").unwrap();
     let id = "01939e3e-1111-7000-8000-000000000001";
     insert_row(&conn, id, "sbx", "/artifact");
-    conn.execute(
-        "UPDATE local_artifacts SET backup_completed_at = '0' WHERE local_artifact_id = ?1",
-        [id],
-    )
-    .unwrap();
+    crate::db::mark_local_artifact_backup_completed(&conn, id).unwrap();
     let competing = Connection::open_at(&path).unwrap();
     competing.busy_timeout(std::time::Duration::ZERO).unwrap();
     let competing_store = LocalArtifacts::new(crate::db::SharedConnection::new(competing));
@@ -223,8 +219,15 @@ fn gc_checkout_requires_current_backup_pin_and_time_evidence() {
 fn named_publication_inventory_reports_state_without_taking_a_lease() {
     let conn = open_test_db();
     let id = "01939e3e-1111-7000-8000-000000000001";
-    insert_row(&conn, id, "sbx", "/tmp/art");
-    conn.execute("UPDATE local_artifacts SET artifact_origin = 'snapshot', snapshot_name = 'f-manual' WHERE local_artifact_id = ?1", [id]).unwrap();
+    crate::db::publish_named_local_artifact(
+        &conn,
+        "sbx",
+        artifact_id(id),
+        ArtifactKind::Full,
+        &SnapshotName::parse("f-manual").unwrap(),
+        "/tmp/art",
+    )
+    .unwrap();
     insert_row(
         &conn,
         "01939e3e-1111-7000-8000-000000000002",
@@ -432,14 +435,20 @@ fn artifact_state_round_trips_via_from_str() {
         .expect_err("bogus artifact state must fail to parse");
 }
 
+/// Move the `ready` artifact `id` to `state` through the checkout's CAS
+/// alone, without the checkout's pin and path checks, and leave it there
+/// with no lease to release it.
 fn force_state(conn: &crate::db::SharedConnection, id: &str, state: &str) {
-    conn.lock()
-        .unwrap()
-        .execute(
-            "UPDATE local_artifacts SET state = ?1 WHERE local_artifact_id = ?2",
-            params![state, id],
-        )
-        .unwrap();
+    let conn = conn.lock().unwrap();
+    let changed = match state {
+        "restoring" => crate::db::local_artifact_leases::mark_artifact_restoring(&conn, id),
+        "deleting" => crate::db::local_artifact_leases::mark_artifact_deleting(&conn, id),
+        other => panic!("no checkout leaves an artifact {other}"),
+    }
+    .unwrap();
+    if changed != 1 {
+        panic!("artifact {id} was not ready to move to {state}");
+    }
 }
 
 /// Process death skips lease `Drop`; a row left in `restoring`
@@ -552,21 +561,9 @@ fn prune_missing_orphan_rows_deletes_only_missing_unowned_rows() {
         "/tmp/space-missing-orphan",
     );
     insert_row(&conn, present_orphan, "sbx-present-orphan", &present);
-    insert_row(
-        &conn,
-        missing_owned,
-        "sbx-owned",
-        "/tmp/space-missing-owned",
-    );
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json
-         ) VALUES ('sbx-owned', 'uuid8', 'suspended', 'seed', 'u', 'fc', '0', '0',
-                   '{}', '{}', '{}')",
-        [],
-    )
-    .unwrap();
+    let owner = SandboxId::new().to_string();
+    insert_row(&conn, missing_owned, &owner, "/tmp/space-missing-owned");
+    crate::db::fixture::insert_test_sandbox(&conn, &owner, crate::state::SandboxState::Suspended);
     let db = crate::db::SharedConnection::new(conn);
     let store = LocalArtifacts::new(db.clone());
 
@@ -714,15 +711,10 @@ fn recover_pinned_deletion_requires_unambiguous_original_bytes() {
         assert_eq!(report.deleting_rolled_back, usize::from(ready));
         assert_eq!(report.deleting_deferred, usize::from(!ready));
         assert_eq!(report.deleting_finished, 0);
-        let state: String = db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT state FROM local_artifacts WHERE local_artifact_id = ?1",
-                [id],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let (_, state) =
+            crate::db::local_artifact_leases::artifact_path_and_state(&db.lock().unwrap(), id)
+                .unwrap()
+                .unwrap();
         assert_eq!(state, if ready { "ready" } else { "deleting" });
         assert!(!store.gc_staging_is_unowned(artifact_id(id)).unwrap());
         if !ready && !unreadable {
@@ -1104,7 +1096,6 @@ fn list_pending_backups_fails_rather_than_dropping_an_undecodable_row() {
 /// sweep recognize only that shape.
 #[tokio::test]
 async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
-    use crate::db::OptionalExtension as _;
     use tonic::Code;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1318,8 +1309,14 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
                 .unwrap();
             }
             Setup::AlreadyDeleting => {
-                conn.execute("UPDATE local_artifacts SET state = 'deleting'", [])
-                    .unwrap();
+                let changed = crate::db::local_artifact_leases::mark_artifact_deleting(
+                    &conn,
+                    &id.to_string(),
+                )
+                .unwrap();
+                if changed != 1 {
+                    panic!("the catalogued snapshot was not ready to delete");
+                }
             }
             Setup::SharedPath => insert_row(
                 &conn,
@@ -1418,17 +1415,14 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
             (local, staged) => panic!("{setup:?}: local_path {local:?}, staging {staged:?}"),
         };
         assert_eq!(at, bytes, "{setup:?}");
-        let row: Option<String> = db
-            .lock()
+        let row = crate::db::read::sandbox_view(&db.lock().unwrap(), &sandbox)
+            .artifacts()
+            .named()
             .unwrap()
-            .query_row(
-                "SELECT state FROM local_artifacts WHERE sandbox_id = ?1 AND snapshot_name = ?2",
-                params![sandbox, NAME],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap();
-        assert_eq!(row.as_deref(), state, "{setup:?}");
+            .into_iter()
+            .find(|publication| publication.snapshot_name.as_str() == NAME)
+            .map(|publication| publication.state);
+        assert_eq!(row.map(ArtifactState::as_str), state, "{setup:?}");
         drop(reader);
     }
 }
