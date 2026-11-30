@@ -155,14 +155,14 @@ fn parse_lifecycle_member(
     while let Some(mut tag) = decoder.next_tag() {
         match tag.start_el().local() {
             "InstanceId" => {
-                if try_data(&mut tag)? != instance_id {
+                if found_id || try_data(&mut tag)? != instance_id {
                     return Err(invalid_lifecycle_evidence());
                 }
                 found_id = true;
             }
             "LifecycleState" => {
                 let state = try_data(&mut tag)?;
-                if state.is_empty() {
+                if lifecycle.is_some() || state.is_empty() {
                     return Err(invalid_lifecycle_evidence());
                 }
                 lifecycle = Some(LifecycleState::from(state.as_ref()));

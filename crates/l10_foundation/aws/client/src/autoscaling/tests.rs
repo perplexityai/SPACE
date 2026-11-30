@@ -127,6 +127,13 @@ fn describe_rejects_incomplete_or_ambiguous_evidence() {
             describe_response(&instances(&MEMBER.replace("InService", ""))),
         ),
         (
+            "duplicate state",
+            describe_response(&instances(&MEMBER.replace(
+                "</member>",
+                "<LifecycleState>Terminating:Wait</LifecycleState></member>",
+            ))),
+        ),
+        (
             "next page",
             describe_response("<AutoScalingInstances/><NextToken>next</NextToken>"),
         ),
