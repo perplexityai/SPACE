@@ -1,0 +1,251 @@
+use pplx_space_accounts::NodeId;
+use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_model::SandboxLifecycle::{self, Failed, Started, Starting, Stopped};
+use pplx_space_sql_locator::sql;
+use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{
+    CampaignSeed, LEASE, environment, insert_campaign, insert_sandbox, new_campaign, node,
+};
+use crate::items::*;
+use crate::{CampaignKind as K, CampaignPhase as Ph, *};
+use K::{SandboxForceRestarts as Fr, Sandboxes as Sbx, Templates as Tpl};
+use Ph::{Canary, Rolling};
+
+async fn set_reach(p: &PgPool, n: NodeId, reachable: bool) -> TestResult {
+    let s = SnapshotSeed {
+        reachable,
+        ..Default::default()
+    };
+    Ok(upsert_snapshot(p, n, s).await?)
+}
+
+async fn after_ids(d: &Db, c: CampaignId, cur: &mut Option<Uuid>, l: u32) -> TestResult<Vec<Uuid>> {
+    let v = lease_items_after(d, c, cur, LEASE, l).await?;
+    Ok(v.iter().map(|i| i.subject_id).collect())
+}
+
+async fn sel_ids(d: &Db, c: CampaignId, ids: &[Uuid], l: u32) -> TestResult<Vec<Uuid>> {
+    let v = lease_selected_items(d, c, ids, LEASE, l).await?;
+    Ok(v.iter().map(|i| i.subject_id).collect())
+}
+
+async fn reset_all(p: &PgPool, cid: CampaignId) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_items
+         SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = 0, last_error = NULL
+         WHERE campaign_id = $1"
+    ))
+    .bind(cid).execute(p).await?;
+    Ok(())
+}
+
+async fn set_mark(p: &PgPool, it: (CampaignId, Uuid), m: (i64, Option<&str>)) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_items
+         SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = $3, last_error = $4
+         WHERE campaign_id = $1 AND subject_id = $2"
+    ))
+    .bind(it.0).bind(it.1).bind(m.0).bind(m.1).execute(p).await?;
+    Ok(())
+}
+
+async fn sorted_sbx(p: &PgPool, specs: &[(NodeId, u8, SandboxLifecycle)]) -> TestResult<Vec<Uuid>> {
+    let mut ids = Vec::with_capacity(specs.len());
+    for _ in specs {
+        ids.push(insert_sandbox(p, SubstrateKind::Kubernetes, Stopped, None).await?);
+    }
+    ids.sort_unstable();
+    for (&id, &(n, env_b, lc)) in ids.iter().zip(specs) {
+        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+            .bind(id)
+            .bind(lc.as_str())
+            .execute(p)
+            .await?;
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_observed_states (sandbox_id, node_id, runtime, runtime_version, execution_metadata)
+             VALUES ($1, $2, 'firecracker', '1.15.1', jsonb_build_object('environment', $3::text))"
+        ))
+        .bind(id).bind(n).bind(environment(env_b).to_string()).execute(p).await?;
+    }
+    Ok(ids)
+}
+
+async fn seed_cmp(p: &PgPool, c: (u8, u8, i64, i64), k: K, ph: Ph) -> TestResult<CampaignId> {
+    let mut s = CampaignSeed::default();
+    (s.from, s.to, s.kind, s.phase, s.per_node, s.per_cluster) =
+        (environment(c.0), environment(c.1), k, ph, c.2, c.3);
+    Ok(insert_campaign(p, s).await?)
+}
+
+#[tokio::test]
+async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (pool, db) = (&test_db.pool, Db::from(test_db.pool.clone()));
+    let (na, nb, nc) = (node(pool).await?, node(pool).await?, node(pool).await?);
+
+    for &kind in K::ALL {
+        let cid = seed_cmp(pool, (1, 2, 2, 2), kind, Canary).await?;
+        let sp = [na, nb, nc].map(|n| (n, 1, Stopped));
+        let ids = if kind.paces_per_node() {
+            sorted_sbx(pool, &sp).await?
+        } else {
+            let mut v = vec![Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+            v.sort_unstable();
+            v
+        };
+        insert_pending(&db, cid, kind.subject_kind(), &ids, 5).await?;
+
+        let u_h = format!("{UNSTARTED_PREFIX}gated");
+        let mut unstarted = vec![(0, None), (1, None), (0, Some(&*u_h)), (1, Some(&*u_h))];
+        if kind != Fr {
+            unstarted.push((0, Some("not ready yet")));
+        }
+        for (att, err) in unstarted {
+            set_mark(pool, (cid, ids[1]), (att, err)).await?;
+            let got = sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0];
+            assert_eq!(got, ids[0], "{kind:?} ({att}, {err:?})");
+            reset_all(pool, cid).await?;
+            set_mark(pool, (cid, ids[1]), (att, err)).await?;
+            let mut cur = Some(ids[1]);
+            let rot = after_ids(&db, cid, &mut cur, 2).await?[0];
+            assert_eq!(rot, ids[2], "{kind:?} ({att}, {err:?})");
+            reset_all(pool, cid).await?;
+        }
+
+        let p_h = format!("{STARTED_HOLD_PREFIX}held");
+        let mut started = vec![(1, "transient rpc error"), (0, &*p_h)];
+        if kind == Fr {
+            started.push((0, "run started"));
+        }
+        for (att, err) in started {
+            set_mark(pool, (cid, ids[1]), (att, Some(err))).await?;
+            let got = sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0];
+            assert_eq!(got, ids[1], "{kind:?} ({att}, {err})");
+            reset_all(pool, cid).await?;
+            for start_cur in [None, Some(ids[0]), Some(ids[1]), Some(ids[2])] {
+                set_mark(pool, (cid, ids[1]), (att, Some(err))).await?;
+                let mut cur = start_cur;
+                let pin = after_ids(&db, cid, &mut cur, 2).await?[0];
+                assert_eq!(pin, ids[1], "{kind:?} ({att}, {err})");
+                reset_all(pool, cid).await?;
+            }
+            if kind.paces_per_node() {
+                set_mark(pool, (cid, ids[1]), (att, Some(err))).await?;
+                set_reach(pool, nb, false).await?;
+                let mut cur = Some(ids[1]);
+                assert!(lease_items(&db, cid, LEASE, 3).await?.is_empty());
+                assert!(after_ids(&db, cid, &mut cur, 3).await?.is_empty());
+                set_mark(pool, (cid, ids[0]), (att, Some(err))).await?;
+                assert_eq!(lease_items(&db, cid, LEASE, 3).await?[0].subject_id, ids[0]);
+                reset_all(pool, cid).await?;
+                set_reach(pool, na, false).await?;
+                set_mark(pool, (cid, ids[0]), (att, Some(err))).await?;
+                assert!(lease_items(&db, cid, LEASE, 3).await?.is_empty());
+                set_reach(pool, na, true).await?;
+                set_reach(pool, nb, true).await?;
+                reset_all(pool, cid).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ring_cursor_selected_order_and_saturated_node_skip_across_kinds() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (pool, db) = (&test_db.pool, Db::from(test_db.pool.clone()));
+    let (na, nb, unreach) = (node(pool).await?, node(pool).await?, NodeId::new());
+    insert_ready_worker_node(pool, unreach).await?;
+    set_reach(pool, unreach, false).await?;
+
+    let tpl_cid = seed_cmp(pool, (1, 2, 4, 4), Tpl, Rolling).await?;
+    let mut t = vec![Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    t.sort_unstable();
+    insert_pending(&db, tpl_cid, SubjectKind::TemplateRelease, &t, 3).await?;
+    assert!(sel_ids(&db, tpl_cid, &[], 4).await?.is_empty());
+    let got_t = sel_ids(&db, tpl_cid, &[t[2], t[2], t[0], t[1]], 2).await?;
+    assert_eq!(got_t, [t[2], t[0]]);
+
+    let g_cid = create_campaign(&db, &new_campaign(3, Fr)).await?;
+    let g_sp = [unreach, unreach, unreach, na].map(|n| (n, 1, Stopped));
+    let g = sorted_sbx(pool, &g_sp).await?;
+    insert_pending(&db, g_cid, SubjectKind::Sandbox, &g, 3).await?;
+    let mut init_cur = None;
+    assert!(after_ids(&db, g_cid, &mut init_cur, 2).await?.is_empty() && init_cur == Some(g[1]));
+    assert_eq!(after_ids(&db, g_cid, &mut init_cur, 2).await?, [g[3]]);
+
+    let s_cid = seed_cmp(pool, (5, 6, 1, 2), Fr, Rolling).await?;
+    let s = sorted_sbx(pool, &[na, na, nb].map(|n| (n, 5, Stopped))).await?;
+    insert_pending(&db, s_cid, SubjectKind::Sandbox, &s, 4).await?;
+    let got_s = sel_ids(&db, s_cid, &[s[2], s[2], s[0], s[1]], 2).await?;
+    assert_eq!(got_s, [s[2], s[0]]);
+    reset_all(pool, s_cid).await?;
+    let mut ring = None;
+    let tick1 = after_ids(&db, s_cid, &mut ring, 3).await?;
+    assert_eq!((tick1, ring), (vec![s[0], s[2]], Some(s[0])));
+    reset_all(pool, s_cid).await?;
+    assert_eq!(after_ids(&db, s_cid, &mut ring, 3).await?, [s[1], s[2]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (pool, db) = (&test_db.pool, Db::from(test_db.pool.clone()));
+    let worker = node(pool).await?;
+    let (sh, ch, rh, sth) = (
+        format!("{TARGET_START_SETTLED_PREFIX}hold"),
+        format!("{TARGET_START_FAILED_CLEANUP_PREFIX}hold"),
+        format!("{TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX}hold"),
+        format!("{TARGET_STARTING_PREFIX}hold"),
+    );
+    let cases = [
+        (Fr, TARGET_START_SETTLED, Started, false, true),
+        (Fr, &*sh, Started, false, true),
+        (Fr, &*ch, Started, false, true),
+        (Fr, &*rh, Started, false, true),
+        (Fr, TARGET_STARTING, Failed, false, true),
+        (Fr, &*sth, Started, true, true),
+        (Fr, TARGET_STARTING, Starting, true, false),
+        (Fr, TARGET_STARTING, Started, false, false),
+        (Sbx, TARGET_START_SETTLED, Started, true, false),
+    ];
+    let snap = |v: &[LeasedItem]| (v.len(), v[0].subject_id, v[0].node_id);
+
+    for (idx, (kind, marker, lc, on_tgt, detached)) in cases.into_iter().enumerate() {
+        let off = u8::try_from(idx * 2 + 20).unwrap();
+        let cid = seed_cmp(pool, (off, off + 1, 1, 2), kind, Rolling).await?;
+        set_reach(pool, worker, true).await?;
+        let t_b = if on_tgt { off + 1 } else { off };
+        let pair = sorted_sbx(pool, &[(worker, t_b, lc), (worker, off, Started)]).await?;
+        let (t_sbx, p_sbx) = (pair[0], pair[1]);
+        insert_pending(&db, cid, SubjectKind::Sandbox, &[t_sbx, p_sbx], 4).await?;
+        set_mark(pool, (cid, t_sbx), (1, Some(marker))).await?;
+
+        set_reach(pool, worker, false).await?;
+        let off_n = lease_items(&db, cid, LEASE, 2).await?;
+        set_reach(pool, worker, true).await?;
+        let next = lease_items(&db, cid, LEASE, 2).await?;
+        if detached {
+            assert_eq!(snap(&off_n), (1, t_sbx, None));
+            assert_eq!(snap(&next), (1, p_sbx, Some(worker)));
+        } else {
+            assert!(off_n.is_empty(), "case {idx} ({marker}) must stay gated");
+            assert_eq!((next.len(), next[0].node_id), (1, Some(worker)));
+        }
+    }
+    Ok(())
+}

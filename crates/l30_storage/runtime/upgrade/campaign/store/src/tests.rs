@@ -19,6 +19,7 @@ use super::test_support::{CampaignSeed, insert_campaign, insert_campaign_with_ki
 use super::*;
 
 mod fences;
+mod canary_pins;
 mod kinds;
 mod memory_drops;
 mod operator;
