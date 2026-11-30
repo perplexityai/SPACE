@@ -136,34 +136,10 @@ pub(super) struct DrainRow {
 
 impl DrainRow {
     pub(super) fn evidence(&self) -> crate::proto::DrainPreviewRow {
-        use crate::proto::{DrainLocalCleanup as C, DrainLocalLifecycle as L, DrainPreviewRow};
-        let lifecycle = match self.lifecycle.lifecycle() {
-            SandboxState::Creating => L::Creating,
-            SandboxState::Created => L::Created,
-            SandboxState::Starting => L::Starting,
-            SandboxState::Started => L::Started,
-            SandboxState::Stopping => L::Stopping,
-            SandboxState::Stopped => L::Stopped,
-            SandboxState::Deleting => L::Deleting,
-            SandboxState::Pausing => L::Pausing,
-            SandboxState::Paused => L::Paused,
-            SandboxState::Resuming => L::Resuming,
-            SandboxState::Checkpointing => L::Checkpointing,
-            SandboxState::Suspending => L::Suspending,
-            SandboxState::Suspended => L::Suspended,
-            SandboxState::Restoring => L::Restoring,
-            SandboxState::Quarantined => L::Quarantined,
-            SandboxState::Failed => L::Failed,
-        };
-        let cleanup = match self.lifecycle.cleanup() {
-            None => C::None,
-            Some(CleanupState::Required) => C::Required,
-            Some(CleanupState::Failed) => C::Failed,
-        };
-        DrainPreviewRow {
+        crate::proto::DrainPreviewRow {
             sandbox_id: self.sandbox_id.clone(),
-            lifecycle: lifecycle as i32,
-            cleanup: cleanup as i32,
+            lifecycle: crate::proto::SandboxLifecycleState::from(self.lifecycle.lifecycle()) as i32,
+            cleanup: crate::service::grpc_state_snapshot::cleanup_owner(self.lifecycle) as i32,
             pool_member: self.pool_member,
         }
     }

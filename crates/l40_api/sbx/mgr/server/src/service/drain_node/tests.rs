@@ -4593,30 +4593,32 @@ fn full_preview_request() -> Request<PreviewDrainNodeRequest> {
 
 #[test]
 fn preview_types_preserve_lifecycle_cleanup_and_planner_reasons() {
-    use crate::proto::{DrainLocalCleanup as C, DrainLocalLifecycle as L, DrainPendingReason as R};
+    use crate::proto::{
+        DrainPendingReason as R, SandboxCleanupState as C, SandboxLifecycleState as L,
+    };
     let cases = [
         (
             SandboxStatus::Unowned(SandboxState::Started),
             L::Started,
-            C::None,
+            C::Unspecified,
             R::DrainWork,
         ),
         (
             SandboxStatus::Unowned(SandboxState::Paused),
             L::Paused,
-            C::None,
+            C::Unspecified,
             R::DrainWork,
         ),
         (
             SandboxStatus::Unowned(SandboxState::Stopped),
             L::Stopped,
-            C::None,
+            C::Unspecified,
             R::Stopped,
         ),
         (
             SandboxStatus::Unowned(SandboxState::Quarantined),
             L::Quarantined,
-            C::None,
+            C::Unspecified,
             R::Quarantined,
         ),
         (

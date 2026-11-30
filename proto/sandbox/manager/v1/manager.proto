@@ -2411,40 +2411,17 @@ enum DrainOrphanResourceState {
 }
 message DrainPreviewRow {
   string sandbox_id = 1;
-  DrainLocalLifecycle lifecycle = 2;
+  SandboxLifecycleState lifecycle = 2;
   // Node-local pool_template presence only; no control-plane membership inference.
   bool pool_member = 3;
-  DrainLocalCleanup cleanup = 4;
+  // The cleanup that owns the row, as in `SandboxCleanup.state`:
+  // SANDBOX_CLEANUP_STATE_UNSPECIFIED means no cleanup owns it.
+  SandboxCleanupState cleanup = 4;
 }
 message DrainFinding {
   DrainFindingCode code = 1;
   optional string sandbox_id = 2;
   string detail = 3;
-}
-enum DrainLocalLifecycle {
-  DRAIN_LOCAL_LIFECYCLE_UNSPECIFIED = 0;
-  DRAIN_LOCAL_LIFECYCLE_CREATING = 1;
-  DRAIN_LOCAL_LIFECYCLE_CREATED = 2;
-  DRAIN_LOCAL_LIFECYCLE_STARTING = 3;
-  DRAIN_LOCAL_LIFECYCLE_STARTED = 4;
-  DRAIN_LOCAL_LIFECYCLE_STOPPING = 5;
-  DRAIN_LOCAL_LIFECYCLE_STOPPED = 6;
-  DRAIN_LOCAL_LIFECYCLE_DELETING = 7;
-  DRAIN_LOCAL_LIFECYCLE_PAUSING = 8;
-  DRAIN_LOCAL_LIFECYCLE_PAUSED = 9;
-  DRAIN_LOCAL_LIFECYCLE_RESUMING = 10;
-  DRAIN_LOCAL_LIFECYCLE_CHECKPOINTING = 11;
-  DRAIN_LOCAL_LIFECYCLE_SUSPENDING = 12;
-  DRAIN_LOCAL_LIFECYCLE_SUSPENDED = 13;
-  DRAIN_LOCAL_LIFECYCLE_RESTORING = 14;
-  DRAIN_LOCAL_LIFECYCLE_QUARANTINED = 15;
-  DRAIN_LOCAL_LIFECYCLE_FAILED = 16;
-}
-enum DrainLocalCleanup {
-  DRAIN_LOCAL_CLEANUP_UNSPECIFIED = 0;
-  DRAIN_LOCAL_CLEANUP_NONE = 1;
-  DRAIN_LOCAL_CLEANUP_REQUIRED = 2;
-  DRAIN_LOCAL_CLEANUP_FAILED = 3;
 }
 enum DrainFindingCode {
   DRAIN_FINDING_CODE_UNSPECIFIED = 0;
