@@ -23,6 +23,7 @@ enum PodEventWake {
     Closed,
 }
 
+#[derive(Debug)]
 pub(in crate::controllers::substrate::kubernetes) enum PodGet<T = std::sync::Arc<SandboxPodView>> {
     Observed(Option<T>),
     TimedOut,
@@ -76,6 +77,7 @@ impl KubernetesSubstrate {
             generation,
             ..
         } = *target;
+        let mut channel_closed = self.pod_events.is_closed();
         let mut rx = self.pod_events.subscribe();
         let started_at = Instant::now();
         let unseen_fallback_at = started_at + UNSEEN_POD_FALLBACK_DELAY;
@@ -86,14 +88,13 @@ impl KubernetesSubstrate {
         let mut fallback_polled = false;
         let mut next_fallback_at: Option<Instant> = None;
         let mut placed_node: Option<String> = None;
-        let mut channel_closed = false;
 
         while Instant::now() < deadline {
             let mut unverified_terminal_or_absent = false;
             match self.lookup_sandbox_pod(pod_name) {
                 Some(pod) if target.names(&pod) => {
                     seen_in_store = true;
-                    if let Some(message) = pod.unschedulable_message() {
+                    if let Some(message) = unbound_unschedulable_message(&pod) {
                         return Err(SubstrateError::Unschedulable {
                             message: format!("sandbox pod is unschedulable: {message}"),
                         });
@@ -190,7 +191,7 @@ impl KubernetesSubstrate {
             if now >= deadline {
                 break;
             }
-            let healthy = !channel_closed && self.pod_events.is_watch_healthy();
+            let healthy = !channel_closed && self.pod_reflector_watch_healthy();
             if !healthy {
                 if !in_degraded_mode {
                     in_degraded_mode = true;
@@ -253,7 +254,7 @@ impl KubernetesSubstrate {
                 .filter(|pod| target.names(pod));
             if cached.as_deref().is_some_and(|pod| {
                 assigned_pod_ip(pod).ok().flatten().is_some()
-                    || pod.unschedulable_message().is_some()
+                    || unbound_unschedulable_message(pod).is_some()
                     || (terminal_pod_phase(pod).is_some() && verified_terminal_or_absent)
             }) {
                 next_fallback_at = None;
@@ -263,7 +264,7 @@ impl KubernetesSubstrate {
                 .as_deref()
                 .is_some_and(|pod| terminal_pod_phase(pod).is_none())
                 && !channel_closed
-                && self.pod_events.is_watch_healthy()
+                && self.pod_reflector_watch_healthy()
             {
                 next_fallback_at = None;
                 continue;

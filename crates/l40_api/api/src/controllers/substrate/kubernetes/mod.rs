@@ -920,6 +920,10 @@ pub struct KubernetesSubstrate {
     /// expand every replica's pool to its cap. Cross-pod arbitration stays
     /// with the DB lease; this only bounds contenders to one per pod.
     wake_coalescer: WakeCoalescer,
+    /// Per-process coalescer for bounded fallback single-pod `GET /pods/{name}`
+    /// reads so concurrent callers missing the reflector cache share one
+    /// apiserver request under their own deadlines.
+    pod_get_coalescer: PodGetCoalescer,
     /// Node-api channels kept per sandbox pod instance for runtime RPCs.
     pod_worker_channels: Arc<pod_worker_channels::PodWorkerChannels>,
     /// Resolves each pod build's node-group candidate set. Gated by
@@ -945,6 +949,14 @@ pub struct KubernetesSubstrate {
 /// Shared across substrate clones so every request on a pod sees one gate.
 type WakeCoalescer = Arc<
     pplx_space_work_coalescer::WorkCoalescer<SandboxId, super::ExecutionActivation, SubstrateError>,
+>;
+
+type PodGetCoalescer = Arc<
+    pplx_space_work_coalescer::WorkCoalescer<
+        String,
+        Option<Arc<SandboxPodView>>,
+        pod_ops::PodGetFailure,
+    >,
 >;
 
 impl KubernetesSubstrate {
@@ -988,6 +1000,11 @@ impl KubernetesSubstrate {
                     ),
                     pod_worker_channels: Arc::default(),
                     wake_coalescer: Arc::new(
+                        pplx_space_work_coalescer::WorkCoalescer::with_tracker(
+                            task_tracker.clone(),
+                        ),
+                    ),
+                    pod_get_coalescer: Arc::new(
                         pplx_space_work_coalescer::WorkCoalescer::with_tracker(
                             task_tracker.clone(),
                         ),

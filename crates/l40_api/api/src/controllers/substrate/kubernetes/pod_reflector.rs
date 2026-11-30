@@ -109,50 +109,49 @@ impl ReflectorReady {
 }
 
 /// Per-pod-name event signaller backed by a `broadcast` channel populated by
-/// the sandbox-pod reflector watch loop, paired with live watch-health state.
-/// Allows `read_sandbox_pod` and pre-IP create readiness to wait on the shared
-/// reflector stream instead of opening per-pod watches or polling `GET /pods`
-/// while a sandbox pod is scheduling and acquiring its IP.
+/// the sandbox-pod reflector watch loop. Watch health lives on
+/// [`super::client_live_pods::ClientLivePods`]; this channel lets
+/// `read_sandbox_pod` and pre-IP create readiness wait on the shared reflector
+/// stream instead of opening per-pod watches or polling `GET /pods` while a
+/// sandbox pod is scheduling and acquiring its IP.
 #[derive(Clone)]
 pub struct PodEvents {
-    tx: broadcast::Sender<String>,
-    watch_healthy: watch::Receiver<bool>,
+    tx: broadcast::WeakSender<String>,
+    #[cfg(test)]
+    subscribed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl PodEvents {
-    fn new_with_health() -> (Self, broadcast::Sender<String>, watch::Sender<bool>) {
+    fn new() -> (Self, broadcast::Sender<String>) {
         let (tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        let (health_tx, watch_healthy) = watch::channel(false);
         (
             Self {
-                tx: tx.clone(),
-                watch_healthy,
+                tx: tx.downgrade(),
+                #[cfg(test)]
+                subscribed: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             tx,
-            health_tx,
         )
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.tx.upgrade().is_none()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn for_test() -> Self {
-        Self::new_with_health().0
+        Self::new().0
     }
 
     #[cfg(test)]
-    fn new() -> (Self, broadcast::Sender<String>) {
-        let (events, tx, _health_tx) = Self::new_with_health();
-        (events, tx)
-    }
-
-    #[cfg(test)]
-    pub(super) fn for_test_with_sender() -> (Self, broadcast::Sender<String>, watch::Sender<bool>) {
-        Self::new_with_health()
-    }
-
-    /// Whether the reflector has completed its current `LIST` (`InitDone`) and
-    /// has not hit an unrecovered watch error or stream termination.
-    pub(super) fn is_watch_healthy(&self) -> bool {
-        *self.watch_healthy.borrow()
+    pub(super) fn for_test_with_sender() -> (
+        Self,
+        broadcast::Sender<String>,
+        std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        let (events, tx) = Self::new();
+        let subscribed = std::sync::Arc::clone(&events.subscribed);
+        (events, tx, subscribed)
     }
 
     /// Subscribe to the raw event stream. Touch events carry the pod's name;
@@ -163,7 +162,13 @@ impl PodEvents {
     /// rather than calling [`PodEvents::wait_for`], which swallows `Lagged` and
     /// ignores empty control wakeups.
     pub(super) fn subscribe(&self) -> broadcast::Receiver<String> {
-        self.tx.subscribe()
+        let rx = self
+            .tx
+            .upgrade()
+            .map_or_else(|| broadcast::channel(1).1, |tx| tx.subscribe());
+        #[cfg(test)]
+        self.subscribed.notify_waiters();
+        rx
     }
 
     /// Wait up to `budget` for a reflector event referencing `pod_name`.
@@ -183,7 +188,11 @@ impl PodEvents {
     /// of the boolean result, in case the store caught up while the broadcast
     /// receiver was lagging.
     pub async fn wait_for(&self, pod_name: &str, budget: Duration) -> bool {
-        let mut rx = self.tx.subscribe();
+        let Some(tx) = self.tx.upgrade() else {
+            return false;
+        };
+        let mut rx = tx.subscribe();
+        drop(tx);
         let deadline = Instant::now() + budget;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -352,83 +361,94 @@ pub fn start(
     let stream = watcher::watcher(pods, cfg)
         .map_ok(sandbox_pod_view::sandbox_pod_view_event)
         .default_backoff();
-    let (events, events_tx, health_tx) = PodEvents::new_with_health();
+    let (events, events_tx) = PodEvents::new();
     let ready = ReflectorReady::new();
 
     let log_namespace = namespace.clone();
-    tokio::spawn(async move {
-        reflect_sandbox_pods(stream.boxed(), writer, events_tx, health_tx, &log_namespace).await;
-    });
-
+    let store_for_task = store.clone();
     let ready_for_task = ready.clone();
-    let store_for_ready = store.clone();
-    let ready_namespace = namespace.clone();
     tokio::spawn(async move {
-        match store_for_ready.wait_until_ready().await {
-            Ok(()) => {
-                ready_for_task.mark_ready();
-                tracing::info!(
-                    namespace = %ready_namespace,
-                    pod_count = store_for_ready.len(),
-                    "sandbox pod reflector initial sync complete; marked ready"
-                );
-            }
-            Err(err) => {
-                ready_for_task.mark_writer_dropped();
-                tracing::warn!(
-                    namespace = %ready_namespace,
-                    error = %err,
-                    "sandbox pod reflector writer dropped before initial sync; readiness will stay false until the pod is restarted"
-                );
-            }
-        }
+        reflect_sandbox_pods(
+            stream.boxed(),
+            writer,
+            store_for_task,
+            ready_for_task,
+            events_tx,
+            &log_namespace,
+        )
+        .await;
     });
 
     (store, indexes, events, ready)
 }
 
-/// Drains the sandbox-pod watcher stream: applies each event to the slot index
-/// and store, updates `health_tx`, and broadcasts on `events_tx`. Applied
+struct ReadinessDropGuard<'a> {
+    ready: &'a ReflectorReady,
+    namespace: &'a str,
+}
+
+impl Drop for ReadinessDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.ready.is_ready() {
+            self.ready.mark_writer_dropped();
+            tracing::warn!(
+                namespace = %self.namespace,
+                "sandbox pod reflector writer dropped before initial sync; readiness will stay false until the pod is restarted"
+            );
+        }
+    }
+}
+
+/// Drains the sandbox-pod watcher stream: applies each event to the store and
+/// indexes (including `ClientLivePods` watch health and generation), flips
+/// `ready` at the first `InitDone`, and broadcasts on `events_tx`. Applied
 /// (add/modify, including re-list `InitApply`) and deleted pods broadcast their
-/// pod name. `Init`, `InitDone`, watch errors, and stream end broadcast an
-/// empty string after updating the store and `health_tx`, so `subscribe()`
-/// consumers wake as soon as a re-list starts or swaps into the readable store
-/// or a watch degrades, without matching non-empty pod names in
-/// `PodEvents::wait_for`.
+/// pod name; `Init`, `InitDone`, watch errors, and stream end broadcast an
+/// empty string so `subscribe()` consumers wake as soon as a re-list starts or
+/// swaps into the readable store or a watch degrades, without matching
+/// non-empty pod names in `PodEvents::wait_for`.
 async fn reflect_sandbox_pods<S>(
     mut stream: S,
     mut writer: SandboxPodWriter,
+    store: Store<SandboxPodView>,
+    ready: ReflectorReady,
     events_tx: broadcast::Sender<String>,
-    health_tx: watch::Sender<bool>,
     namespace: &str,
 ) where
     S: Stream<Item = Result<watcher::Event<SandboxPodView>, watcher::Error>> + Unpin,
 {
+    let _readiness_guard = ReadinessDropGuard {
+        ready: &ready,
+        namespace,
+    };
     while let Some(event) = stream.next().await {
         match event {
             Ok(event) => {
                 writer.apply_watcher_event(&event);
                 match &event {
-                    watcher::Event::Init => {
-                        let _ = health_tx.send(false);
-                        let _ = events_tx.send(String::new());
-                    }
-                    watcher::Event::InitApply(pod) => {
+                    watcher::Event::Apply(pod)
+                    | watcher::Event::InitApply(pod)
+                    | watcher::Event::Delete(pod) => {
                         let _ = events_tx.send(pod.name().to_string());
+                    }
+                    watcher::Event::Init => {
+                        let _ = events_tx.send(String::new());
                     }
                     watcher::Event::InitDone => {
-                        let _ = health_tx.send(true);
+                        if !ready.is_ready() {
+                            ready.mark_ready();
+                            tracing::info!(
+                                namespace = %namespace,
+                                pod_count = store.len(),
+                                "sandbox pod reflector initial sync complete; marked ready"
+                            );
+                        }
                         let _ = events_tx.send(String::new());
-                    }
-                    watcher::Event::Apply(pod) | watcher::Event::Delete(pod) => {
-                        let _ = health_tx.send(true);
-                        let _ = events_tx.send(pod.name().to_string());
                     }
                 }
             }
             Err(err) => {
                 writer.mark_watch_error();
-                let _ = health_tx.send(false);
                 let _ = events_tx.send(String::new());
                 tracing::warn!(
                     namespace = %namespace,
@@ -439,7 +459,6 @@ async fn reflect_sandbox_pods<S>(
         }
     }
     writer.mark_watch_error();
-    let _ = health_tx.send(false);
     let _ = events_tx.send(String::new());
     tracing::warn!(
         namespace = %namespace,

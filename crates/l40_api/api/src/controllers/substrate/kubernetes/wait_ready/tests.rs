@@ -50,7 +50,6 @@ fn build_reflector_substrate(
     KubernetesSubstrate,
     Arc<Mutex<SandboxPodWriter>>,
     tokio::sync::broadcast::Sender<String>,
-    tokio::sync::watch::Sender<bool>,
 ) {
     let node_api_pods = if worker.is_some() {
         let mut pod = node_api_pod_on_node("node-api-a", WORKER_NODE);
@@ -64,8 +63,7 @@ fn build_reflector_substrate(
     let (pod_store, pod_indexes, mut writer) = sandbox_pod_cache();
     writer.apply_watcher_event(&Event::Init);
     writer.apply_watcher_event(&Event::InitDone);
-    let (pod_events, events_tx, health_tx) = PodEvents::for_test_with_sender();
-    let _ = health_tx.send(true);
+    let (pod_events, events_tx, _subscribed) = PodEvents::for_test_with_sender();
     substrate.k8s.client = client;
     if let Some(w) = worker {
         substrate.k8s.sandbox_proxy_port = w.port;
@@ -75,12 +73,7 @@ fn build_reflector_substrate(
     substrate.pod_network_slots = pod_indexes.network_slots;
     substrate.pod_client_index = pod_indexes.client_pods;
     substrate.pod_events = pod_events;
-    (
-        substrate,
-        Arc::new(Mutex::new(writer)),
-        events_tx,
-        health_tx,
-    )
+    (substrate, Arc::new(Mutex::new(writer)), events_tx)
 }
 
 fn apply_pod(
@@ -181,7 +174,7 @@ async fn reflector_resolves_pod_ip_without_kube_gets_or_watches(
 
     let (client, log) =
         scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
-    let (substrate, writer, events_tx, _health_tx) =
+    let (substrate, writer, events_tx) =
         build_reflector_substrate(db.pool.clone(), client, Some(&worker));
 
     let driver = tokio::spawn({
@@ -267,7 +260,7 @@ async fn reflector_recovers_relist_and_lag_without_kube_gets(
 
     let (client, log) =
         scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
-    let (mut substrate, writer, events_tx, health_tx) =
+    let (mut substrate, writer, events_tx) =
         build_reflector_substrate(db.pool.clone(), client, None);
     substrate.budgets.reflector_wait = Duration::from_millis(200);
 
@@ -285,16 +278,14 @@ async fn reflector_recovers_relist_and_lag_without_kube_gets(
             );
             match edge {
                 ReflectorWakeEdge::InitDoneRelist => {
-                    let _ = health_tx.send(false);
+                    writer.lock().unwrap().apply_watcher_event(&Event::Init);
                     let _ = events_tx.send(String::new());
                     tokio::task::yield_now().await;
                     {
                         let mut guard = writer.lock().unwrap();
-                        guard.apply_watcher_event(&Event::Init);
                         guard.apply_watcher_event(&Event::InitApply(SandboxPodView::from(ready)));
                         guard.apply_watcher_event(&Event::InitDone);
                     }
-                    let _ = health_tx.send(true);
                     let _ = events_tx.send(String::new());
                 }
                 ReflectorWakeEdge::BroadcastLag => {
@@ -389,8 +380,7 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
             kube_status(StatusCode::BAD_REQUEST, "BadRequest")
         }
     });
-    let (substrate, writer, events_tx, health_tx) =
-        build_reflector_substrate(db.pool.clone(), client, None);
+    let (substrate, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
     let initial_cached = match case {
         DegradedWatchCase::StaleReplacedUidSettled => Some(sandbox_pod(
             pod_name,
@@ -417,7 +407,7 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
         async move {
             tokio::task::yield_now().await;
             assert_eq!(get_count.load(Ordering::SeqCst), 0);
-            let _ = health_tx.send(false);
+            writer.lock().unwrap().mark_watch_error();
             let _ = events_tx.send(String::new());
             if case == DegradedWatchCase::SignalStormDuringRelist {
                 let (storm_tx, storm_gets) = (events_tx.clone(), Arc::clone(&get_count));
@@ -433,7 +423,16 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
             if get_returns_ready {
                 return;
             }
-            let _ = health_tx.send(true);
+            {
+                let mut guard = writer.lock().unwrap();
+                guard.apply_watcher_event(&Event::Init);
+                if case == DegradedWatchCase::SamePodPending {
+                    guard.apply_watcher_event(&Event::InitApply(SandboxPodView::from(
+                        sandbox_pod(pod_name, pod_uid, sandbox_id, 1, "Pending", None),
+                    )));
+                }
+                guard.apply_watcher_event(&Event::InitDone);
+            }
             let _ = events_tx.send(String::new());
             tokio::task::yield_now().await;
             apply_pod(
@@ -534,8 +533,7 @@ async fn stale_waiter_fallback_preserves_replacement_execution(
             kube_status(StatusCode::BAD_REQUEST, "BadRequest")
         }
     });
-    let (substrate, writer, events_tx, health_tx) =
-        build_reflector_substrate(db.pool.clone(), client, None);
+    let (substrate, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
     if case == StaleWaiterGuardCase::SameGenerationCreatingReplacement404 {
         let old_pod = sandbox_pod(pod_name, "gen1-uid", sandbox_id, 1, "Pending", None);
         apply_pod(&writer, &events_tx, pod_name, old_pod.clone());
@@ -548,7 +546,7 @@ async fn stale_waiter_fallback_preserves_replacement_execution(
             let _ = events_tx.send(pod_name.to_string());
         });
     } else {
-        let _ = health_tx.send(false);
+        writer.lock().unwrap().mark_watch_error();
     }
 
     let target = PodProxyWaitTarget {
@@ -609,7 +607,7 @@ async fn terminal_verification_retries_after_bounded_get_timeout() -> Result<(),
             kube_status(StatusCode::BAD_REQUEST, "BadRequest")
         }
     });
-    let (mut substrate, writer, events_tx, _) =
+    let (mut substrate, writer, events_tx) =
         build_reflector_substrate(db.pool.clone(), client, None);
     substrate.budgets.readiness_pod_get = Duration::from_millis(20);
     tokio::spawn(async move {
@@ -642,8 +640,7 @@ async fn reflector_fails_fast_when_cached_pod_turns_unschedulable() -> Result<()
 
     let (client, log) =
         scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
-    let (substrate, writer, events_tx, _) =
-        build_reflector_substrate(db.pool.clone(), client, None);
+    let (substrate, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
     let driver = tokio::spawn(async move {
         tokio::task::yield_now().await;
         let mut pod = sandbox_pod(pod_name, pod_uid, sandbox_id, 1, "Pending", None);

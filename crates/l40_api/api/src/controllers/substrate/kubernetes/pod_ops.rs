@@ -47,6 +47,7 @@ pub(super) use delete::retry_kube_throttling;
 use delete::{K8S_THROTTLE_RETRY_ATTEMPTS, lingering_sandbox_pod_names};
 #[cfg(test)]
 use ensure_pod::restore_placement_sample;
+pub(super) use read::PodGetFailure;
 #[cfg(test)]
 use read::{
     succeeded_pod_publication_grace_remaining, terminal_cleanup_phase_after_uncached_check,

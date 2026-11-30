@@ -653,16 +653,26 @@ pub(super) fn terminal_pod_phase(pod: &SandboxPodView) -> Option<TerminalPodPhas
     }
 }
 
-/// True if the pod is in a status that callers of `read_sandbox_pod` branch
-/// on: it has been assigned an IP, or it has reached a terminal phase, or
-/// the scheduler has flagged it unschedulable. Anything else (notably
-/// pre-binding `Pending` with no IP) is treated as cache-stale so the
-/// reflector watch lag cannot stall callers that are already past the
-/// per-pod watch.
+/// `PodScheduled=False/Unschedulable` condition message only when the pod is
+/// still unbound (`spec.nodeName` unset). Once `spec.nodeName` is populated,
+/// binding is immutable even if kube-scheduler's stale `Unschedulable`
+/// condition has not been cleared yet.
+pub(super) fn unbound_unschedulable_message(pod: &SandboxPodView) -> Option<&str> {
+    assigned_pod_node_name(pod)
+        .is_none()
+        .then(|| pod.unschedulable_message())
+        .flatten()
+}
+
+/// True if the pod is in a settled status for `SettledOnly` cache reads on a
+/// healthy watch: assigned IP, terminal phase, or unbound `Unschedulable`.
+/// Pre-binding `Pending` with no IP stays unsettled under `SettledOnly` so
+/// callers polling for an IP wait on `pod_events` before falling back to a
+/// bounded apiserver `GET`.
 pub(super) fn pod_status_is_settled(pod: &SandboxPodView) -> bool {
     assigned_pod_ip(pod).ok().flatten().is_some()
         || terminal_pod_phase(pod).is_some()
-        || pod.unschedulable_message().is_some()
+        || unbound_unschedulable_message(pod).is_some()
 }
 
 pub(super) fn execution_pod_create_in_flight(state: ActiveExecutionState) -> bool {
@@ -992,7 +1002,7 @@ pub(super) fn scheduling_outcome_of(pod: &SandboxPodView) -> Option<SchedulingOu
             node_name: node_name.to_string(),
         });
     }
-    if pod.unschedulable_message().is_some() {
+    if unbound_unschedulable_message(pod).is_some() {
         return Some(SchedulingOutcome::Unschedulable);
     }
     None

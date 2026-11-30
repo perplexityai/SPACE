@@ -154,6 +154,9 @@ pub(super) fn assemble_substrate(
         wake_coalescer: Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
             task_tracker.clone(),
         )),
+        pod_get_coalescer: Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
+            task_tracker.clone(),
+        )),
         store: K8sStore::new(
             pool.clone(),
             TEST_SANDBOX_NAMESPACE.to_string(),
@@ -180,6 +183,103 @@ pub(super) fn assemble_substrate(
         shutdown_token,
         task_tracker,
     }
+}
+
+#[cfg(test)]
+pub(super) struct PodCacheFeed {
+    writer: sandbox_pod_view::SandboxPodWriter,
+    events_tx: tokio::sync::broadcast::Sender<String>,
+    subscribed: Arc<tokio::sync::Notify>,
+    ready: pod_reflector::ReflectorReady,
+}
+
+#[cfg(test)]
+impl PodCacheFeed {
+    pub(super) fn subscribed(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.subscribed)
+    }
+
+    pub(super) fn apply(&mut self, pod: Pod) {
+        let view = SandboxPodView::from(pod);
+        let name = view.name().to_string();
+        self.writer.apply_watcher_event(&Event::Apply(view));
+        let _ = self.events_tx.send(name);
+    }
+
+    pub(super) fn mark_watch_error(&self) {
+        self.writer.mark_watch_error();
+        let _ = self.events_tx.send(String::new());
+    }
+
+    pub(super) fn start_relist(&mut self) {
+        self.writer.apply_watcher_event(&Event::Init);
+        let _ = self.events_tx.send(String::new());
+    }
+
+    pub(super) fn relist_apply(&mut self, pod: Pod) {
+        let view = SandboxPodView::from(pod);
+        let name = view.name().to_string();
+        self.writer.apply_watcher_event(&Event::InitApply(view));
+        let _ = self.events_tx.send(name);
+    }
+
+    pub(super) fn finish_relist(&mut self) {
+        self.writer.apply_watcher_event(&Event::InitDone);
+        if !self.ready.is_ready() {
+            self.ready.mark_ready();
+        }
+        let _ = self.events_tx.send(String::new());
+    }
+}
+
+#[cfg(test)]
+pub(super) fn substrate_with_pod_cache_feed(
+    pool: PgPool,
+    client: Client,
+    sandbox_proxy_port: u16,
+    initial_pods: Vec<Pod>,
+    initial_ready: bool,
+) -> (KubernetesSubstrate, PodCacheFeed) {
+    let (node_api_pod_store, mut node_api_pod_writer) = reflector::store::<Pod>();
+    node_api_pod_writer.apply_watcher_event(&Event::Init);
+    node_api_pod_writer.apply_watcher_event(&Event::InitDone);
+
+    let (node_store, mut node_writer) = reflector::store::<Node>();
+    node_writer.apply_watcher_event(&Event::Init);
+    node_writer.apply_watcher_event(&Event::InitDone);
+
+    let (pod_store, pod_indexes, mut writer) = sandbox_pod_view::sandbox_pod_cache();
+    let ready = pod_reflector::ReflectorReady::new();
+    if initial_ready {
+        writer.apply_watcher_event(&Event::Init);
+        for pod in initial_pods {
+            writer.apply_watcher_event(&Event::InitApply(SandboxPodView::from(pod)));
+        }
+        writer.apply_watcher_event(&Event::InitDone);
+        ready.mark_ready();
+    }
+
+    let (pod_events, events_tx, subscribed) = pod_reflector::PodEvents::for_test_with_sender();
+    let caches = Arc::new(K8sCaches::for_test(node_api_pod_store, node_store, true));
+    let mut substrate = assemble_substrate(
+        pool,
+        client,
+        sandbox_proxy_port,
+        SandboxPodConfigValues::default(),
+        caches,
+        (pod_store, pod_indexes),
+    );
+    substrate.pod_events = pod_events;
+    substrate.pod_reflector_ready = ready.clone();
+    (
+        substrate,
+        PodCacheFeed {
+            writer,
+            events_tx,
+            subscribed,
+            ready,
+        },
+    )
 }
 
 #[cfg(test)]

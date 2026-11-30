@@ -269,11 +269,12 @@ impl KubernetesSubstrate {
 
         let pod_ip = match execution.pod_ip.as_deref() {
             Some(pod_ip) => PodIp::parse(pod_ip)?,
-            None => self.resolve_pod_ip(sandbox_id).await?.ok_or_else(|| {
-                SubstrateError::Unavailable {
+            None => self
+                .resolve_pod_ip_settled(sandbox_id)
+                .await?
+                .ok_or_else(|| SubstrateError::Unavailable {
                     message: "completed legacy execution has no pod IP".to_string(),
-                }
-            })?,
+                })?,
         };
         Ok(ExecutionBinding {
             execution_object_id: execution.pod_name.clone(),
