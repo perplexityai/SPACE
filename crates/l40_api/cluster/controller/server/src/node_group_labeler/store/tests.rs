@@ -1,8 +1,11 @@
 use pplx_space_accounts::OrgId;
 use std::time::Duration;
 
+use pplx_space_accounts_store::organizations::{NewOrganization, create_organization};
 use pplx_space_db_test_fixtures::{TestDb, try_pg_test_db, try_pg_test_db_with_max_connections};
-use pplx_space_node_model::NodeGroupName;
+use pplx_space_node_group_store::groups::{node_group, node_groups};
+use pplx_space_node_group_store::{NewNodeGroup, insert_node_group};
+use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeGroupTemplatePolicy};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
@@ -13,6 +16,32 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn name(value: &str) -> NodeGroupName {
     NodeGroupName::parse(value).expect("test fixture name is a valid node-group name")
+}
+
+/// Insert a non-default group named `group_name`, owned by `org_id`.
+async fn insert_group(
+    db: &TestDb,
+    group_name: &str,
+    org_id: Option<OrgId>,
+    template_policy: NodeGroupTemplatePolicy,
+) -> TestResult {
+    insert_node_group(
+        &db.pool,
+        NewNodeGroup {
+            id: NodeGroupId::new(),
+            name: &name(group_name),
+            org_id,
+            template_policy,
+            is_default: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// How many `node_groups` rows exist.
+async fn group_count(db: &TestDb) -> TestResult<usize> {
+    Ok(node_groups(&db.pool).await?.len())
 }
 
 /// Unwrap an [`EnsuredDefaultGroup`] that must be the INSERT. The variant is
@@ -78,15 +107,12 @@ async fn ensure_seeds_default_group_once() -> TestResult {
         "the seeded group id must be a UUIDv7"
     );
 
-    let (org_id, template_policy, is_default): (Option<OrgId>, String, bool) = sqlx::query_as(
-        sql!("SELECT org_id, template_policy, is_default FROM node_groups WHERE id = $1"),
-    )
-    .bind(first.id)
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(org_id, None);
-    assert_eq!(template_policy, "default");
-    assert!(is_default);
+    let row = node_group(&db.pool, first.id)
+        .await?
+        .ok_or("the seeded group is readable")?;
+    assert_eq!(row.org_id, None);
+    assert_eq!(row.template_policy.as_str(), "default");
+    assert!(row.is_default);
 
     // Second call reads the row it just wrote: `Existing`, not `Seeded`. This
     // is the steady-state tick, and reporting `Seeded` here would audit the
@@ -94,10 +120,7 @@ async fn ensure_seeds_default_group_once() -> TestResult {
     let second = existing(store.ensure_default_group(&name("workers")).await?);
     assert_eq!(second, first);
 
-    let count: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM node_groups"))
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(count, 1);
+    assert_eq!(group_count(&db).await?, 1);
     Ok(())
 }
 
@@ -132,13 +155,7 @@ async fn ensure_refuses_to_seed_when_other_groups_exist() -> TestResult {
     let Some(db) = node_group_test_db().await? else {
         return Ok(());
     };
-    sqlx::query(sql!(
-        "INSERT INTO node_groups (id, name, org_id, template_policy, is_default)
-         VALUES ($1, 'workers', NULL, 'default', FALSE)"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    insert_group(&db, "workers", None, NodeGroupTemplatePolicy::Default).await?;
 
     let store = NodeGroupDbStore::new(db.pool.clone());
     let err = store
@@ -151,13 +168,9 @@ async fn ensure_refuses_to_seed_when_other_groups_exist() -> TestResult {
     ));
     // Nothing was inserted: the pre-existing non-default row is still the
     // only one, and no default was created.
-    let (total, defaults): (i64, i64) = sqlx::query_as(sql!(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE is_default) FROM node_groups"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(total, 1);
-    assert_eq!(defaults, 0);
+    let groups = node_groups(&db.pool).await?;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups.iter().filter(|group| group.is_default).count(), 0);
     Ok(())
 }
 
@@ -252,31 +265,31 @@ async fn non_default_group_count_excludes_the_default() -> TestResult {
     assert_eq!(store.non_default_group_count().await?, 0);
 
     // A generic (org-less) non-default group counts.
-    sqlx::query(sql!(
-        "INSERT INTO node_groups (id, name, org_id, template_policy, is_default)
-         VALUES ($1, 'gpu-pool', NULL, 'default', FALSE)"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    insert_group(&db, "gpu-pool", None, NodeGroupTemplatePolicy::Default).await?;
     assert_eq!(store.non_default_group_count().await?, 1);
 
     // So does an org-owned dedicated group. `node_groups.org_id` carries a
     // real FK to `organizations`, so the org has to exist first.
     let org_id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, 'acme', 'acme')"
-    ))
-    .bind(org_id)
-    .execute(&db.pool)
+    create_organization(
+        &db.pool,
+        NewOrganization {
+            id: org_id,
+            name: "acme".to_owned(),
+            slug: "acme".to_owned(),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_groups (id, name, org_id, template_policy, is_default)
-         VALUES ($1, 'acme-dedicated', $2, 'restricted', FALSE)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(org_id)
-    .execute(&db.pool)
+    insert_group(
+        &db,
+        "acme-dedicated",
+        Some(org_id),
+        NodeGroupTemplatePolicy::Restricted,
+    )
     .await?;
     assert_eq!(store.non_default_group_count().await?, 2);
     Ok(())
@@ -319,10 +332,11 @@ async fn concurrent_seeds_converge_on_one_group() -> TestResult {
         "both callers must resolve the same default group"
     );
 
-    let count: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM node_groups"))
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(count, 1, "exactly one group row may exist");
+    assert_eq!(
+        group_count(&db).await?,
+        1,
+        "exactly one group row may exist"
+    );
     Ok(())
 }
 
@@ -394,10 +408,7 @@ async fn seed_lock_wait_is_bounded_rather_than_parking_the_tick() -> TestResult 
 
     // Nothing was written, and the lock is released on rollback.
     drop(blocker);
-    let count: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM node_groups"))
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(count, 0);
+    assert_eq!(group_count(&db).await?, 0);
     Ok(())
 }
 
@@ -421,13 +432,7 @@ async fn seed_blocked_by_existing_groups_takes_no_table_lock() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(3).await? else {
         return Ok(());
     };
-    sqlx::query(sql!(
-        "INSERT INTO node_groups (id, name, org_id, template_policy, is_default)
-         VALUES ($1, 'gpu-pool', NULL, 'default', FALSE)"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    insert_group(&db, "gpu-pool", None, NodeGroupTemplatePolicy::Default).await?;
 
     let mut blocker = db.pool.begin().await?;
     sqlx::query(sql!("LOCK TABLE node_groups IN ROW EXCLUSIVE MODE"))

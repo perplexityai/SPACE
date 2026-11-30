@@ -22,6 +22,7 @@ use pplx_space_bearer_token::{
 use pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV;
 use pplx_space_db_test_fixtures::TestDb;
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -215,17 +216,15 @@ pub(crate) async fn insert_snapshot(
 
 /// Record a published local suspend artifact on the row.
 pub(crate) async fn pin_local_artifact(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(Uuid::now_v7())
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+        &mut *tx,
+        sandbox_id,
+        Some((LocalArtifactId::new(), ArtifactKind::Full)),
+        ArtifactOrigin::Suspend,
+    )
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 

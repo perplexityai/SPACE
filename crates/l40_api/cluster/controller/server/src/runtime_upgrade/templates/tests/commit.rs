@@ -347,15 +347,19 @@ async fn a_storage_less_release_in_the_target_slot_fails_the_item_by_name() -> T
     };
     fixture.template("seed").await?;
     let (_, hash) = fixture.release("seed", 1, None).await?;
-    let occupant: Uuid = sqlx::query_scalar(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata, created_at)
-         VALUES ('seed', 'fc', $1, jsonb_build_object('environment', $2::TEXT), clock_timestamp())
-         RETURNING id",
+    let mut tx = fixture.pool().begin().await?;
+    let occupant = pplx_space_template_release_store::registration::insert_release(
+        &mut *tx,
+        "seed",
+        "fc",
+        &hash,
+        None,
+        Some(&serde_json::json!({ "environment": fixture.e1.to_string() })),
     )
-    .bind(&hash)
-    .bind(fixture.e1.to_string())
-    .fetch_one(fixture.pool())
-    .await?;
+    .await?
+    .ok_or("the target's slot is free")?
+    .id;
+    tx.commit().await?;
     fixture.set_default(fixture.e1).await?;
     let campaign = fixture.campaign(CampaignPhase::Rolling, 1).await?;
     let reconciler = fixture.reconciler();

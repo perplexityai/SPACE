@@ -96,11 +96,9 @@ async fn snapshot(pool: &PgPool) -> TestResult<Snapshot> {
         ))
         .fetch_all(pool)
         .await?,
-        adopted: sqlx::query_scalar(sql!(
-            "SELECT enrollment_default_revision_id FROM firewall_rules_control"
-        ))
-        .fetch_one(pool)
-        .await?,
+        adopted: pplx_space_firewall_rules_store::read_adopted(pool)
+            .await?
+            .map(|(id, _)| id.0),
     })
 }
 

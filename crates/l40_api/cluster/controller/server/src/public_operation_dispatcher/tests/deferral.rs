@@ -5,7 +5,7 @@
 use super::*;
 use pplx_space_api::retry_deferral::defer_retry_wait;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::SnapshotId;
+use pplx_space_snapshot_model::{SnapshotId, SnapshotState};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A wake behind a lingering prior-generation pod: until `fence_cleared`,
@@ -279,12 +279,9 @@ async fn a_carried_error_joins_the_evidence_of_either_failure() -> TestResult {
         .await?;
         age_and_make_due(&db.pool, operation_id, age.as_secs() as i64 + 1).await?;
         assert_eq!(tick(&config, &store, &executor).await?.failed, 1, "{kind}");
-        let code: Option<String> = sqlx::query_scalar(sql!(
-            "SELECT terminal_error_code FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .fetch_one(&db.pool)
-        .await?;
+        let code = stored_operation(&db.pool, operation_id)
+            .await?
+            .terminal_error_code;
         assert_eq!(code.as_deref(), Some("conflict"), "{kind}");
         let (_, _, _, error) = operation_row(&db.pool, operation_id).await?;
         let error = error.expect("a failed operation carries its error envelope");
@@ -572,20 +569,23 @@ async fn a_native_delete_waits_out_an_upload_without_spending_attempts() -> Test
             );
         }
 
-        sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-            .bind(snapshot_id)
-            .execute(&db.pool)
-            .await?;
+        pplx_space_snapshot_store::upload::finalize_attempt(
+            &db.pool,
+            snapshot_id,
+            SnapshotState::Ready,
+            None,
+            None,
+        )
+        .await?
+        .ok_or("the upload attempt is still open")?;
         age_and_make_due(&db.pool, operation_id, 330).await?;
         assert_eq!(tick(&config, &store, &executor).await?.succeeded, 1);
         let (state, attempts, _, _) = operation_row(&db.pool, operation_id).await?;
         // Only the claim that succeeded is counted.
         assert_eq!((state.as_str(), attempts), ("succeeded", 1));
-        let remaining: i64 =
-            sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let remaining = pplx_space_sandbox_store::debug_reads::record(&db.pool, sandbox_id)
+            .await?
+            .map_or(0, |_| 1);
         assert_eq!(remaining, 0);
     }
     Ok(())
@@ -622,12 +622,9 @@ async fn a_native_delete_at_its_deadline_names_the_upload() -> TestResult {
     assert_eq!(tick(&config, &store, &executor).await?.failed, 1);
     let (state, _, _, error) = operation_row(&db.pool, operation_id).await?;
     assert_eq!(state, "failed");
-    let code: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT terminal_error_code FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let code = stored_operation(&db.pool, operation_id)
+        .await?
+        .terminal_error_code;
     assert_eq!(code.as_deref(), Some("conflict"));
     let error = error.expect("a failed operation carries its error envelope");
     assert_eq!(error["message"], UPLOAD_CONFLICT_MESSAGE);
