@@ -796,6 +796,12 @@ pub(crate) async fn bridge_process_session(
                                 } = &mut frame
                                 {
                                     *output_truncated = output_skipped;
+                                    if output_skipped {
+                                        crate::metrics::stream_output_truncated(
+                                            attached.kind.as_str(),
+                                            crate::metrics::StreamTransport::WebSocket,
+                                        );
+                                    }
                                 }
                                 if send_server_frame(&mut sink, &frame).await.is_err() {
                                     return Ok(BridgeEnd::Completed);

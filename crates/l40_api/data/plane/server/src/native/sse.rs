@@ -610,7 +610,15 @@ impl ProcessSseState {
             DataPlaneServerFrame::ProcessStarted { .. } => self.started_sent = true,
             DataPlaneServerFrame::ProcessExited {
                 output_truncated, ..
-            } => *output_truncated = self.output_skipped,
+            } => {
+                *output_truncated = self.output_skipped;
+                if self.output_skipped {
+                    crate::metrics::stream_output_truncated(
+                        self.session_id.kind().as_str(),
+                        crate::metrics::StreamTransport::Sse,
+                    );
+                }
+            }
             _ => {}
         }
         let id = process_frame_has_event_id(&frame).then(|| {
