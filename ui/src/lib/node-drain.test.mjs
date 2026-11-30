@@ -16,6 +16,9 @@ import {
   heartbeat,
   historyMayBeTruncated,
   kubeNodePresence,
+  liveness,
+  STALE_CRITICAL_MS,
+  STALE_SERIOUS_MS,
   terminateRefusal,
   typedConfirmationMatches,
 } from './node-drain.ts';
@@ -123,6 +126,73 @@ test('an unreachable status does not count as a heartbeat', () => {
   const beat = heartbeat({ last_heartbeat: '2026-01-01T11:50:00Z', status: failed }, NOW);
   assert.equal(beat.ageMs, 600_000);
   assert.equal(heartbeat({ last_heartbeat: null, status: failed }, NOW).ageMs, null);
+});
+
+const iso = (atMs) => new Date(atMs).toISOString();
+const DAY = 24 * 60 * 60_000;
+// The admin API's status block for an observation `agoMs` before NOW, stale
+// `staleInMs` from NOW (negative: in the past). `stale` is the API's flag,
+// by its own clock; it agrees with the browser's unless given.
+const observation = (agoMs, staleInMs, reachable = true, stale = staleInMs <= 0) => ({
+  ...status(iso(NOW - agoMs), iso(NOW + staleInMs)),
+  stale,
+  reachable,
+});
+// The API sends `nodes.last_heartbeat`, or the snapshot's `observed_at` when
+// that is null. A Kubernetes node's row carries the observation's time; a
+// Direct node's carries only its registration's stamp.
+const k8sNode = (agoMs, staleInMs, reachable, stale) => ({ last_heartbeat: iso(NOW - agoMs), status: observation(agoMs, staleInMs, reachable, stale) });
+const directNode = (agoMs, staleInMs, reachable, stale) => ({ last_heartbeat: iso(NOW - 3 * DAY), status: observation(agoMs, staleInMs, reachable, stale) });
+
+test('a node is live while its reachable snapshot is fresh by both the status stale flag and stale_after, and stale otherwise, silent since observed_at', () => {
+  for (const make of [k8sNode, directNode]) {
+    assert.deepEqual(liveness(make(60_000, 1), NOW), { state: 'live', observedAtMs: NOW - 60_000 });
+    // Silent since the observation that answered, not the registration days earlier.
+    assert.deepEqual(liveness(make(60_000, 0), NOW), { state: 'stale', level: 'minor', heardAtMs: NOW - 60_000, silentMs: 60_000 });
+    // The API's clock is ahead of the browser's: it marked the snapshot
+    // stale while its stale_after is still ahead by the browser's.
+    assert.deepEqual(liveness(make(60_000, 30_000, true, true), NOW), { state: 'stale', level: 'minor', heardAtMs: NOW - 60_000, silentMs: 60_000 });
+    // A response the API sent fresh expires in the browser at stale_after.
+    assert.deepEqual(liveness(make(60_000, -1, true, false), NOW), { state: 'stale', level: 'minor', heardAtMs: NOW - 60_000, silentMs: 60_000 });
+  }
+  // A stale_after far in the future (a long window, or a clock ahead) is the
+  // API's word that the node is fresh, even after an hour of silence.
+  assert.deepEqual(liveness(k8sNode(2 * STALE_CRITICAL_MS, 24 * STALE_CRITICAL_MS), NOW), { state: 'live', observedAtMs: NOW - 2 * STALE_CRITICAL_MS });
+});
+
+test('a failed observation reads unreachable for at least the time since it, whatever its stale_after', () => {
+  // The create-failure write: reachable false, stale_after ahead.
+  assert.deepEqual(liveness(k8sNode(120_000, 60_000, false), NOW), { state: 'unreachable', level: 'minor', sinceMs: NOW - 120_000, atLeastMs: 120_000 });
+  // On Direct the row's last_heartbeat is the registration, days old.
+  assert.deepEqual(liveness(directNode(120_000, 60_000, false), NOW), { state: 'unreachable', level: 'minor', sinceMs: NOW - 120_000, atLeastMs: 120_000 });
+  // No longer fresh either: still unreachable, not stale.
+  assert.deepEqual(liveness(k8sNode(STALE_CRITICAL_MS, -1, false), NOW), { state: 'unreachable', level: 'critical', sinceMs: NOW - STALE_CRITICAL_MS, atLeastMs: STALE_CRITICAL_MS });
+});
+
+test('stale and unreachable grow more prominent at 15 minutes and at 1 hour of silence', () => {
+  assert.equal(STALE_SERIOUS_MS, 15 * 60_000);
+  assert.equal(STALE_CRITICAL_MS, 60 * 60_000);
+  for (const [silentMs, level] of [
+    [STALE_SERIOUS_MS - 1, 'minor'],
+    [STALE_SERIOUS_MS, 'serious'],
+    [STALE_SERIOUS_MS + 1, 'serious'],
+    [STALE_CRITICAL_MS - 1, 'serious'],
+    [STALE_CRITICAL_MS, 'critical'],
+    [10 * STALE_CRITICAL_MS, 'critical'],
+  ]) {
+    const stale = liveness(k8sNode(silentMs, -1), NOW);
+    assert.equal(stale.state, 'stale', `${silentMs}`);
+    assert.equal(stale.level, level, `${silentMs}`);
+    assert.equal(stale.silentMs, silentMs);
+    const unreachable = liveness(k8sNode(silentMs, 60_000, false), NOW);
+    assert.equal(unreachable.state, 'unreachable', `${silentMs}`);
+    assert.equal(unreachable.level, level, `${silentMs}`);
+  }
+});
+
+test('without a snapshot a node is stale since last_heartbeat, or never reported without one', () => {
+  assert.deepEqual(liveness({ last_heartbeat: iso(NOW - 30_000), status: null }, NOW), { state: 'stale', level: 'minor', heardAtMs: NOW - 30_000, silentMs: 30_000 });
+  assert.deepEqual(liveness({ last_heartbeat: null, status: null }, NOW), { state: 'never' });
 });
 
 test('durations read in the two largest units', () => {

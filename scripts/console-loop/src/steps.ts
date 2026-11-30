@@ -1627,24 +1627,26 @@ async function releaseDrainableWorker(c: Ctx, node: AdminNode, kube: KindNodes, 
 
 step('nodes-heartbeat', ['nodes'], async (c) => {
   await visit(c, '/dashboard/nodes', 4000);
-  const tags = content(c.page).locator('td .ant-tag', { hasText: / · seen / });
+  const liveness = /^(live · |no heartbeat for |unreachable for at least |never reported)/;
+  const notLive = /^(no heartbeat for |unreachable for at least |never reported)/;
+  const tags = content(c.page).locator('td .ant-tag', { hasText: liveness });
   const shown = await tags.count();
-  c.rec.check(shown > 0, 'the Status column shows a heartbeat tag for each worker and builder');
-  const notFresh = await content(c.page).locator('td .ant-tag', { hasText: /^(stale|no status) · seen / }).count();
-  c.rec.note(`${notFresh} of ${shown} nodes read stale or without a status snapshot`);
+  c.rec.check(shown > 0, 'the Liveness column shows a heartbeat tag for each worker and builder');
+  const notFresh = await content(c.page).locator('td .ant-tag', { hasText: notLive }).count();
+  c.rec.note(`${notFresh} of ${shown} nodes read stale, unreachable or never reported`);
   await tags.first().hover();
   c.rec.check(/stale after: |no status snapshot received/.test(await c.page.locator('.ant-tooltip:visible').innerText().catch(() => '')), "the heartbeat tooltip names the node's stale_after");
   const filter = content(c.page).locator('.ant-select', { has: c.page.getByLabel('Heartbeat') });
   c.rec.check(await filter.count() === 1, 'the list has a heartbeat filter');
   await pickSelect(c.page, filter, 'Stale or no heartbeat');
   await settle(c.page, 800);
-  const filtered = await content(c.page).locator('td .ant-tag', { hasText: / · seen / }).count();
-  const filteredStale = await content(c.page).locator('td .ant-tag', { hasText: /^(stale|no status) · seen / }).count();
+  const filtered = await content(c.page).locator('td .ant-tag', { hasText: liveness }).count();
+  const filteredStale = await content(c.page).locator('td .ant-tag', { hasText: notLive }).count();
   c.rec.check(filtered === filteredStale && filtered === notFresh, `the stale filter keeps exactly the stale nodes (${filtered} of ${notFresh})`);
   await shot(c, 'stale-filter');
   await pickSelect(c.page, filter, 'Fresh heartbeat');
   await settle(c.page, 800);
-  c.rec.check(await content(c.page).locator('td .ant-tag', { hasText: /^(stale|no status) · seen / }).count() === 0, 'the fresh filter shows no stale node');
+  c.rec.check(await content(c.page).locator('td .ant-tag', { hasText: notLive }).count() === 0, 'the fresh filter shows no stale node');
   await pickSelect(c.page, filter, 'Any heartbeat');
   await settle(c.page, 800);
 });

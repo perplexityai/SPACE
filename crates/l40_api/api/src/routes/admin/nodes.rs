@@ -536,6 +536,7 @@ fn admin_node_response(
         terminate_decrement_capacity: row.terminate_decrement_capacity,
         node_group_id: row.node_group_id,
         k8s_node_name: row.substrate_node_id,
+        instance_id: row.instance_id,
         metadata: row.metadata.unwrap_or_else(|| serde_json::json!({})),
         last_heartbeat: format_optional_time(row.last_heartbeat.or(row.status_observed_at)),
         created_at: format_time(row.created_at),

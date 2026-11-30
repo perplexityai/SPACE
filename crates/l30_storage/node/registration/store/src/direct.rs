@@ -77,6 +77,10 @@ pub struct AdminNodeRow<S, C> {
     pub updated_at: Option<OffsetDateTime>,
     pub deleted_at: Option<OffsetDateTime>,
     pub substrate_node_id: Option<String>,
+    /// `node_k8s.instance_id`, the EC2 instance its Kubernetes registration
+    /// last reported; `None` without one (a Direct node, a provider other
+    /// than AWS, a writer too old to report it).
+    pub instance_id: Option<String>,
 }
 
 /// [`AdminNodeRow`] as the statements decode it, its JSON columns through
@@ -126,6 +130,7 @@ struct AdminNodeDecodeRow<S, C> {
     updated_at: Option<OffsetDateTime>,
     deleted_at: Option<OffsetDateTime>,
     substrate_node_id: Option<String>,
+    instance_id: Option<String>,
 }
 
 impl<S, C> From<AdminNodeDecodeRow<S, C>> for AdminNodeRow<S, C> {
@@ -174,6 +179,7 @@ impl<S, C> From<AdminNodeDecodeRow<S, C>> for AdminNodeRow<S, C> {
             updated_at: row.updated_at,
             deleted_at: row.deleted_at,
             substrate_node_id: row.substrate_node_id,
+            instance_id: row.instance_id,
         }
     }
 }
@@ -230,7 +236,8 @@ where
        n.created_at,
        nd.updated_at,
        nd.deleted_at,
-       nk.k8s_node_name AS substrate_node_id
+       nk.k8s_node_name AS substrate_node_id,
+       nk.instance_id
 FROM nodes n
 LEFT JOIN node_direct nd ON nd.node_id = n.id
 LEFT JOIN node_k8s nk ON nk.node_id = n.id
@@ -302,7 +309,8 @@ where
        n.created_at,
        nd.updated_at,
        nd.deleted_at,
-       nk.k8s_node_name AS substrate_node_id
+       nk.k8s_node_name AS substrate_node_id,
+       nk.instance_id
 FROM nodes n
 LEFT JOIN node_direct nd ON nd.node_id = n.id
 LEFT JOIN node_k8s nk ON nk.node_id = n.id
@@ -385,7 +393,8 @@ where
        n.created_at,
        nd.updated_at,
        nd.deleted_at,
-       nk.k8s_node_name AS substrate_node_id
+       nk.k8s_node_name AS substrate_node_id,
+       nk.instance_id
 FROM nodes n
 LEFT JOIN node_direct nd ON nd.node_id = n.id
 LEFT JOIN node_k8s nk ON nk.node_id = n.id

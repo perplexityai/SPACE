@@ -115,6 +115,75 @@ export function heartbeat(
   };
 }
 
+// How long a stale or unreachable node has been silent before the nodes list
+// shows it more prominently.
+export const STALE_SERIOUS_MS = 15 * 60_000;
+export const STALE_CRITICAL_MS = 60 * 60_000;
+
+// `minor` until STALE_SERIOUS_MS of silence, `serious` until
+// STALE_CRITICAL_MS, `critical` from then.
+export type StaleLevel = 'minor' | 'serious' | 'critical';
+
+// Whether the control plane is hearing from the node now. Neither stale nor
+// unreachable says why nothing answered: the machine may be gone, or its
+// node-api may be wedged or unable to reach the control plane, so neither is
+// called dead. Each timestamp is the API's own, unclamped, so it orders
+// nodes even when the browser's clock disagrees with the cluster's; the
+// durations are clamped at zero for display.
+export type Liveness =
+  // `observedAtMs`: the status snapshot's `observed_at`.
+  | { state: 'live'; observedAtMs: number }
+  // `sinceMs`: the failed observation's `observed_at`. The node may have
+  // stopped answering earlier, so `atLeastMs` is a lower bound.
+  | { state: 'unreachable'; level: StaleLevel; sinceMs: number; atLeastMs: number }
+  // `heardAtMs`: the snapshot's `observed_at`, an observation that answered,
+  // or `last_heartbeat` when the node has no snapshot.
+  | { state: 'stale'; level: StaleLevel; heardAtMs: number; silentMs: number }
+  | { state: 'never' };
+
+const staleLevel = (silentMs: number): StaleLevel => (silentMs >= STALE_CRITICAL_MS
+  ? 'critical'
+  : silentMs >= STALE_SERIOUS_MS ? 'serious' : 'minor');
+
+// From the status snapshot first, because `last_heartbeat` is not always a
+// heartbeat: the admin API sends `nodes.last_heartbeat`, which on Direct is
+// only the registration's stamp, and falls back to the snapshot's
+// `observed_at`, which a failed observation also writes, with
+// `reachable = false` and a `stale_after` ahead
+// (`record_create_failure` in the node-status store).
+//
+// - live: a snapshot with `reachable` not false that is fresh by both
+//   clocks: the API has not marked it `stale` (its own `stale_after <= now`
+//   when it answered), and `nowMs` is still before `stale_after`, so a fresh
+//   response still expires in the browser between polls. With the browser's
+//   clock behind the API's, the flag alone says the snapshot is stale.
+// - unreachable: a snapshot with `reachable = false`, fresh or not. The node
+//   has been unreachable at least since that observation.
+// - stale: a reachable snapshot no longer fresh by either clock, silent since
+//   its `observed_at`, the last observation that answered; or no snapshot but
+//   a `last_heartbeat`, silent since that.
+// - never reported: no snapshot and no `last_heartbeat`.
+export function liveness(
+  node: Pick<AdminNodeResponse, 'last_heartbeat' | 'status'>,
+  nowMs: number,
+): Liveness {
+  const since = (atMs: number) => Math.max(0, nowMs - atMs);
+  const observed = ms(node.status?.observed_at);
+  if (node.status && observed !== null) {
+    if (node.status.reachable === false) {
+      return { state: 'unreachable', level: staleLevel(since(observed)), sinceMs: observed, atLeastMs: since(observed) };
+    }
+    const staleAfter = ms(node.status.stale_after);
+    if (node.status.stale !== true && staleAfter !== null && nowMs < staleAfter) {
+      return { state: 'live', observedAtMs: observed };
+    }
+    return { state: 'stale', level: staleLevel(since(observed)), heardAtMs: observed, silentMs: since(observed) };
+  }
+  const heard = ms(node.last_heartbeat);
+  if (heard === null) return { state: 'never' };
+  return { state: 'stale', level: staleLevel(since(heard)), heardAtMs: heard, silentMs: since(heard) };
+}
+
 // "45s", "3m 12s", "2h 5m", "3d 4h".
 export function formatDuration(totalMs: number): string {
   const s = Math.max(0, Math.floor(totalMs / 1000));

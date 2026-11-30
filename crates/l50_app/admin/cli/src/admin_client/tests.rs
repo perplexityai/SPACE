@@ -61,6 +61,7 @@ fn row(id: &str) -> AdminNodeResponse {
         drain: None,
         terminate_decrement_capacity: false,
         k8s_node_name: None,
+        instance_id: None,
         metadata: serde_json::Value::Null,
         last_heartbeat: None,
         created_at: "2026-05-14T00:00:00Z".to_string(),

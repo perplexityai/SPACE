@@ -858,6 +858,10 @@ export default function NodeDetailPage() {
           <Descriptions.Item label="ID"><Text code copyable>{node.id}</Text></Descriptions.Item>
           <Descriptions.Item label="Address">{node.address || '—'}</Descriptions.Item>
           <Descriptions.Item label="Kubernetes node">{node.k8s_node_name || '—'}</Descriptions.Item>
+          <Descriptions.Item label="Instance">
+            {/* An API that predates the field sends none. */}
+            {node.instance_id ? <Text code copyable>{node.instance_id}</Text> : '—'}
+          </Descriptions.Item>
           <Descriptions.Item label="Managed by">{node.managed_by}</Descriptions.Item>
           <Descriptions.Item label="State">{node.state || 'registered'}</Descriptions.Item>
           <Descriptions.Item label="Scheduling">{node.scheduling_reason || node.scheduling_status || '—'}</Descriptions.Item>
