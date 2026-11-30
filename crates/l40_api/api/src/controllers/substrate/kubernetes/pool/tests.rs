@@ -46,37 +46,51 @@ async fn insert_ready_pool_slot(pool: &PgPool) -> TestResult<ReadyPoolSlotFixtur
     let limits = DiskIoLimits::default();
     let org_id = OrgId::new();
     let user_id = UserId::new();
-    let config_id = Uuid::now_v7();
     let latest_release_id = Uuid::now_v7();
     let newer_untagged_release_id = Uuid::now_v7();
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let content_hash = "sha256:latest".to_string();
 
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Pool API Test', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("pool-api-test-{org_id}"))
-    .execute(pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::organizations::NewOrganization {
+            id: org_id,
+            name: "Pool API Test".to_string(),
+            slug: format!("pool-api-test-{org_id}"),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'unused', 'Pool API Test', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("pool-api-test-{user_id}@example.com"))
-    .bind(org_id)
-    .execute(pool)
+    pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::users::NewUser {
+            id: user_id,
+            email: format!("pool-api-test-{user_id}@example.com"),
+            password_hash: "unused".to_string(),
+            display_name: "Pool API Test".to_string(),
+            org_id,
+            role: pplx_space_accounts_store::UserRole::Member,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id) VALUES ($1, 'seed', $2)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(org_id)
-    .execute(pool)
-    .await?;
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: "seed",
+            description: None,
+            org_id: Some(org_id),
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("template seed already exists")?;
     sqlx::query(sql!(
         "INSERT INTO template_releases (id, template_name, type, hash, created_at)
          VALUES
@@ -88,27 +102,18 @@ async fn insert_ready_pool_slot(pool: &PgPool) -> TestResult<ReadyPoolSlotFixtur
     .bind(newer_untagged_release_id)
     .execute(pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'seed', 'latest')"
-    ))
-    .bind(latest_release_id)
-    .execute(pool)
+    let tagged = pplx_space_template_store::release_tags::insert_if_absent(
+        pool,
+        latest_release_id,
+        "seed",
+        &pplx_space_template_model::TemplateTag::parse("latest")?,
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled,
-             disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec
-         )
-         VALUES ($1, $2, 4, 2048, 1, 1, 1, 'space', true, $3, $4)"
-    ))
-    .bind(config_id)
-    .bind(latest_release_id)
-    .bind(i64::try_from(limits.max_operations_per_sec())?)
-    .bind(i64::try_from(limits.max_bandwidth_mib_per_sec())?)
-    .execute(pool)
-    .await?;
+    if !tagged {
+        return Err("tag latest already exists".into());
+    }
+    let config_id =
+        insert_manual_pool_config(pool, "space", latest_release_id, 4, 2048, 1, true).await?;
     sqlx::query(sql!(
         "INSERT INTO kubernetes_pool_slots (
              config_id, template_release_id, reserved_sandbox_id, template_name,
@@ -129,20 +134,23 @@ async fn insert_ready_pool_slot(pool: &PgPool) -> TestResult<ReadyPoolSlotFixtur
     .bind(i64::try_from(limits.max_bandwidth_mib_per_sec())?)
     .execute(pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.10'::inet, 'worker', 'k8s', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: "pool-node-1",
+            uid: "node-uid",
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("10.0.0.10"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, 'pool-node-1', 'node-uid')"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    tx.commit().await?;
 
     Ok(ReadyPoolSlotFixture {
         org_id,
@@ -163,27 +171,110 @@ async fn insert_pool_config(
     target_ready_slots: i32,
     enabled: bool,
 ) -> TestResult<Uuid> {
-    let limits = DiskIoLimits::default();
-    let config_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled,
-             disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec
-         )
-         VALUES ($1, $2, $3, $4, $5, 1, $5, 'space', $6, $7, $8)"
-    ))
-    .bind(config_id)
-    .bind(release_id)
-    .bind(vcpu)
-    .bind(memory_mib)
-    .bind(target_ready_slots)
-    .bind(enabled)
-    .bind(i64::try_from(limits.max_operations_per_sec())?)
-    .bind(i64::try_from(limits.max_bandwidth_mib_per_sec())?)
-    .execute(pool)
+    insert_manual_pool_config(
+        pool,
+        "space",
+        release_id,
+        vcpu,
+        memory_mib,
+        target_ready_slots,
+        enabled,
+    )
+    .await
+}
+
+/// An operator-owned plaintext config in `namespace`, refilling one slot
+/// per tick and warming up to `target_ready_slots` at once, with the default
+/// disk size and I/O limits, as the admin pool API writes it. Fails when the
+/// release already has a plaintext config of that shape, rather than
+/// rewriting it.
+async fn insert_manual_pool_config(
+    pool: &PgPool,
+    namespace: &str,
+    release_id: Uuid,
+    vcpu: i32,
+    memory_mib: i32,
+    target_ready_slots: i32,
+    enabled: bool,
+) -> TestResult<Uuid> {
+    let taken = warm_pool_store(pool)
+        .release_configs_with_counts(&[release_id])
+        .await?
+        .iter()
+        .any(|config| {
+            config.vcpu == vcpu && config.memory_mib == memory_mib && !config.encryptable
+        });
+    if taken {
+        return Err("the release already has a pool config of that shape".into());
+    }
+    let mut tx = pool.begin().await?;
+    let config_id = pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
+        &mut *tx,
+        release_id,
+        &pplx_space_cluster_pool::ManualPoolConfigSpec {
+            vcpu,
+            memory_mib,
+            disk_mib: None,
+            reset_disk_to_template_default: false,
+            target_ready_slots,
+            refill_per_tick: 1,
+            max_warming_slots: target_ready_slots,
+            namespace,
+            enabled,
+            encryptable: false,
+        },
+    )
     .await?;
+    tx.commit().await?;
     Ok(config_id)
+}
+
+/// The `(state, claim_id)` of the slot reserving `sandbox_id`.
+async fn reserved_slot_state(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<Option<(String, Option<Uuid>)>> {
+    let mut tx = pool.begin().await?;
+    let slot = pplx_space_cluster_pool::WarmPoolStore::lock_reserved_slot(&mut *tx, sandbox_id)
+        .await?
+        .map(|slot| (slot.state.as_str().to_string(), slot.claim_id));
+    tx.commit().await?;
+    Ok(slot)
+}
+
+/// The config `config_id` with its slot counts.
+async fn config_with_counts(
+    pool: &PgPool,
+    config_id: Uuid,
+) -> TestResult<pplx_space_cluster_pool::PoolConfigWithCounts> {
+    Ok(warm_pool_store(pool)
+        .config_with_counts(config_id)
+        .await?
+        .ok_or("no such pool config")?)
+}
+
+/// Every pool config, oldest first: by `created_at`, then id.
+async fn configs_oldest_first(
+    pool: &PgPool,
+) -> TestResult<Vec<pplx_space_cluster_pool::PoolConfigWithCounts>> {
+    let mut configs = warm_pool_store(pool).list_configs_with_counts().await?;
+    configs.sort_by_key(|config| (config.created_at, config.id));
+    Ok(configs)
+}
+
+fn warm_pool_store(pool: &PgPool) -> pplx_space_cluster_pool::WarmPoolStore {
+    pplx_space_cluster_pool::WarmPoolStore::new(pplx_space_postgres_pool::Db::from(pool.clone()))
+}
+
+/// The first registered release of `seed` at `hash`.
+async fn seed_release_at(pool: &PgPool, hash: &str) -> TestResult<Uuid> {
+    Ok(
+        pplx_space_template_release_store::registration::first_registered_release_id(
+            pool, "seed", hash,
+        )
+        .await?
+        .ok_or("no release of seed at that hash")?,
+    )
 }
 
 async fn insert_ready_slot(
@@ -404,14 +495,9 @@ async fn postgres_claim_and_bind_pool_slot() -> TestResult {
     persist_pooled_execution_claim(&mut tx, &request, &claim).await?;
     tx.commit().await?;
 
-    let (state, claim_id): (String, Option<Uuid>) = sqlx::query_as(sql!(
-        "SELECT state, claim_id
-         FROM kubernetes_pool_slots
-         WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let (state, claim_id) = reserved_slot_state(&db.pool, slot.sandbox_id)
+        .await?
+        .ok_or("no slot reserves the sandbox")?;
     assert_eq!(state, "bound");
     assert_eq!(claim_id, Some(claim.claim_id));
 
@@ -472,12 +558,19 @@ async fn postgres_claim_resolves_the_worker_sharing_a_builder_node_name() -> Tes
         .bind(slot.node_id)
         .execute(&db.pool)
         .await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.10'::inet, 'builder', 'k8s', 'registered')"
-    ))
-    .bind(builder_id)
-    .execute(&db.pool)
+    // The Direct registry's insert, used for its column set: no Kubernetes
+    // verb writes a `nodes` row without its `node_k8s` row.
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        builder_id,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("10.0.0.10"),
+            role: pplx_space_node_model::NodeRole::Builder,
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
@@ -599,19 +692,14 @@ async fn postgres_default_shape_hit_reports_claimed_ready_slot_shape() -> TestRe
             .sandbox_id,
         slot.sandbox_id
     );
-    let disabled_state: String = sqlx::query_scalar(sql!(
-        "SELECT state FROM kubernetes_pool_slots WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(disabled_sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let (disabled_state, _) = reserved_slot_state(&db.pool, disabled_sandbox_id)
+        .await?
+        .ok_or("no slot reserves the sandbox")?;
     assert_eq!(disabled_state, "ready");
-    let preferred_ready_count: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM kubernetes_pool_slots WHERE config_id = $1 AND state = 'ready'"
-    ))
-    .bind(preferred_config)
-    .fetch_one(&db.pool)
-    .await?;
+    let preferred_ready_count = config_with_counts(&db.pool, preferred_config)
+        .await?
+        .ready_slots
+        .ok_or("no ready count")?;
     assert_eq!(preferred_ready_count, 0);
     Ok(())
 }
@@ -688,12 +776,9 @@ async fn postgres_explicit_shape_hit_and_miss_stay_exact() -> TestResult {
     let miss = claim_pooled_execution(&db.pool, &request, "space", false).await?;
     assert!(miss.claim.is_none());
     assert_eq!(miss.pool_shape, Some(explicit_shape));
-    let other_shape_state: String = sqlx::query_scalar(sql!(
-        "SELECT state FROM kubernetes_pool_slots WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let (other_shape_state, _) = reserved_slot_state(&db.pool, slot.sandbox_id)
+        .await?
+        .ok_or("no slot reserves the sandbox")?;
     assert_eq!(other_shape_state, "ready");
     Ok(())
 }
@@ -849,14 +934,7 @@ async fn upsert_pool_config_uses_store_namespace() -> TestResult {
     .await?;
 
     assert_eq!(config.namespace, "sandboxes");
-    let namespace: String = sqlx::query_scalar(sql!(
-        "SELECT namespace
-         FROM kubernetes_pool_configs
-         WHERE id = $1"
-    ))
-    .bind(config.id)
-    .fetch_one(&db.pool)
-    .await?;
+    let namespace = config_with_counts(&db.pool, config.id).await?.namespace;
     assert_eq!(namespace, "sandboxes");
     Ok(())
 }
@@ -869,11 +947,7 @@ async fn upsert_pool_config_uses_store_namespace() -> TestResult {
 async fn upsert_pool_config_resolves_the_original_not_a_twin() -> TestResult {
     let db = pg_test_db().await?;
     insert_ready_pool_slot(&db.pool).await?;
-    let original: Uuid = sqlx::query_scalar(sql!(
-        "SELECT id FROM template_releases WHERE hash = 'sha256:newer-untagged'"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     sqlx::query(sql!(
         "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
     ))
@@ -924,11 +998,7 @@ async fn upsert_pool_config_resolves_the_original_not_a_twin() -> TestResult {
 async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> TestResult {
     let db = pg_test_db().await?;
     insert_ready_pool_slot(&db.pool).await?;
-    let original: Uuid = sqlx::query_scalar(sql!(
-        "SELECT id FROM template_releases WHERE hash = 'sha256:newer-untagged'"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
     // Twins exist only once the `(template_name, hash)` unique index is
     // dropped; the test drops it to stand in for the contract migration.
@@ -979,12 +1049,10 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
         false,
     )
     .await?;
-    let twin_configs: i64 = sqlx::query_scalar(sql!(
-        "SELECT count(*) FROM kubernetes_pool_configs WHERE template_release_id = $1"
-    ))
-    .bind(twin)
-    .fetch_one(&db.pool)
-    .await?;
+    let twin_configs = warm_pool_store(&db.pool)
+        .release_configs_with_counts(&[twin])
+        .await?
+        .len();
     assert_eq!(twin_configs, 0);
     // The original's disk I/O limits, as a policy the autoscaler applied
     // before an operator took the config over would have set them.
@@ -1000,42 +1068,41 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
     for target in [1u32, 3] {
         let config = upsert_pool_config(&store, request(target), true).await?;
         assert_eq!(config.template_release_id, original);
-        let targets: Vec<(Uuid, i32)> = sqlx::query_as(sql!(
-            "SELECT template_release_id, target_ready_slots
-             FROM kubernetes_pool_configs
-             WHERE vcpu = 4 AND memory_mib = 2048
-               AND template_release_id = ANY($1)
-             ORDER BY created_at, id"
-        ))
-        .bind(vec![original, twin])
-        .fetch_all(&db.pool)
-        .await?;
+        let targets: Vec<(Uuid, i32)> = configs_oldest_first(&db.pool)
+            .await?
+            .into_iter()
+            .filter(|config| {
+                config.vcpu == 4
+                    && config.memory_mib == 2048
+                    && [original, twin].contains(&config.template_release_id)
+            })
+            .map(|config| (config.template_release_id, config.target_ready_slots))
+            .collect();
         let target = i32::try_from(target)?;
         assert_eq!(targets, vec![(original, target), (twin, target)]);
     }
     // The requests named no disk size, which keeps the original's override;
     // the twin's config, made by the first of them, takes it too.
-    let disks: Vec<(Uuid, Option<i32>)> = sqlx::query_as(sql!(
-        "SELECT template_release_id, disk_mib
-         FROM kubernetes_pool_configs
-         WHERE template_release_id = ANY($1)
-         ORDER BY created_at, id"
-    ))
-    .bind(vec![original, twin])
-    .fetch_all(&db.pool)
-    .await?;
+    let disks: Vec<(Uuid, Option<i32>)> = configs_oldest_first(&db.pool)
+        .await?
+        .into_iter()
+        .filter(|config| [original, twin].contains(&config.template_release_id))
+        .map(|config| (config.template_release_id, config.disk_mib))
+        .collect();
     assert_eq!(disks, vec![(original, Some(32768)), (twin, Some(32768))]);
     // Its disk I/O limits too, rather than the platform defaults.
-    let limits: Vec<(Uuid, Option<i64>, Option<i64>)> = sqlx::query_as(sql!(
-        "SELECT template_release_id, disk_io_max_operations_per_sec,
-                disk_io_max_bandwidth_mib_per_sec
-         FROM kubernetes_pool_configs
-         WHERE template_release_id = ANY($1)
-         ORDER BY created_at, id"
-    ))
-    .bind(vec![original, twin])
-    .fetch_all(&db.pool)
-    .await?;
+    let limits: Vec<(Uuid, Option<i64>, Option<i64>)> = configs_oldest_first(&db.pool)
+        .await?
+        .into_iter()
+        .filter(|config| [original, twin].contains(&config.template_release_id))
+        .map(|config| {
+            (
+                config.template_release_id,
+                Some(config.disk_io_max_operations_per_sec),
+                Some(config.disk_io_max_bandwidth_mib_per_sec),
+            )
+        })
+        .collect();
     assert_eq!(
         limits,
         vec![
@@ -1045,22 +1112,22 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
     );
 
     // Disabling the original's config disables the twin's for the shape too.
-    let original_config: Uuid = sqlx::query_scalar(sql!(
-        "SELECT id FROM kubernetes_pool_configs WHERE template_release_id = $1"
-    ))
-    .bind(original)
-    .fetch_one(&db.pool)
-    .await?;
+    let original_config = warm_pool_store(&db.pool)
+        .release_configs_with_counts(&[original])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("no config of the original")?
+        .id;
     let enabled = || async {
-        sqlx::query_as::<_, (Uuid, bool)>(sql!(
-            "SELECT template_release_id, enabled
-             FROM kubernetes_pool_configs
-             WHERE template_release_id = ANY($1)
-             ORDER BY created_at, id"
-        ))
-        .bind(vec![original, twin])
-        .fetch_all(&db.pool)
-        .await
+        TestResult::Ok(
+            configs_oldest_first(&db.pool)
+                .await?
+                .into_iter()
+                .filter(|config| [original, twin].contains(&config.template_release_id))
+                .map(|config| (config.template_release_id, config.enabled))
+                .collect::<Vec<_>>(),
+        )
     };
     // A superseded twin, in an environment with no state, whose config an
     // operator disables: the twin creates use keeps its pool.
@@ -1073,24 +1140,11 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
     .bind(format!("sha256:{}", "8".repeat(64)))
     .fetch_one(&db.pool)
     .await?;
-    let superseded_config: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled, managed_by
-         )
-         VALUES ($1, 4, 2048, 1, 1, 1, 'sandboxes', TRUE, 'manual')
-         RETURNING id"
-    ))
-    .bind(superseded)
-    .fetch_one(&db.pool)
-    .await?;
+    let superseded_config =
+        insert_manual_pool_config(&db.pool, "sandboxes", superseded, 4, 2048, 1, true).await?;
     disable_pool_config(&store, superseded_config).await?;
-    let superseded_state: (bool, i32) = sqlx::query_as(sql!(
-        "SELECT enabled, target_ready_slots FROM kubernetes_pool_configs WHERE id = $1"
-    ))
-    .bind(superseded_config)
-    .fetch_one(&db.pool)
-    .await?;
+    let superseded = config_with_counts(&db.pool, superseded_config).await?;
+    let superseded_state = (superseded.enabled, superseded.target_ready_slots);
     assert_eq!(
         superseded_state,
         (false, 0),
@@ -1114,11 +1168,7 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
 async fn a_named_twins_detach_after_the_default_moves_changes_only_that_twin() -> TestResult {
     let db = pg_test_db().await?;
     insert_ready_pool_slot(&db.pool).await?;
-    let original: Uuid = sqlx::query_scalar(sql!(
-        "SELECT id FROM template_releases WHERE hash = 'sha256:newer-untagged'"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     // Twins exist only once the `(template_name, hash)` unique index is
     // dropped; the test drops it to stand in for the contract migration.
     sqlx::query(sql!(
@@ -1168,16 +1218,25 @@ async fn a_named_twins_detach_after_the_default_moves_changes_only_that_twin() -
         template_release_id,
     };
     let states = || async {
-        sqlx::query_as::<_, (Uuid, bool, i32, String)>(sql!(
-            "SELECT template_release_id, enabled, target_ready_slots, managed_by::TEXT
-             FROM kubernetes_pool_configs
-             WHERE vcpu = 4 AND memory_mib = 2048
-               AND template_release_id = ANY($1)
-             ORDER BY created_at, id"
-        ))
-        .bind(vec![original, twin_b, twin_c])
-        .fetch_all(&db.pool)
-        .await
+        TestResult::Ok(
+            configs_oldest_first(&db.pool)
+                .await?
+                .into_iter()
+                .filter(|config| {
+                    config.vcpu == 4
+                        && config.memory_mib == 2048
+                        && [original, twin_b, twin_c].contains(&config.template_release_id)
+                })
+                .map(|config| {
+                    (
+                        config.template_release_id,
+                        config.enabled,
+                        config.target_ready_slots,
+                        config.managed_by.as_str().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
     };
     let state =
         |release, enabled, target: i32, owner: &str| (release, enabled, target, owner.to_string());
@@ -1298,28 +1357,18 @@ async fn another_spellings_release_elsewhere_leaves_the_originals_pool() -> Test
         );
     }
     let (original, elsewhere) = (releases[0], releases[1]);
-    sqlx::query(sql!(
-        "INSERT INTO template_release_storage_locations
-             (template_release_id, storage_connection_string)
-         VALUES ($1, 's3://templates-bucket/seed?region=us-east-1')"
-    ))
-    .bind(original)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_template_release_store::registration::insert_storage_location(
+        &db.pool,
+        original,
+        None,
+        "s3://templates-bucket/seed?region=us-east-1",
+    )
+    .await?
+    .ok_or("no such release")?;
     let mut configs = Vec::new();
     for release in [original, elsewhere] {
         configs.push(
-            sqlx::query_scalar::<_, Uuid>(sql!(
-                "INSERT INTO kubernetes_pool_configs (
-                     template_release_id, vcpu, memory_mib, target_ready_slots,
-                     refill_per_tick, max_warming_slots, namespace, enabled, managed_by
-                 )
-                 VALUES ($1, 4, 2048, 1, 1, 1, 'sandboxes', TRUE, 'manual')
-                 RETURNING id"
-            ))
-            .bind(release)
-            .fetch_one(&db.pool)
-            .await?,
+            insert_manual_pool_config(&db.pool, "sandboxes", release, 4, 2048, 1, true).await?,
         );
     }
 
@@ -1348,27 +1397,21 @@ async fn another_spellings_release_elsewhere_leaves_the_originals_pool() -> Test
     )
     .await?;
     assert_eq!(upserted.id, configs[1]);
-    let targets: Vec<(Uuid, i32)> = sqlx::query_as(sql!(
-        "SELECT template_release_id, target_ready_slots
-         FROM kubernetes_pool_configs
-         WHERE template_release_id = ANY($1)
-         ORDER BY created_at, id"
-    ))
-    .bind(vec![original, elsewhere])
-    .fetch_all(&db.pool)
-    .await?;
+    let targets: Vec<(Uuid, i32)> = configs_oldest_first(&db.pool)
+        .await?
+        .into_iter()
+        .filter(|config| [original, elsewhere].contains(&config.template_release_id))
+        .map(|config| (config.template_release_id, config.target_ready_slots))
+        .collect();
     assert_eq!(targets, vec![(original, 1), (elsewhere, 3)]);
 
     disable_pool_config(&store, configs[1]).await?;
-    let enabled: Vec<(Uuid, bool)> = sqlx::query_as(sql!(
-        "SELECT template_release_id, enabled
-         FROM kubernetes_pool_configs
-         WHERE id = ANY($1)
-         ORDER BY created_at, id"
-    ))
-    .bind(&configs)
-    .fetch_all(&db.pool)
-    .await?;
+    let enabled: Vec<(Uuid, bool)> = configs_oldest_first(&db.pool)
+        .await?
+        .into_iter()
+        .filter(|config| configs.contains(&config.id))
+        .map(|config| (config.template_release_id, config.enabled))
+        .collect();
     assert_eq!(enabled, vec![(original, true), (elsewhere, false)]);
     Ok(())
 }
@@ -1381,11 +1424,7 @@ async fn another_spellings_release_elsewhere_leaves_the_originals_pool() -> Test
 async fn disabling_an_original_disables_every_twins_config_for_the_shape() -> TestResult {
     let db = pg_test_db().await?;
     insert_ready_pool_slot(&db.pool).await?;
-    let original: Uuid = sqlx::query_scalar(sql!(
-        "SELECT id FROM template_releases WHERE hash = 'sha256:newer-untagged'"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     sqlx::query(sql!(
         "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
     ))
@@ -1430,16 +1469,15 @@ async fn disabling_an_original_disables_every_twins_config_for_the_shape() -> Te
         template_release_id: None,
     };
     let state = |release: Uuid, memory_mib: i32| {
-        let pool = db.pool.clone();
+        let store = warm_pool_store(&db.pool);
         async move {
-            sqlx::query_as::<_, (bool, i32)>(sql!(
-                "SELECT enabled, target_ready_slots FROM kubernetes_pool_configs
-                 WHERE template_release_id = $1 AND vcpu = 4 AND memory_mib = $2"
-            ))
-            .bind(release)
-            .bind(memory_mib)
-            .fetch_one(&pool)
-            .await
+            let config = store
+                .release_configs_with_counts(&[release])
+                .await?
+                .into_iter()
+                .find(|config| config.vcpu == 4 && config.memory_mib == memory_mib)
+                .ok_or("no config of that release and shape")?;
+            TestResult::Ok((config.enabled, config.target_ready_slots))
         }
     };
 
@@ -1480,11 +1518,7 @@ async fn a_disable_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
     // The campaign's transaction, the disable's and the lock poll's.
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
     insert_ready_pool_slot(&db.pool).await?;
-    let original: Uuid = sqlx::query_scalar(sql!(
-        "SELECT id FROM template_releases WHERE hash = 'sha256:newer-untagged'"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
     sqlx::query(sql!(
         "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
@@ -1521,10 +1555,10 @@ async fn a_disable_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
     // The campaign's transaction, as the twin insert makes it: the template
     // row lock, then the twin.
     let mut campaign = db.pool.begin().await?;
-    sqlx::query(sql!(
-        "SELECT 1 FROM templates WHERE name = 'seed' FOR NO KEY UPDATE"
-    ))
-    .execute(&mut *campaign)
+    pplx_space_template_store::templates::lock_no_key_update(
+        &mut *campaign,
+        &pplx_space_template_model::TemplateName::parse("seed")?,
+    )
     .await?;
     let twin: Uuid = sqlx::query_scalar(sql!(
         "INSERT INTO template_releases (template_name, type, hash, created_at, execution_metadata)
@@ -1571,15 +1605,12 @@ async fn a_disable_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
     });
     assert_eq!(copied?, 1);
     assert_eq!(disabled?.id, config.id);
-    let enabled: Vec<(Uuid, bool)> = sqlx::query_as(sql!(
-        "SELECT template_release_id, enabled
-         FROM kubernetes_pool_configs
-         WHERE template_release_id = ANY($1)
-         ORDER BY created_at, id"
-    ))
-    .bind(vec![original, twin])
-    .fetch_all(&db.pool)
-    .await?;
+    let enabled: Vec<(Uuid, bool)> = configs_oldest_first(&db.pool)
+        .await?
+        .into_iter()
+        .filter(|config| [original, twin].contains(&config.template_release_id))
+        .map(|config| (config.template_release_id, config.enabled))
+        .collect();
     assert_eq!(enabled, vec![(original, false), (twin, false)]);
     Ok(())
 }
@@ -1655,11 +1686,7 @@ async fn an_upsert_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
     // The campaign's transaction, the upsert's and the lock poll's.
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
     insert_ready_pool_slot(&db.pool).await?;
-    let original: Uuid = sqlx::query_scalar(sql!(
-        "SELECT id FROM template_releases WHERE hash = 'sha256:newer-untagged'"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
     sqlx::query(sql!(
         "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
@@ -1696,15 +1723,11 @@ async fn an_upsert_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
         .await?;
     // A twin shares its original's storage locations; give it one.
     let location = "s3://templates/seed/newer-untagged?region=us-east-1".to_owned();
-    sqlx::query(sql!(
-        "INSERT INTO template_release_storage_locations
-             (template_release_id, storage_connection_string)
-         VALUES ($1, $2)"
-    ))
-    .bind(original)
-    .bind(&location)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_template_release_store::registration::insert_storage_location(
+        &db.pool, original, None, &location,
+    )
+    .await?
+    .ok_or("no such release")?;
     // The production insert, so the lock it takes and holds through the copy
     // is the one under test.
     let target = pplx_space_template_release_store::PartitionSelector {
@@ -1759,15 +1782,12 @@ async fn an_upsert_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
     });
     assert_eq!(copied?, 1);
     assert_eq!(upserted?.template_release_id, original);
-    let targets: Vec<(Uuid, i32)> = sqlx::query_as(sql!(
-        "SELECT template_release_id, target_ready_slots
-         FROM kubernetes_pool_configs
-         WHERE template_release_id = ANY($1)
-         ORDER BY created_at, id"
-    ))
-    .bind(vec![original, twin])
-    .fetch_all(&db.pool)
-    .await?;
+    let targets: Vec<(Uuid, i32)> = configs_oldest_first(&db.pool)
+        .await?
+        .into_iter()
+        .filter(|config| [original, twin].contains(&config.template_release_id))
+        .map(|config| (config.template_release_id, config.target_ready_slots))
+        .collect();
     assert_eq!(targets, vec![(original, 5), (twin, 5)]);
     Ok(())
 }
@@ -1814,20 +1834,7 @@ async fn a_pool_claim_takes_the_twins_slots_only_where_creates_boot_it() -> Test
     // Once the twin has a ready slot, the claim takes it.
     let twin_sandbox_id = SandboxId::new();
     let limits = DiskIoLimits::default();
-    let twin_config: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled,
-             disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec
-         )
-         VALUES ($1, 4, 2048, 1, 1, 1, 'space', true, $2, $3)
-         RETURNING id"
-    ))
-    .bind(twin)
-    .bind(i64::try_from(limits.max_operations_per_sec())?)
-    .bind(i64::try_from(limits.max_bandwidth_mib_per_sec())?)
-    .fetch_one(&db.pool)
-    .await?;
+    let twin_config = insert_manual_pool_config(&db.pool, "space", twin, 4, 2048, 1, true).await?;
     sqlx::query(sql!(
         "INSERT INTO kubernetes_pool_slots (
              config_id, template_release_id, reserved_sandbox_id, template_name,
@@ -1903,11 +1910,12 @@ async fn upsert_pool_config_rejects_encryptable_configs() -> TestResult {
         );
     }
 
-    let rows = sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT COUNT(*) FROM kubernetes_pool_configs WHERE encryptable"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let rows = warm_pool_store(&db.pool)
+        .list_configs_with_counts()
+        .await?
+        .iter()
+        .filter(|config| config.encryptable)
+        .count();
     assert_eq!(rows, 0, "no encryptable row may be persisted");
 
     Ok(())
@@ -1991,12 +1999,10 @@ async fn disable_pool_config_preserves_autoscaler_ownership() -> TestResult {
     disable_pool_config(&store, config_id).await?;
 
     // assert
-    let managed_by: String = sqlx::query_scalar(sql!(
-        "SELECT managed_by FROM kubernetes_pool_configs WHERE id = $1"
-    ))
-    .bind(config_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let managed_by = config_with_counts(&db.pool, config_id)
+        .await?
+        .managed_by
+        .as_str();
     assert_eq!(managed_by, "autoscaler");
     Ok(())
 }
@@ -2078,12 +2084,7 @@ async fn fixture_slot_state(
     pool: &PgPool,
     slot: &ReadyPoolSlotFixture,
 ) -> TestResult<Option<(String, Option<Uuid>)>> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT state, claim_id FROM kubernetes_pool_slots WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .fetch_optional(pool)
-    .await?)
+    reserved_slot_state(pool, slot.sandbox_id).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2128,12 +2129,12 @@ async fn postgres_admitted_claim_adopts_and_binds_the_exact_slot() -> TestResult
         fixture_slot_state(&db.pool, &slot).await?,
         Some(("bound".to_string(), Some(admitted.claim_id)))
     );
-    let executions: Vec<(i64, String, bool)> = sqlx::query_as(sql!(
-        "SELECT generation, pod_name, active FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .fetch_all(&db.pool)
-    .await?;
+    let executions: Vec<(i64, String, bool)> =
+        pplx_space_sandbox_store::debug_reads::executions(&db.pool, slot.sandbox_id)
+            .await?
+            .into_iter()
+            .map(|execution| (execution.generation, execution.pod_name, execution.active))
+            .collect();
     assert_eq!(
         executions,
         vec![(1, "space-sbx-pooled-g1".to_string(), true)]
@@ -2854,11 +2855,20 @@ async fn a_pinned_pool_targets_the_digest_original(#[case] twins: bool) -> TestR
     use pplx_space_template_store::test_support::tag_release;
     const TEMPLATE: &str = "spelling-pairs";
     let db = pg_test_db().await?;
-    sqlx::query(sql!("INSERT INTO templates (id, name) VALUES ($1, $2)"))
-        .bind(Uuid::now_v7())
-        .bind(TEMPLATE)
-        .execute(&db.pool)
-        .await?;
+    pplx_space_template_store::templates::insert_if_absent(
+        &db.pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: TEMPLATE,
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("template already exists")?;
     if twins {
         sqlx::query(sqlx::AssertSqlSafe(sql!(format!(
             "DROP INDEX IF EXISTS {OLD_INDEX}"

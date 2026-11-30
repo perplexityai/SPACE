@@ -24,6 +24,10 @@ use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 
 const PODS_PATH: &str = "/api/v1/namespaces/space/pods";
 
+/// The age limit the execution reads take for their `create_age_expired`
+/// flag, which these tests don't read.
+const IGNORED_AGE_SECS: i64 = 0;
+
 fn worker_node() -> Node {
     Node {
         metadata: kube::api::ObjectMeta {
@@ -229,12 +233,12 @@ async fn reflector_resolves_pod_ip_without_kube_gets_or_watches(
         }
     };
     assert_eq!((ip, source), (PodIp::parse(expected.0)?, expected.1));
-    let stored_node: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT k8s_node_name FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let stored_node = pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 1)
+        .ok_or("no generation-1 execution")?
+        .k8s_node_name;
     assert_eq!(stored_node.as_deref(), Some(WORKER_NODE));
     Ok(())
 }
@@ -560,12 +564,13 @@ async fn stale_waiter_fallback_preserves_replacement_execution(
     if case != StaleWaiterGuardCase::SameGenerationCreatingReplacement404 {
         assert_no_kube_gets_or_watches(&log);
     }
-    let active_state: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(&db.pool)
-    .await?;
+    let active_state = pplx_space_sandbox_store::k8s_executions::active_execution(
+        &db.pool,
+        sandbox_id,
+        IGNORED_AGE_SECS,
+    )
+    .await?
+    .map(|execution| execution.state);
     assert!(
         active_state.is_some(),
         "replacement execution must stay active"

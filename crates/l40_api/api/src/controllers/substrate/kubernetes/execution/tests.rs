@@ -207,12 +207,12 @@ async fn pre_wake_restore_annotation_get_503_keeps_restoring_and_releases_lease(
 
     let after_503 = substrate.store.require_sandbox(sandbox_id).await?;
     assert_eq!(after_503.lifecycle, "restoring");
-    let failed_redrive_token: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT restore_lease_token FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let mut tx = db.pool.begin().await?;
+    let failed_redrive_token =
+        pplx_space_sandbox_store::restore_lease::lock_restore_lease_token(&mut *tx, sandbox_id)
+            .await?
+            .ok_or("no sandbox row")?;
+    tx.commit().await?;
     assert_ne!(failed_redrive_token, Some(initial_token));
 
     // Once the scripted pod GET recovers, the next attempt immediately claims a

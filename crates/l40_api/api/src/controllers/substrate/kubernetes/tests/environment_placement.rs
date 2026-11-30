@@ -50,19 +50,8 @@ async fn sandbox(
             None => serde_json::json!({"components": []}),
         })
     };
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id) VALUES ($1, 'seed', $2)
-         ON CONFLICT (name) DO NOTHING"
-    ))
-    .bind(uuid::Uuid::now_v7())
-    .bind(SEED_ORG_ID)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "DELETE FROM template_releases WHERE template_name = 'seed'"
-    ))
-    .execute(pool)
-    .await?;
+    seed_template(pool).await?;
+    pplx_space_template_release_store::removal::delete_releases_of_template(pool, "seed").await?;
     sqlx::query(sql!(
         "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
          VALUES ('seed', 'fc', $1, $2)"
@@ -109,13 +98,34 @@ async fn sandbox(
     })
 }
 
+/// Template `seed` in the seed org: generic, present, with a deny-all
+/// network policy. A template of that name already there is kept.
+pub(crate) async fn seed_template(pool: &sqlx::PgPool) -> Result<(), BoxError> {
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: "seed",
+            description: None,
+            org_id: Some(pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID)),
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// The id of the release [`sandbox`] registers.
 async fn seed_release(pool: &sqlx::PgPool) -> Result<uuid::Uuid, BoxError> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT id FROM template_releases WHERE template_name = 'seed'"
-    ))
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        pplx_space_template_release_store::registration::first_registered_release_id(
+            pool, "seed", HASH,
+        )
+        .await?
+        .ok_or("no release of seed")?,
+    )
 }
 
 fn restore() -> PodCreateContext<'static> {
@@ -609,21 +619,29 @@ async fn hold_build_at(
 ) -> Result<(), BoxError> {
     let holder = NodeId::new();
     insert_ready_worker_node(pool, holder).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_template_inventory (
-             node_id, template_name, content_hash, runtime, arch,
-             has_base_snapshot, vcpu, memory_mib, guest_os,
-             state_format_name, state_format_version, execution_metadata
-         )
-         VALUES ($1, 'seed', $2, 'fc', 'aarch64', TRUE, 1, 512, 'linux',
-                 'firecracker-snapshot', '9.0.0',
-                 jsonb_build_object('environment', $3::TEXT))"
-    ))
-    .bind(holder)
-    .bind(content_hash)
-    .bind(environment)
-    .execute(pool)
+    // The holder's publication of the one build, as a node's inventory
+    // upload records it.
+    let accepted = pplx_space_node_template_inventory_store::upsert_published_templates(
+        pool,
+        holder,
+        &serde_json::json!([{
+            "template_name": "seed",
+            "content_hash": content_hash,
+            "runtime": "fc",
+            "arch": "aarch64",
+            "has_base_snapshot": true,
+            "vcpu": 1,
+            "memory_mib": 512,
+            "guest_os": "linux",
+            "state_format_name": "firecracker-snapshot",
+            "state_format_version": "9.0.0",
+            "execution_metadata": { "environment": environment }
+        }]),
+    )
     .await?;
+    if !matches!(accepted.as_slice(), [build] if build.first_seen && build.changed) {
+        return Err("the holder's build was not recorded as new".into());
+    }
     Ok(())
 }
 
@@ -945,12 +963,7 @@ async fn a_stopped_replacement_requires_its_pinned_disk_environment_while_restor
     .execute(&db.pool)
     .await?;
     // The source node's deletion takes the published execution with it.
-    sqlx::query(sql!(
-        "DELETE FROM sandbox_observed_states WHERE sandbox_id = $1"
-    ))
-    .bind(restoring.id)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_sandbox_teardown::observed_states::delete(&db.pool, restoring.id).await?;
     assert_eq!(
         substrate
             .resolve_pod_environment(&restoring, &pinned())
@@ -1033,13 +1046,13 @@ async fn a_materialized_on_demand_pod_requires_its_release_environment() -> Resu
               WHERE snapshot_id IN (SELECT id FROM snapshots WHERE sandbox_id = $1)"
         ),
         sql!("DELETE FROM snapshots WHERE sandbox_id = $1"),
-        sql!("DELETE FROM sandbox_observed_states WHERE sandbox_id = $1"),
     ] {
         sqlx::query(statement)
             .bind(seeded.id)
             .execute(&db.pool)
             .await?;
     }
+    pplx_space_sandbox_teardown::observed_states::delete(&db.pool, seeded.id).await?;
     // `ensure_pod_exists` builds from the row it re-reads.
     sqlx::query(sql!(
         "UPDATE sandboxes SET template_id = 'seed', content_hash = $2 WHERE id = $1"
@@ -1186,17 +1199,15 @@ async fn a_stopped_start_requires_its_disk_environment_after_the_published_execu
     substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
     let stopped = sandbox(&db.pool, "stopped", Some(E0), Some(E0), Some(E0)).await?;
     let artifact_id = pplx_space_snapshot_model::LocalArtifactId::new();
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'disk',
-                current_local_artifact_origin = 'stop'
-          WHERE id = $1"
-    ))
-    .bind(stopped.id)
-    .bind(artifact_id.as_uuid())
-    .execute(&db.pool)
+    let mut tx = db.pool.begin().await?;
+    pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+        &mut *tx,
+        stopped.id,
+        Some((artifact_id, pplx_space_snapshot_model::ArtifactKind::Disk)),
+        pplx_space_snapshot_model::ArtifactOrigin::Stop,
+    )
     .await?;
+    tx.commit().await?;
     sqlx::query(sql!(
         "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
                                 local_artifact_id, artifact_kind, artifact_origin,
@@ -1212,12 +1223,7 @@ async fn a_stopped_start_requires_its_disk_environment_after_the_published_execu
     ))
     .execute(&db.pool)
     .await?;
-    sqlx::query(sql!(
-        "DELETE FROM sandbox_observed_states WHERE sandbox_id = $1"
-    ))
-    .bind(stopped.id)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_sandbox_teardown::observed_states::delete(&db.pool, stopped.id).await?;
 
     assert_eq!(
         substrate

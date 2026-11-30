@@ -506,13 +506,17 @@ type ActivationIds = (Option<Uuid>, Option<Uuid>);
 
 /// The [`ActivationIds`] of the active execution.
 async fn activation_ids(pool: &PgPool, sandbox_id: SandboxId) -> Result<ActivationIds, BoxError> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT activation_attempt_id, route_activation_id FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
+    let execution = pplx_space_sandbox_store::k8s_executions::active_execution(
+        pool,
+        sandbox_id,
+        IGNORED_AGE_SECS,
+    )
+    .await?
+    .ok_or("no active execution")?;
+    Ok((
+        execution.activation_attempt_id.map(|id| id.as_uuid()),
+        execution.route_activation_id.map(|id| id.as_uuid()),
     ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 /// Started adoption leaves the route-adoption Wake to the worker's own

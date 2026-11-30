@@ -166,12 +166,11 @@ async fn a_user_restore_off_a_blocked_environment_wakes_by_the_upgrade() -> Resu
     let authorization = upgrade.authorization.as_ref().unwrap();
     assert!(authorization.memory_loss, "{authorization:?}");
     // The node boots only the checkpoint the decision read.
-    let pinned: Option<uuid::Uuid> = sqlx::query_scalar(sql!(
-        "SELECT current_local_artifact_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let pinned = pplx_space_sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?
+        .current_local_artifact_id
+        .map(|artifact| artifact.as_uuid());
     assert_eq!(
         upgrade.checkpoint_local_artifact_id,
         Some(pinned.expect("the subject pins its checkpoint").to_string())
@@ -241,11 +240,10 @@ async fn a_stranded_sandbox_is_refused_before_any_wake_and_its_restore_released(
     assert!(worker.received.lock().unwrap().is_empty());
     // The refusal reverts the restore claim, so the sandbox stays restorable
     // once an operator acts.
-    let lifecycle: String =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = pplx_space_sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?
+        .lifecycle;
     assert_eq!(lifecycle, SandboxLifecycle::Suspended.as_str());
     Ok(())
 }

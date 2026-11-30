@@ -8,9 +8,11 @@ use k8s_openapi::api::core::v1::{
     PodSpec as K8sPodSpec,
 };
 use pplx_space_accounts::NodeId;
+use pplx_space_k8s_node_id::Ec2InstanceId;
 use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::locks::share_lock_k8s_identity;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
@@ -55,21 +57,24 @@ fn node(provider_id: Option<&str>) -> Node {
 /// instance `i-0000000a`.
 async fn seed(pool: &PgPool) -> TestResult<NodeId> {
     let node_id = space_k8s_node_id(NODE_NAME, NodeRole::Worker.as_str());
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.70'::INET, 'worker', 'k8s', 'ready')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    let instance_id = Ec2InstanceId::parse("i-0000000a").ok_or("static instance id parses")?;
+    let mut tx = pool.begin().await?;
+    register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id,
+            name: NODE_NAME,
+            uid: "uid-1",
+            role: NodeRole::Worker,
+            address: Some("10.0.0.70"),
+            state: "ready",
+            manage_state: true,
+            instance_id: Some(&instance_id),
+        },
+        |_| {},
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid, instance_id)
-         VALUES ($1, $2, 'uid-1', 'i-0000000a')"
-    ))
-    .bind(node_id)
-    .bind(NODE_NAME)
-    .execute(pool)
-    .await?;
+    tx.commit().await?;
     Ok(node_id)
 }
 
@@ -77,12 +82,12 @@ type Recorded = (Option<String>, Option<String>);
 
 /// The row's `(k8s_node_uid, instance_id)`.
 async fn recorded(pool: &PgPool, node_id: NodeId) -> TestResult<Recorded> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT k8s_node_uid, instance_id FROM node_k8s WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?)
+    let mut tx = pool.begin().await?;
+    let recorded = share_lock_k8s_identity(&mut *tx, node_id)
+        .await?
+        .ok_or("no node_k8s row")?;
+    tx.commit().await?;
+    Ok(recorded)
 }
 
 fn expected(instance_id: Option<&str>) -> Recorded {

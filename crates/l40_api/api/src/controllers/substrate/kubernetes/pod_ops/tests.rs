@@ -709,6 +709,10 @@ mod stopped_restore_plan_tests {
     use sqlx::PgPool;
     use std::sync::Mutex;
 
+    /// The execution-ownership window the restore-gate read takes, which
+    /// this module's tests don't read.
+    const IGNORED_AGE_SECS: i64 = 0;
+
     /// A stopped start restores from its source node, so it sweeps its prior
     /// generation's pods too. While one stays after its delete is accepted,
     /// every retry defers without minting an execution.
@@ -777,11 +781,9 @@ mod stopped_restore_plan_tests {
         }
 
         assert!(captured_pod_creates.lock().unwrap().is_empty());
-        let executions: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1")
-                .bind(sandbox_id)
-                .fetch_one(&pool)
-                .await?;
+        let executions = pplx_space_sandbox_store::debug_reads::executions(&pool, sandbox_id)
+            .await?
+            .len();
         assert_eq!(
             executions, 1,
             "a deferred start must not leave a replaced execution per retry"
@@ -1429,14 +1431,20 @@ mod stopped_restore_plan_tests {
             result.as_ref().err()
         );
 
-        let (lifecycle, marker, lease_token): (String, Option<String>, Option<Uuid>) =
-            sqlx::query_as(
-                "SELECT lifecycle, evacuation_restore_target, restore_lease_token
-                   FROM sandboxes WHERE id = $1",
-            )
-            .bind(sandbox_id)
-            .fetch_one(&pool)
-            .await?;
+        let mut tx = pool.begin().await?;
+        let gate = pplx_space_sandbox_store::restore_lease::restore_ownership_snapshot(
+            &mut *tx,
+            sandbox_id,
+            IGNORED_AGE_SECS,
+        )
+        .await?
+        .ok_or("no sandbox row")?;
+        let lease_token =
+            pplx_space_sandbox_store::restore_lease::lock_restore_lease_token(&mut *tx, sandbox_id)
+                .await?
+                .ok_or("no sandbox row")?;
+        tx.commit().await?;
+        let (lifecycle, marker) = (gate.lifecycle, gate.evacuation_restore_target);
         assert_eq!(
             (lifecycle.as_str(), marker.as_deref(), lease_token),
             ("restoring", Some("stopped"), None),

@@ -382,6 +382,25 @@ async fn suspend_artifact_id(
     .flatten())
 }
 
+/// Mark `artifact` as the sandbox's current full suspend artifact: the
+/// marker a node's suspend publication sets.
+async fn mark_suspend_artifact(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    artifact: LocalArtifactId,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+        &mut *tx,
+        sandbox_id,
+        Some((artifact, ArtifactKind::Full)),
+        pplx_space_snapshot_model::ArtifactOrigin::Suspend,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// A ready worker node-api pod on [`WORKER_NODE`] that advertises `port`.
 pub(super) fn node_api_pod(port: u16) -> Pod {
     let mut pod = node_api_pod_on_node("space-worker-node-a", WORKER_NODE);
@@ -501,17 +520,7 @@ async fn suspend_execution_resumes_retirement_of_a_committed_suspend() -> TestRe
         kind: ArtifactKind::Full,
     };
     insert_test_sandbox_row(&db.pool, sandbox_id, "suspending").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(artifact.id.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    mark_suspend_artifact(&db.pool, sandbox_id, artifact.id).await?;
     insert_execution(
         &db.pool,
         sandbox_id,
@@ -555,17 +564,7 @@ async fn substrate_suspend_finishes_after_its_waiter_disconnects() -> TestResult
     let pod_name = "space-sbx-detached-suspend-g1";
     let artifact = LocalArtifactId::new();
     insert_test_sandbox_row(&db.pool, sandbox_id, "suspending").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(artifact.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    mark_suspend_artifact(&db.pool, sandbox_id, artifact).await?;
     insert_execution(
         &db.pool,
         sandbox_id,
@@ -637,12 +636,19 @@ async fn insert_durable_suspend_snapshot(
     artifact: LocalArtifactId,
 ) -> TestResult {
     let node_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'k8s', 'ready')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    // The Direct registry's insert, used for its column set: no Kubernetes
+    // verb writes a `nodes` row without its `node_k8s` row.
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        pplx_space_accounts::NodeId::from_uuid(node_id),
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
