@@ -2,7 +2,11 @@ use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::admin_node;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_fixtures::{
+    DbTime, Lifecycle, SandboxForce, SandboxSeed, force_sandbox, seed_sandbox,
+};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::debug_reads::record;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 use pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location;
@@ -12,7 +16,7 @@ use pplx_space_template_store::templates;
 use std::sync::{Arc, Mutex};
 
 use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, insert_pool_slot_receipt, pg_test_db, pool_slot_receipt_state,
+    SEED_ORG_ID, insert_pool_slot_receipt, pg_test_db, pool_slot_receipt_state,
     publish_ready_disk_artifact, try_pg_test_db,
 };
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
@@ -22,6 +26,31 @@ use uuid::Uuid;
 use super::*;
 
 use pplx_space_test_env::TestResult;
+
+/// The stores' tests prune with a seven-day retention; their rows' ages are
+/// in days.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A sandbox row in `lifecycle` that `managed_by` manages, created and last
+/// updated `age` ago.
+async fn seed_aged_sandbox(
+    pool: &sqlx::PgPool,
+    managed_by: SubstrateKind,
+    lifecycle: Lifecycle,
+    age: Duration,
+) -> TestResult<SandboxId> {
+    Ok(seed_sandbox(
+        pool,
+        SandboxSeed {
+            managed_by,
+            lifecycle,
+            created_at: DbTime::Ago(age),
+            updated_at: DbTime::Ago(age),
+            ..SandboxSeed::default()
+        },
+    )
+    .await?)
+}
 
 /// A `deleted` worker `managed_by` manages, at `10.0.0.1`.
 async fn insert_deleted_node(
@@ -211,30 +240,21 @@ async fn store_prunes_expired_deleted_sandbox_and_its_warm_pool_receipt() -> Tes
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let old_sandbox = SandboxId::new();
-    let recent_sandbox = SandboxId::new();
-    for (sandbox_id, aged_interval) in [(old_sandbox, "8 days"), (recent_sandbox, "1 hour")] {
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation, created_at, updated_at
-             )
-             VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 '00000000-0000-0000-0000-000000000001',
-                 'k8s',
-                 'deleted',
-                 'unplaced',
-                 1,
-                 NOW() - $2::INTERVAL,
-                 NOW() - $2::INTERVAL
-             )"
-        ))
-        .bind(sandbox_id)
-        .bind(aged_interval)
-        .execute(&db.pool)
-        .await?;
+    let old_sandbox = seed_aged_sandbox(
+        &db.pool,
+        SubstrateKind::Kubernetes,
+        StoredSandboxLifecycle::Deleted.into(),
+        8 * DAY,
+    )
+    .await?;
+    let recent_sandbox = seed_aged_sandbox(
+        &db.pool,
+        SubstrateKind::Kubernetes,
+        StoredSandboxLifecycle::Deleted.into(),
+        Duration::from_secs(60 * 60),
+    )
+    .await?;
+    for sandbox_id in [old_sandbox, recent_sandbox] {
         insert_pool_slot_receipt(&db.pool, sandbox_id, "bound").await?;
     }
 
@@ -264,21 +284,12 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
     let db = pg_test_db().await?;
     let mut sandboxes = Vec::new();
     for _ in 0..2 {
-        let sandbox_id = SandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation, created_at, updated_at
-             )
-             VALUES (
-                 $1, $2, $3, 'space', 'deleted', 'unplaced', 1,
-                 NOW() - INTERVAL '8 days', NOW() - INTERVAL '8 days'
-             )"
-        ))
-        .bind(sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .execute(&db.pool)
+        let sandbox_id = seed_aged_sandbox(
+            &db.pool,
+            SubstrateKind::Space,
+            StoredSandboxLifecycle::Deleted.into(),
+            8 * DAY,
+        )
         .await?;
         sandboxes.push(sandbox_id);
     }
@@ -339,47 +350,50 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
     }
     // The fixture's pin update touched `updated_at`; age the row past
     // retention again.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET updated_at = NOW() - INTERVAL '8 days' WHERE id = $1"
-    ))
-    .bind(sandboxes[0])
-    .execute(&db.pool)
+    force_sandbox(
+        &db.pool,
+        sandboxes[0],
+        SandboxForce {
+            updated_at: Some(DbTime::Ago(8 * DAY)),
+            ..SandboxForce::default()
+        },
+    )
     .await?;
     // Rows outside the candidate set keep their attached locations: a
     // tombstone still inside retention and an aged row in another lifecycle.
     let mut kept = Vec::new();
-    for (lifecycle, age, storage_uri) in [
+    for (stored, age, storage_uri) in [
         (
-            "deleted",
-            "1 day",
+            StoredSandboxLifecycle::Deleted,
+            DAY,
             "s3://snapshots/tombstone-inside-retention",
         ),
-        ("stopped", "8 days", "s3://snapshots/stopped-past-retention"),
+        (
+            StoredSandboxLifecycle::Live(SandboxLifecycle::Stopped),
+            8 * DAY,
+            "s3://snapshots/stopped-past-retention",
+        ),
     ] {
-        let sandbox_id = SandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation
-             )
-             VALUES ($1, $2, $3, 'space', $4, 'unplaced', 1)"
-        ))
-        .bind(sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(lifecycle)
-        .execute(&db.pool)
+        let sandbox_id = seed_sandbox(
+            &db.pool,
+            SandboxSeed {
+                lifecycle: stored.into(),
+                ..SandboxSeed::default()
+            },
+        )
         .await?;
         publish_ready_disk_artifact(&db.pool, sandbox_id, LocalArtifactId::new(), storage_uri)
             .await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET updated_at = NOW() - $2::INTERVAL WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(age)
-        .execute(&db.pool)
+        force_sandbox(
+            &db.pool,
+            sandbox_id,
+            SandboxForce {
+                updated_at: Some(DbTime::Ago(age)),
+                ..SandboxForce::default()
+            },
+        )
         .await?;
-        kept.push((lifecycle, sandbox_id, storage_uri));
+        kept.push((stored.as_str(), sandbox_id, storage_uri));
     }
 
     let report = TombstoneRetentionStore::new(db.pool.clone())
@@ -481,22 +495,12 @@ async fn store_prunes_only_expired_deleted_sandboxes_of_every_stored_lifecycle()
     let mut rows = Vec::new();
     for &(stored, [(_, pruned)]) in &matrix {
         let pruned = pruned.applies();
-        let sandbox_id = SandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation, created_at, updated_at
-             )
-             VALUES (
-                 $1, $2, $3, 'k8s', $4, 'unplaced', 1,
-                 NOW() - INTERVAL '8 days', NOW() - INTERVAL '8 days'
-             )"
-        ))
-        .bind(sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(stored)
-        .execute(&db.pool)
+        let sandbox_id = seed_aged_sandbox(
+            &db.pool,
+            SubstrateKind::Kubernetes,
+            Lifecycle::Text(stored.to_owned()),
+            8 * DAY,
+        )
         .await?;
         rows.push((stored, sandbox_id, pruned));
     }
@@ -539,19 +543,14 @@ async fn store_keeps_direct_tombstone_pinned_only_by_target_node() -> TestResult
     .bind(node_id)
     .execute(&db.pool)
     .await?;
-    let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle,
-             active_node_id, target_node_id, network_policy_generation
-         )
-         VALUES ($1, $2::uuid, $3::uuid, 'space', 'suspended', NULL, $4, 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(node_id)
-    .execute(&db.pool)
+    let sandbox_id = seed_sandbox(
+        &db.pool,
+        SandboxSeed {
+            lifecycle: SandboxLifecycle::Suspended.into(),
+            target_node_id: Some(node_id),
+            ..SandboxSeed::default()
+        },
+    )
     .await?;
 
     let store = TombstoneRetentionStore::new(db.pool.clone());
@@ -562,11 +561,14 @@ async fn store_keeps_direct_tombstone_pinned_only_by_target_node() -> TestResult
         "target-only-pinned tombstone must survive the prune"
     );
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'deleted' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    force_sandbox(
+        &db.pool,
+        sandbox_id,
+        SandboxForce {
+            lifecycle: Some(StoredSandboxLifecycle::Deleted.into()),
+            ..SandboxForce::default()
+        },
+    )
     .await?;
     let report = store.prune_tombstones(retention, 100).await?;
     assert_eq!(

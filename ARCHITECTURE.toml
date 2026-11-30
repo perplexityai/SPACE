@@ -285,6 +285,8 @@ allow = [
   "**/*_test_fixture.rs",
   "**/scripted_test_doubles.rs",
   "crates/test_support/db/test/fixtures/**",
+  # the storage test crate for sandbox seeds no store verb can write
+  "crates/test_support/sandbox/fixtures/**",
 ]
 
 [rules.pattern_ratchet.sandbox_writes.no_crossing]       # only allowed and listed files may match

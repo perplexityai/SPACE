@@ -1,0 +1,95 @@
+//! Raw writes of `sandboxes` and `sandbox_k8s_executions` rows for tests,
+//! for the states that are real but that no store verb can put a row into
+//! from a test.
+//!
+//! Three kinds of state need one:
+//!
+//! - **Time passed.** A tombstone eight days old, a transition stuck for two
+//!   hours, an execution created an hour ago. Production code reaches these
+//!   by waiting; a test backdates a timestamp instead.
+//! - **A crash mid-transition.** A row left half-way by a process that died
+//!   between two writes, which no single verb leaves behind.
+//! - **A row an older release wrote.** A value or column combination the
+//!   current code no longer writes but still reads, such as a lifecycle
+//!   outside the stored vocabulary.
+//!
+//! [`seed_sandbox`] and [`seed_execution`] insert a row; [`force_sandbox`]
+//! and [`force_execution`] patch one with no guard. A test should reach a
+//! state through `pplx-space-sandbox-store`'s verbs whenever one can produce
+//! it, and use these only for what none can: a fixture write proves nothing
+//! about the path that would have written the row, and a guard the verbs
+//! keep is a guard a fixture skips.
+//!
+//! This crate is reachable only through `[dev-dependencies]`
+//! (`crates/test_support/AGENTS.md`). Every statement is whole at its query
+//! site with a `sql!` locator, and runs on `pplx-space-postgres-pool`'s
+//! [`Executor`]: the pool, an open [`Tx`](pplx_space_postgres_pool::Tx), or
+//! a test's `sqlx` pool.
+//!
+//! # Timestamps
+//!
+//! A timestamp is a [`DbTime`], an offset from the database's `NOW()`, not
+//! an absolute instant. The states these fixtures stand in for are ages
+//! ("deleted eight days ago", "stuck in `suspending` for two hours") that the
+//! code under test measures against the database clock, as
+//! `NOW() - retention` and similar predicates do. An offset keeps the fixture
+//! on that clock, as the `NOW() - INTERVAL '8 days'` statements it replaces
+//! were; an `OffsetDateTime` from the test process would compare two clocks.
+//! All offsets in one statement share its `NOW()`, so two ages of one row
+//! differ by exactly the difference of their offsets.
+//!
+//! # Triggers
+//!
+//! The fixtures write through the tables' triggers: a force is a real
+//! `UPDATE`. On `sandboxes` that means a force that changes `lifecycle` also
+//! stamps `lifecycle_changed_at` with `NOW()` and may clear the restore
+//! lease and `preserve_local_artifact_on_restore_failure`, the evacuation
+//! restore target with its restore attempt count and next attempt time, and
+//! `command_ready_pending`; and a force that changes the row moves
+//! `updated_at` to `NOW()` unless it sets `updated_at` to a value other than
+//! the row's current one. `NOW()` is the start time of the transaction, so
+//! inside one transaction, forcing `updated_at` to the value the row already
+//! holds does not count. To backdate a timestamp a trigger stamps, force it
+//! in a second call after the change. See [`SandboxForce`].
+
+use std::time::Duration;
+
+pub use pplx_space_postgres_pool::{DbError, Executor};
+
+mod executions;
+mod sandboxes;
+
+pub use executions::{ExecutionForce, ExecutionSeed, force_execution, seed_execution};
+pub use sandboxes::{Lifecycle, Placement, SandboxForce, SandboxSeed, force_sandbox, seed_sandbox};
+
+/// A timestamp relative to the database clock: `NOW()`, the start time of
+/// the transaction that writes it, moved back or forward by a duration. See
+/// the crate docs for why a fixture takes an offset rather than an instant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DbTime {
+    /// `NOW()` itself, what a column default writes.
+    #[default]
+    Now,
+    /// That long before `NOW()`: an age, such as a tombstone's.
+    Ago(Duration),
+    /// That long after `NOW()`: a time still ahead.
+    FromNow(Duration),
+}
+
+impl DbTime {
+    /// The offset from `NOW()` in microseconds, the unit of a Postgres
+    /// `timestamptz`, which every statement here binds as
+    /// `NOW() + $n * INTERVAL '1 microsecond'`. An offset that puts the time
+    /// outside `timestamptz`'s range fails the statement.
+    fn offset_micros(self) -> i64 {
+        let micros = |duration: Duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX);
+        match self {
+            Self::Now => 0,
+            Self::Ago(age) => -micros(age),
+            Self::FromNow(ahead) => micros(ahead),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
