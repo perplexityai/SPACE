@@ -111,6 +111,10 @@
 //! would. Cheap requests omit node-manager's orphan inventory. Requests for
 //! full evidence use a lower-priority diagnostic scan, refuse incomplete
 //! evidence and confirm stable planner reads before returning a receipt.
+//! Consumers must treat UNSPECIFIED and unknown lifecycle, cleanup, finding,
+//! and pending-reason enum values as unsupported evidence, never as safe.
+//! `reason_code` is populated in cheap previews and live reports too; it does
+//! not imply the presence of a full-evidence receipt.
 //! A sealed node refuses it with `FailedPrecondition`, naming the
 //! generation it is sealed under, and one preview runs at a time: another
 //! fails at once with `Aborted` and the same marker as a `DrainNode` call.

@@ -51,9 +51,10 @@ impl EvidenceError {
     }
 
     fn node_status(status: Status) -> Status {
-        match status.code() {
-            tonic::Code::Internal => Self::NodeReadFailed.mark(status),
-            _ => Self::RecheckRequired.mark(status),
+        if status.code() == tonic::Code::Internal {
+            Self::NodeReadFailed.mark(status)
+        } else {
+            status
         }
     }
 }
@@ -83,7 +84,8 @@ impl PlanReads {
     /// The reads with the drain's `work`, read before them, to plan from.
     pub(super) fn with_work(mut self, work: DrainWork) -> Self {
         self.inputs.running = work.running;
-        self.inputs.disk_headroom = work.disk_headroom;
+        // Full previews require a successful read before reaching this fallback.
+        self.inputs.disk_headroom = work.disk_headroom.unwrap_or(Some(0));
         self
     }
 }
@@ -99,7 +101,7 @@ pub(super) struct DrainWork {
     /// The bytes of cache disk the drain may commit to new snapshots
     /// ([`drain_disk_headroom`]); `None` when the node admits cache
     /// allocations without measuring.
-    pub(super) disk_headroom: Option<u64>,
+    pub(super) disk_headroom: Result<Option<u64>, Arc<DiskReadError>>,
 }
 
 impl SandboxManagerService {
@@ -195,6 +197,15 @@ impl SandboxManagerService {
         &self,
         request: Request<PreviewDrainNodeRequest>,
     ) -> Result<Response<PreviewDrainNodeResponse>, Status> {
+        self.preview_drain_node_with_work(request, self.read_drain_work())
+            .await
+    }
+
+    pub(super) async fn preview_drain_node_with_work(
+        &self,
+        request: Request<PreviewDrainNodeRequest>,
+        work: impl std::future::Future<Output = DrainWork>,
+    ) -> Result<Response<PreviewDrainNodeResponse>, Status> {
         // It changes nothing, but answers what a drain would find on the
         // whole node, so it takes the drain's authority.
         self.authorize_peer(&request, "PreviewDrainNode", ALLOW_NODE_DRAIN)?;
@@ -220,8 +231,9 @@ impl SandboxManagerService {
         // from one.
         let span = tracing::info_span!("drain_node_preview", preview = true);
         let response = tokio::time::timeout(timeout, async {
-            let work = self.read_drain_work().instrument(span.clone()).await;
+            let work = work.instrument(span.clone()).await;
             if include_orphan_inventory {
+                work.require_disk_read()?;
                 let first = self
                     .read_plan_reads()
                     .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
@@ -264,18 +276,24 @@ impl SandboxManagerService {
         orphans: OrphanFindings,
         work: DrainWork,
     ) -> Result<PreviewDrainNodeResponse, Status> {
-        use crate::proto::{DrainFinding, DrainFindingCode, DrainPreviewEvidence};
+        use crate::proto::{DrainFindingCode, DrainPreviewEvidence};
         self.refuse_preview_while_sealed()?;
-        let _guards = first
+        work.require_disk_read()?;
+        let guards = first
             .rows
             .iter()
             .map(|row| {
                 self.write_gate
                     .try_lock_for_read(&row.sandbox_id, write_gate::Reader::DrainConfirm)
-                    .ok_or_else(|| Status::aborted("drain preview artifacts are busy; retry"))
+                    .ok_or_else(|| {
+                        EvidenceError::RecheckRequired
+                            .mark(Status::aborted("drain preview artifacts are busy; retry"))
+                    })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let again = self.read_plan_reads().map_err(Status::internal)?;
+        let again = self
+            .read_plan_reads()
+            .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
         if first.rows != again.rows
             || first.entered != again.entered
             || first.inputs.local_only != again.inputs.local_only
@@ -284,12 +302,15 @@ impl SandboxManagerService {
             || seal != self.activation_seal.status()
             || work.running != self.drain_actions.running()
         {
-            return Err(Status::aborted("drain preview evidence changed; retry"));
+            return Err(EvidenceError::RecheckRequired
+                .mark(Status::aborted("drain preview evidence changed; retry")));
         }
         self.refuse_preview_while_sealed()?;
+        drop(guards);
         let ids = row_ids(&first.rows);
         let mut findings: Vec<_> = orphans
             .evidence
+            .unwrap_or_default()
             .into_iter()
             .filter(|finding| {
                 !matches!(
@@ -301,23 +322,12 @@ impl SandboxManagerService {
                     .is_some_and(|id| ids.contains(id))
             })
             .collect();
-        for (sandbox_id, artifacts) in &first.inputs.local_only {
-            if !ids.contains(sandbox_id) {
-                for (artifact, _) in artifacts {
-                    findings.push(DrainFinding {
-                        code: DrainFindingCode::RowlessArtifact as i32,
-                        sandbox_id: Some(sandbox_id.clone()),
-                        detail: format!("local-only artifact {artifact} of sandbox {sandbox_id} has no sandbox row"),
-                    });
-                }
-            }
-        }
+        let reads = first.with_work(work);
+        let mut plan = plan_with_findings(&reads.rows, &reads.inputs, Some(&mut findings));
         let evidence = DrainPreviewEvidence {
-            rows: first.rows.iter().map(DrainRow::evidence).collect(),
+            rows: reads.rows.iter().map(DrainRow::evidence).collect(),
             findings,
         };
-        let reads = first.with_work(work);
-        let mut plan = plan(&reads.rows, &reads.inputs);
         fold_scans(
             &mut plan,
             &ids,
@@ -354,7 +364,12 @@ impl SandboxManagerService {
         let running = self.drain_actions.running();
         DrainWork {
             running,
-            disk_headroom: read_disk_headroom().await,
+            disk_headroom: read_disk_headroom(
+                pplx_space_node_disk_admission::CacheDiskAdmissionConfig::from_env(),
+                pplx_space_node_disk_admission::read_cache_disk_measurement,
+            )
+            .await
+            .map_err(Arc::new),
         }
     }
 
@@ -593,7 +608,10 @@ impl SandboxManagerService {
         &self,
         mode: InventoryMode,
     ) -> Result<OrphanFindings, Status> {
-        let mut findings = OrphanFindings::default();
+        let mut findings = OrphanFindings {
+            evidence: (mode == InventoryMode::Diagnostic).then(Vec::new),
+            ..OrphanFindings::default()
+        };
         let gateway_run_root = pplx_space_host_layout::paths::NET_GATEWAY_RUN_DIR;
         let read = async {
             let mut client = self.node_manager.connect().await.map_err(|error| {
@@ -783,26 +801,47 @@ impl SandboxManagerService {
     }
 }
 
-/// [`drain_disk_headroom`] of `/space/cache` as disk admission measures it;
-/// none when it can't be measured.
-async fn read_disk_headroom() -> Option<u64> {
-    use pplx_space_node_disk_admission::{CacheDiskAdmissionConfig, read_cache_disk_measurement};
-    let config = CacheDiskAdmissionConfig::from_env();
-    if !config.enabled {
-        return None;
+#[derive(Debug, thiserror::Error)]
+pub(super) enum DiskReadError {
+    #[error("can't measure the cache disk: {0}")]
+    Probe(#[from] pplx_space_node_disk_admission::CacheDiskProbeError),
+    #[error("the cache disk probe worker failed: {0}")]
+    Worker(#[from] tokio::task::JoinError),
+}
+
+impl DrainWork {
+    fn require_disk_read(&self) -> Result<(), Status> {
+        if let Err(error) = &self.disk_headroom {
+            let mut status = Status::internal(error.to_string());
+            status.set_source(error.clone());
+            return Err(EvidenceError::NodeReadFailed.mark(status));
+        }
+        Ok(())
     }
-    let measured = tokio::task::spawn_blocking(read_cache_disk_measurement).await;
-    Some(match measured {
-        Ok(Ok(measurement)) => drain_disk_headroom(config, measurement),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "node drain: can't measure the cache disk; no suspend starts");
-            0
-        }
-        Err(error) => {
-            tracing::warn!(%error, "node drain: the cache disk probe failed; no suspend starts");
-            0
-        }
-    })
+}
+
+/// `None` means explicitly disabled admission; an enabled failed probe is not
+/// evidence of a measured deficit. Live and cheap planning still reserve zero.
+pub(super) async fn read_disk_headroom(
+    config: pplx_space_node_disk_admission::CacheDiskAdmissionConfig,
+    probe: impl FnOnce() -> Result<
+        pplx_space_node_disk_admission::CacheDiskMeasurement,
+        pplx_space_node_disk_admission::CacheDiskProbeError,
+    > + Send
+    + 'static,
+) -> Result<Option<u64>, DiskReadError> {
+    if !config.enabled {
+        return Ok(None);
+    }
+    let measured = async {
+        let measurement = tokio::task::spawn_blocking(probe).await??;
+        Ok(Some(drain_disk_headroom(config, measurement)))
+    }
+    .await;
+    if let Err(error) = &measured {
+        tracing::warn!(%error, "node drain: cache disk read failed; no suspend starts");
+    }
+    measured
 }
 
 /// The pass of a call whose read of the rows failed with `reason`.

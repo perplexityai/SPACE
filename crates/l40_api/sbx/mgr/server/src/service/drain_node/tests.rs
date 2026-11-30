@@ -71,7 +71,7 @@ fn running_kinds(service: &SandboxManagerService) -> BTreeMap<String, DrainActio
 pub(super) fn work_of(service: &SandboxManagerService) -> DrainWork {
     DrainWork {
         running: service.drain_actions.running(),
-        disk_headroom: None,
+        disk_headroom: Ok(None),
     }
 }
 
@@ -831,6 +831,16 @@ fn a_suspend_waits_for_disk_room_for_its_snapshot() {
     assert_eq!(
         reason_of(&tight, "b", "disk").as_deref(),
         Some("the cache disk has no room yet for a 600 MiB snapshot")
+    );
+    assert_eq!(
+        tight
+            .pending
+            .iter()
+            .find(|wait| wait.sandbox_id == "b")
+            .unwrap()
+            .wait
+            .reason_code(),
+        crate::proto::DrainPendingReason::DiskSpace,
     );
     assert_eq!(reason_of(&tight, "r", "suspend"), None);
     assert!(tight.blocked.is_empty());
@@ -4052,21 +4062,46 @@ async fn a_preview_on_a_sealed_node_is_refused() {
     service.begin_drain(7, HOLD).unwrap();
     let before = row_witness(&service, &id);
     let row = crate::db::read::activation_seal(&service.db.lock().unwrap()).unwrap();
+    for request in [preview_request(), full_preview_request()] {
+        let refused = service.preview_drain_node(request).await.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            tonic::Code::FailedPrecondition,
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .message()
+                .contains(pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER)
+                && refused.message().contains("generation 7"),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .metadata()
+                .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+                .is_none()
+        );
+    }
     let refused = service
-        .preview_drain_node(preview_request())
-        .await
+        .finish_full_preview(
+            service.read_plan_reads().unwrap(),
+            service.activation_seal.status(),
+            OrphanFindings::default(),
+            work_of(&service),
+        )
         .unwrap_err();
-    assert_eq!(
-        refused.code(),
-        tonic::Code::FailedPrecondition,
-        "{refused:?}"
-    );
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert!(
         refused
             .message()
             .contains(pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER)
-            && refused.message().contains("generation 7"),
-        "{refused:?}"
+    );
+    assert!(
+        refused
+            .metadata()
+            .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+            .is_none()
     );
     assert_eq!(
         service
@@ -4653,14 +4688,26 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
     let before = row_witness(&service, &id);
     let seal = service.activation_seal.status();
     let response = service
-        .preview_drain_node(full_preview_request())
+        .preview_drain_node_with_work(
+            full_preview_request(),
+            std::future::ready(work_of(&service)),
+        )
         .await
         .unwrap()
         .into_inner();
     let evidence = response.full_evidence.unwrap();
+    let rowless = evidence
+        .findings
+        .iter()
+        .find(|f| f.code() == F::RowlessArtifact)
+        .unwrap();
+    assert_eq!(
+        response.report.unwrap().blocked.last().unwrap().reason,
+        rowless.detail
+    );
     assert_eq!(evidence.rows.len(), 1);
     assert_eq!(evidence.rows[0].sandbox_id, id);
-    // Kubernetes pool pods deliberately have no node-local pool_template.
+    // This generic row has NULL pool_template; only local presence is reported.
     assert!(service.lookup_sandbox(&id).unwrap().pool_template.is_none());
     assert!(!evidence.rows[0].pool_member);
     assert_eq!(
@@ -4737,7 +4784,12 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
     ] {
         let inventory = orphan_inventory(page);
         let service = service_with_node_manager(crate::db::test_conn(), &inventory);
-        let answer = service.preview_drain_node(full_preview_request()).await;
+        let answer = service
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work_of(&service)),
+            )
+            .await;
         match expected {
             Some(code) => assert_eq!(answer.unwrap_err().code(), code),
             None => assert_eq!(
@@ -4771,7 +4823,10 @@ async fn full_preview_rpc_failure_and_timeout_never_become_empty_receipts() {
             .serve();
         let service = service_with_node_manager(crate::db::test_conn(), &inventory);
         let error = service
-            .preview_drain_node(full_preview_request())
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work_of(&service)),
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code(), code);
@@ -4814,7 +4869,10 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
     let service = service_with_node_manager(conn, &inventory);
     assert_eq!(
         service
-            .preview_drain_node(full_preview_request())
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work_of(&service))
+            )
             .await
             .unwrap_err()
             .code(),
@@ -4847,7 +4905,10 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
         .execute_batch("ALTER TABLE sandboxes RENAME TO hidden_sandboxes")
         .unwrap();
     let error = service
-        .preview_drain_node(full_preview_request())
+        .preview_drain_node_with_work(
+            full_preview_request(),
+            std::future::ready(work_of(&service)),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
@@ -4860,7 +4921,10 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
     );
     let _busy = service.drain_actions.enter_preview().unwrap();
     let error = service
-        .preview_drain_node(full_preview_request())
+        .preview_drain_node_with_work(
+            full_preview_request(),
+            std::future::ready(work_of(&service)),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Aborted);
@@ -4875,5 +4939,62 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
         inventory.calls().len(),
         2,
         "strict planner read fails before opening a scan"
+    );
+}
+
+#[tokio::test]
+async fn full_preview_refuses_failed_enabled_disk_reads() {
+    use super::rpc::read_disk_headroom;
+    use pplx_space_node_disk_admission::{CacheDiskAdmissionConfig, CacheDiskProbeError};
+    for worker_failure in [false, true] {
+        let disk = read_disk_headroom(CacheDiskAdmissionConfig::default(), move || {
+            assert!(!worker_failure, "synthetic disk worker failure");
+            Err(CacheDiskProbeError::Statvfs)
+        })
+        .await;
+        assert!(disk.is_err());
+        let service = SandboxManagerService::for_test(crate::db::test_conn());
+        let mut work = work_of(&service);
+        work.disk_headroom = disk.map_err(Arc::new);
+        let cheap = service
+            .finish_preview(DrainScans::default(), work.clone())
+            .unwrap();
+        assert!(cheap.pending.is_empty() && cheap.blocked.is_empty());
+        assert_eq!(
+            service
+                .read_plan_reads()
+                .unwrap()
+                .with_work(work.clone())
+                .inputs
+                .disk_headroom,
+            Some(0)
+        );
+        let error = service
+            .finish_full_preview(
+                service.read_plan_reads().unwrap(),
+                service.activation_seal.status(),
+                OrphanFindings::default(),
+                work,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert_eq!(
+            error
+                .metadata()
+                .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+                .unwrap(),
+            "node_read_failed"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+    }
+    let disabled = CacheDiskAdmissionConfig {
+        enabled: false,
+        ..CacheDiskAdmissionConfig::default()
+    };
+    assert_eq!(
+        read_disk_headroom(disabled, || panic!("disabled probe must not run"))
+            .await
+            .unwrap(),
+        None
     );
 }
