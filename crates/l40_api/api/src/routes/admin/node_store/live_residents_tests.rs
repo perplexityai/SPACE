@@ -39,6 +39,7 @@ use super::inflight_upload_occupancy_tests::{
 };
 use super::terminate_gate_agreement_tests::insert_target_pinned;
 use super::{AdminNodeStore, NodeLiveResidents};
+use crate::routes::admin::test_fixtures::seed_k8s_node;
 
 const LONG_RUNNER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -67,6 +68,8 @@ enum Heartbeat {
     Absent,
 }
 
+/// A Direct worker, the node [`insert_sandbox`]'s rows run on, in
+/// `heartbeat`.
 async fn insert_node(pool: &PgPool, heartbeat: Heartbeat) -> TestResult<NodeId> {
     let node_id = NodeId::new();
     register_node(
@@ -81,8 +84,25 @@ async fn insert_node(pool: &PgPool, heartbeat: Heartbeat) -> TestResult<NodeId> 
         },
     )
     .await?;
+    publish_heartbeat(pool, node_id, heartbeat).await?;
+    Ok(node_id)
+}
+
+/// A Kubernetes worker, registered as the Kubernetes node sync registers
+/// one, with a fresh heartbeat and census: the node for the Kubernetes rows
+/// the shared occupancy seeds (`adopt_pooled`, `suspend_off_node`,
+/// `evacuate_off_node`, `insert_target_pinned`) place on it.
+async fn insert_k8s_node(pool: &PgPool) -> TestResult<NodeId> {
+    let node_id = NodeId::new();
+    seed_k8s_node(pool, node_id, "10.0.0.12", NodeRole::Worker).await?;
+    publish_heartbeat(pool, node_id, Heartbeat::Fresh).await?;
+    Ok(node_id)
+}
+
+/// Leave registered `node_id`'s status snapshot in `heartbeat`.
+async fn publish_heartbeat(pool: &PgPool, node_id: NodeId, heartbeat: Heartbeat) -> TestResult {
     if matches!(heartbeat, Heartbeat::Absent) {
-        return Ok(node_id);
+        return Ok(());
     }
     // A census publication: reachable, fresh for the hour, census accepted now.
     upsert_from_publish(
@@ -133,9 +153,12 @@ async fn insert_node(pool: &PgPool, heartbeat: Heartbeat) -> TestResult<NodeId> 
             record_create_failure(pool, node_id, false, "unreachable", 3600, "unavailable").await?;
         }
     }
-    Ok(node_id)
+    Ok(())
 }
 
+/// A Direct sandbox in `lifecycle` on Direct node `active_node_id`
+/// ([`insert_node`]), its lifecycle `lifecycle_age` old.
+///
 /// `lifecycle_changed_at` carries a `BEFORE UPDATE` trigger that resets it to
 /// `NOW()` on any lifecycle change, so ageing a row means writing the column
 /// directly rather than through a lifecycle transition.
@@ -175,7 +198,7 @@ async fn insert_sandbox_as(
              $1,
              '00000000-0000-0000-0000-000000000010',
              '00000000-0000-0000-0000-000000000001',
-             $3, 'placed', 'k8s',
+             $3, 'on_node', 'space',
              $2, NOW() - make_interval(secs => $4::BIGINT),
              NOW() - INTERVAL '2 hours', 1
          )"
@@ -642,7 +665,7 @@ async fn target_pinned_restore_blocks_the_gate_while_residency_counts_read_zero(
         return Ok(());
     };
     let pool = &db.pool;
-    let node = insert_node(pool, Heartbeat::Fresh).await?;
+    let node = insert_k8s_node(pool).await?;
 
     // `active_node_id` NULL, `target_node_id` = node: the shape a suspended
     // sandbox takes while a user restore is in flight.
@@ -684,7 +707,7 @@ async fn evacuation_marked_restore_does_not_block_the_gate() -> TestResult {
         return Ok(());
     };
     let pool = &db.pool;
-    let node = insert_node(pool, Heartbeat::Fresh).await?;
+    let node = insert_k8s_node(pool).await?;
 
     // A forced drain of the node evacuated the started sandbox, marking it
     // with the lifecycle to restore, and its evacuation restore is in flight.
@@ -729,9 +752,9 @@ async fn batched_blocker_count_matches_the_single_node_predicate_per_node() -> T
         return Ok(());
     };
     let pool = &db.pool;
-    let target = insert_node(pool, Heartbeat::Fresh).await?;
-    let other_source = insert_node(pool, Heartbeat::Fresh).await?;
-    let quiet = insert_node(pool, Heartbeat::Fresh).await?;
+    let target = insert_k8s_node(pool).await?;
+    let other_source = insert_k8s_node(pool).await?;
+    let quiet = insert_k8s_node(pool).await?;
 
     // Target-pinned mid-flight states.
     for lifecycle in ["suspending", "restoring"] {
@@ -823,7 +846,7 @@ async fn unsettled_placement_is_never_proven_absent() -> TestResult {
         return Ok(());
     };
     let pool = &db.pool;
-    let node = insert_node(pool, Heartbeat::Fresh).await?;
+    let node = insert_k8s_node(pool).await?;
 
     // Placed just now, absent from the census, on a freshly-heartbeating node:
     // every other condition for the discount holds.
@@ -1157,7 +1180,7 @@ async fn an_artifact_mismatched_inflight_upload_counts_the_sandbox_once() -> Tes
         return Ok(());
     };
     let pool = &db.pool;
-    let node = insert_node(pool, Heartbeat::Fresh).await?;
+    let node = insert_k8s_node(pool).await?;
     let sandbox = SandboxId::new();
 
     // Adopted onto the node, then suspended off it with its committed

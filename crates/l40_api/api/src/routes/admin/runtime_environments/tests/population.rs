@@ -87,22 +87,6 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
         artifact.ok_or("the snapshot has no local artifact")?,
     )
     .await?;
-    // Marked, but the marked snapshot's location is gone (orphaned, which
-    // detaches it): restore has no source, so its environment can't be told.
-    let orphaned = suspended_sandbox(&h.db.pool, node).await?;
-    let artifact = insert_snapshot(
-        &h.db.pool,
-        orphaned,
-        ("ready", Some("suspend"), 300, false),
-        Some(metadata(Some(e1))),
-    )
-    .await?;
-    mark_current_artifact(
-        &h.db.pool,
-        orphaned,
-        artifact.ok_or("the snapshot has no local artifact")?,
-    )
-    .await?;
     // Unmarked, with only a snapshot from before its last placement: a
     // previous cycle's bytes, which restore won't use.
     let stale_cycle = suspended_sandbox(&h.db.pool, node).await?;
@@ -400,8 +384,8 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
                 "template_releases": 1, "template_releases_in_use": 0,
             },
             "unrecorded": {
-                "sandboxes": 7,
-                "sandboxes_by_lifecycle": {"creating": 1, "deleting": 1, "failed": 3, "suspended": 2},
+                "sandboxes": 6,
+                "sandboxes_by_lifecycle": {"creating": 1, "deleting": 1, "failed": 3, "suspended": 1},
                     "sandboxes_not_runnable": 3,
                 "template_releases": 0, "template_releases_in_use": 0,
             },

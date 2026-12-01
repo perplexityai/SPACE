@@ -376,12 +376,9 @@ async fn create_finalization_accepts_receipt_converged_started_state() -> TestRe
         finalized,
         "a matching activation-completion receipt must not lose create ownership"
     );
-    let command_ready_pending: bool = sqlx::query_scalar(sql!(
-        "SELECT command_ready_pending FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let command_ready_pending = sandbox_row(&db.pool, sandbox_id)
+        .await?
+        .command_ready_pending;
     assert!(
         !command_ready_pending,
         "idempotent finalization must not restore a cleared readiness marker"
@@ -429,22 +426,13 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
         finalized,
         "the fork operation lease must finalize its restoring row"
     );
-    let (remaining_restore_lease, preserve_local_artifact, command_ready_pending): (
-        Option<Uuid>,
-        bool,
-        bool,
-    ) = sqlx::query_as(sql!(
-        "SELECT restore_lease_token, preserve_local_artifact_on_restore_failure,
-                    command_ready_pending
-             FROM sandboxes
-             WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
-    let placement_changed_at = sandbox_record(&db.pool, sandbox_id)
-        .await?
-        .placement_changed_at;
+    let row = sandbox_row(&db.pool, sandbox_id).await?;
+    let (remaining_restore_lease, preserve_local_artifact, command_ready_pending) = (
+        row.restore_lease_token,
+        row.preserve_local_artifact_on_restore_failure,
+        row.command_ready_pending,
+    );
+    let placement_changed_at = row.placement_changed_at;
     assert!(
         remaining_restore_lease.is_none(),
         "successful finalization must release the restore ownership lease"
@@ -484,15 +472,11 @@ async fn restoring_convergence_clears_fork_only_artifact_retention() -> TestResu
         return Err("the restoring row takes the start stamp".into());
     }
 
-    let (remaining_restore_lease, preserve_local_artifact): (Option<Uuid>, bool) =
-        sqlx::query_as(sql!(
-            "SELECT restore_lease_token, preserve_local_artifact_on_restore_failure
-             FROM sandboxes
-             WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let row = sandbox_row(&db.pool, sandbox_id).await?;
+    let (remaining_restore_lease, preserve_local_artifact) = (
+        row.restore_lease_token,
+        row.preserve_local_artifact_on_restore_failure,
+    );
     assert!(
         remaining_restore_lease.is_none(),
         "leaving restoring must clear the restore lease"

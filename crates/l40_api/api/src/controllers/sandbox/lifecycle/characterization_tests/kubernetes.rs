@@ -740,8 +740,11 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
     // Every case lands the lifecycles both guard families treat as
     // terminal. The `BeforeAction` cases of start, stop, kill and suspend
     // land nothing else: there the action's own checks run against what
-    // landed, and the direct test covers the stamp's guard over the
-    // cross-intent lifecycles. Resume and pause also land `stopped`, which
+    // landed, and the direct tests cover the stamp's guard over the
+    // cross-intent lifecycles a Direct row can hold; `suspending`, which no
+    // Direct writer leaves, lands below only after start's Wake ack, and the
+    // sandbox store's `each_stamp_writes_its_own_states_and_refuses_another_intents`
+    // covers every stamp's refusal of it. Resume and pause also land `stopped`, which
     // their runtime client re-reads on this substrate before the node call
     // and their stamp keeps. The `AfterWakeAck` case, whose write lands
     // after the node acknowledged the start's Wake and before its stamp,
