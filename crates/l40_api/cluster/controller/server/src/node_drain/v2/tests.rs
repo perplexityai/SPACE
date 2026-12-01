@@ -79,8 +79,6 @@ struct FakeSink {
     registered_instance: Mutex<HashMap<NodeId, String>>,
     /// When set, each Node GET takes this long.
     node_lookup_takes: Option<Duration>,
-    /// When set, the drained count fails with this.
-    count_error: Option<String>,
     /// When set, each `DrainNode` call reports its arrival on the sender,
     /// then waits for a permit of the semaphore.
     call_gate: Option<(
@@ -277,15 +275,6 @@ impl DrainV2Sink for FakeSink {
             None => format!("clear {node_id} {generation}"),
         });
         Ok(true)
-    }
-
-    async fn count_drained_evacuations(
-        &self,
-        node_id: NodeId,
-        generation: u64,
-    ) -> Result<Vec<SandboxId>, String> {
-        self.log(format!("count_drained {node_id} {generation}"));
-        self.count_error.clone().map_or(Ok(Vec::new()), Err)
     }
 
     async fn fence(&self, node_id: NodeId, generation: u64) -> Result<Fence, String> {
@@ -730,13 +719,11 @@ async fn draining_advances_only_on_a_finished_report_under_its_generation() {
     }
 }
 
-/// A drained node isn't called and its tick writes no sandbox row: its
-/// only sink calls converge its cordon, since it is still sealed, and count
-/// evacuated the rows the terminate would release. A draining one's tick
-/// drains it, and
-/// counts nothing.
+/// A drained node isn't called and its tick writes nothing: its only sink
+/// call converges its cordon, since it is still sealed. It reads no row that
+/// names the node to report its phase. A draining one's tick drains it.
 #[tokio::test]
-async fn a_drained_node_is_not_called_and_only_counts_its_evacuations() {
+async fn a_drained_nodes_only_call_is_its_cordon() {
     let drained = node(Some("drained"), Some(5));
     let draining = node(Some("draining"), Some(6));
     let sink = FakeSink {
@@ -750,19 +737,8 @@ async fn a_drained_node_is_not_called_and_only_counts_its_evacuations() {
         .into_iter()
         .filter(|call| call.contains(&drained.id.to_string()))
         .collect();
-    assert_eq!(
-        drained_calls,
-        [
-            format!("cordon {}", drained.id),
-            format!("count_drained {} 5", drained.id),
-        ]
-    );
+    assert_eq!(drained_calls, [format!("cordon {}", drained.id)]);
     assert!(called(&sink, "drain_node", &draining), "{:?}", sink.calls());
-    assert!(
-        !called(&sink, "count_drained", &draining),
-        "{:?}",
-        sink.calls()
-    );
 }
 
 /// EC2's listing of one instance id reads as one state only when it lists
@@ -2676,8 +2652,8 @@ fn the_loop_config_reads_its_test_hooks() {
 /// A registration that replaces a node's machine after the tick listed it,
 /// before its step, leaves the step with nothing to act on: in every phase
 /// that cordons or calls the node, nothing is cordoned, no `DrainNode` call
-/// or lift is made, a drained node's evacuations aren't counted, no error
-/// is recorded and no terminate is refused. The next listing decides.
+/// or lift is made, no error is recorded and no terminate is refused. The
+/// next listing decides.
 #[tokio::test]
 async fn a_registration_replaced_after_the_listing_gets_no_effect() {
     for (case, phase) in [
@@ -2708,7 +2684,6 @@ async fn a_registration_replaced_after_the_listing_gets_no_effect() {
             "cordon",
             "drain_node",
             "finish_cancel",
-            "count_drained",
             "error",
             "clear",
             "return",
@@ -3090,17 +3065,18 @@ async fn a_tick_writes_a_nodes_status_once_and_only_when_it_changes() {
     }
 }
 
-/// A drained node shows a failed count, and the next tick whose count
-/// succeeds clears it. Why a terminate returned it to drained stays: a
-/// tick whose count fails doesn't replace it, and the next good tick keeps
+/// A drained node shows a failed cordon, and the next tick whose cordon
+/// converges clears it. Why a terminate returned it to drained stays: a
+/// tick whose cordon fails doesn't replace it, and the next good tick keeps
 /// it.
 #[tokio::test]
 async fn a_drained_nodes_error_clears_once_its_tick_succeeds() {
-    const FAILED: &str = "counting the drained node's durable rows evacuated failed: timeout";
+    const FAILED: &str = "cordon convergence failed: timeout";
+    let failed_cordon = || Some(CordonFailure::Other("timeout".to_owned()));
     let drained = node(Some("drained"), Some(5));
     let failing = FakeSink {
         nodes: vec![drained.clone()],
-        count_error: Some("timeout".to_owned()),
+        cordon_error: failed_cordon(),
         ..FakeSink::default()
     };
     run_tick(&failing, &FakeAuthority::ok()).await;
@@ -3123,7 +3099,7 @@ async fn a_drained_nodes_error_clears_once_its_tick_succeeds() {
     };
     let refused_and_failing = FakeSink {
         nodes: vec![returned.clone()],
-        count_error: Some("timeout".to_owned()),
+        cordon_error: failed_cordon(),
         ..FakeSink::default()
     };
     run_tick(&refused_and_failing, &FakeAuthority::ok()).await;

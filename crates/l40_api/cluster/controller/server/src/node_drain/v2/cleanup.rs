@@ -1,5 +1,4 @@
-//! Cleanup: the drained tick's count, the terminate transaction's fence,
-//! dispatch, delete and let-go.
+//! Cleanup: the terminate transaction's fence, dispatch, delete and let-go.
 
 use super::*;
 
@@ -117,23 +116,6 @@ impl V2Node {
     pub(super) fn asked_instance(&self) -> Option<&str> {
         self.fenced().or(self.instance_id.as_deref())
     }
-}
-
-/// Add every row still naming a `drained` node that the terminate would
-/// release (suspended, durable, no restore or activation in flight) to its
-/// drain's `evacuated_total`: a `drain_status` write only. `Err` with the
-/// status when the count failed.
-pub(super) async fn count_drained<S: DrainV2Sink>(
-    sink: &S,
-    node_id: NodeId,
-    generation: u64,
-) -> Result<(), String> {
-    sink.count_drained_evacuations(node_id, generation)
-        .await
-        .map(|_| ())
-        .map_err(|error| {
-            format!("counting the drained node's durable rows evacuated failed: {error}")
-        })
 }
 
 /// Run the terminate transaction of an unfenced `terminating` node whose
