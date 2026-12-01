@@ -1,10 +1,10 @@
 # The spaced host and guest crates
 
-The spaced crates share one wire contract, `proto/spaced`. A guest from an
-older release keeps running against newer hosts; the guest-compatibility
-section of `docs/versioning.md` is the policy, and
-`crates/l20_domain/spaced/protocol/AGENTS.md` says how to change the supported-guest
-floor.
+`crates/l20_domain/spaced/AGENTS.md` has the rules for changing the wire
+contract, `proto/spaced` (additive changes, guest-side legacy endpoints and
+their minimum host version, the worker protocol version), and for raising
+the supported-guest floor. The guest-compatibility section of
+`docs/versioning.md` is the policy.
 
 ## Changes
 
@@ -12,13 +12,6 @@ floor.
   `SUPPORTED_SPACED_GUEST_VERSIONS`
   (`crates/l20_domain/spaced/protocol/src/compatibility.rs`), including guests in
   templates and dormant snapshots.
-- Change `proto/spaced` additively. Keep field numbers, types and RPCs until
-  every version that uses them is retired. A guest-side legacy endpoint also
-  needs the minimum host version, and its marker says so, as
-  `proto/spaced/bridge/guest/v1/legacy.proto` does.
-- `proto/spaced/worker/v1` connects the guest service to a worker spawned
-  from the explicitly selected executable. Any change to it bumps the protocol
-  version the worker reports in `Ready`, which the parent checks.
 - A feature that needs a newer guest answers older ones with
   `guest_capability_unsupported_status` (`crates/l10_foundation/guest/capability`,
   re-exported by `pplx_space_common_grpc`).
