@@ -1,5 +1,5 @@
 use axum::{Router, body::Body, http::StatusCode};
-use pplx_space_accounts::UserId;
+use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, pg_test_db};
 use pplx_space_native_files::RequestDigest;
 use pplx_space_node_api_client::proto::{
@@ -34,24 +34,28 @@ struct Fixture {
 
 async fn fixture() -> TestDbResult<Fixture> {
     let db = pg_test_db().await?;
-    for (key, org, federated) in [
-        (KEY, SEED_ORG_ID, false),
-        (OWNERLESS_KEY, OWNERLESS_ORG, false),
-        (FEDERATED_KEY, SEED_ORG_ID, true),
-    ] {
-        sqlx::query(sql!(
-            "INSERT INTO api_keys (
-                 id, org_id, name, key_hash, allowed_surfaces, federated_owner_assertions_enabled
-             ) VALUES ($1, $2, $3, $4, ARRAY['native'], $5)"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(org)
-        .bind(key)
-        .bind(crate::auth::hash_token(key))
-        .bind(federated)
-        .execute(&db.pool)
+    for (key, org) in [(KEY, SEED_ORG_ID), (OWNERLESS_KEY, OWNERLESS_ORG)] {
+        crate::test_support::create_creatorless_api_key(
+            &db.pool,
+            OrgId::from_uuid(org),
+            key,
+            &crate::auth::hash_token(key),
+        )
         .await?;
     }
+    // Only the operator's seed script enables federated owner assertions on
+    // a key; no store verb writes the flag.
+    sqlx::query(sql!(
+        "INSERT INTO api_keys (
+             id, org_id, name, key_hash, allowed_surfaces, federated_owner_assertions_enabled
+         ) VALUES ($1, $2, $3, $4, ARRAY['native'], TRUE)"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(SEED_ORG_ID)
+    .bind(FEDERATED_KEY)
+    .bind(crate::auth::hash_token(FEDERATED_KEY))
+    .execute(&db.pool)
+    .await?;
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     state.federated_identity = crate::federated_identity::FederatedIdentityConfig {
         enabled: true,
@@ -79,14 +83,18 @@ async fn fixture() -> TestDbResult<Fixture> {
 /// answered without one.
 async fn seed_sandbox(fixture: &Fixture, org: Uuid) -> TestDbResult<PublicSandboxId> {
     let sandbox_id = PublicSandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_generation)
-         VALUES ($1, $2, $3, 'stopped', 1)"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(SEED_USER_ID)
-    .bind(org)
-    .execute(&fixture.db.pool)
+    crate::test_support::seed_sandbox(
+        &fixture.db.pool,
+        crate::test_support::SandboxSeed {
+            placement: crate::test_support::SeedPlacement::OnNode(Some(NodeId::new())),
+            ..crate::test_support::SandboxSeed::new(
+                sandbox_id.into(),
+                UserId::from_uuid(SEED_USER_ID),
+                OrgId::from_uuid(org),
+                pplx_space_sandbox_model::SandboxLifecycle::Stopped,
+            )
+        },
+    )
     .await?;
     Ok(sandbox_id)
 }
@@ -332,21 +340,28 @@ async fn a_federated_owners_key_is_bound_in_its_own_namespace() -> TestDbResult<
     let created: Value =
         serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 64 * 1024).await?)?;
     let sandbox_id: PublicSandboxId = created["sandbox_id"].as_str().unwrap().parse()?;
-    let subject: UserId = sqlx::query_scalar(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_generation)
-         SELECT $1, actor_user_id, org_id, 'stopped', 1
-         FROM public_operations WHERE operation_id = $2
-         RETURNING user_id"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(
-        created["operation_id"]
-            .as_str()
-            .unwrap()
-            .parse::<pplx_space_public_api::OperationId>()?
-            .as_uuid(),
+    let create = pplx_space_public_operation_store::operations::fetch_admin(
+        &fixture.db.pool,
+        created["operation_id"].as_str().unwrap().parse()?,
     )
-    .fetch_one(&fixture.db.pool)
+    .await?
+    .ok_or("the create was recorded")?;
+    let subject = create
+        .operation
+        .actor_user_id
+        .ok_or("the create acts for its subject")?;
+    crate::test_support::seed_sandbox(
+        &fixture.db.pool,
+        crate::test_support::SandboxSeed {
+            placement: crate::test_support::SeedPlacement::OnNode(Some(NodeId::new())),
+            ..crate::test_support::SandboxSeed::new(
+                sandbox_id.into(),
+                subject,
+                create.operation.org_id,
+                pplx_space_sandbox_model::SandboxLifecycle::Stopped,
+            )
+        },
+    )
     .await?;
 
     let credential = format!("Bearer {FEDERATED_KEY}");

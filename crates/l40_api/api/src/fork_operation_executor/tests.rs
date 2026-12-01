@@ -10,7 +10,6 @@ async fn unfrozen_source_selects_capture_before_yielding() -> pplx_space_test_en
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
     use pplx_space_node_model::SubstrateKind;
     use pplx_space_public_api::{OperationKind, OperationTargetType};
-    use pplx_space_sql_locator::sql;
 
     use crate::public_operations::{
         ApiProduct, ClaimLimits, ClaimPublicOperations, CreateClaimedPublicOperationResult,
@@ -19,27 +18,31 @@ async fn unfrozen_source_selects_capture_before_yielding() -> pplx_space_test_en
 
     let db = pg_test_db().await?;
     let source = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, template_id, content_hash, lifecycle, placement,
-             network_policy_generation, managed_by
-         ) VALUES ($1, $2, $3, 'seed', $4, 'started', 'unplaced', 1, $5)"
-    ))
-    .bind(source)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind("sha256:0000000000000000000000000000000000000000000000000000000000000001")
-    .bind(SubstrateKind::Kubernetes)
-    .execute(&db.pool)
+    crate::test_support::seed_sandbox(
+        &db.pool,
+        crate::test_support::SandboxSeed {
+            managed_by: SubstrateKind::Kubernetes,
+            content_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            ..crate::test_support::SandboxSeed::new(
+                source,
+                UserId::from_uuid(SEED_USER_ID),
+                OrgId::from_uuid(SEED_ORG_ID),
+                pplx_space_sandbox_model::SandboxLifecycle::Started,
+            )
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, state, active
-         ) VALUES ($1, 7, $2, 'space', 'running', TRUE)"
-    ))
-    .bind(source)
-    .bind(format!("space-sbx-{}-g7", source.as_uuid().simple()))
-    .execute(&db.pool)
+    crate::test_support::kubernetes::seed_running_execution(
+        &db.pool,
+        crate::test_support::kubernetes::ExecutionSeed {
+            sandbox_id: source,
+            generation: 7,
+            pod_name: &format!("space-sbx-{}-g7", source.as_uuid().simple()),
+            pod_uid: None,
+            k8s_node_name: None,
+            route_activation_id: None,
+        },
+    )
     .await?;
     let payload = ForkSandboxPayloadV1::new(
         source,
@@ -126,7 +129,6 @@ async fn ready_capture_completes_in_one_claim_but_pending_upload_still_yields()
     use pplx_space_public_api::{OperationKind, OperationTargetType};
     use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotKind};
     use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
-    use pplx_space_sql_locator::sql;
 
     use crate::fork_operations::ForkSandboxPayload;
     use crate::public_operations::{
@@ -147,18 +149,21 @@ async fn ready_capture_completes_in_one_claim_but_pending_upload_still_yields()
         payload.record_local_artifact(local_artifact);
         payload.record_backup_attempt(BackupAttemptId::from_uuid(snapshot.as_uuid()));
         let target = payload.target_sandbox_id();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, placement, network_policy_generation, managed_by
-             ) VALUES ($1, $3, $4, 'started', 'unplaced', 1, $5), ($2, $3, $4, 'started', 'unplaced', 1, $5)"
-        ))
-        .bind(source)
-        .bind(target)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(SubstrateKind::Kubernetes)
-        .execute(&db.pool)
-        .await?;
+        for sandbox_id in [source, target] {
+            crate::test_support::seed_sandbox(
+                &db.pool,
+                crate::test_support::SandboxSeed {
+                    managed_by: SubstrateKind::Kubernetes,
+                    ..crate::test_support::SandboxSeed::new(
+                        sandbox_id,
+                        UserId::from_uuid(SEED_USER_ID),
+                        OrgId::from_uuid(SEED_ORG_ID),
+                        pplx_space_sandbox_model::SandboxLifecycle::Started,
+                    )
+                },
+            )
+            .await?;
+        }
         crate::test_support::insert_snapshot(
             &db.pool,
             &NewSnapshot::new(
@@ -755,6 +760,7 @@ mod cold_copy_tests {
             .await
             .unwrap_err();
 
+        // Backdated: only time passing leaves a snapshot stale.
         sqlx::query(pplx_space_sql_locator::sql!(
             "INSERT INTO node_status_snapshots (
                  node_id, observed_at, stale_after, reachable, role,
@@ -773,13 +779,17 @@ mod cold_copy_tests {
             .await
             .unwrap_err();
 
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "UPDATE node_status_snapshots
-             SET stale_after = NOW() + INTERVAL '1 hour', reachable = FALSE
-             WHERE node_id = $1"
-        ))
-        .bind(node_id)
-        .execute(&db.pool)
+        // A fresh snapshot of an unreachable node still reporting `ready`, so
+        // only the reachability check refuses it. The failed-create writer
+        // records reachability and status as its caller passes them.
+        pplx_space_node_status_store::create_failure::record_create_failure(
+            &db.pool,
+            node_id,
+            false,
+            "worker is unreachable",
+            3600,
+            "ready",
+        )
         .await
         .unwrap();
         substrate
@@ -787,13 +797,16 @@ mod cold_copy_tests {
             .await
             .unwrap_err();
 
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "UPDATE node_status_snapshots
-             SET reachable = TRUE, scheduling_status = 'draining'
-             WHERE node_id = $1"
-        ))
-        .bind(node_id)
-        .execute(&db.pool)
+        // The same, as a failed create records it: `unavailable` along with
+        // unreachable.
+        pplx_space_node_status_store::create_failure::record_create_failure(
+            &db.pool,
+            node_id,
+            false,
+            "worker is unreachable",
+            3600,
+            "unavailable",
+        )
         .await
         .unwrap();
         substrate
@@ -801,13 +814,45 @@ mod cold_copy_tests {
             .await
             .unwrap_err();
 
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "UPDATE node_status_snapshots
-             SET scheduling_status = 'ready'
-             WHERE node_id = $1"
-        ))
-        .bind(node_id)
-        .execute(&db.pool)
+        pplx_space_node_status_store::create_failure::record_create_failure(
+            &db.pool,
+            node_id,
+            true,
+            "worker is draining",
+            3600,
+            "draining",
+        )
+        .await
+        .unwrap();
+        substrate
+            .select_ready_worker_node_api_target()
+            .await
+            .unwrap_err();
+
+        pplx_space_node_status_store::upsert_from_publish(
+            &db.pool,
+            &pplx_space_node_status_store::NodeStatusPublication {
+                node_id,
+                reported_window_secs: Some(3600.0),
+                scheduling_status: Some("ready"),
+                scheduling_reason: None,
+                network_slots_ready: None,
+                network_pool_min_ready: None,
+                network_slots_degraded: None,
+                network_slots_quarantined: None,
+                network_slots_total: None,
+                network_slots_leased: None,
+                network_pool_max_slots: None,
+                node_ctl: None,
+                stamps_sandbox_inventory_pruned_at: false,
+                local_backup_inventory_reported_at:
+                    pplx_space_node_status_store::LocalBackupReportedAt::Preserve,
+                execution_inventory_status: None,
+                execution_policy: None,
+                default_window_secs: 3600.0,
+                environment_refs: pplx_space_node_status_store::EnvironmentRefsWrite::Preserve,
+            },
+        )
         .await
         .unwrap();
 
@@ -851,15 +896,15 @@ mod cold_copy_tests {
         )
         .await
         .unwrap();
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, placement, network_policy_generation
-             ) VALUES ($1, $2, $3, 'suspended', 'unplaced', 1)"
-        ))
-        .bind(sandbox_id)
-        .bind(user_id)
-        .bind(org_id)
-        .execute(&db.pool)
+        crate::test_support::seed_sandbox(
+            &db.pool,
+            crate::test_support::SandboxSeed::new(
+                sandbox_id,
+                user_id,
+                org_id,
+                pplx_space_sandbox_model::SandboxLifecycle::Suspended,
+            ),
+        )
         .await
         .unwrap();
         let storage_location_id = crate::test_support::insert_snapshot(
@@ -896,14 +941,12 @@ mod cold_copy_tests {
             .await
             .unwrap()
             .is_some();
-        let location_orphaned: bool = sqlx::query_scalar(pplx_space_sql_locator::sql!(
-            "SELECT orphaned_at IS NOT NULL
-             FROM snapshot_storage_locations WHERE id = $1"
-        ))
-        .bind(storage_location_id)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+        let location_orphaned =
+            pplx_space_snapshot_store::orphan_locations::page(&db.pool, None, 100, None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|location| location.id == storage_location_id);
         assert!(!snapshot_exists);
         assert!(location_orphaned);
     }

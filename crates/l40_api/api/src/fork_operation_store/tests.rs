@@ -5,8 +5,6 @@ use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 use super::*;
 use crate::fork_operations::{ForkRequest, ForkTargetConfig};
 use pplx_space_db_test_fixtures::try_pg_test_db;
-use pplx_space_sql_locator::sql;
-use sqlx::types::Json;
 
 #[test]
 fn leader_selection_prefers_an_existing_leader() {
@@ -212,15 +210,15 @@ async fn retiring_a_published_copy_removes_the_snapshot_and_orphans_its_location
     )
     .await
     .unwrap();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, network_policy_generation
-         ) VALUES ($1, $2, $3, 'suspended', 'unplaced', 1)"
-    ))
-    .bind(source_sandbox_id.as_uuid())
-    .bind(user_id)
-    .bind(org_id)
-    .execute(&db.pool)
+    crate::test_support::seed_sandbox(
+        &db.pool,
+        crate::test_support::SandboxSeed::new(
+            source_sandbox_id,
+            user_id,
+            org_id,
+            pplx_space_sandbox_model::SandboxLifecycle::Suspended,
+        ),
+    )
     .await
     .unwrap();
 
@@ -244,15 +242,19 @@ async fn retiring_a_published_copy_removes_the_snapshot_and_orphans_its_location
             .unwrap()
     );
     let target_sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, network_policy_generation
-         ) VALUES ($1, $2, $3, 'started', 'on_node', 1)"
-    ))
-    .bind(target_sandbox_id.as_uuid())
-    .bind(user_id)
-    .bind(org_id)
-    .execute(&db.pool)
+    crate::test_support::seed_sandbox(
+        &db.pool,
+        crate::test_support::SandboxSeed {
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            placement: crate::test_support::SeedPlacement::OnNode(None),
+            ..crate::test_support::SandboxSeed::new(
+                target_sandbox_id,
+                user_id,
+                org_id,
+                pplx_space_sandbox_model::SandboxLifecycle::Started,
+            )
+        },
+    )
     .await
     .unwrap();
     assert!(
@@ -277,14 +279,12 @@ async fn retiring_a_published_copy_removes_the_snapshot_and_orphans_its_location
         .await
         .unwrap()
         .is_some();
-    let location_orphaned: bool = sqlx::query_scalar(sql!(
-        "SELECT orphaned_at IS NOT NULL
-         FROM snapshot_storage_locations WHERE id = $1"
-    ))
-    .bind(storage_location_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let location_orphaned =
+        pplx_space_snapshot_store::orphan_locations::page(&db.pool, None, 100, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|location| location.id == storage_location_id);
     assert!(!snapshot_exists);
     assert!(location_orphaned);
 
@@ -337,15 +337,15 @@ async fn live_capture_resolves_its_published_snapshot_artifact() {
     )
     .await
     .unwrap();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, network_policy_generation
-         ) VALUES ($1, $2, $3, 'suspended', 'unplaced', 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(user_id)
-    .bind(org_id)
-    .execute(&db.pool)
+    crate::test_support::seed_sandbox(
+        &db.pool,
+        crate::test_support::SandboxSeed::new(
+            sandbox_id,
+            user_id,
+            org_id,
+            pplx_space_sandbox_model::SandboxLifecycle::Suspended,
+        ),
+    )
     .await
     .unwrap();
     let storage_location_id = crate::test_support::insert_snapshot(
@@ -440,32 +440,32 @@ async fn capture_leader_election_spans_both_target_id_forms() {
         let claimed = OperationId::new();
         let claim_token = format!("capture-election-{claimed}");
         let payload_json = serde_json::to_value(ForkSandboxPayload::v1(frozen(source))).unwrap();
-        sqlx::query(sql!(
-            "INSERT INTO public_operations (
-                 operation_id, org_id, kind, target_type, target_id, state,
-                 payload_json, created_at
-             ) VALUES ($1, $2, 'fork_sandbox', 'sandbox', $3, 'queued', $4,
-                       NOW() - INTERVAL '1 minute')"
-        ))
-        .bind(earlier.as_uuid())
-        .bind(org_id)
-        .bind(&earlier_target)
-        .bind(Json(&payload_json))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        sqlx::query(sql!(
-            "INSERT INTO public_operations (
-                 operation_id, org_id, kind, target_type, target_id, state,
-                 payload_json, claim_token, claim_generation
-             ) VALUES ($1, $2, 'fork_sandbox', 'sandbox', $3, 'running', $4, $5, 1)"
-        ))
-        .bind(claimed.as_uuid())
-        .bind(org_id)
-        .bind(&claimed_target)
-        .bind(Json(&payload_json))
-        .bind(&claim_token)
-        .execute(&db.pool)
+        // The earlier fork is recorded first; the later one is recorded and
+        // claimed.
+        for (operation_id, target_id) in [(earlier, &earlier_target), (claimed, &claimed_target)] {
+            pplx_space_public_operation_store::operations::insert(
+                &db.pool,
+                pplx_space_public_operation_store::operations::NewOperation {
+                    operation_id,
+                    org_id,
+                    actor_user_id: None,
+                    api_product: crate::public_operations::ApiProduct::Native.as_str(),
+                    kind: pplx_space_public_api::OperationKind::ForkSandbox,
+                    target_type: Some(&pplx_space_public_api::OperationTargetType::Sandbox),
+                    target_id: Some(target_id),
+                    payload_json: payload_json.clone(),
+                    gc_after_days: 7,
+                    traceparent: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        pplx_space_public_operation_store::operations::claim_created(
+            &mut *db.pool.acquire().await.unwrap(),
+            claimed,
+            &claim_token,
+        )
         .await
         .unwrap();
         let operation = ClaimedPublicOperation {
