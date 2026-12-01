@@ -452,6 +452,64 @@ async fn retry_of_an_admitted_capture_registers_after_its_execution_is_supersede
     Ok(())
 }
 
+/// A failed snapshot row of a local artifact doesn't keep the artifact from
+/// becoming durable: a new attempt for the same sandbox and local artifact id
+/// registers beside it and finalizes ready, and the failed row stays failed.
+/// No uniqueness covers (sandbox, local artifact id); the new attempt is
+/// fenced as any is, and once its execution is superseded it still registers
+/// because the failed attempt registered these bytes first
+/// ([`retry_of_an_admitted_capture_registers_after_its_execution_is_superseded`]).
+/// The failed attempt itself never turns ready: a replay of its Begin answers
+/// success and changes nothing, and its ready Finalize is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_attempt_registers_ready_beside_a_failed_row_of_the_same_artifact() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
+    run_execution(pool, sandbox_id, 4).await?;
+    let captured = LocalArtifactId::new();
+
+    let failed = SnapshotId::new();
+    begin_teardown_backup_of(&fixture.service, source_ip, sandbox_id, captured, failed, 4).await?;
+    snapshot_store::upload::finalize_attempt(pool, failed, SnapshotState::Failed, None, None)
+        .await?
+        .ok_or("the first attempt is not open")?;
+
+    begin_teardown_backup_of(&fixture.service, source_ip, sandbox_id, captured, failed, 4).await?;
+    assert_eq!(snapshot_state(pool, failed).await?, "failed");
+    let error = finalize_artifact_backup_from_node(&fixture.service, source_ip, failed)
+        .await
+        .expect_err("a failed attempt never turns ready");
+    assert_eq!(error.code(), Code::FailedPrecondition, "{error:?}");
+
+    let retry = SnapshotId::new();
+    begin_teardown_backup_of(&fixture.service, source_ip, sandbox_id, captured, retry, 4).await?;
+    finalize_artifact_backup_from_node(&fixture.service, source_ip, retry).await?;
+    assert_eq!(snapshot_state(pool, retry).await?, "ready");
+    assert_eq!(snapshot_state(pool, failed).await?, "failed");
+
+    let location = fixture
+        .service
+        .get_artifact_backup_location(request_from_node(
+            GetArtifactBackupLocationRequest {
+                sandbox_id: sandbox_id.to_string(),
+                local_artifact_id: captured.to_string(),
+                artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32,
+                readiness: None,
+            },
+            source_ip,
+        ))
+        .await?
+        .into_inner();
+    assert!(
+        location.storage_uri.contains(&retry.to_string()),
+        "the artifact's ready copy is the new attempt's: {location:?}"
+    );
+    Ok(())
+}
+
 /// A registration without a generation, as an sbx-mgr that predates the
 /// fence sends, isn't fenced: the same capture that registers without one is
 /// refused when it names its superseded generation.
