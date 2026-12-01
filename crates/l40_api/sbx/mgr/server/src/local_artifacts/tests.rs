@@ -1000,7 +1000,7 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
         AlreadyDeleting,
         SharedPath,
         /// The publication read fails, as on a database error.
-        UnreadableRow,
+        PublicationReadFails,
         PathDiffers,
         /// Nothing is at `local_path` to rename.
         AlreadyGone,
@@ -1077,7 +1077,7 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
             Some("ready"),
         ),
         (
-            Setup::UnreadableRow,
+            Setup::PublicationReadFails,
             Code::Ok,
             false,
             Outcome::Unreadable,
@@ -1222,7 +1222,7 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
             Setup::Deletable
             | Setup::Uncatalogued
             | Setup::Restoring
-            | Setup::UnreadableRow
+            | Setup::PublicationReadFails
             | Setup::PathDiffers
             | Setup::AlreadyGone
             | Setup::RenameFails
@@ -1256,13 +1256,13 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
                 .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
                 .unwrap();
         };
-        if setup == Setup::UnreadableRow {
+        if setup == Setup::PublicationReadFails {
             rename("local_artifacts", "local_artifacts_hidden");
         }
         let result = store
             .delete_named_snapshot(&sandbox, NAME, &delete_path, delete_in_place)
             .await;
-        if setup == Setup::UnreadableRow {
+        if setup == Setup::PublicationReadFails {
             rename("local_artifacts_hidden", "local_artifacts");
         }
 

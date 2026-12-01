@@ -508,7 +508,7 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
         StagingDeleteFails,
         AlreadyDeleting,
         /// The publication read fails, as on a database error.
-        UnreadableRow,
+        PublicationReadFails,
         PathDiffers,
         UncataloguedDeleteFails,
     }
@@ -539,7 +539,7 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
             Ok(false),
         ),
         (
-            Setup::UnreadableRow,
+            Setup::PublicationReadFails,
             Deletes::Nothing,
             Err((Code::Internal, "inspect snapshot publication")),
             Ok(false),
@@ -668,7 +668,7 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                 }
                 Setup::Deletable
                 | Setup::StagingDeleteFails
-                | Setup::UnreadableRow
+                | Setup::PublicationReadFails
                 | Setup::PathDiffers
                 | Setup::UncataloguedDeleteFails => {}
             }
@@ -682,7 +682,7 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                     .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
                     .unwrap();
             };
-            if setup == Setup::UnreadableRow {
+            if setup == Setup::PublicationReadFails {
                 rename("local_artifacts", "local_artifacts_hidden");
             }
 
@@ -696,7 +696,7 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                 ))
                 .await
                 .map(|response| response.into_inner().deleted == [NAME]);
-            if setup == Setup::UnreadableRow {
+            if setup == Setup::PublicationReadFails {
                 rename("local_artifacts_hidden", "local_artifacts");
             }
             let expected = if all {
