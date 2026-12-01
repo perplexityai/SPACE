@@ -157,7 +157,8 @@ fn insert_paused_pool_member(conn: &crate::db::Connection, sandbox_id: SandboxId
 /// Move the paused row to what the write should find. `stopped` is reached by
 /// the writers Stop runs, which take neither the wake nor the artifact lock: a
 /// non-blocking Stop's admission of the paused VM, then its completion.
-/// `quarantined` is reached by its writer too, every other state by the
+/// `quarantined` is reached by its writer too, `failed`, which only releases
+/// before the public baseline stored, is written raw, every other state by the
 /// store's state writer from `paused`, and `Missing` deletes the row.
 fn move_row(conn: &crate::db::Connection, id: &str, found: Found) {
     let state = match found {
@@ -192,6 +193,18 @@ fn move_row(conn: &crate::db::Connection, id: &str, found: Found) {
                 panic!("the paused row was not quarantined");
             }
         }
+        // A row an older release left `failed`; no current writer stores it.
+        Some(SandboxState::Failed) => {
+            conn.execute(
+                "UPDATE sandboxes
+                    SET state = ?1,
+                        restore_origin = CASE WHEN ?1 = 'restoring' THEN 'local' END,
+                        restore_phase = CASE WHEN ?1 = 'restoring' THEN 'activation' END
+                  WHERE id = ?2",
+                crate::db::fixture::params![SandboxState::Failed.as_str(), id],
+            )
+            .unwrap();
+        }
         // The store's state writer, from the paused row.
         Some(state) => {
             let outcome = crate::db::update_state_from_states(
@@ -214,11 +227,8 @@ fn move_row(conn: &crate::db::Connection, id: &str, found: Found) {
 /// answered differently.
 #[tokio::test]
 async fn policy_free_resume_writes_resuming_only_over_paused() {
-    // No current writer stores the `failed` lifecycle, so no row moves to it
-    // while the resume waits.
     let cases = SandboxStatus::sweep()
         .into_iter()
-        .filter(|state| !state.is_unowned(SandboxState::Failed))
         .map(Found::State)
         .chain([Found::Missing]);
     let mut mismatches = Vec::new();
