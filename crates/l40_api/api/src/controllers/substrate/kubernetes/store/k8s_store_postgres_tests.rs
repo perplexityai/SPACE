@@ -5330,6 +5330,13 @@ async fn blank_pod_uid_decodes_as_absent_for_active_execution(
     if !filled {
         return Err("the pod UID fill matched nothing".into());
     }
+    let stored =
+        execution_by_generation_row(&fixture.pool, sandbox_id, execution.generation).await?;
+    assert_eq!(
+        stored.pod_uid.as_deref(),
+        Some("   "),
+        "the fill must store the blank UID as given, so the reads below decode a stored blank"
+    );
 
     let active = fixture
         .store
@@ -5665,6 +5672,59 @@ async fn forget_pod_tracking_defers_to_suspend_finalization(fixture: &PostgresSt
     assert!(
         forgotten,
         "the deferral must end with the suspending lifecycle"
+    );
+
+    // An ordinary suspend, with no drain on the node, owns the pod's death
+    // the same way.
+    let suspending = SandboxId::new();
+    let (suspending_generation, _) = seed_suspending(fixture, suspending).await?;
+    assert!(
+        !fixture
+            .store
+            .forget_pod_tracking_if_generation(
+                suspending,
+                suspending_generation.get(),
+                PodTrackingCleanupCause::MissingPodObservation,
+            )
+            .await?,
+        "missing-pod cleanup must defer while an ordinary suspend is in flight"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .active_execution_status(suspending)
+            .await?
+            .map(|execution| execution.generation),
+        Some(suspending_generation.get()),
+        "the suspend's execution must stay active for its finalization"
+    );
+
+    // A stopped sandbox's pod death is no suspend's to finish: the cleanup
+    // retires its execution.
+    let stopped = SandboxId::new();
+    seed_sandbox(&fixture.pool, stopped, SandboxLifecycle::Started).await?;
+    let stopped_execution = fixture.store.ensure_active_execution_row(stopped).await?;
+    if !action_stamp::stamp_action_lifecycle(&fixture.pool, stopped, ActionStamp::Stop).await? {
+        return Err("the stop stamp was refused".into());
+    }
+    assert!(
+        fixture
+            .store
+            .forget_pod_tracking_if_generation(
+                stopped,
+                stopped_execution.generation,
+                PodTrackingCleanupCause::MissingPodObservation,
+            )
+            .await?,
+        "missing-pod cleanup must retire a stopped sandbox's execution"
+    );
+    assert!(
+        fixture
+            .store
+            .active_execution_status(stopped)
+            .await?
+            .is_none(),
+        "the stopped sandbox's execution must be retired"
     );
 
     Ok(())
