@@ -34,6 +34,14 @@ snapshotStreamBtrfsSend: true
 networkCredentials:
   enabled: true
 
+# SPACE_SBXMGR_ABANDONED_RESTORE_CLEANUP: whether inventory deletes the
+# `restoring` row a failed restore from a remote copy left once nothing owns
+# it and the node holds no file of it (docs/configuration.md). Default off;
+# a boolean only, which the template checks. It acts only where
+# SPACE_NODE_MANAGED_BY is k8s, as this chart sets.
+abandonedRestoreCleanup:
+  enabled: false
+
 # Dynamic feature-flag provider. Empty is the supported provider-free
 # deployment, not a missing setting: with no secret named, `knownEgress` below
 # is the only control over the one flag this binary reads. That flag is
