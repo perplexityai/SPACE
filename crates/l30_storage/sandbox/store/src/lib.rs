@@ -207,7 +207,15 @@
 //! list stays explicit so adding one is a reviewed change, not a `*`. Verbs
 //! are added the same way — with their first migrated caller, never
 //! speculatively — and so are transition modules, which arrive with their
-//! first moved statement. Keep the module declarations below sorted.
+//! first moved statement.
+//!
+//! The placement and lifecycle timestamps, the evacuation restore target, the
+//! restore lease, the command-ready flag, the local artifact's kind, origin
+//! and preserve flag, and the next restore attempt are the exception: they
+//! joined the record before any production caller read them, so that tests
+//! can read them through [`get`] instead of with raw SQL.
+//!
+//! Keep the module declarations below sorted.
 
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_snapshot_model::LocalArtifactId;
@@ -376,6 +384,20 @@ pub struct SandboxRecord {
     pub current_local_artifact_id: Option<LocalArtifactId>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
+    // The fields below joined ahead of any production caller; see the
+    // crate's growth policy. Stored vocabularies
+    // (`evacuation_restore_target`, `current_local_artifact_kind`,
+    // `current_local_artifact_origin`) stay raw, as `lifecycle` does.
+    pub placement_changed_at: Option<OffsetDateTime>,
+    pub lifecycle_changed_at: OffsetDateTime,
+    pub evacuation_restore_target: Option<String>,
+    pub restore_lease_token: Option<Uuid>,
+    pub restore_lease_expires_at: Option<OffsetDateTime>,
+    pub command_ready_pending: bool,
+    pub current_local_artifact_kind: Option<String>,
+    pub current_local_artifact_origin: Option<String>,
+    pub preserve_local_artifact_on_restore_failure: bool,
+    pub next_restore_attempt_at: Option<OffsetDateTime>,
 }
 
 /// Fetch one sandbox row by id. `None` when no row exists.
@@ -390,7 +412,13 @@ pub async fn get(
     let record = sqlx::query_as::<_, SandboxRecord>(sql!(
         "SELECT id, name, user_id, org_id, managed_by, lifecycle, placement,
                 active_node_id, target_node_id, template_id,
-                current_local_artifact_id, created_at, updated_at
+                current_local_artifact_id, created_at, updated_at,
+                placement_changed_at, lifecycle_changed_at,
+                evacuation_restore_target, restore_lease_token,
+                restore_lease_expires_at, command_ready_pending,
+                current_local_artifact_kind, current_local_artifact_origin,
+                preserve_local_artifact_on_restore_failure,
+                next_restore_attempt_at
          FROM sandboxes
          WHERE id = $1"
     ))

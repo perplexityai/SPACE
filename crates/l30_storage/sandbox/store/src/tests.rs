@@ -163,8 +163,7 @@ async fn get_returns_the_inserted_row() -> TestResult {
     // A populated artifact marker decodes back out (the drain-promotion
     // caller reads exactly this). The marker is a three-column identity —
     // `sandboxes_current_local_artifact_identity_check` forbids setting the
-    // id without its kind and origin — so the seed writes a valid triple even
-    // though the record currently exposes only the id.
+    // id without its kind and origin — so the seed writes a valid triple.
     let artifact_id = Uuid::now_v7();
     sqlx::query(sql!(
         "UPDATE sandboxes
@@ -194,6 +193,87 @@ async fn get_returns_none_for_a_missing_row() -> TestResult {
     };
     let missing = get(&db.pool, SandboxId::new()).await?;
     assert!(missing.is_none());
+    Ok(())
+}
+
+/// The restore, evacuation, readiness and artifact columns the record carries
+/// read back as stored. The seed keeps the row `restoring` with its lifecycle
+/// unchanged, and sets the evacuation restore target in the same statement as
+/// the next restore attempt, so no `sandboxes` update trigger clears or
+/// restamps a value written here.
+#[tokio::test(flavor = "current_thread")]
+async fn get_reads_the_restore_and_artifact_columns() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let id = insert_sandbox(&db.pool, None, "restoring").await?;
+
+    let record = get(&db.pool, SandboxId::from_uuid(id))
+        .await?
+        .expect("inserted row must be found");
+    assert_eq!(record.placement_changed_at, None);
+    assert_eq!(record.evacuation_restore_target, None);
+    assert_eq!(record.restore_lease_token, None);
+    assert_eq!(record.restore_lease_expires_at, None);
+    assert!(!record.command_ready_pending);
+    assert_eq!(record.current_local_artifact_kind, None);
+    assert_eq!(record.current_local_artifact_origin, None);
+    assert!(!record.preserve_local_artifact_on_restore_failure);
+    assert_eq!(record.next_restore_attempt_at, None);
+
+    let at = |secs| time::OffsetDateTime::from_unix_timestamp(secs).expect("valid timestamp");
+    let placement_changed_at = at(1_900_000_001);
+    let lifecycle_changed_at = at(1_900_000_002);
+    let restore_lease_expires_at = at(1_900_000_003);
+    let next_restore_attempt_at = at(1_900_000_004);
+    let lease_token = Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET placement_changed_at = $2,
+                lifecycle_changed_at = $3,
+                evacuation_restore_target = 'paused',
+                restore_lease_token = $4,
+                restore_lease_expires_at = $5,
+                command_ready_pending = TRUE,
+                current_local_artifact_id = $6,
+                current_local_artifact_kind = 'disk',
+                current_local_artifact_origin = 'stop',
+                preserve_local_artifact_on_restore_failure = TRUE,
+                next_restore_attempt_at = $7
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(placement_changed_at)
+    .bind(lifecycle_changed_at)
+    .bind(lease_token)
+    .bind(restore_lease_expires_at)
+    .bind(Uuid::now_v7())
+    .bind(next_restore_attempt_at)
+    .execute(&db.pool)
+    .await?;
+
+    let record = get(&db.pool, SandboxId::from_uuid(id))
+        .await?
+        .expect("row still present");
+    assert_eq!(record.placement_changed_at, Some(placement_changed_at));
+    assert_eq!(record.lifecycle_changed_at, lifecycle_changed_at);
+    assert_eq!(record.evacuation_restore_target.as_deref(), Some("paused"));
+    assert_eq!(record.restore_lease_token, Some(lease_token));
+    assert_eq!(
+        record.restore_lease_expires_at,
+        Some(restore_lease_expires_at)
+    );
+    assert!(record.command_ready_pending);
+    assert_eq!(record.current_local_artifact_kind.as_deref(), Some("disk"));
+    assert_eq!(
+        record.current_local_artifact_origin.as_deref(),
+        Some("stop")
+    );
+    assert!(record.preserve_local_artifact_on_restore_failure);
+    assert_eq!(
+        record.next_restore_attempt_at,
+        Some(next_restore_attempt_at)
+    );
     Ok(())
 }
 
