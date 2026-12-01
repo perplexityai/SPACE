@@ -201,6 +201,7 @@ members = [
     "crates/l20_domain/firewall/rules/model",
     "crates/l20_domain/firewall/rules/protocol",
     "crates/l10_foundation/linux/ids",
+    "crates/l10_foundation/host/command",
     "crates/l10_foundation/host/linux",
     "crates/l20_domain/host/layout",
     "crates/l40_api/node/disk/admission",
@@ -541,6 +542,7 @@ pplx-space-firewall-rules-model = { path = "crates/l20_domain/firewall/rules/mod
 pplx-space-firewall-rules-protocol = { path = "crates/l20_domain/firewall/rules/protocol" }
 pplx-space-policy-authority = { path = "crates/l20_domain/policy/authority" }
 pplx-space-linux-ids = { path = "crates/l10_foundation/linux/ids" }
+pplx-space-host-command = { path = "crates/l10_foundation/host/command" }
 pplx-space-host-linux = { path = "crates/l10_foundation/host/linux" }
 pplx-space-host-layout = { path = "crates/l20_domain/host/layout" }
 pplx-space-node-disk-admission = { path = "crates/l40_api/node/disk/admission" }

@@ -7,25 +7,25 @@ use std::process::{ExitStatus, Stdio};
 /// Only program and arguments are configurable. Unsupported process settings
 /// cannot be silently discarded when selecting the posix_spawn implementation.
 #[derive(Debug)]
-pub(crate) struct Command {
+pub struct Command {
     program: OsString,
     args: Vec<OsString>,
 }
 
 impl Command {
-    pub(crate) fn new(program: impl AsRef<OsStr>) -> Self {
+    pub fn new(program: impl AsRef<OsStr>) -> Self {
         Self {
             program: program.as_ref().to_owned(),
             args: Vec::new(),
         }
     }
 
-    pub(crate) fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+    pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
         self.args.push(arg.as_ref().to_owned());
         self
     }
 
-    pub(crate) fn args<I, S>(&mut self, args: I) -> &mut Self
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -35,11 +35,11 @@ impl Command {
         self
     }
 
-    pub(crate) fn get_program(&self) -> &OsStr {
+    pub fn get_program(&self) -> &OsStr {
         &self.program
     }
 
-    pub(crate) fn get_args(&self) -> impl Iterator<Item = &OsStr> {
+    pub fn get_args(&self) -> impl Iterator<Item = &OsStr> {
         self.args.iter().map(OsString::as_os_str)
     }
 }

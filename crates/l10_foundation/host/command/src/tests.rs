@@ -81,9 +81,8 @@ fn foreground_command_io_and_failure_paths_are_bounded() {
 #[test]
 fn spawn_preserves_errors_signal_defaults_and_child_ownership() {
     use std::os::unix::process::ExitStatusExt;
-    const CLOSED_STDIO: &str = "SPACE_TEST_SPAWN_CLOSED_STDIO";
-    const TEST_NAME: &str =
-        "host_command::tests::spawn_preserves_errors_signal_defaults_and_child_ownership";
+    const CLOSED_STDIO: &str = "HOST_COMMAND_TEST_SPAWN_CLOSED_STDIO";
+    const TEST_NAME: &str = "tests::spawn_preserves_errors_signal_defaults_and_child_ownership";
     if std::env::var_os(CLOSED_STDIO).is_some() {
         for fd in 0..=2 {
             nix::unistd::close(fd).unwrap();
@@ -121,7 +120,7 @@ fn spawn_preserves_errors_signal_defaults_and_child_ownership() {
     for _ in 0..16 {
         for (program, expected) in [
             (
-                "/no-such-space-spawn-test-program".as_ref(),
+                "/no-such-spawn-test-program".as_ref(),
                 io::ErrorKind::NotFound,
             ),
             (

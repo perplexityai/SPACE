@@ -334,10 +334,12 @@ mode = "required"
 mode = "required"
 
 # Node-manager host tools need the runner's child signal policy and ownership.
+# The runner lives in `pplx-space-host-command`, whose files stay in this rule.
 # Tests are excluded by the production-file inventory. Namespace setup, the
 # spawn owner and the existing non-Linux fallback are capped in the baseline.
 [rules.pattern_ratchet.node_manager_commands]
 include = [
+  "crates/l10_foundation/host/command/src/**",
   "crates/l40_api/node/mgr/server/src/**",
   "crates/l50_app/node/mgr/svc/src/**",
 ]

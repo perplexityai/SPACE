@@ -14,7 +14,7 @@
   the CLI is unavoidable, bind it to the pinned descriptor in its own mount
   namespace, as `src/service/artifact_fs/receive.rs` does. Make that
   namespace a slave, not private, so node-manager's unmounts still reach it.
-- Host tools run through `src/host_command.rs`, and `nft` mutations through
+- Host tools run through `crates/l10_foundation/host/command/src/lib.rs`, and `nft` mutations through
   `src/firewall.rs`. Use `host_command::Command` for ordinary tools, including
   the runtime-supervisor activator. Direct `std::process::Command` belongs only
   in the spawn implementation, pinned receive namespace setup, tests, and the

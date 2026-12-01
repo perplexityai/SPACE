@@ -80,7 +80,7 @@ fn node_manager_commands_reject_direct_spawns_without_restricting_other_services
         assert_eq!(found, rejected, "{path}: {text}");
         ctx.files.pop();
     }
-    let owner = "crates/l40_api/node/mgr/server/src/host_command/spawn.rs";
+    let owner = "crates/l10_foundation/host/command/src/spawn.rs";
     let file = ctx
         .files
         .iter_mut()
