@@ -1106,11 +1106,16 @@ fn transfer_scope_lookup_is_not_hidden_by_newer_terminal_jobs() {
         },
     )
     .unwrap();
+    // Submitted long before the newer jobs below.
     conn.raw().execute(
         "UPDATE jobs SET created_at = '2000-01-01 00:00:00' WHERE job_id = '019d84bd-280d-7331-99c6-b63377f3a3a5'",
         [],
     )
     .unwrap();
+    // 10,000 newer terminal jobs put the scoped job beyond a scan of the
+    // newest 10,000 rows.
+    // Writing them one by one through the job queue overruns the test time
+    // budget, so one statement writes them.
     conn.raw()
         .execute_batch(
             "WITH RECURSIVE seq(value) AS (

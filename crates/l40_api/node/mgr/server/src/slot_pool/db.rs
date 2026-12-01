@@ -1,7 +1,5 @@
 use super::*;
 
-#[cfg(test)]
-pub(super) use pplx_space_sqlite::SqliteU64;
 use slots::SlotRow;
 
 #[cfg(test)]

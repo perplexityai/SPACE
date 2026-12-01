@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use pplx_space_accounts::JobId;
 use pplx_space_content_digest::Digest;
-use rusqlite::params;
 
 use super::*;
 #[tokio::test]
@@ -191,6 +190,31 @@ fn baseline_history(conn: &Connection) -> (String, Vec<u8>, i64) {
     ).unwrap()
 }
 
+/// Insert an install job row with the job queue's insert.
+fn insert_install_job(conn: &Connection, job_id: &JobId, payload: &str) {
+    pplx_space_common_jobs::db::insert_job(
+        conn.raw(),
+        pplx_space_common_jobs::db::InsertJob {
+            job_id,
+            kind: crate::installs::operations::INSTALL_JOB_KIND,
+            payload,
+            subject_id: None,
+            dedup_key: None,
+            max_attempts: 5,
+            traceparent: None,
+            priority: pplx_space_common_jobs::JobPriority::default(),
+        },
+    )
+    .unwrap();
+}
+
+/// How many jobs the queue holds, whatever their kind or status.
+fn job_count(conn: &Connection) -> usize {
+    pplx_space_common_jobs::db::list_jobs(conn.raw(), None, None, u32::MAX)
+        .unwrap()
+        .len()
+}
+
 #[tokio::test]
 async fn both_deployed_baselines_reset_prototype_state_once_and_preserve_history() {
     for prototype in [false, true] {
@@ -198,10 +222,11 @@ async fn both_deployed_baselines_reset_prototype_state_once_and_preserve_history
         let conn = prior_database(dir.path(), prototype).await;
         let history = baseline_history(&conn);
         let job = JobId::new();
-        conn.raw().execute(
-            "INSERT INTO jobs (job_id, kind, status, payload) VALUES (?1, 'artifact-install', 'running', 'obsolete request')",
-            params![job],
-        ).unwrap();
+        insert_install_job(&conn, &job, "obsolete request");
+        pplx_space_common_jobs::db::mark_job_running(conn.raw(), &job)
+            .unwrap()
+            .then_some(())
+            .expect("start the install job");
         let result = JobResult::InProgress {
             phase: JobPhase::Publishing,
             path: PathBuf::from("/space/vendor/artifacts/kernels/6.1.172"),
@@ -218,31 +243,16 @@ async fn both_deployed_baselines_reset_prototype_state_once_and_preserve_history
         drop(conn);
         let conn = open(dir.path()).await.unwrap();
         assert_eq!(baseline_history(&conn), history);
-        assert_eq!(
-            conn.raw()
-                .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
+        assert_eq!(job_count(&conn), 0);
         assert_eq!(get_job_result(&conn, &job).unwrap(), None);
         assert_eq!(conn.raw().query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('kernel_installs', 'kernel_job_results')", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         put_job_result(&conn, &job, &result, jiff::Timestamp::now()).unwrap();
-        conn.raw()
-            .execute(
-                "INSERT INTO jobs (job_id, kind) VALUES (?1, 'artifact-install')",
-                params![job],
-            )
-            .unwrap();
+        insert_install_job(&conn, &job, "");
         drop(conn);
         let conn = open(dir.path()).await.unwrap();
         assert_eq!(baseline_history(&conn), history);
         assert_eq!(get_job_result(&conn, &job).unwrap(), Some(result));
-        assert_eq!(
-            conn.raw()
-                .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
+        assert_eq!(job_count(&conn), 1);
         assert_eq!(
             conn.raw()
                 .query_row("SELECT COUNT(*) FROM _sqlx_migrations", [], |r| r
@@ -259,11 +269,7 @@ async fn rejected_histories_leave_prototype_state_untouched() {
         for common in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let conn = prior_database(dir.path(), prototype).await;
-            conn.raw()
-                .execute_batch(
-                    "INSERT INTO jobs (job_id, kind) VALUES ('preserved', 'artifact-install');",
-                )
-                .unwrap();
+            insert_install_job(&conn, &JobId::new(), "");
             conn.raw()
                 .execute_batch(if common {
                     "UPDATE _space_common_schema_migrations SET checksum = x'00';"
@@ -278,12 +284,7 @@ async fn rejected_histories_leave_prototype_state_untouched() {
                 rusqlite::Connection::open(dir.path().join(DATABASE_FILE)).unwrap(),
             );
             assert_eq!(baseline_history(&conn), history);
-            assert_eq!(
-                conn.raw()
-                    .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get::<_, i64>(0))
-                    .unwrap(),
-                1
-            );
+            assert_eq!(job_count(&conn), 1);
             assert_eq!(
                 conn.raw()
                     .query_row("SELECT COUNT(*) FROM _sqlx_migrations", [], |r| r
