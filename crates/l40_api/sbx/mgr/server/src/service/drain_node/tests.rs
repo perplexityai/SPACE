@@ -1734,14 +1734,23 @@ fn a_held_started_sandbox_still_has_its_pending_pin_uploaded() {
 /// The inventory's process, cache and run directory findings, and those
 /// scanners' failures, block, and so does a failure that names no scanner
 /// this build knows; the other scanners' findings and failures are ignored.
+/// The evidence names a directory's sandbox only when the directory's name
+/// is a sandbox id.
 #[test]
 fn the_orphan_inventory_blocks_only_on_what_can_hold_a_resident() {
+    use crate::proto::{DrainFinding, DrainFindingCode as F};
     let gateway_root = "/run/gateway";
+    let cached = pplx_space_sandbox_model::SandboxId::new().to_string();
+    let running = pplx_space_sandbox_model::SandboxId::new().to_string();
     let page = pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse {
         orphaned_namespaces: vec!["ns-1".into()],
         orphaned_cgroups: vec!["cg-1".into()],
-        orphaned_run_dirs: vec!["/run/sandboxes/x".into(), "/run/gateway/y".into()],
-        orphaned_cache_dirs: vec!["/cache/z".into()],
+        orphaned_run_dirs: vec![
+            format!("/run/sandboxes/{running}"),
+            "/run/sandboxes/not-a-uuid".into(),
+            "/run/gateway/y".into(),
+        ],
+        orphaned_cache_dirs: vec![format!("/cache/{cached}"), "/cache/lost+found".into()],
         orphaned_nft_rules: vec!["sveth-1".into()],
         orphaned_processes: vec!["42:sbx".into()],
         warnings: vec![
@@ -1757,15 +1766,48 @@ fn the_orphan_inventory_blocks_only_on_what_can_hold_a_resident() {
         ],
         ..Default::default()
     };
-    let mut findings = OrphanFindings::default();
+    let mut findings = OrphanFindings {
+        evidence: Some(Vec::new()),
+        ..OrphanFindings::default()
+    };
     classify_orphan_page(&page, gateway_root, &mut findings);
+    let cached_detail = format!("orphan cache directory /cache/{cached}");
+    let running_detail = format!("orphan run directory /run/sandboxes/{running}");
     assert_eq!(
         findings.dirs,
         [
-            ("z".to_owned(), "orphan cache directory /cache/z".to_owned()),
+            (cached.clone(), cached_detail.clone()),
             (
-                "x".to_owned(),
-                "orphan run directory /run/sandboxes/x".to_owned()
+                "lost+found".to_owned(),
+                "orphan cache directory /cache/lost+found".to_owned()
+            ),
+            (running.clone(), running_detail.clone()),
+            (
+                "not-a-uuid".to_owned(),
+                "orphan run directory /run/sandboxes/not-a-uuid".to_owned()
+            ),
+        ]
+    );
+    let finding = |code: F, sandbox_id: Option<&str>, detail: &str| DrainFinding {
+        code: code as i32,
+        sandbox_id: sandbox_id.map(str::to_owned),
+        detail: detail.to_owned(),
+    };
+    assert_eq!(
+        findings.evidence.unwrap(),
+        [
+            finding(F::OrphanProcess, None, "untracked runtime process 42:sbx"),
+            finding(F::OrphanCacheDir, Some(&cached), &cached_detail),
+            finding(
+                F::OrphanCacheDir,
+                None,
+                "orphan cache directory /cache/lost+found"
+            ),
+            finding(F::OrphanRunDir, Some(&running), &running_detail),
+            finding(
+                F::OrphanRunDir,
+                None,
+                "orphan run directory /run/sandboxes/not-a-uuid"
             ),
         ]
     );
@@ -4761,6 +4803,9 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
     .unwrap();
     let owned = id.clone();
     let orphan_dir = format!("/space/cache/sandboxes/{orphan}");
+    // Another spelling of the owned row's id is another directory.
+    let respelled_dir = format!("/space/cache/sandboxes/{}", id.to_uppercase());
+    let respelled = respelled_dir.clone();
     let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
         .unary("ListOrphanCandidates", move |q: Q| {
             match q.page_token.as_str() {
@@ -4768,6 +4813,7 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
                     orphaned_cache_dirs: vec![
                         format!("/space/cache/sandboxes/{owned}"),
                         orphan_dir.clone(),
+                        respelled.clone(),
                     ],
                     next_page_token: "opaque-next".into(),
                     ..P::default()
@@ -4795,15 +4841,20 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
         .unwrap()
         .into_inner();
     let evidence = response.full_evidence.unwrap();
+    let report = response.report.unwrap();
     let rowless = evidence
         .findings
         .iter()
         .find(|f| f.code() == F::RowlessArtifact)
         .unwrap();
-    assert_eq!(
-        response.report.unwrap().blocked.last().unwrap().reason,
-        rowless.detail
+    assert_eq!(report.blocked.last().unwrap().reason, rowless.detail);
+    // The receipt and the report keep the same findings.
+    let respelled_detail = format!("orphan cache directory {respelled_dir}");
+    assert!(
+        report.blocked.iter().any(|b| b.reason == respelled_detail),
+        "{report:?}"
     );
+    assert_eq!(report.blocked.len(), evidence.findings.len(), "{report:?}");
     assert_eq!(
         evidence.orphan_inventory_coverage,
         Some(crate::proto::DrainOrphanInventoryCoverage {
@@ -4824,6 +4875,7 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
             .collect::<Vec<_>>(),
         [
             F::OrphanCacheDir,
+            F::OrphanCacheDir,
             F::OrphanProcess,
             F::OrphanProcess,
             F::RowlessArtifact
@@ -4834,12 +4886,14 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
         Some(orphan.as_str())
     );
     assert_eq!(evidence.findings[1].sandbox_id, None);
+    assert_eq!(evidence.findings[1].detail, respelled_detail);
+    assert_eq!(evidence.findings[2].sandbox_id, None);
     assert_eq!(
-        evidence.findings[2].sandbox_id.as_deref(),
+        evidence.findings[3].sandbox_id.as_deref(),
         Some(id.as_str())
     );
     assert_eq!(
-        evidence.findings[3].sandbox_id.as_deref(),
+        evidence.findings[4].sandbox_id.as_deref(),
         Some(gone.as_str())
     );
     assert_eq!(row_witness(&service, &id), before);
