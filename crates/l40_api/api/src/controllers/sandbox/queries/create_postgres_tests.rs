@@ -1098,6 +1098,8 @@ struct RetryingPoolSubstrate {
     /// Each `label_adopted_execution` call: the client, the transient-failure policy,
     /// and whether the sandbox row existed yet.
     label_calls: Mutex<Vec<(Option<ClientId>, AdoptionLabelTransient, bool)>>,
+    /// The id of each slot `seed_claimed_slot` claimed, in call order.
+    seeded_slot_ids: Mutex<Vec<Uuid>>,
 }
 
 impl RetryingPoolSubstrate {
@@ -1121,6 +1123,7 @@ impl RetryingPoolSubstrate {
             miss_refusal: None,
             admitted_lookups: Mutex::new(VecDeque::new()),
             admitted_lookup_calls: AtomicUsize::new(0),
+            seeded_slot_ids: Mutex::new(Vec::new()),
             rollback_calls: AtomicUsize::new(0),
             prepare_wait_until_ready: Mutex::new(Vec::new()),
             label_outcome: AdoptionLabelOutcome::Labeled,
@@ -1134,13 +1137,14 @@ impl RetryingPoolSubstrate {
         self
     }
 
-    /// Claim `claim`'s slot from this substrate's pool config.
+    /// Claim `claim`'s slot from this substrate's pool config, and carry the
+    /// claimed slot's id on `claim`, as a production claim does.
     async fn seed_claimed_slot(
         &self,
         template: &str,
-        claim: &PooledExecutionClaim,
+        claim: &mut PooledExecutionClaim,
     ) -> Result<(), ControllerError> {
-        seed_claimed_slot(
+        let slot_id = seed_claimed_slot(
             &self.pool,
             self.pool_config_id,
             self.template_release_id,
@@ -1148,8 +1152,16 @@ impl RetryingPoolSubstrate {
             claim,
         )
         .await
-        .map(drop)
-        .map_err(|err| ControllerError::internal(format!("failed to seed test pool slot: {err}")))
+        .map_err(|err| {
+            ControllerError::internal(format!("failed to seed test pool slot: {err}"))
+        })?;
+        claim.pool_slot_id = Some(slot_id);
+        self.seeded_slot_ids.lock().unwrap().push(slot_id);
+        Ok(())
+    }
+
+    fn seeded_slot_ids(&self) -> Vec<Uuid> {
+        self.seeded_slot_ids.lock().unwrap().clone()
     }
 
     fn admitted_lookup_calls(&self) -> usize {
@@ -1326,8 +1338,8 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         request: &PooledExecutionClaimRequest<'_>,
     ) -> Result<PooledExecutionClaimAttempt, ControllerError> {
         self.claim_calls.fetch_add(1, Ordering::SeqCst);
-        let claim = self.claims.lock().unwrap().pop_front();
-        if let Some(claim) = &claim {
+        let mut claim = self.claims.lock().unwrap().pop_front();
+        if let Some(claim) = &mut claim {
             self.seed_claimed_slot(request.template, claim).await?;
         }
         Ok(match claim {
@@ -1352,14 +1364,14 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         _sandbox_id: SandboxId,
     ) -> Result<AdmittedPoolClaimLookup, ControllerError> {
         self.admitted_lookup_calls.fetch_add(1, Ordering::SeqCst);
-        let lookup = self
+        let mut lookup = self
             .admitted_lookups
             .lock()
             .unwrap()
             .pop_front()
             .expect("missing test admitted lookup");
         // Admission claimed the slot it hands over.
-        if let AdmittedPoolClaimLookup::Adoptable { claim, .. } = &lookup {
+        if let AdmittedPoolClaimLookup::Adoptable { claim, .. } = &mut lookup {
             self.seed_claimed_slot(request.template, claim).await?;
         }
         Ok(lookup)
@@ -2868,6 +2880,17 @@ async fn postgres_pooled_create_retries_prepare_in_place_before_reclaiming() -> 
         execution_generations(&db.pool, sandbox_id).await?,
         vec![(1, true)],
         "the persist step wrote the claimed pod's first generation"
+    );
+    let route_activation_id =
+        pplx_space_sandbox_store::k8s_executions::active_execution(&db.pool, sandbox_id, 0)
+            .await?
+            .ok_or("the claimed sandbox has an active execution")?
+            .route_activation_id
+            .map(|id| id.as_uuid());
+    assert_eq!(
+        route_activation_id,
+        substrate.seeded_slot_ids().first().copied(),
+        "the first execution's route activation is the claimed slot's id"
     );
 
     Ok(())
