@@ -851,15 +851,18 @@ impl SandboxManagerService {
     }
 
     /// The pins among `rowless`, which name no artifact row, that the node
-    /// provably holds no bytes of: the cache directory lists, and nothing
-    /// under the sandbox's directory may be the artifact
+    /// provably holds no bytes of: the cache directory lists on the mounted
+    /// cache filesystem ([`crate::service::cache_cleanup::cache_dir_entries`]),
+    /// and nothing under the sandbox's directory may be the artifact
     /// ([`crate::service::suspend_snapshot_publication::sandbox_dir_may_hold_artifact`]).
     /// An unmounted or unreadable cache proves nothing, and then none is.
     fn unheld_pins(
         &self,
         rowless: Vec<crate::db::local_artifact_leases::PendingBackup>,
     ) -> Vec<crate::db::local_artifact_leases::PendingBackup> {
-        if rowless.is_empty() || std::fs::read_dir(self.cache_root()).is_err() {
+        if rowless.is_empty()
+            || crate::service::cache_cleanup::cache_dir_entries(self.inventory_paths()).is_none()
+        {
             return Vec::new();
         }
         rowless

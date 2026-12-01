@@ -40,7 +40,7 @@
 //! says to evacuate. The node keeps no deadline of its own.
 //!
 //! A pin that names no artifact row has nothing to upload: while the node
-//! provably holds no bytes of it, under a cache that lists, the drain doesn't
+//! provably holds no bytes of it, under a mounted cache that lists, the drain doesn't
 //! wait for its upload, and logs and counts it
 //! (`sandbox.worker.drain.unheld_pins`). A suspended sandbox with such a full
 //! pin is reported evacuated with it, which the control plane checks against

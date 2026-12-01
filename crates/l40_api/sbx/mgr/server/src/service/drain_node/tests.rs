@@ -3681,9 +3681,25 @@ async fn a_pin_with_no_artifact_row_or_bytes_holds_no_drain() {
     );
     assert!(finished(&done), "{done:?}");
 
+    // With bytes it may hold, the upload is planned on every pass: it fails
+    // at once (here on the missing cluster-api wiring, before the artifact
+    // lookup that fails it in production: no row says what to upload), and
+    // the next pass plans it again, reporting why the last one failed.
     let staging = sandbox_dir.join(format!(".gc-pending-{FULL_ARTIFACT}"));
     std::fs::create_dir(&staging).unwrap();
     assert_eq!(report().0, uploading, "GC staging of the pin");
+    service.drain_actions.wait_idle().await;
+    let (pending, again) = report();
+    assert_eq!(pending, uploading);
+    assert!(
+        again.pending[0].reason.contains("the last upload failed"),
+        "{again:?}"
+    );
+    assert_eq!(
+        running_kinds(&service).get("sbx-a"),
+        Some(&DrainAction::Upload),
+        "planned again"
+    );
     service.drain_actions.wait_idle().await;
     std::fs::remove_dir(&staging).unwrap();
 
@@ -3713,6 +3729,21 @@ async fn a_pin_with_no_artifact_row_or_bytes_holds_no_drain() {
 
     std::fs::remove_dir_all(&cache).unwrap();
     assert_eq!(report().0, uploading, "cache unlisted");
+    service.drain_actions.wait_idle().await;
+
+    // An empty directory where the cache filesystem would be mounted.
+    std::fs::create_dir_all(&cache).unwrap();
+    let mountinfo = scratch.path().join("mountinfo");
+    std::fs::write(
+        &mountinfo,
+        "22 1 259:1 / / rw shared:1 - ext4 /dev/root rw\n",
+    )
+    .unwrap();
+    let mut service = service;
+    service.cache_mountinfo = Some(mountinfo);
+    let unmounted = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    assert_eq!(kinds(&unmounted.pending), uploading, "cache unmounted");
+    assert!(unmounted.evacuated.is_empty(), "{unmounted:?}");
     service.drain_actions.wait_idle().await;
 }
 
