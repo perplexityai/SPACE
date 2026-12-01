@@ -163,7 +163,13 @@ async fn stamp(pool: &PgPool, sandbox_id: SandboxId, stamp: ActionStamp) -> Test
 /// On a Kubernetes row the suspend stamp stands in for the Kubernetes
 /// suspend's claim and finalize, which need a running execution; it sets
 /// only the lifecycle, so the row keeps the node columns it had before the
-/// stamp, where the finalize would clear `active_node_id`.
+/// stamp, where the finalize would clear `active_node_id`. A `suspended` row
+/// that needs no active node is seeded target-only instead, which is the
+/// shape a Kubernetes suspend leaves; the stamp stays only for rows whose
+/// test reads the active node: `..._blocks_via_active_node_id`, the
+/// active-node row of `a_stop_on_a_v2_drained_node_is_refused_with_a_503`,
+/// and `a_v2_drain_refuses_access_that_would_wake_a_dormant_sandbox`, whose
+/// port open refuses a row with no active node before its drain gate.
 async fn insert_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -334,14 +340,7 @@ async fn ensure_resolved_node_not_draining_passes_when_node_drain_phase_is_null(
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     insert_node(&db.pool, node_id, None).await?;
-    insert_sandbox(
-        &db.pool,
-        sandbox_id,
-        "suspended",
-        Some(node_id),
-        Some(node_id),
-    )
-    .await?;
+    insert_sandbox(&db.pool, sandbox_id, "suspended", None, Some(node_id)).await?;
 
     ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake)
         .await
@@ -647,14 +646,7 @@ async fn drain_gate_blocks_when_primary_node_lacks_k8s_mapping_and_fallback_is_d
     map_k8s_node(&db.pool, fallback_id, &fallback_k8s_name).await?;
     // Sandbox placement points at the primary; the executions fallback row
     // points at a different, draining node.
-    insert_sandbox(
-        &db.pool,
-        sandbox_id,
-        "suspended",
-        Some(primary_id),
-        Some(primary_id),
-    )
-    .await?;
+    insert_sandbox(&db.pool, sandbox_id, "suspended", None, Some(primary_id)).await?;
     // The primary's row is then deleted the way the cluster controller
     // deletes a terminating node, its `node_k8s` mapping with it. The seed
     // skips the occupancy guard that `:terminate` runs first, which refuses
