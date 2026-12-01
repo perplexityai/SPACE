@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use pplx_space_durations::PositiveDuration;
 
+use super::classify::ScanScope;
 use crate::env_config;
 
 pub(crate) const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
@@ -28,6 +29,12 @@ pub(crate) const DEFAULT_TICK_BUDGET: Duration = Duration::from_secs(45);
 /// confirmed its containers stopped (typically an unreachable node), so its VM
 /// may still be running.
 pub(crate) const DEFAULT_TEARDOWN_STUCK_AFTER: Duration = Duration::from_secs(5 * 60);
+/// How old a running pod must be before `running_pods` classifies it at all.
+/// A sandbox's row exists before its pod is created, so a young pod with no
+/// row is impossible; the floor keeps any create or delete still in flight,
+/// and any cache-vs-Postgres skew, well clear of the reap. The continuous
+/// observation threshold applies on top.
+pub(crate) const DEFAULT_RUNNING_POD_MIN_AGE: Duration = Duration::from_secs(15 * 60);
 /// Upper bound on sandbox rows classified per DB round-trip. The candidate
 /// scan is pod-driven (every restore pod in the reflector cache), so the owning
 /// rows are looked up in `ANY($1)` chunks of this size to bound a single query.
@@ -52,6 +59,18 @@ pub struct ReconcilerConfig {
     /// with `SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS=true`, and subject
     /// to [`Self::enabled`] and [`Self::dry_run`] like every other reap.
     pub terminal_pods: bool,
+    /// Also classify running and pending pods that are neither restore pods
+    /// nor in the warm pool, once older than [`Self::running_pod_min_age`],
+    /// and reap the ones whose sandbox row is gone (see
+    /// [`super::classify::classify_running_pod`]). Off by default; turned on
+    /// with `SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_PODS=true`, and subject to
+    /// [`Self::enabled`] and [`Self::dry_run`] like every other reap. With it
+    /// on, each tick snapshots every sandbox pod in the reflector cache, not
+    /// just the restore and terminal ones.
+    pub running_pods: bool,
+    /// Minimum pod age, by `creationTimestamp`, before `running_pods`
+    /// classifies a pod.
+    pub running_pod_min_age: PositiveDuration,
     /// When true (the default), orphans are classified and reported via logs,
     /// metrics, and `cluster_reconciler.outcome` (`mode:dry_run`), but nothing
     /// is deleted and no `space.sandbox` cleanup event is emitted.
@@ -85,6 +104,8 @@ impl Default for ReconcilerConfig {
         Self {
             enabled: false,
             terminal_pods: false,
+            running_pods: false,
+            running_pod_min_age: PositiveDuration::new_panic(DEFAULT_RUNNING_POD_MIN_AGE),
             dry_run: true,
             interval: DEFAULT_INTERVAL,
             threshold: PositiveDuration::new_panic(DEFAULT_THRESHOLD),
@@ -113,6 +134,15 @@ impl ReconcilerConfig {
             terminal_pods: config.truthy_default(
                 "SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS",
                 default.terminal_pods,
+            ),
+            running_pods: config.truthy_default(
+                "SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_PODS",
+                default.running_pods,
+            ),
+            running_pod_min_age: config.bounded_positive_duration_secs(
+                "SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_POD_MIN_AGE_SECS",
+                default.running_pod_min_age,
+                DURATION_CEILING,
             ),
             dry_run: config
                 .truthy_default("SPACE_ORPHANED_RESTORE_POD_GC_DRY_RUN", default.dry_run),
@@ -146,6 +176,17 @@ impl ReconcilerConfig {
                 default.teardown_stuck_after,
                 DURATION_CEILING,
             ),
+        }
+    }
+
+    /// The pods a tick starting at `now` classifies besides restore pods.
+    pub(crate) fn scan_scope(&self, now: jiff::Timestamp) -> ScanScope {
+        ScanScope {
+            terminal_pods: self.terminal_pods,
+            running_pods_created_before: self
+                .running_pods
+                .then(|| now.checked_sub(self.running_pod_min_age.get()).ok())
+                .flatten(),
         }
     }
 }

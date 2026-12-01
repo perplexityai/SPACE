@@ -8,6 +8,7 @@
 //! reconciler's in-memory observation clock (keyed on pod UID), not a pod
 //! timestamp — see the reconciler's `first_seen_orphan` doc.
 
+use jiff::Timestamp;
 use pplx_space_api::controllers::substrate::kubernetes::{SandboxPodKey, SandboxPodView};
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
@@ -52,8 +53,23 @@ pub struct RestorePodSnapshot {
     pub terminal: bool,
     /// The pod carries the warm pool's `pool-role=warm` label. Such a pod
     /// belongs to the warm-pool orphan sweep, so it's never scanned as a
-    /// terminal pod here.
+    /// terminal or running pod here.
     pub warm_pool: bool,
+    /// `metadata.creationTimestamp`. A running pod is scanned only once it is
+    /// older than [`ScanScope::running_pods_created_before`]; a pod without one
+    /// never is.
+    pub created_at: Option<Timestamp>,
+}
+
+/// Which pods besides restore pods a tick classifies, from
+/// [`super::ReconcilerConfig::scan_scope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanScope {
+    /// Terminal pods outside the warm pool (`terminal_pods`).
+    pub terminal_pods: bool,
+    /// With `running_pods` on, running and pending pods outside the warm pool
+    /// created before this instant: `running_pod_min_age` before the tick.
+    pub running_pods_created_before: Option<Timestamp>,
 }
 
 impl RestorePodSnapshot {
@@ -87,19 +103,39 @@ impl RestorePodSnapshot {
             is_restore: pod.has_restore_annotation(),
             terminal: pod.is_terminal(),
             warm_pool: pod.label(SandboxPodKey::PoolRole) == Some(SANDBOX_POOL_ROLE_WARM),
+            created_at: pod.creation_timestamp(),
         }
     }
 
-    /// Whether this loop classifies the pod at all: a restore pod always,
-    /// and, when `terminal_pods` is on, a terminal pod outside the warm pool.
-    pub(crate) fn is_scanned(&self, terminal_pods: bool) -> bool {
-        self.is_restore || (terminal_pods && self.is_terminal_scanned())
+    /// Whether this loop classifies the pod at all: a restore pod always, a
+    /// terminal pod outside the warm pool when `terminal_pods` is on, and an
+    /// old enough running pod as [`Self::is_running_scanned`] says.
+    pub(crate) fn is_scanned(&self, scope: ScanScope) -> bool {
+        self.is_restore
+            || (scope.terminal_pods && self.is_terminal_scanned())
+            || self.is_running_scanned(scope)
     }
 
     /// A terminal pod outside the warm pool, which [`classify_terminal_pod`]
     /// may reap when `terminal_pods` is on.
     fn is_terminal_scanned(&self) -> bool {
         self.terminal && !self.warm_pool
+    }
+
+    /// A running or pending pod that is neither a restore pod nor in the warm
+    /// pool, created before the scope's cutoff, which [`classify_running_pod`]
+    /// may reap when `running_pods` is on. Restore pods keep their own
+    /// classification, and the warm-pool orphan sweep owns warm pods: an
+    /// unclaimed one runs under a reserved sandbox ID that has no row yet.
+    pub(crate) fn is_running_scanned(&self, scope: ScanScope) -> bool {
+        scope.running_pods_created_before.is_some_and(|cutoff| {
+            !self.terminal
+                && !self.warm_pool
+                && !self.is_restore
+                && self
+                    .created_at
+                    .is_some_and(|created_at| created_at < cutoff)
+        })
     }
 }
 
@@ -172,7 +208,9 @@ pub enum OrphanReason {
     /// reconciler can't discover a pod with no row, so this reaper — the only
     /// pod-driven cleanup for restore pods — owns it, or the VM leaks forever.
     /// With `terminal_pods` on, the same holds for a terminal pod of any kind,
-    /// such as one an idle or timeout delete left after removing the row.
+    /// such as one an idle or timeout delete left after removing the row, and
+    /// with `running_pods` on, for a running pod whose delete removed the row
+    /// without deleting it.
     SandboxMissing,
     /// A terminal pod whose row is `suspended` with no active execution: the
     /// suspend completed and retired the pod's execution, and the VM has
@@ -256,6 +294,10 @@ pub enum SkipClass {
     /// execution still names its pod, and its next `start` replaces it; any
     /// other row has an owner that settles the pod.
     TerminalPodOwned,
+    /// A running or pending pod that isn't a restore pod, on a row that still
+    /// exists. The row owns its pod, whatever its lifecycle; only a pod whose
+    /// row is gone is reaped this way.
+    RunningPodOwned,
 }
 
 impl SkipClass {
@@ -270,6 +312,7 @@ impl SkipClass {
             Self::NoActiveExecution => "no_active_execution",
             Self::CaptureAdmitted => "capture_admitted",
             Self::TerminalPodOwned => "terminal_pod_owned",
+            Self::RunningPodOwned => "running_pod_owned",
         }
     }
 }
@@ -421,24 +464,44 @@ pub fn classify_terminal_pod(state: Option<&SandboxRestoreState>) -> Disposition
     }
 }
 
+/// Decide a running pod's disposition from its owning row: reap it only when
+/// the row is gone (a soft-deleted tombstone counts as gone).
+///
+/// A sandbox's row is written before its pod is created and outlives it in
+/// every lifecycle, so a running pod with no row is one whose sandbox was
+/// deleted without its pod, which no row-driven reconciler can find. Sandbox
+/// IDs are never reused (the warm pool's reserved IDs are outside this scope),
+/// so no later create can adopt the pod. A row that exists, in any lifecycle,
+/// owns its pod.
+pub fn classify_running_pod(state: Option<&SandboxRestoreState>) -> Disposition {
+    match state {
+        None => Disposition::Orphaned(OrphanReason::SandboxMissing),
+        Some(_) => Disposition::Skip(SkipClass::RunningPodOwned),
+    }
+}
+
 /// Decide a scanned pod's disposition: a restore pod by
 /// [`classify_disposition`], and, when `terminal_pods` is on, a terminal pod
 /// outside the warm pool by [`classify_terminal_pod`] as well. A pod either
 /// reaps is an orphan; otherwise the restore verdict's skip class stands when
-/// there is one.
+/// there is one. A running pod in scope is never a restore pod, so
+/// [`classify_running_pod`] alone decides it.
 pub fn classify_pod(
     state: Option<&SandboxRestoreState>,
     pod: &RestorePodSnapshot,
     pod_generation: i64,
-    terminal_pods: bool,
+    scope: ScanScope,
 ) -> Disposition {
+    if pod.is_running_scanned(scope) {
+        return classify_running_pod(state);
+    }
     let restore = pod
         .is_restore
         .then(|| classify_disposition(state, pod_generation));
     if let Some(orphaned @ Disposition::Orphaned(_)) = restore {
         return orphaned;
     }
-    if terminal_pods && pod.is_terminal_scanned() {
+    if scope.terminal_pods && pod.is_terminal_scanned() {
         let terminal = classify_terminal_pod(state);
         if matches!(terminal, Disposition::Orphaned(_)) {
             return terminal;

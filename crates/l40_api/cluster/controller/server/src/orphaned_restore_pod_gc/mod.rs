@@ -1,6 +1,8 @@
 //! Cluster-singleton garbage collector for orphaned restore pods and, when
 //! `SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS` is on, for terminal sandbox
-//! pods nothing owns (see "Terminal pods" below).
+//! pods nothing owns (see "Terminal pods" below), and when
+//! `SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_PODS` is on, for running sandbox pods
+//! whose row is gone (see "Running pods" below).
 //!
 //! ## The orphan this closes
 //!
@@ -167,6 +169,25 @@
 //! alone, since its active execution still names the pod and `start` replaces
 //! it.
 //!
+//! ## Running pods
+//!
+//! A sandbox delete removes the row even when its teardown didn't reach the
+//! pod, and a pod a delete never reached keeps its VM running with no row,
+//! which no row-driven reconciler can find. With `running_pods` on, the scan
+//! also takes every running or pending pod that is neither a restore pod nor in
+//! the warm pool (the warm-pool orphan sweep owns those: an unclaimed warm pod
+//! runs under a reserved ID with no row) once it is older than
+//! [`ReconcilerConfig::running_pod_min_age`], and
+//! [`classify::classify_running_pod`] reaps one whose row is missing. A row
+//! is written before its pod is created and outlives it in every lifecycle,
+//! and sandbox IDs are never reused, so a pod past that age with no row has no
+//! owner and nothing can adopt it; a row in any lifecycle keeps its pod. The
+//! delete hands the VM to the node's pod teardown as a restore-pod reap does;
+//! with the row gone there is no sandbox for a capture to belong to. Every
+//! other safeguard applies unchanged, and the fresh read is held to the same
+//! age floor. Off by default, and with it on a tick snapshots every sandbox
+//! pod in the cache.
+//!
 //! ## The orphans this loop deliberately does NOT handle
 //!
 //! A pod whose execution was retired as something other than `replaced`, with
@@ -191,10 +212,12 @@
 //! it.
 //!
 //! Safeguards, in order:
-//! - **Restore pods, or terminal pods.** Only pods carrying a restore
-//!   annotation are considered, and, with `terminal_pods` on, terminal pods
-//!   outside the warm pool; a running or pending fresh-create pod is skipped
-//!   at the source.
+//! - **Restore pods, or terminal or running pods.** Only pods carrying a
+//!   restore annotation are considered, and, with `terminal_pods` on,
+//!   terminal pods outside the warm pool, and with `running_pods` on, running
+//!   or pending pods outside the warm pool older than its age floor; with
+//!   `running_pods` off a running or pending fresh-create pod is skipped at
+//!   the source.
 //! - **Supersession disposition.** A row that is `restoring` (including a
 //!   same-generation re-drive) or in any other transient lifecycle, or whose
 //!   active execution is at or above the pod's generation, is never reaped.
@@ -271,8 +294,8 @@ pub use reconciler::run;
 pub(crate) use backend::{BackendError, DeleteOutcome, PodBackend, SandboxStore};
 #[cfg(test)]
 pub(crate) use classify::{
-    Disposition, OrphanReason, RestorePodSnapshot, RowLifecycle, SandboxRestoreState, SkipClass,
-    classify_disposition, classify_pod, classify_terminal_pod,
+    Disposition, OrphanReason, RestorePodSnapshot, RowLifecycle, SandboxRestoreState, ScanScope,
+    SkipClass, classify_disposition, classify_pod, classify_running_pod, classify_terminal_pod,
 };
 #[cfg(test)]
 pub(crate) use reconciler::{Clock, Reconciler};

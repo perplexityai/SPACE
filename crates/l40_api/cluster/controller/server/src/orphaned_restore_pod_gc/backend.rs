@@ -50,7 +50,8 @@ pub trait PodBackend: Send + Sync {
     fn caches_ready(&self) -> bool;
 
     /// Snapshot every *restore* pod and every *terminal* (`Succeeded` or
-    /// `Failed`) pod currently in the reflector cache. A running or pending
+    /// `Failed`) pod currently in the reflector cache, and with
+    /// `running_pods` on, every other pod too. Otherwise a running or pending
     /// fresh-create pod carries no restore annotation and is excluded; the
     /// reconciler decides which of the listed pods it classifies (see
     /// [`RestorePodSnapshot::is_scanned`]).
@@ -97,11 +98,17 @@ pub trait SandboxStore: Send + Sync {
 
 pub struct KubernetesPodBackend {
     substrate: Arc<KubernetesSubstrate>,
+    /// List every sandbox pod, not just restore and terminal ones
+    /// (`running_pods`).
+    list_running: bool,
 }
 
 impl KubernetesPodBackend {
-    pub fn new(substrate: Arc<KubernetesSubstrate>) -> Self {
-        Self { substrate }
+    pub fn new(substrate: Arc<KubernetesSubstrate>, list_running: bool) -> Self {
+        Self {
+            substrate,
+            list_running,
+        }
     }
 }
 
@@ -120,8 +127,9 @@ impl PodBackend for KubernetesPodBackend {
             // and terminal subset, not every sandbox pod in the cache. A
             // restored sandbox's pod keeps the annotation after the restore
             // completes, so the sandbox-row disposition, not this filter,
-            // decides orphanhood.
-            .filter(|pod| pod.has_restore_annotation() || pod.is_terminal())
+            // decides orphanhood. With `running_pods` on every pod is listed,
+            // and the reconciler's age and warm-pool checks narrow it.
+            .filter(|pod| self.list_running || pod.has_restore_annotation() || pod.is_terminal())
             .map(|pod| RestorePodSnapshot::from_pod(pod))
             .collect()
     }
