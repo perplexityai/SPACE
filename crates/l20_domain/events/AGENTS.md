@@ -10,7 +10,7 @@ Keep the sandbox event vocabulary domain-level. Add implementation identity in
 When adding, renaming, or removing an event type, source, or detail field:
 
 - Update `README.md`.
-- Update the tests in `src/lib.rs`.
+- Update the tests in `src/tests.rs`.
 - Keep the PR description's event table and coverage notes aligned with the
   emitted schema.
 

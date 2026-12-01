@@ -7,10 +7,13 @@ shared code that depends on the substrate (`capabilities()`, `as_kubernetes()`,
 
 ## Changes
 
-- In `src/controllers/substrate/kubernetes/`, new substrate SQL goes in
-  `store/` and maps `sqlx` errors with `DbContext::db_context`, so lock
-  contention stays a 503. Warm-pool slot rows belong to
-  `pplx_space_cluster_pool::WarmPoolStore`.
+- New SQL goes in the `l30_storage` store that owns the rows, not in this
+  crate; a statement still here is debt, not precedent. In
+  `src/controllers/substrate/kubernetes/`, `store/` calls those stores'
+  verbs. Map a verb's database error to `SubstrateError` with
+  `DbContext::db_context`, or with `substrate_db_error` inside a typed
+  error's match, so lock contention stays a 503. Warm-pool slot rows belong
+  to `pplx_space_cluster_pool::WarmPoolStore`.
 - `adapter/` implements `SubstrateAdapter`; `pod_ops/` holds pod create,
   read, delete, restore, wake and redrive.
 - Cold create and warm-pool adoption both consume `PerSandboxSetup`

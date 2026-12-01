@@ -2,7 +2,10 @@
 
 sbx-mgr's node-local SQLite store: `sandboxes` and every other sbx-mgr table,
 not the control-plane Postgres. Only this crate opens, migrates or queries that
-database. `layers.storage_access` in `ARCHITECTURE.toml` keeps rusqlite and
+database, apart from the database migrator (`pplx-space-db-migrate`), whose
+`sandbox-manager` subcommand applies, reverts, resets and reports its
+migrations.
+`layers.storage_access` in `ARCHITECTURE.toml` keeps rusqlite and
 the shared path-taking helpers in `pplx-space-sqlite` out of the normal and
 build dependencies of every sbx-mgr crate but its stores, this one and
 `pplx-space-sbx-mgr-migrations`; dev-dependencies are not checked. As an
