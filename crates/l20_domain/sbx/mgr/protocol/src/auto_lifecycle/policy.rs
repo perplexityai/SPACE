@@ -5,11 +5,11 @@
 
 use pplx_space_auto_lifecycle::{
     AutoLifecycleActivitySource, AutoLifecycleConditionKind, AutoLifecycleConditionSetId,
-    AutoLifecyclePolicy, AutoLifecycleRuntimeState, AutoLifecycleStatus, AutoLifecycleWakeSource,
+    AutoLifecyclePolicy, AutoLifecycleStatus, AutoLifecycleWakeSource,
 };
 use tonic::Status;
 
-use crate::{auto_lifecycle as sbx_auto_lifecycle, proto as sbx_proto};
+use crate::proto as sbx_proto;
 
 pub const ACCESS_IDLE_CONDITION_SET: AutoLifecycleConditionSetId =
     AutoLifecycleConditionSetId::AccessIdle;
@@ -86,14 +86,4 @@ pub fn status_from_proto(
     status: &sbx_proto::AutoLifecycleStatus,
 ) -> Result<AutoLifecycleStatus, Status> {
     AutoLifecycleStatus::try_from(status).map_err(Status::from)
-}
-
-pub fn runtime_state_from_proto(
-    status: &sbx_proto::AutoLifecycleStatus,
-) -> Result<AutoLifecycleRuntimeState, Status> {
-    sbx_auto_lifecycle::runtime_state_from_proto(status).map_err(Status::from)
-}
-
-pub fn runtime_state_from_status(status: &AutoLifecycleStatus) -> AutoLifecycleRuntimeState {
-    sbx_auto_lifecycle::runtime_state_from_status(status)
 }
