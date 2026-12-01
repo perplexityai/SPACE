@@ -270,6 +270,7 @@ fn restore_pod(
         is_restore: true,
         terminal: false,
         warm_pool: false,
+        created_at: None,
     }
 }
 
@@ -318,6 +319,8 @@ fn config(dry_run: bool) -> ReconcilerConfig {
     ReconcilerConfig {
         enabled: true,
         terminal_pods: false,
+        running_pods: false,
+        running_pod_min_age: PositiveDuration::new_panic(Duration::from_secs(900)),
         dry_run,
         interval: Duration::from_secs(60),
         threshold: PositiveDuration::new_panic(Duration::from_secs(300)),
@@ -354,6 +357,7 @@ fn config_defaults_to_disabled_dry_run() {
     let config = config_from(&[]);
     assert!(!config.enabled);
     assert!(!config.terminal_pods);
+    assert!(!config.running_pods);
     assert!(config.dry_run);
     assert_eq!(config, ReconcilerConfig::default());
 }
@@ -363,6 +367,11 @@ fn config_reads_every_variable_from_the_environment() {
     let config = config_from(&[
         ("SPACE_ORPHANED_RESTORE_POD_GC_ENABLED", "true"),
         ("SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS", "true"),
+        ("SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_PODS", "true"),
+        (
+            "SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_POD_MIN_AGE_SECS",
+            "1800",
+        ),
         ("SPACE_ORPHANED_RESTORE_POD_GC_DRY_RUN", "false"),
         ("SPACE_ORPHANED_RESTORE_POD_GC_INTERVAL_SECS", "30"),
         ("SPACE_ORPHANED_RESTORE_POD_GC_THRESHOLD_SECS", "600"),
@@ -379,6 +388,8 @@ fn config_reads_every_variable_from_the_environment() {
         ReconcilerConfig {
             enabled: true,
             terminal_pods: true,
+            running_pods: true,
+            running_pod_min_age: PositiveDuration::new_panic(Duration::from_secs(1800)),
             dry_run: false,
             interval: Duration::from_secs(30),
             threshold: PositiveDuration::new_panic(Duration::from_secs(600)),
@@ -404,6 +415,10 @@ fn config_keeps_defaults_for_zero_or_invalid_values() {
             ("SPACE_ORPHANED_RESTORE_POD_GC_BATCH_SIZE", value),
             (
                 "SPACE_ORPHANED_RESTORE_POD_GC_TEARDOWN_STUCK_AFTER_SECS",
+                value,
+            ),
+            (
+                "SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_POD_MIN_AGE_SECS",
                 value,
             ),
         ]);
@@ -2276,6 +2291,14 @@ mod postgres_backed {
 // Terminal pods
 // ---------------------------------------------------------------------------
 
+/// Restore and terminal pods only; `running_pods` off.
+fn terminal_scope(terminal_pods: bool) -> ScanScope {
+    ScanScope {
+        terminal_pods,
+        running_pods_created_before: None,
+    }
+}
+
 fn terminal_config(dry_run: bool) -> ReconcilerConfig {
     ReconcilerConfig {
         terminal_pods: true,
@@ -2355,21 +2378,21 @@ fn a_terminal_restore_pod_on_a_suspended_row_is_reaped_only_with_terminal_pods()
     };
     let suspended = retired_state(SandboxLifecycle::Suspended, false);
     assert_eq!(
-        classify_pod(Some(&suspended), &pod, POD_GEN, false),
+        classify_pod(Some(&suspended), &pod, POD_GEN, terminal_scope(false)),
         Disposition::Skip(SkipClass::CaptureAdmitted)
     );
     assert_eq!(
-        classify_pod(Some(&suspended), &pod, POD_GEN, true),
+        classify_pod(Some(&suspended), &pod, POD_GEN, terminal_scope(true)),
         Disposition::Orphaned(OrphanReason::SuspendedTerminalPod)
     );
     // A running restore pod keeps the restore verdict either way.
     let running = restore_pod("sbx-a", "uid-a", sid, Some("node-1"));
     assert_eq!(
-        classify_pod(Some(&suspended), &running, POD_GEN, true),
+        classify_pod(Some(&suspended), &running, POD_GEN, terminal_scope(true)),
         Disposition::Skip(SkipClass::CaptureAdmitted)
     );
     // A restore pod the restore verdict reaps is reaped whatever the switch.
-    let missing = classify_pod(None, &running, POD_GEN, false);
+    let missing = classify_pod(None, &running, POD_GEN, terminal_scope(false));
     assert_eq!(missing, Disposition::Orphaned(OrphanReason::SandboxMissing));
 }
 
@@ -2406,12 +2429,15 @@ fn from_pod_reads_the_phase_and_the_warm_pool_label() {
         let snap = pod_with(phase, false);
         assert_eq!(snap.terminal, terminal, "{phase}");
         assert!(!snap.warm_pool, "{phase}");
-        assert_eq!(snap.is_scanned(true), terminal, "{phase}");
-        assert!(!snap.is_scanned(false), "{phase}");
+        assert_eq!(snap.is_scanned(terminal_scope(true)), terminal, "{phase}");
+        assert!(!snap.is_scanned(terminal_scope(false)), "{phase}");
     }
     let warm = pod_with("Succeeded", true);
     assert!(warm.terminal && warm.warm_pool);
-    assert!(!warm.is_scanned(true), "the warm-pool sweep owns warm pods");
+    assert!(
+        !warm.is_scanned(terminal_scope(true)),
+        "the warm-pool sweep owns warm pods"
+    );
 }
 
 /// The idle or timeout delete: the row is gone and the pod stays `Completed`.
@@ -2559,6 +2585,257 @@ async fn a_terminal_pod_whose_row_reappears_on_recheck_is_left_alone() {
     let base = Instant::now();
     let mut r = reconciler(
         terminal_config(false),
+        pods,
+        store,
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    r.tick().await;
+
+    assert!(r.pod_backend.deletes().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Running pods
+// ---------------------------------------------------------------------------
+
+/// The age floor `running_config` sets.
+const RUNNING_MIN_AGE: Duration = Duration::from_secs(900);
+
+fn running_config(dry_run: bool) -> ReconcilerConfig {
+    ReconcilerConfig {
+        running_pods: true,
+        running_pod_min_age: PositiveDuration::new_panic(RUNNING_MIN_AGE),
+        ..config(dry_run)
+    }
+}
+
+/// A running fresh-create pod created `age` ago.
+fn running_pod(name: &str, uid: &str, sandbox_id: SandboxId, age: Duration) -> RestorePodSnapshot {
+    RestorePodSnapshot {
+        is_restore: false,
+        created_at: Some(jiff::Timestamp::now() - age),
+        ..restore_pod(name, uid, sandbox_id, Some("node-1"))
+    }
+}
+
+/// Old enough for `running_config`'s floor, with margin.
+const OLD: Duration = Duration::from_secs(3600);
+
+/// A running pod is reaped exactly when its row is gone; a row in any
+/// lifecycle, or one this loop can't read, keeps it.
+#[test]
+fn a_running_pod_is_orphaned_only_when_its_row_is_gone() {
+    use SandboxLifecycle as L;
+    assert_eq!(
+        classify_running_pod(None),
+        Disposition::Orphaned(OrphanReason::SandboxMissing)
+    );
+    for lifecycle in [
+        L::Created,
+        L::Creating,
+        L::Started,
+        L::Starting,
+        L::Stopped,
+        L::Stopping,
+        L::Paused,
+        L::Pausing,
+        L::Resuming,
+        L::Suspended,
+        L::Suspending,
+        L::Restoring,
+        L::Deleting,
+        L::Checkpointing,
+        L::Failed,
+        L::Quarantined,
+    ] {
+        for active in [None, Some(POD_GEN)] {
+            assert_eq!(
+                classify_running_pod(Some(&state(lifecycle, active))),
+                Disposition::Skip(SkipClass::RunningPodOwned),
+                "{lifecycle:?} active={active:?}"
+            );
+        }
+    }
+    assert_eq!(
+        classify_running_pod(Some(&SandboxRestoreState {
+            lifecycle: RowLifecycle::Unrecognized,
+            executions: Vec::new(),
+        })),
+        Disposition::Skip(SkipClass::RunningPodOwned)
+    );
+}
+
+/// The running scope takes only running or pending pods that are neither
+/// restore nor warm-pool pods and are older than the floor; it is empty with
+/// the switch off.
+#[test]
+fn the_running_scope_takes_only_old_non_restore_pods_outside_the_warm_pool() {
+    let sid = sandbox_id();
+    let on = running_config(false).scan_scope(jiff::Timestamp::now());
+    let off = config(false).scan_scope(jiff::Timestamp::now());
+    let old = running_pod("sbx-a", "uid-a", sid, OLD);
+    assert!(old.is_scanned(on));
+    assert!(!old.is_scanned(off), "the switch is off");
+    let young = running_pod("sbx-a", "uid-a", sid, Duration::from_secs(60));
+    assert!(!young.is_scanned(on), "younger than the floor");
+    let undated = RestorePodSnapshot {
+        created_at: None,
+        ..old.clone()
+    };
+    assert!(!undated.is_scanned(on), "no creation time to age");
+    let warm = RestorePodSnapshot {
+        warm_pool: true,
+        ..old.clone()
+    };
+    assert!(!warm.is_scanned(on), "the warm-pool sweep owns warm pods");
+    let terminal = RestorePodSnapshot {
+        terminal: true,
+        ..old.clone()
+    };
+    assert!(
+        !terminal.is_scanned(on),
+        "a terminal pod is in the terminal scope only"
+    );
+    let restore = RestorePodSnapshot {
+        is_restore: true,
+        ..old
+    };
+    assert!(!restore.is_running_scanned(on));
+    // A restore pod keeps its own verdict, so a row that owns it can still
+    // supersede it.
+    assert_eq!(
+        classify_pod(
+            Some(&state(SandboxLifecycle::Started, Some(POD_GEN + 1))),
+            &restore,
+            POD_GEN,
+            on,
+        ),
+        Disposition::Orphaned(OrphanReason::RowReverted)
+    );
+}
+
+/// The shape a delete leaves when its teardown never reached the pod: the row
+/// is gone and the pod keeps running. It is deleted under its UID and
+/// resourceVersion.
+#[tokio::test]
+async fn a_running_pod_whose_sandbox_was_deleted_is_reaped() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![running_pod("sbx-a", "uid-a", sid, OLD)]);
+    let base = Instant::now();
+    let mut r = reconciler(
+        running_config(false),
+        pods,
+        FakeStore::default(),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.delete_requested, 1);
+    let deletes = r.pod_backend.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].pod_name, "sbx-a");
+    assert_eq!(deletes[0].pod_uid.as_str(), "uid-a");
+    assert_eq!(deletes[0].resource_version.as_deref(), Some("100"));
+}
+
+#[tokio::test]
+async fn running_pods_are_left_alone_with_the_switch_off() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![running_pod("sbx-a", "uid-a", sid, OLD)]);
+    let base = Instant::now();
+    let mut r = reconciler(
+        terminal_config(false),
+        pods,
+        FakeStore::default(),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.scanned, 0);
+    assert!(r.pod_backend.deletes().is_empty());
+}
+
+/// A running pod whose row exists, a warm-pool pod, a pod younger than the
+/// age floor and an orphan not yet observed for the threshold are never
+/// deleted, and dry-run deletes nothing.
+#[tokio::test]
+async fn owned_warm_young_or_unaged_running_pods_are_never_reaped() {
+    let owned = sandbox_id();
+    let warm = sandbox_id();
+    let young = sandbox_id();
+    let fresh = sandbox_id();
+    let pods = FakePods::new(vec![
+        running_pod("sbx-owned", "uid-owned", owned, OLD),
+        RestorePodSnapshot {
+            warm_pool: true,
+            ..running_pod("sbx-warm", "uid-warm", warm, OLD)
+        },
+        running_pod("sbx-young", "uid-young", young, Duration::from_secs(60)),
+        running_pod("sbx-fresh", "uid-fresh", fresh, OLD),
+    ]);
+    let store = FakeStore::default().with(owned, state(SandboxLifecycle::Started, Some(POD_GEN)));
+    let base = Instant::now();
+    let mut r = reconciler(
+        running_config(false),
+        pods,
+        store,
+        fixed_clock(base, Duration::ZERO),
+    );
+    for uid in ["uid-owned", "uid-warm", "uid-young"] {
+        r.observe_since(uid, base - Duration::from_secs(301));
+    }
+
+    let report = r.tick().await;
+
+    assert_eq!(
+        report.scanned, 2,
+        "neither the warm nor the young pod is scanned"
+    );
+    assert_eq!(report.skipped.get(&SkipClass::RunningPodOwned), Some(&1));
+    assert_eq!(
+        report.too_young, 1,
+        "the unaged orphan waits for the threshold"
+    );
+    assert!(r.pod_backend.deletes().is_empty());
+}
+
+#[tokio::test]
+async fn a_running_orphan_is_only_reported_in_dry_run() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![running_pod("sbx-a", "uid-a", sid, OLD)]);
+    let base = Instant::now();
+    let mut r = reconciler(
+        running_config(true),
+        pods,
+        FakeStore::default(),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.reaped, 1, "counted as would-reap");
+    assert!(r.pod_backend.deletes().is_empty());
+}
+
+/// A row that reappears between the scan and the delete stops it: the
+/// recheck classifies the running pod from Postgres again.
+#[tokio::test]
+async fn a_running_pod_whose_row_reappears_on_recheck_is_left_alone() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![running_pod("sbx-a", "uid-a", sid, OLD)]);
+    let store =
+        FakeStore::default().with_recheck(sid, state(SandboxLifecycle::Started, Some(POD_GEN)));
+    let base = Instant::now();
+    let mut r = reconciler(
+        running_config(false),
         pods,
         store,
         fixed_clock(base, Duration::ZERO),

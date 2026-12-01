@@ -364,6 +364,10 @@ enum TeardownCase {
     /// The node-local delete outlasts the wait budget and the node cannot say
     /// whether it admitted it.
     DeleteAdmissionUnconfirmed,
+    /// The execution records the address its node reported, which kubelet
+    /// hasn't published yet, and neither the address nor the node's node-api
+    /// answers, so the runtime can't be confirmed.
+    DeleteNodeReportedAddressUnconfirmed,
 }
 
 /// A teardown whose node-side preservation step fails or is refused keeps the
@@ -379,6 +383,9 @@ enum TeardownCase {
 #[case::delete_refuses_retained_only_copy(TeardownCase::DeleteRefusesRetainedOnlyCopy)]
 #[case::delete_not_admitted_within_wait_budget(TeardownCase::DeleteNotAdmittedWithinWaitBudget)]
 #[case::delete_admission_unconfirmed(TeardownCase::DeleteAdmissionUnconfirmed)]
+#[case::delete_node_reported_address_unconfirmed(
+    TeardownCase::DeleteNodeReportedAddressUnconfirmed
+)]
 #[tokio::test(flavor = "current_thread")]
 async fn teardown_keeps_execution_tracked_when_the_node_cannot_finish(
     #[case] case: TeardownCase,
@@ -392,9 +399,9 @@ async fn teardown_keeps_execution_tracked_when_the_node_cannot_finish(
     // The unreachable case's worker sits at an address nothing answers on;
     // every other case dials the scripted worker.
     let pod_ip = match case {
-        TeardownCase::RetireWorkerUnreachable | TeardownCase::DeleteWorkerUnreachable => {
-            UNDIALED_POD_IP
-        }
+        TeardownCase::RetireWorkerUnreachable
+        | TeardownCase::DeleteWorkerUnreachable
+        | TeardownCase::DeleteNodeReportedAddressUnconfirmed => UNDIALED_POD_IP,
         _ => "127.0.0.1",
     };
     insert_test_sandbox_row(&db.pool, sandbox_id, "started").await?;
@@ -408,7 +415,9 @@ async fn teardown_keeps_execution_tracked_when_the_node_cannot_finish(
     )
     .await?;
     let reply = match case {
-        TeardownCase::RetireWorkerUnreachable | TeardownCase::DeleteWorkerUnreachable => None,
+        TeardownCase::RetireWorkerUnreachable
+        | TeardownCase::DeleteWorkerUnreachable
+        | TeardownCase::DeleteNodeReportedAddressUnconfirmed => None,
         TeardownCase::DeleteFailsBeforeAdmission | TeardownCase::DeleteReplyLostWithMissingRow => {
             Some((
                 "WorkerApi/DeleteSandbox",
@@ -466,12 +475,18 @@ async fn teardown_keeps_execution_tracked_when_the_node_cannot_finish(
         .sim
         .ensure_default_running(&sandbox_id.to_string())
         .await?;
-    let (client, log) = teardown_kube_client();
-    let mut substrate = substrate_with_store_client_proxy_port_and_pod(
-        db.pool.clone(),
-        client,
-        worker.port,
-        Some(sandbox_pod(
+    // The node-reported case's pod has no published IP, and the execution's
+    // node has no node-api in the reflector, so neither route reaches a worker.
+    let pod = match case {
+        TeardownCase::DeleteNodeReportedAddressUnconfirmed => Some(sandbox_pod(
+            pod_name,
+            "teardown-uid",
+            sandbox_id,
+            1,
+            "Running",
+            None,
+        )),
+        _ => Some(sandbox_pod(
             pod_name,
             "teardown-uid",
             sandbox_id,
@@ -479,10 +494,26 @@ async fn teardown_keeps_execution_tracked_when_the_node_cannot_finish(
             "Running",
             Some(pod_ip),
         )),
-    );
+    };
+    let (client, log) = match case {
+        // The apiserver agrees with the reflector: the pod is there, unpublished.
+        TeardownCase::DeleteNodeReportedAddressUnconfirmed => {
+            let pod_json = serde_json::to_value(pod.as_ref().expect("node-reported pod"))?;
+            scripted_kube_client(move |request| match request.method {
+                Method::DELETE => kube_status(StatusCode::OK, "Success"),
+                Method::GET => KubeReply::Json(StatusCode::OK, pod_json.clone()),
+                _ => kube_status(StatusCode::NOT_FOUND, "NotFound"),
+            })
+        }
+        _ => teardown_kube_client(),
+    };
+    let mut substrate =
+        substrate_with_store_client_proxy_port_and_pod(db.pool.clone(), client, worker.port, pod);
     if matches!(
         case,
-        TeardownCase::RetireWorkerUnreachable | TeardownCase::DeleteWorkerUnreachable
+        TeardownCase::RetireWorkerUnreachable
+            | TeardownCase::DeleteWorkerUnreachable
+            | TeardownCase::DeleteNodeReportedAddressUnconfirmed
     ) {
         // The TEST-NET dial never connects. Where the host silently drops the
         // SYN, this budget ends it, and the bound below proves the substrate's
@@ -504,7 +535,10 @@ async fn teardown_keeps_execution_tracked_when_the_node_cannot_finish(
         | TeardownCase::DeleteReplyLostWithMissingRow
         | TeardownCase::DeleteRefusesRetainedOnlyCopy
         | TeardownCase::DeleteNotAdmittedWithinWaitBudget
-        | TeardownCase::DeleteAdmissionUnconfirmed => substrate.delete_execution(sandbox_id).await,
+        | TeardownCase::DeleteAdmissionUnconfirmed
+        | TeardownCase::DeleteNodeReportedAddressUnconfirmed => {
+            substrate.delete_execution(sandbox_id).await
+        }
     };
 
     match (case, &outcome) {
@@ -523,7 +557,8 @@ async fn teardown_keeps_execution_tracked_when_the_node_cannot_finish(
             | TeardownCase::DeleteWorkerUnreachable
             | TeardownCase::DeleteFailsBeforeAdmission
             | TeardownCase::DeleteReplyLostWithMissingRow
-            | TeardownCase::DeleteAdmissionUnconfirmed,
+            | TeardownCase::DeleteAdmissionUnconfirmed
+            | TeardownCase::DeleteNodeReportedAddressUnconfirmed,
             Err(SubstrateError::NodeDeleteNotAdmitted { .. }),
         )
         | (
@@ -795,7 +830,9 @@ async fn teardown_continues_past_a_best_effort_node_failure(
 }
 
 /// An apiserver fault while resolving the runtime is not "no runtime": the
-/// teardown fails before deleting anything.
+/// teardown fails before deleting anything, as not admitted, so the cluster
+/// delete keeps the row and retries instead of dropping it with the pod still
+/// running.
 #[tokio::test(flavor = "current_thread")]
 async fn teardown_propagates_an_apiserver_fault_while_resolving_the_runtime() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -814,7 +851,7 @@ async fn teardown_propagates_an_apiserver_fault_while_resolving_the_runtime() ->
     let outcome = substrate.delete_execution(sandbox_id).await;
 
     assert!(
-        matches!(outcome, Err(SubstrateError::Failed { .. })),
+        matches!(outcome, Err(SubstrateError::NodeDeleteNotAdmitted { .. })),
         "{outcome:?}"
     );
     assert!(requests_matching(&log, &Method::DELETE).is_empty());

@@ -100,7 +100,8 @@ struct PendingTeardown {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TickReport {
     /// Pods present in the reflector cache this tick that this loop
-    /// classifies: restore pods, and terminal pods when `terminal_pods` is on.
+    /// classifies: restore pods, terminal pods when `terminal_pods` is on,
+    /// and old enough running pods when `running_pods` is on.
     pub scanned: u32,
     /// Orphans past the observation threshold (the actionable candidate set).
     pub orphans_detected: u32,
@@ -554,13 +555,13 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
         }
         self.trim_rate_window(now);
 
-        let terminal_pods = self.config.terminal_pods;
+        let scope = self.config.scan_scope(jiff::Timestamp::now());
         let pods: Vec<RestorePodSnapshot> = self
             .pod_backend
             .list_restore_pods()
             .await
             .into_iter()
-            .filter(|pod| pod.is_scanned(terminal_pods))
+            .filter(|pod| pod.is_scanned(scope))
             .collect();
         report.scanned = u32::try_from(pods.len()).unwrap_or(u32::MAX);
 
@@ -651,7 +652,7 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
                 states.get(&eligible.sandbox_id),
                 &eligible.pod,
                 eligible.generation,
-                terminal_pods,
+                scope,
             ) {
                 Disposition::Orphaned(_reason) => {
                     still_orphan.insert(eligible.uid.clone());
@@ -846,7 +847,10 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
             self.emit_outcome(O::AlreadyGone, candidate, &fresh);
             return CandidateFlow::Processed;
         }
-        if !fresh.is_scanned(self.config.terminal_pods)
+        // Re-derived from the wall clock now, so the fresh read is held to the
+        // same age floor at the moment of the delete.
+        let scope = self.config.scan_scope(jiff::Timestamp::now());
+        if !fresh.is_scanned(scope)
             || fresh.sandbox_id != Some(candidate.sandbox_id)
             || fresh.generation != Some(candidate.generation)
         {
@@ -879,7 +883,7 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
                 states.get(&candidate.sandbox_id),
                 &fresh,
                 candidate.generation,
-                self.config.terminal_pods,
+                scope,
             ),
             Ok(Err(err)) => {
                 // An unverifiable recheck must not count as continuous-orphan
@@ -1074,11 +1078,13 @@ pub async fn run(
         batch_size = config.batch_size,
         teardown_stuck_after_secs = config.teardown_stuck_after.get().as_secs(),
         terminal_pods = config.terminal_pods,
+        running_pods = config.running_pods,
+        running_pod_min_age_secs = config.running_pod_min_age.get().as_secs(),
         dry_run = config.dry_run,
         "starting orphaned_restore_pod_gc"
     );
 
-    let pod_backend = KubernetesPodBackend::new(kube);
+    let pod_backend = KubernetesPodBackend::new(kube, config.running_pods);
     let store = SandboxDbStore::new(pool);
     let mut reconciler = Reconciler::new(config.clone(), pod_backend, store)
         .with_shutdown(shutdown_token.child_token());
