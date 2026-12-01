@@ -1861,3 +1861,87 @@ fn classify_artifact_retry_rejects_divergent_wrap_on_pull() {
         .is_some()
     );
 }
+
+/// A node-manager on a socket in `dir` that answers only
+/// `GetBtrfsSendCapabilities`, with `supported`, until the test ends.
+fn btrfs_send_node_manager(
+    dir: &tempfile::TempDir,
+    supported: bool,
+) -> pplx_space_node_mgr_client::NodeManagerGrpcClient {
+    use pplx_space_node_mgr_client::proto::{
+        GetBtrfsSendCapabilitiesRequest, GetBtrfsSendCapabilitiesResponse,
+    };
+    let socket = dir.path().join("node-manager.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let rpc = tower::service_fn(
+        move |request: http::Request<tonic::body::Body>| async move {
+            Ok::<_, std::convert::Infallible>(
+                if request.uri().path() == "/space.node.v1.NodeManager/GetBtrfsSendCapabilities" {
+                    let answer = tower::service_fn(
+                        move |_: Request<GetBtrfsSendCapabilitiesRequest>| async move {
+                            Ok::<_, Status>(Response::new(GetBtrfsSendCapabilitiesResponse {
+                                supported,
+                                ..Default::default()
+                            }))
+                        },
+                    );
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                        GetBtrfsSendCapabilitiesResponse,
+                        GetBtrfsSendCapabilitiesRequest,
+                    >::default())
+                    .unary(answer, request)
+                    .await
+                } else {
+                    Status::unimplemented(request.uri().path().to_owned()).into_http()
+                },
+            )
+        },
+    );
+    tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(
+        rpc,
+        tokio_stream::wrappers::UnixListenerStream::new(listener),
+    ));
+    pplx_space_node_mgr_client::lazy_at(&socket)
+}
+
+/// Whether `get_push_capabilities` advertises btrfs-send pushes when the
+/// service is configured for them and asks `node_manager`.
+async fn advertises_btrfs_send(
+    node_manager: pplx_space_node_mgr_client::NodeManagerGrpcClient,
+) -> bool {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = test_service(&temp).await;
+    service.btrfs_push_enabled = true;
+    service.node_manager = Some(node_manager);
+    service
+        .get_push_capabilities(service_request(
+            crate::proto::GetPushCapabilitiesRequest {},
+            users::SPACE_SBXMGR,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .btrfs_send
+}
+
+/// Sandbox-manager defers a capture's send only on this answer, so an
+/// unreachable node-manager must read as no btrfs-send support. The socket
+/// does not exist, so the call fails at once rather than at the 1 s bound.
+#[tokio::test]
+async fn push_capabilities_refuse_btrfs_send_when_node_manager_is_unreachable() {
+    let sockets = tempfile::tempdir().unwrap();
+    let absent = pplx_space_node_mgr_client::lazy_at(&sockets.path().join("absent.sock"));
+    assert!(!advertises_btrfs_send(absent).await);
+}
+
+#[tokio::test]
+async fn push_capabilities_refuse_btrfs_send_when_node_manager_does_not_support_it() {
+    let sockets = tempfile::tempdir().unwrap();
+    assert!(!advertises_btrfs_send(btrfs_send_node_manager(&sockets, false)).await);
+}
+
+#[tokio::test]
+async fn push_capabilities_advertise_btrfs_send_when_node_manager_supports_it() {
+    let sockets = tempfile::tempdir().unwrap();
+    assert!(advertises_btrfs_send(btrfs_send_node_manager(&sockets, true)).await);
+}
