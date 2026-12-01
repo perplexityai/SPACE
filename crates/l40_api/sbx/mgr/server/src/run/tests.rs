@@ -1406,9 +1406,13 @@ async fn a_database_holding_a_recorded_capture_reopens_at_startup() {
         crate::capture_record::RecordWriter::CapturingTeardown,
     )
     .unwrap();
-    conn.execute(
-        "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-        crate::db::fixture::params![artifact_dir.to_str().unwrap(), staged.to_string()],
+    // A retried capture stages the same artifact again at its directory.
+    crate::db::stage_teardown_suspend_artifact(
+        &conn,
+        &sandbox_id.to_string(),
+        generation,
+        staged,
+        artifact_dir.to_str().unwrap(),
     )
     .unwrap();
     let upload: pplx_space_accounts::JobId =

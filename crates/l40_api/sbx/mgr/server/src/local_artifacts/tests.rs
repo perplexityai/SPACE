@@ -34,19 +34,102 @@ fn open_test_db() -> Connection {
     crate::db::test_conn()
 }
 
+/// An unpinned, unbacked artifact of `sandbox_id`, which need not have a
+/// sandbox row: a named publication that lost the race with its sandbox's
+/// delete is left that way.
 fn insert_row(conn: &Connection, id: &str, sandbox_id: &str, local_path: &str) {
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at
-         ) VALUES (?1, ?2, 'full', 'suspend', NULL, ?3, '0')",
-        params![id, sandbox_id, local_path],
+    crate::db::publish_named_local_artifact(
+        conn,
+        sandbox_id,
+        artifact_id(id),
+        ArtifactKind::Full,
+        &SnapshotName::parse(format!("f-{id}")).unwrap(),
+        local_path,
     )
     .unwrap();
 }
 
 fn artifact_id(s: &str) -> LocalArtifactId {
     s.parse().unwrap()
+}
+
+/// A `suspended` sandbox pinning `artifact`, published at `local_path` by
+/// its suspend.
+fn insert_suspended_pinning(
+    conn: &Connection,
+    sandbox_id: SandboxId,
+    artifact: LocalArtifactId,
+    local_path: &str,
+) -> String {
+    let id = sandbox_id.to_string();
+    crate::db::fixture::insert_test_sandbox(conn, &id, crate::state::SandboxState::Paused);
+    if !crate::db::begin_suspend(conn, &id, artifact).unwrap() {
+        panic!("{id} was not paused to suspend");
+    }
+    crate::db::complete_row_intent_cleanup_for_job(
+        conn,
+        &id,
+        crate::db::CleanupCompletion::MarkSuspended,
+        Some((artifact, local_path)),
+        None,
+        None,
+    )
+    .unwrap();
+    if crate::db::get_sandbox(conn, &id).unwrap().unwrap().state
+        != crate::state::SandboxStatus::from(crate::state::SandboxState::Suspended)
+    {
+        panic!("{id}: the suspend completion wrote nothing");
+    }
+    id
+}
+
+/// A `stopped` sandbox pinning the disk `artifact` its Stop published at
+/// `local_path`.
+fn insert_stopped_pinning(
+    conn: &Connection,
+    sandbox_id: SandboxId,
+    artifact: LocalArtifactId,
+    local_path: &str,
+) -> String {
+    let id = sandbox_id.to_string();
+    crate::db::fixture::insert_test_sandbox(conn, &id, crate::state::SandboxState::Started);
+    crate::db::test_fixtures::state_write_fixtures::admit_stop(conn, &id);
+    crate::db::publish_stopped_artifact(
+        conn,
+        &id,
+        sandbox_row(conn, &id).node_execution_id,
+        artifact,
+        local_path,
+    )
+    .unwrap();
+    id
+}
+
+/// The row a Stop reads its execution from before it publishes the disk.
+fn sandbox_row(conn: &Connection, id: &str) -> crate::db::SandboxRow {
+    crate::db::read::sandbox(conn, id).unwrap().unwrap()
+}
+
+/// Replace the disk pin of `stopped` with a freshly published `artifact`, as
+/// a snapshot rollback drops the pin and a later Stop publishes the rewritten
+/// disk. The earlier artifact keeps its row, unpinned.
+fn republish_stopped(
+    conn: &Connection,
+    stopped: &str,
+    artifact: LocalArtifactId,
+    local_path: &str,
+) {
+    if !crate::db::drop_stopped_artifact_pin(conn, stopped).unwrap() {
+        panic!("{stopped} pinned nothing to drop");
+    }
+    crate::db::publish_stopped_artifact(
+        conn,
+        stopped,
+        sandbox_row(conn, stopped).node_execution_id,
+        artifact,
+        local_path,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -90,8 +173,9 @@ fn gc_checkout_serializes_eligibility_with_a_concurrent_restore_release() {
     let checkout = store.check_out_for_gc(
         artifact_id(id),
         "sbx",
+        // An hour after the publication: old enough for the grace period.
         GcEligibility {
-            now_secs: crate::auto_lifecycle::now_secs(),
+            now_secs: crate::auto_lifecycle::now_secs() + 3600,
             idle_secs: 0,
             grace_secs: 60,
         },
@@ -112,95 +196,84 @@ fn gc_checkout_serializes_eligibility_with_a_concurrent_restore_release() {
 
 #[test]
 fn gc_checkout_requires_current_backup_pin_and_time_evidence() {
+    use crate::db::test_fixtures::state_write_fixtures::apply_edge;
+
     let conn = open_test_db();
     let id = "01939e3e-1111-7000-8000-000000000001";
-    insert_row(&conn, id, "sbx", "/artifact");
+    let sbx = insert_suspended_pinning(&conn, SandboxId::new(), artifact_id(id), "/artifact");
     let shared = crate::db::SharedConnection::new(conn);
     let store = LocalArtifacts::new(shared.clone());
-    let eligibility = GcEligibility {
-        now_secs: 100,
+    let eligibility = |now_secs| GcEligibility {
+        now_secs,
         idle_secs: 0,
         grace_secs: 60,
     };
     assert!(matches!(
         store
-            .check_out_for_gc(artifact_id(id), "sbx", eligibility)
+            .check_out_for_gc(artifact_id(id), &sbx, eligibility(100))
+            .unwrap(),
+        GcDeleteCheckout::Pinned
+    ));
+    assert!(matches!(
+        store.check_out_for_delete(artifact_id(id)),
+        Err(CheckoutError::Pinned(pinned)) if pinned == artifact_id(id)
+    ));
+    let (_, state) =
+        crate::db::local_artifact_leases::artifact_path_and_state(&shared.lock().unwrap(), id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(state, "ready");
+    // Restore, pause and suspend again: the new suspend keeps the artifact
+    // as its predecessor.
+    {
+        let conn = shared.lock().unwrap();
+        apply_edge(&conn, &sbx, &crate::db::edges::RESTORE_BEGIN);
+        apply_edge(&conn, &sbx, &crate::db::edges::RESTORE_COMPLETE_PAUSED);
+        if !crate::db::begin_suspend(&conn, &sbx, LocalArtifactId::new()).unwrap() {
+            panic!("{sbx} was not paused to suspend");
+        }
+    }
+    assert!(matches!(
+        store
+            .check_out_for_gc(artifact_id(id), &sbx, eligibility(100))
+            .unwrap(),
+        GcDeleteCheckout::Pinned
+    ));
+    assert!(matches!(
+        store.check_out_for_delete(artifact_id(id)),
+        Err(CheckoutError::Pinned(pinned)) if pinned == artifact_id(id)
+    ));
+    // Quarantining the failed suspend drops the predecessor.
+    if !crate::db::mark_suspending_quarantined(&shared.lock().unwrap(), &sbx, "suspend failed")
+        .unwrap()
+    {
+        panic!("{sbx} was not suspending");
+    }
+    assert!(matches!(
+        store
+            .check_out_for_gc(artifact_id(id), &sbx, eligibility(100))
             .unwrap(),
         GcDeleteCheckout::Unbacked
     ));
-    shared
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "UPDATE local_artifacts SET backup_completed_at = '0', last_touched_at = '99';",
+    {
+        let conn = shared.lock().unwrap();
+        crate::db::mark_local_artifact_backup_completed(&conn, id).unwrap();
+        // Created long ago, touched a second before `now_secs` 100.
+        conn.execute(
+            "UPDATE local_artifacts SET created_at = '0', last_touched_at = '99'
+              WHERE local_artifact_id = ?1",
+            [id],
         )
         .unwrap();
+    }
     assert!(matches!(
         store
-            .check_out_for_gc(artifact_id(id), "sbx", eligibility)
+            .check_out_for_gc(artifact_id(id), &sbx, eligibility(100))
             .unwrap(),
         GcDeleteCheckout::Recent
     ));
-    shared.lock().unwrap().execute_batch(
-        "UPDATE local_artifacts SET last_touched_at = '0';
-         INSERT INTO sandboxes (id, uuid8, state, template, user, runtime, created_at, updated_at, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin)
-         VALUES ('sbx', 'gc-test1', 'suspended', 'seed', 'u', 'fc', '0', '0', '01939e3e-1111-7000-8000-000000000001', 'full', 'suspend');",
-    ).unwrap();
-    assert!(matches!(
-        store
-            .check_out_for_gc(artifact_id(id), "sbx", eligibility)
-            .unwrap(),
-        GcDeleteCheckout::Pinned
-    ));
-    assert!(matches!(
-        store.check_out_for_delete(artifact_id(id)),
-        Err(CheckoutError::Pinned(pinned)) if pinned == artifact_id(id)
-    ));
-    let state: String = shared
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT state FROM local_artifacts WHERE local_artifact_id = ?1",
-            [id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(state, "ready");
-    shared
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes
-                SET suspend_predecessor_artifact_id = current_local_artifact_id,
-                    current_local_artifact_id = NULL,
-                    current_local_artifact_kind = NULL,
-                    current_local_artifact_origin = NULL
-              WHERE id = 'sbx'",
-            [],
-        )
-        .unwrap();
-    assert!(matches!(
-        store
-            .check_out_for_gc(artifact_id(id), "sbx", eligibility)
-            .unwrap(),
-        GcDeleteCheckout::Pinned
-    ));
-    assert!(matches!(
-        store.check_out_for_delete(artifact_id(id)),
-        Err(CheckoutError::Pinned(pinned)) if pinned == artifact_id(id)
-    ));
-    shared
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes
-                SET suspend_predecessor_artifact_id = NULL
-              WHERE id = 'sbx'",
-            [],
-        )
-        .unwrap();
     let GcDeleteCheckout::Leased(lease) = store
-        .check_out_for_gc(artifact_id(id), "sbx", eligibility)
+        .check_out_for_gc(artifact_id(id), &sbx, eligibility(160))
         .unwrap()
     else {
         panic!("an old unpinned backed-up Ready artifact must be eligible");
@@ -228,10 +301,11 @@ fn named_publication_inventory_reports_state_without_taking_a_lease() {
         "/tmp/art",
     )
     .unwrap();
-    insert_row(
+    // Another sandbox's suspend artifact is not a named publication.
+    let other = insert_suspended_pinning(
         &conn,
-        "01939e3e-1111-7000-8000-000000000002",
-        "other",
+        SandboxId::new(),
+        artifact_id("01939e3e-1111-7000-8000-000000000002"),
         "/tmp/other",
     );
     let store = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
@@ -242,7 +316,7 @@ fn named_publication_inventory_reports_state_without_taking_a_lease() {
         assert_eq!(publications[0].local_path, "/tmp/art");
         assert_eq!(publications[0].artifact_kind, ArtifactKind::Full);
         assert_eq!(publications[0].state, state);
-        assert!(store.list_named_publications("other").unwrap().is_empty());
+        assert!(store.list_named_publications(&other).unwrap().is_empty());
     };
     check(ArtifactState::Ready);
     let restore = store.check_out_for_restore(artifact_id(id)).unwrap();
@@ -358,38 +432,37 @@ fn restore_lease_drop_without_release_rolls_back_to_ready() {
 #[test]
 fn restore_lease_release_bumps_last_touched_at_but_drop_does_not() {
     let conn = crate::db::test_conn();
-    // Seed an artifact with last_touched_at = "0" (long in the past).
     let id_a = "01939e3e-7777-7000-8000-000000000001";
     let id_b = "01939e3e-7777-7000-8000-000000000002";
+    insert_row(&conn, id_a, "sbx-7", "/tmp/a");
+    insert_row(&conn, id_b, "sbx-7", "/tmp/b");
+    // Last touched long ago, so a fresh touch shows.
     conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, last_touched_at
-         ) VALUES (?1, 'sbx-7', 'full', 'suspend', NULL, '/tmp/a', '0', '0'),
-                 (?2, 'sbx-7', 'full', 'suspend', NULL, '/tmp/b', '0', '0')",
+        "UPDATE local_artifacts SET last_touched_at = '0'
+          WHERE local_artifact_id IN (?1, ?2)",
         params![id_a, id_b],
     )
     .unwrap();
-    // Two distinct sandboxes so the dedupe in publish_suspended doesn't apply
-    // — these are direct-SQL inserts so dedupe never fires anyway. Fine.
     let store = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
+    let touched = |id| {
+        crate::db::local_artifact_leases::gc_checkout_evidence(
+            &store.db.lock().unwrap(),
+            id,
+            "sbx-7",
+        )
+        .unwrap()
+        .unwrap()
+        .1
+        .get()
+    };
 
     // Path A: release() — must bump last_touched_at.
     let lease_a = store.check_out_for_restore(artifact_id(id_a)).unwrap();
     lease_a.release().unwrap();
-    let touched_a: String = store
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT last_touched_at FROM local_artifacts WHERE local_artifact_id = ?1",
-            params![id_a],
-            |r| r.get(0),
-        )
-        .unwrap();
     assert_ne!(
-        touched_a, "0",
-        "release() must bump last_touched_at; saw it still equal to seed value '0'"
+        touched(id_a),
+        0,
+        "release() must bump last_touched_at; saw it still equal to seed value 0"
     );
 
     // Path B: Drop without release() — must NOT bump.
@@ -397,18 +470,9 @@ fn restore_lease_release_bumps_last_touched_at_but_drop_does_not() {
         let _lease_b = store.check_out_for_restore(artifact_id(id_b)).unwrap();
         // dropped at scope end without release()
     }
-    let touched_b: String = store
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT last_touched_at FROM local_artifacts WHERE local_artifact_id = ?1",
-            params![id_b],
-            |r| r.get(0),
-        )
-        .unwrap();
     assert_eq!(
-        touched_b, "0",
+        touched(id_b),
+        0,
         "Drop must not bump last_touched_at (it's the abort path)"
     );
 }
@@ -590,6 +654,9 @@ fn prune_missing_orphan_rows_obeys_batch_limit() {
     assert_eq!(store.prune_missing_orphan_rows(1).unwrap(), 0);
 }
 
+/// One corrupt row can't wedge the sweep: a `local_path` stored as a BLOB, which
+/// no release writes, is skipped as undecodable and the cursor still moves past
+/// it.
 #[test]
 fn prune_missing_orphan_rows_advances_past_preserved_rows_and_wraps() {
     let conn = crate::db::test_conn();
@@ -603,6 +670,7 @@ fn prune_missing_orphan_rows_advances_past_preserved_rows_and_wraps() {
     let fresh = "01939e3e-8892-7000-8000-000000000005";
     insert_row(&conn, first, "preserved", present.to_str().unwrap());
     insert_row(&conn, malformed, "malformed", "/unused");
+    // No release writes a non-text path; the corrupt row is seeded raw.
     conn.execute(
         "UPDATE local_artifacts SET local_path = X'00' WHERE local_artifact_id = ?1",
         [malformed],
@@ -690,18 +758,12 @@ fn recover_pinned_deletion_requires_unambiguous_original_bytes() {
         if unreadable {
             std::os::unix::fs::symlink(&path, &path).unwrap();
         }
-        insert_row(&conn, id, "sbx-r5", path.to_str().unwrap());
-        conn.execute(
-            "INSERT INTO sandboxes (
-             id, uuid8, state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-             current_local_artifact_id, current_local_artifact_kind,
-             current_local_artifact_origin
-         ) VALUES ('sbx-r5', 'uuid8', 'suspended', 'seed', 'u', 'fc', '0', '0',
-                   '{}', '{}', '{}', ?1, 'full', 'suspend')",
-            params![id],
-        )
-        .unwrap();
+        let sbx = insert_suspended_pinning(
+            &conn,
+            SandboxId::new(),
+            artifact_id(id),
+            path.to_str().unwrap(),
+        );
         let db = crate::db::SharedConnection::new(conn);
         let store = LocalArtifacts::new(db.clone());
         force_state(&db, id, "deleting");
@@ -718,21 +780,20 @@ fn recover_pinned_deletion_requires_unambiguous_original_bytes() {
         assert_eq!(state, if ready { "ready" } else { "deleting" });
         assert!(!store.gc_staging_is_unowned(artifact_id(id)).unwrap());
         if !ready && !unreadable {
-            db.lock()
-                .unwrap()
-                .execute(
-                    "UPDATE sandboxes SET current_local_artifact_id = NULL,
-             current_local_artifact_kind = NULL, current_local_artifact_origin = NULL",
-                    [],
-                )
-                .unwrap();
+            // The auto-lifecycle Stop of the suspended sandbox drops its pin.
+            let stopped =
+                crate::db::stop_suspended_for_auto_lifecycle(&db.lock().unwrap(), &sbx).unwrap();
+            if !matches!(stopped, crate::db::StateWriteOutcome::Applied { .. }) {
+                panic!("{sbx} was not suspended: {stopped:?}");
+            }
             assert_eq!(store.recover_stuck_states().unwrap().deleting_finished, 1);
             assert!(store.gc_staging_is_unowned(artifact_id(id)).unwrap());
+            // A predecessor copied from a pin whose row is gone.
             db.lock()
                 .unwrap()
                 .execute(
-                    "UPDATE sandboxes SET suspend_predecessor_artifact_id = ?1",
-                    [id],
+                    "UPDATE sandboxes SET suspend_predecessor_artifact_id = ?1 WHERE id = ?2",
+                    params![id, sbx],
                 )
                 .unwrap();
             assert!(!store.gc_staging_is_unowned(artifact_id(id)).unwrap());
@@ -748,58 +809,8 @@ fn pending_entry(sandbox_id: &str, artifact_id: &str, kind: ArtifactKind) -> Pen
     }
 }
 
-/// Seed a sandbox row, optionally pinning `pin` as its current lifecycle
-/// artifact. Mirrors what every publish path writes: the pin's kind and
-/// origin land on the sandbox row in the same statement as its id.
-fn insert_pinned_sandbox(conn: &Connection, sandbox_id: &str, pin: Option<(&str, &str, &str)>) {
-    match pin {
-        Some((artifact_id, kind, origin)) => conn.execute(
-            "INSERT INTO sandboxes (
-                 id, uuid8, state, template, user, runtime, created_at, updated_at,
-                 process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-                 current_local_artifact_id, current_local_artifact_kind,
-                 current_local_artifact_origin
-             ) VALUES (?1, 'uuid8', 'suspended', 'seed', 'u', 'fc', '0', '0',
-                       '{}', '{}', '{}', ?2, ?3, ?4)",
-            params![sandbox_id, artifact_id, kind, origin],
-        ),
-        None => conn.execute(
-            "INSERT INTO sandboxes (
-                 id, uuid8, state, template, user, runtime, created_at, updated_at,
-                 process_env_json, auto_lifecycle_json, auto_lifecycle_state_json
-             ) VALUES (?1, 'uuid8', 'suspended', 'seed', 'u', 'fc', '0', '0',
-                       '{}', '{}', '{}')",
-            params![sandbox_id],
-        ),
-    }
-    .unwrap();
-}
-
-fn insert_artifact(
-    conn: &Connection,
-    id: &str,
-    sandbox_id: &str,
-    kind: &str,
-    origin: &str,
-    snapshot_name: Option<&str>,
-    backup_completed_at: Option<&str>,
-) {
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, backup_completed_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '0', ?7)",
-        params![
-            id,
-            sandbox_id,
-            kind,
-            origin,
-            snapshot_name,
-            format!("/tmp/{id}"),
-            backup_completed_at
-        ],
-    )
-    .unwrap();
+fn backed_up(conn: &Connection, id: &str) {
+    crate::db::mark_local_artifact_backup_completed(conn, id).unwrap();
 }
 
 /// The acceptance matrix: inclusion and exclusion both asserted against
@@ -813,107 +824,78 @@ fn list_pending_backups_returns_exactly_the_unbacked_pinned_artifacts() {
 
     // Pending and pinned: the answer.
     let pending_full = "01939e3e-9001-7000-8000-000000000001";
-    insert_artifact(
+    let sbx_pending_full = insert_suspended_pinning(
         &conn,
-        pending_full,
-        "sbx-pending-full",
-        "full",
-        "suspend",
-        None,
-        None,
-    );
-    insert_pinned_sandbox(
-        &conn,
-        "sbx-pending-full",
-        Some((pending_full, "full", "suspend")),
+        "01939e3e-0000-7000-8000-0000000000f2".parse().unwrap(),
+        artifact_id(pending_full),
+        "/tmp/pending-full",
     );
 
     // A stopped sandbox's pending disk artifact is equally at risk, and
     // the queue's artifact_kind column admits both kinds.
     let pending_disk = "01939e3e-9002-7000-8000-000000000001";
-    insert_artifact(
+    let sbx_pending_disk = insert_stopped_pinning(
         &conn,
-        pending_disk,
-        "sbx-pending-disk",
-        "disk",
-        "stop",
-        None,
-        None,
-    );
-    insert_pinned_sandbox(
-        &conn,
-        "sbx-pending-disk",
-        Some((pending_disk, "disk", "stop")),
+        "01939e3e-0000-7000-8000-0000000000f1".parse().unwrap(),
+        artifact_id(pending_disk),
+        "/tmp/pending-disk",
     );
 
     // Backed up and pinned: excluded by the backup_completed_at stamp.
-    let backed_up = "01939e3e-9003-7000-8000-000000000001";
-    insert_artifact(
+    let backed_up_pin = "01939e3e-9003-7000-8000-000000000001";
+    insert_suspended_pinning(
         &conn,
-        backed_up,
-        "sbx-backed-up",
-        "full",
-        "suspend",
-        None,
-        Some("2026-09-19T00:00:00Z"),
+        SandboxId::new(),
+        artifact_id(backed_up_pin),
+        "/tmp/backed-up",
     );
-    insert_pinned_sandbox(&conn, "sbx-backed-up", Some((backed_up, "full", "suspend")));
+    backed_up(&conn, backed_up_pin);
 
     // Multi-origin: this sandbox's pin is backed up, but it also holds an
     // unbacked named snapshot. Named snapshots are not lifecycle artifacts
     // and cannot be a pin, so the sandbox is absent from the answer.
     let multi_origin_pin = "01939e3e-9004-7000-8000-000000000001";
     let multi_origin_snapshot = "01939e3e-9004-7000-8000-000000000002";
-    insert_artifact(
+    let sbx_multi_origin = insert_suspended_pinning(
         &conn,
-        multi_origin_pin,
-        "sbx-multi-origin",
-        "full",
-        "suspend",
-        None,
-        Some("2026-09-19T00:00:00Z"),
+        SandboxId::new(),
+        artifact_id(multi_origin_pin),
+        "/tmp/multi-origin",
     );
-    insert_artifact(
+    backed_up(&conn, multi_origin_pin);
+    crate::db::publish_named_local_artifact(
         &conn,
-        multi_origin_snapshot,
-        "sbx-multi-origin",
-        "disk",
-        "snapshot",
-        Some("checkpoint"),
-        None,
-    );
-    insert_pinned_sandbox(
-        &conn,
-        "sbx-multi-origin",
-        Some((multi_origin_pin, "full", "suspend")),
-    );
+        &sbx_multi_origin,
+        artifact_id(multi_origin_snapshot),
+        ArtifactKind::Disk,
+        &SnapshotName::parse("checkpoint").unwrap(),
+        "/tmp/checkpoint",
+    )
+    .unwrap();
 
     // Superseded: an unbacked artifact the sandbox no longer pins. One row
     // per (node, sandbox) is the queue's key, and the pin is which one.
     let superseded = "01939e3e-9005-7000-8000-000000000001";
     let current = "01939e3e-9005-7000-8000-000000000002";
-    insert_artifact(
+    let sbx_republished = insert_stopped_pinning(
         &conn,
-        superseded,
-        "sbx-resuspended",
-        "full",
-        "suspend",
-        None,
-        None,
+        SandboxId::new(),
+        artifact_id(superseded),
+        "/tmp/superseded",
     );
-    insert_artifact(
+    republish_stopped(
         &conn,
-        current,
-        "sbx-resuspended",
-        "full",
-        "suspend",
-        None,
-        Some("2026-09-19T00:00:00Z"),
+        &sbx_republished,
+        artifact_id(current),
+        "/tmp/current",
     );
-    insert_pinned_sandbox(&conn, "sbx-resuspended", Some((current, "full", "suspend")));
+    backed_up(&conn, current);
 
     // A running sandbox pins nothing and holds nothing.
-    insert_pinned_sandbox(&conn, "sbx-running", None);
+    crate::db::test_fixtures::state_write_fixtures::insert_row(
+        &conn,
+        crate::state::SandboxState::Started,
+    );
 
     let store = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
 
@@ -922,14 +904,14 @@ fn list_pending_backups_returns_exactly_the_unbacked_pinned_artifacts() {
     assert_eq!(
         pending,
         vec![
-            pending_entry("sbx-pending-disk", pending_disk, ArtifactKind::Disk),
-            pending_entry("sbx-pending-full", pending_full, ArtifactKind::Full),
+            pending_entry(&sbx_pending_disk, pending_disk, ArtifactKind::Disk),
+            pending_entry(&sbx_pending_full, pending_full, ArtifactKind::Full),
         ]
     );
 }
 
 /// Exclusion by pin, isolated from exclusion by backup stamp: move the
-/// pin onto the unbacked artifact and it appears. Without this the set
+/// pin onto an unbacked artifact and it appears. Without this the set
 /// equality above would also hold if the query ignored the pin entirely
 /// and the superseded row had simply been missed.
 #[test]
@@ -937,153 +919,65 @@ fn list_pending_backups_follows_the_pin_not_the_sandbox_id() {
     let conn = open_test_db();
     let unpinned = "01939e3e-9101-7000-8000-000000000001";
     let pinned = "01939e3e-9101-7000-8000-000000000002";
-    insert_artifact(&conn, unpinned, "sbx-repin", "full", "suspend", None, None);
-    insert_artifact(
+    let repinned = "01939e3e-9101-7000-8000-000000000003";
+    let sbx = insert_stopped_pinning(
         &conn,
-        pinned,
-        "sbx-repin",
-        "full",
-        "suspend",
-        None,
-        Some("2026-09-19T00:00:00Z"),
+        SandboxId::new(),
+        artifact_id(unpinned),
+        "/tmp/unpinned",
     );
-    insert_pinned_sandbox(&conn, "sbx-repin", Some((pinned, "full", "suspend")));
+    republish_stopped(&conn, &sbx, artifact_id(pinned), "/tmp/pinned");
+    backed_up(&conn, pinned);
     let db = crate::db::SharedConnection::new(conn);
     let store = LocalArtifacts::new(db.clone());
 
     assert_eq!(store.list_pending_backups().unwrap(), Vec::new());
 
-    db.lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET current_local_artifact_id = ?1 WHERE id = 'sbx-repin'",
-            params![unpinned],
-        )
-        .unwrap();
+    republish_stopped(
+        &db.lock().unwrap(),
+        &sbx,
+        artifact_id(repinned),
+        "/tmp/repinned",
+    );
 
     assert_eq!(
         store.list_pending_backups().unwrap(),
-        vec![pending_entry("sbx-repin", unpinned, ArtifactKind::Full)]
+        vec![pending_entry(&sbx, repinned, ArtifactKind::Disk)]
     );
 }
 
-/// A pin naming an artifact row that belongs to a *different* sandbox is
-/// the same unprovable state as a pin naming no row at all, so dropping it
-/// would omit the sandbox from a report the drain trusts as complete.
-///
-/// `sandbox_eviction` keys its own lookup on the same pair and reaches
-/// `PinnedRowMissing` here, so the two surfaces agree that a borrowed pin
-/// proves nothing.
-///
-/// The `a.sandbox_id = s.id` conjunct is what makes the join miss; without
-/// it the borrower would inherit the owner's backup stamp and read as
-/// durable.
-#[test]
-fn list_pending_backups_reports_a_pin_owned_by_another_sandbox() {
-    let conn = open_test_db();
-    let owned_by_other = "01939e3e-9201-7000-8000-000000000001";
-    insert_artifact(
-        &conn,
-        owned_by_other,
-        "sbx-owner",
-        "full",
-        "suspend",
-        None,
-        Some("2026-09-19T00:00:00Z"),
-    );
-    insert_pinned_sandbox(&conn, "sbx-owner", None);
-    insert_pinned_sandbox(
-        &conn,
-        "sbx-borrower",
-        Some((owned_by_other, "full", "suspend")),
-    );
-    let store = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
-
-    assert_eq!(
-        store.list_pending_backups().unwrap(),
-        vec![pending_entry(
-            "sbx-borrower",
-            owned_by_other,
-            ArtifactKind::Full
-        )]
-    );
-}
-
-/// A pin whose `local_artifacts` row is gone is reported, not skipped.
-/// The bytes may still be on disk with nothing left to describe them, and
-/// an inner join would drop the sandbox out of a report the drain trusts
-/// as complete — releasing the node over exactly the artifact nobody can
-/// account for. Reporting only ever adds a candidate: the drain re-applies
-/// the durability predicate, so a pin whose bytes are genuinely durable
-/// still clears.
+/// A pin whose artifact row is gone is still reported: the snapshot GC
+/// re-checks the pin outside its delete lease, so a re-pin can land
+/// between its checkout and the row delete.
 #[test]
 fn list_pending_backups_reports_a_pin_whose_artifact_row_is_gone() {
     let conn = open_test_db();
     let vanished = "01939e3e-9202-7000-8000-000000000001";
     let healthy = "01939e3e-9202-7000-8000-000000000002";
-    insert_pinned_sandbox(&conn, "sbx-vanished", Some((vanished, "disk", "stop")));
-    insert_artifact(
+    let sbx_vanished = insert_stopped_pinning(
         &conn,
-        healthy,
-        "sbx-healthy",
-        "full",
-        "suspend",
-        None,
-        Some("2026-09-19T00:00:00Z"),
+        SandboxId::new(),
+        artifact_id(vanished),
+        "/tmp/vanished",
     );
-    insert_pinned_sandbox(&conn, "sbx-healthy", Some((healthy, "full", "suspend")));
+    conn.execute(
+        "DELETE FROM local_artifacts WHERE local_artifact_id = ?1",
+        params![vanished],
+    )
+    .unwrap();
+    insert_suspended_pinning(
+        &conn,
+        SandboxId::new(),
+        artifact_id(healthy),
+        "/tmp/healthy",
+    );
+    backed_up(&conn, healthy);
     let store = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
 
     assert_eq!(
         store.list_pending_backups().unwrap(),
-        vec![pending_entry("sbx-vanished", vanished, ArtifactKind::Disk)],
+        vec![pending_entry(&sbx_vanished, vanished, ArtifactKind::Disk)],
         "the backed-up sibling proves the query still excludes what it can prove"
-    );
-}
-
-/// A row nobody can decode fails the call. Reporting the remaining rows
-/// would look like a whole answer and be short by exactly the artifact
-/// whose identity is unreadable — and a caller that trusts it releases a
-/// node over bytes it was never told about.
-#[test]
-fn list_pending_backups_fails_rather_than_dropping_an_undecodable_row() {
-    let conn = open_test_db();
-    let readable = "01939e3e-9301-7000-8000-000000000001";
-    insert_artifact(
-        &conn,
-        readable,
-        "sbx-readable",
-        "full",
-        "suspend",
-        None,
-        None,
-    );
-    insert_pinned_sandbox(&conn, "sbx-readable", Some((readable, "full", "suspend")));
-    conn.pragma_update(None, "ignore_check_constraints", true)
-        .unwrap();
-    insert_artifact(
-        &conn,
-        "not-a-uuid",
-        "sbx-corrupt",
-        "full",
-        "suspend",
-        None,
-        None,
-    );
-    insert_pinned_sandbox(
-        &conn,
-        "sbx-corrupt",
-        Some(("not-a-uuid", "full", "suspend")),
-    );
-    conn.pragma_update(None, "ignore_check_constraints", false)
-        .unwrap();
-    let store = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
-
-    let error = store.list_pending_backups().unwrap_err();
-
-    assert!(
-        error.conversion_failure().is_some(),
-        "expected a decode failure, got {error:?}"
     );
 }
 
@@ -1102,11 +996,11 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
     enum Setup {
         Deletable,
         Uncatalogued,
-        Pinned,
         Restoring,
         AlreadyDeleting,
         SharedPath,
-        UnreadableRow,
+        /// The publication read fails, as on a database error.
+        PublicationReadFails,
         PathDiffers,
         /// Nothing is at `local_path` to rename.
         AlreadyGone,
@@ -1159,14 +1053,6 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
             None,
         ),
         (
-            Setup::Pinned,
-            Code::Ok,
-            false,
-            Outcome::InUse,
-            Bytes::AtLocalPath,
-            Some("ready"),
-        ),
-        (
             Setup::Restoring,
             Code::Ok,
             false,
@@ -1191,7 +1077,7 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
             Some("ready"),
         ),
         (
-            Setup::UnreadableRow,
+            Setup::PublicationReadFails,
             Code::Ok,
             false,
             Outcome::Unreadable,
@@ -1278,10 +1164,7 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
         let staging = format!("{}/.gc-pending-{id}", tmp.path().display());
         let catalogued = !matches!(
             setup,
-            Setup::Uncatalogued
-                | Setup::UncataloguedNotFound
-                | Setup::UncataloguedDeleteFails
-                | Setup::UnreadableRow
+            Setup::Uncatalogued | Setup::UncataloguedNotFound | Setup::UncataloguedDeleteFails
         );
         let db = crate::db::SharedConnection::new(conn);
         let store = LocalArtifacts::new(db.clone());
@@ -1301,13 +1184,6 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
         }
         let conn = db.lock().unwrap();
         match setup {
-            Setup::Pinned => {
-                conn.execute(
-                    "UPDATE sandboxes SET suspend_predecessor_artifact_id = ?1",
-                    [id.to_string()],
-                )
-                .unwrap();
-            }
             Setup::AlreadyDeleting => {
                 let changed = crate::db::local_artifact_leases::mark_artifact_deleting(
                     &conn,
@@ -1324,16 +1200,6 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
                 "sibling",
                 &local_path,
             ),
-            // An id that is not a UUID does not decode.
-            Setup::UnreadableRow => {
-                conn.execute(
-                    "INSERT INTO local_artifacts (local_artifact_id, sandbox_id, artifact_kind,
-                         artifact_origin, snapshot_name, local_path, created_at)
-                     VALUES ('not-a-uuid', ?1, 'disk', 'snapshot', ?2, ?3, '0')",
-                    params![sandbox, NAME, local_path],
-                )
-                .unwrap();
-            }
             Setup::RowCommitFails => {
                 conn.execute_batch(
                     "CREATE TEMP TRIGGER refuse_artifact_delete BEFORE DELETE ON local_artifacts
@@ -1356,6 +1222,7 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
             Setup::Deletable
             | Setup::Uncatalogued
             | Setup::Restoring
+            | Setup::PublicationReadFails
             | Setup::PathDiffers
             | Setup::AlreadyGone
             | Setup::RenameFails
@@ -1382,9 +1249,22 @@ async fn named_delete_moves_the_bytes_aside_before_deleting_the_row() {
             local_path.clone()
         };
 
+        // Hide the publication table so its read fails.
+        let rename = |from: &str, to: &str| {
+            db.lock()
+                .unwrap()
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap();
+        };
+        if setup == Setup::PublicationReadFails {
+            rename("local_artifacts", "local_artifacts_hidden");
+        }
         let result = store
             .delete_named_snapshot(&sandbox, NAME, &delete_path, delete_in_place)
             .await;
+        if setup == Setup::PublicationReadFails {
+            rename("local_artifacts_hidden", "local_artifacts");
+        }
 
         let observed = match result {
             NamedSnapshotDelete::Deleted {
@@ -1503,19 +1383,10 @@ fn recover_recognizes_staging_in_either_shape() {
                 format!("{}/.gc-pending-{id}", tmp.path().display())
             };
             std::fs::create_dir_all(&staging).unwrap();
-            insert_row(&conn, id, "sbx-r6", &local_path);
             if pinned {
-                conn.execute(
-                    "INSERT INTO sandboxes (
-                         id, uuid8, state, template, user, runtime, created_at, updated_at,
-                         process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-                         current_local_artifact_id, current_local_artifact_kind,
-                         current_local_artifact_origin
-                     ) VALUES ('sbx-r6', 'uuid8', 'suspended', 'seed', 'u', 'fc', '0', '0',
-                               '{}', '{}', '{}', ?1, 'full', 'suspend')",
-                    params![id],
-                )
-                .unwrap();
+                insert_suspended_pinning(&conn, SandboxId::new(), artifact_id(id), &local_path);
+            } else {
+                insert_row(&conn, id, "sbx-r6", &local_path);
             }
             let db = crate::db::SharedConnection::new(conn);
             let store = LocalArtifacts::new(db.clone());

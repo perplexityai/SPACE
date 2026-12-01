@@ -137,14 +137,25 @@ async fn artifact_backup_refuses_a_runtime_upgrade_and_its_internal_copy() {
         "{fenced}"
     );
 
-    service
-        .db_conn()
-        .unwrap()
-        .execute(
-            "DELETE FROM sandbox_runtime_upgrades WHERE operation_id = ?1",
-            crate::db::fixture::params![operation_id.to_string()],
+    // The rollback restores the preserved copy and releases the fence; once
+    // its disk is discarded the operation's row goes.
+    {
+        let conn = service.db_conn().unwrap();
+        let rolled_back = crate::db::roll_back_runtime_upgrade_for_sandbox(
+            &conn,
+            operation_id,
+            &id,
+            "boot failed",
+            true,
         )
         .unwrap();
+        if !(rolled_back
+            && crate::db::finish_runtime_upgrade_rollback_for_sandbox(&conn, operation_id, &id)
+                .unwrap())
+        {
+            panic!("the runtime upgrade {operation_id} did not finish rolling back");
+        }
+    }
     let internal = service
         .enqueue_artifact_backup(artifact_backup_request(
             &id,

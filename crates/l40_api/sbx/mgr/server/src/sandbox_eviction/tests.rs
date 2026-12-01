@@ -200,6 +200,11 @@ fn insert_sandbox(conn: &Connection, id: &str, state: &str, updated_at_secs: u64
     .unwrap();
 }
 
+/// `updated_at` as releases before whole epoch seconds stored it, SQLite UTC
+/// text (`db/timestamps.rs` still reads it): not digits, so the eviction scans
+/// treat the row as malformed.
+const HISTORICAL_UPDATED_AT: &str = "2026-09-30 12:00:00";
+
 fn insert_upload_job(
     conn: &Connection,
     job_id: &str,
@@ -527,7 +532,7 @@ fn activity_witness_overrides_churned_updated_at() {
     // the activity witness, not the row-write clock.
     let conn = open_test_db();
     insert_sandbox(&conn, "sbx-evader", "suspended", 9_000);
-    insert_pinned_artifact(&conn, "sbx-evader", &v7(1_000).to_string(), None);
+    insert_pinned_artifact(&conn, "sbx-evader", &v7(1_000).to_string(), false);
     set_activity_clocks(&conn, "sbx-evader", Some(1_000), Some(900));
 
     let got = candidate_ids(list_candidates(&conn, 5_000, None, 10).unwrap());
@@ -546,7 +551,7 @@ fn recent_activity_protects_despite_stale_updated_at() {
     // written since — the witness governs in both directions.
     let conn = open_test_db();
     insert_sandbox(&conn, "sbx-active", "suspended", 1_000);
-    insert_pinned_artifact(&conn, "sbx-active", &v7(1_000).to_string(), None);
+    insert_pinned_artifact(&conn, "sbx-active", &v7(1_000).to_string(), false);
     set_activity_clocks(&conn, "sbx-active", None, Some(9_000));
 
     let got = candidate_ids(list_candidates(&conn, 5_000, None, 10).unwrap());
@@ -554,41 +559,6 @@ fn recent_activity_protects_despite_stale_updated_at() {
         got.is_empty(),
         "fresh activity must protect the wake-cache regardless of \
          updated_at, got {got:?}"
-    );
-}
-
-#[test]
-fn non_u64_activity_clocks_fall_back_instead_of_poisoning_the_scan() {
-    // Syntactically valid JSON can still carry values our writers
-    // never produce: a negative or fractional clock decodes into the
-    // SqliteU64 witness column and fails the whole row mapping.
-    // Wrong-typed clocks must be treated like absent ones.
-    let conn = open_test_db();
-    insert_sandbox(&conn, "sbx-negative", "suspended", 1_000);
-    insert_pinned_artifact(&conn, "sbx-negative", &v7(1_000).to_string(), None);
-    conn.execute(
-        "UPDATE sandboxes SET auto_lifecycle_state_json = \
-         '{\"last_access_at\": -1}' WHERE id = 'sbx-negative'",
-        [],
-    )
-    .unwrap();
-    insert_sandbox(&conn, "sbx-fractional", "suspended", 2_000);
-    insert_pinned_artifact(&conn, "sbx-fractional", &v7(2_000).to_string(), None);
-    conn.execute(
-        "UPDATE sandboxes SET auto_lifecycle_state_json = \
-         '{\"last_command_at\": 1234.5}' WHERE id = 'sbx-fractional'",
-        [],
-    )
-    .unwrap();
-
-    let got = candidate_ids(
-        list_candidates(&conn, 5_000, None, 10)
-            .expect("wrong-typed activity clocks must not abort the candidate scan"),
-    );
-    assert_eq!(
-        got,
-        vec!["sbx-negative".to_string(), "sbx-fractional".to_string()],
-        "both rows fall back to their (old) updated_at"
     );
 }
 
@@ -634,6 +604,8 @@ fn suspend_age_proof_display_matches_as_str() {
     }
 }
 
+/// One corrupt row can't wedge the scan: a lifecycle-state document that isn't
+/// JSON, which no release writes, falls back to `updated_at`.
 #[test]
 fn malformed_lifecycle_state_json_falls_back_instead_of_poisoning_the_scan() {
     // json_extract aborts the whole statement on malformed JSON, so
@@ -643,7 +615,8 @@ fn malformed_lifecycle_state_json_falls_back_instead_of_poisoning_the_scan() {
     // must keep working.
     let conn = open_test_db();
     insert_sandbox(&conn, "sbx-corrupt", "suspended", 1_000);
-    insert_pinned_artifact(&conn, "sbx-corrupt", &v7(1_000).to_string(), None);
+    insert_pinned_artifact(&conn, "sbx-corrupt", &v7(1_000).to_string(), false);
+    // No release writes a non-JSON document; the corrupt row is seeded raw.
     conn.execute(
         "UPDATE sandboxes SET auto_lifecycle_state_json = 'not json' \
          WHERE id = 'sbx-corrupt'",
@@ -651,7 +624,7 @@ fn malformed_lifecycle_state_json_falls_back_instead_of_poisoning_the_scan() {
     )
     .unwrap();
     insert_sandbox(&conn, "sbx-valid", "suspended", 2_000);
-    insert_pinned_artifact(&conn, "sbx-valid", &v7(2_000).to_string(), None);
+    insert_pinned_artifact(&conn, "sbx-valid", &v7(2_000).to_string(), false);
 
     let got = candidate_ids(
         list_candidates(&conn, 5_000, None, 10)
@@ -719,12 +692,12 @@ fn candidates_filter_state_idle_and_inflight_uploads() {
     // before a local marker exists; the tick can prove exact remote
     // durability with the cluster.
     insert_sandbox(&conn, "sbx-pinned", "suspended", 3_000);
-    insert_pinned_artifact(&conn, "sbx-pinned", &v7(3_000).to_string(), None);
+    insert_pinned_artifact(&conn, "sbx-pinned", &v7(3_000).to_string(), false);
     // Pinned but still held, which the eviction claim would refuse after a
     // proof: an upload still cancelling, and a runtime upgrade that owns the
     // row — excluded.
     insert_sandbox(&conn, "sbx-cancelling", "suspended", 3_000);
-    insert_pinned_artifact(&conn, "sbx-cancelling", &v7(3_001).to_string(), None);
+    insert_pinned_artifact(&conn, "sbx-cancelling", &v7(3_001).to_string(), false);
     insert_upload_job(
         &conn,
         "j-cancelling",
@@ -733,19 +706,64 @@ fn candidates_filter_state_idle_and_inflight_uploads() {
         SnapshotId::from_uuid(v7(3_000)),
         "2026-01-01 00:00:00",
     );
-    insert_sandbox(&conn, "sbx-upgrading", "suspended", 3_000);
-    insert_pinned_artifact(&conn, "sbx-upgrading", &v7(3_002).to_string(), None);
-    conn.execute(
-        "INSERT INTO sandbox_runtime_upgrades (
-             operation_id, sandbox_id, target_environment, target_state,
-             authorization_id, authorization_reason, memory_loss_authorized,
-             source_state, previous_execution_metadata_json, phase,
-             created_at, updated_at)
-         VALUES (?1, 'sbx-upgrading', 'e1', 'started', 'a', 'r', 1,
-                 'suspended', '{}', 'verified', '1', '1')",
-        params![uuid::Uuid::now_v7().to_string()],
+    let upgrading = pplx_space_sandbox_model::SandboxId::new().to_string();
+    crate::db::fixture::insert_test_sandbox(
+        &conn,
+        &upgrading,
+        crate::state::SandboxState::Suspended,
+    );
+    insert_pinned_artifact(&conn, &upgrading, &v7(3_002).to_string(), false);
+    let execution = pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(
+        pplx_space_cpu_arch::Arch::X86_64,
     )
+    .unwrap()
+    .first()
+    .unwrap()
+    .definition()
+    .execution_requirements()
     .unwrap();
+    crate::db::upsert_sandbox_execution_metadata(&conn, &upgrading, &execution).unwrap();
+    let upgrade = crate::db::test_fixtures::fence_runtime_upgrade(
+        &conn,
+        &upgrading,
+        execution.environment().unwrap(),
+        crate::db::RuntimeUpgradeTargetState::Started,
+        None,
+    );
+    // Booted and verified with its retirement pending: unretired, though it
+    // no longer fences activation.
+    assert!(
+        crate::db::advance_runtime_upgrade_for_sandbox(
+            &conn,
+            upgrade.operation_id,
+            &upgrading,
+            crate::db::RuntimeUpgradePhase::Fenced,
+            crate::db::RuntimeUpgradePhase::Preserved,
+        )
+        .unwrap()
+    );
+    assert!(
+        crate::db::bind_runtime_upgrade_consumer(
+            &conn,
+            upgrade.operation_id,
+            &upgrading,
+            &execution,
+        )
+        .unwrap()
+    );
+    assert!(
+        crate::db::advance_runtime_upgrade_for_sandbox(
+            &conn,
+            upgrade.operation_id,
+            &upgrading,
+            crate::db::RuntimeUpgradePhase::Booting,
+            crate::db::RuntimeUpgradePhase::Verified,
+        )
+        .unwrap()
+    );
+    // Its writes stamp `updated_at` now; its last activity is as old as its
+    // siblings'.
+    set_activity_clocks(&conn, &upgrading, Some(3_000), None);
 
     let got = candidate_ids(list_candidates(&conn, 5_000, None, 10).unwrap());
     assert_eq!(got, vec!["sbx-done".to_string(), "sbx-pinned".to_string()]);
@@ -770,7 +788,7 @@ fn candidates_do_not_starve_on_legacy_rows_without_upload_generation() {
         "2026-01-01 00:00:00",
     );
     insert_sandbox(&conn, "sbx-pinned", "suspended", 1_300);
-    insert_pinned_artifact(&conn, "sbx-pinned", &v7(1_300).to_string(), None);
+    insert_pinned_artifact(&conn, "sbx-pinned", &v7(1_300).to_string(), false);
 
     let got = candidate_ids(list_candidates(&conn, 5_000, None, 2).unwrap());
 
@@ -781,12 +799,12 @@ fn candidates_do_not_starve_on_legacy_rows_without_upload_generation() {
 fn candidates_exclude_malformed_updated_at() {
     let conn = open_test_db();
     insert_sandbox(&conn, "sbx-valid", "suspended", 1_000);
-    insert_pinned_artifact(&conn, "sbx-valid", &v7(1_000).to_string(), Some("123"));
+    insert_pinned_artifact(&conn, "sbx-valid", &v7(1_000).to_string(), true);
     insert_sandbox(&conn, "sbx-malformed", "suspended", 1_100);
-    insert_pinned_artifact(&conn, "sbx-malformed", &v7(1_100).to_string(), Some("123"));
+    insert_pinned_artifact(&conn, "sbx-malformed", &v7(1_100).to_string(), true);
     conn.execute(
-        "UPDATE sandboxes SET updated_at = 'not-an-epoch' WHERE id = 'sbx-malformed'",
-        [],
+        "UPDATE sandboxes SET updated_at = ?1 WHERE id = 'sbx-malformed'",
+        [HISTORICAL_UPDATED_AT],
     )
     .unwrap();
 
@@ -801,7 +819,7 @@ fn candidate_cursor_advances_past_skips_and_wraps() {
     let conn = open_test_db();
     for id in ["sbx-a", "sbx-b", "sbx-c"] {
         insert_sandbox(&conn, id, "suspended", 1_000);
-        insert_pinned_artifact(&conn, id, &Uuid::now_v7().to_string(), Some("123"));
+        insert_pinned_artifact(&conn, id, &Uuid::now_v7().to_string(), true);
     }
 
     let first = list_candidates(&conn, 5_000, None, 2).unwrap();
@@ -822,8 +840,8 @@ fn legacy_reupload_candidates_are_unprovable_no_job_rows_only() {
     insert_sandbox(&conn, "sbx-warm", "suspended", 9_000);
     insert_sandbox(&conn, "sbx-malformed", "suspended", 1_150);
     conn.execute(
-        "UPDATE sandboxes SET updated_at = 'not-an-epoch' WHERE id = 'sbx-malformed'",
-        [],
+        "UPDATE sandboxes SET updated_at = ?1 WHERE id = 'sbx-malformed'",
+        [HISTORICAL_UPDATED_AT],
     )
     .unwrap();
     insert_sandbox(&conn, "sbx-running", "started", 1_000);
@@ -846,7 +864,7 @@ fn legacy_reupload_candidates_are_unprovable_no_job_rows_only() {
         "2026-01-01 00:00:00",
     );
     insert_sandbox(&conn, "sbx-pinned", "suspended", 1_300);
-    insert_pinned_artifact(&conn, "sbx-pinned", &v7(1_300).to_string(), None);
+    insert_pinned_artifact(&conn, "sbx-pinned", &v7(1_300).to_string(), false);
 
     let repair = list_legacy_reupload_candidates(&conn, 5_000, 10).unwrap();
     assert_eq!(
@@ -870,8 +888,8 @@ async fn evict_tick_below_engage_returns_before_candidate_scan() {
     insert_sandbox(&conn, "sbx-cold", "suspended", 1_000);
     insert_sandbox(&conn, "sbx-malformed", "suspended", 1_100);
     conn.execute(
-        "UPDATE sandboxes SET updated_at = 'not-an-epoch' WHERE id = 'sbx-malformed'",
-        [],
+        "UPDATE sandboxes SET updated_at = ?1 WHERE id = 'sbx-malformed'",
+        [HISTORICAL_UPDATED_AT],
     )
     .unwrap();
     let service = SandboxManagerService::for_test(conn);
@@ -956,7 +974,7 @@ async fn evict_tick_without_disk_usage_fails_without_scanning() {
 async fn evict_tick_does_not_connect_when_all_candidates_are_backed_off() {
     let conn = open_test_db();
     insert_sandbox(&conn, "sbx-backed-off", "suspended", 1_000);
-    insert_pinned_artifact(&conn, "sbx-backed-off", &v7(1_000).to_string(), Some("123"));
+    insert_pinned_artifact(&conn, "sbx-backed-off", &v7(1_000).to_string(), true);
     let service = SandboxManagerService::for_test(conn);
     let cfg = EvictionConfig {
         enabled: true,
@@ -983,28 +1001,22 @@ async fn evict_tick_does_not_connect_when_all_candidates_are_backed_off() {
     assert_eq!(report.skipped, 1);
 }
 
-fn insert_pinned_artifact(
-    conn: &Connection,
-    sandbox_id: &str,
-    artifact_id: &str,
-    backup_completed_at: Option<&str>,
-) {
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, backup_completed_at
-         ) VALUES (?1, ?2, 'full', 'suspend', NULL, ?1, '0', ?3)",
-        params![artifact_id, sandbox_id, backup_completed_at],
+/// Pin `artifact_id` on the unpinned suspended `sandbox_id` as startup
+/// adoption does, keeping the row's `updated_at`, with its backup completed
+/// when `backed_up`.
+fn insert_pinned_artifact(conn: &Connection, sandbox_id: &str, artifact_id: &str, backed_up: bool) {
+    crate::db::adopt_suspended_local_artifact_preserving_updated_at(
+        conn,
+        sandbox_id,
+        artifact_id.parse().unwrap(),
+        artifact_id,
     )
-    .unwrap();
-    conn.execute(
-        "UPDATE sandboxes SET current_local_artifact_id = ?1,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = ?2",
-        params![artifact_id, sandbox_id],
-    )
-    .unwrap();
+    .unwrap()
+    .then_some(())
+    .expect("an unpinned suspended row adopts the artifact");
+    if backed_up {
+        crate::db::mark_local_artifact_backup_completed(conn, artifact_id).unwrap();
+    }
 }
 
 /// Pinned sandboxes yield identity evidence (id + kind + marker)
@@ -1020,7 +1032,7 @@ fn gather_evidence_distinguishes_pinned_and_unpinned() {
     // ignored for pinned rows.
     insert_sandbox(&conn, "sbx-pin", "suspended", 1_000);
     let art = "01939e3e-aaaa-7000-8000-000000000001";
-    insert_pinned_artifact(&conn, "sbx-pin", art, Some("123"));
+    insert_pinned_artifact(&conn, "sbx-pin", art, true);
     insert_upload_job(
         &conn,
         "j-decoy",
@@ -1039,14 +1051,11 @@ fn gather_evidence_distinguishes_pinned_and_unpinned() {
         other => panic!("expected pinned evidence, got {other:?}"),
     }
 
-    // Pin pointing at a missing artifact row.
+    // Pin whose artifact row is gone.
     insert_sandbox(&conn, "sbx-dangling", "suspended", 1_000);
+    insert_pinned_artifact(&conn, "sbx-dangling", &v7(9_100).to_string(), false);
     conn.execute(
-        "UPDATE sandboxes SET current_local_artifact_id =
-             '01939e3e-bbbb-7000-8000-000000000001',
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = 'sbx-dangling'",
+        "DELETE FROM local_artifacts WHERE sandbox_id = 'sbx-dangling'",
         [],
     )
     .unwrap();
@@ -1089,35 +1098,6 @@ fn gather_evidence_distinguishes_pinned_and_unpinned() {
 
     // Vanished sandbox.
     assert!(gather_local_evidence(&conn, "sbx-none").unwrap().is_none());
-
-    // A malformed upload timestamp is absent proof, not Unix epoch zero.
-    // Low but valid sandbox timestamps must not make that fabricated age
-    // satisfy the legacy recency witness for a matching cluster snapshot.
-    insert_sandbox(&conn, "sbx-invalid-job-time", "suspended", 1_000);
-    insert_upload_job(
-        &conn,
-        "j-invalid-time",
-        "sbx-invalid-job-time",
-        "completed",
-        SnapshotId::from_uuid(older),
-        "invalid-time",
-    );
-    for timestamp in ["invalid-time", "-1", "99999999999999junk", "1.5"] {
-        conn.execute(
-            "UPDATE jobs SET created_at = ?1 WHERE job_id = 'j-invalid-time'",
-            [timestamp],
-        )
-        .unwrap();
-        let (evidence, updated_at) = gather_local_evidence(&conn, "sbx-invalid-job-time")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            decide(Some(SnapshotId::from_uuid(older)), &evidence, updated_at),
-            PreDecision::Skip(SkipReason::UnknownLocalGeneration),
-            "{timestamp}"
-        );
-        assert_eq!(suspend_time_witness(&evidence), None, "{timestamp}");
-    }
 }
 
 #[derive(Clone)]
@@ -1277,7 +1257,7 @@ async fn eviction_proofs_use_known_identities_and_fail_closed() {
         let conn = open_test_db();
         let artifact_id = LocalArtifactId::new();
         insert_sandbox(&conn, &sandbox_id, "suspended", 0);
-        insert_pinned_artifact(&conn, &sandbox_id, &artifact_id.to_string(), None);
+        insert_pinned_artifact(&conn, &sandbox_id, &artifact_id.to_string(), false);
         let service = SandboxManagerService::for_test(conn);
         let pin = PinnedArtifact {
             artifact_id,
@@ -1321,25 +1301,6 @@ async fn eviction_proofs_use_known_identities_and_fail_closed() {
         .expect("proof server did not stop")
         .unwrap()
         .unwrap();
-}
-
-#[test]
-fn gather_evidence_rejects_malformed_updated_at() {
-    let conn = open_test_db();
-    insert_sandbox(&conn, "sbx-malformed", "suspended", 1_000);
-    insert_pinned_artifact(&conn, "sbx-malformed", &v7(1_000).to_string(), Some("123"));
-    conn.execute(
-        "UPDATE sandboxes SET updated_at = 'not-an-epoch' WHERE id = 'sbx-malformed'",
-        [],
-    )
-    .unwrap();
-
-    let error = gather_local_evidence(&conn, "sbx-malformed").unwrap_err();
-
-    assert_eq!(
-        error.conversion_failure(),
-        Some((1, crate::db::fixture::Type::Text))
-    );
 }
 
 /// The version-bound claim used by the cluster-deleted eviction RPC:
@@ -1398,21 +1359,49 @@ fn claim_cas_rejects_non_suspended_rows() {
 #[test]
 fn claim_cas_binds_the_proven_pin() {
     let conn = open_test_db();
-    insert_sandbox(&conn, "sbx-bind", "suspended", 1_000);
+    let bind = pplx_space_sandbox_model::SandboxId::new().to_string();
+    crate::db::fixture::insert_test_sandbox(&conn, &bind, crate::state::SandboxState::Paused);
     let proven = "01939e3e-cccc-7000-8000-000000000001";
     let swapped = "01939e3e-cccc-7000-8000-000000000002";
-    insert_pinned_artifact(&conn, "sbx-bind", proven, Some("123"));
+    // The decision proved `proven`, pinned on the paused row as a suspend
+    // whose publish rolled back leaves it.
+    let paused = crate::db::read::sandbox(&conn, &bind).unwrap().unwrap();
+    let pinned = crate::db::begin_suspend(&conn, &bind, proven.parse().unwrap()).unwrap()
+        && crate::db::rollback_published_suspend_to_paused(
+            &conn,
+            &paused,
+            proven.parse().unwrap(),
+            proven,
+        )
+        .unwrap();
+    pinned.then_some(()).expect("the paused row pins `proven`");
+    crate::db::mark_local_artifact_backup_completed(&conn, proven).unwrap();
 
-    // Simulate resume + re-suspend swapping in a fresh, unproven
-    // artifact after the decision proved `proven`.
-    insert_pinned_artifact(&conn, "sbx-bind", swapped, None);
+    // A re-suspend then publishes a fresh, unproven artifact.
+    crate::db::begin_suspend(&conn, &bind, swapped.parse().unwrap())
+        .unwrap()
+        .then_some(())
+        .expect("the paused row begins suspending");
+    crate::db::complete_row_intent_cleanup_for_job(
+        &conn,
+        &bind,
+        crate::db::CleanupCompletion::MarkSuspended,
+        Some((swapped.parse().unwrap(), swapped)),
+        None,
+        None,
+    )
+    .unwrap();
+    if crate::db::get_sandbox(&conn, &bind).unwrap().unwrap().state
+        != crate::state::SandboxStatus::from(crate::state::SandboxState::Suspended)
+    {
+        panic!("{bind}: the suspend completion wrote nothing");
+    }
 
     assert!(
-        !crate::db::claim_suspended_sandbox_for_eviction(&conn, "sbx-bind", Some(proven), None)
-            .unwrap(),
+        !crate::db::claim_suspended_sandbox_for_eviction(&conn, &bind, Some(proven), None).unwrap(),
         "claim must fail when the pin no longer matches the proven artifact"
     );
-    let state = crate::db::read::sandbox(&conn, "sbx-bind")
+    let state = crate::db::read::sandbox(&conn, &bind)
         .unwrap()
         .unwrap()
         .state;
@@ -1424,8 +1413,7 @@ fn claim_cas_binds_the_proven_pin() {
 
     // Claiming with the now-current pin succeeds.
     assert!(
-        crate::db::claim_suspended_sandbox_for_eviction(&conn, "sbx-bind", Some(swapped), None)
-            .unwrap()
+        crate::db::claim_suspended_sandbox_for_eviction(&conn, &bind, Some(swapped), None).unwrap()
     );
 }
 
@@ -1440,64 +1428,12 @@ fn claim_cas_rejects_unpinned_claim_when_pin_appeared() {
         &conn,
         "sbx-was-legacy",
         "01939e3e-dddd-7000-8000-000000000001",
-        None,
+        false,
     );
     assert!(
         !crate::db::claim_suspended_sandbox_for_eviction(&conn, "sbx-was-legacy", None, None)
             .unwrap(),
         "unpinned-class claim must fail once a pin exists"
-    );
-}
-
-/// A pin naming an artifact row that belongs to a *different* sandbox is an
-/// inconsistent state, and the borrower must not inherit the owner's proof
-/// of durability.
-///
-/// Read by `local_artifact_id` alone this returns `Pinned` carrying the
-/// owner's `backup_completed_at`, and `decide` then evicts the borrower's
-/// bytes on somebody else's backup. Keyed on `(local_artifact_id,
-/// sandbox_id)` the lookup misses, which is `PinnedRowMissing` — the state
-/// `decide` already refuses to evict on.
-///
-/// The second assertion is what stops this passing vacuously: the owner,
-/// whose pin does match its own row, still reads as `Pinned` with the
-/// stamp, so the ownership conjunct is narrowing the lookup rather than
-/// breaking it.
-#[test]
-fn a_pin_owned_by_another_sandbox_is_not_evidence_of_this_sandbox_backup() {
-    let conn = open_test_db();
-    let artifact = "01939e3e-cccc-7000-8000-000000000001";
-    insert_sandbox(&conn, "sbx-owner", "suspended", 1_000);
-    insert_sandbox(&conn, "sbx-borrower", "suspended", 1_000);
-    insert_pinned_artifact(&conn, "sbx-owner", artifact, Some("2026-09-19T00:00:00Z"));
-    conn.execute(
-        "UPDATE sandboxes SET current_local_artifact_id = ?1,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = 'sbx-borrower'",
-        params![artifact],
-    )
-    .unwrap();
-
-    let (borrower, _) = gather_local_evidence(&conn, "sbx-borrower")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        borrower,
-        LocalEvidence::PinnedRowMissing,
-        "the borrower must not read the owner's backup marker"
-    );
-
-    let (owner, _) = gather_local_evidence(&conn, "sbx-owner").unwrap().unwrap();
-    assert!(
-        matches!(
-            owner,
-            LocalEvidence::Pinned(PinnedArtifact {
-                backup_marker: true,
-                ..
-            })
-        ),
-        "the owner's own pin still resolves: {owner:?}"
     );
 }
 

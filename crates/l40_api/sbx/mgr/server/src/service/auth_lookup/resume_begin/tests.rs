@@ -156,8 +156,10 @@ fn insert_paused_pool_member(conn: &crate::db::Connection, sandbox_id: SandboxId
 
 /// Move the paused row to what the write should find. `stopped` is reached by
 /// the writers Stop runs, which take neither the wake nor the artifact lock: a
-/// non-blocking Stop's admission of the paused VM, then its completion. Every
-/// other state is written directly, and `Missing` deletes the row.
+/// non-blocking Stop's admission of the paused VM, then its completion.
+/// `quarantined` is reached by its writer too, `failed`, which only releases
+/// before the public baseline stored, is written raw, every other state by the
+/// store's state writer from `paused`, and `Missing` deletes the row.
 fn move_row(conn: &crate::db::Connection, id: &str, found: Found) {
     let state = match found {
         Found::Missing => {
@@ -175,17 +177,46 @@ fn move_row(conn: &crate::db::Connection, id: &str, found: Found) {
         None => {
             crate::db::test_fixtures::state_write_fixtures::write_status(conn, id, state);
         }
-        Some(state) => {
-            // The schema ties the restore columns to `restoring`.
+        // Runtime reconciliation's quarantine of a paused row it cannot prove.
+        Some(SandboxState::Quarantined) => {
+            let quarantined = crate::db::mark_quarantined_from_state(
+                conn,
+                id,
+                SandboxState::Paused,
+                pplx_space_sandbox_model::SandboxQuarantineSource::SbxManager,
+                pplx_space_sandbox_model::SandboxQuarantineReasonCode::RuntimeProbeInconsistent,
+                "runtime contradicts the paused row",
+                pplx_space_sandbox_model::SandboxQuarantineNextAction::RequiresOperatorAttention,
+            )
+            .unwrap();
+            if !quarantined {
+                panic!("the paused row was not quarantined");
+            }
+        }
+        // A row an older release left `failed`; no current writer stores it.
+        Some(SandboxState::Failed) => {
             conn.execute(
                 "UPDATE sandboxes
                     SET state = ?1,
                         restore_origin = CASE WHEN ?1 = 'restoring' THEN 'local' END,
                         restore_phase = CASE WHEN ?1 = 'restoring' THEN 'activation' END
                   WHERE id = ?2",
-                crate::db::fixture::params![state.as_str(), id],
+                crate::db::fixture::params![SandboxState::Failed.as_str(), id],
             )
             .unwrap();
+        }
+        // The store's state writer, from the paused row.
+        Some(state) => {
+            let outcome = crate::db::update_state_from_states(
+                conn,
+                id,
+                crate::db::StateSet::of(&[SandboxState::Paused]),
+                state,
+            )
+            .unwrap();
+            if !matches!(outcome, crate::db::StateWriteOutcome::Applied { .. }) {
+                panic!("{state}: {outcome:?}");
+            }
         }
     }
     let row = crate::db::get_sandbox(conn, id).unwrap().unwrap();

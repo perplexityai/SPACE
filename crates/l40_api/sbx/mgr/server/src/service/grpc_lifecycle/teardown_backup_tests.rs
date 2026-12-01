@@ -216,12 +216,70 @@ async fn failed_teardown_defers_repeated_polls_without_holding_driver_capacity()
     service.task_tracker.wait().await;
 }
 
+/// A platform-owned sandbox on an encrypted volume whose teardown suspend of
+/// `execution_generation` admitted `capture` and has not staged it yet, as
+/// `insert_stranded_teardown_suspend_sandbox` seeds a plaintext one that did.
+fn begin_encrypted_teardown_suspend(
+    conn: &crate::db::Connection,
+    sandbox_id: SandboxId,
+    execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+    capture: LocalArtifactId,
+) {
+    use pplx_space_sandbox_model::{
+        RouteGeneration, SandboxActivationAttemptId, SandboxRuntimeLabel, SpaceApiRouteIdentity,
+    };
+    let id = sandbox_id.to_string();
+    let user = pplx_space_accounts::SandboxOwner::platform_user(pplx_space_accounts::UserId::new());
+    crate::db::insert_sandbox(
+        conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id: &id,
+            uuid8: &SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
+            state: SandboxState::Paused.into(),
+            template: "seed",
+            template_hash: Some("hash"),
+            user: &user,
+            runtime: "fc",
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: true,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+    )
+    .unwrap();
+    crate::db::update_space_api_route_identity(
+        conn,
+        sandbox_id,
+        &SpaceApiRouteIdentity {
+            route_generation: Some(
+                RouteGeneration::new(execution_generation.get().unsigned_abs()).unwrap(),
+            ),
+            current_node_id: Some(pplx_space_accounts::NodeId::new()),
+            execution_generation: Some(execution_generation),
+            activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+            substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+            pod_uid: Some(pplx_space_k8s_ids::PodUid::parse("pod-uid-stranded").unwrap()),
+            ..SpaceApiRouteIdentity::default()
+        },
+        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+    )
+    .unwrap();
+    crate::db::begin_teardown_suspend(conn, &id, execution_generation, capture).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn teardown_retry_seals_publishes_backs_up_and_completes_the_same_capture() {
     use crate::service::tests::node_manager_transport_tests::{
         record_encrypted_capture_in, sealing_node_manager_builder,
     };
-    use crate::service::tests::service_tests::insert_stranded_teardown_suspend_sandbox;
     use pplx_space_node_mgr_client::proto::{CleanupSandboxRequest, CleanupSandboxResponse};
     use pplx_space_sandbox_model::ExecutionGeneration;
     use std::ffi::OsStr;
@@ -255,19 +313,11 @@ async fn teardown_retry_seals_publishes_backs_up_and_completes_the_same_capture(
         let sandbox_id = SandboxId::new();
         let id = sandbox_id.to_string();
         let generation = ExecutionGeneration::new(7).unwrap();
-        insert_stranded_teardown_suspend_sandbox(&conn, sandbox_id, generation);
-        // The generation's capture stopped the runtime but did not seal.
-        conn.execute(
-            "UPDATE sandboxes SET volume_encryption = 1, current_local_artifact_id = NULL,
-                 current_local_artifact_kind = NULL, current_local_artifact_origin = NULL
-             WHERE id = ?1",
-            [&id],
-        )
-        .unwrap();
         let cache = tempfile::tempdir().unwrap();
         let (capture, _) =
             record_encrypted_capture_in(cache.path(), &id, std::time::Duration::ZERO, true);
-        conn.execute("UPDATE sandboxes SET suspend_attempt_artifact_id = ?1, suspend_attempt_started_at = ?2 WHERE id = ?3", crate::db::fixture::params![capture.to_string(), jiff::Timestamp::now().as_second(), &id]).unwrap();
+        // The generation's capture stopped the runtime but did not seal.
+        begin_encrypted_teardown_suspend(&conn, sandbox_id, generation, capture);
         let node_manager = sealing_node_manager_builder(1)
             .unary("CleanupSandbox", |_: CleanupSandboxRequest| {
                 Ok(CleanupSandboxResponse::default())
@@ -983,9 +1033,14 @@ async fn captured_upload_failing_twice() {
         staged,
         b"teardown-capture",
     );
-    conn.execute(
-        "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-        crate::db::fixture::params![snapshot_dir.to_str().unwrap(), staged.to_string()],
+    // A retried capture stages the same identity again, at the directory it
+    // wrote.
+    crate::db::stage_teardown_suspend_artifact(
+        &conn,
+        &id,
+        generation,
+        staged,
+        snapshot_dir.to_str().unwrap(),
     )
     .unwrap();
     let service = SandboxManagerService::new_with_options(
@@ -1874,16 +1929,12 @@ async fn an_upload_polls_the_transfers_a_concurrent_handoff_staged_before_a_publ
                 None => {
                     // The worker claims the retry having read the job before
                     // the handoff persisted its transfers.
-                    let claimed = service
-                        .db
-                        .lock()
-                        .unwrap()
-                        .execute(
-                            "UPDATE jobs SET status = 'running', attempts = 2 WHERE job_id = ?1",
-                            crate::db::fixture::params![upload.to_string()],
-                        )
-                        .unwrap();
-                    assert_eq!(claimed, 1);
+                    let claimed = pplx_space_common_jobs::db::mark_job_running(
+                        service.db.lock().unwrap().raw(),
+                        &upload,
+                    )
+                    .unwrap();
+                    assert!(claimed);
                     let executor = crate::snapshot_upload_jobs::tests::executor_for_test(
                         service.db.clone(),
                         std::sync::Arc::clone(&service.drain_state),

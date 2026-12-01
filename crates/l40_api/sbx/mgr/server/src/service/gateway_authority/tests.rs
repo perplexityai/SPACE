@@ -84,50 +84,42 @@ impl Fixture {
         .unwrap()
     }
 
+    /// The store's state writer, from the fixture's `started` row.
     fn set_state(&self, state: SandboxState) {
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET state = ?1 WHERE id = ?2",
-                crate::db::fixture::params![state.as_str(), self.sandbox_id.to_string()],
-            )
-            .unwrap();
+        let outcome = crate::db::update_state_from_states(
+            &self.service.db.lock().unwrap(),
+            &self.sandbox_id.to_string(),
+            crate::db::StateSet::of(&[SandboxState::Started]),
+            state,
+        )
+        .unwrap();
+        if !matches!(outcome, crate::db::StateWriteOutcome::Applied { .. }) {
+            panic!("{state}: {outcome:?}");
+        }
     }
 
+    /// Publish `identity` with the runtime an activation records, keeping the
+    /// gateway registration the peer authenticates as.
     fn write_route_identity(&self, identity: &SpaceApiRouteIdentity) {
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes
-                 SET space_api_route_generation = ?1,
-                     space_api_route_node_id = ?2,
-                     space_api_route_execution_generation = ?3,
-                     space_api_route_pod_uid = ?4,
-                     space_api_route_substrate_kind = ?5,
-                     space_api_route_activation_attempt_id = ?6,
-                     space_api_route_identity_provenance = 'unfenced'
-                 WHERE id = ?7",
-                crate::db::fixture::params![
-                    identity
-                        .route_generation
-                        .and_then(|generation| i64::try_from(generation.get()).ok()),
-                    identity.current_node_id.map(|node_id| node_id.to_string()),
-                    identity
-                        .execution_generation
-                        .map(|generation| generation.get()),
-                    identity.pod_uid.as_ref().map(|pod_uid| pod_uid.as_str()),
-                    identity.substrate_kind.map(|kind| kind.to_string()),
-                    identity
-                        .activation_attempt_id
-                        .map(|attempt| attempt.to_string()),
-                    self.sandbox_id.to_string(),
-                ],
-            )
-            .unwrap();
+        crate::db::update_runtime_fields(
+            &self.service.db.lock().unwrap(),
+            self.sandbox_id,
+            crate::db::RuntimeFields {
+                uid: self.peer.uid(),
+                slot: 7,
+                guest_cid: 37,
+                pid: std::process::id(),
+                spaced_host_pid: Some(10001),
+                netgtw_pid: self.peer.pid().unwrap().try_into().unwrap(),
+                vsock_uds_path: "/space/run/firecracker/sandboxes/test/root/v.sock",
+                api_socket_path: "/space/run/firecracker/sandboxes/test/api.sock",
+                spaced_endpoint_proof: None,
+                space_api_route_identity: identity.clone(),
+                route_identity_provenance:
+                    crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+            },
+        )
+        .unwrap();
     }
 
     async fn issue(&self) -> Result<IssueGatewayIntermediateCertificateResponse, Status> {

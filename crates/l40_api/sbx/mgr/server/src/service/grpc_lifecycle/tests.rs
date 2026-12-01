@@ -958,8 +958,16 @@ fn current_instance_handler_refuses_incomplete_suspend_without_publishing_a_pin(
                         insert_suspended_test_sandbox(&conn, &id);
                     }
                     if case == "restoring" {
-                        conn.execute("UPDATE sandboxes SET state = 'restoring' WHERE id = ?1", [&id])
-                            .unwrap();
+                        crate::db::test_fixtures::begin_activation(
+                            &conn,
+                            &id,
+                            SandboxState::Suspended,
+                            crate::db::ActivationKind::Restore,
+                            None,
+                            None,
+                        )
+                        .unwrap()
+                        .unwrap();
                     }
                     let mut service = SandboxManagerService::for_test(conn);
                     service.config.hugepages = case == "unsupported";
@@ -2100,19 +2108,25 @@ async fn teardown_suspend_pause_failure_recovery_allows_same_generation_retry() 
             "recovery alone supplies no runtime-release proof"
         );
         let db = service.db.lock().unwrap();
-        for observed_generation in [None, Some(6), Some(8)] {
-            db.execute(
-                "UPDATE sandboxes SET space_api_route_execution_generation = ?1 WHERE id = ?2",
-                crate::db::fixture::params![observed_generation, id],
+        // Republish the route naming each execution generation in turn.
+        let publish_execution = |execution_generation: Option<i64>| {
+            crate::db::update_space_api_route_identity(
+                &db,
+                sandbox_id,
+                &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+                    execution_generation: execution_generation
+                        .map(|generation| ExecutionGeneration::new(generation).unwrap()),
+                    ..Default::default()
+                },
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
             )
             .unwrap();
+        };
+        for observed_generation in [None, Some(6), Some(8)] {
+            publish_execution(observed_generation);
             crate::db::begin_teardown_suspend_operation(&db, &id, generation).unwrap_err();
         }
-        db.execute(
-            "UPDATE sandboxes SET space_api_route_execution_generation = ?1 WHERE id = ?2",
-            crate::db::fixture::params![generation.get(), id],
-        )
-        .unwrap();
+        publish_execution(Some(generation.get()));
         crate::db::begin_teardown_suspend_operation(&db, &id, generation).unwrap();
         let retry = crate::db::latest_teardown_suspend_operation(&db, &id)
             .unwrap()
@@ -2603,16 +2617,16 @@ async fn suspend_completion_refuses_a_superseded_row_before_runtime_cleanup() {
             service.snapshot_scheduler.is_active(&id).await,
             "a refused completion must keep snapshot scheduling ({supersession:?})"
         );
-        let cleanup_jobs: i64 = service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM jobs WHERE kind = ?1 AND subject_id = ?2",
-                crate::db::fixture::params![crate::db::cleanup_jobs::KIND, id],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let cleanup_jobs = pplx_space_common_jobs::db::list_jobs(
+            service.db.lock().unwrap().raw(),
+            Some(&id),
+            None,
+            u32::MAX,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|job| job.kind == crate::db::cleanup_jobs::KIND)
+        .count();
         assert_eq!(
             cleanup_jobs, 0,
             "a refused completion must not persist cleanup work ({supersession:?})"
@@ -2709,8 +2723,8 @@ async fn suspend_publication_failure_after_staging_preserves_only_owned_evidence
     enum Row {
         Absent,
         At(SandboxState),
-        /// A row whose stored policy document this build cannot decode.
-        Undecodable,
+        /// A `suspending` row the database read fails on.
+        Unreadable,
     }
     #[derive(Debug)]
     enum Disk {
@@ -2750,20 +2764,20 @@ async fn suspend_publication_failure_after_staging_preserves_only_owned_evidence
         (
             "an unreadable row keeps existing staging",
             false,
-            Row::Undecodable,
+            Row::Unreadable,
             Disk::CompleteCurrentStaging,
             false,
             Disposition::Preserve,
-            None,
+            Some(SandboxState::Suspending),
         ),
         (
             "an unreadable row with no staging",
             false,
-            Row::Undecodable,
+            Row::Unreadable,
             Disk::Empty,
             false,
             Disposition::Cleanup,
-            None,
+            Some(SandboxState::Suspending),
         ),
         (
             "unreadable staging defers classification",
@@ -2798,14 +2812,7 @@ async fn suspend_publication_failure_after_staging_preserves_only_owned_evidence
         match row {
             Row::Absent => {}
             Row::At(state) => insert_test_sandbox(&conn, &id, state),
-            Row::Undecodable => {
-                insert_test_sandbox(&conn, &id, SandboxState::Suspending);
-                conn.execute(
-                    "UPDATE sandboxes SET auto_lifecycle_json = 'undecodable' WHERE id = ?1",
-                    [&id],
-                )
-                .unwrap();
-            }
+            Row::Unreadable => insert_test_sandbox(&conn, &id, SandboxState::Suspending),
         }
         if unreadable_journal {
             conn.execute(
@@ -2836,6 +2843,20 @@ async fn suspend_publication_failure_after_staging_preserves_only_owned_evidence
         let service =
             service_with_runtime_liveness_and_absent_sockets(conn, runtime_live, cache.path());
 
+        // The read fails, as on a database error: hide a column it reads.
+        let rename = |from: &str, to: &str| {
+            service
+                .db
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "ALTER TABLE sandboxes RENAME COLUMN {from} TO {to}"
+                ))
+                .unwrap();
+        };
+        if matches!(row, Row::Unreadable) {
+            rename("auto_lifecycle_json", "auto_lifecycle_json_hidden");
+        }
         let disposition = service.record_suspend_snapshot_publication_failure_after_staging(
             &id,
             &sandbox_dir,
@@ -2843,30 +2864,16 @@ async fn suspend_publication_failure_after_staging_preserves_only_owned_evidence
             "publish failed",
             &Default::default(),
         );
+        if matches!(row, Row::Unreadable) {
+            rename("auto_lifecycle_json_hidden", "auto_lifecycle_json");
+        }
 
         assert_eq!(disposition, expected, "{case}");
-        if matches!(row, Row::Undecodable) {
-            let raw_state: String = service
-                .db
-                .lock()
-                .unwrap()
-                .query_row(
-                    &format!(
-                        "SELECT {} FROM sandboxes WHERE id = ?1",
-                        crate::db::fixture::STATUS_LABEL_SQL
-                    ),
-                    [&id],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(raw_state, SandboxState::Suspending.as_str(), "{case}");
-        } else {
-            assert_eq!(
-                stored_sandbox(&service, &id).map(|row| row.state),
-                final_state.map(SandboxStatus::from),
-                "{case}"
-            );
-        }
+        assert_eq!(
+            stored_sandbox(&service, &id).map(|row| row.state),
+            final_state.map(SandboxStatus::from),
+            "{case}"
+        );
         if matches!(disk, Disk::CompleteCurrentStaging) {
             // Removal is the caller's job, on a Cleanup disposition.
             assert!(staging_dir.exists(), "{case}");
@@ -2942,22 +2949,50 @@ async fn teardown_suspend_driver_completes_a_generation_whose_artifact_is_alread
     drain_service_tasks(&service).await;
 }
 
+/// A paused sandbox whose teardown suspend began, as
+/// `insert_stranded_teardown_suspend_sandbox` seeds it, but whose publication
+/// stopped the runtime before anything was staged.
+fn insert_unstaged_teardown_suspend_sandbox(
+    conn: &crate::db::Connection,
+    sandbox_id: SandboxId,
+    execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+) {
+    use crate::service::tests::service_tests::insert_platform_owned_sandbox;
+    let id = sandbox_id.to_string();
+    insert_platform_owned_sandbox(conn, &id, SandboxState::Paused, None);
+    crate::db::update_space_api_route_identity(
+        conn,
+        sandbox_id,
+        &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+            route_generation: Some(
+                pplx_space_sandbox_model::RouteGeneration::new(
+                    execution_generation.get().unsigned_abs(),
+                )
+                .unwrap(),
+            ),
+            current_node_id: Some(pplx_space_accounts::NodeId::new()),
+            execution_generation: Some(execution_generation),
+            activation_attempt_id: Some(
+                pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+            ),
+            substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+            pod_uid: Some(pplx_space_k8s_ids::PodUid::parse("pod-uid-stranded").unwrap()),
+            ..Default::default()
+        },
+        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+    )
+    .unwrap();
+    crate::db::begin_teardown_suspend(conn, &id, execution_generation, LocalArtifactId::new())
+        .unwrap();
+}
+
 #[tokio::test]
 async fn teardown_suspend_without_a_capture_quarantines_as_an_only_copy() {
-    use crate::service::tests::service_tests::insert_stranded_teardown_suspend_sandbox;
     use pplx_space_sandbox_model::ExecutionGeneration;
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new();
     let generation = ExecutionGeneration::new(7).unwrap();
-    insert_stranded_teardown_suspend_sandbox(&conn, sandbox_id, generation);
-    // The publication stopped the runtime before anything was staged.
-    conn.execute(
-        "UPDATE sandboxes SET current_local_artifact_id = NULL,
-             current_local_artifact_kind = NULL, current_local_artifact_origin = NULL
-         WHERE id = ?1",
-        [sandbox_id.to_string()],
-    )
-    .unwrap();
+    insert_unstaged_teardown_suspend_sandbox(&conn, sandbox_id, generation);
     let service = SandboxManagerService::for_test(conn);
 
     service
@@ -3015,19 +3050,39 @@ async fn teardown_suspend_waits_while_a_stay_stopped_upgrade_runs() {
         None,
     )
     .operation_id;
-    // The boot's execution runs the sandbox: the upgrade still owes its stop.
-    let boot = uuid::Uuid::now_v7().to_string();
-    conn.execute(
-        "UPDATE sandbox_runtime_upgrades SET phase = 'verified', boot_execution_id = ?2
-          WHERE operation_id = ?1",
-        crate::db::fixture::params![operation_id.to_string(), boot],
+    // The upgrade preserves the disk, saves its consumer and boots it; the
+    // start that commits verifies the upgrade. The boot's execution runs the
+    // sandbox: the upgrade still owes its stop.
+    let preserved = crate::db::advance_runtime_upgrade_for_sandbox(
+        &conn,
+        operation_id,
+        &id,
+        crate::db::RuntimeUpgradePhase::Fenced,
+        crate::db::RuntimeUpgradePhase::Preserved,
     )
     .unwrap();
-    conn.execute(
-        "UPDATE sandboxes SET state = 'started', node_execution_id = ?2 WHERE id = ?1",
-        crate::db::fixture::params![id, boot],
+    if !preserved
+        || !crate::db::bind_runtime_upgrade_consumer(&conn, operation_id, &id, &execution).unwrap()
+    {
+        panic!("the fenced upgrade did not bind its consumer");
+    }
+    let boot = crate::db::begin_activation_with_route_evidence(
+        &conn,
+        &id,
+        SandboxState::Stopped,
+        crate::db::ActivationKind::ColdStart,
+        None,
+        None,
+        crate::db::ActivationRouteAdmission {
+            runtime_upgrade: Some(operation_id),
+            ..Default::default()
+        },
     )
+    .unwrap()
     .unwrap();
+    if !crate::db::mark_start_succeeded(&conn, &id, Some(boot.id)).unwrap() {
+        panic!("the upgrade's boot did not commit");
+    }
     let generation = ExecutionGeneration::new(7).unwrap();
     crate::db::begin_teardown_suspend_operation(&conn, &id, generation).unwrap();
     let service = SandboxManagerService::for_test(conn);

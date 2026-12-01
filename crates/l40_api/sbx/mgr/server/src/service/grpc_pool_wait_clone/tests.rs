@@ -888,10 +888,7 @@ async fn pool_clone_admission_precedes_all_durable_allocation() {
             let db = service.db.lock().unwrap();
             assert!(crate::db::list_sandboxes(&db).unwrap().is_empty());
             assert_eq!(
-                db.query_row("SELECT count(*) FROM sandbox_cleanup_episodes", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap(),
+                crate::db::test_fixtures::database_rows(&db)["sandbox_cleanup_episodes"].len(),
                 0
             );
         }
