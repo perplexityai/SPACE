@@ -105,6 +105,19 @@ async fn node_registry_writes_only_direct_nodes() -> TestResult {
         ("space".into(), Some("registered".into()), false)
     );
 
+    // A create may leave the name out: the node registers with none.
+    let (status, body) = create(serde_json::json!({
+        "node_api_endpoint": "10.0.0.75:9802",
+        "role": "worker",
+    }))
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let nameless: NodeId = serde_json::from_value(body["id"].clone())?;
+    assert_eq!(
+        registration(pool, nameless).await?,
+        ("space".into(), None, false)
+    );
+
     // Updates and deletes reach the Direct node.
     let live_direct = NodeId::new();
     register_live_node(pool, live_direct, "10.0.0.73:9802").await?;
