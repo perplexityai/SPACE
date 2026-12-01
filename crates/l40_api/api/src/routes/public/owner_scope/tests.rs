@@ -302,30 +302,10 @@ async fn native_admission_records_effective_owner_and_scopes_replay_and_polling(
     .await?
     .ok_or("subject 101 of the asserted org is a user")?
     .user;
-    // The dispatcher's claim reads the payload the create runs from.
-    let claim = PublicOperationStore::new(fixture.db.pool.clone())
-        .claim_operations(crate::public_operations::ClaimPublicOperations {
-            limits: crate::public_operations::ClaimLimits::any(3),
-            claim_stale_after: std::time::Duration::from_secs(60),
-            claimable_kinds: &[pplx_space_public_api::OperationKind::CreateSandbox],
-        })
-        .await?;
-    let payload = claim
-        .operations
-        .into_iter()
-        .find(|claimed| claimed.id == operation_id)
-        .ok_or("the create is due for a claim")?
-        .payload;
     assert_ne!(org_id, OrgId::from_uuid(SEED_ORG_ID));
     assert_ne!(actor_id.as_uuid(), SEED_USER_ID);
     assert_eq!(subject_user.id, actor_id);
-    let stored: crate::public_sandbox_operations::CreateSandboxOperationPayload =
-        serde_json::from_value(payload)?;
-    let (owner, grant) = stored.federated_create.as_ref().unwrap().restore()?;
-    assert_eq!(owner.org_id.as_str(), ORG);
-    assert_eq!(owner.subject_id.as_str(), "101");
-    assert_eq!(grant.as_bytes(), GRANT.as_bytes());
-    assert!(!format!("{stored:?}").contains(GRANT));
+    // The owner polls the create while it is still queued.
     for suffix in ["", "/events"] {
         let path = format!("/v1/operations/{operation_id}{suffix}");
         let (status, _) = send(
@@ -346,6 +326,27 @@ async fn native_admission_records_effective_owner_and_scopes_replay_and_polling(
             assert_eq!(status, StatusCode::NOT_FOUND);
         }
     }
+    // Then the dispatcher's claim reads the payload the create runs from.
+    let claim = PublicOperationStore::new(fixture.db.pool.clone())
+        .claim_operations(crate::public_operations::ClaimPublicOperations {
+            limits: crate::public_operations::ClaimLimits::any(3),
+            claim_stale_after: std::time::Duration::from_secs(60),
+            claimable_kinds: &[pplx_space_public_api::OperationKind::CreateSandbox],
+        })
+        .await?;
+    let payload = claim
+        .operations
+        .into_iter()
+        .find(|claimed| claimed.id == operation_id)
+        .ok_or("the create is due for a claim")?
+        .payload;
+    let stored: crate::public_sandbox_operations::CreateSandboxOperationPayload =
+        serde_json::from_value(payload)?;
+    let (owner, grant) = stored.federated_create.as_ref().unwrap().restore()?;
+    assert_eq!(owner.org_id.as_str(), ORG);
+    assert_eq!(owner.subject_id.as_str(), "101");
+    assert_eq!(grant.as_bytes(), GRANT.as_bytes());
+    assert!(!format!("{stored:?}").contains(GRANT));
     Ok(())
 }
 
