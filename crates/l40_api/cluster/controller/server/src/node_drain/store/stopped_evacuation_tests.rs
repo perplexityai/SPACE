@@ -507,6 +507,24 @@ async fn a_user_takeover_ends_the_evacuation() -> TestResult {
         "starting a stopped sandbox must drop the evacuation marker, so the restore sweep \
          stops trying to place a sandbox its owner has taken back"
     );
+
+    // The same takeover through `starting`, which this release no longer
+    // writes but an older release's start left on the row (its transient
+    // sweeper lists `starting` among the lifecycles it ages out): the move
+    // into `starting` alone drops the marker, before any `started` stamp.
+    let older_start = insert_sandbox(&db.pool, Some(node_id), "stopped").await?;
+    claim(&db.pool, older_start, node_id).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'starting' WHERE id = $1"
+    ))
+    .bind(older_start)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        marker_of(&db.pool, older_start).await?,
+        None,
+        "an older release's `starting` write must drop the evacuation marker too"
+    );
     Ok(())
 }
 
