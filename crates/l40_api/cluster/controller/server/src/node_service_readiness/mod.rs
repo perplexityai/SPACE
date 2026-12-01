@@ -34,11 +34,11 @@
 //!   longer matches any DaemonSet degrades to "no bias", not to "no placement".
 //!
 //! Known limitation: a serving pod is matched on `(node, component)` only, not
-//! on the release it belongs to. Worker and builder releases both ship
-//! `node-ctl` and `node-api` DaemonSets, so in a dev cluster where the two
-//! land on the *same* node the builder's pod can satisfy the worker's verdict.
-//! Disjoint `nodeSelector`s avoid that ambiguity. Without them, matching only
-//! the component can produce a false ready verdict.
+//! on the release it belongs to. Worker and builder releases both install the
+//! shared `nodeServices` DaemonSets (including all six watched components), so
+//! in a dev cluster where the two land on the *same* node a builder pod can
+//! satisfy the worker's verdict. Disjoint `nodeSelector`s avoid that ambiguity.
+//! Without them, matching only the component can produce a false ready verdict.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -86,10 +86,11 @@ const LABEL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// node-ctl (template presence and the node's placement labels),
 /// volume-manager (rootfs and snapshot volumes), sandbox-manager and
 /// node-manager (the shim's create path), node-api (readiness and
-/// command-ready polling), and template-manager (template pulls). The worker
-/// release's other DaemonSets — build-manager, credential-manager, and any an
-/// operator adds — are deliberately absent: a create does not wait on them, so a node
-/// missing one is not slow to place on.
+/// command-ready polling), and template-manager (template pulls). The other
+/// node-service DaemonSets — `credential-manager` and `runtime-manager` on
+/// workers, `build-manager` on builders, and any an operator adds — are
+/// deliberately absent: a create does not wait on them, so a node missing one
+/// is not slow to place on.
 ///
 /// Adding a variant is a deliberate act: every node that does not run the new
 /// component immediately reads as not-ready.
@@ -214,15 +215,17 @@ pub struct ReconcilerConfig {
     /// Share of the evaluated fleet that may read not-ready before the verdicts
     /// are discarded and `Ready` is published everywhere.
     ///
-    /// **Coupled to [`Self::components`].** Helm does not serialize DaemonSet
-    /// updates, so concurrent waves stack: N watched components each rolling at
-    /// the charts' `maxUnavailable: 10%` can leave up to ~10·N% of the fleet
-    /// not-ready at once when their unavailable sets are disjoint. The default
-    /// is derived from the component count for that reason
+    /// **Coupled to [`Self::components`].** Helm doesn't serialize DaemonSet
+    /// updates, so concurrent waves stack: N watched components each rolling a
+    /// `10%` wave (`maxUnavailable: 10%` on delete-first DaemonSets or
+    /// `maxSurge: 10%` across `ServiceMutex` takeover gaps) can leave up to
+    /// ~10·N% of the fleet not-ready at once when their waves are disjoint, up
+    /// to [`MAX_NOT_READY_FRACTION_CEILING`] (`50%`). The default is derived
+    /// from the component count for that reason
     /// ([`default_max_not_ready_fraction`]), and `run_with_backend` refuses to
-    /// start if a configured value sits below the union bound its component list
-    /// can legitimately produce — that combination would make every routine
-    /// rollout fail open, i.e. silently disable the feature.
+    /// start if a configured value sits below the capped rollout budget — that
+    /// combination would make routine rollouts fail open and silently disable
+    /// the feature.
     pub max_not_ready_fraction: f64,
     /// Components whose pods must all be `Ready` for a node to count as
     /// serviced. Empty is rejected in [`Self::from_env`] — it would mark the
@@ -230,62 +233,81 @@ pub struct ReconcilerConfig {
     pub components: Vec<NodeLocalComponent>,
 }
 
-/// Expected `maxUnavailable` on the worker node-local DaemonSets (`"10%"`).
-/// Not read from the live
-/// DaemonSet specs: doing so would need a DaemonSet lister plus new read RBAC,
-/// and the charts pin the value. If a chart's budget changes, this constant and
-/// the derived fail-open threshold have to move with it.
-const DAEMONSET_MAX_UNAVAILABLE_PERCENT: usize = 10;
-const DAEMONSET_MAX_UNAVAILABLE_FRACTION: f64 = DAEMONSET_MAX_UNAVAILABLE_PERCENT as f64 / 100.0;
+/// Expected per-wave rollout slice (`"10%"`) on the worker node-local
+/// DaemonSets (`maxUnavailable: "10%"` on delete-first DaemonSets and
+/// `maxSurge: "10%"` across `ServiceMutex` surge takeover gaps). Not read from
+/// live DaemonSet specs: doing so would need a DaemonSet lister plus new read
+/// RBAC, and the charts pin the value. If a chart's budget changes, this
+/// constant and the derived fail-open threshold have to move with it.
+const DAEMONSET_WAVE_PERCENT: usize = 10;
+const DAEMONSET_WAVE_FRACTION: f64 = DAEMONSET_WAVE_PERCENT as f64 / 100.0;
 
 /// Headroom above the rollout union bound for nodes that are genuinely
 /// unhealthy (a wedged daemon, a node mid-registration) while a wave is in
-/// flight, so ordinary background breakage doesn't fail the signal open.
+/// flight when `1..=3` components are watched; clipped by
+/// [`MAX_NOT_READY_FRACTION_CEILING`] once four or more `10%` waves reach `50%`.
 const NOT_READY_FRACTION_HEADROOM: f64 = 0.15;
 
 /// Smallest fleet the coverage guard applies to.
 ///
 /// A fraction only means something with enough nodes behind it: Kubernetes
-/// rounds `maxUnavailable: 10%` *up* to at least one node, so on a handful of
+/// rounds `10%` wave budgets *up* to at least one node, so on a handful of
 /// nodes a single legitimately-rolling node is already a large share and the
 /// guard would fire on every rollout. Below this the guard is skipped entirely —
 /// safe, because with that few nodes the bias has nowhere to concentrate load
 /// anyway (a soft preference on a 3-node cluster still places the pod).
 const MIN_FLEET_FOR_FAIL_OPEN: usize = 10;
 
-/// Hard ceiling on the fail-open threshold. Past half the fleet the signal has
-/// stopped describing a rollout no matter how many components are watched.
+/// Hard ceiling on the fail-open threshold (`50%`, matching the reader-side
+/// `MAX_NOT_READY_NODE_SERVICES_FRACTION` in `api`). Past half the fleet,
+/// publishing `false` would steer soft affinity onto a minority of workers and
+/// trip the reader-side fail-open valve anyway.
 const MAX_NOT_READY_FRACTION_CEILING: f64 = 0.50;
 
 /// Fail-open threshold implied by `component_count` concurrent DaemonSet waves:
 /// the disjoint-union bound (`10%` each) plus headroom, capped at half the
 /// fleet.
 fn default_max_not_ready_fraction(component_count: usize) -> f64 {
-    let union_bound = DAEMONSET_MAX_UNAVAILABLE_FRACTION * component_count as f64;
+    let union_bound = DAEMONSET_WAVE_FRACTION * component_count as f64;
     (union_bound + NOT_READY_FRACTION_HEADROOM).min(MAX_NOT_READY_FRACTION_CEILING)
 }
 
-/// Most nodes `component_count` concurrent DaemonSet waves can leave not-ready
-/// on a fleet of `fleet_size` nodes. Kubernetes rounds each wave's
-/// `maxUnavailable` percentage up to whole nodes, so just above
-/// [`MIN_FLEET_FOR_FAIL_OPEN`] the waves' union is a larger share than the
-/// fractional threshold allows: three components on 12 nodes can take 6.
+/// Most nodes `component_count` concurrent DaemonSet waves may leave not-ready
+/// on a fleet of `fleet_size` nodes before failing open, capped at half the
+/// fleet. Kubernetes rounds each wave's `10%` budget up to whole nodes, so just
+/// above [`MIN_FLEET_FOR_FAIL_OPEN`] two waves on 11 nodes can take 4 (`36.4%`,
+/// above the two-component `35%` fractional threshold); the `fleet_size / 2`
+/// cap keeps multi-component rounded bounds from ever publishing `false` across
+/// a majority of the fleet.
 fn rollout_union_bound_nodes(component_count: usize, fleet_size: usize) -> usize {
-    component_count * (fleet_size * DAEMONSET_MAX_UNAVAILABLE_PERCENT).div_ceil(100)
+    let raw = component_count * (fleet_size * DAEMONSET_WAVE_PERCENT).div_ceil(100);
+    raw.min(fleet_size / 2)
 }
 
 impl Default for ReconcilerConfig {
     fn default() -> Self {
-        // The daemons a sandbox create actually blocks on: node-ctl
+        // Every worker DaemonSet a sandbox create blocks on: node-ctl
         // (template presence / node placement state), volume-manager (rootfs
-        // and snapshot volumes) and node-api, which answers on every sandbox
-        // pod's runtime port. node-api rolls delete-first, so a create placed
-        // on its node waits through the old pod's drain and the
-        // replacement's start.
+        // and snapshot volumes), sandbox-manager and node-manager (the shim's
+        // create path), node-api (readiness and runtime RPCs), and
+        // template-manager (template pulls). Delete-first DaemonSets
+        // (`volume-manager` and `node-api`) leave a node without a pod during
+        // replacement. `ServiceMutex` surge daemons (`node-ctl`,
+        // `sandbox-manager`, `node-manager`, `template-manager`) report passive
+        // `Ready=True` while waiting for the host lock and call `mark_starting`
+        // (`NotServing`) only after acquiring it (or timing out their passive
+        // wait) until `activate()` completes; a node reads `NotReady` when that
+        // post-lock startup gap spans kubelet's readiness probe window or when
+        // a daemon pod is missing, unready, or crashing, saturating the 50%
+        // fail-open ceiling while still marking degraded workers `NotReady` up
+        // to half the fleet.
         let components = vec![
             NodeLocalComponent::NodeCtl,
             NodeLocalComponent::VolumeManager,
+            NodeLocalComponent::SandboxManager,
+            NodeLocalComponent::NodeManager,
             NodeLocalComponent::NodeApi,
+            NodeLocalComponent::TemplateManager,
         ];
         Self {
             max_not_ready_fraction: default_max_not_ready_fraction(components.len()),
@@ -443,6 +465,15 @@ pub async fn run_with_backend<B: ReadinessBackend>(
     config: ReconcilerConfig,
     shutdown_token: CancellationToken,
 ) {
+    if !config.enabled {
+        tracing::info!(
+            "node-service-readiness reconciler is disabled \
+             (SPACE_NODE_SERVICE_READINESS_ENABLED unset); skipping"
+        );
+        shutdown_token.cancelled().await;
+        return;
+    }
+
     // An empty component list would make every node read as serviced (the
     // all-of-nothing verdict), silently publishing `true` fleet-wide instead of
     // publishing nothing. `from_env` cannot produce it; refuse to run on the
@@ -457,19 +488,27 @@ pub async fn run_with_backend<B: ReadinessBackend>(
         return;
     }
 
-    // The fail-open threshold has to sit above what the watched components'
-    // concurrent rollouts can legitimately produce, or every routine deploy
-    // trips it and the feature is silently off. Helm doesn't serialize DaemonSet
-    // updates, so the bound is the disjoint union of their budgets.
-    let union_bound = DAEMONSET_MAX_UNAVAILABLE_FRACTION * config.components.len() as f64;
-    if config.max_not_ready_fraction <= union_bound {
+    // The fail-open threshold has to cover what the watched components'
+    // concurrent rollout waves can legitimately produce (up to the 50%
+    // fleet-majority ceiling), or routine deploys trip it and silently turn the
+    // feature off. `plan_label_changes` compares with strict `>`, so `0.50`
+    // admits up to `50%` of the fleet when the union bound reaches the ceiling.
+    let raw_union_bound = (config.components.len() * DAEMONSET_WAVE_PERCENT) as f64 / 100.0;
+    let capped_union_bound = raw_union_bound.min(MAX_NOT_READY_FRACTION_CEILING);
+    let below_rollout_budget = !config.max_not_ready_fraction.is_finite()
+        || if raw_union_bound >= MAX_NOT_READY_FRACTION_CEILING {
+            config.max_not_ready_fraction < capped_union_bound
+        } else {
+            config.max_not_ready_fraction <= capped_union_bound
+        };
+    if below_rollout_budget || config.max_not_ready_fraction > MAX_NOT_READY_FRACTION_CEILING {
         tracing::error!(
             max_not_ready_fraction = config.max_not_ready_fraction,
-            union_bound,
+            union_bound = capped_union_bound,
+            ceiling = MAX_NOT_READY_FRACTION_CEILING,
             components = config.components.len(),
-            "node-service-readiness fail-open threshold is at or below the not-ready \
-             share {} concurrent DaemonSet rollouts can produce; every routine deploy \
-             would fail open.",
+            "node-service-readiness fail-open threshold is outside the valid \
+             rollout band for {} concurrent DaemonSet rollout waves; refusing to run.",
             config.components.len()
         );
         shutdown_token.cancelled().await;
@@ -495,12 +534,13 @@ pub async fn run_with_backend<B: ReadinessBackend>(
     let mut cursor = FairnessCursor::default();
     loop {
         tokio::select! {
+            biased;
             _ = shutdown_token.cancelled() => {
                 tracing::info!("node-service-readiness reconciler shutting down");
                 return;
             }
             _ = interval.tick() => {
-                reconcile_once(&backend, &config, &mut cursor).await;
+                reconcile_once(&backend, &config, &mut cursor, &shutdown_token).await;
             }
         }
     }
@@ -542,7 +582,11 @@ async fn reconcile_once<B: ReadinessBackend>(
     backend: &B,
     config: &ReconcilerConfig,
     cursor: &mut FairnessCursor,
+    shutdown_token: &CancellationToken,
 ) {
+    if shutdown_token.is_cancelled() {
+        return;
+    }
     if !backend.caches_ready() {
         tracing::debug!("node-service-readiness caches are cold; skipping tick");
         return;
@@ -574,8 +618,9 @@ async fn reconcile_once<B: ReadinessBackend>(
             not_ready = plan.not_ready,
             evaluated = nodes.len(),
             max_not_ready_fraction = config.max_not_ready_fraction,
-            "node-service-readiness: too much of the fleet reads not-ready to be a \
-             DaemonSet rollout; publishing Ready everywhere and clearing stale labels"
+            "node-service-readiness: not-ready workers exceed max_not_ready_fraction \
+             (wide multi-DaemonSet rollout or fleet/watch degradation); publishing Ready \
+             everywhere and clearing stale labels"
         );
     }
     let unchanged = nodes.len().saturating_sub(changes.len());
@@ -611,29 +656,43 @@ async fn reconcile_once<B: ReadinessBackend>(
             .collect::<Vec<_>>(),
     )
     .map(|change| async move {
-        apply_one_label(backend, config, change, plan.failed_open, action_deadline).await
+        apply_one_label(
+            backend,
+            config,
+            change,
+            plan.failed_open,
+            action_deadline,
+            shutdown_token,
+        )
+        .await
     })
     .buffer_unordered(config.write_concurrency)
     .filter(|attempted| std::future::ready(*attempted))
     .count()
     .await;
 
-    crate::metrics::node_service_readiness::tick_duration_ms(
-        tick_started.elapsed().as_millis() as u64
-    );
+    if !shutdown_token.is_cancelled() {
+        crate::metrics::node_service_readiness::tick_duration_ms(
+            tick_started.elapsed().as_millis() as u64,
+        );
+    }
     cursor.advance(attempted);
 }
 
 /// Publish one node's label. Returns whether the patch was *attempted* — the
 /// fairness cursor advances by that count, so a node skipped for a spent budget
-/// keeps its place at the front of the next tick.
+/// or process shutdown keeps its place at the front of the next tick.
 async fn apply_one_label<B: ReadinessBackend>(
     backend: &B,
     config: &ReconcilerConfig,
     change: NodeLabelChange,
     failed_open: bool,
     action_deadline: tokio::time::Instant,
+    shutdown_token: &CancellationToken,
 ) -> bool {
+    if shutdown_token.is_cancelled() {
+        return false;
+    }
     // Clamp to whatever is left of the tick, not just "is there time left".
     // A write that starts a moment before the deadline with the full
     // per-write timeout would run past it — a slow-but-successful patch
@@ -673,12 +732,15 @@ async fn apply_one_label<B: ReadinessBackend>(
         }
     }
 
-    match tokio::time::timeout(
-        LABEL_WRITE_TIMEOUT.min(remaining),
-        backend.set_label(&change.node_name, change.desired),
-    )
-    .await
-    {
+    let write_result = tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => return false,
+        result = tokio::time::timeout(
+            LABEL_WRITE_TIMEOUT.min(remaining),
+            backend.set_label(&change.node_name, change.desired),
+        ) => result,
+    };
+    match write_result {
         Err(_) => {
             tracing::warn!(
                 node = %change.node_name,
