@@ -1,4 +1,4 @@
-pub mod auto_lifecycle;
+pub use pplx_space_sbx_mgr_client::auto_lifecycle::policy as auto_lifecycle;
 pub mod sandbox;
 pub mod substrate;
 pub mod template;

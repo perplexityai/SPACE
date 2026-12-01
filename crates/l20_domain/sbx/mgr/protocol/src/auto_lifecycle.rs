@@ -9,6 +9,8 @@ use prost_types::{Duration as ProtoDuration, Timestamp as ProtoTimestamp};
 
 use crate::proto;
 
+pub mod policy;
+
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct AutoLifecycleProtoError {

@@ -1,9 +1,15 @@
+//! The API's auto-lifecycle admission check, and the `tonic::Status` wrappers
+//! around this crate's policy and status conversions. sandbox-manager enforces
+//! a stricter rule under the same names in `pplx_space_sbx_mgr_store::auto_lifecycle`:
+//! there, `guest_activity` stages also require `max_guest_idle_extension`.
+
 use pplx_space_auto_lifecycle::{
     AutoLifecycleActivitySource, AutoLifecycleConditionKind, AutoLifecycleConditionSetId,
     AutoLifecyclePolicy, AutoLifecycleRuntimeState, AutoLifecycleStatus, AutoLifecycleWakeSource,
 };
-use pplx_space_sbx_mgr_client::{auto_lifecycle as sbx_auto_lifecycle, proto as sbx_proto};
 use tonic::Status;
+
+use crate::{auto_lifecycle as sbx_auto_lifecycle, proto as sbx_proto};
 
 pub const ACCESS_IDLE_CONDITION_SET: AutoLifecycleConditionSetId =
     AutoLifecycleConditionSetId::AccessIdle;
