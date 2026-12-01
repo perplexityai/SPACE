@@ -9,9 +9,9 @@ use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update
 use pplx_space_rpc_contracts::drain_node_signals::DRAIN_CALL_IN_PROGRESS_MARKER;
 use pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER;
 use pplx_space_sbx_mgr_client::proto::{
-    ArtifactKind, DrainBlocked, DrainEvacuated, DrainOrphanInventoryCoverage,
-    DrainOrphanResourceState, DrainPending, DrainPreviewEvidence, DrainReport, DrainWait,
-    PreviewDrainNodeResponse,
+    ArtifactKind, DrainBlocked, DrainEvacuated, DrainFinding, DrainFindingCode,
+    DrainOrphanInventoryCoverage, DrainOrphanResourceState, DrainPending, DrainPreviewEvidence,
+    DrainReport, DrainWait, PreviewDrainNodeResponse,
 };
 use pplx_space_sql_locator::sql;
 
@@ -442,7 +442,7 @@ async fn an_operator_previews_a_node_and_nothing_is_written() -> TestResult {
     Ok(())
 }
 
-/// What `:drain` would refuse a v2 drain of the node for comes ahead of the
+/// What `:drain` would refuse a v2 drain of the node for comes after the
 /// node's own blockers, each a node-level one, and keeps a drain of the node
 /// from finishing: a Kubernetes node without a recorded EC2 instance, and a Direct
 /// node, which is also without one. A Kubernetes node with its instance
@@ -450,10 +450,31 @@ async fn an_operator_previews_a_node_and_nothing_is_written() -> TestResult {
 #[tokio::test(flavor = "current_thread")]
 async fn the_preview_reports_what_drain_would_refuse_the_node_for() -> TestResult {
     let finished = full_empty();
+    // The node pairs each blocker it reports with the finding that types it.
+    const NODE_BLOCKER: &str = "untracked runtime process 4242:unknown";
+    let mut node_blocked = full_empty();
+    node_blocked
+        .report
+        .as_mut()
+        .unwrap()
+        .blocked
+        .push(DrainBlocked {
+            reason: NODE_BLOCKER.into(),
+        });
+    node_blocked
+        .full_evidence
+        .as_mut()
+        .unwrap()
+        .findings
+        .push(DrainFinding {
+            code: DrainFindingCode::OrphanProcess as i32,
+            sandbox_id: None,
+            detail: NODE_BLOCKER.into(),
+        });
     let unreachable = || Err(DrainPreviewError::Unreachable("connection refused".into()));
     let scripts = BTreeMap::from([
         ("recorded".to_owned(), Ok(finished.clone())),
-        ("unrecorded".to_owned(), Ok(finished.clone())),
+        ("unrecorded".to_owned(), Ok(node_blocked)),
         ("127.0.0.1:9802".to_owned(), Ok(finished.clone())),
         ("recorded-unreachable".to_owned(), unreachable()),
         ("unrecorded-unreachable".to_owned(), unreachable()),
@@ -471,13 +492,20 @@ async fn the_preview_reports_what_drain_would_refuse_the_node_for() -> TestResul
     const NO_INSTANCE: &str = "drain engine v2 needs the node's EC2 instance recorded: the \
                                drain terminates that instance, and asks EC2 about it when the \
                                node stops answering";
-    for (managed_by, name, instance, codes) in [
-        ("k8s", "recorded", true, &["stale_heartbeat"][..]),
+    for (managed_by, name, instance, codes, blocked) in [
+        (
+            "k8s",
+            "recorded",
+            true,
+            &["stale_heartbeat"][..],
+            &["stale heartbeat"][..],
+        ),
         (
             "k8s",
             "unrecorded",
             false,
-            &["missing_instance", "stale_heartbeat"][..],
+            &["orphan_process", "missing_instance", "stale_heartbeat"][..],
+            &[NODE_BLOCKER, NO_INSTANCE, "stale heartbeat"][..],
         ),
         (
             "space",
@@ -488,6 +516,7 @@ async fn the_preview_reports_what_drain_would_refuse_the_node_for() -> TestResul
                 "missing_instance",
                 "stale_heartbeat",
             ][..],
+            &[KUBERNETES_ONLY, NO_INSTANCE, "stale heartbeat"][..],
         ),
     ] {
         let node = insert_node_with(pool, "worker", managed_by, name, instance).await?;
@@ -516,6 +545,20 @@ async fn the_preview_reports_what_drain_would_refuse_the_node_for() -> TestResul
             codes.len(),
             "{body}"
         );
+        let reported: Vec<_> = body["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["code"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(reported, codes, "{name}: {body}");
+        let reported: Vec<_> = body["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["reason"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(reported, blocked, "{name}: {body}");
     }
 
     // A node that can't answer still gets the admin API's refusals, every
@@ -1471,11 +1514,14 @@ async fn a_full_receipt_and_current_eligible_node_can_be_clean() -> TestResult {
     };
     let node = insert_node(&harness.db.pool, "worker", "k8s", "complete").await?;
     heartbeat(&harness.db.pool, node).await?;
+    let before = node_rows(&harness.db.pool, node).await?;
     let (status, body) =
         answer_of(preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await)
             .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["verdict"], "clean");
+    // A clean preview is still a read.
+    assert_eq!(node_rows(&harness.db.pool, node).await?, before);
     assert!(
         body["checked_at"]
             .as_str()
