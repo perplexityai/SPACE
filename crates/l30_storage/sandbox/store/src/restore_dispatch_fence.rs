@@ -18,9 +18,20 @@
 //! [`crate::restore_lease`]: an owner that predates the fence, or a takeover
 //! by one, writes none.
 //!
+//! An owner that fails before its Wake may roll its claim back to
+//! `suspended` and leave the execution active, pod and all. Leaving
+//! `restoring` clears the row's token, so the fence no longer names it, and
+//! the user claim's execution-age guard would hold the row for the whole
+//! window. The rollback expires its own fence in the transaction that moves
+//! the lifecycle ([`release_reverted_user_restore_fence`]), and a re-drive
+//! may take such a `suspended` row over ([`take_over_reverted_user_restore`])
+//! while that fence is the latest word on the row: it was in force when the
+//! row last changed lifecycle, so no claim has moved the row since, and no
+//! owner can send a Wake for a row that is not `restoring` under its token.
+//!
 //! The owner's sandbox row lock before it sends the Wake, which reads whether
 //! the row is still `restoring` under its token, is
-//! [`lock_dispatch_ownership`]; the takeover locks the row with
+//! [`lock_dispatch_ownership`]; the takeovers lock the row with
 //! [`crate::row_locks::lock_id`]. The Kubernetes store keeps the
 //! transactions those locks last for and the decision of when to fence;
 //! these functions are the statements.
@@ -227,6 +238,120 @@ where
           WHERE id = $1
             AND LOWER(TRIM(lifecycle)) = 'restoring'
          RETURNING lifecycle, $3::uuid AS restore_lease_token"
+    ))
+    .bind(sandbox_id)
+    .bind(lease_ttl_secs)
+    .bind(restore_lease_token)
+    .fetch_optional(tx.into_sqlx())
+    .await?)
+}
+
+/// Expire the fence `restore_lease_token` holds on the sandbox's active
+/// execution, as its owner rolls the claim back to `suspended` without
+/// retiring the execution. Writes an **operation step** (the claim's
+/// compensation). Returns whether the execution carried that fence.
+///
+/// The expiry is the transaction's `NOW()`, which is also the
+/// `lifecycle_changed_at` the revert writes, so
+/// [`take_over_reverted_user_restore`] finds the fence in force when the row
+/// last changed lifecycle and may take the row over at once. No guard of its
+/// own: the caller holds the row lock it took on `restoring` under that token
+/// and moves the lifecycle in the same transaction. The caller must pass its
+/// open transaction.
+pub async fn release_reverted_user_restore_fence<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    restore_lease_token: Uuid,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let released = sqlx::query_scalar::<_, bool>(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET restore_dispatch_fence_expires_at = NOW()
+          WHERE sandbox_id = $1
+            AND active
+            AND restore_dispatch_fence_token = $2
+         RETURNING TRUE"
+    ))
+    .bind(sandbox_id)
+    .bind(restore_lease_token)
+    .fetch_optional(tx.into_sqlx())
+    .await?;
+    Ok(released.is_some())
+}
+
+/// Take over the user restore of a markerless `suspended` row that holds no
+/// live restore lease and whose active execution still carries an expired
+/// fence that was in force when the row last changed lifecycle: bind that
+/// fence to `restore_lease_token` until `fence_ttl_secs` from now, expire the
+/// reverted owner's activation attempt, and claim the row back to `restoring`
+/// under `restore_lease_token` for `lease_ttl_secs`. Writes an **operation
+/// step** (the claim). Returns the claimed row, whose `lifecycle` is the
+/// `suspended` it was claimed from, or `None` when there is no such fence.
+///
+/// Such a fence belongs to a restore rolled back before its Wake: a
+/// fence-writing owner clears its fence before any Wake, and only while the
+/// row is `restoring` under its token, which a `suspended` row is not. Every
+/// claim of a `suspended` row moves `lifecycle_changed_at` past a fence
+/// written before it, so a fence still in force at that instant was not
+/// overtaken by a claim that writes none. A row with a live lease is held by
+/// another writer and is left alone. The execution and its pod stay, and the
+/// re-drive adopts them under the same generation. The fence passes to the
+/// re-drive rather than clearing, so a re-drive that is refused or dies before
+/// its own execution claim leaves the row to the next one, as its owner did.
+///
+/// The caller holds the sandbox row lock in `tx`, which the owner's
+/// [`clear_for_dispatch`] path also takes. The caller must pass its open
+/// transaction.
+pub async fn take_over_reverted_user_restore<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    lease_ttl_secs: i64,
+    restore_lease_token: Uuid,
+    fence_ttl_secs: i64,
+) -> Result<Option<RestoreClaimRow>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let fenced = sqlx::query_scalar::<_, i64>(sql!(
+        "UPDATE sandbox_k8s_executions e
+            SET restore_dispatch_fence_token = $2,
+                restore_dispatch_fence_expires_at = NOW() + make_interval(secs => $3),
+                activation_attempt_expires_at = CASE
+                    WHEN e.activation_attempt_expires_at IS NULL THEN NULL
+                    ELSE LEAST(e.activation_attempt_expires_at, NOW())
+                END
+           FROM sandboxes s
+          WHERE e.sandbox_id = $1
+            AND e.active
+            AND s.id = e.sandbox_id
+            AND s.lifecycle = 'suspended'
+            AND s.evacuation_restore_target IS NULL
+            AND (
+              s.restore_lease_expires_at IS NULL
+              OR s.restore_lease_expires_at <= NOW()
+            )
+            AND e.restore_dispatch_fence_expires_at <= NOW()
+            AND e.restore_dispatch_fence_expires_at >= s.lifecycle_changed_at
+         RETURNING e.generation"
+    ))
+    .bind(sandbox_id)
+    .bind(restore_lease_token)
+    .bind(fence_ttl_secs as f64)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    if fenced.is_none() {
+        return Ok(None);
+    }
+    Ok(sqlx::query_as::<_, RestoreClaimRow>(sql!(
+        "UPDATE sandboxes
+            SET lifecycle = 'restoring',
+                restore_lease_expires_at = NOW() + ($2::bigint * INTERVAL '1 second'),
+                restore_lease_token = $3
+          WHERE id = $1
+            AND lifecycle = 'suspended'
+         RETURNING 'suspended' AS lifecycle, $3::uuid AS restore_lease_token"
     ))
     .bind(sandbox_id)
     .bind(lease_ttl_secs)

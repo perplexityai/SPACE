@@ -47,9 +47,12 @@ use restore_dispatch_fence_tests::{
     a_confirmed_dispatch_leaves_nothing_to_take_over,
     a_dead_owners_unsent_restore_is_taken_over_once_its_fence_expires,
     a_dispatched_restore_keeps_its_ownership_window,
+    a_re_drive_refused_after_its_takeover_leaves_the_row_to_the_next,
     a_re_drive_with_the_switch_off_takes_no_fence_over,
     a_renewed_fence_keeps_a_live_owners_restore,
     a_restore_without_its_owners_fence_keeps_its_ownership_window,
+    a_rolled_back_restore_keeps_its_window_unless_its_fence_is_the_latest_word,
+    an_owners_rollback_before_its_wake_lets_the_next_claim_take_over,
     the_markerless_lease_claim_takes_over_an_expired_fence,
 };
 use restore_revert_tests::{
@@ -1657,6 +1660,9 @@ mod k8s_store_postgres_behaviors {
         a_re_drive_with_the_switch_off_takes_no_fence_over,
         a_renewed_fence_keeps_a_live_owners_restore,
         a_confirmed_dispatch_leaves_nothing_to_take_over,
+        an_owners_rollback_before_its_wake_lets_the_next_claim_take_over,
+        a_re_drive_refused_after_its_takeover_leaves_the_row_to_the_next,
+        a_rolled_back_restore_keeps_its_window_unless_its_fence_is_the_latest_word,
         clean_redrive_failure_releases_restore_lease_for_immediate_retry,
         stale_restore_rollback_is_guarded_by_lease_token,
         restore_rollback_requires_fresh_claim_and_clean_failure,
