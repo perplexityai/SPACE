@@ -10,6 +10,13 @@ dir = "target/nextest"
 [profile.default.junit]
 path = "junit.xml"
 
+# The Rust tests job's side checks run their own nextest beside the workspace
+# run (run_side_checks in ci/scripts/lib/rust-side-checks.sh). Under this
+# profile they write under target/nextest/side-checks, so a side run ending
+# after the workspace run cannot replace the report the duration check reads.
+# It inherits everything else from the default profile.
+[profile.side-checks]
+
 [scripts.setup.postgres]
 command = "bash ci/scripts/setup-nextest-postgres.sh"
 slow-timeout = { period = "30s", terminate-after = 4 }
