@@ -182,6 +182,10 @@ pub(crate) const LOCK_CONTENTION_RETRY_AFTER: Duration =
 /// retry, or hot-retrying clients collapse into a busy loop against the
 /// claim CAS.
 pub(crate) const RESTORE_RETRY_AFTER_FLOOR: Duration = Duration::from_secs(1);
+/// Bound on one durable-artifact copy call. The node copies the artifact
+/// before it answers, so the transport timeout must equal the call deadline:
+/// a shorter one cuts a copy the deadline still allows.
+const DURABLE_ARTIFACT_COPY_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Whether a `create_execution` wait error means "the pod is still coming up,
 /// leave it running so the node converges" (preserve node-side work) rather
@@ -1967,7 +1971,7 @@ impl Substrate {
         destination_storage_uri: String,
     ) -> Result<PublishedDurableSnapshot, DurableSnapshotError> {
         let endpoint_addr = self.resolve_node_api_endpoint(target).await?;
-        let mut node_api = retrying_worker_node_api(&endpoint_addr, Duration::from_secs(30))?;
+        let mut node_api = retrying_worker_node_api(&endpoint_addr, DURABLE_ARTIFACT_COPY_TIMEOUT)?;
         let mut client = RetryingWorkerApiClient::new(&mut node_api);
         let response = client
             .create_sandbox_snapshot(
@@ -1993,7 +1997,7 @@ impl Substrate {
                         ),
                     }),
                 },
-                Duration::from_secs(600),
+                DURABLE_ARTIFACT_COPY_TIMEOUT,
             )
             .await
             .map_err(durable_snapshot_rpc_error)?
