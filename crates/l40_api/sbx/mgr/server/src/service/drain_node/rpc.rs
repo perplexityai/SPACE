@@ -879,9 +879,6 @@ impl SandboxManagerService {
     /// lock: a restore takes the lock before it writes, so one that starts
     /// between the two reads is seen holding it.
     fn abandoned_restores(&self, candidates: Vec<String>) -> BTreeSet<String> {
-        if candidates.is_empty() {
-            return BTreeSet::new();
-        }
         crate::service::cache_cleanup::sandboxes_without_files(self.inventory_paths(), candidates)
             .into_iter()
             .filter(|id| self.auto_lifecycle.try_staging_guard(id).is_some())

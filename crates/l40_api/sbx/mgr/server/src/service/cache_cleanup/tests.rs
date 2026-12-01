@@ -1129,3 +1129,47 @@ async fn abandoned_restore_cleanup_runs_only_on_a_kubernetes_managed_node() {
         );
     }
 }
+
+/// One pass removes at most [`ABANDONED_RESTORE_REMOVALS_PER_PASS`]
+/// abandoned remote restores, and the next pass removes the rest.
+#[test]
+fn inventory_removes_a_bounded_batch_of_abandoned_restores_per_pass() {
+    let conn = crate::db::test_conn();
+    let scratch = tempfile::tempdir().expect("create scratch directory");
+    let cache_dir = scratch.path().join("cache");
+    let run_dir = scratch.path().join("run");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let backlog = ABANDONED_RESTORE_REMOVALS_PER_PASS + 4;
+    for _ in 0..backlog {
+        crate::db::fixture::insert_abandoned_remote_restore(&conn);
+    }
+    let pass = || {
+        reconcile_sandbox_inventory_ids(
+            &conn,
+            SandboxInventoryPaths::new(&cache_dir, &run_dir)
+                .with_cache_mount(CacheMount::Unchecked),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            ReconcileSource::Test,
+            InventoryOwnershipGuards::new(
+                inventory_cleanup_guard_for_test,
+                |_: SandboxId| Some(()),
+                &inventory_execution_for_test,
+            )
+            .with_abandoned_restore_cleanup(true),
+        )
+        .expect("inventory reconcile")
+        .changed_ids()
+        .len()
+    };
+
+    assert_eq!(pass(), ABANDONED_RESTORE_REMOVALS_PER_PASS);
+    assert_eq!(pass(), backlog - ABANDONED_RESTORE_REMOVALS_PER_PASS);
+    assert!(
+        crate::db::scan::abandoned_remote_restores(&conn)
+            .unwrap()
+            .is_empty()
+    );
+}

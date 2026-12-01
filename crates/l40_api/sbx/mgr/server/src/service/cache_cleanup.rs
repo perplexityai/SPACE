@@ -118,6 +118,14 @@ pub(super) fn sandbox_state_may_lack_cache_root(state: impl Into<SandboxStatus>)
         )
 }
 
+/// The most abandoned remote restores one inventory pass removes: one
+/// periodic batch (a page of 128 rows, every 60 s) or one startup or cleanup
+/// reconcile. A backlog of dozens in one page clears in a few minutes, and
+/// one spread across pages in one sweep of the rows, while each pass's write
+/// transactions stay few. The drain never waits for this removal: it treats
+/// such a row as finished whether or not it is gone.
+const ABANDONED_RESTORE_REMOVALS_PER_PASS: usize = 16;
+
 /// Whether inventory may offer `row` to the abandoned-restore removal: a
 /// `restoring` row of a restore from a remote copy whose staging failure was
 /// recorded, with no runtime, pin or cleanup intent, and no route that names
@@ -340,8 +348,11 @@ impl SandboxInventoryPresence {
 /// that can't be checked holds files too.
 pub(super) fn sandboxes_without_files(
     paths: SandboxInventoryPaths<'_>,
-    candidates: impl IntoIterator<Item = String>,
+    candidates: Vec<String>,
 ) -> BTreeSet<String> {
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
     let Some(names) = cache_dir_entries(paths) else {
         return BTreeSet::new();
     };
@@ -967,9 +978,6 @@ enum OrphanRowMaterialization {
 
 enum StaleRowInventoryMutation {
     FilesystemChanged(SandboxInventoryPresence),
-    /// An abandoned remote restore the node may still hold files of
-    /// ([`sandboxes_without_files`]).
-    HoldsFiles,
     InspectionFailed(std::io::Error),
     Database(crate::db::InventoryStaleRowMutation),
 }
@@ -1152,6 +1160,21 @@ where
         .collect::<BTreeSet<_>>();
 
     let mut report = SandboxInventoryReconcileReport::default();
+    // The abandoned restores this pass may remove, from one listing of the
+    // cache taken before any lock: the listing scans the whole cache
+    // directory, so it runs once per pass and never under the database lock.
+    let abandoned_without_files = if guards.abandoned_restore_cleanup {
+        sandboxes_without_files(
+            paths,
+            rows.iter()
+                .filter(|row| abandoned_restore_candidate(row))
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        BTreeSet::new()
+    };
+    let mut abandoned_removals_left = ABANDONED_RESTORE_REMOVALS_PER_PASS;
 
     for row in &rows {
         let row_id = SandboxId::from_str(&row.id).ok();
@@ -1171,6 +1194,27 @@ where
             .is_some_and(|sandbox_id| present_ids.contains(sandbox_id))
             || (sandbox_state_may_lack_cache_root(row.state) && !abandoned_restore)
         {
+            continue;
+        }
+        if abandoned_restore && !abandoned_without_files.contains(&row.id) {
+            inventory_reconcile(
+                operation,
+                InventoryReconcileOutcome::Deferred,
+                InventoryReconcileReason::FilesystemChanged,
+            );
+            tracing::debug!(
+                source = %source,
+                sandbox_id = %row.id,
+                "keeping an abandoned remote restore row while the node may hold files of it"
+            );
+            continue;
+        }
+        if abandoned_restore && abandoned_removals_left == 0 {
+            inventory_reconcile(
+                operation,
+                InventoryReconcileOutcome::Deferred,
+                InventoryReconcileReason::PassBudget,
+            );
             continue;
         }
         let CleanupLockTryResult::Acquired(_cleanup_guard) = (guards.try_cleanup_guard)(&row.id)
@@ -1212,21 +1256,11 @@ where
             continue;
         };
         let mutation = db.with_connection(|conn| {
-            if abandoned_restore {
-                // Its own directories and any staging beside them: an
-                // abandoned restore is removed only while the node holds no
-                // file of it, in a cache that lists in full.
-                if !sandboxes_without_files(paths, [row.id.clone()]).contains(&row.id) {
-                    return Ok(StaleRowInventoryMutation::HoldsFiles);
-                }
-                return crate::db::delete_abandoned_remote_restore_if_witness_matches(conn, row)
-                    .map(|mutation| {
-                        if matches!(mutation, crate::db::InventoryStaleRowMutation::Removed) {
-                            retire_registrations();
-                        }
-                        StaleRowInventoryMutation::Database(mutation)
-                    });
-            }
+            // The cache root and run directory are checked again under the
+            // lock. For an abandoned restore, staging beside its cache root
+            // was ruled out by the pass's listing: a restore that writes it
+            // holds the staging lock this pass now holds, and changes the
+            // row, which the delete's witness sees.
             if let Some(sandbox_id) = row_id {
                 let current_presence = match SandboxInventoryPresence::inspect(paths, sandbox_id) {
                     Ok(presence) => presence,
@@ -1244,7 +1278,12 @@ where
                     ));
                 }
             }
-            crate::db::delete_sandbox_if_inventory_witness_matches(conn, row).map(|mutation| {
+            if abandoned_restore {
+                crate::db::delete_abandoned_remote_restore_if_witness_matches(conn, row)
+            } else {
+                crate::db::delete_sandbox_if_inventory_witness_matches(conn, row)
+            }
+            .map(|mutation| {
                 if matches!(mutation, crate::db::InventoryStaleRowMutation::Removed) {
                     // Keep same-ID creation excluded until the previous
                     // identity's policy obligations have been retired.
@@ -1254,18 +1293,6 @@ where
             })
         })?;
         match mutation {
-            Ok(StaleRowInventoryMutation::HoldsFiles) => {
-                inventory_reconcile(
-                    operation,
-                    InventoryReconcileOutcome::Deferred,
-                    InventoryReconcileReason::FilesystemChanged,
-                );
-                tracing::debug!(
-                    source = %source,
-                    sandbox_id = %row.id,
-                    "keeping an abandoned remote restore row while the node may hold files of it"
-                );
-            }
             Ok(StaleRowInventoryMutation::InspectionFailed(error)) => {
                 tracing::warn!(sandbox_id = %row.id, %error, "preserving sandbox whose filesystem evidence could not be read");
             }
@@ -1291,6 +1318,7 @@ where
                     InventoryReconcileReason::Removed,
                 );
                 if abandoned_restore {
+                    abandoned_removals_left -= 1;
                     tracing::warn!(
                         source = %source,
                         sandbox_id = %row.id,

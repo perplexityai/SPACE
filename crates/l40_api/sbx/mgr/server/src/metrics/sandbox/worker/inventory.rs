@@ -180,6 +180,8 @@ pub enum InventoryReconcileReason {
     FilesystemInspectionFailed,
     /// A retained send source has no node-manager answer in this pass.
     RetainedSourcePending,
+    /// The pass has removed as many rows of this kind as one pass may.
+    PassBudget,
 }
 
 impl InventoryReconcileReason {
@@ -201,6 +203,7 @@ impl InventoryReconcileReason {
             Self::DatabaseError => "database_error",
             Self::MaterializationError => "materialization_error",
             Self::MalformedCleanupIntent => "malformed_cleanup_intent",
+            Self::PassBudget => "pass_budget",
             Self::FilesystemInspectionFailed => "filesystem_inspection_failed",
             Self::RetainedSourcePending => "retained_source_pending",
         }
