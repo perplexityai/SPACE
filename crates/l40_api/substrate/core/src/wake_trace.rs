@@ -10,7 +10,7 @@ use std::sync::{
 use tokio::time::Instant;
 
 #[derive(Clone)]
-pub(crate) struct WakeTrace {
+pub struct WakeTrace {
     span: tracing::Span,
     #[cfg(feature = "kubernetes")]
     waiter_ms: Arc<AtomicU64>,
@@ -21,7 +21,11 @@ tokio::task_local! {
 }
 
 impl WakeTrace {
-    pub(crate) fn new() -> Self {
+    #[expect(
+        clippy::new_without_default,
+        reason = "`new` binds and records on the current span; a `Default` would hide that"
+    )]
+    pub fn new() -> Self {
         let span = tracing::Span::current();
         span.record("wake_required", false);
         span.record("wake_outcome", "not_attempted");
@@ -34,7 +38,7 @@ impl WakeTrace {
         }
     }
 
-    pub(crate) fn wake_required(&self) {
+    pub fn wake_required(&self) {
         self.span.record("wake_required", true);
         self.span.record("wake_outcome", "pending");
         // The runtime, not the API, chooses the restore method. Do not leave
@@ -43,11 +47,11 @@ impl WakeTrace {
         self.span.record("restore_kind_basis", "unknown");
     }
 
-    pub(crate) fn wake_completed(&self) {
+    pub fn wake_completed(&self) {
         self.span.record("wake_outcome", "completed");
     }
 
-    pub(crate) fn completed(&self, target: Option<&str>, woke: bool) {
+    pub fn completed(&self, target: Option<&str>, woke: bool) {
         if !woke {
             self.span.record("wake_outcome", "not_required");
         }
@@ -57,7 +61,7 @@ impl WakeTrace {
     }
 
     #[cfg(feature = "kubernetes")]
-    pub(crate) fn restore_placement(&self, source: Option<&str>, target: Option<&str>) {
+    pub fn restore_placement(&self, source: Option<&str>, target: Option<&str>) {
         if let Some(target) = target {
             self.span.record("target_node", target);
         }
@@ -71,21 +75,21 @@ impl WakeTrace {
     }
 
     #[cfg(feature = "kubernetes")]
-    pub(crate) fn no_restore(&self) {
+    pub fn no_restore(&self) {
         self.span.record("restore_kind", "none");
         self.span.record("restore_kind_basis", "plan");
     }
 
-    pub(crate) fn failed(&self) {
+    pub fn failed(&self) {
         self.span.record("wake_outcome", "failed");
     }
 }
 
-pub(crate) fn current() -> Option<WakeTrace> {
+pub fn current() -> Option<WakeTrace> {
     CURRENT.try_with(Clone::clone).ok().flatten()
 }
 
-pub(crate) fn scope<T>(
+pub fn scope<T>(
     trace: Option<WakeTrace>,
     future: impl Future<Output = T>,
 ) -> impl Future<Output = T> {
@@ -93,14 +97,14 @@ pub(crate) fn scope<T>(
 }
 
 #[cfg(feature = "kubernetes")]
-pub(crate) struct RestoreWait {
+pub struct RestoreWait {
     trace: Option<WakeTrace>,
     started: Instant,
 }
 
 #[cfg(feature = "kubernetes")]
 impl RestoreWait {
-    pub(crate) fn start() -> Self {
+    pub fn start() -> Self {
         Self {
             trace: current(),
             started: Instant::now(),

@@ -267,11 +267,7 @@ pub fn inline_slots(in_flight: usize, capacity: usize) {
     gauge("operations.inline.capacity", capacity as f64, &[]);
 }
 
-/// A step that would have slept before retrying returned to the
-/// dispatcher instead, freeing its execution slot. `site` names the step.
-pub fn retry_wait_deferred(site: &str) {
-    counter("operations.retry_wait_deferred", 1, &[tag("site", site)]);
-}
+pub use pplx_space_substrate::metrics::operations::retry_wait_deferred;
 
 metric_vocabulary!(
     /// How a native create's live-sandbox limits answered it: the `outcome`

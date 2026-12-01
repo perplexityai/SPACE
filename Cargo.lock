@@ -5017,6 +5017,7 @@ dependencies = [
  "pplx-space-snapshot-store",
  "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
+ "pplx-space-substrate",
  "pplx-space-template-mgr-client",
  "pplx-space-template-model",
  "pplx-space-template-release-store",
@@ -9003,6 +9004,24 @@ dependencies = [
  "pplx-space-template-model",
  "serde",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-substrate"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "futures-util",
+ "pplx-space-accounts",
+ "pplx-space-http-server",
+ "pplx-space-metrics-emit",
+ "pplx-space-observability",
+ "pplx-space-sandbox-model",
+ "rand 0.10.2",
+ "tokio",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

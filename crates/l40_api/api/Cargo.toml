@@ -26,6 +26,7 @@ kubernetes = [
     "dep:pplx-space-kube-client",
     "dep:pplx-space-k8s-node-id",
     "pplx-space-rpc-auth/k8s",
+    "pplx-space-substrate/kubernetes",
 ]
 otel = ["pplx-space-observability/otel"]
 datadog = ["otel", "pplx-space-observability/datadog"]
@@ -166,6 +167,7 @@ pplx-space-semver = { workspace = true, features = ["serde"] }
 pplx-space-service-lifecycle = { workspace = true }
 pplx-space-snapshot-store = { workspace = true }
 pplx-space-state-reconciliation = { workspace = true }
+pplx-space-substrate = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
 pplx-space-template-store = { workspace = true }
 pplx-space-test-hooks = { workspace = true }

@@ -154,10 +154,7 @@ fn probe_status_is_transient(code: tonic::Code) -> bool {
     )
 }
 
-/// `Retry-After` hint attached to the structured response returned when a wait
-/// exhausts the budget. The node keeps converging in the background, so a
-/// short delay is enough for a follow-up to reach a ready sandbox.
-pub(crate) const GATEWAY_RETRY_AFTER: Duration = Duration::from_secs(5);
+pub(crate) use pplx_space_substrate::retry_after::GATEWAY_RETRY_AFTER;
 
 /// `Retry-After` for a request that lost a race for a database lock.
 ///

@@ -116,6 +116,7 @@ members = [
     "crates/l40_api/native/files",
     "crates/l40_api/public/api/http",
     "crates/l40_api/api",
+    "crates/l40_api/substrate/core",
     "crates/l20_domain/api/route",
     "crates/l10_foundation/byte/size",
     "crates/l10_foundation/semver",
@@ -575,6 +576,7 @@ pplx-space-sql-codec = { path = "crates/l10_foundation/sql/codec" }
 pplx-space-sql-locator = { path = "crates/l10_foundation/sql/locator" }
 pplx-space-service-lifecycle = { path = "crates/l10_foundation/service/lifecycle" }
 pplx-space-state-reconciliation = { path = "crates/l20_domain/state/reconciliation" }
+pplx-space-substrate = { path = "crates/l40_api/substrate/core" }
 pplx-space-service-mutex = { path = "crates/l10_foundation/service/mutex" }
 pplx-space-sqlite = { path = "crates/l10_foundation/sqlite" }
 pplx-space-systemd-watchdog = { path = "crates/l10_foundation/systemd/watchdog" }

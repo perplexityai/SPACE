@@ -13,6 +13,8 @@ use tracing::Instrument as _;
 
 use crate::controllers::substrate::CountedIds;
 use crate::redis_otel::{RedisEndpoint, record_redis_result, redis_client_span};
+pub(super) use pplx_space_substrate::client_live_cap::{Member, PendingTiming};
+use pplx_space_substrate::client_live_cap::{PendingFuture, PendingMembers};
 
 /// Every key's prefix. The braces are a Redis Cluster hash tag, so every key
 /// lands in one slot and a script may read any client's set.
@@ -62,22 +64,6 @@ pub(super) enum ReserveVerdict {
     Retry,
     /// The read's cutoff is older than the grace: redo the check.
     Stale,
-}
-
-/// The timing a reservation is held with.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PendingTiming {
-    /// How long a member counts after its last renewal.
-    pub(super) ttl: Duration,
-    /// How long after its expiry a member is kept before it may be deleted.
-    pub(super) grace: Duration,
-}
-
-/// One reservation's identity in the set.
-pub(super) struct Member<'a> {
-    pub(super) client: &'a ClientId,
-    pub(super) sandbox: SandboxId,
-    pub(super) owner: &'a str,
 }
 
 #[derive(Clone)]
@@ -210,7 +196,7 @@ impl PendingSet {
 
     /// Push `member`'s expiry out by the TTL. `false` once the owner no longer
     /// holds a live member: released, forgotten by a teardown, or lapsed.
-    pub(super) async fn renew(
+    pub(super) async fn renew_in_redis(
         &self,
         member: &Member<'_>,
         timing: PendingTiming,
@@ -229,7 +215,10 @@ impl PendingSet {
     }
 
     /// Remove `member`'s owner. The member goes with its last owner.
-    pub(super) async fn release(&self, member: &Member<'_>) -> Result<(), PendingSetError> {
+    pub(super) async fn release_in_redis(
+        &self,
+        member: &Member<'_>,
+    ) -> Result<(), PendingSetError> {
         let _: i64 = self
             .invoke(vec![
                 "release".into(),
@@ -242,7 +231,7 @@ impl PendingSet {
     }
 
     /// Move `member`'s owner to sandbox `to`, without a cap check.
-    pub(super) async fn swap(
+    pub(super) async fn swap_in_redis(
         &self,
         member: &Member<'_>,
         to: SandboxId,
@@ -283,5 +272,28 @@ impl PendingSet {
             .invoke(vec!["forget".into(), sandbox.to_string(), owners.join(",")])
             .await?;
         Ok(())
+    }
+}
+
+impl PendingMembers for PendingSet {
+    fn renew<'a>(
+        &'a self,
+        member: &'a Member<'a>,
+        timing: PendingTiming,
+    ) -> PendingFuture<'a, bool> {
+        Box::pin(async move { Ok(PendingSet::renew_in_redis(self, member, timing).await?) })
+    }
+
+    fn release<'a>(&'a self, member: &'a Member<'a>) -> PendingFuture<'a, ()> {
+        Box::pin(async move { Ok(PendingSet::release_in_redis(self, member).await?) })
+    }
+
+    fn swap<'a>(
+        &'a self,
+        member: &'a Member<'a>,
+        to: SandboxId,
+        timing: PendingTiming,
+    ) -> PendingFuture<'a, bool> {
+        Box::pin(async move { Ok(PendingSet::swap_in_redis(self, member, to, timing).await?) })
     }
 }
