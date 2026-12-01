@@ -8,8 +8,8 @@
 //! node's assignment row, and the wakeup's rows. The first three are
 //! [`lease_targets`](crate::lease_targets)' order, taken as a round's opening
 //! takes them; nothing in the lease verbs takes the rest. The control row
-//! isn't locked. A release in [`issue_canary_and_release`] writes the item
-//! row it already holds.
+//! isn't locked. The release in [`issue_canary_and_release`] and
+//! [`issue_and_release`] writes the item row it already holds.
 
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use time::OffsetDateTime;
 
 use crate::lease::item_timestamp;
 use crate::leased_item::{HeaderLock, lock_leased_item};
-use crate::{LeasedTarget, Requeue, Scope, Work, requeue, roll_back};
+use crate::{LeasedTarget, Requeue, Work, requeue, roll_back};
 
 /// The wakeup issuance or a round's opening queues for its node, on its
 /// transaction.
@@ -63,7 +63,7 @@ pub struct Stamp {
     pub next_check_at: Option<Timestamp>,
 }
 
-/// What [`issue_first_assignment`] or [`issue_canary_and_release`] did.
+/// What an issuance verb did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Issuance {
     /// This call issued, and committed.
@@ -82,7 +82,8 @@ pub enum Refusal {
     /// The rollout has no such saved target.
     NotATarget,
     /// The rollout isn't in canary or rolling, or for
-    /// [`issue_canary_and_release`] isn't in canary.
+    /// [`issue_canary_and_release`] isn't in canary, or for
+    /// [`issue_and_release`] isn't rolling.
     NotIssuing,
     /// The item isn't in flight under this token, or its lease lapsed.
     LeaseLost,
@@ -111,7 +112,7 @@ pub async fn issue_first_assignment(
     first_check_in: Duration,
     wakeup: &mut impl Wakeup,
 ) -> Result<Issuance, DbError> {
-    Ok(issue_and_commit(conn, target, first_check_in, Scope::Any, wakeup).await?)
+    Ok(issue_and_commit(conn, target, first_check_in, Verb::Issue, wakeup).await?)
 }
 
 /// [`issue_first_assignment`], only while the rollout is in canary, ending
@@ -125,14 +126,41 @@ pub async fn issue_canary_and_release(
     first_check_in: Duration,
     wakeup: &mut impl Wakeup,
 ) -> Result<Issuance, DbError> {
-    Ok(issue_and_commit(conn, target, first_check_in, Scope::FirstCanary, wakeup).await?)
+    Ok(issue_and_commit(conn, target, first_check_in, Verb::CanaryAndRelease, wakeup).await?)
+}
+
+/// [`issue_canary_and_release`] for a rolling rollout: issues only while it's
+/// rolling, so the controller never holds an issued lease while it waits.
+pub async fn issue_and_release(
+    conn: &mut PgConnection,
+    target: &LeasedTarget,
+    first_check_in: Duration,
+    wakeup: &mut impl Wakeup,
+) -> Result<Issuance, DbError> {
+    Ok(issue_and_commit(
+        conn,
+        target,
+        first_check_in,
+        Verb::RollingAndRelease,
+        wakeup,
+    )
+    .await?)
+}
+
+/// Which issuance verb runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Verb {
+    /// [`issue_first_assignment`]: the lease stays in flight.
+    Issue,
+    CanaryAndRelease,
+    RollingAndRelease,
 }
 
 async fn issue_and_commit(
     conn: &mut PgConnection,
     target: &LeasedTarget,
     first_check_in: Duration,
-    scope: Scope,
+    verb: Verb,
     wakeup: &mut impl Wakeup,
 ) -> Result<Issuance, sqlx::Error> {
     // A hint only: a first assignment is rechecked below, a check never issues.
@@ -144,7 +172,7 @@ async fn issue_and_commit(
     let mut tx = conn
         .begin_with(sql!("BEGIN ISOLATION LEVEL READ COMMITTED"))
         .await?;
-    match issue(&mut tx, target, first_check_in, scope, wakeup).await {
+    match issue(&mut tx, target, first_check_in, verb, wakeup).await {
         Ok(Issuance::Issued(stamp)) => {
             tx.commit().await?;
             Ok(Issuance::Issued(stamp))
@@ -160,14 +188,19 @@ async fn issue(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     target: &LeasedTarget,
     first_check_in: Duration,
-    scope: Scope,
+    verb: Verb,
     wakeup: &mut impl Wakeup,
 ) -> Result<Issuance, sqlx::Error> {
     // The header for update, so canary issuances serialize on it.
     let Some(item) = lock_leased_item(tx, target, HeaderLock::Update).await? else {
         return Ok(Issuance::Refused(Refusal::NotATarget));
     };
-    let issuing = item.working && (item.canary || scope == Scope::Any);
+    let issuing = item.working
+        && match verb {
+            Verb::Issue => true,
+            Verb::CanaryAndRelease => item.canary,
+            Verb::RollingAndRelease => !item.canary,
+        };
     let timestamp = |what, at| item_timestamp(target.rollout_id, target.node_id, what, at);
     // A replay, or a commit whose response was lost: the stamp says what was
     // issued, whoever holds the lease now.
@@ -281,8 +314,7 @@ async fn issue(
         next_check_at: Some(timestamp("an out-of-range check time", next_check_at)?),
     };
     // Under the item lock held since the read; the caller rolls back on error.
-    if scope == Scope::FirstCanary
-        && !requeue(&mut **tx, target, &Requeue::Release { error: None }).await?
+    if verb != Verb::Issue && !requeue(&mut **tx, target, &Requeue::Release { error: None }).await?
     {
         return Err(sqlx::Error::Protocol(format!(
             "firewall rules item {}/{} issued but didn't release",

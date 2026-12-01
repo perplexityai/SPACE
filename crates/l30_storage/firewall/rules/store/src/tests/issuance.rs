@@ -8,6 +8,7 @@ use pplx_space_state_reconciliation::ReconcileReason;
 use super::*;
 
 mod canary;
+mod rolling;
 mod round;
 
 /// Bound for tests only: there is no production first-check delay yet.
@@ -187,6 +188,22 @@ async fn effects(pool: &PgPool, rollout: RolloutId, node: NodeId) -> TestResult<
         .fetch_optional(pool)
         .await?,
     })
+}
+
+/// `node`'s item's phase, lease token, lease expiry and attempts.
+async fn lease_of(
+    pool: &PgPool,
+    rollout: RolloutId,
+    node: NodeId,
+) -> TestResult<(String, Option<Uuid>, Option<OffsetDateTime>, i64)> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT phase, lease_token, lease_expires_at, attempts
+         FROM firewall_rules_rollout_items WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .fetch_one(pool)
+    .await?)
 }
 
 async fn revision_of(pool: &PgPool, rollout: RolloutId) -> TestResult<Uuid> {

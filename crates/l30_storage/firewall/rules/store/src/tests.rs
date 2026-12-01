@@ -207,6 +207,48 @@ async fn racing_controllers_share_one_node_and_one_slot() -> TestResult {
     Ok(())
 }
 
+/// Catches a failure hold that misses this rollout's failed item or counts
+/// another rollout's; and a checks-only lease that takes a first assignment,
+/// issuing new nodes through the hold, or ignores the active limit.
+#[tokio::test(flavor = "current_thread")]
+async fn while_an_item_is_failed_only_due_checks_are_leased() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let nodes = online_nodes(&db.pool, 4).await?;
+    let (unissued, first, second, failed) = (nodes[0], nodes[1], nodes[2], nodes[3]);
+    let fail = sql!(
+        "UPDATE firewall_rules_rollout_items SET phase = 'failed'
+         WHERE rollout_id = $1 AND node_id = $2"
+    );
+    let finished = rollout(&db.pool, "aborted").await?;
+    save_targets(&db.pool, finished, &[failed]).await?;
+    sqlx::query(fail)
+        .bind(finished)
+        .bind(failed)
+        .execute(&db.pool)
+        .await?;
+    let rollout = rollout(&db.pool, "rolling").await?;
+    save_targets(&db.pool, rollout, &nodes).await?;
+    assert!(!rollout_has_failed(&db.pool, rollout).await?);
+    sqlx::query(fail)
+        .bind(rollout)
+        .bind(failed)
+        .execute(&db.pool)
+        .await?;
+    assert!(rollout_has_failed(&db.pool, rollout).await?);
+
+    for node in [first, second] {
+        issue(&db.pool, rollout, node, 1, Some(-1.0)).await?;
+    }
+    let mut conn = db.pool.acquire().await?;
+    let leased = lease_checks(&mut conn, rollout, 1, LEASE, SCAN).await?;
+    assert_eq!(nodes_of(&leased), [first]);
+    let leased = lease_checks(&mut conn, rollout, 10, LEASE, SCAN).await?;
+    assert_eq!(nodes_of(&leased), [second], "{unissued:?} was leased");
+    Ok(())
+}
+
 /// Catches a canary pinned by its first lease rather than its first
 /// assignment, which would stall the rollout on a node that died unassigned.
 #[tokio::test(flavor = "current_thread")]

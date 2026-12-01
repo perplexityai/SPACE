@@ -30,8 +30,10 @@
 //!
 //! Rolling has no failure budget and no bound on nodes issued but not yet
 //! proven: once the canary proves, only lease turnover limits how fast an
-//! unproven revision spreads. The rolling driver must add a proof or failure
-//! gate before it calls [`lease_targets`].
+//! unproven revision spreads. The rolling driver's gate is a failure hold:
+//! while [`rollout_has_failed`], it leases with [`lease_checks`], so no new
+//! node is issued and issued ones are still checked. The hold changes no
+//! phase; an operator decides what follows.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -99,6 +101,45 @@ pub async fn lease_targets(
     lease: Duration,
     scan_limit: u32,
 ) -> Result<Vec<LeasedTarget>, DbError> {
+    lease_in(
+        conn,
+        rollout_id,
+        active_limit,
+        lease,
+        scan_limit,
+        Scope::Any,
+    )
+    .await
+}
+
+/// [`lease_targets`], leasing only due checks: never a first assignment. The
+/// rolling driver leases with it while [`rollout_has_failed`].
+pub async fn lease_checks(
+    conn: &mut PgConnection,
+    rollout_id: RolloutId,
+    active_limit: u64,
+    lease: Duration,
+    scan_limit: u32,
+) -> Result<Vec<LeasedTarget>, DbError> {
+    lease_in(
+        conn,
+        rollout_id,
+        active_limit,
+        lease,
+        scan_limit,
+        Scope::Checks,
+    )
+    .await
+}
+
+async fn lease_in(
+    conn: &mut PgConnection,
+    rollout_id: RolloutId,
+    active_limit: u64,
+    lease: Duration,
+    scan_limit: u32,
+    scope: Scope,
+) -> Result<Vec<LeasedTarget>, DbError> {
     // Its own transaction, never a savepoint: a caller's snapshot or locks
     // would break the shared claim's lock order.
     let mut tx = conn
@@ -109,10 +150,31 @@ pub async fn lease_targets(
         rollout_id,
         active_limit,
         held: Vec::new(),
-        scope: Scope::Any,
+        scope,
     };
     let leased = pplx_space_rollout_queue::claim(&mut claiming, lease, scan_limit).await;
     end_transaction(tx, leased.map_err(DbError::from)).await
+}
+
+/// Whether any of `rollout_id`'s items failed. Read apart from the claim:
+/// failed is final and the driver redrives its lapsed leases first, so only
+/// another controller's overlapping tick can fail one in between, letting at
+/// most that claim's first assignments past the hold.
+pub async fn rollout_has_failed(
+    executor: impl Executor<'_>,
+    rollout_id: RolloutId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM firewall_rules_rollout_items
+             WHERE rollout_id = $1
+               AND phase = $2)"
+    ))
+    .bind(rollout_id)
+    .bind(ItemPhase::Failed.as_str())
+    .fetch_one(executor.into_sqlx())
+    .await?)
 }
 
 /// Lease one first assignment of the database's unfinished rollout for
@@ -164,7 +226,8 @@ struct Claiming<'c> {
     active_limit: u64,
     /// What `held_elsewhere` read, for `candidates` to skip.
     held: Vec<uuid::Uuid>,
-    /// [`Scope::FirstCanary`] leases only a canary's first assignments.
+    /// [`Scope::FirstCanary`] leases only a canary's first assignments,
+    /// [`Scope::Checks`] only due checks.
     scope: Scope,
 }
 
@@ -199,7 +262,10 @@ impl ClaimStore for Claiming<'_> {
         .await?;
         // A canary's first claim found its rollout without a lock: this is
         // its only canary check.
-        let canary = canary.filter(|&canary| canary || self.scope == Scope::Any);
+        let canary = canary.filter(|&canary| match self.scope {
+            Scope::Any | Scope::Checks => true,
+            Scope::FirstCanary => canary,
+        });
         if canary == Some(true) && self.scope == Scope::FirstCanary {
             // Never failed, which is the later driver's call; the attempts stay.
             redrive(&mut *self.tx, self.rollout_id, u64::MAX, Scope::FirstCanary).await?;
@@ -335,12 +401,12 @@ impl ClaimStore for Claiming<'_> {
             .bind(&self.held)
             .fetch_one(&mut *self.tx)
             .await?;
-        // In canary a due check means one is issued, so there are no first
-        // assignments for it to crowd out.
-        let due = if self.scope == Scope::Any {
-            due
-        } else {
-            Vec::new()
+        let (due, first) = match self.scope {
+            Scope::Any => (due, first),
+            // In canary a due check means one is issued, so there are no
+            // first assignments for it to crowd out.
+            Scope::FirstCanary => (Vec::new(), first),
+            Scope::Checks => (due, Vec::new()),
         };
         Ok(Candidates {
             in_flight: u64::try_from(in_flight).unwrap_or(0),
