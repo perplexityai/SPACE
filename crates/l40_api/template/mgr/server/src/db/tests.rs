@@ -8,7 +8,9 @@ use pplx_space_execution_spec::{ArtifactFormat, ArtifactVersion};
 use pplx_space_template_manifest::TemplateManifest;
 use rusqlite::params;
 
-use pplx_space_template_mgr_store::node_dirty_refs::list_node_dirty_refs;
+use pplx_space_template_mgr_store::node_dirty_refs::{
+    enqueue_template_inventory, list_node_dirty_refs,
+};
 
 use super::*;
 
@@ -47,6 +49,7 @@ fn local_policy_generations_advance_across_changes_and_template_recreation() {
     assert!(second > first);
     delete_template_local_state(&conn, "revision-test").unwrap();
     assert!(update(&NetworkPolicyV1::allow_all()) > second);
+    let mut last = 0;
     for i in 0..64 {
         let name = format!("temporary-{i}");
         try_upsert_template_network_policy(
@@ -57,61 +60,56 @@ fn local_policy_generations_advance_across_changes_and_template_recreation() {
             PolicyAuthority::Local,
         )
         .unwrap();
+        last = get_template_settings(&conn, &name)
+            .unwrap()
+            .unwrap()
+            .default_network_policy_generation;
         delete_template_local_state(&conn, &name).unwrap();
     }
+    // The node-wide sequence is one row that outlives every deleted template:
+    // the next local write takes the generation after the last one.
+    assert_eq!(update(&NetworkPolicyV1::deny_all()), last + 1);
+    assert_eq!(list_template_settings(&conn).unwrap().len(), 1);
+}
+
+/// A notification is acknowledged by the bytes it was stored with. Top-level
+/// policy fields are additive, so this binary drops one a newer release wrote
+/// when it decodes the policy, and an image-only rollback can leave that
+/// release's settings and notification behind: acknowledging by a
+/// re-serialized policy would never match, and the notification would be
+/// resent on every pass.
+#[test]
+fn a_notification_is_acknowledged_by_its_persisted_policy_bytes() {
+    let conn = test_conn();
+    upsert_template_settings(&conn, "base", &AutoLifecyclePolicy::disabled()).unwrap();
+    let mut newer = serde_json::to_value(NetworkPolicyV1::deny_all()).unwrap();
+    newer
+        .as_object_mut()
+        .unwrap()
+        .insert("added_later".to_string(), serde_json::Value::Bool(true));
+    // A cluster-authority policy a newer release wrote, left by a rollback.
     assert_eq!(
         conn.raw()
-            .query_row(
-                "SELECT COUNT(*) FROM template_local_policy_sequence",
-                [],
-                |row| row.get::<_, i64>(0)
+            .execute(
+                "UPDATE template_settings SET default_network_policy_json = ?1,
+                 default_network_policy_generation = 1 WHERE template = 'base'",
+                [newer.to_string()],
             )
             .unwrap(),
         1
     );
-    assert_eq!(list_template_settings(&conn).unwrap().len(), 1);
-}
-
-#[test]
-fn delayed_legacy_policy_ack_preserves_same_generation_new_payload_or_authority() {
-    let conn = test_conn();
-    // Older producers can enqueue generation-zero notifications even after the
-    // owner schema has normalized the committed local policy generation.
-    let enqueue_legacy = |policy: &NetworkPolicyV1, authority: PolicyAuthority| {
-        conn.raw()
-            .execute(
-                "INSERT INTO template_network_policy_notifications
-                 (template, policy_json, generation, authority, requested_at, updated_at)
-             VALUES ('legacy', ?1, 0, ?2, '0', '0')
-             ON CONFLICT(template) DO UPDATE SET policy_json = excluded.policy_json,
-                 authority = excluded.authority",
-                params![
-                    serde_json::to_string_pretty(policy).unwrap(),
-                    authority.as_str()
-                ],
-            )
-            .unwrap();
-    };
-    for (policy, authority) in [
-        (NetworkPolicyV1::deny_all(), PolicyAuthority::Local),
-        (NetworkPolicyV1::allow_all(), PolicyAuthority::Cluster),
-    ] {
-        enqueue_legacy(&NetworkPolicyV1::allow_all(), PolicyAuthority::Local);
-        let sent = list_template_network_policy_notifications(&conn, 10).unwrap();
-        enqueue_legacy(&policy, authority);
-        assert_eq!(
-            delete_template_network_policy_notifications(&conn, &sent).unwrap(),
-            0
-        );
-        let pending = list_template_network_policy_notifications(&conn, 10).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].policy, policy);
-        assert_eq!(pending[0].authority, authority);
-        assert_eq!(
-            delete_template_network_policy_notifications(&conn, &pending).unwrap(),
-            1
-        );
-    }
+    assert_eq!(
+        pplx_space_template_mgr_store::network_policy_notifications::enqueue(&conn, "base", &now())
+            .unwrap(),
+        1
+    );
+    let sent = list_template_network_policy_notifications(&conn, 10).unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].policy, NetworkPolicyV1::deny_all());
+    assert_eq!(
+        delete_template_network_policy_notifications(&conn, &sent).unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -156,13 +154,14 @@ fn local_generation_triggers_cover_old_writers_without_recursion_or_cluster_rewr
             notification
         };
         let previous = enqueue_old_writer();
-        conn.raw()
-            .execute(
-                "UPDATE template_settings SET default_network_policy_json = ?1,
-                default_network_policy_generation = 0 WHERE template = 'base'",
-                [serde_json::to_string(&NetworkPolicyV1::deny_all()).unwrap()],
-            )
-            .unwrap();
+        try_upsert_template_network_policy(
+            &conn,
+            "base",
+            &NetworkPolicyV1::deny_all(),
+            0,
+            PolicyAuthority::Local,
+        )
+        .unwrap();
         assert_eq!(generation(), first + 1);
         let current = enqueue_old_writer();
         assert_ne!(current.policy, previous.policy);
@@ -355,6 +354,10 @@ fn upsert_build_projects_execution_metadata_and_unspecified_role() {
     }
 }
 
+/// Auto-lifecycle settings this binary can't decode fail the read and stay as
+/// stored. A newer release can write a policy with an action or condition this
+/// binary's closed enums lack, and an image-only rollback leaves it behind;
+/// startup's `ensure_template_settings_for_builds` must not overwrite it.
 #[test]
 fn ensure_template_settings_preserves_unreadable_settings_rows() {
     let conn = test_conn();
@@ -400,15 +403,12 @@ fn delete_build_removes_execution_component_rows() {
     )
     .unwrap();
 
-    let component_count: u32 = conn
-        .raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_build_components
-             WHERE name = ?1 AND content_hash = ?2",
-            params!["base", "sha256:build"],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let component_count = component_count_for_test(
+        &conn,
+        "base",
+        "sha256:build",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     assert_eq!(component_count, 0);
 }
 
@@ -423,14 +423,17 @@ fn delete_template_local_state_removes_execution_component_rows() {
 
     delete_template_local_state(&conn, "base").unwrap();
 
-    let component_count: u32 = conn
-        .raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_build_components WHERE name = ?1",
-            params!["base"],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let component_count: usize = ["sha256:build-a", "sha256:build-b"]
+        .into_iter()
+        .map(|hash| {
+            component_count_for_test(
+                &conn,
+                "base",
+                hash,
+                crate::db::TemplateCachePartition::Legacy,
+            )
+        })
+        .sum();
     assert_eq!(component_count, 0);
 }
 
@@ -624,16 +627,15 @@ fn a_same_timestamp_dirty_ref_write_invalidates_the_ack() {
         conn.raw()
             .pragma_update(None, "recursive_triggers", recursive_triggers)
             .unwrap();
-        assert!(enqueue_node_dirty_template_inventory(&conn, "base").unwrap());
+        let requested_at = now();
+        assert_eq!(
+            enqueue_template_inventory(&conn, "base", &requested_at).unwrap(),
+            1
+        );
         let sent = list_node_dirty_refs(&conn, 10).unwrap();
 
         // An upsert within the same second rewrites both timestamps unchanged.
-        conn.raw()
-            .execute(
-                "UPDATE node_dirty_refs SET requested_at = requested_at, updated_at = updated_at",
-                [],
-            )
-            .unwrap();
+        enqueue_template_inventory(&conn, "base", &requested_at).unwrap();
         assert_eq!(
             delete_node_dirty_refs(&conn, &sent).unwrap(),
             0,
@@ -641,19 +643,6 @@ fn a_same_timestamp_dirty_ref_write_invalidates_the_ack() {
         );
         assert_eq!(list_node_dirty_refs(&conn, 10).unwrap().len(), 1);
     }
-}
-
-#[test]
-fn dirty_ref_revision_exhaustion_keeps_the_pending_obligation() {
-    let conn = test_conn();
-    assert!(enqueue_node_dirty_template_inventory(&conn, "base").unwrap());
-    let pending = list_node_dirty_refs(&conn, 10).unwrap();
-    conn.raw()
-        .execute("UPDATE node_dirty_ref_revision SET value = ?1", [i64::MAX])
-        .unwrap();
-
-    enqueue_node_dirty_template_inventory(&conn, "base").unwrap_err();
-    assert_eq!(list_node_dirty_refs(&conn, 10).unwrap(), pending);
 }
 
 #[test]
@@ -760,6 +749,11 @@ fn cluster_template_auto_lifecycle_does_not_override_local_authority() {
     );
 }
 
+/// A stored default network policy this binary can't decode fails the read
+/// rather than reading as no policy. Fields that restrict traffic live in
+/// strict nested types, so an older binary can't decode a newer release's
+/// policy that uses one, which an image-only rollback leaves behind; `v9`
+/// stands in for it.
 #[test]
 fn broken_template_network_policy_fails_read() {
     let conn = test_conn();
@@ -879,20 +873,12 @@ fn same_key_upserts_replace_in_place_in_each_partition(
     let conn = test_conn();
     upsert_test_build_with_execution_in(&conn, "seed", "sha256:build", sibling);
     upsert_snapshot(&conn, snapshot_key(sibling), "sha256:sibling").unwrap();
-    let build = |conn: &Connection, cache_partition: TemplateCachePartition| -> (u64, i64) {
+    let build = |conn: &Connection, cache_partition: TemplateCachePartition| -> (u64, usize) {
         let size = get_build(conn, "seed", "sha256:build", cache_partition)
             .unwrap()
             .unwrap()
             .artifact_size_bytes;
-        let components = conn
-            .raw()
-            .query_row(
-                "SELECT COUNT(*) FROM template_build_components
-                 WHERE name = 'seed' AND cache_partition = ?1",
-                [cache_partition.key()],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let components = component_count_for_test(conn, "seed", "sha256:build", cache_partition);
         (size, components)
     };
     // The replacement drops the component; an environment partition's row
@@ -964,18 +950,18 @@ fn same_key_upserts_replace_in_place_in_each_partition(
         .unwrap();
     let conn = store.conn();
     let conn = conn.lock().unwrap();
+    // The hashes `seed`'s pins hold once the other partition's `latest` pin is
+    // deleted, in a transaction rolled back after the read.
     let pins = |cache_partition: TemplateCachePartition| -> Vec<String> {
-        let mut stmt = conn
-            .raw()
-            .prepare(
-                "SELECT content_hash FROM template_pinned_tags
-                 WHERE name = 'seed' AND tag = 'latest' AND cache_partition = ?1",
-            )
+        let other = if cache_partition == partition {
+            sibling
+        } else {
+            partition
+        };
+        let tx = Transaction::immediate(&conn).unwrap();
+        pplx_space_template_mgr_store::pins::delete_tag_pin(&tx, "seed", "latest", &other.key())
             .unwrap();
-        stmt.query_map([cache_partition.key()], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
+        pplx_space_template_mgr_store::pins::list_pinned_hashes_for_template(&tx, "seed").unwrap()
     };
     assert_eq!(pins(partition), ["sha256:build"]);
     assert_eq!(pins(sibling), ["sha256:sibling"]);

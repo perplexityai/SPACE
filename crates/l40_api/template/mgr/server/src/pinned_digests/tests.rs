@@ -321,15 +321,17 @@ fn tag_pins_of_partitions_the_node_no_longer_runs_are_pruned() {
     assert_eq!(store.prune_tag_partitions_outside(&[runnable]).unwrap(), 1);
 
     let conn = store.conn.lock().unwrap();
-    let mut stmt = conn
-        .raw()
-        .prepare("SELECT cache_partition FROM template_pinned_tags ORDER BY cache_partition")
-        .unwrap();
-    let left: Vec<String> = stmt
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+    let left: Vec<String> = crate::db::tag_pins_for_test(
+        &conn,
+        &[
+            ("seed", "latest", TemplateCachePartition::Legacy),
+            ("seed", "latest", runnable),
+            ("seed", "latest", retired),
+        ],
+    )
+    .into_iter()
+    .map(|(_, _, partition)| partition.key())
+    .collect();
     assert_eq!(left, vec![String::new(), runnable.key()]);
 }
 
@@ -338,21 +340,24 @@ fn deleting_a_tag_pin_drops_only_that_partition_s() {
     use crate::db::TemplateCachePartition;
     let store = store_with_in_memory_db();
     let twin = TemplateCachePartition::from_key(&format!("sha256:{}", "1".repeat(64))).unwrap();
-    for partition in [TemplateCachePartition::Legacy, twin] {
-        store
-            .upsert_tag("seed", "latest", partition, "sha256:aa")
-            .unwrap();
-    }
+    // Each partition's pin holds its own digest, so the pinned digests left
+    // name the partitions whose pins are left, read without deleting.
+    store
+        .upsert_tag(
+            "seed",
+            "latest",
+            TemplateCachePartition::Legacy,
+            "sha256:aa",
+        )
+        .unwrap();
+    store
+        .upsert_tag("seed", "latest", twin, "sha256:bb")
+        .unwrap();
     store.delete_tag("seed", "latest", twin).unwrap();
 
     let conn = store.conn.lock().unwrap();
-    let left: Vec<String> = conn
-        .raw()
-        .prepare("SELECT cache_partition FROM template_pinned_tags")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(left, vec![String::new()]);
+    assert_eq!(
+        crate::db::list_pinned_build_keys(&conn).unwrap(),
+        vec![("seed".to_string(), "sha256:aa".to_string())]
+    );
 }

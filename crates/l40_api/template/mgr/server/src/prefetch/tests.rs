@@ -561,17 +561,18 @@ async fn an_ignored_selector_expires_only_its_own_tag_s_pin() {
         .unwrap();
         let conn = pins.conn();
         let conn = conn.lock().unwrap();
-        let mut stmt = conn
-            .raw()
-            .prepare(
-                "SELECT tag, cache_partition FROM template_pinned_tags \
-                 ORDER BY tag, cache_partition",
-            )
-            .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<(String, String)>>>()
-            .unwrap()
+        // Candidates in (tag, partition key) order, as the listing sorted.
+        let mut candidates = vec![
+            ("seed", "errored", partition),
+            ("seed", "ignored", TemplateCachePartition::Legacy),
+            ("seed", "ignored", partition),
+            ("seed", "errored", TemplateCachePartition::Legacy),
+        ];
+        candidates.sort_by_key(|(_, tag, partition)| (*tag, partition.key()));
+        crate::db::tag_pins_for_test(&conn, &candidates)
+            .into_iter()
+            .map(|(_, tag, partition)| (tag, partition.key()))
+            .collect::<Vec<(String, String)>>()
     };
     let pin = |tag: &str, partition: &str| (tag.to_string(), partition.to_string());
     assert_eq!(

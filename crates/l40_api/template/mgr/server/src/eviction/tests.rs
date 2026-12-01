@@ -66,14 +66,14 @@ fn legacy_state(conn: &Connection, name: &str, content_hash: &str) -> String {
     .state
 }
 
-fn components(conn: &Connection, hash: &str) -> i64 {
-    conn.raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_build_components WHERE content_hash = ?1",
-            [hash],
-            |row| row.get(0),
-        )
-        .unwrap()
+/// How many component rows `seed@hash`'s legacy build has.
+fn components(conn: &Connection, hash: &str) -> usize {
+    crate::db::component_count_for_test(
+        conn,
+        "seed",
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+    )
 }
 
 fn cfg(budget: u64, headroom: f64, grace_secs: u64, now: u64) -> EvictionConfig {
@@ -125,7 +125,6 @@ fn wrapper_round_trip_preserves_name_and_hash() {
 // by injecting the disk-size and active-set inputs directly.
 
 use crate::db::{BuildUpsert, Connection, now, upsert_build};
-use rusqlite::params;
 use std::sync::Mutex;
 
 fn seed_build(conn: &Connection, name: &str, content_hash: &str, size: u64) {
@@ -1625,14 +1624,66 @@ async fn gc_tick_releases_stuck_deleting_row_when_pin_lands() {
 /// Seed `name@hash` created and last used at `secs`, so a test controls which
 /// side of an idle bound it falls on.
 fn seed_build_touched_at(conn: &Connection, name: &str, hash: &str, secs: u64) {
-    seed_build(conn, name, hash, 100);
-    conn.raw()
-        .execute(
-            "UPDATE template_builds SET created_at = ?3, last_used_at = ?3
-         WHERE name = ?1 AND content_hash = ?2",
-            params![name, hash, secs.to_string()],
-        )
-        .unwrap();
+    record_build_created_at(
+        conn,
+        name,
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+        100,
+        secs,
+    );
+}
+
+/// Records a new `name@hash` build in `cache_partition` through the store,
+/// created at `secs`, which an insert also takes as its last use. Panics when
+/// the key is already recorded, since an upsert keeps a row's `created_at`.
+/// The row is unbound (manifest `{}`, no execution metadata) even in an
+/// environment partition, a filing `db::upsert_build` refuses; eviction never
+/// reads the binding.
+fn record_build_created_at(
+    conn: &Connection,
+    name: &str,
+    hash: &str,
+    cache_partition: crate::db::TemplateCachePartition,
+    size: i64,
+    secs: u64,
+) {
+    let created_at = secs.to_string();
+    let tx = crate::db::Transaction::immediate(conn).unwrap();
+    if pplx_space_template_mgr_store::builds::get_build(&tx, name, hash, cache_partition)
+        .unwrap()
+        .is_some()
+    {
+        panic!(
+            "{name}@{hash} in {cache_partition} is already recorded; an upsert keeps its created_at"
+        );
+    }
+    let recorded = pplx_space_template_mgr_store::builds::upsert_build(
+        &tx,
+        &pplx_space_template_mgr_store::builds::BuildUpsertRow {
+            name,
+            content_hash: hash,
+            cache_partition,
+            build_date: "2026-01-01T00:00:00Z",
+            manifest_json: "{}",
+            runtime: "fc",
+            arch: "aarch64",
+            artifact_size_bytes: size,
+            state: "ready",
+            created_at: &created_at,
+            runtime_version: None,
+            guest_os: None,
+            state_format_name: None,
+            state_format_version: None,
+            execution_metadata_json: None,
+        },
+        &[],
+    )
+    .unwrap();
+    if !recorded {
+        panic!("{name}@{hash} in {cache_partition} is mid-eviction");
+    }
+    tx.commit().unwrap();
 }
 
 /// One row of `idle_template_eviction_takes_every_build_only_when_none_is_protected`.
@@ -1795,12 +1846,7 @@ async fn idle_template_eviction_takes_each_partition_of_a_digest() {
     let conn = crate::db::test_conn();
     seed_build_touched_at(&conn, "doomed", "h1", 500);
     let twin = twin_build("h1", 0, 0).cache_partition;
-    conn.raw().execute(
-        "INSERT INTO template_builds (name, content_hash, cache_partition, build_date, manifest_json, runtime, arch, created_at, last_used_at)
-         VALUES ('doomed', 'h1', ?1, 'd', '{}', 'fc', 'x86_64', '500', '500')",
-        [twin.key()],
-    )
-    .unwrap();
+    record_build_created_at(&conn, "doomed", "h1", twin, 0, 500);
     crate::db::upsert_snapshot(
         &conn,
         crate::db::SnapshotKey {
@@ -2281,12 +2327,7 @@ fn execute_one_on_a_twin_leaves_its_legacy_sibling() {
     )
     .unwrap();
     let partition = twin_build("h1", 0, 0).cache_partition;
-    conn.raw().execute(
-        "INSERT INTO template_builds (name, content_hash, cache_partition, build_date, manifest_json, runtime, arch, created_at)
-         VALUES ('seed', 'h1', ?1, 'd', '{}', 'fc', 'x86_64', '0')",
-        [partition.key()],
-    )
-    .unwrap();
+    record_build_created_at(&conn, "seed", "h1", partition, 0, 0);
     crate::db::upsert_snapshot(&conn, snapshot_key(partition), "twin").unwrap();
 
     let cand = EvictionCandidate {
@@ -2325,13 +2366,5 @@ fn execute_one_on_a_twin_leaves_its_legacy_sibling() {
         .map(|row| row.snapshot_hash)
         .collect();
     assert_eq!(snapshots, ["legacy"]);
-    let components: i64 = conn
-        .raw()
-        .query_row(
-            "SELECT COUNT(*) FROM template_build_components WHERE cache_partition = ''",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(components, 1);
+    assert_eq!(components(&conn, "h1"), 1);
 }

@@ -457,6 +457,77 @@ pub(crate) fn mark_build_deleting_for_test(
     }
 }
 
+/// Test-only helper: how many component rows the build key has, counted by
+/// running the eviction reaper's chain (mark deleting, delete the build row,
+/// delete the components of the absent build) in a transaction it rolls back,
+/// so nothing changes. The chain runs with foreign keys off, as on the
+/// runtime connection, so the build row's delete cascades to nothing; the
+/// connection's setting is restored after. Panics when the key's build row
+/// survives the chain, which a state other than `ready` or `deleting` would
+/// leave.
+/// A key with no build row and no components reads 0, so callers name only
+/// keys they seeded.
+#[cfg(test)]
+pub(crate) fn component_count_for_test(
+    conn: &Connection,
+    name: &str,
+    content_hash: &str,
+    cache_partition: TemplateCachePartition,
+) -> usize {
+    use pplx_space_template_mgr_store::eviction;
+    let foreign_keys: bool = conn
+        .raw()
+        .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+        .unwrap();
+    conn.raw()
+        .pragma_update(None, "foreign_keys", false)
+        .unwrap();
+    let count = {
+        let tx = Transaction::immediate(conn).unwrap();
+        eviction::mark_ready_build_deleting(&tx, name, content_hash, cache_partition, None)
+            .unwrap();
+        eviction::reaper_delete_deleting_build(&tx, name, content_hash, cache_partition).unwrap();
+        if builds::get_build(&tx, name, content_hash, cache_partition)
+            .unwrap()
+            .is_some()
+        {
+            panic!("{name}@{content_hash} in {cache_partition} is neither ready nor deleting");
+        }
+        eviction::delete_components_of_absent_build(&tx, name, content_hash, cache_partition)
+            .unwrap()
+    };
+    conn.raw()
+        .pragma_update(None, "foreign_keys", foreign_keys)
+        .unwrap();
+    count
+}
+
+/// Test-only helper: which of `candidates`, `(name, tag, partition)`, have a
+/// tag pin, in `candidates` order, read by deleting each in a transaction it
+/// rolls back. Panics when a delete matches more than one row, or when any tag
+/// or release pin is left after the candidates', so the result is every pin
+/// row there is.
+#[cfg(test)]
+pub(crate) fn tag_pins_for_test(
+    conn: &Connection,
+    candidates: &[(&str, &str, TemplateCachePartition)],
+) -> Vec<(String, String, TemplateCachePartition)> {
+    let tx = Transaction::immediate(conn).unwrap();
+    let mut present = Vec::new();
+    for &(name, tag, partition) in candidates {
+        match pins::delete_tag_pin(&tx, name, tag, &partition.key()).unwrap() {
+            0 => {}
+            1 => present.push((name.to_string(), tag.to_string(), partition)),
+            n => panic!("{n} tag pins at {name}/{tag} in {partition}"),
+        }
+    }
+    let left = pins::list_pinned_build_keys(&tx).unwrap();
+    if !left.is_empty() {
+        panic!("pins outside the candidates: {left:?}");
+    }
+    present
+}
+
 pub fn list_builds(conn: &Connection) -> Result<Vec<BuildRow>> {
     Ok(builds::list_builds(conn)?
         .into_iter()
