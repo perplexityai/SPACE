@@ -976,7 +976,7 @@ mod stopped_restore_plan_tests {
     use pplx_space_db_test_fixtures::{insert_ready_worker_node, publish_ready_disk_artifact};
     use pplx_space_node_model::NodeRole;
     use pplx_space_sandbox_model::SandboxId;
-    use pplx_space_sandbox_store::action_stamp::ActionStamp;
+    use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
     use pplx_space_snapshot_model::LocalArtifactId;
     use pplx_space_test_env::TestResult;
     use sqlx::PgPool;
@@ -1702,9 +1702,10 @@ mod stopped_restore_plan_tests {
         uri: &str,
     ) -> Result<SandboxId, Box<dyn std::error::Error + Send + Sync>> {
         let sandbox_id = SandboxId::new();
-        insert_stopped_sandbox(pool, sandbox_id).await?;
+        seed::creating_sandbox(pool, sandbox_id).await?;
         let node_id = NodeId::new();
         insert_ready_worker_node(pool, node_id).await?;
+        // The execution ran on the node before the stop.
         substrate
             .store
             .ensure_active_execution_row(sandbox_id)
@@ -1721,12 +1722,26 @@ mod stopped_restore_plan_tests {
                 instance_id: None,
             })
             .await?;
-        // The stop retired the execution; then the drain claims the row,
-        // publishes its disk, releases the node and claims the re-placement.
-        seed::retire_active(pool, sandbox_id, "stopped").await?;
+        seed::stamp(
+            pool,
+            sandbox_id,
+            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+        )
+        .await?;
+        seed::stamp(pool, sandbox_id, ActionStamp::Stop).await?;
+        // Then the drain claims the row, publishes its disk, retires the
+        // execution that predates the stop, releases the node and claims the
+        // re-placement.
         seed::force_drain(pool, node_id).await?;
         claim_stopped_evacuation(pool, sandbox_id, node_id, None).await?;
         publish_ready_disk_artifact(pool, sandbox_id, LocalArtifactId::new(), uri).await?;
+        if !substrate
+            .store
+            .retire_executions_predating_current_stop(sandbox_id)
+            .await?
+        {
+            return Err("the stopped evacuation refused to retire the pre-stop execution".into());
+        }
         release_stopped_evacuation(pool, sandbox_id, node_id).await?;
         claim_stopped_evacuation_restore(pool, sandbox_id).await?;
         Ok(sandbox_id)
