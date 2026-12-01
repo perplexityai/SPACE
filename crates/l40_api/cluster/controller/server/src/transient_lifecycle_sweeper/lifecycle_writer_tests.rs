@@ -279,7 +279,11 @@ async fn insert_row_managed_by(
 /// lease on a `suspended` row (`sandboxes_keep_suspended_restore_lease`) and
 /// reads the memory-drop campaigns' pins; the drop that writes the seal ships
 /// in a later release.
-async fn seal_suspended(pool: &PgPool, sandbox_id: SandboxId, token: Uuid) -> TestResult {
+pub(super) async fn seal_suspended(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    token: Uuid,
+) -> TestResult {
     let sealed = sqlx::query(sql!(
         "UPDATE sandboxes
             SET restore_lease_token = $2,

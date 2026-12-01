@@ -2879,7 +2879,7 @@ mod shutdown_cancel;
 
 mod postgres_backed {
 
-    use super::super::lifecycle_writer_tests::{insert_created, place_on};
+    use super::super::lifecycle_writer_tests::{insert_created, place_on, seal_suspended};
     use super::super::store::failed_active_execution_scope;
     use super::*;
     use crate::lifecycle_writer_test_support::relabel;
@@ -3170,13 +3170,21 @@ mod postgres_backed {
     /// A Direct row (a test construct: node drain runs only on Kubernetes, and
     /// the drain verbs don't check the substrate) whose evacuation suspended it off its node and whose
     /// evacuation restore then claimed it: `restoring`, marked `started`,
-    /// unplaced, with no restore lease. Its clocks are as the claim left
-    /// them.
-    async fn insert_evacuation_restoring(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    /// unplaced. With `sealed`, a memory drop sealed the `suspended` row with a
+    /// restore lease, which the claim keeps; otherwise the row holds none. Its
+    /// clocks are as the claim left them.
+    async fn insert_evacuation_restoring(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        sealed: bool,
+    ) -> TestResult {
         claim_evacuation(pool, sandbox_id, SandboxLifecycle::Started).await?;
         commit_evacuation_suspend(pool, sandbox_id).await?;
         if !unplace_after_pod_teardown(&mut *pool.acquire().await?, sandbox_id).await? {
             return Err("the unplace matched no row".into());
+        }
+        if sealed {
+            seal_suspended(pool, sandbox_id, Uuid::now_v7()).await?;
         }
         claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
             .await?
@@ -4144,7 +4152,7 @@ mod postgres_backed {
 
         // Restoring: marked → spared, unmarked → listed.
         let marked_restore = SandboxId::new();
-        insert_evacuation_restoring(pool, marked_restore).await?;
+        insert_evacuation_restoring(pool, marked_restore, false).await?;
         age_lifecycle(pool, marked_restore, 300).await?;
         let user_restore = SandboxId::new();
         insert_sandbox_with_lifecycle(pool, user_restore, SandboxLifecycle::Restoring, 300).await?;
@@ -4983,7 +4991,8 @@ mod postgres_backed {
     /// and an optionally-active restore lease. A suspend unplaced it
     /// `placement_offset_secs` ago; then a user restore claimed it, or with
     /// `evacuation_restore_target` the node drain's evacuation restore, which
-    /// takes no lease.
+    /// takes no lease of its own but keeps a memory drop's seal (the lease
+    /// `lease_active` asks for).
     async fn insert_restoring_row(
         pool: &PgPool,
         sandbox_id: SandboxId,
@@ -4991,14 +5000,13 @@ mod postgres_backed {
         lease_active: bool,
         evacuation_restore_target: Option<&str>,
     ) -> TestResult {
-        if lease_active && evacuation_restore_target.is_some() {
-            return Err("an evacuation restore takes no lease".into());
-        }
         if let Some(target) = evacuation_restore_target {
             if target != "started" {
                 return Err(format!("the evacuation fixture marks `started`, not {target}").into());
             }
-            insert_evacuation_restoring(pool, sandbox_id).await?;
+            // The evacuation restore claim takes no lease of its own; an
+            // active lease here is a memory drop's seal it kept.
+            insert_evacuation_restoring(pool, sandbox_id, lease_active).await?;
         } else {
             insert_created(pool, sandbox_id, "space", None).await?;
             place_on(pool, sandbox_id, NodeId::new()).await?;
@@ -5173,11 +5181,21 @@ mod postgres_backed {
             return Ok(());
         };
         let pool = &db.pool;
-        let marked = SandboxId::new();
-        insert_restoring_row(pool, marked, 600, false, Some("started")).await?;
+        // With and without a restore lease: the claim keeps a lease the
+        // `suspended` row held, so the marker alone has to shield it.
+        for leased in [false, true] {
+            let marked = SandboxId::new();
+            insert_restoring_row(pool, marked, 600, leased, Some("started")).await?;
 
-        assert!(!list_unrestorable(pool, 60).await?.contains(&marked));
-        assert!(!fail_unrestorable(pool, marked, 60).await?);
+            assert!(
+                !list_unrestorable(pool, 60).await?.contains(&marked),
+                "leased: {leased}"
+            );
+            assert!(
+                !fail_unrestorable(pool, marked, 60).await?,
+                "leased: {leased}"
+            );
+        }
         Ok(())
     }
 

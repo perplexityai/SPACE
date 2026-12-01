@@ -600,6 +600,7 @@ mod postgres_backed {
     };
     use pplx_space_snapshot_store as snapshot_store;
     use pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location;
+    use pplx_space_snapshot_store::orphan_locations::delete_if_orphan;
     use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
     use sqlx::PgPool;
     use time::OffsetDateTime;
@@ -630,9 +631,14 @@ mod postgres_backed {
         /// Whether the suspend snapshot's upload finished (`ready`), or is
         /// still in flight (`creating`).
         snapshot_ready: bool,
-        /// Whether the suspend snapshot's only storage location was orphaned,
-        /// as an operator prune that raced the snapshot's own delete leaves it.
+        /// Whether the suspend snapshot's only storage location was detached
+        /// and stamped orphaned (`snapshot_id = NULL`), as an operator prune
+        /// leaves it when its snapshot delete misses after the detach.
         snapshot_location_orphaned: bool,
+        /// Whether that orphaned location row was then deleted too, as the
+        /// storage sweeper deletes an orphan, leaving the snapshot with no
+        /// location row at all.
+        snapshot_location_deleted: bool,
         last_activity_after_snapshot: bool,
         newer_non_suspend_snapshot: bool,
     }
@@ -655,6 +661,7 @@ mod postgres_backed {
                 durable_suspend_snapshot: true,
                 snapshot_ready: true,
                 snapshot_location_orphaned: false,
+                snapshot_location_deleted: false,
                 last_activity_after_snapshot: false,
                 newer_non_suspend_snapshot: false,
             }
@@ -782,6 +789,9 @@ mod postgres_backed {
                 && !orphan_fork_copy_location(pool, snapshot_id, location_id).await?
             {
                 return Err("the location was not orphaned".into());
+            }
+            if spec.snapshot_location_deleted && !delete_if_orphan(pool, location_id).await? {
+                return Err("the orphaned location was not deleted".into());
             }
         }
         if spec.last_activity_after_snapshot {
@@ -1286,6 +1296,16 @@ mod postgres_backed {
                     ..StaleSandboxSpec::stale(SandboxId::new(), node_id)
                 },
                 "candidate scan must require durable snapshot storage",
+            ),
+            (
+                // The orphaned location was then swept away: no location row
+                // is left for the snapshot.
+                StaleSandboxSpec {
+                    snapshot_location_orphaned: true,
+                    snapshot_location_deleted: true,
+                    ..StaleSandboxSpec::stale(SandboxId::new(), node_id)
+                },
+                "candidate scan must require a storage location",
             ),
             (
                 // The suspend snapshot's upload is still in flight.
