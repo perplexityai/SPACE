@@ -39,14 +39,40 @@
 // control's terminate marks any instance ID. The marks live in memory, so a
 // restart of the fixture forgets them.
 //
+// A scenario that needs Auto Scaling's own view of an instance sets a group
+// model (groups.go) with `space-kind-fake-ec2 groups set`: groups with their
+// scaling sizes and members, each member with any lifecycle state. Auto
+// Scaling then answers a member that is not marked from the model:
+// DescribeAutoScalingInstances reads its lifecycle and group, and an
+// accepted terminate moves it to Terminating:Wait, lowers desiredSize when
+// asked to decrement, and leaves the instance running until the test
+// control's terminate marks it. A decrement at minSize is refused with
+// ValidationError (HTTP 400), as Auto Scaling is observed to refuse it. A
+// member can drop
+// the responses of its next terminates: each is applied, then the
+// connection is closed unanswered, as a response lost on the way back
+// would be. The model is empty by default, and every answer is then the
+// one above; `groups reset` empties it again.
+//
+// The listener's handler records each POST it receives, before checking
+// it, in a bounded log of its service, its action (one this fixture
+// answers, else unrecognised), the instance and decrement once the request
+// names a valid instance, and its outcome (answered, refused or dropped),
+// never its headers or body.
+// `space-kind-fake-ec2 requests -after <seq>` prints the records after a
+// sequence number, so a scenario counts the calls the controller made.
+//
 // The test control listens on loopback only, in plain HTTP, so only a
 // process in the pod reaches it: `space-kind-fake-ec2 terminate <id>...`,
-// `space-kind-fake-ec2 delay <seconds>`, `space-kind-fake-ec2 release <id>`
-// and `space-kind-fake-ec2 state <id>`, run through `kubectl exec`, post to
-// it. The delay applies to the terminations marked after it is set, so a
-// scenario sets it for itself and puts 0 back. Release ends the delay of one
+// `space-kind-fake-ec2 delay <seconds>`, `space-kind-fake-ec2 release <id>`,
+// `space-kind-fake-ec2 state <id>`, `space-kind-fake-ec2 groups
+// set|show|reset` and `space-kind-fake-ec2 requests`, run through `kubectl
+// exec`, post to it. The delay applies to the terminations marked after it
+// is set, so a scenario sets it for itself and puts 0 back. Release ends the delay of one
 // instance already marked, which then reads terminated; state prints what
-// DescribeInstances answers for one instance ID.
+// DescribeInstances answers for one instance ID. `groups show` and
+// `requests` also print the fixture's boot_id, which changes when it
+// restarts and forgets what it held.
 //
 // It checks that a request is signed for EC2, or for Auto Scaling, in the
 // cluster's region, but not the signature itself, and refuses every other action, parameter and
@@ -109,6 +135,10 @@ func main() {
 		err = delayCommand(os.Args[2:])
 	case len(os.Args) > 1 && (os.Args[1] == "release" || os.Args[1] == "state"):
 		err = instanceCommand(os.Args[1], os.Args[2:])
+	case len(os.Args) > 1 && os.Args[1] == "groups":
+		err = groupsCommand(os.Args[2:])
+	case len(os.Args) > 1 && os.Args[1] == "requests":
+		err = requestsCommand(os.Args[2:])
 	default:
 		err = run(os.Args[1:])
 	}
@@ -216,12 +246,16 @@ func run(args []string) error {
 		return err
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	fake := &fakeEC2{region: *region, nodes: nodes, list: list, log: logger, state: newInstances()}
+	fake := &fakeEC2{region: *region, nodes: nodes, list: list, log: logger, state: newInstances(),
+		bootID: newRequestID(), groups: &groups{}, requests: &requestLog{}}
 	controlMux := http.NewServeMux()
 	controlMux.HandleFunc("POST /terminate", fake.controlTerminate)
 	controlMux.HandleFunc("POST /delay", fake.controlDelay)
 	controlMux.HandleFunc("POST /release", fake.controlRelease)
 	controlMux.HandleFunc("POST /state", fake.controlState)
+	controlMux.HandleFunc("POST /groups", fake.controlGroups)
+	controlMux.HandleFunc("POST /groups/state", fake.controlGroupsState)
+	controlMux.HandleFunc("POST /requests", fake.controlRequests)
 	controlSrv := &http.Server{Addr: *control, Handler: controlMux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := controlSrv.ListenAndServe(); err != nil {
@@ -398,6 +432,11 @@ type fakeEC2 struct {
 	list   nodeLister
 	log    *slog.Logger
 	state  *instances
+	// bootID names this run of the fixture; groups and requests live in
+	// memory and die with it.
+	bootID   string
+	groups   *groups
+	requests *requestLog
 }
 
 type instanceState struct {
@@ -431,9 +470,11 @@ type errorResponse struct {
 }
 
 func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r = f.withRecord(r)
 	reqID := newRequestID()
 	entry := []any{"request_id", reqID, "remote", r.RemoteAddr}
 	fail := func(status int, code, message string) {
+		f.noteStatus(r, status)
 		f.log.Warn("refused", append(entry, "status", status, "code", code, "message", message)...)
 		writeXML(w, status, errorResponse{Code: code, Message: message, RequestID: reqID})
 	}
@@ -445,10 +486,11 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	form := r.PostForm
 	entry = append(entry, "action", form.Get("Action"))
+	f.noteAction(r, form.Get("Action"))
 	switch scope := credentialScope(r.Header.Get("Authorization")); scope {
 	case f.region + "/ec2/aws4_request":
 	case f.region + "/autoscaling/aws4_request":
-		f.serveAutoScaling(w, form, reqID, entry, fail)
+		f.serveAutoScaling(w, r, form, reqID, entry, fail)
 		return
 	default:
 		fail(http.StatusUnauthorized, "AuthFailure", fmt.Sprintf("request is not signed for ec2 or autoscaling in %s (scope %q)", f.region, scope))
@@ -462,9 +504,9 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "DescribeInstances":
 		switch form.Get("Filter.1.Name") {
 		case "private-dns-name":
-			f.describeByPrivateDNS(w, form, reqID, entry, fail)
+			f.describeByPrivateDNS(w, r, form, reqID, entry, fail)
 		case "instance-id":
-			f.describeByInstanceID(w, form, reqID, entry, fail)
+			f.describeByInstanceID(w, r, form, reqID, entry, fail)
 		default:
 			fail(http.StatusBadRequest, "InvalidParameterValue", "this fake answers only a private-dns-name or instance-id filter")
 		}
@@ -487,13 +529,13 @@ type terminateInAutoScalingGroupResponse struct {
 }
 
 // serveAutoScaling describes or terminates one explicitly named instance.
-func (f *fakeEC2) serveAutoScaling(w http.ResponseWriter, form url.Values, reqID string, entry []any, fail failFunc) {
+func (f *fakeEC2) serveAutoScaling(w http.ResponseWriter, r *http.Request, form url.Values, reqID string, entry []any, fail failFunc) {
 	if form.Get("Version") != asgVersion {
 		fail(http.StatusBadRequest, "InvalidAction", "this fake answers Auto Scaling only at version "+asgVersion)
 		return
 	}
 	if form.Get("Action") == "DescribeAutoScalingInstances" {
-		f.describeAutoScalingInstance(w, form, reqID, fail)
+		f.describeAutoScalingInstance(w, r, form, reqID, fail)
 		return
 	}
 	if form.Get("Action") != "TerminateInstanceInAutoScalingGroup" {
@@ -513,10 +555,18 @@ func (f *fakeEC2) serveAutoScaling(w http.ResponseWriter, form url.Values, reqID
 		fail(http.StatusBadRequest, "ValidationError", "not an instance ID: "+id)
 		return
 	}
-	switch decrement := form.Get("ShouldDecrementDesiredCapacity"); decrement {
+	decrement := form.Get("ShouldDecrementDesiredCapacity")
+	switch decrement {
 	case "true", "false":
 	default:
 		fail(http.StatusBadRequest, "ValidationError", "ShouldDecrementDesiredCapacity must be true or false, not "+strconv.Quote(decrement))
+		return
+	}
+	f.note(r, func(rec *requestRecord) {
+		rec.InstanceID = strings.Clone(id)
+		rec.Decrement = &[]bool{decrement == "true"}[0]
+	})
+	if f.terminateMember(w, r, id, decrement == "true", reqID, entry, fail) {
 		return
 	}
 	before, err := f.terminate(id)
@@ -528,18 +578,62 @@ func (f *fakeEC2) serveAutoScaling(w http.ResponseWriter, form url.Values, reqID
 		fail(http.StatusServiceUnavailable, "Unavailable", "the Kubernetes API did not answer: "+err.Error())
 		return
 	}
+	f.log.Info("terminated in auto scaling group", append(entry, "status", http.StatusOK, "instance_id", id,
+		"previous_state", before.Name, "decrement_capacity", decrement)...)
+	f.answer(w, r, terminateActivity(id, reqID))
+}
+
+// terminateActivity is the answer to an accepted terminate of id.
+func terminateActivity(id, reqID string) terminateInAutoScalingGroupResponse {
 	resp := terminateInAutoScalingGroupResponse{Xmlns: asgNS, RequestID: reqID}
 	resp.Activity.ActivityID = reqID
 	resp.Activity.Description = "Terminating EC2 instance: " + id
 	resp.Activity.StatusCode = "InProgress"
-	f.log.Info("terminated in auto scaling group", append(entry, "status", http.StatusOK, "instance_id", id,
-		"previous_state", before.Name, "decrement_capacity", form.Get("ShouldDecrementDesiredCapacity"))...)
-	writeXML(w, http.StatusOK, resp)
+	return resp
+}
+
+// terminateMember is Auto Scaling's terminate of a member of the group
+// model that is not marked: its lifecycle moves to Terminating:Wait and the
+// instance keeps running, until the test control's terminate marks it. A
+// decrement that would take the group below its minSize is refused with
+// ValidationError (HTTP 400), as Auto Scaling refuses it, and changes
+// nothing. A response the member drops is applied, then the connection is
+// closed instead of answered. False, having done nothing, for any other
+// instance, which the Nodes answer.
+func (f *fakeEC2) terminateMember(w http.ResponseWriter, r *http.Request, id string, decrement bool, reqID string, entry []any, fail failFunc) bool {
+	// Not atomic with the mark: a scenario marks a member only after the
+	// terminates it watches were answered.
+	if _, marked := f.state.marked(id); marked {
+		return false
+	}
+	t, ok := f.groups.terminate(id, decrement)
+	if !ok {
+		return false
+	}
+	if t.belowMin {
+		fail(http.StatusBadRequest, "ValidationError", fmt.Sprintf("Currently, desiredSize equals minSize (%d). "+
+			"Terminating instance without replacement will violate group's min size constraint. "+
+			"Either set shouldDecrementDesiredCapacity flag to false or lower group's min size.", t.minSize))
+		return true
+	}
+	entry = append(entry, "instance_id", id, "previous_lifecycle", t.previous, "decrement_capacity", decrement,
+		"desired_size", t.desired)
+	if t.drop {
+		f.log.Info("terminated in auto scaling group, response dropped", entry...)
+		f.note(r, func(rec *requestRecord) { rec.Disposition = "dropped" })
+		// Closes the connection (HTTP/1.1) or resets the stream (HTTP/2),
+		// so the caller sees the request fail after it was applied.
+		panic(http.ErrAbortHandler)
+	}
+	f.log.Info("terminated in auto scaling group", append(entry, "status", http.StatusOK)...)
+	f.answer(w, r, terminateActivity(id, reqID))
+	return true
 }
 
 type autoScalingInstance struct {
-	InstanceID     string `xml:"InstanceId"`
-	LifecycleState string `xml:"LifecycleState"`
+	InstanceID           string `xml:"InstanceId"`
+	LifecycleState       string `xml:"LifecycleState"`
+	AutoScalingGroupName string `xml:"AutoScalingGroupName,omitempty"`
 }
 
 type describeAutoScalingInstancesResponse struct {
@@ -549,7 +643,7 @@ type describeAutoScalingInstancesResponse struct {
 	RequestID string                `xml:"ResponseMetadata>RequestId"`
 }
 
-func (f *fakeEC2) describeAutoScalingInstance(w http.ResponseWriter, form url.Values, reqID string, fail failFunc) {
+func (f *fakeEC2) describeAutoScalingInstance(w http.ResponseWriter, r *http.Request, form url.Values, reqID string, fail failFunc) {
 	for param, values := range form {
 		switch param {
 		case "Action", "Version", "InstanceIds.member.1":
@@ -567,6 +661,7 @@ func (f *fakeEC2) describeAutoScalingInstance(w http.ResponseWriter, form url.Va
 		fail(http.StatusBadRequest, "ValidationError", "one explicit instance ID is required")
 		return
 	}
+	f.note(r, func(rec *requestRecord) { rec.InstanceID = strings.Clone(id) })
 	nodes, err := f.list()
 	if err != nil {
 		fail(http.StatusServiceUnavailable, "Unavailable", "the Kubernetes API did not answer: "+err.Error())
@@ -576,15 +671,17 @@ func (f *fakeEC2) describeAutoScalingInstance(w http.ResponseWriter, form url.Va
 	// Match terminate's membership without changing its state.
 	if _, marked := f.state.marked(id); marked {
 		resp.Members = []autoScalingInstance{{InstanceID: id, LifecycleState: "Terminated"}}
+	} else if lifecycle, asg, ok := f.groups.lifecycle(id); ok {
+		resp.Members = []autoScalingInstance{{InstanceID: id, LifecycleState: lifecycle, AutoScalingGroupName: asg}}
 	} else if f.anyIs(nodes, id) {
 		resp.Members = []autoScalingInstance{{InstanceID: id, LifecycleState: "InService"}}
 	}
-	writeXML(w, http.StatusOK, resp)
+	f.answer(w, r, resp)
 }
 
 // describeByPrivateDNS answers a filter on one private-dns-name from the Node
 // of that name.
-func (f *fakeEC2) describeByPrivateDNS(w http.ResponseWriter, form url.Values, reqID string, entry []any, fail failFunc) {
+func (f *fakeEC2) describeByPrivateDNS(w http.ResponseWriter, r *http.Request, form url.Values, reqID string, entry []any, fail failFunc) {
 	name := form.Get("Filter.1.Value.1")
 	for param := range form {
 		switch param {
@@ -615,12 +712,12 @@ func (f *fakeEC2) describeByPrivateDNS(w http.ResponseWriter, form url.Values, r
 		f.log.Info("answered", append(entry, "status", http.StatusOK, "answer", inst.InstanceState.Name,
 			"instance_id", inst.InstanceID)...)
 	}
-	writeXML(w, http.StatusOK, resp)
+	f.answer(w, r, resp)
 }
 
 // describeByInstanceID answers a filter on one instance ID from the Nodes
 // and the instances marked terminated.
-func (f *fakeEC2) describeByInstanceID(w http.ResponseWriter, form url.Values, reqID string, entry []any, fail failFunc) {
+func (f *fakeEC2) describeByInstanceID(w http.ResponseWriter, r *http.Request, form url.Values, reqID string, entry []any, fail failFunc) {
 	id := form.Get("Filter.1.Value.1")
 	for param := range form {
 		switch param {
@@ -634,6 +731,7 @@ func (f *fakeEC2) describeByInstanceID(w http.ResponseWriter, form url.Values, r
 		fail(http.StatusBadRequest, "InvalidParameterValue", "not an instance ID: "+id)
 		return
 	}
+	f.note(r, func(rec *requestRecord) { rec.InstanceID = strings.Clone(id) })
 	if raw := form.Get("MaxResults"); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 5 || n > 1000 {
@@ -652,7 +750,7 @@ func (f *fakeEC2) describeByInstanceID(w http.ResponseWriter, form url.Values, r
 	}
 	f.log.Info("answered", append(entry, "status", http.StatusOK, "instance_id", id,
 		"answer", answerOf(matched))...)
-	writeXML(w, http.StatusOK, resp)
+	f.answer(w, r, resp)
 }
 
 // instancesByID is what DescribeInstances lists for one instance ID: the
