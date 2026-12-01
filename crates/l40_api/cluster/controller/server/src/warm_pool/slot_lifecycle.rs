@@ -10,12 +10,14 @@ use kube::{
 };
 use pplx_space_cluster_pool::{NewPoolSlot, PoolConfig, PoolSlot, PoolSlotState, WarmPoolStore};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sandbox_pod::{NodeGroupPlacement, PodEnvironment};
+use pplx_space_sandbox_pod::{NodeGroupPlacement, PodEnvironment, SandboxPodConfigValues};
 
+use super::node_health::NodeEvictionScope;
 use super::probe::{
     ClaimableSlotMetadata, claimable_slot_metadata, emit_promote_attempt, pod_ip_for_log,
     ready_slot_matches_pod,
 };
+use super::sweeps::record_unhealthy_slot_eviction;
 use super::{
     FINALIZE_AFTER_K8S_MUTATION_TIMEOUT, MAX_WARM_SLOT_OBSERVE_CONCURRENCY, ReconcileSummary,
     Reconciler, TimedIoError, WarmPoolError, cached_warm_pods_by_name, is_not_found_error,
@@ -29,6 +31,7 @@ impl Reconciler {
     pub(super) async fn observe_warming_slots(
         &self,
         config: &PoolConfig,
+        eviction_scope: NodeEvictionScope<'_>,
     ) -> Result<ReconcileSummary, WarmPoolError> {
         let mut summary = ReconcileSummary::default();
         let content_hash = config.content_hash.to_string();
@@ -54,8 +57,14 @@ impl Reconciler {
                 let pod = warm_pods_by_name.get(&slot.pod_name).cloned();
                 let content_hash = content_hash.as_str();
                 async move {
-                    self.observe_warming_slot(config, content_hash, slot, pod.as_deref())
-                        .await
+                    self.observe_warming_slot(
+                        config,
+                        content_hash,
+                        eviction_scope,
+                        slot,
+                        pod.as_deref(),
+                    )
+                    .await
                 }
             })
             .buffer_unordered(MAX_WARM_SLOT_OBSERVE_CONCURRENCY);
@@ -80,6 +89,7 @@ impl Reconciler {
         &self,
         config: &PoolConfig,
         content_hash: &str,
+        eviction_scope: NodeEvictionScope<'_>,
         slot: PoolSlot,
         pod: Option<&pplx_space_api::controllers::substrate::kubernetes::SandboxPodView>,
     ) -> Result<ReconcileSummary, WarmPoolError> {
@@ -96,6 +106,15 @@ impl Reconciler {
                 }
                 return Ok(summary);
             };
+            if self.pod_config.node_services_ready_affinity
+                && let Some(node) = slot.k8s_node_name.as_deref().or_else(|| pod.node_name())
+                && let Some(reason) = eviction_scope.reason(node, &self.pod_config)
+            {
+                if self.delete_slot_pod(&slot).await? {
+                    record_unhealthy_slot_eviction(&mut summary, &slot, node, reason);
+                }
+                return Ok(summary);
+            }
 
             match claimable_slot_metadata(
                 &slot,
@@ -108,6 +127,19 @@ impl Reconciler {
             {
                 ClaimableSlotMetadata::Cancelled => return Err(WarmPoolError::Shutdown),
                 ClaimableSlotMetadata::Ready(metadata) => {
+                    if let Some(reason) =
+                        eviction_scope.reason(&metadata.node_name, &self.pod_config)
+                    {
+                        if self.delete_slot_pod(&slot).await? {
+                            record_unhealthy_slot_eviction(
+                                &mut summary,
+                                &slot,
+                                &metadata.node_name,
+                                reason,
+                            );
+                        }
+                        return Ok(summary);
+                    }
                     self.timed_postgres(
                         "mark-slot-ready",
                         self.store.mark_slot_ready(
@@ -216,6 +248,7 @@ impl Reconciler {
         &self,
         config: &PoolConfig,
         pods: &Api<Pod>,
+        pod_config: &SandboxPodConfigValues,
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<PodEnvironment>,
     ) -> Result<PoolSlot, WarmPoolError> {
@@ -270,7 +303,7 @@ impl Reconciler {
                 }
             }
 
-            let pod = build_pool_pod(&self.pod_config, &slot, node_group_placement, environment);
+            let pod = build_pool_pod(pod_config, &slot, node_group_placement, environment);
             let post_params = PostParams::default();
             let create_fut = timed_io_uncancelled(
                 "create-warming-slot-pod",

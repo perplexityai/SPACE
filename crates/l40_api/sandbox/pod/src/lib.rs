@@ -353,9 +353,12 @@ pub struct SandboxPodConfig<'a> {
     /// legacy weight-100 preferred term. See
     /// [`DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN`].
     pub restore_source_node_hard_pin: bool,
-    /// When true, the pod carries the weighted preferred node-affinity term
-    /// that biases placement away from nodes whose node-local service pods are
-    /// not `Ready`. See [`DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY`].
+    /// When true, on-demand and restore pods carry the weighted preferred
+    /// node-affinity term that biases placement away from nodes whose
+    /// node-local service pods aren't `Ready`, and warm-pool slot pods require
+    /// `space.pplx.net/node-services-ready NotIn ["false"]` so pre-warmed
+    /// capacity never schedules onto a worker with broken node daemons. See
+    /// [`DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY`].
     pub node_services_ready_affinity: bool,
 }
 
@@ -786,6 +789,7 @@ pub struct StoppedMaterialization<'a> {
 
 pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodRequest<'_>) -> Pod {
     let cold_create = matches!(&request, SandboxPodRequest::OnDemand { .. });
+    let is_pooled = matches!(&request, SandboxPodRequest::Pooled { .. });
     let runtime_upgrade = match &request {
         SandboxPodRequest::Restore {
             runtime_upgrade, ..
@@ -1537,17 +1541,25 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                 // scope. Worth revisiting with the disk-pressure owners.
                 ssd_placement_block: config.ssd_headroom_tier_affinity
                     && direct_node_name.is_none(),
+                // Warm-pool slots are background pre-warming with no waiting
+                // caller: placing one on a node whose local daemons are down
+                // burns warming capacity and wedges or breaks adoption. Require
+                // `NotIn ["false"]` on pooled pods (unlabeled nodes still pass)
+                // while keeping interactive on-demand/restore pods on the soft
+                // preference below.
+                node_services_ready_block: config.node_services_ready_affinity && is_pooled,
                 // Soft headroom scoring. Dead weight when a single node is already
                 // the only candidate (direct nodeName or a required source pin).
                 ssd_headroom_tier_bias: config.ssd_headroom_tier_affinity && !single_target_node,
-                // Soft node-local-service readiness bias, suppressed for the
-                // same reason as the headroom scoring: with the candidate set
-                // already pinned to one node (or to a required shortlist whose
-                // scoring must stay owned by the source preference) the term
-                // cannot change the outcome. The API drops not-ready nodes from
-                // the restore shortlist instead, so the signal still applies
-                // there — as a candidate filter rather than a score.
+                // Soft node-local-service readiness bias, suppressed when the
+                // requirement is already enforced as a hard exclusion on pooled
+                // pods or when the candidate set is pinned to one node (or to a
+                // required shortlist whose scoring must stay owned by the
+                // source preference). The API drops not-ready nodes from the
+                // restore shortlist instead, so the signal still applies there
+                // — as a candidate filter rather than a score.
                 node_services_ready_bias: config.node_services_ready_affinity
+                    && !is_pooled
                     && !single_target_node,
             }),
             tolerations,
@@ -1625,6 +1637,7 @@ struct SandboxNodeAffinityInput<'a> {
     required_environment: Option<NodeSelectorRequirement>,
     preferred_dedicated_term: Option<PreferredSchedulingTerm>,
     ssd_placement_block: bool,
+    node_services_ready_block: bool,
     ssd_headroom_tier_bias: bool,
     node_services_ready_bias: bool,
 }
@@ -1641,6 +1654,7 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
         required_environment,
         preferred_dedicated_term,
         ssd_placement_block,
+        node_services_ready_block,
         ssd_headroom_tier_bias,
         node_services_ready_bias,
     } = input;
@@ -1666,6 +1680,7 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
         && required_environment.is_none()
         && preferred_dedicated_term.is_none()
         && !ssd_placement_block
+        && !node_services_ready_block
         && !ssd_headroom_tier_bias
         && !node_services_ready_bias
     {
@@ -1699,6 +1714,9 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
             operator: "NotIn".to_string(),
             values: Some(vec![SSD_PLACEMENT_BLOCKED_VALUE.to_string()]),
         });
+    }
+    if node_services_ready_block {
+        match_expressions.push(node_services_ready_requirement());
     }
     // Required source-node pin / shortlist. Kubernetes validation restricts a
     // `matchFields: metadata.name` requirement to a single value, so a

@@ -48,6 +48,7 @@ pub enum SlotDeleteReason {
     OrphanedReceipt,
     CleanupPending,
     Cordoned,
+    UnhealthyNode,
 }
 
 impl ProbeOutcome {
@@ -120,6 +121,7 @@ impl SlotDeleteReason {
             Self::OrphanedReceipt => "orphaned_receipt",
             Self::CleanupPending => "cleanup_pending",
             Self::Cordoned => "cordoned",
+            Self::UnhealthyNode => "unhealthy_node",
         }
     }
 }

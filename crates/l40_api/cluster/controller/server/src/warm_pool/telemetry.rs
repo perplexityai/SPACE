@@ -22,7 +22,7 @@ impl ReconcileSummary {
     /// forces a decision here when a `ReconcileSummary` field is added, and
     /// the fixed array length forces the new delete reason into every
     /// consumer at once.
-    pub(super) fn delete_counts(&self) -> [(SlotDeleteReason, usize); 9] {
+    pub(super) fn delete_counts(&self) -> [(SlotDeleteReason, usize); 10] {
         let Self {
             enabled_pool_configs: _,
             template_write_annotations: _,
@@ -37,6 +37,7 @@ impl ReconcileSummary {
             deleted_orphaned_receipts,
             deleted_cleanup_pending_slots,
             deleted_cordoned_slots,
+            deleted_unhealthy_node_slots,
             reconciled_slot_counts: _,
             failed_required_operations: _,
         } = *self;
@@ -53,6 +54,10 @@ impl ReconcileSummary {
                 deleted_cleanup_pending_slots,
             ),
             (SlotDeleteReason::Cordoned, deleted_cordoned_slots),
+            (
+                SlotDeleteReason::UnhealthyNode,
+                deleted_unhealthy_node_slots,
+            ),
         ]
     }
 
@@ -85,6 +90,7 @@ impl std::ops::AddAssign for ReconcileSummary {
         self.deleted_orphaned_receipts += rhs.deleted_orphaned_receipts;
         self.deleted_cleanup_pending_slots += rhs.deleted_cleanup_pending_slots;
         self.deleted_cordoned_slots += rhs.deleted_cordoned_slots;
+        self.deleted_unhealthy_node_slots += rhs.deleted_unhealthy_node_slots;
         self.reconciled_slot_counts = rhs.reconciled_slot_counts.or(self.reconciled_slot_counts);
         self.failed_required_operations += rhs.failed_required_operations;
     }
