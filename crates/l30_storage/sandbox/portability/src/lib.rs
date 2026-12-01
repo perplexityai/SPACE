@@ -901,6 +901,13 @@ pub fn restore_retry_source_snapshot_window(sandbox_alias: &str, snapshot_alias:
 /// for a different artifact still blocks stale fallback. A `deleting` row also
 /// blocks fallback until finalization; only failed retries of the same
 /// immutable artifact are ignored.
+///
+/// The marker is also current when no newer full snapshot other than a
+/// `failed` one exists at all ([`no_newer_unfailed_full_snapshot`]), so the
+/// retry of a sandbox the lost-started rollback returned to its marker
+/// accepts it past the kept `failed` rows. That arm only widens: a newer
+/// `creating`, `ready` or `deleting` row, before or after the claim, still
+/// leaves the marker to the windowed rule above.
 pub fn restore_retry_source_snapshot_is_current(
     sandbox_alias: &str,
     snapshot_alias: &str,
@@ -908,9 +915,12 @@ pub fn restore_retry_source_snapshot_is_current(
     let suspend = ArtifactOrigin::Suspend.as_str();
     let source_window = restore_retry_source_snapshot_window(sandbox_alias, snapshot_alias);
     let newer_source_window = restore_retry_source_snapshot_window(sandbox_alias, "newer");
+    let marked = snapshot_is_current_local_artifact(sandbox_alias, snapshot_alias);
+    let no_newer_unfailed = no_newer_unfailed_full_snapshot(sandbox_alias, snapshot_alias);
     format!(
         "({source_window}\n\
-         AND NOT EXISTS (\n\
+         AND (({marked} AND {no_newer_unfailed})\n\
+         OR NOT EXISTS (\n\
              SELECT 1\n\
                FROM snapshots newer\n\
               WHERE newer.sandbox_id = {sandbox_alias}.id\n\
@@ -925,7 +935,7 @@ pub fn restore_retry_source_snapshot_is_current(
                     AND COALESCE(newer.artifact_origin, '{suspend}') =\n\
                         COALESCE({snapshot_alias}.artifact_origin, '{suspend}')\n\
                 )\n\
-         ))"
+         )))"
     )
 }
 
@@ -2211,6 +2221,73 @@ pub fn started_restore_source_absent(sandbox_alias: &str, settle_param: &str) ->
                     OR COALESCE(sn.last_attempt_at, sn.timestamp)\n\
                        >= NOW() - make_interval(secs => {settle_param}::BIGINT)\n\
                 )\n\
+         )"
+    )
+}
+
+/// SQL row condition over `snapshots sn JOIN snapshot_storage_locations ssl
+/// ON ssl.snapshot_id = sn.id`: `sn` is a durable copy of the suspend
+/// artifact the marker of the sandbox aliased as `sandbox_alias` pins, even
+/// though it predates the last recorded activity.
+///
+/// The lost-started give-up uses it to tell "nothing survives" from "the
+/// last suspend survives" once the node that ran the sandbox is gone: in the
+/// second case it rolls the sandbox back to `suspended` on that snapshot
+/// instead of failing it. Started recovery and
+/// [`started_restore_source_absent`] refuse this copy, because restoring it
+/// silently would lose the writes since the wake.
+///
+/// The copy must be the exact marker artifact (identity, kind, `suspend`
+/// origin), `ready`, with a storage location that isn't orphaned, and no
+/// newer full snapshot may exist in any state but `failed`
+/// ([`no_newer_unfailed_full_snapshot`]). Only the marker
+/// qualifies because the suspended restore selectors match by the marker's
+/// artifact identity ([`matching_ready_backup_exists`]), so a newer `ready`
+/// full snapshot vetoes rather than being skipped. The activity clocks are
+/// not compared: callers own the proof that no runtime can still write to
+/// the sandbox.
+pub fn rollback_marker_suspend_backup_matches(sandbox_alias: &str) -> String {
+    let no_newer = no_newer_unfailed_full_snapshot(sandbox_alias, "sn");
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    format!(
+        "(sn.sandbox_id = {sandbox_alias}.id\n\
+                AND ssl.orphaned_at IS NULL\n\
+                AND {sandbox_alias}.current_local_artifact_origin = '{suspend}'\n\
+                AND sn.local_artifact_id = {sandbox_alias}.current_local_artifact_id\n\
+                AND sn.artifact_kind = {sandbox_alias}.current_local_artifact_kind\n\
+                AND sn.type = 'full'\n\
+                AND sn.state = 'ready'\n\
+                AND (sn.artifact_origin IS NULL OR sn.artifact_origin = '{suspend}')\n\
+                AND {no_newer})"
+    )
+}
+
+/// SQL fragment: no full snapshot newer than `{snapshot_alias}` exists in any
+/// state but `failed`.
+///
+/// This is the one rule for a sandbox the lost-started rollback returned to
+/// its marker: a `failed` full snapshot holds no restorable bytes and never
+/// supersedes a `ready` marker, while a newer `creating` (bytes may still
+/// land), `ready` or `deleting` one does. The rollback keeps the newer `failed` rows, so
+/// every selector such a sandbox passes through on its way back to `started`
+/// applies this fragment to the marker: the rollback itself
+/// ([`rollback_marker_suspend_backup_matches`]), the `restoring` source check
+/// ([`restore_retry_source_snapshot_is_current`]; a wake claims `restoring`
+/// before it plans, so its first restore uses it as well as any retry), and
+/// started recovery's source selection. The suspended selector matches the
+/// marker by identity and compares no newer rows. Only apply it where the
+/// candidate is the marker:
+/// for any other row a newer `failed` one can be the current suspend whose
+/// upload failed, and [`no_newer_full_snapshot`] must veto.
+pub fn no_newer_unfailed_full_snapshot(sandbox_alias: &str, snapshot_alias: &str) -> String {
+    format!(
+        "NOT EXISTS (\n\
+             SELECT 1\n\
+               FROM snapshots newer\n\
+              WHERE newer.sandbox_id = {sandbox_alias}.id\n\
+                AND newer.type = 'full'\n\
+                AND newer.state <> 'failed'\n\
+                AND newer.timestamp > {snapshot_alias}.timestamp\n\
          )"
     )
 }

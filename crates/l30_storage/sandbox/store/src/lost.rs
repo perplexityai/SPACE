@@ -11,13 +11,14 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use pplx_space_sandbox_portability::{
-    inflight_suspend_upload_from_other_node_exists, snapshot_durable_for_source_release,
-    started_restore_source_absent,
+    inflight_suspend_upload_from_other_node_exists, rollback_marker_suspend_backup_matches,
+    snapshot_durable_for_source_release, started_restore_source_absent,
 };
 use pplx_space_sandbox_residency::{
     active_execution_bound_elsewhere, active_inflight_start_execution_exists,
 };
 use pplx_space_sql_locator::sql;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Quiet period a same-node `creating` snapshot row must have sat without a
@@ -182,6 +183,204 @@ where
         .await?
         .rows_affected();
     Ok(flipped == 1)
+}
+
+/// What [`roll_back_started_to_suspend`] rolled a lost started sandbox back
+/// to, for the event and log that record the rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LostStartedRollback {
+    /// When the suspend snapshot the sandbox now restores from was taken.
+    pub snapshot_timestamp: OffsetDateTime,
+    /// The latest of `last_command_at` and `last_access_at` before the
+    /// rollback: activity after `snapshot_timestamp` up to here is what died
+    /// with the node. `None` when neither clock was set.
+    pub last_activity_at: Option<OffsetDateTime>,
+}
+
+impl LostStartedRollback {
+    /// Seconds of activity after the snapshot that died with the node, or
+    /// `None` when neither activity clock was set.
+    pub fn lost_window_secs(&self) -> Option<u64> {
+        self.last_activity_at.map(|last| {
+            (last - self.snapshot_timestamp)
+                .whole_seconds()
+                .max(0)
+                .unsigned_abs()
+        })
+    }
+}
+
+/// The guarded rollback of a lost `started` sandbox to `suspended` on the
+/// durable copy of the suspend it last woke from. Returns what it rolled back
+/// to, or `None` when a guard refused.
+///
+/// Same guards as [`mark_started_lost`], plus a marker snapshot that matches
+/// [`rollback_marker_suspend_backup_matches`], chosen once in `pre`. The
+/// write mirrors the drain's pod-less revert: `suspended`, unplaced, no
+/// target node, `placement_changed_at` cleared, and the marker kept, so the
+/// next wake restores exactly that artifact.
+///
+/// `last_command_at` and `last_access_at` are moved back to the snapshot's
+/// timestamp when they are past it (NULL stays NULL), so started recovery's
+/// stale guard accepts the marker again if the re-woken pod is lost before
+/// any new activity. `last_used_at` is left alone: idle timers read it.
+///
+/// The caller owns the sandbox row lock, the re-check that the node is
+/// still gone, and, in the same transaction, failing the gone node's quiet
+/// uploads and retiring the executions, backup-queue rows and port
+/// exposures.
+///
+/// The caller must pass its open transaction.
+pub async fn roll_back_started_to_suspend<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    source_node_id: NodeId,
+    generation: i64,
+    dead_upload_settle: Duration,
+) -> Result<Option<LostStartedRollback>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    /// Built once: every input is a literal or a bind placeholder.
+    static ROLL_BACK_STARTED: LazyLock<String> = LazyLock::new(|| {
+        let no_restore_source = started_restore_source_absent("s", "$4");
+        let marker = rollback_marker_suspend_backup_matches("s");
+        sql!(
+            format!(
+                "WITH pre AS (
+                     SELECT s.id,
+                            NULLIF(
+                                GREATEST(
+                                    COALESCE(s.last_command_at, '-infinity'::timestamptz),
+                                    COALESCE(s.last_access_at, '-infinity'::timestamptz)
+                                ),
+                                '-infinity'::timestamptz
+                            ) AS last_activity_at,
+                            marker.timestamp AS marker_timestamp
+                       FROM sandboxes s
+                       CROSS JOIN LATERAL (
+                           SELECT sn.timestamp
+                             FROM snapshots sn
+                             JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
+                            WHERE {marker}
+                            ORDER BY sn.timestamp DESC, sn.id DESC
+                            LIMIT 1
+                       ) marker
+                      WHERE s.id = $1
+                 )
+                 UPDATE sandboxes s
+                    SET lifecycle = 'suspended',
+                        placement = 'unplaced',
+                        active_node_id = NULL,
+                        command_ready_pending = FALSE,
+                        target_node_id = NULL,
+                        placement_changed_at = NULL,
+                        last_command_at = CASE
+                            WHEN s.last_command_at > pre.marker_timestamp
+                                THEN pre.marker_timestamp
+                            ELSE s.last_command_at
+                        END,
+                        last_access_at = CASE
+                            WHEN s.last_access_at > pre.marker_timestamp
+                                THEN pre.marker_timestamp
+                            ELSE s.last_access_at
+                        END
+                   FROM pre
+                  WHERE s.id = pre.id
+                    AND s.managed_by = $5
+                    AND s.lifecycle = 'started'
+                    AND s.active_node_id = $2
+                    AND EXISTS (
+                        SELECT 1
+                          FROM sandbox_k8s_executions e
+                         WHERE e.sandbox_id = s.id
+                           AND e.active
+                           AND e.state = 'recovery_failed'
+                           AND e.generation = $3
+                           AND NULLIF(BTRIM(e.pod_uid), '') IS NULL
+                           AND e.pod_ip IS NULL
+                           AND e.k8s_node_name IS NULL
+                    )
+                    AND {no_restore_source}
+                  RETURNING pre.marker_timestamp,
+                    pre.last_activity_at"
+            )
+            .as_str()
+        )
+    });
+    let row: Option<(OffsetDateTime, Option<OffsetDateTime>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(ROLL_BACK_STARTED.as_str()))
+            .bind(sandbox_id)
+            .bind(source_node_id)
+            .bind(generation)
+            .bind(dead_upload_settle.as_secs().cast_signed())
+            .bind(SubstrateKind::Kubernetes)
+            .fetch_optional(tx.into_sqlx())
+            .await?;
+    Ok(row.map(
+        |(snapshot_timestamp, last_activity_at)| LostStartedRollback {
+            snapshot_timestamp,
+            last_activity_at,
+        },
+    ))
+}
+
+/// Drop `node_local_backup_pending` rows for `sandbox_id` on the gone
+/// `node_id`, in the lost-started rollback's transaction. The node can no
+/// longer upload what they name, and the rolled-back row restores from the
+/// marker's durable copy instead.
+///
+/// The caller must pass its open transaction.
+pub async fn drop_rolled_back_backup_pending<C>(
+    tx: &mut C,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    sqlx::query(sql!(
+        "DELETE FROM node_local_backup_pending
+          WHERE node_id = $1 AND sandbox_id = $2"
+    ))
+    .bind(node_id)
+    .bind(sandbox_id)
+    .execute(tx.into_sqlx())
+    .await?;
+    Ok(())
+}
+
+/// Whether `node_id` or `sandbox_id`'s runtime on it has reported within
+/// `grace` of the database clock: a node-state publication refreshed the
+/// node's status snapshot, or a publication from that node changed the
+/// sandbox's observed state. Positive evidence that the node is alive, which
+/// the absence checks can't rule out. Both rows cascade with the node row, so
+/// a deleted node row has none. Two primary-key reads
+/// (`node_status_snapshots_pkey`, `sandbox_observed_states_pkey`).
+pub async fn source_reported_within(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    grace: Duration,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+                    SELECT 1 FROM node_status_snapshots
+                     WHERE node_id = $2
+                       AND reachable
+                       AND observed_at > NOW() - make_interval(secs => $3::BIGINT)
+                ) OR EXISTS (
+                    SELECT 1 FROM sandbox_observed_states
+                     WHERE sandbox_id = $1
+                       AND node_id = $2
+                       AND observed_at > NOW() - make_interval(secs => $3::BIGINT)
+                )"
+    ))
+    .bind(sandbox_id)
+    .bind(node_id)
+    .bind(grace.as_secs().cast_signed())
+    .fetch_one(executor.into_sqlx())
+    .await?)
 }
 
 /// Unplace sandboxes just flipped to `failed` as lost: `unplaced` with no

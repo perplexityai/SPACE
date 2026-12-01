@@ -48,13 +48,19 @@
 //!   wrong region or account, from failing the sandboxes of a live node.
 //!   A cold or empty reflector defers every registered candidate.
 //!
-//! A gone source node flips the sandbox to `failed`, retires its execution,
-//! and emits `sandbox_lost` and `sandbox_failed` events. The flip re-checks
-//! every scan condition under the sandbox row lock, so a wake that re-armed
-//! the execution in the meantime, a node re-registration, or a snapshot that
-//! became ready all refuse it. Once the sandbox is `failed`, wakes answer
-//! with the terminal-lifecycle rejection instead of re-running recovery, and
-//! the node row stops being pinned for `orphaned_nodes`.
+//! A gone source node first tries to roll the sandbox back. A `started` row
+//! keeps the marker of the suspend it last woke from, and only the writes
+//! since that wake lived on the dead node. When the marker's copy is `ready`
+//! and stored with no newer full snapshot other than a `failed` one
+//! ([`pplx_space_sandbox_portability::rollback_marker_suspend_backup_matches`]),
+//! the sandbox goes back to `suspended`, unplaced, with the marker kept, and
+//! `sandbox_lost` (`to_state:suspended`) is emitted; the next wake restores
+//! that snapshot. Otherwise it flips to `failed` with `sandbox_lost` and
+//! `sandbox_failed`, and wakes get the terminal-lifecycle rejection. Either
+//! flip re-checks every scan condition under the sandbox row lock, so a wake
+//! that re-armed the execution, a node re-registration, or a snapshot that
+//! became ready refuses it. Either way the node row stops being pinned for
+//! `orphaned_nodes`.
 //!
 //! ## Gating
 //!
@@ -169,6 +175,123 @@ impl SourceNode {
     }
 }
 
+/// What [`LostStartedSink::mark_lost`] did with a candidate whose source
+/// node is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostDisposition {
+    /// A guard refused; the row is unchanged.
+    Refused,
+    /// The source node, or the sandbox's runtime on it, reported within the
+    /// absence grace; the row is unchanged until it stops.
+    SourceReporting,
+    /// Reverted to `suspended` on the durable copy of the suspend it last
+    /// woke from. Activity after that snapshot died with the node.
+    RolledBack(pplx_space_sandbox_store::lost::LostStartedRollback),
+    /// Flipped to `failed`: no durable copy of the sandbox survives.
+    Failed,
+}
+
+/// Client-side bound on each sink call, for waits the server-side
+/// `statement_timeout` and `lock_timeout` (see `store.rs`) don't cover, such
+/// as a pooled connection. It bounds the whole scan, but a give-up only up to
+/// its `COMMIT` ([`before_commit`]), so a committed flip always records its
+/// event and outcome. A call past it is dropped, rolling its transaction
+/// back.
+pub(super) const DB_CALL_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Runs the part of [`LostStartedSink::mark_lost`] before its `COMMIT`,
+/// acquiring the connection included, under [`DB_CALL_DEADLINE`]. Dropping
+/// the work at the deadline drops its uncommitted transaction.
+pub(super) async fn before_commit<T>(
+    work: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, sqlx::Error> {
+    match timeout(DB_CALL_DEADLINE, work).await {
+        Ok(result) => result,
+        Err(_) => Err(deadline_exceeded("mark_lost")),
+    }
+}
+
+fn deadline_exceeded(call: &str) -> sqlx::Error {
+    sqlx::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "lost_started_sandboxes: {call} exceeded its {}s deadline",
+            DB_CALL_DEADLINE.as_secs()
+        ),
+    ))
+}
+
+/// The sink call a tick skipped, the `stage` tag of
+/// `cluster_reconciler.lost_started.skipped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipStage {
+    /// [`LostStartedSink::list_candidates`]: the whole tick is skipped.
+    Scan,
+    /// [`LostStartedSink::mark_lost`]: that candidate is skipped until the
+    /// next sweep reaches it.
+    GiveUp,
+}
+
+impl SkipStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::GiveUp => "give_up",
+        }
+    }
+}
+
+/// Why a sink call was skipped, the `reason` tag of
+/// `cluster_reconciler.lost_started.skipped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// Postgres cancelled it at its `statement_timeout` (`57014`), or it ran
+    /// past [`DB_CALL_DEADLINE`].
+    Timeout,
+    /// A lock wait ran past its `lock_timeout` (`55P03`).
+    LockTimeout,
+    /// Any other error.
+    Error,
+}
+
+impl SkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::LockTimeout => "lock_timeout",
+            Self::Error => "error",
+        }
+    }
+
+    fn of(err: &sqlx::Error) -> Self {
+        use pplx_space_postgres_pool::contention;
+        if contention::is_query_canceled(err) {
+            Self::Timeout
+        } else if contention::is_lock_not_available(err) {
+            Self::LockTimeout
+        } else if matches!(err, sqlx::Error::PoolTimedOut)
+            || matches!(err, sqlx::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
+        {
+            Self::Timeout
+        } else {
+            Self::Error
+        }
+    }
+}
+
+/// Logs and counts a skipped sink call, so a scan or a give-up that keeps
+/// aborting shows up as a rising `cluster_reconciler.lost_started.skipped`
+/// rather than a silently stalled sweep.
+fn record_skip(stage: SkipStage, reason: SkipReason, err: &sqlx::Error) {
+    tracing::warn!(
+        stage = stage.as_str(),
+        reason = reason.as_str(),
+        error = %err,
+        "lost_started_sandboxes: sink call aborted; skipped"
+    );
+    metrics::lost_started_skipped(stage.as_str(), reason.as_str());
+}
+
 pub trait LostStartedSink: Send + Sync + 'static {
     /// Up to `limit` candidates with `sandboxes.id > after`, ordered by id.
     fn list_candidates(
@@ -177,27 +300,45 @@ pub trait LostStartedSink: Send + Sync + 'static {
         after: Option<SandboxId>,
     ) -> impl std::future::Future<Output = Result<Vec<LostCandidate>, sqlx::Error>> + Send;
 
-    /// Flip the candidate to `failed`, once the tick established its source
-    /// node is gone, if every scan condition still holds and the node is still
-    /// gone the way `candidate.source_node` describes: no row for
-    /// [`SourceNode::RowDeleted`], or the scanned uid outside any drain for
-    /// [`SourceNode::Registered`]. `Ok(false)` means a guard refused.
+    /// Give up on the candidate's running state, once the tick established
+    /// its source node is gone, if every scan condition still holds and the
+    /// node is still gone the way `candidate.source_node` describes: no row
+    /// for [`SourceNode::RowDeleted`], or the scanned uid outside any drain
+    /// for [`SourceNode::Registered`].
+    ///
+    /// When the suspend the sandbox last woke from still has a durable copy,
+    /// the sandbox is rolled back to `suspended` on it
+    /// ([`LostDisposition::RolledBack`]); otherwise it is flipped to `failed`
+    /// ([`LostDisposition::Failed`]). [`LostDisposition::Refused`] means a
+    /// guard refused.
+    ///
+    /// The caller sets no deadline of its own: the sink bounds the work
+    /// before its `COMMIT` with [`before_commit`], and always records a
+    /// committed give-up.
     fn mark_lost(
         &self,
         candidate: &LostCandidate,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<LostDisposition, sqlx::Error>> + Send;
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TickReport {
     pub scanned: u32,
+    /// Flipped to `failed`.
     pub marked_lost: u32,
+    /// Rolled back to `suspended` on their last durable suspend snapshot.
+    pub rolled_back: u32,
     pub source_live: u32,
+    /// Gone by every absence check, but the node still reports.
+    pub source_reporting: u32,
     pub unverifiable: u32,
     pub lookup_errors: u32,
     pub cas_lost: u32,
     pub rate_limited: u32,
     pub errors: u32,
+    /// Set when the candidate scan failed or ran past its deadline, so the
+    /// tick did nothing.
+    pub scan_skipped: Option<SkipReason>,
 }
 
 /// Whether a candidate's source node is gone. Answers are cached per node
@@ -244,14 +385,22 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
 
     pub async fn tick(&mut self) -> TickReport {
         let mut report = TickReport::default();
-        let candidates = match self
-            .sink
-            .list_candidates(self.config.batch_size, self.scan_after)
-            .await
+        // A scan that fails or runs long skips the whole tick rather than
+        // retrying it, so a slow scan never adds load to a struggling
+        // Postgres; the skip is counted so a repeat is visible.
+        let candidates = match timeout(
+            DB_CALL_DEADLINE,
+            self.sink
+                .list_candidates(self.config.batch_size, self.scan_after),
+        )
+        .await
+        .unwrap_or_else(|_| Err(deadline_exceeded("list_candidates")))
         {
             Ok(rows) => rows,
             Err(err) => {
-                tracing::warn!(error = %err, "lost_started_sandboxes: list_candidates failed");
+                let reason = SkipReason::of(&err);
+                record_skip(SkipStage::Scan, reason, &err);
+                report.scan_skipped = Some(reason);
                 return report;
             }
         };
@@ -281,7 +430,7 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
         for candidate in candidates {
             // Checked before the lookup, so a capped tick spends no EC2 calls
             // on candidates it can't act on.
-            if report.marked_lost >= self.config.max_lost_per_tick {
+            if report.marked_lost + report.rolled_back >= self.config.max_lost_per_tick {
                 report.rate_limited += 1;
                 continue;
             }
@@ -295,7 +444,39 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
                 .await;
             let (outcome, reason) = match verdict {
                 CachedVerdict::Gone => match self.sink.mark_lost(&candidate).await {
-                    Ok(true) => {
+                    Ok(LostDisposition::RolledBack(rollback)) => {
+                        report.rolled_back += 1;
+                        let lost_window_secs = rollback.lost_window_secs();
+                        let snapshot_age_secs = (time::OffsetDateTime::now_utc()
+                            - rollback.snapshot_timestamp)
+                            .whole_seconds()
+                            .max(0)
+                            .unsigned_abs();
+                        OutcomeEvent::stale_restore_after_node_loss(
+                            lost_window_secs,
+                            snapshot_age_secs,
+                        );
+                        OutcomeEvent::lost_started_sandbox(
+                            LostStartedOutcome::RolledBackSourceNodeGone,
+                        )
+                        .age_secs(snapshot_age_secs)
+                        .detail(format!(
+                            "restore_mode=stale_after_node_loss snapshot_timestamp={} \
+                             lost_window_secs={}",
+                            rollback.snapshot_timestamp,
+                            lost_window_secs
+                                .map_or_else(|| "unknown".to_string(), |s| s.to_string()),
+                        ))
+                        .reason(candidate.source_node.gone_reason())
+                        .sandbox_id(candidate.sandbox_id)
+                        .generation(candidate.generation)
+                        .node(candidate.source_node_id.to_string())
+                        // The store logs the rollback at `warn` with the lost
+                        // window; this line would repeat it.
+                        .debug();
+                        continue;
+                    }
+                    Ok(LostDisposition::Failed) => {
                         report.marked_lost += 1;
                         OutcomeEvent::lost_started_sandbox(
                             LostStartedOutcome::GaveUpSourceNodeGone,
@@ -307,12 +488,17 @@ impl<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L
                         .warn();
                         continue;
                     }
-                    Ok(false) => {
+                    Ok(LostDisposition::Refused) => {
                         report.cas_lost += 1;
                         (LostStartedOutcome::CasLost, None)
                     }
+                    Ok(LostDisposition::SourceReporting) => {
+                        report.source_reporting += 1;
+                        (LostStartedOutcome::Deferred, Some("source_node_reporting"))
+                    }
                     Err(err) => {
                         report.errors += 1;
+                        record_skip(SkipStage::GiveUp, SkipReason::of(&err), &err);
                         OutcomeEvent::lost_started_sandbox(LostStartedOutcome::Error)
                             .sandbox_id(candidate.sandbox_id)
                             .generation(candidate.generation)
@@ -519,11 +705,13 @@ pub async fn run<S: LostStartedSink, L: InstanceLookup, P: KubeNodePresence>(
                     scanned = report.scanned,
                     marked_lost = report.marked_lost,
                     source_live = report.source_live,
+                    source_reporting = report.source_reporting,
                     unverifiable = report.unverifiable,
                     lookup_errors = report.lookup_errors,
                     cas_lost = report.cas_lost,
                     rate_limited = report.rate_limited,
                     errors = report.errors,
+                    scan_skipped = report.scan_skipped.map(SkipReason::as_str),
                     "lost_started_sandboxes tick complete"
                 );
                 metrics::loop_latency(Loop::LostStartedSandboxes, started);

@@ -1,21 +1,36 @@
 //! Postgres-backed [`super::LostStartedSink`].
 
+use std::time::Duration;
+
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::SnapshotId;
 
-use pplx_space_events::{SandboxEventDetails, SandboxEventTrigger};
+use pplx_space_events::{
+    SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
+    SandboxRestoreProvenance,
+};
 use pplx_space_node_registration_store::locks;
+use pplx_space_postgres_pool::TxSettings as _;
 use pplx_space_sandbox_store::lost::{
-    DEAD_UPLOAD_SETTLE, mark_started_lost, started_lost_candidates, write_off_lost_sandboxes,
+    DEAD_UPLOAD_SETTLE, LostStartedRollback, drop_rolled_back_backup_pending, mark_started_lost,
+    roll_back_started_to_suspend, source_reported_within, started_lost_candidates,
+    write_off_lost_sandboxes,
 };
 use pplx_space_sandbox_store::row_locks;
 use pplx_space_snapshot_store::lost::{
     fail_quiet_full_uploads_from_node, lock_creating_full_uploads,
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
-use super::{LostCandidate, LostStartedSink, SourceNode};
+use super::{LostCandidate, LostDisposition, LostStartedSink, SourceNode, before_commit};
 use crate::gone_node_write_off::{emit_lost_and_failed, node_identity_holds};
+use crate::node_drain::store::retire_reverted_resident;
+use crate::reconcile_queue_gc::detector::DEFAULT_ABSENCE_GRACE;
+
+/// `lock_timeout` for each lock the give-up takes.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// `statement_timeout` for the candidate scan and each give-up statement.
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct LostStartedDbStore {
     pool: PgPool,
@@ -33,7 +48,13 @@ impl LostStartedSink for LostStartedDbStore {
         limit: u32,
         after: Option<SandboxId>,
     ) -> Result<Vec<LostCandidate>, sqlx::Error> {
-        let rows = started_lost_candidates(&self.pool, after, limit, DEAD_UPLOAD_SETTLE).await?;
+        // The scan walks every `started` row before its LIMIT, so bound it on
+        // the server: a slow scan is cancelled and the tick skipped, rather
+        // than held until the role's own `statement_timeout`.
+        let mut tx = self.pool.begin().await?;
+        tx.set_local_statement_timeout(STATEMENT_TIMEOUT).await?;
+        let rows = started_lost_candidates(&mut *tx, after, limit, DEAD_UPLOAD_SETTLE).await?;
+        tx.commit().await?;
         Ok(rows
             .into_iter()
             .map(|row| {
@@ -55,9 +76,59 @@ impl LostStartedSink for LostStartedDbStore {
             .collect())
     }
 
-    async fn mark_lost(&self, candidate: &LostCandidate) -> Result<bool, sqlx::Error> {
+    async fn mark_lost(&self, candidate: &LostCandidate) -> Result<LostDisposition, sqlx::Error> {
+        // Only the work before `COMMIT` runs under the client deadline. A
+        // `COMMIT` that returns has flipped the row, so its event is always
+        // emitted after it; a deadline firing in between would leave a
+        // changed row with no record of why.
+        match before_commit(self.decide(candidate)).await? {
+            Decision::Refused => Ok(LostDisposition::Refused),
+            Decision::SourceReporting => Ok(LostDisposition::SourceReporting),
+            Decision::RollBack(tx, rollback) => {
+                tx.commit().await?;
+                emit_rolled_back(candidate, rollback);
+                Ok(LostDisposition::RolledBack(rollback))
+            }
+            Decision::Fail(tx) => {
+                tx.commit().await?;
+                let node_id = candidate.source_node_id;
+                let details = SandboxEventDetails::default()
+                    .with_from_state("started")
+                    .with_to_state("failed")
+                    .source_node_id(node_id.to_string())
+                    .execution_generation(candidate.generation.to_string())
+                    .reason(candidate.source_node.gone_reason())
+                    .trigger(SandboxEventTrigger::System);
+                emit_lost_and_failed(candidate.sandbox_id, details, "lost_started_sandboxes");
+                Ok(LostDisposition::Failed)
+            }
+        }
+    }
+}
+
+/// What [`LostStartedDbStore::decide`] staged, still uncommitted.
+enum Decision {
+    /// A guard refused; the transaction is rolled back.
+    Refused,
+    /// The source node still reports; the transaction is rolled back.
+    SourceReporting,
+    /// Revert to `suspended` on the snapshot.
+    RollBack(Transaction<'static, Postgres>, LostStartedRollback),
+    /// Flip to `failed`.
+    Fail(Transaction<'static, Postgres>),
+}
+
+impl LostStartedDbStore {
+    /// Everything [`LostStartedSink::mark_lost`] does before its `COMMIT`.
+    async fn decide(&self, candidate: &LostCandidate) -> Result<Decision, sqlx::Error> {
         let node_id = candidate.source_node_id;
         let mut tx = self.pool.begin().await?;
+        // Each lock wait and statement is bounded, so a row contended by the
+        // API or the drain fails this candidate (`55P03` or `57014`) instead
+        // of holding the node share lock until the role's timeout. The tick
+        // counts the error and moves on; the next tick retries the candidate.
+        tx.set_local_lock_timeout(LOCK_TIMEOUT).await?;
+        tx.set_local_statement_timeout(STATEMENT_TIMEOUT).await?;
 
         // Re-check that the node is gone the way the scan found it, before
         // taking the sandbox lock: pod placement and the drained-node give-up
@@ -82,7 +153,29 @@ impl LostStartedSink for LostStartedDbStore {
         };
         if !gone {
             tx.rollback().await?;
-            return Ok(false);
+            return Ok(Decision::Refused);
+        }
+        // Absence from the reflector, EC2 and the API server isn't silence
+        // from the node itself. A node, or this sandbox's runtime on it, that
+        // reported within the same grace the reflector absence must outlast
+        // defers both outcomes; a dead node stops reporting, so a real loss
+        // only waits out the grace it already waited. The exclusive
+        // observation lock, taken before the sandbox row as the orphan
+        // reconciler takes it, makes a publication of this sandbox either
+        // visible to the read below or wait for this transaction, so none can
+        // land between the read and the flip.
+        pplx_space_sandbox_store::orphan::lock_orphan_observation(&mut *tx, candidate.sandbox_id)
+            .await?;
+        if source_reported_within(
+            &mut *tx,
+            candidate.sandbox_id,
+            node_id,
+            DEFAULT_ABSENCE_GRACE,
+        )
+        .await?
+        {
+            tx.rollback().await?;
+            return Ok(Decision::SourceReporting);
         }
 
         // Started recovery's claim takes the sandbox row lock before it re-arms
@@ -92,7 +185,7 @@ impl LostStartedSink for LostStartedDbStore {
         let locked = row_locks::lock_lifecycle(&mut *tx, candidate.sandbox_id).await?;
         if locked.as_deref() != Some("started") {
             tx.rollback().await?;
-            return Ok(false);
+            return Ok(Decision::Refused);
         }
 
         // Lock the sandbox's in-flight uploads before the flip evaluates its
@@ -107,6 +200,40 @@ impl LostStartedSink for LostStartedDbStore {
         let _locked_uploads: Vec<SnapshotId> =
             lock_creating_full_uploads(&mut *tx, candidate.sandbox_id).await?;
 
+        // Fail the gone node's dead uploads before either flip reads the
+        // snapshots. Their worker died with the instance, so a row quiet for
+        // the settle window can't finalize; failing it first keeps it from
+        // blocking the rollback below, which refuses any newer full snapshot
+        // that isn't `failed`. Rows still inside the window are untouched
+        // and keep vetoing both flips. A transaction that flips nothing rolls
+        // this back with everything else.
+        fail_quiet_full_uploads_from_node(
+            &mut *tx,
+            node_id,
+            &[candidate.sandbox_id],
+            DEAD_UPLOAD_SETTLE,
+        )
+        .await?;
+
+        // Prefer the rollback. The writes since the sandbox last woke died
+        // with the node, but the suspend it woke from is usually still in
+        // object storage. Reverting to `suspended` on that copy keeps
+        // everything up to the suspend; failing the sandbox would throw it
+        // away too.
+        if let Some(rollback) = roll_back_started_to_suspend(
+            &mut *tx,
+            candidate.sandbox_id,
+            node_id,
+            candidate.generation,
+            DEAD_UPLOAD_SETTLE,
+        )
+        .await?
+        {
+            drop_rolled_back_backup_pending(&mut *tx, node_id, candidate.sandbox_id).await?;
+            retire_reverted_resident(&mut tx, candidate.sandbox_id).await?;
+            return Ok(Decision::RollBack(tx, rollback));
+        }
+
         if !mark_started_lost(
             &mut *tx,
             candidate.sandbox_id,
@@ -117,26 +244,43 @@ impl LostStartedSink for LostStartedDbStore {
         .await?
         {
             tx.rollback().await?;
-            return Ok(false);
+            return Ok(Decision::Refused);
         }
-        fail_quiet_full_uploads_from_node(
-            &mut *tx,
-            node_id,
-            &[candidate.sandbox_id],
-            DEAD_UPLOAD_SETTLE,
-        )
-        .await?;
         write_off_lost_sandboxes(&mut *tx, node_id, &[candidate.sandbox_id]).await?;
-        tx.commit().await?;
-
-        let details = SandboxEventDetails::default()
-            .with_from_state("started")
-            .with_to_state("failed")
-            .source_node_id(node_id.to_string())
-            .execution_generation(candidate.generation.to_string())
-            .reason(candidate.source_node.gone_reason())
-            .trigger(SandboxEventTrigger::System);
-        emit_lost_and_failed(candidate.sandbox_id, details, "lost_started_sandboxes");
-        Ok(true)
+        Ok(Decision::Fail(tx))
     }
+}
+
+/// Record a rollback: the sandbox event that says the sandbox is `suspended`
+/// again, and a warning with the window of activity that died with the node,
+/// so the loss is visible per sandbox rather than only as a count.
+fn emit_rolled_back(candidate: &LostCandidate, rollback: LostStartedRollback) {
+    tracing::warn!(
+        sandbox_id = %candidate.sandbox_id,
+        source_node_id = %candidate.source_node_id,
+        generation = candidate.generation,
+        reason = candidate.source_node.gone_reason(),
+        snapshot_timestamp = %rollback.snapshot_timestamp,
+        last_activity_at = ?rollback.last_activity_at,
+        lost_window_secs = ?rollback.lost_window_secs(),
+        "lost_started_sandboxes: source node gone; rolled the sandbox back to its last \
+         durable suspend snapshot"
+    );
+    let details = SandboxEventDetails::default()
+        .with_from_state("started")
+        .with_to_state("suspended")
+        .source_node_id(candidate.source_node_id.to_string())
+        .execution_generation(candidate.generation.to_string())
+        .reason(candidate.source_node.gone_reason())
+        .operation("lost_started_sandboxes_rollback")
+        .restore_provenance(SandboxRestoreProvenance::StaleAfterNodeLoss)
+        .trigger(SandboxEventTrigger::System);
+    // `sandbox_lost`, not a suspend event: the running state was lost, and
+    // the sandbox lands in `suspended` only because its last suspend survives.
+    SandboxEvent::new(
+        candidate.sandbox_id,
+        SandboxEventType::SandboxLost,
+        SandboxEventSource::ClusterController,
+    )
+    .emit_with(details);
 }

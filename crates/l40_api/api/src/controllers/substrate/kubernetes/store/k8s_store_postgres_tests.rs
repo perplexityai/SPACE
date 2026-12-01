@@ -893,6 +893,157 @@ async fn started_recovery_treats_deleting_snapshot_as_unavailable() -> TestResul
     Ok(())
 }
 
+/// A full suspend-origin snapshot of `sandbox_id` taken `age` ago.
+async fn insert_full_suspend_snapshot(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    state: &str,
+    age: &str,
+    source_node_id: NodeId,
+    artifact_id: Uuid,
+) -> TestResult<SnapshotId> {
+    let snapshot_id = SnapshotId::new();
+    sqlx::query(sql!(
+        "INSERT INTO snapshots
+             (id, sandbox_id, type, state, timestamp, source_node_id, org_id,
+              local_artifact_id, artifact_kind, artifact_origin)
+         VALUES ($1, $2, 'full', $3, NOW() - $4::TEXT::INTERVAL, $5,
+                 '00000000-0000-0000-0000-000000000001',
+                 $6, 'full', 'suspend')"
+    ))
+    .bind(snapshot_id)
+    .bind(sandbox_id)
+    .bind(state)
+    .bind(age)
+    .bind(source_node_id)
+    .bind(artifact_id)
+    .execute(pool)
+    .await?;
+    Ok(snapshot_id)
+}
+
+#[tokio::test]
+async fn started_recovery_accepts_marker_with_newer_failed_upload() -> TestResult {
+    // Arrange: the shape a lost-started rollback leaves once the sandbox is
+    // woken again: the marker suspend is ready, the activity clocks sit at
+    // its timestamp, and the dead post-wake upload the rollback failed is
+    // newer than it.
+    let fixture = postgres_store().await?;
+    let sandbox_id = SandboxId::new();
+    let source_node_id = NodeId::new();
+    let artifact_id = Uuid::now_v7();
+    insert_sandbox(
+        &fixture.pool,
+        sandbox_id,
+        SandboxLifecycle::Started.as_str(),
+    )
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO nodes (id, address, role, managed_by, state)
+         VALUES ($1, '10.0.0.13', 'worker', 'k8s', 'ready')"
+    ))
+    .bind(source_node_id)
+    .execute(&fixture.pool)
+    .await?;
+    let snapshot_id = insert_full_suspend_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        "ready",
+        "1 hour",
+        source_node_id,
+        artifact_id,
+    )
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations
+             (snapshot_id, storage_connection_string, org_id)
+         VALUES ($1, 's3://space-test/rolled-back-suspend?region=us-east-1',
+                 '00000000-0000-0000-0000-000000000001')"
+    ))
+    .bind(snapshot_id)
+    .execute(&fixture.pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = $2,
+                current_local_artifact_kind = 'full',
+                current_local_artifact_origin = 'suspend',
+                last_command_at = (SELECT timestamp FROM snapshots WHERE id = $3),
+                last_access_at = (SELECT timestamp FROM snapshots WHERE id = $3)
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(artifact_id)
+    .bind(snapshot_id)
+    .execute(&fixture.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+             (sandbox_id, generation, pod_name, pod_namespace, state, active)
+         VALUES ($1, 2, 'space-sbx-rolled-back-g2', 'space', 'recovering', TRUE)"
+    ))
+    .bind(sandbox_id)
+    .execute(&fixture.pool)
+    .await?;
+
+    // The kept `failed` rows, added on top of each other: the rollback's own
+    // dead upload of another artifact and a pre-loss `failed` retry of the
+    // marker's own artifact. Neither holds bytes, so neither vetoes.
+    for (age, artifact) in [("30 minutes", Uuid::now_v7()), ("25 minutes", artifact_id)] {
+        insert_full_suspend_snapshot(
+            &fixture.pool,
+            sandbox_id,
+            "failed",
+            age,
+            source_node_id,
+            artifact,
+        )
+        .await?;
+
+        let context = fixture
+            .store
+            .started_recovery_restore_context(sandbox_id, ExecutionGeneration::new(2)?)
+            .await?;
+
+        assert!(
+            matches!(
+                context,
+                StartedRecoveryRestoreContext::Ready(StartedRecoveryRestoreSource::Remote { .. })
+            ),
+            "newer failed row aged {age}"
+        );
+    }
+
+    // A newer `creating`, `ready` or `deleting` row of another artifact still
+    // vetoes, each on its own.
+    for state in ["creating", "ready", "deleting"] {
+        let newer = insert_full_suspend_snapshot(
+            &fixture.pool,
+            sandbox_id,
+            state,
+            "20 minutes",
+            source_node_id,
+            Uuid::now_v7(),
+        )
+        .await?;
+
+        let context = fixture
+            .store
+            .started_recovery_restore_context(sandbox_id, ExecutionGeneration::new(2)?)
+            .await?;
+
+        assert!(
+            matches!(context, StartedRecoveryRestoreContext::Unavailable),
+            "newer {state} row"
+        );
+        sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
+            .bind(newer)
+            .execute(&fixture.pool)
+            .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn started_recovery_handoff_reports_lost_ownership() -> TestResult {
     // Arrange.
