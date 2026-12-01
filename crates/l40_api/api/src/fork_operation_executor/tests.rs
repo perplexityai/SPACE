@@ -55,9 +55,8 @@ async fn unfrozen_source_selects_capture(classed_fork: bool) -> pplx_space_test_
     .await?;
     let mut request = crate::fork_operations::ForkRequest::from_wire(Some(60), Some(1))?;
     if classed_fork {
-        request = request.with_disk_storage_class(
-            crate::fork_operations::ForkDiskStorageClass::GlacierInstantRetrieval,
-        );
+        request =
+            request.with_disk_storage_class(crate::fork_operations::ForkDiskStorageClass::Cold);
     }
     let payload = ForkSandboxPayloadV1::new(source, request, "e2b.example.test".into());
     let source_id = source.to_string();
@@ -637,7 +636,7 @@ async fn classed_copy_is_not_dispatched_after_its_source_is_restored()
     .execute(&db.pool)
     .await?;
     let request = crate::fork_operations::ForkRequest::from_wire(Some(60), Some(1))?
-        .with_disk_storage_class(ForkDiskStorageClass::GlacierInstantRetrieval);
+        .with_disk_storage_class(ForkDiskStorageClass::Cold);
     let mut payload = ForkSandboxPayloadV1::new(source, request, "e2b.example.test".into());
     payload.freeze_source(
         1,
