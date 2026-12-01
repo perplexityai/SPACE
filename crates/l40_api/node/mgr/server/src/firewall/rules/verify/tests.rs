@@ -84,15 +84,30 @@ fn listed(stdout: &[u8]) -> io::Result<Output> {
     })
 }
 
+fn failed(code: i32, stderr: &str) -> io::Result<Output> {
+    Ok(Output {
+        status: ExitStatus::from_raw(code << 8),
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    })
+}
+
+/// nft's reply to listing a table that does not exist.
+fn no_such_table() -> io::Result<Output> {
+    failed(
+        1,
+        "Error: No such file or directory\nlist table ip space_firewall_rules\n",
+    )
+}
+
 // Catches a verifier that accepts an absent table or one differing from the
 // revision or SPACE's placement, or that rejects a table differing only in
 // handles.
 #[test]
 fn every_semantic_drift_is_a_mismatch() {
-    let tables_text = tables().to_string();
     let judged = |stdout: &[u8]| {
-        observed(&revision(), listed(tables_text.as_bytes()), || {
-            listed(stdout)
+        observed(&revision(), listed(stdout), || {
+            panic!("listed the tables after the table listed")
         })
     };
     assert_eq!(
@@ -105,8 +120,8 @@ fn every_semantic_drift_is_a_mismatch() {
     ] {
         let mut tables = tables();
         objects(&mut tables).splice(1.., absent.as_array().unwrap().clone());
-        let verification = observed(&revision(), listed(tables.to_string().as_bytes()), || {
-            panic!("listed a table the tables listing did not hold")
+        let verification = observed(&revision(), no_such_table(), || {
+            listed(tables.to_string().as_bytes())
         });
         assert!(
             matches!(verification, Verification::Mismatch(_)),
@@ -190,18 +205,9 @@ fn every_semantic_drift_is_a_mismatch() {
 // listing it could not read or does not understand.
 #[test]
 fn unreadable_or_unsupported_listings_are_inconclusive() {
-    let failed = |code: i32, stderr: &str| -> io::Result<Output> {
-        Ok(Output {
-            status: ExitStatus::from_raw(code << 8),
-            stdout: Vec::new(),
-            stderr: stderr.as_bytes().to_vec(),
-        })
-    };
     let text = listing().to_string();
     let tables_text = tables().to_string();
     let present = || listed(tables_text.as_bytes());
-    let unlisted =
-        || -> io::Result<Output> { panic!("listed the table after a failed tables listing") };
     let tables_cases = [
         (
             "tables command failure",
@@ -220,21 +226,16 @@ fn unreadable_or_unsupported_listings_are_inconclusive() {
         ),
     ];
     for (case, tables) in tables_cases {
-        let verification = observed(&revision(), tables, unlisted);
+        // The first failure's detail, not the fallback's, is reported.
+        let verification = observed(&revision(), failed(1, "Error: Interrupted"), || tables);
         assert!(
-            matches!(verification, Verification::Inconclusive(_)),
+            matches!(&verification, Verification::Inconclusive(why) if why.contains("Interrupted")),
             "{case}: {verification:?}"
         );
     }
 
     let cases = [
-        (
-            "table removed after the tables listing",
-            failed(
-                1,
-                "Error: No such file or directory\nlist table ip space_firewall_rules\n",
-            ),
-        ),
+        ("table added after its failed listing", no_such_table()),
         (
             "command failure",
             Err(io::Error::from(io::ErrorKind::NotFound)),
@@ -271,7 +272,7 @@ fn unreadable_or_unsupported_listings_are_inconclusive() {
         ),
     ];
     for (case, listed) in cases {
-        let verification = observed(&revision(), present(), || listed);
+        let verification = observed(&revision(), listed, present);
         assert!(
             matches!(verification, Verification::Inconclusive(_)),
             "{case}: {verification:?}"
