@@ -26,6 +26,9 @@ Read only the references that match the task:
   `as_kubernetes()`, `managed_by()`) or names a Direct-only table
   (`node_direct`, `sandbox_direct_route_*`): read the substrate contract,
   `crates/l40_api/api/src/controllers/substrate/AGENTS.md`, first.
+- After that contract, for a substrate test, a new adapter operation or gap
+  row, substrate selection (the `kubernetes` feature), a sandbox pod read, or
+  a finding from the substrate archcheck rules: [substrate](references/substrate.md).
 - Before a Rust PR, push, or self-review: [review discipline](references/review-discipline.md).
 
 ## Model the domain
