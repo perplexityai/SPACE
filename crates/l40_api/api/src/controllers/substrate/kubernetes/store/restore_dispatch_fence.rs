@@ -133,11 +133,38 @@ impl K8sStore {
         Ok(true)
     }
 
+    /// Expire the fence `restore_lease_token` holds, in the transaction that
+    /// rolls its claim back to `suspended` with the execution left active,
+    /// when the switch is on, so a re-drive may take the row over at once
+    /// rather than wait out the execution-age window.
+    pub(super) async fn release_reverted_user_restore_fence_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        sandbox_id: SandboxId,
+        restore_lease_token: Uuid,
+    ) -> Result<(), SubstrateError> {
+        if !self.restore_dispatch_fence.is_enabled() {
+            return Ok(());
+        }
+        restore_dispatch_fence::release_reverted_user_restore_fence(
+            &mut **tx,
+            sandbox_id,
+            restore_lease_token,
+        )
+        .await
+        .db_context("failed to release a reverted restore's dispatch fence")?;
+        Ok(())
+    }
+
     /// Take over the user restore of a markerless `restoring` row whose owner
     /// let its fence expire without sending its Wake, when the switch is on.
+    /// With [`UnsentRestore::RestoringOrReverted`], also one whose owner
+    /// rolled it back to `suspended` before its Wake, leaving the execution
+    /// active.
     pub(super) async fn take_over_unsent_user_restore(
         &self,
         sandbox_id: SandboxId,
+        unsent: UnsentRestore,
     ) -> Result<Option<pplx_space_sandbox_store::restore_lease::RestoreClaimRow>, SubstrateError>
     {
         if !self.restore_dispatch_fence.is_enabled() {
@@ -151,7 +178,7 @@ impl K8sStore {
         if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
             return Ok(None);
         }
-        let claim = restore_dispatch_fence::take_over_unsent_user_restore(
+        let mut claim = restore_dispatch_fence::take_over_unsent_user_restore(
             &mut *tx,
             sandbox_id,
             recovery_lease_ttl_secs(),
@@ -159,15 +186,39 @@ impl K8sStore {
         )
         .await
         .db_context("failed to take over an unsent restore")?;
+        if claim.is_none() && unsent == UnsentRestore::RestoringOrReverted {
+            claim = restore_dispatch_fence::take_over_reverted_user_restore(
+                &mut *tx,
+                sandbox_id,
+                recovery_lease_ttl_secs(),
+                Uuid::now_v7(),
+                fence_ttl_secs(),
+            )
+            .await
+            .db_context("failed to take over a reverted unsent restore")?;
+        }
         tx.commit()
             .await
             .db_context("failed to commit restore takeover")?;
-        if claim.is_some() {
+        if let Some(claim) = &claim {
             tracing::info!(
                 %sandbox_id,
+                claimed_from = %claim.lifecycle,
                 "took over a restore whose owner stopped renewing its unsent Wake's fence"
             );
         }
         Ok(claim)
     }
+}
+
+/// Which unsent user restores [`K8sStore::take_over_unsent_user_restore`]
+/// may take over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnsentRestore {
+    /// Only a row still `restoring`: the markerless lease claim, which keeps
+    /// the lifecycle.
+    Restoring,
+    /// A row still `restoring`, or one its owner rolled back to `suspended`:
+    /// the user restore claim, which takes either.
+    RestoringOrReverted,
 }

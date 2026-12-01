@@ -325,3 +325,257 @@ pub(super) async fn a_confirmed_dispatch_leaves_nothing_to_take_over(
     assert_in_flight(takeover, "the owner's Wake may be running");
     Ok(())
 }
+
+/// The owner's rollback of its fresh claim to `suspended`, retirement off,
+/// which leaves the claimed execution active.
+async fn owner_rolls_back_before_its_wake(
+    store: &K8sStore,
+    sandbox_id: SandboxId,
+    owner_token: Uuid,
+) -> TestResult {
+    let reverted = store
+        .revert_restore_claim_to_suspended(
+            sandbox_id,
+            Some(owner_token),
+            None,
+            crate::controllers::substrate::AbandonedRestoreRetirement::Disabled,
+        )
+        .await?;
+    assert!(
+        matches!(reverted, RestoreClaimRevert::ExecutionLeftActive),
+        "the rollback must leave the execution active, got {reverted:?}"
+    );
+    Ok(())
+}
+
+async fn active_generation(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
+    let active = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .filter(|execution| execution.active)
+        .map(|execution| execution.generation)
+        .collect::<Vec<_>>();
+    match active.as_slice() {
+        [generation] => Ok(*generation),
+        other => Err(format!("expected one active execution, got {other:?}").into()),
+    }
+}
+
+/// An owner that fails before its Wake and rolls its fresh claim back to
+/// `suspended` leaves its execution active, which used to hold every re-drive
+/// for the execution-age window. Its rollback releases the fence it still
+/// held, so the next user claim takes the row over at once, adopts the same
+/// execution rather than minting a generation beside its pod, and the owner
+/// it replaced can no longer send a Wake.
+pub(super) async fn an_owners_rollback_before_its_wake_lets_the_next_claim_take_over(
+    fixture: &PostgresStore,
+) -> TestResult {
+    // Arrange.
+    let store = fenced(fixture);
+    let sandbox_id = SandboxId::new();
+    let owner_token = owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
+    let generation = active_generation(&fixture.pool, sandbox_id).await?;
+    owner_rolls_back_before_its_wake(&store, sandbox_id, owner_token).await?;
+
+    // Act.
+    let takeover = store.begin_restore_lifecycle(sandbox_id, false).await?;
+
+    // Assert.
+    let redrive_token = user_fresh_restore_token(takeover);
+    assert_ne!(redrive_token, owner_token);
+    let claim = store
+        .ensure_active_execution_claim_for_lifecycle(
+            sandbox_id,
+            SandboxLifecycle::Restoring,
+            Some(redrive_token),
+            Some((
+                SandboxActivationAttemptId::new(),
+                SandboxTransitionTargetState::Started,
+            )),
+        )
+        .await?;
+    assert!(
+        !claim.created && claim.row.generation == generation,
+        "the re-drive adopts the rolled-back execution, generation {generation}, \
+         not a new one (got generation {}, created {})",
+        claim.row.generation,
+        claim.created
+    );
+    assert!(
+        !store
+            .confirm_user_restore_dispatch(sandbox_id, owner_token)
+            .await?,
+        "the owner the takeover replaced must not send its Wake"
+    );
+    assert!(
+        store
+            .confirm_user_restore_dispatch(sandbox_id, redrive_token)
+            .await?
+    );
+    Ok(())
+}
+
+/// A re-drive that took a rolled-back restore over can still be refused
+/// before its own execution claim, as by its deferred admission charge, and
+/// roll back in turn. The fence it took over is its own, so its rollback
+/// releases it and the next claim takes the row over the same way.
+pub(super) async fn a_re_drive_refused_after_its_takeover_leaves_the_row_to_the_next(
+    fixture: &PostgresStore,
+) -> TestResult {
+    // Arrange.
+    let store = fenced(fixture);
+    let sandbox_id = SandboxId::new();
+    let owner_token = owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
+    owner_rolls_back_before_its_wake(&store, sandbox_id, owner_token).await?;
+    let refused_token =
+        user_fresh_restore_token(store.begin_restore_lifecycle(sandbox_id, false).await?);
+    owner_rolls_back_before_its_wake(&store, sandbox_id, refused_token).await?;
+
+    // Act.
+    let takeover = store.begin_restore_lifecycle(sandbox_id, false).await?;
+
+    // Assert.
+    let next_token = user_fresh_restore_token(takeover);
+    assert_ne!(next_token, refused_token);
+    assert!(
+        !store
+            .confirm_user_restore_dispatch(sandbox_id, refused_token)
+            .await?
+    );
+    Ok(())
+}
+
+/// A rolled-back restore a re-drive may not take over.
+#[derive(Debug, Clone, Copy)]
+enum RolledBack {
+    /// The fence lapsed, a re-drive that writes no fence claimed the row and
+    /// woke the execution, and then the row went back to `suspended`: the
+    /// stale fence predates the row's last lifecycle change.
+    FenceOvertakenByAnotherClaim,
+    /// The owner still renews the fence it holds.
+    FenceStillRenewed,
+    /// A writer that keeps the row `suspended` holds a live restore lease.
+    SealedByALiveLease,
+    /// A drain marked the row for evacuation.
+    MarkedForEvacuation,
+}
+
+/// A `suspended` row with an active execution keeps the user claim's guards
+/// unless the fence on that execution is the latest word on the row: it
+/// expired, it was in force when the row last changed lifecycle, and nothing
+/// else holds or has marked the row.
+pub(super) async fn a_rolled_back_restore_keeps_its_window_unless_its_fence_is_the_latest_word(
+    fixture: &PostgresStore,
+) -> TestResult {
+    for shape in [
+        RolledBack::FenceOvertakenByAnotherClaim,
+        RolledBack::FenceStillRenewed,
+        RolledBack::SealedByALiveLease,
+        RolledBack::MarkedForEvacuation,
+    ] {
+        // Arrange.
+        let store = fenced(fixture);
+        let sandbox_id = SandboxId::new();
+        let owner_token =
+            owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
+        match shape {
+            RolledBack::FenceOvertakenByAnotherClaim => {
+                expire_fence(&fixture.pool, sandbox_id).await?;
+                expire_restore_lease(&fixture.pool, sandbox_id).await?;
+                sqlx::query(sql!(
+                    "UPDATE sandbox_k8s_executions
+                        SET updated_at = NOW() - INTERVAL '301 seconds'
+                      WHERE sandbox_id = $1 AND active"
+                ))
+                .bind(sandbox_id)
+                .execute(&fixture.pool)
+                .await?;
+                let unfenced_token = user_redrive_restore_token(
+                    fixture
+                        .store
+                        .begin_restore_lifecycle(sandbox_id, false)
+                        .await?,
+                );
+                // Its Wake lands on the execution, which writes no fence.
+                sqlx::query(sql!(
+                    "UPDATE sandbox_k8s_executions
+                        SET updated_at = NOW()
+                      WHERE sandbox_id = $1 AND active"
+                ))
+                .bind(sandbox_id)
+                .execute(&fixture.pool)
+                .await?;
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET lifecycle = 'suspended'
+                      WHERE id = $1 AND restore_lease_token = $2"
+                ))
+                .bind(sandbox_id)
+                .bind(unfenced_token)
+                .execute(&fixture.pool)
+                .await?;
+            }
+            RolledBack::FenceStillRenewed => {
+                owner_rolls_back_before_its_wake(&store, sandbox_id, owner_token).await?;
+                assert!(
+                    pplx_space_sandbox_store::restore_dispatch_fence::renew_unsent_user_restore_fence(
+                        &fixture.pool,
+                        sandbox_id,
+                        owner_token,
+                        30,
+                    )
+                    .await?
+                );
+            }
+            RolledBack::SealedByALiveLease => {
+                owner_rolls_back_before_its_wake(&store, sandbox_id, owner_token).await?;
+                sqlx::query(sql!(
+                    "UPDATE sandboxes
+                        SET restore_lease_expires_at = NOW() + INTERVAL '60 seconds',
+                            restore_lease_token = $2
+                      WHERE id = $1"
+                ))
+                .bind(sandbox_id)
+                .bind(Uuid::now_v7())
+                .execute(&fixture.pool)
+                .await?;
+            }
+            RolledBack::MarkedForEvacuation => {
+                owner_rolls_back_before_its_wake(&store, sandbox_id, owner_token).await?;
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
+                ))
+                .bind(sandbox_id)
+                .execute(&fixture.pool)
+                .await?;
+            }
+        }
+
+        // Act.
+        let result = store.begin_restore_lifecycle(sandbox_id, false).await;
+
+        // Assert: a suspended row the execution-age guard holds reports
+        // `Conflict`; one under a live lease reports it in flight.
+        match (shape, result) {
+            (RolledBack::SealedByALiveLease, result) => {
+                assert_in_flight(result, &format!("{shape:?}"));
+            }
+            (_, Err(SubstrateError::Conflict { .. })) => {}
+            (_, other) => panic!("{shape:?}: expected the guards' Conflict, got {other:?}"),
+        }
+        let (lifecycle, fenced): (String, bool) = sqlx::query_as(sql!(
+            "SELECT s.lifecycle, e.restore_dispatch_fence_token IS NOT NULL
+               FROM sandboxes s
+               JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+              WHERE s.id = $1"
+        ))
+        .bind(sandbox_id)
+        .fetch_one(&fixture.pool)
+        .await?;
+        assert_eq!(
+            (lifecycle.as_str(), fenced),
+            ("suspended", true),
+            "{shape:?}: the refused claim changes nothing"
+        );
+    }
+    Ok(())
+}

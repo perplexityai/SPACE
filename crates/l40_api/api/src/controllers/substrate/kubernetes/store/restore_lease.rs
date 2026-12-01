@@ -1,6 +1,7 @@
 //! User restore lease: beginning, observing, and releasing restore ownership,
 //! rollback reverts, and preparing a sandbox for wake.
 
+use super::restore_dispatch_fence::UnsentRestore;
 use super::*;
 use pplx_space_sandbox_store::restore_lease;
 
@@ -195,6 +196,12 @@ impl K8sStore {
     /// With `retirement` disabled, only the lifecycle reverts, whatever the
     /// proof says: the execution, placement and placement clock stay as the
     /// restore left them (see [`AbandonedRestoreRetirement`]).
+    ///
+    /// Whenever the execution stays active, a dispatch fence the claim still
+    /// holds on it, proof that it sent no Wake, expires in the same
+    /// transaction, so the next user claim takes the row over and adopts the
+    /// execution instead of waiting out its execution-age window (see
+    /// `pplx_space_sandbox_store::restore_dispatch_fence`).
     pub(in crate::controllers::substrate::kubernetes) async fn revert_restore_claim_to_suspended(
         &self,
         sandbox_id: SandboxId,
@@ -287,6 +294,19 @@ impl K8sStore {
                 restore_lease::revert_restore_claim_lifecycle(&mut *tx, sandbox_id)
                     .await
                     .db_context("failed to revert sandbox lifecycle to suspended")?;
+                // An execution left active holds the row behind the user
+                // claim's execution-age guard for its whole window, although
+                // this claim sent no Wake. Releasing the claim's fence on it
+                // lets a re-drive take the row over instead; with no such
+                // fence this matches nothing.
+                if let Some(restore_lease_token) = restore_lease_token {
+                    self.release_reverted_user_restore_fence_in(
+                        &mut tx,
+                        sandbox_id,
+                        restore_lease_token,
+                    )
+                    .await?;
+                }
                 if claimed.is_some() || any_active {
                     RestoreClaimRevert::ExecutionLeftActive
                 } else {
@@ -380,12 +400,14 @@ impl K8sStore {
             .await
         }
         .db_context("failed to begin sandbox restore")?;
-        // An owner that died before sending its Wake leaves the guards above
-        // closed for their whole window; its expired dispatch fence lets the
-        // user claim take the restore over.
+        // An owner that died before sending its Wake, or rolled its claim back
+        // to `suspended` before it, leaves the guards above closed for their
+        // whole window; its expired dispatch fence lets the user claim take
+        // the restore over.
         let restore_claim = match restore_claim {
             None if !require_evacuation_marker => {
-                self.take_over_unsent_user_restore(sandbox_id).await?
+                self.take_over_unsent_user_restore(sandbox_id, UnsentRestore::RestoringOrReverted)
+                    .await?
             }
             restore_claim => restore_claim,
         };
@@ -479,7 +501,10 @@ impl K8sStore {
         .await
         .db_context("failed to claim restoring sandbox restore lease")?;
         let restore_claim = match restore_claim {
-            None => self.take_over_unsent_user_restore(sandbox_id).await?,
+            None => {
+                self.take_over_unsent_user_restore(sandbox_id, UnsentRestore::Restoring)
+                    .await?
+            }
             restore_claim => restore_claim,
         };
 
