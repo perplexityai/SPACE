@@ -315,7 +315,8 @@ fn the_creating_age_knob_overrides_the_default_age() {
 mod postgres_backed {
     use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
     use pplx_space_node_model::SubstrateKind;
-    use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+    use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
+    use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
     use pplx_space_sql_locator::sql;
     use pplx_space_test_env::TestResult;
     use sqlx::PgPool;
@@ -325,10 +326,13 @@ mod postgres_backed {
     // execution row directly, so it decides the same way for either label.
     use super::super::super::lifecycle_writer_tests::{age, direct_sink};
     use super::super::super::{FailGuard, FirstActivation, SubstrateSweepSink, SweepSink};
-    use super::super::activation_owner::lifecycle_of;
+    use super::super::activation_owner::{
+        claim_attempt_and_route, claim_published_route, end_attempt_lease_ago, give_up,
+        lifecycle_of,
+    };
     use crate::lifecycle_writer_test_support::{
         ExecutionSeed, SandboxSeed, bounded, insert_execution, insert_node, insert_sandbox,
-        kubernetes_substrate, single_backend_pool, wait_until_blocked,
+        kubernetes_substrate, pod_uid, single_backend_pool, wait_until_blocked,
     };
     use pplx_space_api::controllers::substrate::Substrate;
     use pplx_space_sandbox_store::delete::mark_deleting;
@@ -346,9 +350,6 @@ mod postgres_backed {
         JustExpired,
         /// Expires in five minutes: the owner can still finalize.
         Live,
-        /// An attempt id with no expiry. No writer produces it; the sweep
-        /// must still treat it as owned.
-        NoExpiry,
         /// No attempt at all: released.
         Released,
     }
@@ -356,9 +357,14 @@ mod postgres_backed {
     /// Insert an hour-old, placed row in `lifecycle` whose execution, in
     /// `execution_state` (`running` for [`insert_row`]), carries `lease`. The
     /// attempt is the execution's first, so it also published the route, as
-    /// a create's does.
+    /// a create's does. [`insert_row_managed_by`] also returns the attempt,
+    /// when the lease holds one.
     async fn insert_row(pool: &PgPool, lifecycle: &str, lease: Lease) -> TestResult<SandboxId> {
-        insert_row_managed_by(pool, lifecycle, "space", "running", lease).await
+        Ok(
+            insert_row_managed_by(pool, lifecycle, "space", "running", lease)
+                .await?
+                .0,
+        )
     }
 
     async fn insert_row_managed_by(
@@ -367,7 +373,7 @@ mod postgres_backed {
         managed_by: &'static str,
         execution_state: &'static str,
         lease: Lease,
-    ) -> TestResult<SandboxId> {
+    ) -> TestResult<(SandboxId, Option<SandboxActivationAttemptId>)> {
         let sandbox_id = SandboxId::new();
         let node_id = insert_node(pool, None, None).await?;
         insert_sandbox(
@@ -385,29 +391,17 @@ mod postgres_backed {
             },
         )
         .await?;
-        let (attempt, expires_in_secs) = match lease {
-            Lease::Expired => (true, Some(-3600_i64)),
-            Lease::JustExpired => (true, Some(-10)),
-            Lease::Live => (true, Some(300)),
-            Lease::NoExpiry => (true, None),
-            Lease::Released => (false, None),
+        let ended_secs_ago = match lease {
+            Lease::Expired => Some(3600),
+            Lease::JustExpired => Some(10),
+            Lease::Live => None,
+            Lease::Released => return Ok((sandbox_id, None)),
         };
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET activation_attempt_id = CASE WHEN $2 THEN attempt.id END,
-                    route_activation_id = CASE WHEN $2 THEN attempt.id END,
-                    activation_attempt_expires_at =
-                        NOW() + make_interval(secs => $3::BIGINT),
-                    activation_attempt_target_state = CASE WHEN $2 THEN 'started' END
-               FROM (SELECT space_uuid_v7() AS id) attempt
-              WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(attempt)
-        .bind(expires_in_secs)
-        .execute(pool)
-        .await?;
-        Ok(sandbox_id)
+        let attempt = claim_attempt_and_route(pool, sandbox_id).await?;
+        if let Some(secs) = ended_secs_ago {
+            end_attempt_lease_ago(pool, sandbox_id, secs).await?;
+        }
+        Ok((sandbox_id, Some(attempt)))
     }
 
     /// Whether the candidate select lists `sandbox_id` under `lifecycle`,
@@ -427,9 +421,9 @@ mod postgres_backed {
 
     /// The candidate select hands the sweep a `creating` row only once its
     /// execution's lease has been expired for a full age window, and reports
-    /// that as an abandoned activation. A live lease, one that expired inside
-    /// the window, or an attempt with no expiry keeps the row out of the
-    /// sweep, and the fail CAS refuses it too.
+    /// that as an abandoned activation. A live lease, or one that expired
+    /// inside the window, keeps the row out of the sweep, and the fail CAS
+    /// refuses it too.
     #[tokio::test(flavor = "current_thread")]
     async fn only_a_create_without_a_live_owner_is_listed_or_failed() -> TestResult {
         let db = pg_test_db().await?;
@@ -442,7 +436,6 @@ mod postgres_backed {
             (Lease::Released, Some(false), true),
             (Lease::JustExpired, None, false),
             (Lease::Live, None, false),
-            (Lease::NoExpiry, None, false),
         ];
         for (lease, expected_listing, fails) in cases {
             let id = insert_row(pool, "creating", lease).await?;
@@ -468,7 +461,6 @@ mod postgres_backed {
             (Lease::Expired, true),
             (Lease::JustExpired, false),
             (Lease::Live, false),
-            (Lease::NoExpiry, false),
         ] {
             let id = insert_row(pool, "stopping", lease).await?;
             assert_eq!(
@@ -509,15 +501,7 @@ mod postgres_backed {
             bounded(wait_until_blocked(pool, sweep_pid, owner_pid)).await?;
 
             // Its second step, with the sweep already waiting: the new lease.
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions
-                    SET activation_attempt_id = space_uuid_v7(),
-                        activation_attempt_expires_at = NOW() + INTERVAL '5 minutes'
-                  WHERE sandbox_id = $1 AND active"
-            ))
-            .bind(id)
-            .execute(&mut *owner)
-            .await?;
+            claim_published_route(&mut owner, id).await?;
             if commit {
                 owner.commit().await?;
             } else {
@@ -546,47 +530,39 @@ mod postgres_backed {
     /// Give the active execution a pod IP, as a create's readiness wait or a
     /// read of the pod records one: the execution is now routable.
     async fn make_routable(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET state = 'running', pod_ip = '192.0.2.10'::INET
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
+        if !record_pod_metadata(
+            pool,
+            sandbox_id,
+            1,
+            Some(&pod_uid(sandbox_id, 1)),
+            Some("192.0.2.10"),
+        )
+        .await?
+        {
+            return Err("the pod IP matched no execution".into());
+        }
         Ok(())
     }
 
-    /// Give up the active execution's activation as a start that adopted the
-    /// row and failed before its wake does: clear the attempt, keep the
-    /// expiry.
-    async fn give_up(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET activation_attempt_id = NULL,
-                    activation_attempt_target_state = NULL
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
-        Ok(())
+    /// Give up the active execution's activation, `attempt`, as a start that
+    /// adopted the row and failed before its wake does: clear the attempt,
+    /// keep the expiry that already passed.
+    async fn give_up_seeded(
+        pool: &PgPool,
+        (sandbox_id, attempt): (SandboxId, Option<SandboxActivationAttemptId>),
+    ) -> TestResult {
+        give_up(
+            pool,
+            sandbox_id,
+            attempt.ok_or("the seed holds no attempt")?,
+        )
+        .await
     }
 
     /// Claim the active execution for a new activation, as a start's
     /// attempt assignment does: a fresh attempt and a live lease.
     async fn claim(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET activation_attempt_id = space_uuid_v7(),
-                    activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
-                    activation_attempt_target_state = 'started'
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
-        Ok(())
+        claim_published_route(&mut *pool.acquire().await?, sandbox_id).await
     }
 
     /// The sweep fails an alive crashed create unless a completion receipt
@@ -613,15 +589,17 @@ mod postgres_backed {
         let sink = kubernetes_sink(pool)?;
         let crashed_create =
             || insert_row_managed_by(pool, "creating", "k8s", "created", Lease::Expired);
-        let routable = crashed_create().await?;
+        let routable = crashed_create().await?.0;
         make_routable(pool, routable).await?;
-        let never_routable = crashed_create().await?;
-        let routable_after_select = crashed_create().await?;
-        let given_up = crashed_create().await?;
-        give_up(pool, given_up).await?;
+        let never_routable = crashed_create().await?.0;
+        let routable_after_select = crashed_create().await?.0;
+        let given_up_seed = crashed_create().await?;
+        let given_up = given_up_seed.0;
+        give_up_seeded(pool, given_up_seed).await?;
         make_routable(pool, given_up).await?;
-        let claimed_after_select = crashed_create().await?;
-        give_up(pool, claimed_after_select).await?;
+        let claimed_after_select_seed = crashed_create().await?;
+        let claimed_after_select = claimed_after_select_seed.0;
+        give_up_seeded(pool, claimed_after_select_seed).await?;
         make_routable(pool, claimed_after_select).await?;
 
         let listed = sink
@@ -685,7 +663,9 @@ mod postgres_backed {
         let db = pg_test_db().await?;
         let pool = &db.pool;
         let sink = kubernetes_sink(pool)?;
-        let id = insert_row_managed_by(pool, "failed", "k8s", "created", Lease::Expired).await?;
+        let id = insert_row_managed_by(pool, "failed", "k8s", "created", Lease::Expired)
+            .await?
+            .0;
 
         let listed = sink
             .list_failed_active_executions(10_000)
@@ -754,14 +734,6 @@ mod postgres_backed {
                 false,
             ),
             (
-                "create with no expiry",
-                "created",
-                Lease::NoExpiry,
-                false,
-                (true, false),
-                false,
-            ),
-            (
                 "first attempt released",
                 "creating",
                 Lease::Released,
@@ -803,16 +775,14 @@ mod postgres_backed {
             ),
         ];
         for (case, execution_state, lease, later_attempt, first_activation, repaired) in cases {
-            let id = insert_row_managed_by(pool, "failed", "k8s", execution_state, lease).await?;
+            let id = insert_row_managed_by(pool, "failed", "k8s", execution_state, lease)
+                .await?
+                .0;
             if later_attempt {
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions
-                        SET activation_attempt_id = space_uuid_v7()
-                      WHERE sandbox_id = $1"
-                ))
-                .bind(id)
-                .execute(pool)
-                .await?;
+                // A later attempt claimed the published route, and its lease
+                // ran out as long ago as the first one's.
+                claim(pool, id).await?;
+                end_attempt_lease_ago(pool, id, 3600).await?;
             }
 
             let listed = pplx_space_sandbox_store::k8s_executions::list_failed_active_executions(

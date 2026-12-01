@@ -21,10 +21,13 @@ use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApiServer;
 use pplx_space_node_api_sim::state::status;
 use pplx_space_node_api_sim::{SimState, SimWorkerApiService};
-use pplx_space_node_model::{NodeRole, SubstrateKind};
-use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_store::debug_reads::executions;
-use pplx_space_sql_locator::sql;
+use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+use pplx_space_sandbox_store::k8s_executions::materialize::{
+    record_node_name, record_pod_metadata,
+};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -136,18 +139,20 @@ async fn insert_failed_resident(
     execution_node: Option<&str>,
 ) -> TestResult<(String, serde_json::Value)> {
     let node_id = pplx_space_k8s_node_id::space_k8s_node_id(WORKER_NODE, "worker");
-    // The Direct registry's `register_node` is the store's one plain `nodes`
-    // insert. It fails on an existing id, so each test calls this helper once.
-    register_node(
-        pool,
-        node_id,
-        &RegistryNodeWrite {
-            address: Some("127.0.0.1"),
+    // The Kubernetes node sync's registration of the worker.
+    register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: WORKER_NODE,
+            uid: "node-a-uid",
             role: NodeRole::Worker,
-            managed_by: SubstrateKind::Kubernetes,
-            state: Some("ready"),
-            stamp_heartbeat: false,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
         },
+        |_| {},
     )
     .await?;
     insert_sandbox(
@@ -158,19 +163,18 @@ async fn insert_failed_resident(
     .await?;
     let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
     let pod_uid = format!("{pod_name}-uid");
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-              k8s_node_name, state, active)
-         VALUES ($1, 1, $2, $3, $4, '127.0.0.1'::INET, $5, 'running', TRUE)"
-    ))
-    .bind(sandbox_id)
-    .bind(&pod_name)
-    .bind(KUBERNETES_NAMESPACE)
-    .bind(&pod_uid)
-    .bind(execution_node)
-    .execute(pool)
-    .await?;
+    // A create's claim, the pod it materialized, and the node it landed on.
+    insert_creating_claim(pool, sandbox_id, 1, &pod_name, KUBERNETES_NAMESPACE)
+        .await?
+        .ok_or("the creating claim was refused")?;
+    if !record_pod_metadata(pool, sandbox_id, 1, Some(&pod_uid), Some("127.0.0.1")).await? {
+        return Err("the pod metadata matched no execution".into());
+    }
+    if let Some(node) = execution_node
+        && !record_node_name(pool, sandbox_id, node).await?
+    {
+        return Err("the node name matched no execution".into());
+    }
     let pod = serde_json::json!({
         "apiVersion": "v1",
         "kind": "Pod",

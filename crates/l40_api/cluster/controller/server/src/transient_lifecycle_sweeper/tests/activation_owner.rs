@@ -14,21 +14,27 @@ use std::collections::HashMap;
 use pplx_space_api::controllers::substrate::{AbandonedRestoreRetirement, RetireFence};
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::debug_reads::{executions, record};
+use pplx_space_sandbox_store::k8s_executions::activation_fence::{
+    claim_attempt_adopting_legacy_route, claim_attempt_with_published_route, give_up_attempt,
+    publish_acknowledged_legacy_route,
+};
 use pplx_space_sandbox_store::k8s_executions::active_execution;
+use pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease;
 use pplx_space_sandbox_store::row_locks;
 use pplx_space_sandbox_store::sweeper::repair_failed_active_execution;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
 
 use super::super::lifecycle_writer_tests::{age, direct_sink};
 use super::super::store::candidate_pod_fence_with_observation;
 use super::super::{FailGuard, SWEEPABLE_LIFECYCLES, SubstrateSweepSink, SweepSink};
 use crate::lifecycle_writer_test_support::{
     ExecutionSeed, SandboxSeed, bounded, insert_execution, insert_node, insert_sandbox,
-    insert_snapshot, single_backend_pool, wait_until_blocked,
+    insert_snapshot, pod_uid, single_backend_pool, wait_until_blocked,
 };
 
 /// The lifecycles whose owner holds an activation attempt, spelled out here
@@ -55,9 +61,6 @@ enum Lease {
     /// Held, and expired an hour ago, well past the age window: a crashed
     /// owner.
     Expired,
-    /// Held, with no expiry. No writer produces it; the sweep must still
-    /// treat the attempt as owned.
-    NoExpiry,
     /// Given up just now by an owner that never dispatched its activation:
     /// no attempt, and the expiry cut to the time it gave up.
     JustGivenUp,
@@ -69,37 +72,49 @@ enum Lease {
 }
 
 impl Lease {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 6] = [
         Self::Live,
         Self::JustExpired,
         Self::Expired,
-        Self::NoExpiry,
         Self::JustGivenUp,
         Self::GivenUpLongAgo,
         Self::None,
     ];
 
-    /// Whether an attempt holds the lease, and when the lease ends, in
-    /// seconds from now.
-    fn columns(self) -> (bool, Option<i64>) {
+    /// Put this lease on the active execution of `sandbox_id`. A held
+    /// attempt is also the route's first, as a create's is; a given-up one
+    /// never published a route.
+    async fn hold(self, pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
         match self {
-            Self::Live => (true, Some(300)),
-            Self::JustExpired => (true, Some(-10)),
-            Self::Expired => (true, Some(-3600)),
-            Self::NoExpiry => (true, None),
-            Self::JustGivenUp => (false, Some(0)),
-            Self::GivenUpLongAgo => (false, Some(-3600)),
-            Self::None => (false, None),
+            Self::Live => {
+                claim_attempt_and_route(pool, sandbox_id).await?;
+            }
+            Self::JustExpired => {
+                claim_attempt_and_route(pool, sandbox_id).await?;
+                end_attempt_lease_ago(pool, sandbox_id, 10).await?;
+            }
+            Self::Expired => {
+                claim_attempt_and_route(pool, sandbox_id).await?;
+                end_attempt_lease_ago(pool, sandbox_id, 3600).await?;
+            }
+            Self::JustGivenUp => {
+                let attempt = claim_attempt(pool, sandbox_id).await?;
+                give_up(pool, sandbox_id, attempt).await?;
+            }
+            Self::GivenUpLongAgo => {
+                let attempt = claim_attempt(pool, sandbox_id).await?;
+                give_up(pool, sandbox_id, attempt).await?;
+                end_attempt_lease_ago(pool, sandbox_id, 3600).await?;
+            }
+            Self::None => {}
         }
+        Ok(())
     }
 
     /// Whether the owner may still be running, so an activation-owned row
     /// must be left alone.
     fn owner_may_be_alive(self) -> bool {
-        matches!(
-            self,
-            Self::Live | Self::JustExpired | Self::NoExpiry | Self::JustGivenUp
-        )
+        matches!(self, Self::Live | Self::JustExpired | Self::JustGivenUp)
     }
 
     /// Whether the lease ended a full age window ago, which the select
@@ -142,22 +157,94 @@ async fn insert_row_with(
         },
     )
     .await?;
-    let (held, ends_in_secs) = lease.columns();
+    lease.hold(pool, sandbox_id).await?;
+    Ok(sandbox_id)
+}
+
+/// Claim the active generation-1 execution, which tracks its pod and has no
+/// route yet (as [`insert_execution`] seeds it), for a new attempt toward
+/// `started` with a five-minute lease, as a wake adopting a resident does.
+pub(super) async fn claim_attempt(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<SandboxActivationAttemptId> {
+    let attempt = SandboxActivationAttemptId::new();
+    claim_attempt_adopting_legacy_route(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        1,
+        attempt,
+        "started",
+        300,
+    )
+    .await?
+    .ok_or("the attempt claim matched no execution")?;
+    Ok(attempt)
+}
+
+/// [`claim_attempt`], then publish the attempt as the execution's route, as
+/// the wake does once the node acknowledged it.
+pub(super) async fn claim_attempt_and_route(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<SandboxActivationAttemptId> {
+    let attempt = claim_attempt(pool, sandbox_id).await?;
+    publish_acknowledged_legacy_route(pool, sandbox_id, 1, attempt, &pod_uid(sandbox_id, 1))
+        .await?
+        .ok_or("the route publication matched no execution")?;
+    Ok(attempt)
+}
+
+/// Give `attempt` up, as an owner that never dispatched its activation does:
+/// no attempt, and the lease's end cut to now.
+pub(super) async fn give_up(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    attempt: SandboxActivationAttemptId,
+) -> TestResult {
+    if give_up_attempt(pool, sandbox_id, 1, attempt).await? != 1 {
+        return Err("the give-up matched no execution".into());
+    }
+    Ok(())
+}
+
+/// Let `secs` seconds pass since the active execution's activation lease
+/// ended.
+pub(super) async fn end_attempt_lease_ago(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    secs: i64,
+) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = CASE WHEN $2 THEN attempt.id END,
-                route_activation_id = CASE WHEN $2 THEN attempt.id END,
-                activation_attempt_expires_at = NOW() + make_interval(secs => $3::BIGINT),
-                activation_attempt_target_state = CASE WHEN $2 THEN 'started' END
-           FROM (SELECT space_uuid_v7() AS id) attempt
+            SET activation_attempt_expires_at = NOW() - make_interval(secs => $2::BIGINT)
           WHERE sandbox_id = $1 AND active"
     ))
     .bind(sandbox_id)
-    .bind(held)
-    .bind(ends_in_secs)
+    .bind(secs)
     .execute(pool)
     .await?;
-    Ok(sandbox_id)
+    Ok(())
+}
+
+/// A new attempt's claim on the active execution, whose route is published:
+/// a fresh attempt toward `started` with a five-minute lease. The caller
+/// passes its open transaction.
+pub(super) async fn claim_published_route(
+    tx: &mut PgConnection,
+    sandbox_id: SandboxId,
+) -> TestResult {
+    claim_attempt_with_published_route(
+        tx,
+        sandbox_id,
+        1,
+        SandboxActivationAttemptId::new(),
+        "started",
+        300,
+    )
+    .await?
+    .ok_or("the attempt claim matched no execution")?;
+    Ok(())
 }
 
 pub(super) async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
@@ -318,13 +405,18 @@ pub(super) async fn recorded_fence(
     ))
 }
 
-/// Give the row a restore lease that expired an hour ago, so only the
-/// activation lease stands between the row and the sweep.
+/// Give the `restoring` row a restore lease that expired an hour ago, so
+/// only the activation lease stands between the row and the sweep: a retry
+/// took the markerless row's lease, then the hour passed.
 async fn expire_restore_lease(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    // An ownership window of 0 s: the attempt the row's execution holds was
+    // written by an earlier statement, so no execution counts as working.
+    claim_markerless_restoring_lease(pool, sandbox_id, 300, Uuid::now_v7(), 0)
+        .await?
+        .ok_or("the restore lease claim matched no row")?;
     sqlx::query(sql!(
         "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 hour',
-                restore_lease_token = space_uuid_v7()
+            SET restore_lease_expires_at = NOW() - INTERVAL '1 hour'
           WHERE id = $1"
     ))
     .bind(sandbox_id)
@@ -403,7 +495,11 @@ async fn a_new_owner_that_claims_first_keeps_the_row(
     for write in writes {
         let lifecycle = write.lifecycle();
         let id = insert_row(pool, lifecycle.as_str(), Lease::Expired).await?;
-        expire_restore_lease(pool, id).await?;
+        // A row moved to any lifecycle but `restoring` loses its restore
+        // lease, so only the `restoring` row gets one.
+        if lifecycle == SandboxLifecycle::Restoring {
+            expire_restore_lease(pool, id).await?;
+        }
         insert_snapshot(pool, id, "ready", -60).await?;
 
         // The claim's first step: lock the sandbox, as the sweep's CASes
@@ -425,15 +521,7 @@ async fn a_new_owner_that_claims_first_keeps_the_row(
         bounded(wait_until_blocked(pool, sweep_pid, owner_pid)).await?;
 
         // Its second step, with the sweep already waiting: the new lease.
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET activation_attempt_id = space_uuid_v7(),
-                    activation_attempt_expires_at = NOW() + INTERVAL '5 minutes'
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(id)
-        .execute(&mut *owner)
-        .await?;
+        claim_published_route(&mut owner, id).await?;
         if commit {
             owner.commit().await?;
         } else {

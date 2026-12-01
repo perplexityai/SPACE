@@ -1,5 +1,9 @@
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_sandbox_model::SandboxLifecycle;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::create::{SandboxCreate, insert_unplaced};
 
 use std::collections::BTreeMap;
 
@@ -31,17 +35,41 @@ async fn a_tick_reports_every_pair_from_the_rows() -> TestResult {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
+        // A create from a snapshot starts the row in `restoring`, then two
+        // minutes pass.
+        let sandbox_id = SandboxId::new();
+        insert_unplaced(
+            &db.pool,
+            &SandboxCreate {
+                id: sandbox_id,
+                name: None,
+                user_id: UserId::from_uuid(SEED_USER_ID),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                managed_by: SubstrateKind::Kubernetes.as_str(),
+                template: "tmpl-census-test",
+                content_hash: "sha256:census",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: DiskIoLimits::default(),
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::default(),
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            Some(Uuid::now_v7()),
+            600,
+        )
+        .await?;
         sqlx::query(sql!(
-            "INSERT INTO sandboxes
-                (id, user_id, org_id, managed_by, lifecycle, template_id,
-                 network_policy_generation, lifecycle_changed_at)
-             VALUES ($1, $2, $3, $4, 'restoring', 'tmpl-census-test', 1,
-                     NOW() - INTERVAL '2 minutes')"
+            "UPDATE sandboxes
+                SET lifecycle_changed_at = NOW() - INTERVAL '2 minutes'
+              WHERE id = $1"
         ))
-        .bind(Uuid::now_v7())
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(SubstrateKind::Kubernetes)
+        .bind(sandbox_id)
         .execute(&db.pool)
         .await?;
 

@@ -21,12 +21,13 @@ use pplx_space_bearer_token::{
 };
 use pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV;
 use pplx_space_db_test_fixtures::TestDb;
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
-use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// Lifecycles the `BEFORE UPDATE` trigger lets an evacuation marker survive a
@@ -225,6 +226,38 @@ pub(crate) async fn pin_local_artifact(pool: &PgPool, sandbox_id: SandboxId) -> 
     )
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Store `lifecycle` on the row: a test construct for a lifecycle move, not
+/// a production transition. It marks the row `deleting`
+/// (`delete::mark_deleting`) and then puts `lifecycle` back
+/// (`delete::restore_lifecycle_from_deleting`), the two writes of a failed
+/// delete; but that compensation stores whatever it is given, and production
+/// only ever gives it the row's own pre-delete lifecycle. The `BEFORE UPDATE`
+/// triggers still run on both writes as on any lifecycle move: they re-stamp
+/// `lifecycle_changed_at`, and the move to `deleting` clears the restore
+/// lease, fork preservation, the evacuation marker and
+/// `command_ready_pending`, whatever lifecycle is put back.
+pub(crate) async fn relabel(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    lifecycle: SandboxLifecycle,
+) -> TestResult {
+    let mut conn = pool.acquire().await?;
+    relabel_on(&mut conn, sandbox_id, lifecycle).await
+}
+
+/// [`relabel`] on `conn`, such as a writer's open transaction.
+pub(crate) async fn relabel_on(
+    conn: &mut PgConnection,
+    sandbox_id: SandboxId,
+    lifecycle: SandboxLifecycle,
+) -> TestResult {
+    mark_deleting(&mut *conn, sandbox_id).await?;
+    if !restore_lifecycle_from_deleting(&mut *conn, sandbox_id, lifecycle).await? {
+        return Err("the lifecycle put back matched no row".into());
+    }
     Ok(())
 }
 
