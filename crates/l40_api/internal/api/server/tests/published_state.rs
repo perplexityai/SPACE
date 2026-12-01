@@ -3221,15 +3221,21 @@ async fn node_inventory_only_recovers_sbx_manager_pause_failed_quarantines() -> 
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_ready_worker_node(&db.pool, other_node_id).await?;
 
-    // Each episode is the sbx-manager one a quarantined publication with a
-    // known reason opens.
-    for (reason_code, owner_node_id, reported_status) in [
+    for (source, reason_code, owner_node_id, reported_status) in [
         (
+            SandboxQuarantineSource::SbxManager,
             SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed,
             node_id,
             "started",
         ),
         (
+            SandboxQuarantineSource::NodeStatePublish,
+            SandboxQuarantineReasonCode::PauseFailed,
+            node_id,
+            "started",
+        ),
+        (
+            SandboxQuarantineSource::SbxManager,
             SandboxQuarantineReasonCode::PauseFailed,
             other_node_id,
             "started",
@@ -3242,6 +3248,21 @@ async fn node_inventory_only_recovers_sbx_manager_pause_failed_quarantines() -> 
         let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_sandbox_states(&mut tx, owner_node_id, &[quarantined]).await?;
         tx.commit().await?;
+        // The `node_state_publish` case is the only test of the `qs.source`
+        // filter in `lock_pause_failed_recovery_candidates`
+        // (crates/l30_storage/sandbox/store/src/quarantine_publication.rs:71).
+        // No writer is known to store a `pause_failed` episode with that
+        // source, so it stays a raw UPDATE; for the other cases it rewrites
+        // the source the publication already wrote.
+        sqlx::query(sql!(
+            "UPDATE sandbox_quarantine_state
+                SET source = $2
+              WHERE sandbox_id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(source.as_str())
+        .execute(&db.pool)
+        .await?;
         let mut tx = Db::from(db.pool.clone()).begin().await?;
         let outcome = publish_sandbox_states(
             &mut tx,
