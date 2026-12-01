@@ -673,17 +673,25 @@ async fn claim_ready_pool_slot(
         .map_err(|err| pool_store_error("failed to claim pool slot", &err))
 }
 
-pub(super) async fn persist_pooled_execution_claim(
-    tx: &mut Transaction<'_, Postgres>,
+/// Bind a claimed slot to its sandbox inside the caller's open transaction,
+/// the one that inserts the sandbox row, so the slot's bound stamp (which
+/// row-locks the slot) and the first execution commit or roll back with
+/// that row. `tx` is that transaction: a `Tx`, or a driver transaction's
+/// connection as `&mut *tx`.
+pub(super) async fn persist_pooled_execution_claim<C>(
+    tx: &mut C,
     _request: &PooledExecutionClaimRequest<'_>,
     claim: &PooledExecutionClaim,
-) -> Result<(), ControllerError> {
+) -> Result<(), ControllerError>
+where
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+{
     let route_activation_id = pooled_route_activation_id(claim)?;
 
     // Stamp the slot bound first: it row-locks the slot for the rest of the
     // transaction and is the marker the stale-claimed sweep uses to tell a
     // committed handoff from one that died between claim and bind.
-    let bound = WarmPoolStore::bind_claimed_slot(&mut **tx, claim.claim_id, claim.sandbox_id)
+    let bound = WarmPoolStore::bind_claimed_slot(&mut *tx, claim.claim_id, claim.sandbox_id)
         .await
         .map_err(|err| pool_store_error("failed to stamp pool slot bound", &err))?;
     if !bound {
@@ -692,7 +700,7 @@ pub(super) async fn persist_pooled_execution_claim(
         ));
     }
 
-    let source = WarmPoolStore::bind_source(&mut **tx, claim.claim_id, claim.sandbox_id)
+    let source = WarmPoolStore::bind_source(&mut *tx, claim.claim_id, claim.sandbox_id)
         .await
         .map_err(|err| pool_store_error("failed to read pool slot bind source", &err))?
         .ok_or_else(|| {
@@ -700,7 +708,7 @@ pub(super) async fn persist_pooled_execution_claim(
         })?;
 
     pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation(
-        &mut **tx,
+        &mut *tx,
         claim.sandbox_id,
         &source,
         route_activation_id,

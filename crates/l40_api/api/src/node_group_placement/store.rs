@@ -64,7 +64,7 @@ pub struct NodeGroupCatalog {
 #[derive(Debug, thiserror::Error)]
 pub enum NodeGroupCatalogError {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] pplx_space_postgres_pool::DbError),
     /// A template name is outside [`TemplateName`]'s grammar — schema/code
     /// drift rather than a runtime condition. Fails closed. Node-group names
     /// never reach this variant: their `sqlx::Decode` impl rejects an
@@ -77,12 +77,6 @@ pub enum NodeGroupCatalogError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-}
-
-impl From<pplx_space_postgres_pool::DbError> for NodeGroupCatalogError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
 }
 
 /// Read the catalog for one template name.

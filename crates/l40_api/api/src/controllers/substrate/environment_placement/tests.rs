@@ -89,10 +89,12 @@ fn a_restore_refused_for_want_of_cold_boot_evidence_has_its_own_label() {
 #[tokio::test(flavor = "current_thread")]
 async fn shadow_reads_a_failed_binding_read_as_unbound_and_on_fails() {
     // Nothing listens on port 1, so every read fails.
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_millis(100))
-        .connect_lazy("postgres://space@127.0.0.1:1/space")
-        .expect("a lazy pool doesn't connect");
+    let pool = pplx_space_postgres_pool::Db::from(
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://space@127.0.0.1:1/space")
+            .expect("a lazy pool doesn't connect"),
+    );
     assert_eq!(
         work_environment(
             EnvironmentPlacementGate::Shadow,

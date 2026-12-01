@@ -35,7 +35,6 @@ use pplx_space_sandbox_model::{
 };
 use pplx_space_snapshot_model::{ArtifactKind, BackupSource};
 use rand::RngExt;
-use sqlx::{Postgres, Transaction};
 
 mod create_execution;
 mod node_eligibility;

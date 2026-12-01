@@ -897,10 +897,13 @@ enum DirectRouteIdentityOperation {
     Wake,
 }
 
-async fn persist_monotonic_direct_route_identity(
-    connection: &mut sqlx::PgConnection,
+async fn persist_monotonic_direct_route_identity<C>(
+    connection: &mut C,
     identity: &SandboxRouteIdentity,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, sqlx::Error>
+where
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+{
     if !route_identities::store_unless_newer(&mut *connection, identity).await? {
         return Ok(false);
     }
@@ -1327,7 +1330,7 @@ impl DirectSubstrate {
                 "direct restore ownership changed for sandbox {sandbox_id}"
             )));
         }
-        let persisted = persist_monotonic_direct_route_identity(&mut transaction, &identity)
+        let persisted = persist_monotonic_direct_route_identity(&mut *transaction, &identity)
             .await
             .db_context("failed to persist owned direct restore receipt")?;
         if !persisted {
@@ -2007,7 +2010,7 @@ impl DirectSubstrate {
     ) -> Result<Option<String>, SubstrateError> {
         super::environment_placement::work_environment(
             self.environment_placement,
-            &self.pool,
+            &pplx_space_postgres_pool::Db::from(self.pool.clone()),
             template,
             content_hash,
             scope,
@@ -3751,12 +3754,15 @@ impl SubstrateAdapter for DirectSubstrate {
         Ok(PooledExecutionClaimAttempt::missed(attempted_pool_shape))
     }
 
-    async fn persist_pooled_execution_claim(
+    async fn persist_pooled_execution_claim<C>(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut C,
         _request: &PooledExecutionClaimRequest<'_>,
         claim: &PooledExecutionClaim,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<(), ControllerError>
+    where
+        for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+    {
         let Some(identity) = claim.route_identity.as_ref() else {
             return Ok(());
         };
@@ -4335,7 +4341,7 @@ impl SubstrateAdapter for DirectSubstrate {
             response, sandbox_id, "direct",
         );
         super::persist_optional_current_local_artifact(
-            &self.pool,
+            &pplx_space_postgres_pool::Db::from(self.pool.clone()),
             sandbox_id,
             published_artifact,
             ArtifactOrigin::Suspend,

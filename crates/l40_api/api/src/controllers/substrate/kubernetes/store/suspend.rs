@@ -121,7 +121,7 @@ impl K8sStore {
         // cannot collide with an older claimed snapshot. This fence protects
         // completion retries that replay an artifact after its snapshot row
         // has already moved to `deleting`.
-        reject_deleting_current_local_artifact(&mut tx, sandbox_id, published_artifact).await?;
+        reject_deleting_current_local_artifact(&mut *tx, sandbox_id, published_artifact).await?;
         let execution_updated = pplx_space_sandbox_store::k8s_executions::suspend::mark_committed(
             &mut *tx,
             sandbox_id,

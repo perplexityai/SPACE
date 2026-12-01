@@ -5,6 +5,7 @@
 use pplx_space_accounts::{NodeId, SandboxOwner};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, insert_ready_worker_node};
 use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sql_locator::sql;
 
@@ -333,7 +334,7 @@ async fn a_pool_pod_records_its_release_binding_and_requires_it_only_when_on()
         (EnvironmentPlacementGate::On, required(E1)),
     ] {
         assert_eq!(
-            pool_pod_environment(gate, &db.pool, release, "seed", HASH).await?,
+            pool_pod_environment(gate, &Db::from(db.pool.clone()), release, "seed", HASH).await?,
             expected,
             "{gate}"
         );
@@ -341,7 +342,7 @@ async fn a_pool_pod_records_its_release_binding_and_requires_it_only_when_on()
     assert_eq!(
         pool_pod_environment(
             EnvironmentPlacementGate::On,
-            &db.pool,
+            &Db::from(db.pool.clone()),
             uuid::Uuid::now_v7(),
             "seed",
             "sha256:other"
@@ -377,12 +378,12 @@ async fn a_pool_of_a_twin_runs_under_the_twin_binding() -> Result<(), BoxError> 
 
     let gate = EnvironmentPlacementGate::On;
     assert_eq!(
-        pool_pod_environment(gate, &db.pool, twin, "seed", HASH).await?,
+        pool_pod_environment(gate, &Db::from(db.pool.clone()), twin, "seed", HASH).await?,
         required(E0),
         "the twin's pool"
     );
     assert_eq!(
-        pool_pod_environment(gate, &db.pool, original, "seed", HASH).await?,
+        pool_pod_environment(gate, &Db::from(db.pool.clone()), original, "seed", HASH).await?,
         required(E1),
         "the original's pool"
     );
@@ -563,7 +564,7 @@ async fn a_release_without_a_binding_takes_its_environment_from_the_build_invent
     assert_eq!(
         pool_pod_environment(
             EnvironmentPlacementGate::On,
-            &db.pool,
+            &Db::from(db.pool.clone()),
             seed_release(&db.pool).await?,
             "seed",
             HASH
@@ -641,7 +642,7 @@ async fn a_twin_holder_doesnt_bind_an_unbound_original() -> Result<(), BoxError>
 
     hold_build(&db.pool, E2).await?;
     assert_eq!(
-        pool_pod_environment(gate, &db.pool, original, "seed", HASH).await?,
+        pool_pod_environment(gate, &Db::from(db.pool.clone()), original, "seed", HASH).await?,
         None,
         "the original's pool, with only the twin's holder"
     );
@@ -653,7 +654,7 @@ async fn a_twin_holder_doesnt_bind_an_unbound_original() -> Result<(), BoxError>
 
     hold_build(&db.pool, E1).await?;
     assert_eq!(
-        pool_pod_environment(gate, &db.pool, original, "seed", HASH).await?,
+        pool_pod_environment(gate, &Db::from(db.pool.clone()), original, "seed", HASH).await?,
         required(E1),
         "the original's pool takes its own holder's binding"
     );
@@ -663,7 +664,7 @@ async fn a_twin_holder_doesnt_bind_an_unbound_original() -> Result<(), BoxError>
         "work that names no release takes the original's holder's binding"
     );
     assert_eq!(
-        pool_pod_environment(gate, &db.pool, twin, "seed", HASH).await?,
+        pool_pod_environment(gate, &Db::from(db.pool.clone()), twin, "seed", HASH).await?,
         required(E2),
         "the twin's pool reads the twin's own binding"
     );
@@ -704,7 +705,7 @@ async fn a_bare_originals_pool_excludes_bindings_under_the_prefixed_spelling()
     assert_eq!(
         pool_pod_environment(
             EnvironmentPlacementGate::On,
-            &db.pool,
+            &Db::from(db.pool.clone()),
             original,
             "seed",
             bare
@@ -742,7 +743,7 @@ async fn an_initial_environment_release_doesnt_hide_the_originals_holder() -> Re
     insert_bound(initial.clone()).await?;
     hold_build(&db.pool, &initial).await?;
     assert_eq!(
-        pool_pod_environment(gate, &db.pool, original, "seed", HASH).await?,
+        pool_pod_environment(gate, &Db::from(db.pool.clone()), original, "seed", HASH).await?,
         required(&initial),
         "the original's pool takes the initial environment's holder"
     );
@@ -755,7 +756,7 @@ async fn an_initial_environment_release_doesnt_hide_the_originals_holder() -> Re
     insert_bound(E2.to_owned()).await?;
     hold_build(&db.pool, E2).await?;
     assert_eq!(
-        pool_pod_environment(gate, &db.pool, original, "seed", HASH).await?,
+        pool_pod_environment(gate, &Db::from(db.pool.clone()), original, "seed", HASH).await?,
         required(&initial),
         "the original's pool, beside a twin's holder under the other spelling"
     );

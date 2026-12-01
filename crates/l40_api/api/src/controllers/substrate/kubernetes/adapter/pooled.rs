@@ -175,7 +175,7 @@ impl KubernetesSubstrate {
         let environment = match claim.template_release_id {
             Some(release_id) => pool_pod_environment(
                 gate,
-                self.store.pool(),
+                &pplx_space_postgres_pool::Db::from(self.store.pool().clone()),
                 release_id,
                 template,
                 &claim.content_hash,

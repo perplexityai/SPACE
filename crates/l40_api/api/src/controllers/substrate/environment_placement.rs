@@ -46,9 +46,9 @@ use pplx_space_env_vars::Environment;
 #[cfg(feature = "kubernetes")]
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_node_status_store::EnvironmentRefusal;
+use pplx_space_postgres_pool::{Db, DbError};
 #[cfg(feature = "kubernetes")]
 use pplx_space_sandbox_pod::PodEnvironment;
-use sqlx::PgPool;
 
 #[cfg(test)]
 mod tests;
@@ -281,14 +281,14 @@ pub(crate) enum BindingScope {
 /// chosen release.
 pub(crate) async fn work_environment(
     gate: EnvironmentPlacementGate,
-    pool: &PgPool,
+    db: &Db,
     template: &str,
     content_hash: Option<&str>,
     scope: BindingScope,
-) -> Result<Option<String>, sqlx::Error> {
+) -> Result<Option<String>, DbError> {
     gated_work_environment(
         gate,
-        pool,
+        db,
         BuildRelease::Original,
         template,
         content_hash,
@@ -304,14 +304,14 @@ pub(crate) async fn work_environment(
 #[cfg(feature = "kubernetes")]
 pub(crate) async fn resolved_work_environment(
     gate: EnvironmentPlacementGate,
-    pool: &PgPool,
+    db: &Db,
     template: &str,
     content_hash: Option<&str>,
     scope: BindingScope,
-) -> Result<Option<String>, sqlx::Error> {
+) -> Result<Option<String>, DbError> {
     gated_work_environment(
         gate,
-        pool,
+        db,
         BuildRelease::Resolved,
         template,
         content_hash,
@@ -337,16 +337,16 @@ enum BuildRelease {
 
 async fn gated_work_environment(
     gate: EnvironmentPlacementGate,
-    pool: &PgPool,
+    db: &Db,
     release: BuildRelease,
     template: &str,
     content_hash: Option<&str>,
     scope: BindingScope,
-) -> Result<Option<String>, sqlx::Error> {
+) -> Result<Option<String>, DbError> {
     let Some(content_hash) = content_hash.filter(|_| gate.evaluates()) else {
         return Ok(None);
     };
-    match build_binding(pool, release, template, content_hash, scope).await {
+    match build_binding(db, release, template, content_hash, scope).await {
         Err(error) if !gate.refuses() => {
             tracing::warn!(
                 template,
@@ -362,16 +362,16 @@ async fn gated_work_environment(
 }
 
 async fn build_binding(
-    pool: &PgPool,
+    db: &Db,
     release: BuildRelease,
     template: &str,
     content_hash: &str,
     scope: BindingScope,
-) -> Result<Option<String>, sqlx::Error> {
+) -> Result<Option<String>, DbError> {
     let release = match release {
         BuildRelease::Original => {
             pplx_space_template_release_store::lookup::original_release_environment(
-                pool,
+                db,
                 template,
                 content_hash,
             )
@@ -380,7 +380,7 @@ async fn build_binding(
         #[cfg(feature = "kubernetes")]
         BuildRelease::Resolved => {
             match pplx_space_template_release_store::resolved_release(
-                pool,
+                db,
                 template,
                 content_hash,
                 pplx_space_execution_catalog::catalog::initial_environment_reference(),
@@ -390,7 +390,7 @@ async fn build_binding(
                 Some((_, environment)) => environment,
                 None => {
                     pplx_space_template_release_store::lookup::original_release_environment(
-                        pool,
+                        db,
                         template,
                         content_hash,
                     )
@@ -400,7 +400,7 @@ async fn build_binding(
         }
         #[cfg(feature = "kubernetes")]
         BuildRelease::Id(release_id) => {
-            pplx_space_template_release_store::lookup::release_environment_by_id(pool, release_id)
+            pplx_space_template_release_store::lookup::release_environment_by_id(db, release_id)
                 .await?
         }
     };
@@ -411,7 +411,7 @@ async fn build_binding(
             // A twin's build shares the template and hash, so its holders'
             // binding is the twin's, not this release's.
             let twins = pplx_space_template_release_store::lookup::bound_release_environments(
-                pool,
+                db,
                 template,
                 content_hash,
                 pplx_space_execution_catalog::catalog::initial_environment_reference(),
@@ -422,13 +422,12 @@ async fn build_binding(
             // because a tag on a legacy unprefixed release reports that
             // spelling while the digest's holders record the `sha256:` one.
             pplx_space_node_template_inventory_store::agreed_build_environment(
-                pool,
+                db,
                 template,
                 content_hash,
                 &twins,
             )
             .await
-            .map_err(sqlx::Error::from)
         }
     }
 }
@@ -444,7 +443,7 @@ pub enum BoundEnvironmentError {
         source: pplx_space_content_digest::DigestParseError,
     },
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 }
 
 /// Parse the environment `subject` records as its binding. A record that
@@ -513,7 +512,7 @@ pub(crate) fn bound_pod_environment(
 #[cfg(feature = "kubernetes")]
 pub async fn pool_pod_environment(
     gate: EnvironmentPlacementGate,
-    pool: &sqlx::PgPool,
+    db: &Db,
     release_id: uuid::Uuid,
     template: &str,
     content_hash: &str,
@@ -522,7 +521,7 @@ pub async fn pool_pod_environment(
     // gate it: the build's holders have to agree.
     let value = gated_work_environment(
         gate,
-        pool,
+        db,
         BuildRelease::Id(release_id),
         template,
         Some(content_hash),

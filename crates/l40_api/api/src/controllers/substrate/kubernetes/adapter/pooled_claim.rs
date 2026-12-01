@@ -720,12 +720,15 @@ impl KubernetesSubstrate {
         pool::claim_admission_pool_slot(tx, template_release_id, &self.k8s.sandbox_namespace).await
     }
 
-    pub(super) async fn execute_persist_pooled_execution_claim(
+    pub(super) async fn execute_persist_pooled_execution_claim<C>(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut C,
         request: &PooledExecutionClaimRequest<'_>,
         claim: &PooledExecutionClaim,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<(), ControllerError>
+    where
+        for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+    {
         pool::persist_pooled_execution_claim(tx, request, claim).await
     }
 

@@ -696,7 +696,7 @@ async fn a_contended_node_group_catalog_read_is_retryable() -> pplx_space_test_e
     for sqlstate in ["55P03", "40001", "40P01"] {
         let sql = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await;
         let mapped = SubstrateError::from(NodeGroupPlacementResolveError::Catalog(
-            NodeGroupCatalogError::Database(sql),
+            NodeGroupCatalogError::Database(sql.into()),
         ));
         assert!(
             matches!(mapped, SubstrateError::LockContention { .. }),
@@ -707,7 +707,7 @@ async fn a_contended_node_group_catalog_read_is_retryable() -> pplx_space_test_e
     // A real database failure keeps the 500. `RowNotFound` is not a contention
     // SQLSTATE, so the guard must not claim it.
     let mapped = SubstrateError::from(NodeGroupPlacementResolveError::Catalog(
-        NodeGroupCatalogError::Database(sqlx::Error::RowNotFound),
+        NodeGroupCatalogError::Database(sqlx::Error::RowNotFound.into()),
     ));
     assert!(
         matches!(mapped, SubstrateError::Failed { .. }),
