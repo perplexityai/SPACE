@@ -288,38 +288,33 @@ async fn queued_work_past_its_deadline_expires_though_nothing_claims_it() -> Tes
             "sbx_backoff_young_create",
         ),
     ] {
-        backed_off
-            .push(create_queued_operation(&store, org_id, api_product, kind, target_id).await?);
+        backed_off.push(
+            create_backed_off_operation(
+                &store,
+                org_id,
+                api_product,
+                kind,
+                target_id,
+                Duration::from_secs(3600),
+                false,
+            )
+            .await?,
+        );
     }
     let [pause, delete, admin_wake, young_create] = backed_off[..] else {
         unreachable!("four operations were created");
     };
     // A suspend that already ran an attempt keeps it: it is retried, and the
     // requeue deadline decides, so a half-applied suspend is not abandoned.
-    let started_suspend = create_queued_operation(
+    let started_suspend = create_backed_off_operation(
         &store,
         org_id,
         ApiProduct::Native,
         OperationKind::SuspendSandbox,
         "sbx_backoff_started_suspend",
+        Duration::from_secs(3600),
+        true,
     )
-    .await?;
-    backed_off.push(started_suspend);
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET next_attempt_at = NOW() + INTERVAL '1 hour',
-             started_at = CASE WHEN operation_id = $2 THEN NOW() ELSE started_at END,
-             attempts = CASE WHEN operation_id = $2 THEN 1 ELSE attempts END
-         WHERE operation_id = ANY($1)"
-    ))
-    .bind(
-        backed_off
-            .iter()
-            .map(|operation_id| operation_id.as_uuid())
-            .collect::<Vec<_>>(),
-    )
-    .bind(started_suspend.as_uuid())
-    .execute(&db.pool)
     .await?;
     backdate_operations(
         &db.pool,

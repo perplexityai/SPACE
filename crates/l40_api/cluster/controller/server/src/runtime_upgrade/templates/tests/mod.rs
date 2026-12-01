@@ -71,6 +71,8 @@ struct Fixture {
     catalog: Vec<CompiledEnvironment>,
     e0: EnvironmentReference,
     e1: EnvironmentReference,
+    /// The worker that reads twin metadata.
+    worker: pplx_space_accounts::NodeId,
 }
 
 impl Fixture {
@@ -101,6 +103,7 @@ impl Fixture {
             catalog,
             e0,
             e1,
+            worker,
         }))
     }
 
@@ -152,24 +155,28 @@ impl Fixture {
     }
 
     async fn template(&self, name: &str) -> TestResult {
-        sqlx::query("INSERT INTO templates (id, name) VALUES ($1, $2)")
-            .bind(Uuid::now_v7())
-            .bind(name)
-            .execute(self.pool())
-            .await?;
+        pplx_space_template_store::templates::insert_if_absent(
+            self.pool(),
+            pplx_space_template_store::templates::NewTemplate {
+                id: pplx_space_template_model::TemplateId::new(),
+                name,
+                description: None,
+                org_id: None,
+                visibility: pplx_space_template_model::TemplateVisibility::Generic,
+                network_policy: &Default::default(),
+                desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+            },
+        )
+        .await?
+        .ok_or_else(|| format!("template {name} is already registered"))?;
         Ok(())
     }
 
-    /// [`Self::template`] of each of `names`, in one statement.
+    /// [`Self::template`] of each of `names`.
     async fn templates(&self, names: &[String]) -> TestResult {
-        let ids: Vec<Uuid> = names.iter().map(|_| Uuid::now_v7()).collect();
-        sqlx::query(
-            "INSERT INTO templates (id, name) SELECT * FROM unnest($1::uuid[], $2::text[])",
-        )
-        .bind(&ids)
-        .bind(names)
-        .execute(self.pool())
-        .await?;
+        for name in names {
+            self.template(name).await?;
+        }
         Ok(())
     }
 
@@ -361,16 +368,32 @@ impl Fixture {
         name: &str,
         hash: &str,
     ) -> TestResult<Option<(Uuid, time::OffsetDateTime)>> {
-        Ok(sqlx::query_as(
-            "SELECT id, created_at FROM template_releases
-             WHERE template_name = $1 AND hash = $2
-               AND execution_metadata->>'environment' = $3",
+        Ok(self
+            .bound_to_e1(name, hash)
+            .await?
+            .map(|twin| (twin.id, twin.created_at)))
+    }
+
+    /// The release of `name` stored under exactly `hash` that is bound to E1.
+    async fn bound_to_e1(
+        &self,
+        name: &str,
+        hash: &str,
+    ) -> TestResult<Option<pplx_space_template_release_store::registration::RegisteredRelease>>
+    {
+        Ok(
+            pplx_space_template_release_store::registration::partition_release(
+                self.pool(),
+                name,
+                hash,
+                pplx_space_template_release_store::PartitionSelector {
+                    environment: self.e1,
+                    includes_unbound: false,
+                },
+                false,
+            )
+            .await?,
         )
-        .bind(name)
-        .bind(hash)
-        .bind(self.e1.to_string())
-        .fetch_optional(self.pool())
-        .await?)
     }
 
     async fn phase(&self, campaign: CampaignId) -> TestResult<String> {
@@ -445,11 +468,37 @@ impl ReleaseObjects for HookedObjects {
         }
         match self.on_write {
             OnWrite::MarkDeleting => {
-                sqlx::query("UPDATE templates SET desired_state = 'deleting' WHERE name = $1")
-                    .bind(self.template)
-                    .execute(&self.pool)
-                    .await
-                    .expect("mark the template deleting");
+                // A delete of the template is requested, as its operation
+                // records it.
+                let operation = pplx_space_public_api::OperationId::new();
+                pplx_space_public_operation_store::operations::insert(
+                    &self.pool,
+                    pplx_space_public_operation_store::operations::NewOperation {
+                        operation_id: operation,
+                        org_id: pplx_space_accounts::OrgId::from_uuid(
+                            pplx_space_db_test_fixtures::SEED_ORG_ID,
+                        ),
+                        actor_user_id: None,
+                        api_product: "native",
+                        kind: pplx_space_public_api::OperationKind::DeleteTemplate,
+                        target_type: Some(&pplx_space_public_api::OperationTargetType::Template),
+                        target_id: Some(self.template),
+                        payload_json: serde_json::json!({}),
+                        gc_after_days: 1,
+                        traceparent: None,
+                    },
+                )
+                .await
+                .expect("request the template's delete");
+                pplx_space_template_store::templates::mark_deleting(
+                    &self.pool,
+                    &pplx_space_template_model::TemplateName::parse(self.template)
+                        .expect("a valid template name"),
+                    None,
+                    operation.as_uuid(),
+                )
+                .await
+                .expect("mark the template deleting");
                 self.inner
                     .write_twin_metadata(target, environment, document)
                     .await
@@ -611,13 +660,16 @@ async fn a_twin_takes_the_pools_of_both_hash_spellings() -> TestResult {
     assert_eq!(fixture.counts(campaign).await?.done, 2);
     assert_eq!(fixture.phase(campaign).await?, "completed");
 
-    let twins: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM template_releases
-         WHERE template_name = 'seed' AND execution_metadata->>'environment' = $1",
-    )
-    .bind(fixture.e1.to_string())
-    .fetch_all(fixture.pool())
-    .await?;
+    // The template's releases are stored under these two spellings only.
+    let mut twins = Vec::new();
+    for hash in [hex.clone(), format!("sha256:{hex}")] {
+        twins.extend(
+            fixture
+                .bound_to_e1("seed", &hash)
+                .await?
+                .map(|twin| twin.id),
+        );
+    }
     assert_eq!(twins.len(), 1, "one twin serves both spellings");
     let mut pools: Vec<(i32, i32, i32)> = fixture
         .pools(twins[0])
@@ -669,31 +721,44 @@ async fn a_paused_campaign_stays_paused() -> TestResult {
 }
 
 /// A fresh, complete snapshot for `node` listing `usable`, with `node_ctl`
-/// as its node-ctl document.
+/// as its node-ctl document, as the node's publication records it.
 async fn worker_snapshot(
     pool: &PgPool,
     node: pplx_space_accounts::NodeId,
     usable: &[EnvironmentReference],
     node_ctl: &str,
 ) -> TestResult {
+    use pplx_space_node_status_store::{
+        EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+    };
     let usable: Vec<String> = usable.iter().map(ToString::to_string).collect();
-    sqlx::query(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, services, updated_at,
-             execution_inventory_status, execution_inventory_received_at,
-             usable_environment_refs, known_environment_refs, environment_refs_received_at,
-             node_ctl
-         )
-         VALUES ($1, now(), now() + interval '1 minute', TRUE, '[]'::jsonb, now(),
-                 'complete', now(), $2, $2, now(), $3::jsonb)
-         ON CONFLICT (node_id) DO UPDATE SET
-             usable_environment_refs = EXCLUDED.usable_environment_refs,
-             node_ctl = EXCLUDED.node_ctl",
+    let node_ctl: serde_json::Value = serde_json::from_str(node_ctl)?;
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id: node,
+            reported_window_secs: Some(60.0),
+            scheduling_status: None,
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: Some(&node_ctl),
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: Some("complete"),
+            execution_policy: None,
+            default_window_secs: 60.0,
+            environment_refs: EnvironmentRefsWrite::Record {
+                usable: &usable,
+                known: &usable,
+            },
+        },
     )
-    .bind(node)
-    .bind(&usable)
-    .bind(node_ctl)
-    .execute(pool)
     .await?;
     Ok(())
 }
