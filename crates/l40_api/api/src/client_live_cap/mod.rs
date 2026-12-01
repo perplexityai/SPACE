@@ -65,12 +65,11 @@ use crate::controllers::substrate::{
 };
 
 mod pending_set;
-mod reservation;
 #[cfg(test)]
 mod tests;
 
 use pending_set::{Member, PendingRead, PendingSet, PendingTiming, ReserveVerdict};
-pub use reservation::{LiveHandoff, LiveReservation};
+pub use pplx_space_substrate::client_live_cap::{LiveHandoff, LiveReservation};
 
 const PER_CLIENT_ENV: &str = "SPACE_API_CLIENT_LIVE_CAP_PER_CLIENT";
 const UNKNOWN_ENV: &str = "SPACE_API_CLIENT_LIVE_CAP_UNKNOWN";

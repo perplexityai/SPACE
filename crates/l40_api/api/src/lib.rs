@@ -46,7 +46,7 @@ mod public_store;
 pub mod public_template_operations;
 pub mod reconcile_queue;
 pub(crate) mod redis_otel;
-pub mod retry_deferral;
+pub use pplx_space_substrate::retry_deferral;
 pub mod routes;
 mod run;
 pub mod template_build_jobs_store;
@@ -54,7 +54,7 @@ mod template_inventory_store;
 mod template_releases_store;
 pub mod tls_interception_exemptions;
 pub mod user_role;
-mod wake_trace;
+use pplx_space_substrate::wake_trace;
 
 pub use run::{
     ADMIN_SERVICE_NAME, ApiExtensions, ApiRunConfig, ApiSurface, DEFAULT_SHUTDOWN_GRACE_SECS,

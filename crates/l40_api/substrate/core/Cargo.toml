@@ -1,0 +1,33 @@
+[package]
+name = "pplx-space-substrate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The Kubernetes substrate's restore-waiter timing in `wake_trace`.
+kubernetes = []
+
+[dependencies]
+futures-util = { workspace = true }
+pplx-space-accounts = { workspace = true }
+pplx-space-metrics-emit = { workspace = true }
+pplx-space-sandbox-model = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+pplx-space-http-server = { workspace = true }
+pplx-space-observability = { workspace = true, features = ["test-capture"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
+tower-http = { workspace = true, features = ["trace"] }
+tracing-subscriber = { workspace = true }

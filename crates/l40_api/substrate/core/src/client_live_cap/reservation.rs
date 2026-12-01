@@ -7,7 +7,7 @@ use pplx_space_accounts::ClientId;
 use pplx_space_sandbox_model::SandboxId;
 use tokio::task::JoinHandle;
 
-use super::pending_set::{Member, PendingSet, PendingTiming};
+use super::{Member, PendingMembers, PendingTiming};
 
 /// How often an attempt renews its member while it runs: a third of the
 /// TTL (10 s of the 30 s), so one missed renewal doesn't let it lapse.
@@ -68,7 +68,7 @@ impl LiveHandoff {
 ///   [`Self::pod_may_exist`], and dropping it lets the member lapse instead.
 #[must_use = "dropping a reservation releases it (or, after pod_may_exist(), lets it lapse); call keep() once the activation succeeds"]
 pub struct LiveReservation {
-    store: PendingSet,
+    store: std::sync::Arc<dyn PendingMembers>,
     client: ClientId,
     sandbox: SandboxId,
     owner: String,
@@ -80,15 +80,15 @@ pub struct LiveReservation {
 }
 
 impl LiveReservation {
-    pub(super) fn hold(
-        store: PendingSet,
+    pub fn hold(
+        store: impl PendingMembers,
         client: ClientId,
         sandbox: SandboxId,
         owner: String,
         timing: PendingTiming,
     ) -> Self {
         let mut reservation = Self {
-            store,
+            store: std::sync::Arc::new(store),
             client,
             sandbox,
             owner,
