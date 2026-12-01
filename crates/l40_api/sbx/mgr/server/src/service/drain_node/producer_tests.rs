@@ -89,17 +89,24 @@ fn kinds(report: &DrainReport) -> Vec<(String, WireWait, bool)> {
         .collect()
 }
 
-fn artifact_count(service: &SandboxManagerService, sandbox_id: &str) -> i64 {
-    service
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM local_artifacts WHERE sandbox_id = ?1",
-            [sandbox_id],
-            |row| row.get(0),
-        )
-        .unwrap()
+/// How many local artifacts `sandbox_id` has, through the snapshot reaper's
+/// whole-inventory scan. The scan skips a row that does not decode, which no
+/// writer produces.
+fn artifact_count(service: &SandboxManagerService, sandbox_id: &str) -> usize {
+    let db = service.db.lock().unwrap();
+    let mut scan = crate::db::snapshot_gc::ArtifactScan::default();
+    let mut count = 0;
+    loop {
+        let page = crate::db::scan::local_artifacts(&db, &mut scan).unwrap();
+        count += page
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.sandbox_id == sandbox_id)
+            .count();
+        if scan.through.is_none() {
+            return count;
+        }
+    }
 }
 
 fn assert_sealed_refusal(refused: &Status) {
@@ -250,15 +257,7 @@ async fn a_snapshot_in_flight_on_a_sealed_node_keeps_the_drain_pending() {
         // The sandbox moves on, suspended with a durable snapshot pinned, so
         // only the new artifact is left.
         let pinned = pplx_space_snapshot_model::LocalArtifactId::new();
-        {
-            let db = service.db.lock().unwrap();
-            db.execute(
-                "UPDATE sandboxes SET state = 'suspended' WHERE id = ?1",
-                crate::db::fixture::params![id],
-            )
-            .unwrap();
-            adopt_durable_suspend_artifact(&db, &id, pinned);
-        }
+        suspend_with_durable_snapshot(&service.db.lock().unwrap(), &id, state, pinned);
         drop(wake);
         service.drain_actions.wait_idle().await;
         let first = service.activation_seal.status();
@@ -311,6 +310,54 @@ fn adopt_durable_suspend_artifact(
         .unwrap(),
         "suspended {sandbox_id} must take the pin"
     );
+    crate::db::mark_local_artifact_backup_completed(db, &artifact.to_string()).unwrap();
+}
+
+/// Suspend `sandbox_id` from `state`, `started` or `paused`, as the suspend
+/// path writes it: pause, begin the suspend, and complete it with `artifact`
+/// published and pinned, then stamp its backup completed.
+fn suspend_with_durable_snapshot(
+    db: &crate::db::Connection,
+    sandbox_id: &str,
+    state: SandboxState,
+    artifact: pplx_space_snapshot_model::LocalArtifactId,
+) {
+    use crate::db::edges::{PAUSE_BEGIN, PAUSE_COMPLETE};
+    if state == SandboxState::Started {
+        for edge in [&PAUSE_BEGIN, &PAUSE_COMPLETE] {
+            let crate::db::StateWriteOutcome::Applied { .. } =
+                crate::db::update_state_from(db, sandbox_id, edge).unwrap()
+            else {
+                panic!("{sandbox_id} takes {edge:?}");
+            };
+        }
+    }
+    crate::db::begin_suspend(db, sandbox_id, artifact)
+        .unwrap()
+        .then_some(())
+        .expect("the suspend begins");
+    crate::db::set_cleanup_intent(
+        db,
+        sandbox_id,
+        true,
+        crate::db::CleanupCompletion::MarkSuspended,
+    )
+    .unwrap()
+    .then_some(())
+    .expect("the suspend persists its intent");
+    let crate::db::CompleteRowIntentCleanupDisposition::Applied =
+        crate::db::complete_row_intent_cleanup_for_job(
+            db,
+            sandbox_id,
+            crate::db::CleanupCompletion::MarkSuspended,
+            Some((artifact, "/tmp/a")),
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("the suspend of {sandbox_id} completes");
+    };
     crate::db::mark_local_artifact_backup_completed(db, &artifact.to_string()).unwrap();
 }
 

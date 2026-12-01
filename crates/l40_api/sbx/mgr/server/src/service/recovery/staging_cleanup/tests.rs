@@ -311,22 +311,16 @@ async fn sweep_owns_the_hold_of_a_rolled_back_publication() {
     // any metadata arrived: not replacement evidence, so the pinned hold stays.
     let interrupted = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &interrupted, SandboxState::Suspended);
-    conn.execute(
-        "UPDATE sandboxes
-         SET current_local_artifact_id = ?2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = ?1",
-        crate::db::fixture::params![interrupted, old_id.to_string()],
-    )
-    .unwrap();
+    // Artifact identities are unique per artifact, so this row pins its own.
+    let interrupted_id = LocalArtifactId::new();
+    adopt_suspend_pin(&conn, &interrupted, interrupted_id);
     let interrupted_dir = cache.path().join(&interrupted);
     let interrupted_hold =
         suspend_snapshot_publication::retired_suspend_snapshot_dir(&interrupted_dir, new_id);
     suspend_snapshot_publication::write_full_suspend_artifact(
         &interrupted_hold,
         &interrupted,
-        old_id,
+        interrupted_id,
         b"old",
     );
     let empty_canonical =
@@ -373,18 +367,14 @@ async fn sweep_keeps_holds_without_durable_supersession() {
     let unpinned = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &same, SandboxState::Suspended);
     insert_test_sandbox(&conn, &unpinned, SandboxState::Suspended);
-    let (a, b) = (LocalArtifactId::new(), LocalArtifactId::new());
-    for id in [&same, &unpinned] {
-        conn.execute(
-            "UPDATE sandboxes
-             SET current_local_artifact_id = ?2,
-                 current_local_artifact_kind = 'full',
-                 current_local_artifact_origin = 'suspend'
-             WHERE id = ?1",
-            crate::db::fixture::params![id, a.to_string()],
-        )
-        .unwrap();
-    }
+    // Each row pins its own A: artifact identities are unique per artifact.
+    let (a, unpinned_a, b) = (
+        LocalArtifactId::new(),
+        LocalArtifactId::new(),
+        LocalArtifactId::new(),
+    );
+    adopt_suspend_pin(&conn, &same, a);
+    adopt_suspend_pin(&conn, &unpinned, unpinned_a);
 
     // A restore of the pinned artifact wrote only metadata at the canonical
     // path while the hold still carries the complete copy.
@@ -404,7 +394,12 @@ async fn sweep_keeps_holds_without_durable_supersession() {
     let unpinned_dir = cache.path().join(&unpinned);
     let unpinned_hold =
         suspend_snapshot_publication::retired_suspend_snapshot_dir(&unpinned_dir, b);
-    suspend_snapshot_publication::write_full_suspend_artifact(&unpinned_hold, &unpinned, a, b"a");
+    suspend_snapshot_publication::write_full_suspend_artifact(
+        &unpinned_hold,
+        &unpinned,
+        unpinned_a,
+        b"a",
+    );
     suspend_snapshot_publication::write_full_suspend_artifact(
         &suspend_snapshot_publication::canonical_suspend_snapshot_dir(&unpinned_dir),
         &unpinned,

@@ -106,19 +106,14 @@ async fn a_rollback_read_before_its_disk_discard_stays_final_after_an_eviction()
     )
     .await
     .expect_err("the harness can't boot a sandbox");
-    let unfinished: i64 = f
-        .service
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM sandbox_runtime_upgrade_outcomes WHERE operation_id = ?1",
-            crate::db::fixture::params![operation_id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
+    // The operation's recorded outcome, which the discard writes.
+    let finished = crate::db::read::recorded_runtime_upgrade_request(
+        &f.service.db.lock().unwrap(),
+        operation_id,
+    )
+    .unwrap();
     assert_eq!(
-        unfinished, 0,
+        finished, None,
         "the rollback's discard didn't finish: {calls:?}"
     );
     assert_own_rollback(&f, operation_id);
@@ -468,18 +463,7 @@ async fn a_refused_activation_is_recorded_only_on_the_sandbox_it_was_decided_on(
         decided.as_final().is_some(),
         "another pod's execution is a final refusal: {decided:?}"
     );
-    let stop = || {
-        f.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-                crate::db::fixture::params![f.sandbox_id],
-            )
-            .unwrap();
-    };
-    stop();
+    stop(&f);
 
     f.service
         .record_refused_attempt(operation_id, POD_UID, &start, &decided);
@@ -548,15 +532,7 @@ async fn a_refused_replay_is_recorded_only_on_the_sandbox_it_was_decided_on() {
         decided.as_final().is_some(),
         "another pod's execution is a final refusal: {decided:?}"
     );
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id],
-        )
-        .unwrap();
+    stop(&f);
 
     service.record_refused_attempt(operation_id, POD_UID, &start, &decided);
     assert!(

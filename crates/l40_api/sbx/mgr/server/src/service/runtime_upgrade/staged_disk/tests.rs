@@ -16,13 +16,12 @@ use pplx_space_node_mgr_client::proto::{
     ResolveExecutionEnvironmentRequest, RestoreInstanceSnapshotRequest,
     RestoreInstanceSnapshotResponse,
 };
-use pplx_space_sandbox_model::SandboxActivationAttemptId;
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 use tonic::Status;
 
 use super::super::node_effects::tests::{
     DIGEST, Fixture, certified_target, checkpoint_sidecar, environments, fixture,
-    remote_upgrade_wake, resolution_of, set_execution,
+    remote_upgrade_wake, resolution_of,
 };
 use super::StagedDiskPart;
 use crate::node_manager_transport::fake::FakeNodeManager;
@@ -179,6 +178,16 @@ fn node(sandbox_dir: &SandboxDir, release: NodeRelease, requests: &Requests) -> 
 /// A suspended sandbox whose checkpoint staging just laid down here, pinned
 /// and on a node execution, as staging leaves it, with the switch on.
 fn staged(encrypted: bool, release: NodeRelease) -> (Fixture, LocalArtifactId, Requests) {
+    staged_from(encrypted, release, Some(DIGEST))
+}
+
+/// [`staged`], for a sandbox created from a template whose digest is
+/// `template_hash`.
+fn staged_from(
+    encrypted: bool,
+    release: NodeRelease,
+    template_hash: Option<&str>,
+) -> (Fixture, LocalArtifactId, Requests) {
     let sandbox_dir = SandboxDir::default();
     let requests = Requests::default();
     let mut f = fixture(
@@ -188,16 +197,7 @@ fn staged(encrypted: bool, release: NodeRelease) -> (Fixture, LocalArtifactId, R
     );
     f.service.staged_checkpoint_disk = true;
     *sandbox_dir.lock().unwrap() = Some(f.dir());
-    set_execution(&f, SandboxActivationAttemptId::new());
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET template_hash = ?2 WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id, DIGEST],
-        )
-        .unwrap();
+    insert_from_template(&f, encrypted, template_hash);
     let checkpoint = f.adopt_checkpoint();
     std::fs::remove_file(f.dir().join("metadata.json")).unwrap();
     f.write_sidecar(checkpoint_sidecar(&f, encrypted, Some(checkpoint)));
@@ -206,6 +206,43 @@ fn staged(encrypted: bool, release: NodeRelease) -> (Fixture, LocalArtifactId, R
         std::fs::write(f.checkpoint().join("cow.luks"), GUEST_WRITES).unwrap();
     }
     (f, checkpoint, requests)
+}
+
+/// Insert the fixture's suspended row again, as its create recorded the
+/// template's digest `template_hash`, with the execution it runs.
+fn insert_from_template(f: &Fixture, encrypted: bool, template_hash: Option<&str>) {
+    let db = f.service.db.lock().unwrap();
+    crate::db::delete_sandbox(&db, &f.sandbox_id).unwrap();
+    let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(
+        f.sandbox_id.parse().unwrap(),
+    );
+    let user = pplx_space_accounts::SandboxOwner::parse("user").unwrap();
+    crate::db::insert_sandbox(
+        &db,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id: &f.sandbox_id,
+            uuid8: &uuid8,
+            state: SandboxState::Suspended.into(),
+            template: "seed",
+            template_hash,
+            user: &user,
+            runtime: "fc",
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: encrypted,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+    )
+    .unwrap();
+    crate::db::upsert_sandbox_execution_metadata(&db, &f.sandbox_id, &f.source).unwrap();
 }
 
 /// A copy suspended on this node: its instance COW and `metadata.json` are
@@ -294,16 +331,7 @@ async fn an_unencrypted_checkpoint_staged_here_gets_its_disk_execution_recorded(
 
     // Its rootfs is its whole disk, so no template digest is needed, unlike
     // an encrypted COW's origin.
-    let (f, checkpoint, _) = staged(false, NodeRelease::Current);
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET template_hash = NULL WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id],
-        )
-        .unwrap();
+    let (f, checkpoint, _) = staged_from(false, NodeRelease::Current, None);
     let mut meta = checkpoint_sidecar(&f, false, Some(checkpoint));
     meta.source.content_hash = None;
     f.write_sidecar(meta);
@@ -499,15 +527,14 @@ async fn a_sandbox_an_upgrade_owns_is_left_to_it() {
 #[tokio::test]
 async fn only_a_suspended_sandbox_is_finished() {
     let (f, _, _) = staged(true, NodeRelease::Current);
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id],
-        )
-        .unwrap();
+    // An idle stop, which drops the row's checkpoint pin.
+    let stopped =
+        crate::db::stop_suspended_for_auto_lifecycle(&f.service.db.lock().unwrap(), &f.sandbox_id)
+            .unwrap();
+    assert!(
+        matches!(stopped, crate::db::StateWriteOutcome::Applied { .. }),
+        "{stopped:?}"
+    );
     f.complete().await.unwrap();
     assert!(!f.laid_cow().exists());
     assert_eq!(f.recorded_execution(), None);

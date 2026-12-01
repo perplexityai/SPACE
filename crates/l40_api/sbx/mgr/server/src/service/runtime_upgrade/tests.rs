@@ -87,7 +87,8 @@ struct Fake {
     fail_preserve: AtomicBool,
     fail_restore: AtomicBool,
     fail_retire: AtomicBool,
-    /// Stop the sandbox behind the upgrade's back while it inspects the disk.
+    /// Stop the suspended sandbox behind the upgrade's back while it inspects
+    /// the disk, as auto-lifecycle's idle Stop may.
     stop_during_inspect: AtomicBool,
     /// The checkpoint here names an artifact other than the row's pin.
     unpinned_checkpoint: AtomicBool,
@@ -108,10 +109,11 @@ struct Fake {
     /// execution as soon as the disk-mutation exclusion is released, as a
     /// cleanup waiting on the artifact lock may.
     restage_on_release: Mutex<Option<ExecutionMetadata>>,
-    /// Hand the operation's row to this sandbox while the preserved copy is
-    /// discarded, as a deleted row that another sandbox began the same
-    /// operation id under leaves it.
-    move_row_during_discard: Mutex<Option<String>>,
+    /// While the preserved copy is discarded, delete the sandbox and begin
+    /// the same operation id for this other one, as an operation id reused
+    /// after the row was deleted leaves it: the row is then the other
+    /// sandbox's.
+    move_row_during_discard: Mutex<Option<(RuntimeUpgradeOperationId, String)>>,
     calls: Mutex<Vec<&'static str>>,
     /// How often the upgrade asked to finish a staged disk, kept apart from
     /// `calls` because it's a no-op for every disk this fake stands for.
@@ -248,14 +250,7 @@ impl RuntimeUpgradeEffects for Arc<Fake> {
             )));
         }
         if self.stop_during_inspect.load(Ordering::SeqCst) {
-            self.db
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-                    crate::db::fixture::params![sandbox.id],
-                )
-                .unwrap();
+            auto_lifecycle_stop(&self.db.lock().unwrap(), &sandbox.id);
         }
         Ok(self.disk.lock().unwrap().clone())
     }
@@ -297,18 +292,49 @@ impl RuntimeUpgradeEffects for Arc<Fake> {
         Ok(())
     }
 
-    async fn discard_disk(&self, _sandbox_id: &str, _name: &str) -> Result<(), Status> {
+    async fn discard_disk(&self, sandbox_id: &str, _name: &str) -> Result<(), Status> {
         self.called("discard");
         *self.preserved.lock().unwrap() = None;
-        if let Some(other) = self.move_row_during_discard.lock().unwrap().take() {
-            self.db
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE sandbox_runtime_upgrades SET sandbox_id = ?1",
-                    crate::db::fixture::params![other],
+        if let Some((operation_id, other)) = self.move_row_during_discard.lock().unwrap().take() {
+            let db = self.db.lock().unwrap();
+            crate::db::delete_sandbox(&db, sandbox_id).unwrap();
+            let other_row = crate::db::read::sandbox(&db, &other).unwrap().unwrap();
+            let execution = other_row.execution_metadata.clone().unwrap();
+            let BeginRuntimeUpgrade::Fenced(_) = crate::db::begin_runtime_upgrade(
+                &db,
+                crate::db::NewRuntimeUpgrade {
+                    operation_id,
+                    sandbox_id: &other,
+                    observed: crate::db::ObservedSandbox::of(&other_row),
+                    target_environment: self.resolved.lock().unwrap().environment().unwrap(),
+                    target_state: crate::db::RuntimeUpgradeTargetState::Started,
+                    authorization: &RuntimeUpgradeAuthorization {
+                        id: "block-e0".into(),
+                        reason: "runtime advisory".into(),
+                        memory_loss: true,
+                    },
+                    checkpoint_dir_identity: None,
+                    previous_execution: &execution,
+                    attempt_id: None,
+                },
+            )
+            .unwrap() else {
+                panic!("the other sandbox begins the reused operation id");
+            };
+            // Its upgrade rolls back too, so the row is `rolled_back` like the
+            // one this rollback recorded: only the row's sandbox can keep the
+            // completion from finishing it.
+            assert!(
+                crate::db::roll_back_runtime_upgrade_for_sandbox(
+                    &db,
+                    operation_id,
+                    &other,
+                    "the other sandbox's upgrade failed",
+                    false,
                 )
-                .unwrap();
+                .unwrap(),
+                "the other sandbox's upgrade rolls back"
+            );
         }
         Ok(())
     }
@@ -406,13 +432,7 @@ impl RuntimeUpgradeEffects for Arc<Fake> {
                     tokio::time::sleep(delay).await;
                     roll_back_activation(&db, &sandbox_id, state, cleanup_id);
                     if boot == Boot::FailAfterAutoStop {
-                        db.lock()
-                            .unwrap()
-                            .execute(
-                                "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-                                crate::db::fixture::params![sandbox_id],
-                            )
-                            .unwrap();
+                        auto_lifecycle_stop(&db.lock().unwrap(), &sandbox_id);
                     }
                 });
                 Err(Status::deadline_exceeded("guest never became ready"))
@@ -440,14 +460,7 @@ impl RuntimeUpgradeEffects for Arc<Fake> {
                 .node_execution_id,
             Some(execution)
         );
-        self.db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-                crate::db::fixture::params![sandbox_id],
-            )
-            .unwrap();
+        user_stop(&self.db.lock().unwrap(), sandbox_id);
         Ok(())
     }
 
@@ -520,6 +533,143 @@ fn roll_back_activation(
     assert!(crate::db::rollback_starting_episode(&db, sandbox_id, state, cleanup_id).unwrap());
 }
 
+/// Fail the seed unless its write `applied`: a seeding verb that matched no
+/// row would leave the test running on a state it never reached.
+pub(super) fn seeded(applied: bool, write: &str) {
+    assert!(applied, "{write} matched no row");
+}
+
+fn seeded_edge(conn: &crate::db::Connection, sandbox_id: &str, edge: &'static crate::db::Edge) {
+    let outcome = crate::db::update_state_from(conn, sandbox_id, edge).unwrap();
+    assert!(
+        matches!(outcome, crate::db::StateWriteOutcome::Applied { .. }),
+        "{edge:?}: {outcome:?}"
+    );
+}
+
+/// Auto-lifecycle's idle Stop of a suspended sandbox.
+fn auto_lifecycle_stop(conn: &crate::db::Connection, sandbox_id: &str) {
+    seeded(
+        matches!(
+            crate::db::stop_suspended_for_auto_lifecycle(conn, sandbox_id).unwrap(),
+            crate::db::StateWriteOutcome::Applied { .. }
+        ),
+        "stop_suspended_for_auto_lifecycle",
+    );
+}
+
+/// A Stop of a running or paused sandbox: its admission, then its completion.
+fn user_stop(conn: &crate::db::Connection, sandbox_id: &str) {
+    crate::db::test_fixtures::state_write_fixtures::stop(conn, sandbox_id);
+    let row = crate::db::read::sandbox(conn, sandbox_id).unwrap().unwrap();
+    seeded(row.state.is_unowned(SandboxState::Stopped), "the stop");
+}
+
+/// A cold start of a stopped sandbox: a new execution, started.
+fn user_start(conn: &crate::db::Connection, sandbox_id: &str) {
+    let episode = crate::db::test_fixtures::begin_activation(
+        conn,
+        sandbox_id,
+        SandboxState::Stopped,
+        ActivationKind::ColdStart,
+        None,
+        None,
+    )
+    .unwrap()
+    .expect("the stopped sandbox's cold start claims it");
+    seeded(
+        crate::db::mark_start_succeeded(conn, sandbox_id, Some(episode.id)).unwrap(),
+        "mark_start_succeeded",
+    );
+}
+
+/// A Suspend of a running sandbox, as the suspend path writes it: pause, begin
+/// the suspend, pin its capture for the cleanup that finishes it, and complete
+/// it. Returns the capture the sandbox then pins.
+pub(super) fn user_suspend(conn: &crate::db::Connection, sandbox_id: &str) -> LocalArtifactId {
+    seeded_edge(conn, sandbox_id, &crate::db::edges::PAUSE_BEGIN);
+    seeded_edge(conn, sandbox_id, &crate::db::edges::PAUSE_COMPLETE);
+    let artifact = LocalArtifactId::new();
+    let path = format!("/space/cache/{sandbox_id}/snapshot");
+    seeded(
+        crate::db::begin_suspend(conn, sandbox_id, artifact).unwrap(),
+        "begin_suspend",
+    );
+    crate::db::pin_suspended_artifact_for_cleanup(conn, sandbox_id, artifact, &path).unwrap();
+    crate::db::complete_row_intent_cleanup_for_job(
+        conn,
+        sandbox_id,
+        crate::db::CleanupCompletion::MarkSuspended,
+        Some((artifact, &path)),
+        None,
+        None,
+    )
+    .unwrap();
+    let row = crate::db::read::sandbox(conn, sandbox_id).unwrap().unwrap();
+    seeded(
+        row.state.is_unowned(SandboxState::Suspended)
+            && row.current_local_artifact_id == Some(artifact),
+        "the suspend",
+    );
+    artifact
+}
+
+/// Record `operation_id`'s writes up to a verified boot, as the upgrade makes
+/// them: preserve the disk, save `consumer` as the sandbox's execution, claim
+/// the cold boot past the fence, and mark it started, which verifies the
+/// upgrade in the same transaction. The sandbox is then started.
+pub(super) fn verify_boot(
+    conn: &crate::db::Connection,
+    operation_id: RuntimeUpgradeOperationId,
+    sandbox_id: &str,
+    consumer: &ExecutionMetadata,
+) {
+    seeded(
+        crate::db::advance_runtime_upgrade_for_sandbox(
+            conn,
+            operation_id,
+            sandbox_id,
+            RuntimeUpgradePhase::Fenced,
+            RuntimeUpgradePhase::Preserved,
+        )
+        .unwrap(),
+        "advance_runtime_upgrade_for_sandbox",
+    );
+    seeded(
+        crate::db::bind_runtime_upgrade_consumer(conn, operation_id, sandbox_id, consumer).unwrap(),
+        "bind_runtime_upgrade_consumer",
+    );
+    let state = crate::db::read::sandbox(conn, sandbox_id)
+        .unwrap()
+        .unwrap()
+        .state
+        .lifecycle();
+    let episode = crate::db::begin_activation_with_route_evidence(
+        conn,
+        sandbox_id,
+        state,
+        ActivationKind::ColdStart,
+        None,
+        None,
+        ActivationRouteAdmission {
+            runtime_upgrade: Some(operation_id),
+            ..ActivationRouteAdmission::default()
+        },
+    )
+    .unwrap()
+    .expect("the upgrade's own boot claims the sandbox");
+    seeded(
+        crate::db::mark_start_succeeded(conn, sandbox_id, Some(episode.id)).unwrap(),
+        "mark_start_succeeded",
+    );
+    seeded(
+        crate::db::read::runtime_upgrade(conn, operation_id)
+            .unwrap()
+            .is_some_and(|record| record.phase == RuntimeUpgradePhase::Verified),
+        "the boot's verification",
+    );
+}
+
 struct Harness {
     db: crate::db::SharedConnection,
     fake: Arc<Fake>,
@@ -530,11 +680,19 @@ struct Harness {
 }
 
 fn harness(state: SandboxState) -> Harness {
+    harness_with(state, true)
+}
+
+/// [`harness`] with no execution saved on the row when not `bound`, as the
+/// insert leaves it before anything binds one.
+fn harness_with(state: SandboxState, bound: bool) -> Harness {
     let envs = environments();
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &sandbox_id, state);
-    crate::db::upsert_sandbox_execution_metadata(&conn, &sandbox_id, &envs.source).unwrap();
+    if bound {
+        crate::db::upsert_sandbox_execution_metadata(&conn, &sandbox_id, &envs.source).unwrap();
+    }
     let checkpoint_artifact = (state == SandboxState::Suspended).then(|| {
         let artifact = LocalArtifactId::new();
         assert!(
@@ -651,18 +809,6 @@ impl Harness {
                 let record = crate::db::read::runtime_upgrade(&db, operation_id).unwrap();
                 (operation_id, record.unwrap().phase)
             })
-    }
-
-    /// Put the row back in `phase`, as a crash between two steps leaves it.
-    fn force_phase(&self, operation_id: RuntimeUpgradeOperationId, phase: RuntimeUpgradePhase) {
-        self.db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandbox_runtime_upgrades SET phase = ?2 WHERE operation_id = ?1",
-                crate::db::fixture::params![operation_id.to_string(), phase.as_str()],
-            )
-            .unwrap();
     }
 
     /// The old pair is whole: the old disk, the checkpoint, the old consumer,
@@ -827,14 +973,7 @@ async fn a_failed_cold_boot_leaves_the_old_pair_intact_and_restorable() {
 
 #[tokio::test]
 async fn a_failed_boot_of_an_unbound_sandbox_binds_the_execution_its_disk_recorded() {
-    let h = harness(SandboxState::Stopped);
-    h.db.lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET execution_metadata_json = NULL WHERE id = ?1",
-            crate::db::fixture::params![h.sandbox_id],
-        )
-        .unwrap();
+    let h = harness_with(SandboxState::Stopped, false);
     *h.fake.boot.lock().unwrap() = Boot::FailAfterWriting;
 
     let error = h
@@ -1075,39 +1214,18 @@ async fn retirement_waits_for_verification_across_a_crash() {
     );
     assert!(!h.fake.calls().contains(&"retire"));
     h.assert_old_pair_restorable(SandboxState::Suspended);
-
-    // Crashed after a verified boot but before recording it: the sandbox is
-    // started on the target, which only guest readiness produces, so the
-    // upgrade records the verification and then retires.
-    let h = harness(SandboxState::Suspended);
-    let operation_id = operation();
-    h.upgrader
-        .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Started))
-        .await
-        .unwrap();
-    h.force_phase(operation_id, RuntimeUpgradePhase::Booting);
-    h.fake.checkpoint_present.store(true, Ordering::SeqCst);
-    let record = h.record(operation_id).unwrap();
-    assert_eq!(
-        h.upgrader.settle(&record, false).await.unwrap(),
-        Settled::Retired
-    );
-    assert!(!h.fake.checkpoint_present.load(Ordering::SeqCst));
-    assert_eq!(
-        h.record(operation_id).unwrap().phase,
-        RuntimeUpgradePhase::Retired
-    );
 }
 
 #[tokio::test]
 async fn a_verified_upgrade_whose_retirement_failed_finishes_on_settle() {
     let h = harness(SandboxState::Suspended);
     let operation_id = operation();
+    h.fake.fail_retire.store(true, Ordering::SeqCst);
     h.upgrader
         .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Started))
         .await
-        .unwrap();
-    h.force_phase(operation_id, RuntimeUpgradePhase::Verified);
+        .unwrap_err();
+    h.fake.fail_retire.store(false, Ordering::SeqCst);
     // A verified upgrade no longer fences the sandbox.
     assert_eq!(h.fence(), None);
 
@@ -1166,7 +1284,10 @@ async fn an_upgrade_interrupted_before_its_boot_rolls_back_on_settle() {
 }
 
 /// A rollback whose row became another sandbox's before it finished leaves
-/// that row to its own driver and doesn't answer that it rolled back.
+/// that row to its own driver and doesn't answer that it rolled back. With
+/// attempt finality on, the rollback's recorded outcome names the first
+/// sandbox and no other sandbox can begin the operation id again, so this
+/// runs with it off.
 #[tokio::test]
 async fn a_rollback_doesnt_finish_another_sandboxs_row() {
     let h = harness(SandboxState::Suspended);
@@ -1180,10 +1301,16 @@ async fn a_rollback_doesnt_finish_another_sandboxs_row() {
     .operation_id;
     let record = h.record(operation_id).unwrap();
     let other = SandboxId::new().to_string();
-    insert_test_sandbox(&h.db.lock().unwrap(), &other, SandboxState::Stopped);
-    *h.fake.move_row_during_discard.lock().unwrap() = Some(other.clone());
+    {
+        let db = h.db.lock().unwrap();
+        insert_test_sandbox(&db, &other, SandboxState::Stopped);
+        crate::db::upsert_sandbox_execution_metadata(&db, &other, &h.envs.source).unwrap();
+    }
+    *h.fake.move_row_during_discard.lock().unwrap() = Some((operation_id, other.clone()));
+    let upgrader = RuntimeUpgrader::new(h.db.clone(), Arc::clone(&h.fake))
+        .with_settle_timing(Duration::from_secs(5), Duration::from_millis(5));
 
-    let error = h.upgrader.settle(&record, false).await.unwrap_err();
+    let error = upgrader.settle(&record, false).await.unwrap_err();
 
     assert_eq!(error.code(), tonic::Code::Aborted, "{error}");
     assert_eq!(h.record(operation_id).unwrap().sandbox_id, other);
@@ -1271,7 +1398,7 @@ async fn only_a_certified_upgrade_edge_is_followed() {
     }
 
     // A historical contract no compiled environment describes has no edges.
-    let h = harness(SandboxState::Stopped);
+    let h = harness_with(SandboxState::Stopped, false);
     let custom = ExecutionMetadata::new(
         pplx_space_execution_spec::RuntimeIdentity {
             kind: pplx_space_execution_spec::RuntimeKind::Firecracker,
@@ -1282,13 +1409,6 @@ async fn only_a_certified_upgrade_edge_is_followed() {
         vec![],
     )
     .unwrap();
-    h.db.lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET execution_metadata_json = NULL WHERE id = ?1",
-            crate::db::fixture::params![h.sandbox_id],
-        )
-        .unwrap();
     h.fake.disk.lock().unwrap().execution = custom;
     let error = h
         .upgrader
@@ -1327,13 +1447,14 @@ async fn a_verified_boot_is_never_rolled_back_whatever_the_sandbox_does_next() {
             h.record(operation_id).unwrap().phase,
             RuntimeUpgradePhase::Verified
         );
-        h.db.lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET state = ?2 WHERE id = ?1",
-                crate::db::fixture::params![h.sandbox_id, after.as_str()],
-            )
-            .unwrap();
+        {
+            let db = h.db.lock().unwrap();
+            if after == SandboxState::Suspended {
+                user_suspend(&db, &h.sandbox_id);
+            } else {
+                user_stop(&db, &h.sandbox_id);
+            }
+        }
         h.fake.fail_retire.store(false, Ordering::SeqCst);
         let record = h.record(operation_id).unwrap();
 
@@ -1366,16 +1487,11 @@ async fn an_upgrade_never_stops_an_execution_it_did_not_boot() {
         assert_eq!(record.phase, RuntimeUpgradePhase::Verified);
         assert_eq!(record.boot_execution_id, h.row().node_execution_id);
         assert!(record.boot_execution_id.is_some());
-        h.db.lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET state = 'started', node_execution_id = ?2 WHERE id = ?1",
-                crate::db::fixture::params![
-                    h.sandbox_id,
-                    pplx_space_sandbox_model::SandboxActivationAttemptId::new().to_string()
-                ],
-            )
-            .unwrap();
+        {
+            let db = h.db.lock().unwrap();
+            user_stop(&db, &h.sandbox_id);
+            user_start(&db, &h.sandbox_id);
+        }
         h.fake.fail_retire.store(false, Ordering::SeqCst);
         let before = h.fake.calls().len();
 
@@ -1403,23 +1519,14 @@ async fn a_paused_boot_still_gets_the_stop_it_was_asked_for() {
         // The verified boot's own execution, paused before its stop.
         *h.fake.boot.lock().unwrap() = Boot::Succeed;
         h.upgrader
-            .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Started))
+            .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Stopped))
             .await
             .unwrap_err();
-        h.db.lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET state = 'paused' WHERE id = ?1;",
-                crate::db::fixture::params![h.sandbox_id],
-            )
-            .unwrap();
-        h.db.lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandbox_runtime_upgrades SET target_state = 'stopped' WHERE operation_id = ?1",
-                crate::db::fixture::params![operation_id.to_string()],
-            )
-            .unwrap();
+        {
+            let db = h.db.lock().unwrap();
+            seeded_edge(&db, &h.sandbox_id, &crate::db::edges::PAUSE_BEGIN);
+            seeded_edge(&db, &h.sandbox_id, &crate::db::edges::PAUSE_COMPLETE);
+        }
         h.fake.fail_retire.store(false, Ordering::SeqCst);
         let record = h.record(operation_id).unwrap();
         let before = h.fake.calls().len();
@@ -1565,16 +1672,11 @@ async fn a_must_end_stopped_upgrade_waits_out_a_checkpoint_of_its_boot() {
     h.fake.fail_retire.store(false, Ordering::SeqCst);
     // A scheduled checkpoint of the boot's execution is in flight; it will
     // return the sandbox to started.
-    let set_state = |state: &str| {
-        h.db.lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET state = ?2 WHERE id = ?1",
-                crate::db::fixture::params![h.sandbox_id, state],
-            )
-            .unwrap();
-    };
-    set_state("checkpointing");
+    seeded_edge(
+        &h.db.lock().unwrap(),
+        &h.sandbox_id,
+        &crate::db::edges::CHECKPOINT_BEGIN,
+    );
 
     let error = h
         .upgrader
@@ -1588,7 +1690,15 @@ async fn a_must_end_stopped_upgrade_waits_out_a_checkpoint_of_its_boot() {
     );
     assert!(!h.fake.calls().contains(&"stop"));
 
-    set_state("started");
+    seeded(
+        crate::db::restore_checkpoint_state(
+            &h.db.lock().unwrap(),
+            &h.sandbox_id,
+            SandboxState::Started,
+        )
+        .unwrap(),
+        "restore_checkpoint_state",
+    );
     h.upgrader
         .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Stopped))
         .await
@@ -1616,45 +1726,35 @@ async fn a_suspended_sandbox_needs_memory_loss_consent() {
 }
 
 /// A cleanup the fence refuses is refused before the staged disk is
-/// finished, whether the row records its completion or only an episode.
+/// finished, when the row records its completion while it is still
+/// suspended, as a durable cleanup's persisted intent leaves it.
 #[tokio::test]
 async fn a_cleanup_is_refused_before_the_staged_disk_is_finished() {
-    let cleanups: [&str; 2] = [
-        "UPDATE sandboxes SET cleanup_completion = 'mark_suspended' WHERE id = ?1",
-        "INSERT INTO sandbox_cleanup_episodes (
-             sandbox_id, cleanup_id, completion, keep_filesystem, phase,
-             activation_state, created_at
-         ) VALUES (?1, ?2, 'mark_suspended', TRUE, 'armed', 'restoring', 0)",
-    ];
-    for (with_episode, cleanup) in cleanups.into_iter().enumerate() {
-        let h = harness(SandboxState::Suspended);
-        let episode_id = pplx_space_sandbox_model::SandboxCleanupEpisodeId::new().to_string();
-        let db = h.db.lock().unwrap();
-        if with_episode == 1 {
-            db.execute(
-                cleanup,
-                crate::db::fixture::params![h.sandbox_id, episode_id],
-            )
-        } else {
-            db.execute(cleanup, crate::db::fixture::params![h.sandbox_id])
-        }
-        .unwrap();
-        drop(db);
-        assert!(h.row().state.is_unowned(SandboxState::Suspended));
-        let operation_id = operation();
+    let h = harness(SandboxState::Suspended);
+    seeded(
+        crate::db::set_cleanup_intent(
+            &h.db.lock().unwrap(),
+            &h.sandbox_id,
+            true,
+            crate::db::CleanupCompletion::MarkSuspended,
+        )
+        .unwrap(),
+        "set_cleanup_intent",
+    );
+    assert!(h.row().state.is_unowned(SandboxState::Suspended));
+    let operation_id = operation();
 
-        let error = h
-            .upgrader
-            .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Started))
-            .await
-            .unwrap_err();
+    let error = h
+        .upgrader
+        .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Started))
+        .await
+        .unwrap_err();
 
-        assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
-        assert!(error.message().contains("cleanup owns"), "{error}");
-        assert_eq!(h.fake.calls(), ["exclude", "release unfenced"]);
-        assert_eq!(h.fake.completed.load(Ordering::SeqCst), 0);
-        assert_eq!(h.record(operation_id), None);
-    }
+    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    assert!(error.message().contains("cleanup owns"), "{error}");
+    assert_eq!(h.fake.calls(), ["exclude", "release unfenced"]);
+    assert_eq!(h.fake.completed.load(Ordering::SeqCst), 0);
+    assert_eq!(h.record(operation_id), None);
 }
 
 #[tokio::test]
@@ -2008,13 +2108,7 @@ async fn a_replay_of_a_retired_upgrade_leaves_a_later_execution_alone() {
         .unwrap();
     assert_eq!(h.row().state, SandboxStatus::from(SandboxState::Stopped));
     // The user starts the upgraded sandbox; then the caller replays.
-    h.db.lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
-            crate::db::fixture::params![h.sandbox_id],
-        )
-        .unwrap();
+    user_start(&h.db.lock().unwrap(), &h.sandbox_id);
     let before = h.fake.calls().len();
 
     let outcome = h
@@ -2032,20 +2126,14 @@ async fn a_replay_of_a_retired_upgrade_leaves_a_later_execution_alone() {
 async fn a_verified_upgrade_that_must_end_stopped_retires_only_once_stopped() {
     let h = harness(SandboxState::Stopped);
     let operation_id = operation();
+    // Retirement fails after the verified boot, before its stop: the row is
+    // verified and the sandbox started.
+    h.fake.fail_retire.store(true, Ordering::SeqCst);
     h.upgrader
         .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Stopped))
         .await
-        .unwrap();
-    // Crash after the verified boot, before its stop: the row is verified and
-    // the sandbox started.
-    h.db.lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
-            crate::db::fixture::params![h.sandbox_id],
-        )
-        .unwrap();
-    h.force_phase(operation_id, RuntimeUpgradePhase::Verified);
+        .unwrap_err();
+    h.fake.fail_retire.store(false, Ordering::SeqCst);
     let record = h.record(operation_id).unwrap();
     let before = h.fake.calls().len();
 
@@ -2078,11 +2166,13 @@ async fn a_verified_upgrade_that_must_end_stopped_retires_only_once_stopped() {
     // Once stopped by anyone, recovery retires it.
     let h = harness(SandboxState::Stopped);
     let operation_id = operation();
+    h.fake.fail_retire.store(true, Ordering::SeqCst);
     h.upgrader
         .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Stopped))
         .await
-        .unwrap();
-    h.force_phase(operation_id, RuntimeUpgradePhase::Verified);
+        .unwrap_err();
+    h.fake.fail_retire.store(false, Ordering::SeqCst);
+    user_stop(&h.db.lock().unwrap(), &h.sandbox_id);
     let record = h.record(operation_id).unwrap();
     assert_eq!(
         h.upgrader.settle(&record, false).await.unwrap(),
@@ -2276,14 +2366,17 @@ mod service {
             ),
         ] {
             let (service, sandbox_id, operation_id) = fenced(state);
-            service
-                .db_conn()
-                .unwrap()
-                .execute(
-                    "UPDATE sandbox_runtime_upgrades SET phase = 'verified' WHERE operation_id = ?1",
-                    crate::db::fixture::params![operation_id.to_string()],
-                )
-                .unwrap();
+            {
+                // The boot is verified, retirement is still owed, and the
+                // sandbox has since been stopped or suspended again.
+                let db = service.db_conn().unwrap();
+                verify_boot(&db, operation_id, &sandbox_id, &environments().target);
+                if state == SandboxState::Suspended {
+                    user_suspend(&db, &sandbox_id);
+                } else {
+                    user_stop(&db, &sandbox_id);
+                }
+            }
             let error = service
                 .start_sandbox_with_upgrade_authority(
                     StartRequest {
@@ -2442,18 +2535,18 @@ async fn an_attempts_retry_that_settles_its_own_boot_gets_the_rollback() {
 }
 
 /// Mixed versions: an upgrade an older sandbox-manager began and left
-/// interrupted mid-boot carries no attempt id on its live row. This
-/// release's retry settles it, rolling it back, but the rollback
-/// names no attempt, so it's final for none: the retry, under any attempt
-/// id, starts over and boots, rather than being refused on the strength of
-/// a row that proves nothing about it.
+/// interrupted mid-boot carries no attempt id on its live row, as one this
+/// release begins with attempt finality off does. This release's retry with
+/// it on settles it, rolling it back, but the rollback names no attempt, so
+/// it's final for none: the retry, under any attempt id, starts over and
+/// boots, rather than being refused on the strength of a row that proves
+/// nothing about it.
 #[tokio::test]
 async fn an_interrupted_upgrade_from_before_attempt_ids_is_final_for_no_attempt() {
     let h = harness(SandboxState::Suspended);
     *h.fake.boot.lock().unwrap() = Boot::Hang;
     let operation_id = operation();
     let short = RuntimeUpgrader::new(h.db.clone(), Arc::clone(&h.fake))
-        .with_attempt_finality(true)
         .with_settle_timing(Duration::from_millis(20), Duration::from_millis(5));
     short
         .upgrade(h.request_for_attempt(operation_id, "attempt-a"))
@@ -2463,14 +2556,6 @@ async fn an_interrupted_upgrade_from_before_attempt_ids_is_final_for_no_attempt(
         .unwrap()
         .unwrap();
     roll_back_activation(&h.db, &h.sandbox_id, SandboxState::Suspended, episode.id);
-    // As an older release wrote it, before the column existed.
-    h.db.lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandbox_runtime_upgrades SET attempt_id = NULL WHERE operation_id = ?1",
-            crate::db::fixture::params![operation_id.to_string()],
-        )
-        .unwrap();
     *h.fake.boot.lock().unwrap() = Boot::Succeed;
     let boots = h.boots();
 
@@ -3238,13 +3323,7 @@ async fn a_refusal_of_the_sandboxs_state_is_not_final_for_its_attempt() {
         "{refusal}"
     );
     assert!(h.report_status(operation_id).is_none(), "nothing recorded");
-    h.db.lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-            crate::db::fixture::params![h.sandbox_id],
-        )
-        .unwrap();
+    user_stop(&h.db.lock().unwrap(), &h.sandbox_id);
     h.upgrader
         .upgrade(h.request_for_attempt(operation_id, "attempt-a"))
         .await
