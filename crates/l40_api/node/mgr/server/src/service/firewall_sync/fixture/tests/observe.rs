@@ -52,7 +52,8 @@ fn outcomes(observed: &Observed) -> Vec<SlotOutcome> {
 
 // Catches a round swept twice, a final round answered afresh, a new round
 // served from the cache, a stale or conflicting round answered, other than
-// the last eight rounds kept, or a round evicted while queued still swept.
+// the last eight rounds kept, a round evicted while queued still swept, or a
+// round that ended without an observation making older ones stale.
 #[tokio::test]
 async fn a_round_is_observed_once_and_never_recreated() {
     use SlotState::{Leased, Ready};
@@ -111,6 +112,8 @@ async fn a_round_is_observed_once_and_never_recreated() {
     let queued: Vec<_> = (10..=18)
         .map(|round| sync.observe(pool, 12, round).unwrap())
         .collect();
+    // Evicted while its sweep runs, so it isn't recreated.
+    assert_eq!(refused(12, 9), Some(RoundRefused::Stale));
     release.send(()).unwrap();
     bounded(round_9).await;
     let queued = bounded(futures_util::future::join_all(queued)).await;
@@ -127,6 +130,15 @@ async fn a_round_is_observed_once_and_never_recreated() {
     assert!(Arc::ptr_eq(&kept, &queued[1]));
     assert_eq!(calls(), evicted);
     assert_eq!(bound.host.installs().len(), 2);
+
+    // 30's sweep is refused, so 19 is still answered.
+    let unobserved = bounded(sync.observe(pool, 13, 30).unwrap()).await;
+    assert!(
+        matches!(unobserved.answer, Err(Refusal::Assignment(_))),
+        "{unobserved:?}"
+    );
+    let round_19 = bounded(sync.observe(pool, 12, 19).unwrap()).await;
+    assert!(round_19.answer.is_ok(), "{round_19:?}");
 }
 
 // Catches Applying claimed without pending apply work for the target or for a

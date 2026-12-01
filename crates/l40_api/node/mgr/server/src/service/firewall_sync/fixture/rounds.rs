@@ -2,9 +2,11 @@
 //! takes a fresh observation; callers of one round share it, and once it is
 //! final it is replayed as is. The last few rounds live in this process's
 //! memory only; an older or out-of-order one is refused as stale, never
-//! answered from current state.
+//! answered from current state. A round counts only while it is swept or once
+//! it is observed, so one that ended without an observation leaves no later
+//! issued round stale.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt as _;
@@ -121,8 +123,35 @@ pub(crate) enum RoundRefused {
 
 #[derive(Default)]
 pub(super) struct Rounds {
-    newest: Option<u64>,
+    /// The newest round whose observation was taken.
+    observed: Option<u64>,
+    /// Admitted rounds whose sweeps haven't ended, evicted ones included.
+    sweeping: BTreeSet<u64>,
     retained: VecDeque<Round>,
+}
+
+impl Rounds {
+    /// A round up to this one is stale unless retained.
+    fn newest(&self) -> Option<u64> {
+        self.observed.max(self.sweeping.last().copied())
+    }
+}
+
+/// A sweep's hold on its round, released however the sweep ends.
+struct Sweeping<'a> {
+    rounds: &'a Mutex<Rounds>,
+    round: u64,
+    observed: bool,
+}
+
+impl Drop for Sweeping<'_> {
+    fn drop(&mut self) {
+        let mut rounds = lock(self.rounds);
+        if self.observed {
+            rounds.observed = rounds.observed.max(Some(self.round));
+        }
+        rounds.sweeping.remove(&self.round);
+    }
 }
 
 struct Round {
@@ -152,14 +181,14 @@ impl FirewallSync {
                     });
                 }
                 Some(kept) => return Ok(kept.observed.clone()),
-                None if rounds.newest.is_some_and(|newest| round <= newest) => {
+                None if rounds.newest().is_some_and(|newest| round <= newest) => {
                     return Err(RoundRefused::Stale);
                 }
                 None => {}
             }
             let (send, receive) = oneshot::channel();
             let observed = answer(round, receive);
-            rounds.newest = Some(round);
+            rounds.sweeping.insert(round);
             rounds.retained.push_back(Round {
                 round,
                 generation,
@@ -176,7 +205,7 @@ impl FirewallSync {
 
     /// A tracked task, so a cancelled caller can't strand the round; sweeps
     /// run one at a time, and one whose round was evicted while it waited
-    /// never runs, since nobody can ask for that round again.
+    /// never runs, since nobody can join it once its entry is gone.
     fn sweep(
         self: &Arc<Self>,
         pool: &Arc<NetworkPool>,
@@ -186,6 +215,11 @@ impl FirewallSync {
     ) {
         let (sync, reader) = (self.clone(), pool.clone());
         pool.task_tracker.spawn(async move {
+            let mut sweeping = Sweeping {
+                rounds: &sync.rounds,
+                round,
+                observed: false,
+            };
             let _serial = sync.sweeps.lock().await;
             if !lock(&sync.rounds)
                 .retained
@@ -210,6 +244,9 @@ impl FirewallSync {
                     SWEEP_BUDGET,
                 )
                 .await;
+            // Released before the answer, so its callers see the watermark it leaves.
+            sweeping.observed = answer.is_ok();
+            drop(sweeping);
             if send.send(Arc::new(Observed { round, answer })).is_err() {
                 tracing::debug!(round, "firewall observation round was evicted while it ran");
             }
