@@ -1955,25 +1955,27 @@ func (QuarantineRecoveryObservedOwner) EnumDescriptor() ([]byte, []int) {
 	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{32}
 }
 
+// Provider-neutral storage tiers. Both are readable without a restore step;
+// COLD costs less to store and more to read.
 type ForkDiskStorageClass int32
 
 const (
-	ForkDiskStorageClass_FORK_DISK_STORAGE_CLASS_UNSPECIFIED               ForkDiskStorageClass = 0
-	ForkDiskStorageClass_FORK_DISK_STORAGE_CLASS_STANDARD                  ForkDiskStorageClass = 1
-	ForkDiskStorageClass_FORK_DISK_STORAGE_CLASS_GLACIER_INSTANT_RETRIEVAL ForkDiskStorageClass = 2
+	ForkDiskStorageClass_FORK_DISK_STORAGE_CLASS_UNSPECIFIED ForkDiskStorageClass = 0
+	ForkDiskStorageClass_FORK_DISK_STORAGE_CLASS_HOT         ForkDiskStorageClass = 1
+	ForkDiskStorageClass_FORK_DISK_STORAGE_CLASS_COLD        ForkDiskStorageClass = 2
 )
 
 // Enum value maps for ForkDiskStorageClass.
 var (
 	ForkDiskStorageClass_name = map[int32]string{
 		0: "FORK_DISK_STORAGE_CLASS_UNSPECIFIED",
-		1: "FORK_DISK_STORAGE_CLASS_STANDARD",
-		2: "FORK_DISK_STORAGE_CLASS_GLACIER_INSTANT_RETRIEVAL",
+		1: "FORK_DISK_STORAGE_CLASS_HOT",
+		2: "FORK_DISK_STORAGE_CLASS_COLD",
 	}
 	ForkDiskStorageClass_value = map[string]int32{
-		"FORK_DISK_STORAGE_CLASS_UNSPECIFIED":               0,
-		"FORK_DISK_STORAGE_CLASS_STANDARD":                  1,
-		"FORK_DISK_STORAGE_CLASS_GLACIER_INSTANT_RETRIEVAL": 2,
+		"FORK_DISK_STORAGE_CLASS_UNSPECIFIED": 0,
+		"FORK_DISK_STORAGE_CLASS_HOT":         1,
+		"FORK_DISK_STORAGE_CLASS_COLD":        2,
 	}
 )
 
@@ -17086,11 +17088,11 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"*DRAIN_PENDING_REASON_INVALID_SUSPENDED_PIN\x10\x0e*\x8d\x01\n" +
 	"\x1fQuarantineRecoveryObservedOwner\x122\n" +
 	".QUARANTINE_RECOVERY_OBSERVED_OWNER_UNSPECIFIED\x10\x00\x126\n" +
-	"2QUARANTINE_RECOVERY_OBSERVED_OWNER_LEGACY_RECOVERY\x10\x01*\x9c\x01\n" +
+	"2QUARANTINE_RECOVERY_OBSERVED_OWNER_LEGACY_RECOVERY\x10\x01*\x82\x01\n" +
 	"\x14ForkDiskStorageClass\x12'\n" +
-	"#FORK_DISK_STORAGE_CLASS_UNSPECIFIED\x10\x00\x12$\n" +
-	" FORK_DISK_STORAGE_CLASS_STANDARD\x10\x01\x125\n" +
-	"1FORK_DISK_STORAGE_CLASS_GLACIER_INSTANT_RETRIEVAL\x10\x022\xc0P\n" +
+	"#FORK_DISK_STORAGE_CLASS_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bFORK_DISK_STORAGE_CLASS_HOT\x10\x01\x12 \n" +
+	"\x1cFORK_DISK_STORAGE_CLASS_COLD\x10\x022\xc0P\n" +
 	"\x0eSandboxManager\x12w\n" +
 	"\x11GuestUpdateStatus\x122.space.sandbox.manager.v1.GuestUpdateStatusRequest\x1a..space.sandbox.manager.v1.GuestUpdateOperation\x12u\n" +
 	"\x10ApplyGuestUpdate\x121.space.sandbox.manager.v1.ApplyGuestUpdateRequest\x1a..space.sandbox.manager.v1.GuestUpdateOperation\x12m\n" +

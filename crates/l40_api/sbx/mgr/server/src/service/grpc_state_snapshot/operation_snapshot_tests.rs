@@ -51,7 +51,7 @@ fn operation_snapshot_rejects_a_classed_source_dropped_by_an_old_forwarder() {
             source: Some(Source::ClassedDurableArtifact(
                 ClassedDurableArtifactSnapshotSource {
                     artifact: Some(Default::default()),
-                    storage_class: ForkDiskStorageClass::GlacierInstantRetrieval as i32,
+                    storage_class: ForkDiskStorageClass::Cold as i32,
                 },
             )),
         }),

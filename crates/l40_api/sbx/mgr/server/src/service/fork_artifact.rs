@@ -436,10 +436,8 @@ async fn copy_remote_disk(
         async {
             let destination_storage_class = match disk_storage_class {
                 None => None,
-                Some(ForkDiskStorageClass::Standard) => Some(CopyStorageClass::Standard as i32),
-                Some(ForkDiskStorageClass::GlacierInstantRetrieval) => {
-                    Some(CopyStorageClass::GlacierInstantRetrieval as i32)
-                }
+                Some(ForkDiskStorageClass::Hot) => Some(CopyStorageClass::Hot as i32),
+                Some(ForkDiskStorageClass::Cold) => Some(CopyStorageClass::Cold as i32),
                 Some(ForkDiskStorageClass::Unspecified) => {
                     return Err(Status::invalid_argument("invalid fork disk storage class"));
                 }
