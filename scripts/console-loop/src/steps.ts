@@ -2139,7 +2139,8 @@ step('node-drain-preview', ['nodes', 'flows'], async (c) => {
 });
 
 step('nodes-drain-preview-all', ['nodes', 'flows'], async (c) => {
-  const workers = (await adminNodes(c)).filter((n) => n.role === 'worker');
+  const nodes = await adminNodes(c);
+  const workers = nodes.filter((n) => n.role === 'worker');
   await visit(c, '/dashboard/nodes', 4000);
   const button = content(c.page).getByRole('button', { name: 'Check all listed workers' });
   if (!(await button.count())) return c.rec.check(false, 'the nodes list offers Check all listed workers');
@@ -2179,9 +2180,9 @@ step('nodes-drain-preview-all', ['nodes', 'flows'], async (c) => {
     stuck = (await activePage.innerText().catch(() => before)) === before;
     return !stuck;
   };
-  // Every page holds a row, so a table of `total` rows has at most `total`
-  // pages; one more is read to see a table with too many.
-  const { rows, pages, complete } = await everyPage(read, turn, total + 1);
+  // Non-worker rows also take up space, even though they have no verdict.
+  // The row count bounds the pages without assuming a page size.
+  const { rows, pages, complete } = await everyPage(read, turn, nodes.length + 1);
   c.rec.check(complete && !stuck, `every page of the table could be read (${pages} read${stuck ? ', the next page never showed' : ''})`);
   const mismatches = previewResultsMismatches(expected, rows);
   c.rec.check(
