@@ -10,17 +10,14 @@ async fn reconcile_targets_require_a_live_registration_only_for_direct_nodes() -
     let kubernetes = NodeId::new();
     let unregistered_direct = NodeId::new();
     let registered_direct = NodeId::new();
-    for (node_id, managed_by) in [
-        (kubernetes, SubstrateKind::Kubernetes),
-        (unregistered_direct, SubstrateKind::Space),
-        (registered_direct, SubstrateKind::Space),
-    ] {
+    seed_k8s_node(&db.pool, kubernetes, "10.0.0.80", NodeRole::Worker).await?;
+    for node_id in [unregistered_direct, registered_direct] {
         seed_node(
             &db.pool,
             node_id,
             "10.0.0.80",
             NodeRole::Worker,
-            managed_by,
+            SubstrateKind::Space,
             "ready",
         )
         .await?;

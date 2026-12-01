@@ -2,6 +2,9 @@
 //! refusals, malformed requests, authorization and the `strand` gate.
 
 use super::*;
+use pplx_space_node_model::NodeRole;
+
+use crate::routes::admin::test_fixtures::seed_k8s_node;
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_policy_reads_back_each_write_with_its_actor_and_reason() -> TestResult {
@@ -73,12 +76,15 @@ async fn the_policy_reads_back_each_write_with_its_actor_and_reason() -> TestRes
     assert_eq!(policy.executing().collect::<Vec<_>>(), [e1]);
 
     // Every write was audited by the middleware.
-    let audited: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM admin_audit_events
-         WHERE path LIKE '%/runtime-environments/%' AND method = 'PUT'"
-    ))
-    .fetch_one(&h.db.pool)
+    let events = pplx_space_admin_audit_store::list_newest(
+        &h.db.pool,
+        pplx_space_admin_audit_store::count(&h.db.pool).await?,
+    )
     .await?;
+    let audited = events
+        .iter()
+        .filter(|event| event.path.contains("/runtime-environments/") && event.method == "PUT")
+        .count();
     assert_eq!(audited, 4);
     Ok(())
 }
@@ -230,7 +236,9 @@ async fn if_match_refuses_a_write_from_a_stale_read() -> TestResult {
         .set_state(e2, json!({"state": "allowed", "reason": "canary"}))
         .await;
     assert_eq!(status, StatusCode::OK);
-    insert_sandbox(&h.db.pool, "started").await?;
+    let node = NodeId::new();
+    seed_k8s_node(&h.db.pool, node, "127.0.0.1", NodeRole::Worker).await?;
+    create_started_sandbox(&h.db.pool, node).await?;
     let block = json!({"state": "blocked", "reason": "0-day"});
     let (status, body) = h.put_if_match(&state_path(e2), block.clone(), "2").await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
@@ -388,9 +396,9 @@ async fn the_first_default_needs_strand_while_it_would_stop_work() -> TestResult
     };
     let (e0, e1, e3) = (environment(0), environment(1), environment(3));
     let node = NodeId::new();
-    insert_ready_worker_node(&h.db.pool, node).await?;
-    let sandbox = insert_sandbox(&h.db.pool, "started").await?;
-    observe_sandbox(&h.db.pool, sandbox, node, Some(metadata(Some(e0)))).await?;
+    seed_k8s_node(&h.db.pool, node, "127.0.0.1", NodeRole::Worker).await?;
+    let sandbox = create_started_sandbox(&h.db.pool, node).await?;
+    publish_running(&h.db.pool, sandbox, node, Some(metadata(Some(e0)))).await?;
 
     // E0 has work and no state, so the first default would stop it.
     let (status, body) = h.set_default(e1).await;
@@ -448,8 +456,8 @@ async fn the_first_default_needs_strand_while_it_would_stop_work() -> TestResult
 
     // A later default only adds itself as allowed, so work on an environment
     // with no state (E3, already stopped) doesn't gate it.
-    let stopped = insert_sandbox(&h.db.pool, "started").await?;
-    observe_sandbox(&h.db.pool, stopped, node, Some(metadata(Some(e3)))).await?;
+    let stopped = create_started_sandbox(&h.db.pool, node).await?;
+    publish_running(&h.db.pool, stopped, node, Some(metadata(Some(e3)))).await?;
     let (status, body) = h.set_default(e0).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     Ok(())
@@ -462,9 +470,9 @@ async fn strand_acknowledges_what_the_first_default_stops() -> TestResult {
     };
     let (e0, e1) = (environment(0), environment(1));
     let node = NodeId::new();
-    insert_ready_worker_node(&h.db.pool, node).await?;
-    let sandbox = insert_sandbox(&h.db.pool, "started").await?;
-    observe_sandbox(&h.db.pool, sandbox, node, Some(metadata(Some(e0)))).await?;
+    seed_k8s_node(&h.db.pool, node, "127.0.0.1", NodeRole::Worker).await?;
+    let sandbox = create_started_sandbox(&h.db.pool, node).await?;
+    publish_running(&h.db.pool, sandbox, node, Some(metadata(Some(e0)))).await?;
     let (status, body) = h
         .put(
             "/admin/api/v1/runtime-environments/default",
@@ -494,9 +502,9 @@ async fn a_repeated_block_rechecks_after_a_concurrent_unblock() -> TestResult {
         .await;
     assert_eq!(status, StatusCode::OK);
     let node = NodeId::new();
-    insert_ready_worker_node(&h.db.pool, node).await?;
-    let sandbox = insert_sandbox(&h.db.pool, "started").await?;
-    observe_sandbox(&h.db.pool, sandbox, node, Some(metadata(Some(e0)))).await?;
+    seed_k8s_node(&h.db.pool, node, "127.0.0.1", NodeRole::Worker).await?;
+    let sandbox = create_started_sandbox(&h.db.pool, node).await?;
+    publish_running(&h.db.pool, sandbox, node, Some(metadata(Some(e0)))).await?;
 
     // Another operator allows E0, holding the policy row lock until commit.
     let mut unblock = h.db.pool.begin().await?;
@@ -560,11 +568,11 @@ async fn blocking_needs_strand_while_work_may_be_bound_to_the_environment() -> T
     let (e0, e1, e2) = (environment(0), environment(1), environment(2));
     h.set_default(e1).await;
     let node = NodeId::new();
-    insert_ready_worker_node(&h.db.pool, node).await?;
-    let sandbox = insert_sandbox(&h.db.pool, "started").await?;
-    observe_sandbox(&h.db.pool, sandbox, node, Some(metadata(Some(e0)))).await?;
-    let on_default = insert_sandbox(&h.db.pool, "started").await?;
-    observe_sandbox(&h.db.pool, on_default, node, Some(metadata(Some(e1)))).await?;
+    seed_k8s_node(&h.db.pool, node, "127.0.0.1", NodeRole::Worker).await?;
+    let sandbox = create_started_sandbox(&h.db.pool, node).await?;
+    publish_running(&h.db.pool, sandbox, node, Some(metadata(Some(e0)))).await?;
+    let on_default = create_started_sandbox(&h.db.pool, node).await?;
+    publish_running(&h.db.pool, on_default, node, Some(metadata(Some(e1)))).await?;
     // Under a default, only an environment with a state executes, so only
     // blocking one can stop work.
     for environment in [e0, environment(3)] {
@@ -637,16 +645,22 @@ async fn blocking_needs_strand_while_work_may_be_bound_to_the_environment() -> T
     // Under a default, an environment with no state already doesn't execute,
     // so blocking it stops nothing new either, work bound to it or not.
     let e5 = environment(5);
-    let unstated = insert_sandbox(&h.db.pool, "started").await?;
-    observe_sandbox(&h.db.pool, unstated, node, Some(metadata(Some(e5)))).await?;
+    let unstated = create_started_sandbox(&h.db.pool, node).await?;
+    publish_running(&h.db.pool, unstated, node, Some(metadata(Some(e5)))).await?;
     let (status, body) = h
         .set_state(e5, json!({"state": "blocked", "reason": "never certified"}))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
     // Unbound work may be the blocked environment's, so it needs strand too.
-    let legacy = insert_sandbox(&h.db.pool, "stopped").await?;
-    observe_sandbox(&h.db.pool, legacy, node, Some(metadata(None))).await?;
+    let legacy = create_started_sandbox(&h.db.pool, node).await?;
+    publish_running(&h.db.pool, legacy, node, Some(metadata(None))).await?;
+    stamp(
+        &h.db.pool,
+        legacy,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+    )
+    .await?;
     let e3 = environment(3);
     let (status, body) = h
         .set_state(e3, json!({"state": "blocked", "reason": "0-day"}))
@@ -657,13 +671,10 @@ async fn blocking_needs_strand_while_work_may_be_bound_to_the_environment() -> T
 
     // So does a sandbox its node hasn't reported, on its own: it may be bound
     // to E3. (The legacy one goes first, so it can't be what refuses.)
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'deleted' WHERE id = $1"
-    ))
-    .bind(legacy)
-    .execute(&h.db.pool)
-    .await?;
-    insert_sandbox(&h.db.pool, "started").await?;
+    let mut tx = h.db.pool.begin().await?;
+    pplx_space_sandbox_store::delete::delete_with_dependents(&mut *tx, legacy).await?;
+    tx.commit().await?;
+    create_started_sandbox(&h.db.pool, node).await?;
     let (status, body) = h
         .set_state(e3, json!({"state": "blocked", "reason": "0-day"}))
         .await;
@@ -727,16 +738,9 @@ async fn only_releases_still_in_use_gate_a_block() -> TestResult {
     // Tagged through the other spelling: a tag written before the shared
     // original-release rule names the canonical release, and creates by tag
     // resolve to the digest's original, the older bare one bound to e0.
-    let bare = insert_template_release(&h.db.pool, "spelled", Some(metadata(Some(e0)))).await?;
-    let hash: String = sqlx::query_scalar(sql!(
-        "UPDATE template_releases
-         SET hash = replace(hash, 'sha256:', ''), created_at = NOW() - INTERVAL '1 hour'
-         WHERE id = $1
-         RETURNING 'sha256:' || hash"
-    ))
-    .bind(bare)
-    .fetch_one(&h.db.pool)
-    .await?;
+    let bare = Uuid::now_v7().simple().to_string();
+    insert_template_release_hashed(&h.db.pool, "spelled", &bare, Some(metadata(Some(e0)))).await?;
+    let hash = format!("sha256:{bare}");
     let canonical = pplx_space_template_release_store::registration::insert_release(
         &mut *h.db.pool.acquire().await?,
         "spelled",
@@ -771,27 +775,10 @@ async fn only_releases_still_in_use_gate_a_block() -> TestResult {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["at_risk"]["bound"]["template_releases_in_use"], 1);
 
-    // Twins exist only once the `(template_name, hash)` unique index is
-    // dropped; the test drops it to stand in for the contract migration.
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&h.db.pool)
-    .await?;
     // It gets a twin bound to the default. This deployment's creates don't
     // boot a twin's environment, so the tag's creates still boot the
     // original's build and keep it in use.
-    sqlx::query(sql!(
-        "INSERT INTO template_releases
-             (template_name, type, hash, org_id, execution_metadata, created_at)
-         SELECT template_name, type, hash, org_id,
-                jsonb_build_object('environment', $2::TEXT), clock_timestamp()
-         FROM template_releases WHERE id = $1"
-    ))
-    .bind(tagged)
-    .bind(e1.to_string())
-    .execute(&h.db.pool)
-    .await?;
+    insert_twin(&h.db.pool, tagged, e1).await?;
     let (status, body) = block_e0().await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["at_risk"]["bound"]["template_releases_in_use"], 1);
@@ -845,24 +832,7 @@ async fn blocking_an_original_needs_no_strand_where_creates_boot_its_twin() -> T
         "without a twin the tag resolves to the original: {body}"
     );
 
-    // Twins exist only once the `(template_name, hash)` unique index is
-    // dropped; the test drops it to stand in for the contract migration.
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&h.db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases
-             (template_name, type, hash, org_id, execution_metadata, created_at)
-         SELECT template_name, type, hash, org_id,
-                jsonb_build_object('environment', $2::TEXT), clock_timestamp()
-         FROM template_releases WHERE id = $1"
-    ))
-    .bind(tagged)
-    .bind(e1.to_string())
-    .execute(&h.db.pool)
-    .await?;
+    insert_twin(&h.db.pool, tagged, e1).await?;
     let (status, body) = h
         .set_state(e0, json!({"state": "blocked", "reason": "0-day"}))
         .await;
@@ -939,27 +909,11 @@ async fn a_recheck_counts_a_twin_the_block_would_stop() -> TestResult {
         .set_state(e0, json!({"state": "allowed", "reason": "twins"}))
         .await;
     assert_eq!(status, StatusCode::OK);
-    // Twins exist only once the `(template_name, hash)` unique index is
-    // dropped; the test drops it to stand in for the contract migration.
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&h.db.pool)
-    .await?;
     // The tagged original is bound to E2, which has no state; its twin in E0,
     // allowed, is what the tag's creates resolve to.
     let original = insert_template_release(&h.db.pool, "twinned", Some(metadata(Some(e2)))).await?;
     tag_release(&h.db.pool, original, "twinned", "latest").await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases
-             (template_name, type, hash, execution_metadata, created_at)
-         SELECT template_name, type, hash, $2, clock_timestamp()
-         FROM template_releases WHERE id = $1"
-    ))
-    .bind(original)
-    .bind(sqlx::types::Json(metadata(Some(e0))))
-    .execute(&h.db.pool)
-    .await?;
+    insert_twin(&h.db.pool, original, e0).await?;
 
     // The block read E0 as stopped one generation ago; a write landed since.
     let generation = policy_store::get_generation(&h.db.pool).await?;

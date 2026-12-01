@@ -3,7 +3,7 @@ use pplx_space_accounts::{NodeId, OrgId};
 use std::convert::Infallible;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use axum::{
@@ -85,11 +85,17 @@ struct NativeBuildFixture {
     org_id: OrgId,
     /// The Direct builder every build dispatches to.
     node_id: NodeId,
+    /// A builder no build reaches: a tenant grant covers it only while the
+    /// grant is pinned to no builder.
+    bystander: NodeId,
     job_id: Uuid,
     builds: mpsc::Receiver<build_proto::StartBuildRequest>,
     /// When set, the builder takes each build, then answers `INTERNAL`, as
     /// a builder whose answer was lost after it enqueued the job.
     builder_fails_after_taking: Arc<AtomicBool>,
+    /// How many builds have reached the builder, counted before it hands
+    /// each to `builds`.
+    builder_arrivals: Arc<AtomicUsize>,
     builder_endpoint: String,
     shutdown: CancellationToken,
     tasks: TaskTracker,
@@ -129,15 +135,17 @@ async fn native_build_fixture() -> TestResult<NativeBuildFixture> {
     )
     .await?;
     let builder_endpoint = listener.local_addr()?.to_string();
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots
-         (node_id, observed_at, stale_after, reachable, role, scheduling_status,
-          health_healthy, services, updated_at)
-         VALUES ($1, NOW(), NOW() + INTERVAL '1 hour', TRUE, 'builder', 'ready',
-                 TRUE, '[]'::JSONB, NOW())"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    publish_ready_status(&db.pool, node_id).await?;
+    // Registered with no route or status, so no dispatch picks it.
+    let bystander = NodeId::new();
+    seed_node(
+        &db.pool,
+        bystander,
+        "127.0.0.2",
+        pplx_space_node_model::NodeRole::Builder,
+        pplx_space_node_model::SubstrateKind::Space,
+        "registered",
+    )
     .await?;
 
     // Only the builder RPC is simulated; HTTP auth, routing and job persistence are real.
@@ -145,12 +153,15 @@ async fn native_build_fixture() -> TestResult<NativeBuildFixture> {
     let grant_pool = db.pool.clone();
     let builder_fails_after_taking = Arc::new(AtomicBool::new(false));
     let fails = builder_fails_after_taking.clone();
+    let builder_arrivals = Arc::new(AtomicUsize::new(0));
+    let arrivals = builder_arrivals.clone();
     let builder = Router::new().route(
         "/space.node.api.v1.BuilderApi/BuildTemplate",
         post(move |body: Bytes| {
             let sender = sender.clone();
             let grant_pool = grant_pool.clone();
             let fails = fails.clone();
+            let arrivals = arrivals.clone();
             async move {
                 assert_eq!(body[0], 0, "the build RPC must be uncompressed");
                 let request = build_proto::StartBuildRequest::decode(&body[5..]).unwrap();
@@ -181,23 +192,45 @@ async fn native_build_fixture() -> TestResult<NativeBuildFixture> {
                         .expect("organization build carries its pre-dispatch grant")
                         .parse::<Uuid>()
                         .unwrap();
-                    let (target, owner, pinned): (String, Uuid, Option<Uuid>) =
-                        sqlx::query_as(sql!(
-                            "SELECT template_name, org_id, builder_node_id
-                             FROM template_tenant_publication_grants WHERE id = $1"
-                        ))
-                        .bind(grant)
-                        .fetch_one(&grant_pool)
-                        .await
-                        .unwrap();
-                    assert_eq!(target, request.template_id);
-                    assert_eq!(Some(owner.to_string()), request.org_id);
-                    assert_eq!(pinned, None, "the accepting builder is not known yet");
+                    let covers = |builder: NodeId| {
+                        let grant_pool = grant_pool.clone();
+                        let template = TemplateName::parse(request.template_id.as_str()).unwrap();
+                        let org_id = request
+                            .org_id
+                            .as_deref()
+                            .map(|org_id| OrgId::from_uuid(org_id.parse().unwrap()))
+                            .unwrap();
+                        async move {
+                            pplx_space_template_store::publication_grants::tenant_grant_covers(
+                                &grant_pool,
+                                &pplx_space_template_store::publication_grants::TenantPublication {
+                                    grant: pplx_space_accounts::TenantPublicationGrantId::from_uuid(
+                                        grant,
+                                    ),
+                                    template: &template,
+                                    org_id,
+                                    caller_nodes: &[builder],
+                                },
+                            )
+                            .await
+                            .unwrap()
+                        }
+                    };
+                    assert!(
+                        covers(node_id).await,
+                        "the grant names the build's target and owner"
+                    );
+                    // Unpinned, it covers any builder; pinned, only its own.
+                    assert!(
+                        covers(bystander).await,
+                        "the accepting builder is not known yet"
+                    );
                 }
                 let environment = request
                     .environment
                     .as_ref()
                     .map(|input| input.reference.clone());
+                arrivals.fetch_add(1, Ordering::SeqCst);
                 sender.send(request).await.unwrap();
                 if fails.load(Ordering::SeqCst) {
                     let mut trailers = HeaderMap::new();
@@ -273,9 +306,11 @@ async fn native_build_fixture() -> TestResult<NativeBuildFixture> {
         app,
         org_id,
         node_id,
+        bystander,
         job_id,
         builds,
         builder_fails_after_taking,
+        builder_arrivals,
         builder_endpoint,
         shutdown,
         tasks,
@@ -385,7 +420,7 @@ async fn native_build_session_ownership(
         move || crate::auth::hash_password(&password)
     })
     .await??;
-    pplx_space_accounts_store::users::create_user(
+    let user = pplx_space_accounts_store::users::create_user(
         &fixture.db.pool,
         pplx_space_accounts_store::NewUser {
             id: pplx_space_accounts::UserId::new(),
@@ -414,16 +449,24 @@ async fn native_build_session_ownership(
     assert_eq!(login.status(), StatusCode::OK);
     let login: serde_json::Value =
         serde_json::from_slice(&to_bytes(login.into_body(), usize::MAX).await?)?;
-    let token = login["token"]
+    let mut token = login["token"]
         .as_str()
-        .expect("login returns a session token");
+        .expect("login returns a session token")
+        .to_owned();
     if expired {
-        sqlx::query(sql!(
-            "UPDATE sessions SET expires_at = NOW() - INTERVAL '1 second' WHERE token_hash = $1"
-        ))
-        .bind(crate::auth::hash_token(token))
-        .execute(&fixture.db.pool)
+        // A session of the user's that ran out a second ago.
+        let (expired_token, token_hash) = crate::auth::generate_session_token();
+        pplx_space_accounts_store::sessions::create_session(
+            &fixture.db.pool,
+            pplx_space_accounts_store::NewSession {
+                id: Uuid::now_v7(),
+                user_id: user.id,
+                token_hash: &token_hash,
+                ttl_seconds: -1,
+            },
+        )
         .await?;
+        token = expired_token;
     }
 
     if let Some(template) = system
@@ -487,6 +530,9 @@ async fn native_build_session_ownership(
         "{}",
         String::from_utf8_lossy(&body)
     );
+    let template_name = TemplateName::parse(template)?;
+    // Every job row of the template, with or without a job id: no store
+    // read lists them all.
     let jobs: Vec<(Option<OrgId>, String)> = sqlx::query_as(sql!(
         "SELECT org_id, build_id FROM template_build_jobs WHERE template_id = $1"
     ))
@@ -541,18 +587,29 @@ async fn native_build_session_ownership(
         }
         if system.is_none() {
             let grant = request_tenant_grant.expect("organization build grant");
-            let pinned: Option<Uuid> = sqlx::query_scalar(sql!(
-                "SELECT g.builder_node_id
-                 FROM template_tenant_publication_grants g
-                 JOIN nodes n ON n.id = g.builder_node_id
-                 WHERE g.id = $1 AND n.role = 'builder'"
-            ))
-            .bind(grant)
-            .fetch_optional(&fixture.db.pool)
-            .await?
-            .flatten();
+            let covers = |builder: NodeId| {
+                let pool = &fixture.db.pool;
+                let template = &template_name;
+                async move {
+                    pplx_space_template_store::publication_grants::tenant_grant_covers(
+                        pool,
+                        &pplx_space_template_store::publication_grants::TenantPublication {
+                            grant: pplx_space_accounts::TenantPublicationGrantId::from_uuid(grant),
+                            template,
+                            org_id: user_org,
+                            caller_nodes: &[builder],
+                        },
+                    )
+                    .await
+                }
+            };
             assert!(
-                pinned.is_some(),
+                covers(fixture.node_id).await?,
+                "the grant still covers the builder that accepted the build"
+            );
+            // Unpinned, the grant would cover the bystander builder too.
+            assert!(
+                !covers(fixture.bystander).await?,
                 "an accepted build's publication grant is pinned to its builder"
             );
         }
@@ -688,22 +745,14 @@ async fn a_system_build_replay_with_its_idempotency_key_starts_one_job(
     // until this test takes it.
     let (status, held) = build(HELD, serde_json::json!({ "force": true })).await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{held}");
-    let grants = || async {
-        sqlx::query_scalar::<_, i64>(sql!(
-            "SELECT COUNT(*) FROM template_system_publication_grants"
-        ))
-        .fetch_one(&fixture.db.pool)
-        .await
-    };
-    let granted = grants().await?;
+    let arrived = fixture.builder_arrivals.load(Ordering::SeqCst);
     let request = tokio::spawn(build(DISCONNECTED, serde_json::json!({})));
     tokio::time::timeout(Duration::from_secs(30), async {
-        while grants().await? == granted {
+        while fixture.builder_arrivals.load(Ordering::SeqCst) == arrived {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        Ok::<(), sqlx::Error>(())
     })
-    .await??;
+    .await?;
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     fixture.builds.recv().await.expect("the held build");

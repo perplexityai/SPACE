@@ -5,7 +5,9 @@ use pplx_space_accounts_store::{organizations, users};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
-use crate::routes::admin::test_fixtures::{managing_org_admin, seed_session, seed_user};
+use crate::routes::admin::test_fixtures::{
+    managing_org_admin, seed_k8s_node, seed_node, seed_session, seed_user,
+};
 
 #[tokio::test(flavor = "current_thread")]
 async fn password_update_revokes_existing_sessions_but_profile_update_does_not()
@@ -309,15 +311,8 @@ async fn delete_user_answers_conflict_while_the_user_owns_sandboxes()
         .await?;
 
     // A deleted sandbox's row is kept for retention and still holds the user.
-    let tombstone =
-        pplx_space_db_test_fixtures::insert_suspended_sandbox(&db.pool, actor.org_id, user_id)
-            .await?;
-    let deleted_at: time::OffsetDateTime = sqlx::query_scalar(sql!(
-        "UPDATE sandboxes SET lifecycle = 'deleted' WHERE id = $1 RETURNING updated_at"
-    ))
-    .bind(tombstone)
-    .fetch_one(&db.pool)
-    .await?;
+    let (tombstone, deleted_at) =
+        insert_tombstoned_sandbox(&db.pool, actor.org_id, user_id).await?;
     let error = delete()
         .await
         .expect_err("a retained deleted sandbox must block the delete");
@@ -374,6 +369,142 @@ async fn delete_sandbox(
     pplx_space_sandbox_store::delete::delete_with_dependents(&mut *tx, sandbox_id).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// A started sandbox of `org_id` owned by `user_id`, tombstoned as a node's
+/// complete census does when it omits the sandbox, the writer of `deleted`
+/// rows: its id and the `updated_at` the tombstone stamps.
+async fn insert_tombstoned_sandbox(
+    pool: &sqlx::PgPool,
+    org_id: OrgId,
+    user_id: UserId,
+) -> pplx_space_test_env::TestResult<(pplx_space_sandbox_model::SandboxId, time::OffsetDateTime)> {
+    use pplx_space_node_model::{NodeRole, SubstrateKind};
+
+    let node_id = pplx_space_accounts::NodeId::new();
+    seed_node(
+        pool,
+        node_id,
+        "127.0.0.1",
+        NodeRole::Worker,
+        SubstrateKind::Space,
+        "ready",
+    )
+    .await?;
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    let env = std::collections::BTreeMap::new();
+    let metadata = pplx_space_sandbox_store::SandboxMetadata::new();
+    let auto_lifecycle = pplx_space_auto_lifecycle::AutoLifecyclePolicy::default();
+    pplx_space_sandbox_store::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id,
+            org_id,
+            managed_by: SubstrateKind::Space.as_str(),
+            template: "delete-test",
+            content_hash: "delete-test",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &env,
+            metadata: &metadata,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err("the create was not finalized".into());
+    }
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::ingest::prune_census_absent_sandboxes(
+        &mut *tx,
+        node_id,
+        &[sandbox_id],
+        pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+    )
+    .await?;
+    tx.commit().await?;
+    let row = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the tombstoned sandbox is gone")?;
+    if row.lifecycle != "deleted" {
+        return Err(format!("the census left the sandbox {}", row.lifecycle).into());
+    }
+    Ok((sandbox_id, row.updated_at))
+}
+
+/// Delete `template` as the admin delete route and its operation do: request
+/// the delete under a delete operation, then mark the template deleted. The
+/// request time it returns is the `created_at` of a template of `actor`'s
+/// organization created in the request's transaction: both are that
+/// transaction's `NOW()`.
+async fn delete_template(
+    pool: &sqlx::PgPool,
+    template: &str,
+    actor: &crate::models::User,
+) -> pplx_space_test_env::TestResult<time::OffsetDateTime> {
+    let name = pplx_space_template_model::TemplateName::parse(template)?;
+    let operation =
+        crate::public_template_operations::tests::create_delete_operation(pool, &name).await?;
+    let mut tx = pool.begin().await?;
+    let requested_at = pplx_space_template_store::templates::insert_if_absent(
+        &mut *tx,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: &format!("{template}-clock"),
+            description: None,
+            org_id: Some(actor.org_id),
+            visibility: pplx_space_template_model::TemplateVisibility::OrgSpecific,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("a template of that name exists")?
+    .created_at;
+    let requested = pplx_space_template_store::templates::request_delete(
+        &mut *tx,
+        &name,
+        actor.id,
+        operation.id.as_uuid(),
+        None,
+    )
+    .await?;
+    if requested != 1 {
+        return Err("the template delete was not requested".into());
+    }
+    tx.commit().await?;
+    match crate::public_template_operations::mark_template_deleted(
+        pool,
+        &name,
+        operation.id.as_uuid(),
+    )
+    .await?
+    {
+        crate::public_template_operations::MarkTemplateDeleted::Deleted => Ok(requested_at),
+        crate::public_template_operations::MarkTemplateDeleted::InUse(_) => {
+            Err("the template is still in use".into())
+        }
+    }
 }
 
 /// An active master key of `org_id`; its id.
@@ -459,14 +590,7 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
     users::delete_user(&db.pool, member_id).await?;
 
     // A deleted sandbox's row is kept for retention and still blocks.
-    let sandbox_id =
-        pplx_space_db_test_fixtures::insert_suspended_sandbox(&db.pool, org_id, actor.id).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'deleted' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    let (sandbox_id, _) = insert_tombstoned_sandbox(&db.pool, org_id, actor.id).await?;
     refused_with("org_has_sandboxes").await?;
     delete_sandbox(&db.pool, sandbox_id).await?;
 
@@ -495,16 +619,7 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
     // A deleted template's row is kept for retention, measured from its
     // delete request, and still blocks; the template routes no longer show
     // it, so the refusal names when it goes rather than asking for a delete.
-    let delete_requested_at: time::OffsetDateTime = sqlx::query_scalar(sql!(
-        "UPDATE templates
-         SET desired_state = 'deleted',
-             delete_requested_at = NOW() - INTERVAL '1 day'
-         WHERE name = $1
-         RETURNING delete_requested_at"
-    ))
-    .bind(&template_name)
-    .fetch_one(&db.pool)
-    .await?;
+    let delete_requested_at = delete_template(&db.pool, &template_name, &actor).await?;
     let body = refused_with("org_has_retained_deleted_templates").await?;
     let retained_until = time::OffsetDateTime::parse(
         body["retained_until"].as_str().expect("retained_until"),
@@ -517,7 +632,13 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
 
     // While a node still caches it, retention has no end to name.
     let node_id = pplx_space_accounts::NodeId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
+    let node_uid = seed_k8s_node(
+        &db.pool,
+        node_id,
+        "127.0.0.1",
+        pplx_space_node_model::NodeRole::Worker,
+    )
+    .await?;
     let cached = pplx_space_node_template_inventory_store::upsert_published_templates(
         &db.pool,
         node_id,
@@ -533,7 +654,9 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
         "a cached template's retention has no known end"
     );
     if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
-        &db.pool, node_id, None,
+        &db.pool,
+        node_id,
+        Some(&node_uid),
     )
     .await?
     {
@@ -582,13 +705,26 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
     refused_with("org_has_node_groups").await?;
     pplx_space_node_group_store::delete_node_group(&db.pool, node_group_id).await?;
 
-    sqlx::query(sql!(
-        "INSERT INTO api_keys (org_id, name, key_hash) VALUES ($1, 'cascades', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("delete-test-{org_id}"))
-    .execute(&db.pool)
+    // A key whose creator was deleted, as a user's delete leaves it
+    // (`api_keys.created_by` is `ON DELETE SET NULL`).
+    let creator_id = seed_user(&db.pool, org_id, UserRole::Member, "Key Creator")
+        .await?
+        .id;
+    pplx_space_accounts_store::api_keys::create_api_key(
+        &db.pool,
+        pplx_space_accounts_store::api_keys::CreateApiKey {
+            id: pplx_space_accounts::ApiKeyId::new(),
+            org_id,
+            name: "cascades",
+            key_hash: &format!("delete-test-{org_id}"),
+            created_by: creator_id,
+            allowed_surfaces: &[pplx_space_accounts_store::ApiSurface::Native],
+        },
+    )
     .await?;
+    if !users::delete_user(&db.pool, creator_id).await? {
+        return Err("the key's creator was not deleted".into());
+    }
     let child_id = insert_org(&db.pool, Some(org_id)).await?;
     assert_eq!(delete().await?, StatusCode::NO_CONTENT);
     let api_keys =
@@ -746,12 +882,13 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
     );
     tx.rollback().await?;
 
+    // The template the probes encrypted fields for goes as an admin delete
+    // removes it, so the organization's delete reaches the cluster row.
+    delete_template(&db.pool, &template_name, &actor).await?;
+    pplx_space_template_store::templates::prune_deleted(&db.pool, 0, i64::MAX).await?;
+
     let mut tx = db.pool.begin().await?;
     pplx_space_sandbox_store::delete::delete_with_dependents(&mut *tx, sandbox_id).await?;
-    sqlx::query(sql!("DELETE FROM templates WHERE org_id = $1"))
-        .bind(org_id)
-        .execute(tx.as_mut())
-        .await?;
     pplx_space_accounts_store::clusters::set_cluster_managing_org(&mut *tx, org_id)
         .await?
         .ok_or("no cluster row")?;

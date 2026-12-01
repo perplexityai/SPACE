@@ -1,6 +1,7 @@
 //! Route tests for `GET /runtime-environments/nodes`: conformance and paging.
 
 use super::*;
+use crate::routes::admin::test_fixtures::seed_k8s_node;
 
 #[tokio::test(flavor = "current_thread")]
 async fn node_status_compares_each_published_policy_a_page_at_a_time() -> TestResult {
@@ -14,56 +15,47 @@ async fn node_status_compares_each_published_policy_a_page_at_a_time() -> TestRe
         .await;
 
     let node = |n: u128| NodeId::from_uuid(Uuid::from_u128(n));
-    let (conforming, lagging, silent, unreadable, stale, deleted) =
-        (node(1), node(2), node(3), node(4), node(5), node(6));
+    let (conforming, lagging, silent, unreadable, stale) =
+        (node(1), node(2), node(3), node(4), node(5));
     for id in [conforming, lagging, silent, unreadable, stale] {
-        insert_ready_worker_node(&h.db.pool, id).await?;
+        seed_k8s_node(&h.db.pool, id, "127.0.0.1", NodeRole::Worker).await?;
     }
-    // Soft deletion is a direct-substrate concept.
-    seed_node(
-        &h.db.pool,
-        deleted,
-        "127.0.0.1",
-        NodeRole::Worker,
-        SubstrateKind::Space,
-        "ready",
-    )
-    .await?;
     publish_policy(
         &h.db.pool,
         conforming,
         false,
-        Some(published(&applied_observation(&[e1], Some(e1), 3))),
+        Some(&applied_observation(&[e1], Some(e1), 3)),
     )
     .await?;
     publish_policy(
         &h.db.pool,
         lagging,
         false,
-        Some(published(&applied_observation(&[e0, e1], Some(e0), 2))),
+        Some(&applied_observation(&[e0, e1], Some(e0), 2)),
     )
     .await?;
     publish_policy(&h.db.pool, silent, false, None).await?;
-    publish_policy(
-        &h.db.pool,
-        unreadable,
-        false,
-        Some(json!({"schema_version": 99})),
-    )
+    // A stored execution policy in a schema this build can't read, as a newer
+    // build's publication leaves it.
+    sqlx::query(sql!(
+        "INSERT INTO node_status_snapshots (
+             node_id, observed_at, stale_after, reachable, services, updated_at,
+             execution_policy, execution_policy_received_at
+         )
+         VALUES (
+             $1, NOW(), NOW() + INTERVAL '1 hour', TRUE, '[]'::jsonb, NOW(),
+             '{\"schema_version\": 99, \"allowed_environment_references\": []}'::jsonb, NOW()
+         )"
+    ))
+    .bind(unreadable)
+    .execute(&h.db.pool)
     .await?;
     publish_policy(
         &h.db.pool,
         stale,
         true,
-        Some(published(&observation(&[e1], Some(e1), false))),
+        Some(&observation(&[e1], Some(e1), false)),
     )
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, name, node_api_endpoint, deleted_at)
-         VALUES ($1, 'gone', 'http://127.0.0.1:1', NOW())"
-    ))
-    .bind(deleted)
-    .execute(&h.db.pool)
     .await?;
 
     let (status, body) = h.get("/admin/api/v1/runtime-environments/nodes").await;
@@ -78,8 +70,7 @@ async fn node_status_compares_each_published_policy_a_page_at_a_time() -> TestRe
         .collect();
     assert_eq!(
         ids,
-        [conforming, lagging, silent, unreadable, stale].map(|id| id.to_string()),
-        "soft-deleted nodes are left out"
+        [conforming, lagging, silent, unreadable, stale].map(|id| id.to_string())
     );
     // Nodes on the applied schema report the generation they applied; one
     // on its startup policy (the stale node's schema 1) reports none.
@@ -116,16 +107,11 @@ async fn node_status_pages_hold_at_most_one_hundred_nodes() -> TestResult {
         return Ok(());
     };
     let total = NODE_PAGE_SIZE + 1;
+    let mut uids = std::collections::HashMap::new();
     for _ in 0..total {
-        seed_node(
-            &h.db.pool,
-            NodeId::new(),
-            "127.0.0.1",
-            NodeRole::Worker,
-            SubstrateKind::Kubernetes,
-            "ready",
-        )
-        .await?;
+        let node_id = NodeId::new();
+        let uid = seed_k8s_node(&h.db.pool, node_id, "127.0.0.1", NodeRole::Worker).await?;
+        uids.insert(node_id, uid);
     }
 
     let (status, first) = h.get("/admin/api/v1/runtime-environments/nodes").await;
@@ -151,7 +137,9 @@ async fn node_status_pages_hold_at_most_one_hundred_nodes() -> TestResult {
         second_nodes[0]["node_id"].as_str().unwrap(),
     )?);
     if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
-        &h.db.pool, extra, None,
+        &h.db.pool,
+        extra,
+        uids.get(&extra).map(String::as_str),
     )
     .await?
     {
