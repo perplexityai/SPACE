@@ -3695,7 +3695,7 @@ ON CONFLICT (key_hash) DO NOTHING;
         validate_loopback_environment(
             endpoint,
             self.environment.get("SPACE_SMOKE_ALLOW_REMOTE_S3_DELETE", "0") == "1",
-            scenario_id="local.btrfs_send_restore_rejects_corrupted_stream",
+            scenario_id="local.btrfs_send_restore_failures_fail_closed",
             endpoint_name="S3_ENDPOINT",
             remote_override_name="SPACE_SMOKE_ALLOW_REMOTE_S3_DELETE",
         )

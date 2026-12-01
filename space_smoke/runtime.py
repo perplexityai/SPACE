@@ -359,6 +359,72 @@ def primary_failure(outcomes: Sequence[object]) -> BaseException | None:
     )
 
 
+@contextmanager
+def failure_path(path: str) -> Iterator[None]:
+    """Name `path` in the message of any failure its body raises.
+
+    For a scenario that covers several paths, so that its verdict, which is
+    the failure's message, says which one failed. The failure keeps its type,
+    and so its verdict class, and its traceback. One whose message cannot
+    carry the name is raised as an infrastructure error naming it, which is
+    how the runner classifies an unrecognised exception anyway. An interrupt
+    (`BaseException`) passes through unchanged.
+    """
+
+    try:
+        yield
+    except Exception as error:
+        prefix = f"{path}: "
+        if str(error).startswith(prefix):
+            raise
+        original = error.args
+        if error.args and isinstance(error.args[0], str):
+            error.args = (prefix + error.args[0], *error.args[1:])
+        elif not error.args:
+            error.args = (prefix + type(error).__name__,)
+        if str(error).startswith(prefix):
+            raise
+        error.args = original
+        raise RuntimeError(f"{prefix}{type(error).__name__}: {error}") from error
+
+
+NOT_REACHED = "not reached"
+
+
+class PathOutcomes:
+    """Each path of a scenario that covers several, and how it ended, kept in
+    the scenario's evidence as `path_outcomes`.
+
+    A path reads `passed` once the step that ends it ends, or the failure or
+    interrupt of the first of its steps to raise. Until then it reads
+    `not reached`, also when its earlier steps passed and another path's
+    failure ended the run first, so a red run says which paths it never
+    finished.
+    """
+
+    def __init__(self, record: Callable[[str, object], None], names: Sequence[str]) -> None:
+        """`record` is the fixture's own evidence writer."""
+        self._outcomes: dict[str, str] = {name: NOT_REACHED for name in names}
+        record("path_outcomes", self._outcomes)
+
+    @contextmanager
+    def step(self, *names: str, ends: bool = True) -> Iterator[None]:
+        """One step of `names`, its failure named for them (`failure_path`).
+        A failure becomes each one's outcome; a step that `ends` its paths
+        marks them `passed`."""
+
+        try:
+            with failure_path(" and ".join(names)):
+                yield
+        except BaseException as error:  # an interrupt too; re-raised unchanged
+            for name in names:
+                self._outcomes[name] = f"{type(error).__name__}: {error}"[:500]
+            raise
+        if ends:
+            for name in names:
+                self._outcomes[name] = "passed"
+
+
 def _merge_evidence(
     parent: dict[str, object],
     evidence: Sequence[dict[str, object]],
