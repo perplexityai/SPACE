@@ -313,7 +313,8 @@ async fn a_settling_answer_is_asked_again_once_its_round_is_too_old() -> TestRes
 /// hiding it before the outcome path reads it, or that writes anything, ends
 /// the lease or wakes the node while returning one; a match that stops
 /// counting once its round is old, which would ask a late answerer forever,
-/// or past the deadline; and a mismatch outranked by the other gaps.
+/// or past the deadline; a mismatch outranked by the other gaps; and an
+/// answer read over a round asked after it.
 #[tokio::test(flavor = "current_thread")]
 async fn settled_answers_are_left_for_the_outcome_path_at_any_age() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -373,6 +374,16 @@ async fn settled_answers_are_left_for_the_outcome_path_at_any_age() -> TestResul
         );
         assert_eq!(state(&db.pool, rollout, node).await?, before, "{verdict:?}");
     }
+
+    // A round asked after the match outranks it, live or expired.
+    let question = opened(&db.pool, &target).await?;
+    assert_eq!(
+        checked(&db.pool, &target).await?,
+        Check::Waiting(Wait::Answer(question))
+    );
+    age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
+    let target = due(&db.pool, rollout).await?;
+    assert_eq!(checked(&db.pool, &target).await?, Check::TimedOut);
     Ok(())
 }
 
@@ -696,7 +707,8 @@ async fn incomplete_answers_settle_rather_than_match() -> TestResult {
 }
 
 /// Catches an accepted answer taken as the current one though it names an
-/// earlier generation, another revision or another manager epoch.
+/// earlier generation, another revision or another manager epoch, and one of
+/// another schema version read as this one rather than refused.
 #[tokio::test(flavor = "current_thread")]
 async fn an_answer_about_another_assignment_is_no_answer() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -708,19 +720,20 @@ async fn an_answer_about_another_assignment_is_no_answer() -> TestResult {
     let generation = stamp.assignment_generation;
     let revision = revision_of(&db.pool, rollout).await?;
     let foreign = [
-        (generation - 1, revision, EPOCH),
-        (generation, Uuid::now_v7(), EPOCH),
-        (generation, revision, EPOCH + 1),
+        (1, generation - 1, revision, EPOCH),
+        (1, generation, Uuid::now_v7(), EPOCH),
+        (1, generation, revision, EPOCH + 1),
+        (2, generation, revision, EPOCH),
     ];
-    for (asked, revision, epoch) in foreign {
+    for (version, asked, revision, epoch) in foreign {
         let target = due(&db.pool, rollout).await?;
         let Check::Asked(question) = checked(&db.pool, &target).await? else {
             panic!("the due check didn't ask");
         };
-        // A complete match, as a document of this version, but about
-        // something else.
+        // A complete match in version 1's fields, but about something else or
+        // in another version.
         let document = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": version,
             "round": question.round,
             "assignment_generation": asked,
             "revision_id": revision,
@@ -746,9 +759,7 @@ async fn an_answer_about_another_assignment_is_no_answer() -> TestResult {
         .await?;
     }
     let target = due(&db.pool, rollout).await?;
-    assert!(
-        matches!(checked(&db.pool, &target).await?, Check::Asked(_)),
-        "the last foreign answer was taken as current"
-    );
+    let unread = checked(&db.pool, &target).await;
+    assert!(matches!(unread, Err(sqlx::Error::Decode(_))), "{unread:?}");
     Ok(())
 }

@@ -227,7 +227,13 @@ async fn check(
         return Ok(Check::TimedOut);
     }
     if wakeup.held(&mut **tx, target.node_id).await? {
+        // Also commits any observation row `lock_question` created: with no
+        // round it reads as a missing one, and an ask would stamp its epoch.
         return wait(tx, target, policy, Wait::WakeHeld).await;
+    }
+    // `held` may have waited on the trigger row past the deadline.
+    if again && past_deadline(tx, target, policy).await? {
+        return Ok(Check::TimedOut);
     }
     let Some(question) = ask(tx, target, locked.assignment_generation, wakeup).await? else {
         return Ok(Check::Refused(OpenRefusal::Lapsed));
@@ -243,8 +249,7 @@ fn answer(
     locked: &Locked,
     manager_epoch: i64,
 ) -> Result<Option<Answer>, sqlx::Error> {
-    let report = serde_json::from_str::<ReportV1>(document)
-        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let report = ReportV1::read(document)?;
     if report.assignment_generation != locked.assignment_generation
         || report.revision_id != locked.revision
         || report.manager_epoch != manager_epoch.cast_unsigned()
@@ -271,6 +276,26 @@ fn answer(
     } else {
         Answer::Settling
     }))
+}
+
+/// Whether `target` is past its attempt deadline at a new clock reading. The
+/// item lock keeps its stamp as judged.
+async fn past_deadline(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    target: &LeasedTarget,
+    policy: &CheckPolicy,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT clock_timestamp() >= issued_at + make_interval(secs => $3)
+         FROM firewall_rules_rollout_items
+         WHERE rollout_id = $1
+           AND node_id = $2"
+    ))
+    .bind(target.rollout_id)
+    .bind(target.node_id)
+    .bind(policy.attempt_deadline.as_secs_f64())
+    .fetch_one(&mut **tx)
+    .await
 }
 
 async fn wait(
