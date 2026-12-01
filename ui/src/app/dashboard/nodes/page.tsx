@@ -58,7 +58,7 @@ import {
   NodeView,
   ReconciliationStatus,
 } from '@/lib/types';
-import { tablePagination } from '@/lib/table-pagination';
+import { nextTablePage, tablePagination } from '@/lib/table-pagination';
 import {
   markViewRefreshed,
   runLockedViewRefresh,
@@ -1312,14 +1312,8 @@ export default function NodesPage() {
         size="small"
         pagination={{ ...tablePagination('nodes', NODES_PAGE_SIZE), current: tableCurrent, pageSize: tablePage.pageSize }}
         onChange={(pagination, _filters, sorter, { action }) => {
-          if (action === 'sort') {
-            onSortChange(sorter);
-            return;
-          }
-          setTablePage({
-            current: pagination.current ?? 1,
-            pageSize: pagination.pageSize ?? tablePage.pageSize,
-          });
+          if (action === 'sort') onSortChange(sorter);
+          setTablePage((prev) => nextTablePage(prev, action, pagination));
         }}
         style={{ marginBottom: 24 }}
       />
