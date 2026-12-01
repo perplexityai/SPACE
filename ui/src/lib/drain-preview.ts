@@ -9,7 +9,7 @@ export const PREVIEW_CHANGES_NOTHING =
 
 // The preview buttons' tooltip: what a preview changes, and what it leaves
 // to a drain.
-export const PREVIEW_TOOLTIP = `${PREVIEW_CHANGES_NOTHING} Conditions can change after the check. CLEAN is not permission to terminate.`;
+export const PREVIEW_TOOLTIP = `${PREVIEW_CHANGES_NOTHING} Conditions can change after the check. CLEAN describes this worker only and does not check the cluster evacuation cap. :drain can still return 409 (drain_v2_evacuation_cap). CLEAN is not permission to terminate.`;
 
 // How long the console waits for one preview. The API bounds a preview once
 // it has authorized the caller, from its reads of the node's rows through
