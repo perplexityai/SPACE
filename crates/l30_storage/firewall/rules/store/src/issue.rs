@@ -191,8 +191,12 @@ async fn issue(
     verb: Verb,
     wakeup: &mut impl Wakeup,
 ) -> Result<Issuance, sqlx::Error> {
-    // The header for update, so canary issuances serialize on it.
-    let Some(item) = lock_leased_item(tx, target, HeaderLock::Update).await? else {
+    // Canary issuances serialize on the header; a rolling one only shares it.
+    let header = match verb {
+        Verb::Issue | Verb::CanaryAndRelease => HeaderLock::Update,
+        Verb::RollingAndRelease => HeaderLock::Share,
+    };
+    let Some(item) = lock_leased_item(tx, target, header).await? else {
         return Ok(Issuance::Refused(Refusal::NotATarget));
     };
     let issuing = item.working

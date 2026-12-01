@@ -377,7 +377,8 @@ impl ClaimStore for Claiming<'_> {
         // that's offline or not due still holds it. It counts: as an EXISTS,
         // the planner scans every rollout's items. `held` is excluded before
         // the limits, so it can't fill the scan; under the exclusive handoff
-        // lock it can only shrink.
+        // lock it can only shrink. A bound flag gates off the array a scope
+        // doesn't use, checked once before its scan.
         let (in_flight, due, first) =
             sqlx::query_as::<_, (i64, Vec<uuid::Uuid>, Vec<uuid::Uuid>)>(sql!(
                 "SELECT
@@ -390,7 +391,8 @@ impl ClaimStore for Claiming<'_> {
                            FROM (SELECT i.node_id
                                  FROM firewall_rules_rollout_items i
                                  JOIN node_status_snapshots nss ON nss.node_id = i.node_id
-                                 WHERE i.rollout_id = $1
+                                 WHERE $7
+                                   AND i.rollout_id = $1
                                    AND i.phase = $3
                                    AND i.issued_at IS NOT NULL
                                    AND i.next_check_at <= clock_timestamp()
@@ -403,7 +405,8 @@ impl ClaimStore for Claiming<'_> {
                      ARRAY(SELECT i.node_id
                            FROM firewall_rules_rollout_items i
                            JOIN node_status_snapshots nss ON nss.node_id = i.node_id
-                           WHERE i.rollout_id = $1
+                           WHERE $8
+                             AND i.rollout_id = $1
                              AND i.phase = $3
                              AND i.issued_at IS NULL
                              AND (NOT $4
@@ -423,15 +426,12 @@ impl ClaimStore for Claiming<'_> {
             .bind(canary)
             .bind(i64::from(scan_limit))
             .bind(&self.held)
-            .fetch_one(&mut *self.tx)
-            .await?;
-        let (due, first) = match self.scope {
-            Scope::Any => (due, first),
             // In canary a due check means one is issued, so there are no
             // first assignments for it to crowd out.
-            Scope::FirstCanary => (Vec::new(), first),
-            Scope::Checks => (due, Vec::new()),
-        };
+            .bind(self.scope != Scope::FirstCanary)
+            .bind(self.scope != Scope::Checks)
+            .fetch_one(&mut *self.tx)
+            .await?;
         Ok(Candidates {
             in_flight: u64::try_from(in_flight).unwrap_or(0),
             pending: due
