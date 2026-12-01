@@ -81,7 +81,8 @@ async fn store_prunes_expired_audit_events() -> TestResult {
     };
     let store = AdminAuditRetentionStore::new(db.pool.clone());
     insert_backdated_audit_event(&db.pool, "GET", "/old", 40).await?;
-    insert_audit_event(&db.pool, "DELETE", "/recent").await?;
+    // A day old: a cutoff shortened to a day would delete it too.
+    insert_backdated_audit_event(&db.pool, "DELETE", "/recent", 1).await?;
 
     let report = store
         .prune_audit_events(Duration::from_secs(30 * 24 * 60 * 60), 100, 100)
