@@ -149,7 +149,10 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
                 }
             } else if mode >= 4 {
                 let gate = &dsub.readiness_fallback_gate;
-                gate.wait_queued(true).await;
+                let step = Duration::from_secs(1);
+                tokio::time::timeout(step, gate.wait_queued(true))
+                    .await
+                    .expect("waiter did not enter fallback admission");
                 if mode == 5 {
                     use sqlx::Connection as _;
                     let mut lock_c = sqlx::PgConnection::connect_with(&pool.connect_options())
@@ -159,27 +162,39 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
                     let lock_q = sql!("LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE");
                     sqlx::query(lock_q).execute(&mut *lock_tx).await.unwrap();
                     drop(held.take());
-                    gate.wait_queued(false).await;
+                    tokio::time::timeout(step, gate.wait_queued(false))
+                        .await
+                        .expect("waiter did not acquire fallback permit");
                     let wait_q = sql!(
                         "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
                     );
-                    while !sqlx::query_scalar::<_, bool>(wait_q)
-                        .fetch_one(&pool)
-                        .await
-                        .unwrap()
-                    {
-                        tokio::task::yield_now().await;
-                    }
+                    tokio::time::timeout(step, async {
+                        while !sqlx::query_scalar::<_, bool>(wait_q)
+                            .fetch_one(&pool)
+                            .await
+                            .unwrap()
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("execution-row lookup did not block on table lock");
                     writer.lock().unwrap().mark_watch_error();
                     lock_tx.rollback().await.unwrap();
                 } else {
                     writer.lock().unwrap().mark_watch_error();
                     drop(held.take());
-                    gate.wait_queued(false).await;
+                    tokio::time::timeout(step, gate.wait_queued(false))
+                        .await
+                        .expect("waiter did not leave fallback admission");
                 }
-                while gate.available_permits() == 0 {
-                    tokio::task::yield_now().await;
-                }
+                tokio::time::timeout(step, async {
+                    while gate.available_permits() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("fallback permit was not released");
                 assert_eq!(hits.load(Ordering::SeqCst), 0);
                 apply_pod(&writer, &tx, name, ready);
             } else {
@@ -194,7 +209,7 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     });
 
     let res = wait_create_ip(&sub, id, &tgt(name, uid), Duration::from_secs(2)).await;
-    if res.is_err() || (matches!(mode, 2 | 3) && hits.load(Ordering::SeqCst) == 0) {
+    if !matches!(res, Ok(Some(_))) {
         driver.abort();
     } else {
         driver.await?;
