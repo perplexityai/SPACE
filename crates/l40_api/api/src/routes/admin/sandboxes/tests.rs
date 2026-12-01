@@ -389,25 +389,102 @@ async fn admin_operations(
     .collect())
 }
 
-async fn seed_sandbox(
-    pool: &sqlx::PgPool,
-    org_id: OrgId,
-    user_id: UserId,
-) -> Result<Uuid, sqlx::Error> {
-    let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'k8s', 'started', 'placed', 1)"
-    ))
-    .bind(id)
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
+/// A Kubernetes sandbox of `org_id`, created and started on a ready worker
+/// as a create does.
+async fn seed_sandbox(pool: &sqlx::PgPool, org_id: OrgId, user_id: UserId) -> TestResult<Uuid> {
+    let node = pplx_space_accounts::NodeId::new();
+    let mut conn = pool.acquire().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: node,
+            name: &format!("node-{node}"),
+            uid: &format!("uid-{node}"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("10.0.0.80"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
-    Ok(id)
+    drop(conn);
+    if !registered {
+        return Err(format!("{node} wasn't registered").into());
+    }
+    let id = SandboxId::new();
+    let env = std::collections::BTreeMap::new();
+    let metadata = std::collections::BTreeMap::new();
+    let auto_lifecycle = pplx_space_auto_lifecycle::AutoLifecyclePolicy::default();
+    pplx_space_sandbox_store::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id,
+            name: None,
+            user_id,
+            org_id,
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &env,
+            metadata: &metadata,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    pplx_space_sandbox_store::create::record_created_placement(pool, id, node).await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        id,
+        "started",
+        "on_node",
+        Some(node),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err(format!("{id} didn't start").into());
+    }
+    Ok(id.as_uuid())
+}
+
+/// Register a ready disk snapshot of `sandbox`, a `checkpoint` artifact, as a
+/// node's backup registration does.
+async fn seed_checkpoint(pool: &sqlx::PgPool, org_id: OrgId, sandbox: Uuid) -> TestResult<Uuid> {
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, SnapshotKind, SnapshotState};
+
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
+    crate::test_support::insert_snapshot(
+        pool,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            SandboxId::from_uuid(sandbox),
+            SnapshotKind::Disk,
+            SnapshotState::Ready,
+            org_id,
+            "s3://admin-snapshots/checkpoint?region=us-east-1".parse()?,
+        )
+        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+            Some(pplx_space_snapshot_model::LocalArtifactId::new()),
+            ArtifactKind::Disk,
+            ArtifactOrigin::Snapshot,
+            Some("checkpoint".parse()?),
+        )?),
+    )
+    .await?;
+    Ok(snapshot_id.as_uuid())
 }
 
 /// The admin sandbox surface's `public_operations` arms carry the disposition
@@ -1127,12 +1204,14 @@ mod cross_org_routes {
         let token_hash = |session_id: String| {
             let pool = harness.db.pool.clone();
             async move {
-                sqlx::query_scalar::<_, Option<String>>(sql!(
-                    "SELECT token_hash FROM data_plane_sessions WHERE session_id = $1"
-                ))
-                .bind(session_id)
-                .fetch_one(&pool)
-                .await
+                let route = pplx_space_data_plane_session_store::direct::live_session_route(
+                    &pool,
+                    &session_id,
+                    None,
+                )
+                .await?
+                .ok_or("the session is gone")?;
+                TestResult::Ok(route.token_hash)
             }
         };
         let admin_token_hash = token_hash(admin_session_id.clone()).await?;
@@ -1198,12 +1277,14 @@ mod cross_org_routes {
         let token_hash = |session_id: String| {
             let pool = harness.db.pool.clone();
             async move {
-                sqlx::query_scalar::<_, Option<String>>(sql!(
-                    "SELECT token_hash FROM data_plane_sessions WHERE session_id = $1"
-                ))
-                .bind(session_id)
-                .fetch_one(&pool)
-                .await
+                let route = pplx_space_data_plane_session_store::direct::live_session_route(
+                    &pool,
+                    &session_id,
+                    None,
+                )
+                .await?
+                .ok_or("the session is gone")?;
+                TestResult::Ok(route.token_hash)
             }
         };
         let admin_token_hash = token_hash(admin_session_id.clone()).await?;
@@ -1250,16 +1331,14 @@ mod cross_org_routes {
             return Ok(());
         };
         let sandbox = tenant_sandbox(&harness).await?;
-        let snapshot_id = Uuid::now_v7();
+        let snapshot_id =
+            seed_checkpoint(&harness.db.pool, harness.tenant_org, sandbox.as_uuid()).await?;
+        // A label an earlier release may have stored: no writer in this
+        // history sets one, and the listing still returns the column.
         sqlx::query(sql!(
-            "INSERT INTO snapshots (
-                 id, sandbox_id, type, state, local_artifact_id,
-                 artifact_kind, artifact_origin, artifact_snapshot_name, label
-             ) VALUES ($1, $2, 'disk', 'ready', $3, 'disk', 'snapshot', 'checkpoint', 'before-upgrade')"
+            "UPDATE snapshots SET label = 'before-upgrade' WHERE id = $1"
         ))
         .bind(snapshot_id)
-        .bind(sandbox.as_uuid())
-        .bind(Uuid::now_v7())
         .execute(&harness.db.pool)
         .await?;
         let path = format!("/sandboxes/{sandbox}/snapshots");
@@ -1353,15 +1432,23 @@ mod cross_org_routes {
             .as_str()
             .expect("operation id")
             .to_owned();
-        let (org_id, actor, kind, payload): (Uuid, Option<Uuid>, String, serde_json::Value) =
-            sqlx::query_as(sql!(
-                "SELECT org_id, actor_user_id, kind, payload_json
-                 FROM public_operations
-                 WHERE operation_id = $1"
-            ))
-            .bind(OperationId::from_str(&operation_id)?.as_uuid())
-            .fetch_one(&harness.db.pool)
-            .await?;
+        let operation_id_value = OperationId::from_str(&operation_id)?;
+        let operation = fetch_admin(&harness.db.pool, operation_id_value)
+            .await?
+            .ok_or("the rollback operation is gone")?
+            .operation;
+        let (org_id, actor, kind) = (
+            operation.org_id.as_uuid(),
+            operation.actor_user_id.map(UserId::as_uuid),
+            operation.kind,
+        );
+        // Only the dispatcher's claim reads a payload back.
+        let payload: serde_json::Value = sqlx::query_scalar(sql!(
+            "SELECT payload_json FROM public_operations WHERE operation_id = $1"
+        ))
+        .bind(operation_id_value.as_uuid())
+        .fetch_one(&harness.db.pool)
+        .await?;
         assert_eq!(org_id, harness.tenant_org.as_uuid());
         assert_eq!(actor, Some(harness.operator.id.as_uuid()));
         assert_eq!(kind, OperationKind::RollbackSandbox.as_str());
@@ -1595,18 +1682,8 @@ mod cross_org_routes {
         let sandbox = tenant_sandbox(&harness).await?;
         // One snapshot of the sandbox, so every form's snapshot page must name
         // it: an empty page would match under any form.
-        let snapshot_id = Uuid::now_v7();
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (
-                 id, sandbox_id, type, state, local_artifact_id,
-                 artifact_kind, artifact_origin, artifact_snapshot_name, label
-             ) VALUES ($1, $2, 'disk', 'ready', $3, 'disk', 'snapshot', 'checkpoint', 'id-forms')"
-        ))
-        .bind(snapshot_id)
-        .bind(sandbox.as_uuid())
-        .bind(Uuid::now_v7())
-        .execute(&harness.db.pool)
-        .await?;
+        let snapshot_id =
+            seed_checkpoint(&harness.db.pool, harness.tenant_org, sandbox.as_uuid()).await?;
         let dashed = sandbox.as_uuid().to_string();
         let undashed = sandbox.as_uuid().simple().to_string();
         let forms = [

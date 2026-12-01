@@ -15,12 +15,23 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use pplx_space_accounts::NodeId;
+use std::collections::BTreeMap;
+
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_residency::{NON_RESIDENT_LIFECYCLES, ResidencyEvidence};
 use pplx_space_sandbox_store::node_holds::{self, NodeHoldPlacement, NodeHoldReason};
+use pplx_space_sandbox_teardown::direct::observed_publication::{
+    DegradedObservedState, write_degraded_observed_states,
+};
+use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::NewSnapshot;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -66,41 +77,76 @@ struct Cell {
     marker: Option<&'static str>,
 }
 
-/// `count` workers, each with a fresh heartbeat and a fresh complete census.
+/// `count` workers, each with a fresh heartbeat and a fresh complete census:
+/// registered, then publishing a census that is fresh for the hour.
 async fn insert_nodes(pool: &PgPool, count: usize) -> TestResult<Vec<NodeId>> {
     let nodes: Vec<NodeId> = (0..count).map(|_| NodeId::new()).collect();
-    let ids: Vec<Uuid> = nodes.iter().map(|node| node.as_uuid()).collect();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         SELECT id, '10.0.0.41'::INET, 'worker', 'k8s', 'registered'
-           FROM UNNEST($1::UUID[]) AS n(id)"
-    ))
-    .bind(&ids)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, services,
-             sandbox_inventory_pruned_at, updated_at
-         )
-         SELECT id, NOW(), NOW() + INTERVAL '1 hour', TRUE, '[]'::JSONB, NOW(), NOW()
-           FROM UNNEST($1::UUID[]) AS n(id)"
-    ))
-    .bind(&ids)
-    .execute(pool)
-    .await?;
+    for &node_id in &nodes {
+        super::inflight_upload_occupancy_tests::register_k8s_worker(
+            pool,
+            node_id,
+            "10.0.0.41",
+            "registered",
+        )
+        .await?;
+        upsert_from_publish(
+            pool,
+            &NodeStatusPublication {
+                node_id,
+                reported_window_secs: Some(3600.0),
+                scheduling_status: None,
+                scheduling_reason: None,
+                network_slots_ready: None,
+                network_pool_min_ready: None,
+                network_slots_degraded: None,
+                network_slots_quarantined: None,
+                network_slots_total: None,
+                network_slots_leased: None,
+                network_pool_max_slots: None,
+                node_ctl: None,
+                stamps_sandbox_inventory_pruned_at: true,
+                local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+                execution_inventory_status: None,
+                execution_policy: None,
+                default_window_secs: 3600.0,
+                environment_refs: EnvironmentRefsWrite::Preserve,
+            },
+        )
+        .await?;
+    }
     Ok(nodes)
 }
 
 /// Places each `(node, cell)` on its node, settled two hours ago so the
 /// census can prove absence, reported or omitted by that node's census, with
-/// the cell's snapshot stamped after the placement. One statement per table,
-/// so a shard's fixture costs four round trips.
+/// the cell's snapshot registered after the placement. The census goes first,
+/// one publication per node: its write is fenced on placement and accepts a
+/// sandbox with no row yet, and a cell's row may name the node only as its
+/// target, or not at all. Then the rows, in one statement, and each
+/// snapshot.
 async fn insert_cells(pool: &PgPool, placements: &[(NodeId, Cell)]) -> TestResult {
     let ids: Vec<Uuid> = placements
         .iter()
         .map(|_| SandboxId::new().as_uuid())
         .collect();
+    let mut census: BTreeMap<NodeId, Vec<DegradedObservedState>> = BTreeMap::new();
+    for (id, (node, cell)) in ids.iter().zip(placements) {
+        if cell.reported {
+            census
+                .entry(*node)
+                .or_default()
+                .push(DegradedObservedState {
+                    sandbox_id: SandboxId::from_uuid(*id),
+                    status: Some(cell.lifecycle.to_owned()),
+                });
+        }
+    }
+    for (node, states) in &census {
+        let written = write_degraded_observed_states(pool, *node, states).await?;
+        if written.len() != states.len() {
+            return Err(format!("{node}'s census wrote {written:?} of {states:?}").into());
+        }
+    }
     let nodes: Vec<Uuid> = placements.iter().map(|(node, _)| node.as_uuid()).collect();
     let lifecycles: Vec<&str> = placements.iter().map(|(_, cell)| cell.lifecycle).collect();
     let active: Vec<bool> = placements
@@ -112,15 +158,6 @@ async fn insert_cells(pool: &PgPool, placements: &[(NodeId, Cell)]) -> TestResul
         .map(|(_, cell)| matches!(cell.placement, Placement::Target | Placement::Both))
         .collect();
     let markers: Vec<Option<&str>> = placements.iter().map(|(_, cell)| cell.marker).collect();
-    let reported: Vec<bool> = placements.iter().map(|(_, cell)| cell.reported).collect();
-    let snapshots: Vec<&str> = placements
-        .iter()
-        .map(|(_, cell)| match cell.snapshot {
-            Snapshot::None => "none",
-            Snapshot::Durable => "durable",
-            Snapshot::Uploading => "uploading",
-        })
-        .collect();
     sqlx::query(sql!(
         "INSERT INTO sandboxes (
              id, user_id, org_id, lifecycle, placement, managed_by,
@@ -144,46 +181,26 @@ async fn insert_cells(pool: &PgPool, placements: &[(NodeId, Cell)]) -> TestResul
     .bind(SubstrateKind::Kubernetes)
     .execute(pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
-         SELECT c.id, c.node, c.lifecycle
-           FROM UNNEST($1::UUID[], $2::UUID[], $3::TEXT[], $4::BOOL[])
-                AS c(id, node, lifecycle, reported)
-          WHERE c.reported"
-    ))
-    .bind(&ids)
-    .bind(&nodes)
-    .bind(&lifecycles)
-    .bind(&reported)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (sandbox_id, type, state, timestamp, source_node_id)
-         SELECT c.id, 'full', 'creating', NOW() - INTERVAL '1 minute', c.node
-           FROM UNNEST($1::UUID[], $2::UUID[], $3::TEXT[]) AS c(id, node, snapshot)
-          WHERE c.snapshot = 'uploading'"
-    ))
-    .bind(&ids)
-    .bind(&nodes)
-    .bind(&snapshots)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "WITH ready AS (
-             INSERT INTO snapshots (sandbox_id, type, state, timestamp, source_node_id)
-             SELECT c.id, 'full', 'ready', NOW() - INTERVAL '30 minutes', c.node
-               FROM UNNEST($1::UUID[], $2::UUID[], $3::TEXT[]) AS c(id, node, snapshot)
-              WHERE c.snapshot = 'durable'
-             RETURNING id
-         )
-         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         SELECT id, 's3://synthetic-bucket/agreement' FROM ready"
-    ))
-    .bind(&ids)
-    .bind(&nodes)
-    .bind(&snapshots)
-    .execute(pool)
-    .await?;
+    for (id, (node, cell)) in ids.iter().zip(placements) {
+        let state = match cell.snapshot {
+            Snapshot::None => continue,
+            Snapshot::Durable => SnapshotState::Ready,
+            Snapshot::Uploading => SnapshotState::Creating,
+        };
+        let snapshot = SnapshotId::new();
+        let new_snapshot = NewSnapshot::new(
+            snapshot,
+            SandboxId::from_uuid(*id),
+            SnapshotKind::Full,
+            state,
+            OrgId::from_uuid(SEED_ORG_ID),
+            ExactStorageUri::parse(&format!(
+                "s3://synthetic-bucket/agreement/{snapshot}?region=us-east-1"
+            ))?,
+        )
+        .with_source_node_id(Some(*node));
+        crate::test_support::insert_snapshot(pool, &new_snapshot).await?;
+    }
     Ok(())
 }
 

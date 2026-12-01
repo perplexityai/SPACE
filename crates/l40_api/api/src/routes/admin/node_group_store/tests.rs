@@ -1,5 +1,15 @@
-use pplx_space_accounts::{NodeId, OrgId};
-use pplx_space_node_model::NodeGroupId;
+use std::collections::BTreeMap;
+
+use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_node_model::{NodeDrainMode, NodeGroupId, NodeRole};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::{
+    SandboxCreate, create, drain, ingest, insert_unplaced, restore_lease, wake,
+};
+use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::NewSnapshot;
 
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::{NodeGroupName, NodeGroupTemplatePolicy};
@@ -21,28 +31,43 @@ fn group_name(value: &str) -> NodeGroupName {
     NodeGroupName::parse(value).expect("test group name is a valid slug")
 }
 
+/// Register a ready Kubernetes worker and, given a group, mirror it into the
+/// node's row as the node-group label sync does.
 async fn insert_node_in_group(
     pool: &PgPool,
     group_id: impl Into<Option<NodeGroupId>>,
 ) -> TestResult<NodeId> {
-    insert_node_with_role(pool, group_id, "worker").await
-}
+    use pplx_space_node_registration_store::{
+        K8sNodeRegistration, node_group::mirror_worker_node_groups, register_k8s_node,
+    };
 
-async fn insert_node_with_role(
-    pool: &PgPool,
-    group_id: impl Into<Option<NodeGroupId>>,
-    role: &str,
-) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state, node_group_id)
-         VALUES ($1, '10.0.0.1'::INET, $2, 'k8s', 'ready', $3)",
+    let name = format!("node-{node_id}");
+    let mut tx = pool.begin().await?;
+    let registered = register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &format!("uid-{node_id}"),
+            role: NodeRole::Worker,
+            address: Some("10.0.0.1"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
     )
-    .bind(node_id)
-    .bind(role)
-    .bind(group_id.into())
-    .execute(pool)
     .await?;
+    tx.commit().await?;
+    if !registered {
+        return Err(format!("{node_id} wasn't registered").into());
+    }
+    if let Some(group_id) = group_id.into()
+        && mirror_worker_node_groups(pool, &[name], &[Some(group_id)]).await? != 1
+    {
+        return Err(format!("{node_id} didn't join {group_id}").into());
+    }
     Ok(node_id)
 }
 
@@ -70,28 +95,71 @@ async fn insert_template(
     Ok(())
 }
 
-async fn insert_sandbox(
-    pool: &PgPool,
-    lifecycle: &str,
-    active_node_id: Option<NodeId>,
-    target_node_id: Option<NodeId>,
-) -> TestResult {
-    sqlx::query(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, target_node_id, placement_changed_at,
-             network_policy_generation
-         )
-         VALUES ($1, $2, $3, $4, 'on_node', 'k8s', $5, $6, NOW() - INTERVAL '1 hour', 1)",
+/// Create a sandbox as a create does and start it on `node`; return its id.
+async fn start_on(pool: &PgPool, node: NodeId) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    let env = BTreeMap::new();
+    let metadata = BTreeMap::new();
+    let auto_lifecycle = AutoLifecyclePolicy::default();
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id,
+            name: None,
+            user_id: UserId::from_uuid(SEEDED_USER),
+            org_id: OrgId::from_uuid(ORG_A),
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &env,
+            metadata: &metadata,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
     )
-    .bind(Uuid::now_v7())
-    .bind(SEEDED_USER)
-    .bind(ORG_A)
-    .bind(lifecycle)
-    .bind(active_node_id)
-    .bind(target_node_id)
-    .execute(pool)
     .await?;
+    create::record_created_placement(pool, id, node).await?;
+    if !create::finalize_created(pool, id, "started", "on_node", Some(node), true, None).await? {
+        return Err(format!("{id} didn't start on {node}").into());
+    }
+    Ok(id)
+}
+
+/// Finish `id`'s suspend as a node's report of it does: `suspended` and
+/// unplaced, targeting the node it ran on.
+async fn finish_suspend(pool: &PgPool, id: SandboxId) -> TestResult {
+    let mut tx = pool.begin().await?;
+    let finalized = ingest::finalize_suspended(
+        &mut *tx,
+        &[ingest::SuspendedFinalizationCandidate {
+            sandbox_id: id,
+            clear_marker: false,
+            published_artifact: None,
+            published_execution_identity: None,
+        }],
+    )
+    .await?;
+    tx.commit().await?;
+    if finalized.len() != 1 {
+        return Err(format!("{id} wasn't finalized suspended").into());
+    }
+    Ok(())
+}
+
+/// Claim a user restore of the suspended `id`.
+async fn claim_user_restore(pool: &PgPool, id: SandboxId) -> TestResult {
+    restore_lease::claim_user_restore(pool, id, 300, Uuid::now_v7(), 60, None)
+        .await?
+        .ok_or_else(|| format!("{id}'s user restore claim lost"))?;
     Ok(())
 }
 
@@ -228,8 +296,9 @@ async fn group_occupancy_counts_active_and_pinned() -> TestResult {
     tx.commit().await?;
     assert_eq!((empty.active, empty.local_snapshots), (0, 0));
 
-    insert_sandbox(pool, "started", Some(node), None).await?;
-    insert_sandbox(pool, "suspended", None, Some(node)).await?;
+    start_on(pool, node).await?;
+    let suspended = start_on(pool, node).await?;
+    finish_suspend(pool, suspended).await?;
 
     let mut tx = pool.begin().await?;
     let occupied = group_occupancy_in_tx(&mut tx, group).await?;
@@ -265,7 +334,9 @@ async fn group_occupancy_counts_restoring_target_pins() -> TestResult {
 
     // Non-evacuation restore: active_node_id NULL, target_node_id pins the
     // group node. Must count as active occupancy.
-    insert_sandbox(pool, "restoring", None, Some(node)).await?;
+    let restoring = start_on(pool, node).await?;
+    finish_suspend(pool, restoring).await?;
+    claim_user_restore(pool, restoring).await?;
     let mut tx = pool.begin().await?;
     let occ = group_occupancy_in_tx(&mut tx, group).await?;
     tx.commit().await?;
@@ -275,15 +346,51 @@ async fn group_occupancy_counts_restoring_target_pins() -> TestResult {
     );
 
     // An evacuation restore (marker set) reads from S3 and does not pin the
-    // group for reassignment purposes — matches the drain blocker.
-    sqlx::query(
-        "UPDATE sandboxes SET evacuation_restore_target = 'started'
-          WHERE lifecycle = 'restoring'",
+    // group for reassignment purposes — matches the drain blocker. A forced
+    // drain of another group's node evacuates its resident the same way:
+    // suspended off the node, then claimed for restore under the marker.
+    let evacuating_group = insert_node_group(
+        pool,
+        &group_name("org-a-evacuating"),
+        Some(OrgId::from_uuid(ORG_A)),
+        NodeGroupTemplatePolicy::Default,
+        false,
     )
-    .execute(pool)
     .await?;
+    let draining = insert_node_in_group(pool, evacuating_group).await?;
+    let drain_started = pplx_space_node_registration_store::drain_write::update_drain_columns(
+        pool,
+        draining,
+        pplx_space_node_registration_store::drain_write::DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(NodeDrainMode::Forced),
+        },
+    )
+    .await?;
+    if !drain_started {
+        return Err("the node's drain wasn't recorded".into());
+    }
+    let evacuated = start_on(pool, draining).await?;
+    if !drain::claim_evacuation_suspend(pool, evacuated, draining, SandboxLifecycle::Started)
+        .await?
+    {
+        return Err("the forced drain didn't claim its resident".into());
+    }
+    finish_suspend(pool, evacuated).await?;
+    restore_lease::claim_evacuation_restore(
+        pool,
+        evacuated,
+        300,
+        60,
+        Some(SandboxLifecycle::Started),
+    )
+    .await?
+    .ok_or("the evacuation restore claim lost")?;
     let mut tx = pool.begin().await?;
-    let occ = group_occupancy_in_tx(&mut tx, group).await?;
+    let occ = group_occupancy_in_tx(&mut tx, evacuating_group).await?;
     tx.commit().await?;
     assert_eq!(
         occ.active, 0,
@@ -374,32 +481,36 @@ async fn group_occupancy_counts_inflight_uploads_from_group_nodes() -> TestResul
     let group_node = insert_node_in_group(pool, group).await?;
     let off_group_node = insert_node_in_group(pool, None).await?;
 
-    // Suspended sandbox pinned to an off-group node, but its (fresh)
-    // full-snapshot upload is still in flight from the group node.
-    let sandbox = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             target_node_id, placement_changed_at, network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'suspended', 'unplaced', 'k8s', $4,
-                 NOW() - INTERVAL '1 hour', 1)",
+    // Suspended sandbox pinned to an off-group node, while its full-snapshot
+    // upload is still in flight from the group node: it suspended off the
+    // group node, and a restore that placed its pod on the off-group node
+    // was abandoned back to `suspended`, which clears its placement clock.
+    let sandbox = start_on(pool, group_node).await?;
+    crate::test_support::insert_snapshot(
+        pool,
+        &NewSnapshot::new(
+            SnapshotId::new(),
+            sandbox,
+            SnapshotKind::Full,
+            SnapshotState::Creating,
+            OrgId::from_uuid(ORG_A),
+            "s3://group-residue/upload?region=us-east-1".parse()?,
+        )
+        .with_source_node_id(Some(group_node)),
     )
-    .bind(sandbox)
-    .bind(SEEDED_USER)
-    .bind(ORG_A)
-    .bind(off_group_node)
-    .execute(pool)
     .await?;
-    sqlx::query(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         VALUES ($1, $2, 'full', 'creating', $3, NOW())",
-    )
-    .bind(Uuid::now_v7())
-    .bind(sandbox)
-    .bind(group_node)
-    .execute(pool)
-    .await?;
+    finish_suspend(pool, sandbox).await?;
+    claim_user_restore(pool, sandbox).await?;
+    let mut tx = pool.begin().await?;
+    wake::record_pod_node_placement(&mut *tx, sandbox, off_group_node).await?;
+    restore_lease::revert_restore_claim_retiring_placement(&mut *tx, sandbox).await?;
+    tx.commit().await?;
+    let row = pplx_space_sandbox_store::get(pool, sandbox)
+        .await?
+        .ok_or("the drifted sandbox's row is gone")?;
+    if (row.lifecycle.as_str(), row.target_node_id) != ("suspended", Some(off_group_node)) {
+        return Err(format!("{sandbox} didn't drift off the group").into());
+    }
 
     let mut tx = pool.begin().await?;
     let occupancy = group_occupancy_in_tx(&mut tx, group).await?;
@@ -593,16 +704,22 @@ async fn compat_validation_serializes_against_concurrent_narrowing() -> TestResu
 
     // Invariant: no group's allowlist may name another org's
     // org-specific template, regardless of interleaving.
-    let cross_org: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::BIGINT
-           FROM node_group_template_compat c
-           JOIN node_groups g ON g.id = c.node_group_id
-           JOIN templates t ON t.name = c.template_name
-          WHERE t.visibility = 'org_specific'
-            AND t.org_id IS DISTINCT FROM g.org_id",
-    )
-    .fetch_one(pool)
-    .await?;
+    let store = AdminNodeGroupStore::new(pool.clone());
+    let groups = store.list().await?;
+    let ids: Vec<_> = groups.iter().map(|group| group.id).collect();
+    let mut compat = store.compat_templates_for(&ids).await?;
+    let mut cross_org = 0;
+    for group in &groups {
+        for name in compat.remove(&group.id).unwrap_or_default() {
+            if let Some(template) =
+                pplx_space_template_store::templates::access(pool, &name).await?
+                && template.visibility == "org_specific"
+                && template.org_id.map(OrgId::from_uuid) != group.org_id
+            {
+                cross_org += 1;
+            }
+        }
+    }
     assert_eq!(
         cross_org, 0,
         "allowlist must never retain another org's org-specific template"

@@ -11,9 +11,20 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_node_status_store::create_failure::record_create_failure;
+use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
+use pplx_space_sandbox_store::drain_gate_blockers::count_on_node;
+use pplx_space_sandbox_teardown::direct::observed_publication::{
+    DegradedObservedState, write_degraded_observed_states,
+};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotState};
+use pplx_space_snapshot_store::SnapshotArtifact;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -22,6 +33,11 @@ use uuid::Uuid;
 
 use pplx_space_sandbox_residency::ResidencyEvidence;
 
+use super::inflight_upload_occupancy_tests::{
+    adopt_pooled, claim_evacuation_restore, claim_user_restore, evacuate_off_node, force_drain,
+    insert_inflight_upload, insert_snapshot, suspend_off_node,
+};
+use super::terminate_gate_agreement_tests::insert_target_pinned;
 use super::{AdminNodeStore, NodeLiveResidents};
 
 const LONG_RUNNER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -65,24 +81,58 @@ async fn insert_node(pool: &PgPool, heartbeat: Heartbeat) -> TestResult<NodeId> 
         },
     )
     .await?;
-    let (stale_after, reachable) = match heartbeat {
-        Heartbeat::Fresh => ("NOW() + INTERVAL '1 hour'", true),
-        Heartbeat::Expired => ("NOW() - INTERVAL '1 hour'", true),
-        Heartbeat::Unreachable => ("NOW() + INTERVAL '1 hour'", false),
-        Heartbeat::Absent => return Ok(node_id),
-    };
-    let statement = format!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, services,
-             sandbox_inventory_pruned_at, updated_at
-         )
-         VALUES ($1, NOW(), {stale_after}, $2, '[]'::JSONB, NOW(), NOW())"
-    );
-    sqlx::query(sqlx::AssertSqlSafe(sql!(statement.as_str())))
-        .bind(node_id)
-        .bind(reachable)
-        .execute(pool)
-        .await?;
+    if matches!(heartbeat, Heartbeat::Absent) {
+        return Ok(node_id);
+    }
+    // A census publication: reachable, fresh for the hour, census accepted now.
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(3600.0),
+            scheduling_status: None,
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: true,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 3600.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
+    .await?;
+    match heartbeat {
+        Heartbeat::Fresh | Heartbeat::Absent => {}
+        // The hour since passed with no publication. Only the freshness window
+        // moves; the census stamp stays.
+        Heartbeat::Expired => {
+            upsert_snapshot(
+                pool,
+                node_id,
+                SnapshotSeed {
+                    reachable: true,
+                    inventory: None,
+                    stale_in_secs: -3600.0,
+                    observed_secs_ago: 0.0,
+                    environment_refs_secs_ago: None,
+                },
+            )
+            .await?;
+        }
+        // A create on it then failed to reach it, as the Direct substrate
+        // records: unreachable, still within the window.
+        Heartbeat::Unreachable => {
+            record_create_failure(pool, node_id, false, "unreachable", 3600, "unavailable").await?;
+        }
+    }
     Ok(node_id)
 }
 
@@ -103,6 +153,18 @@ async fn insert_sandbox(
     lifecycle_age: Duration,
 ) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
+    insert_sandbox_as(pool, sandbox_id, active_node_id, lifecycle, lifecycle_age).await?;
+    Ok(sandbox_id)
+}
+
+/// [`insert_sandbox`] under a chosen id.
+async fn insert_sandbox_as(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    active_node_id: NodeId,
+    lifecycle: &str,
+    lifecycle_age: Duration,
+) -> TestResult {
     sqlx::query(sql!(
         "INSERT INTO sandboxes (
              id, user_id, org_id, lifecycle, placement, managed_by,
@@ -124,24 +186,30 @@ async fn insert_sandbox(
     .bind(i64::try_from(lifecycle_age.as_secs())?)
     .execute(pool)
     .await?;
-    Ok(sandbox_id)
+    Ok(())
 }
 
+/// `node_id` publishes `sandbox_id` in `status`, as a node's degraded
+/// publication records it. The write is fenced on placement: the sandbox's
+/// row must place it on `node_id`, or not exist yet.
 async fn observe_on_node(
     pool: &PgPool,
     sandbox_id: SandboxId,
     node_id: NodeId,
     status: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(status)
-    .execute(pool)
+    let written = write_degraded_observed_states(
+        pool,
+        node_id,
+        &[DegradedObservedState {
+            sandbox_id,
+            status: Some(status.to_owned()),
+        }],
+    )
     .await?;
+    if written != [sandbox_id] {
+        return Err(format!("{node_id}'s publication of {sandbox_id} was refused").into());
+    }
     Ok(())
 }
 
@@ -284,8 +352,11 @@ async fn observation_from_another_node_does_not_prove_residency() -> TestResult 
     let current = insert_node(pool, Heartbeat::Fresh).await?;
     let previous = insert_node(pool, Heartbeat::Fresh).await?;
 
-    let sandbox = insert_sandbox(pool, current, "started", Duration::from_secs(60)).await?;
+    // `previous` published the sandbox before its row placed it on `current`,
+    // and has not published since.
+    let sandbox = SandboxId::new();
     observe_on_node(pool, sandbox, previous, "started").await?;
+    insert_sandbox_as(pool, sandbox, current, "started", Duration::from_secs(60)).await?;
 
     assert_eq!(
         live(pool, current).await?.live_residents,
@@ -575,23 +646,9 @@ async fn target_pinned_restore_blocks_the_gate_while_residency_counts_read_zero(
 
     // `active_node_id` NULL, `target_node_id` = node: the shape a suspended
     // sandbox takes while a user restore is in flight.
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             target_node_id, lifecycle_changed_at, network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'restoring', 'unplaced', 'k8s',
-             $2, NOW(), 1
-         )"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(node)
-    .execute(pool)
-    .await?;
+    let sandbox = SandboxId::new();
+    suspend_off_node(pool, sandbox, node).await?;
+    claim_user_restore(pool, sandbox).await?;
 
     let store = AdminNodeStore::new(pool.clone());
     let row = store
@@ -629,26 +686,12 @@ async fn evacuation_marked_restore_does_not_block_the_gate() -> TestResult {
     let pool = &db.pool;
     let node = insert_node(pool, Heartbeat::Fresh).await?;
 
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             target_node_id, evacuation_restore_target, lifecycle_changed_at,
-             network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'restoring', 'unplaced', 'k8s',
-             $2, $3, NOW(), 1
-         )"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(node)
-    // The marker is the restore's target lifecycle, not a node id.
-    .bind("started")
-    .execute(pool)
-    .await?;
+    // A forced drain of the node evacuated the started sandbox, marking it
+    // with the lifecycle to restore, and its evacuation restore is in flight.
+    let sandbox = SandboxId::new();
+    force_drain(pool, node).await?;
+    evacuate_off_node(pool, sandbox, node, SandboxLifecycle::Started).await?;
+    claim_evacuation_restore(pool, sandbox).await?;
 
     let store = AdminNodeStore::new(pool.clone());
     let row = store
@@ -678,8 +721,8 @@ async fn evacuation_marked_restore_does_not_block_the_gate() -> TestResult {
 ///
 /// The awkward case is a sandbox whose in-flight upload source *is* its target:
 /// it satisfies both batched branches, and the single-node form counts it once.
-/// A `UNION ALL` in the batched form would double it, and only a differential
-/// check catches that.
+/// A `UNION ALL` in the batched form would double it; the per-node comparison and the count guards
+/// below catch that.
 #[tokio::test(flavor = "current_thread")]
 async fn batched_blocker_count_matches_the_single_node_predicate_per_node() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -692,22 +735,28 @@ async fn batched_blocker_count_matches_the_single_node_predicate_per_node() -> T
 
     // Target-pinned mid-flight states.
     for lifecycle in ["suspending", "restoring"] {
-        insert_target_pinned(pool, target, lifecycle, None).await?;
+        insert_target_pinned(pool, target.as_uuid(), lifecycle, None).await?;
     }
     // Excluded: an evacuation restore reads from the durable backup.
-    insert_target_pinned(pool, target, "restoring", Some("started")).await?;
+    insert_target_pinned(
+        pool,
+        target.as_uuid(),
+        "restoring",
+        Some(SandboxLifecycle::Started),
+    )
+    .await?;
     // Target-pinned suspended with no durable snapshot.
-    insert_target_pinned(pool, target, "suspended", None).await?;
+    insert_target_pinned(pool, target.as_uuid(), "suspended", None).await?;
 
     // Upload in flight from the *target* itself: satisfies both batched
     // branches, and must still count once.
-    let same_node = insert_target_pinned(pool, target, "suspended", None).await?;
-    insert_creating_snapshot(pool, same_node, target).await?;
+    let same_node = insert_target_pinned(pool, target.as_uuid(), "suspended", None).await?;
+    insert_inflight_upload(pool, same_node, target).await?;
 
     // Upload in flight from a node that is not the sandbox's target: only the
     // snapshot-driven branch can see this one.
-    let drifted = insert_target_pinned(pool, target, "suspended", None).await?;
-    insert_creating_snapshot(pool, drifted, other_source).await?;
+    let drifted = insert_target_pinned(pool, target.as_uuid(), "suspended", None).await?;
+    insert_inflight_upload(pool, drifted, other_source).await?;
 
     let store = AdminNodeStore::new(pool.clone());
     let batched = store
@@ -719,13 +768,7 @@ async fn batched_blocker_count_matches_the_single_node_predicate_per_node() -> T
         .await?;
 
     for node in [target, other_source, quiet] {
-        let single: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(format!(
-            "SELECT COUNT(*)::BIGINT FROM sandboxes s WHERE {}",
-            pplx_space_sandbox_portability::drain_gate_blocks_source_release("s", "$1")
-        ))))
-        .bind(node)
-        .fetch_one(pool)
-        .await?;
+        let single = count_on_node(pool, node).await?;
         let from_listing = batched
             .get(&node)
             .copied()
@@ -768,53 +811,6 @@ async fn batched_blocker_count_matches_the_single_node_predicate_per_node() -> T
     Ok(())
 }
 
-async fn insert_target_pinned(
-    pool: &PgPool,
-    target_node_id: NodeId,
-    lifecycle: &str,
-    evacuation_restore_target: Option<&str>,
-) -> TestResult<SandboxId> {
-    let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             target_node_id, evacuation_restore_target, placement_changed_at,
-             lifecycle_changed_at, network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $3, 'unplaced', 'k8s',
-             $2, $4, NOW() - INTERVAL '1 hour', NOW(), 1
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(target_node_id)
-    .bind(lifecycle)
-    .bind(evacuation_restore_target)
-    .execute(pool)
-    .await?;
-    Ok(sandbox_id)
-}
-
-async fn insert_creating_snapshot(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    source_node_id: NodeId,
-) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         VALUES ($1, $2, 'full', 'creating', $3, NOW())"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(sandbox_id)
-    .bind(source_node_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// A row placed moments ago is legitimately missing from the newest census —
 /// the node publishes its complete inventory on a separate, slower cycle than
 /// the status heartbeat — so its omission proves nothing and it keeps counting.
@@ -831,24 +827,13 @@ async fn unsettled_placement_is_never_proven_absent() -> TestResult {
 
     // Placed just now, absent from the census, on a freshly-heartbeating node:
     // every other condition for the discount holds.
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, lifecycle_changed_at, placement_changed_at,
-             network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'started', 'placed', 'k8s',
-             $2, NOW(), NOW(), 1
-         )"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(node)
-    .execute(pool)
-    .await?;
+    let sandbox = SandboxId::new();
+    adopt_pooled(pool, sandbox, node).await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(pool, sandbox, Some(node))
+        .await?
+    {
+        return Err("the wake stamp was refused".into());
+    }
 
     assert_eq!(
         live(pool, node).await?.live_residents,
@@ -1173,39 +1158,45 @@ async fn an_artifact_mismatched_inflight_upload_counts_the_sandbox_once() -> Tes
     };
     let pool = &db.pool;
     let node = insert_node(pool, Heartbeat::Fresh).await?;
-    let sandbox = Uuid::now_v7();
+    let sandbox = SandboxId::new();
 
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             target_node_id, current_local_artifact_id, current_local_artifact_kind,
-             current_local_artifact_origin, placement_changed_at,
-             lifecycle_changed_at, network_policy_generation
-         ) VALUES (
-             $1, '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'suspended', 'unplaced', 'k8s', $2, $3, 'full', 'suspend',
-             NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours', 1
-         )"
-    ))
-    .bind(sandbox)
-    .bind(node)
-    .bind(Uuid::now_v7())
-    .execute(pool)
+    // Adopted onto the node, then suspended off it with its committed
+    // artifact as the current one.
+    adopt_pooled(pool, sandbox, node).await?;
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::suspend::finalize_with_committed_artifact(
+        &mut *tx,
+        sandbox,
+        LocalArtifactId::from_uuid(Uuid::now_v7()),
+        ArtifactKind::Full,
+    )
     .await?;
+    tx.commit().await?;
+    let suspended = pplx_space_sandbox_store::get(pool, sandbox)
+        .await?
+        .ok_or("the suspended sandbox's row is gone")?;
+    if (
+        suspended.lifecycle.as_str(),
+        suspended.active_node_id,
+        suspended.current_local_artifact_id.is_some(),
+    ) != ("suspended", None, true)
+    {
+        return Err(format!("{sandbox} wasn't suspended with its committed artifact").into());
+    }
     // Names a different artifact than the sandbox's current one, which is what
     // makes the artifact-aware exclusion decline to suppress the row.
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, source_node_id,
-             local_artifact_id, artifact_kind, artifact_origin, timestamp
-         ) VALUES ($1, $2, 'full', 'creating', $3, $4, 'full', 'suspend', NOW())"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(sandbox)
-    .bind(node)
-    .bind(Uuid::now_v7())
-    .execute(pool)
+    insert_snapshot(
+        pool,
+        sandbox.as_uuid(),
+        node,
+        SnapshotState::Creating,
+        Some(SnapshotArtifact::new(
+            Some(LocalArtifactId::from_uuid(Uuid::now_v7())),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+            None,
+        )?),
+    )
     .await?;
 
     let store = AdminNodeStore::new(pool.clone());
