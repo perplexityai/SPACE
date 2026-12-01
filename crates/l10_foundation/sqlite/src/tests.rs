@@ -462,6 +462,31 @@ fn public_test_migrators() -> (&'static Migrator, &'static Migrator) {
     (&MIGRATORS.0, &MIGRATORS.1)
 }
 
+/// A temporary directory for a test that commits to many file-backed
+/// databases and does not test what survives a host crash. It is on
+/// `/dev/shm` when that is a writable tmpfs with room, so an fsync costs
+/// nothing and a stalled disk cannot slow the test; otherwise it is where
+/// [`tempfile::tempdir`] puts it. Every write still reaches the page cache,
+/// so reopening, restarting and a second connection see what they would on
+/// disk.
+fn tmpfs_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "linux")]
+    {
+        // Docker's default /dev/shm is 64 MiB, shared by the whole container.
+        const MIN_FREE_BYTES: u64 = 16 * 1024 * 1024;
+        let shm = std::path::Path::new("/dev/shm");
+        if let Ok(stats) = nix::sys::statfs::statfs(shm)
+            && stats.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC
+            && u64::try_from(stats.block_size())
+                .is_ok_and(|size| stats.blocks_available().saturating_mul(size) >= MIN_FREE_BYTES)
+            && let Ok(directory) = tempfile::tempdir_in(shm)
+        {
+            return Ok(directory);
+        }
+    }
+    tempfile::tempdir()
+}
+
 #[tokio::test]
 async fn embedded_migrations_accept_registered_revisions_and_preserve_history() {
     use sqlx::SqlSafeStr as _;
@@ -500,7 +525,7 @@ async fn embedded_migrations_accept_registered_revisions_and_preserve_history() 
         };
 
         for previous in [None, Some(0), Some(1), Some(2), Some(3)] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = tmpfs_tempdir().unwrap();
             let path = directory.path().join("database.sqlite");
             let before = if let Some(previous) = previous {
                 let old = Migrator::with_migrations(vec![revisions[previous].clone()]);
@@ -565,7 +590,7 @@ async fn public_embedded_migrations_reject_both_histories_before_writes() {
     let next_common = Migrator::with_migrations(common_migrations);
     for table in ["_sqlx_migrations", "_space_common_schema_migrations"] {
         for change in ["checksum", "failed", "legacy", "future", "missing"] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = tmpfs_tempdir().unwrap();
             let path = directory.path().join("database.sqlite");
             migrate_embedded("test", &path, migrators).await.unwrap();
             let conn = Connection::open(&path).unwrap();
