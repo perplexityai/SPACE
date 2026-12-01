@@ -16,6 +16,7 @@ use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_public_api::{CreateSandboxRequest, OperationId, SandboxOperationResponse};
 use pplx_space_public_operation_store::operations;
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{
     TemplateDesiredState, TemplateId, TemplateName, TemplateTag, TemplateVisibility,
 };
@@ -305,16 +306,20 @@ impl AdmissionPoolFixture {
         Ok(count)
     }
 
-    /// The create's payload, as a claim of it reads it. The claim is rolled
-    /// back, so the operation is left as it was.
+    /// The create's stored payload, read without claiming it: no read verb
+    /// returns a create's payload, and production reads it only through the
+    /// executors' claims.
     pub(crate) async fn payload(
         &self,
         operation_id: OperationId,
     ) -> TestDbResult<CreateSandboxOperationPayload> {
-        let mut tx = self.db.pool.begin().await?;
-        let claimed = operations::claim_created(&mut *tx, operation_id, "payload-read").await?;
-        tx.rollback().await?;
-        Ok(serde_json::from_value(claimed.payload_json)?)
+        let sqlx::types::Json(payload): sqlx::types::Json<serde_json::Value> = sqlx::query_scalar(
+            sql!("SELECT payload_json FROM public_operations WHERE operation_id = $1"),
+        )
+        .bind(operation_id.as_uuid())
+        .fetch_one(&self.db.pool)
+        .await?;
+        Ok(serde_json::from_value(payload)?)
     }
 
     pub(crate) async fn target_id(&self, operation_id: OperationId) -> TestDbResult<String> {

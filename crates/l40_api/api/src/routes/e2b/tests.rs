@@ -2887,6 +2887,16 @@ async fn sandbox_list_pages_stop_at_the_byte_budget() -> TestResult {
         .await?;
         drive_sandbox_to(&db.pool, *sandbox_id, "suspended", None).await?;
     }
+    // Time passing: each row created a second before the one listed ahead of
+    // it, so the order is the fixture's and not the database clock's.
+    let newest = OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
+    for (offset, (sandbox_id, _)) in rows.iter().enumerate() {
+        sqlx::query(sql!("UPDATE sandboxes SET created_at = $2 WHERE id = $1"))
+            .bind(*sandbox_id)
+            .bind(newest - time::Duration::seconds(offset as i64))
+            .execute(&db.pool)
+            .await?;
+    }
     let expected: Vec<_> = rows.iter().map(|(id, _)| id.to_string()).collect();
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     state.sandbox_controller.list_page_max_bytes = TEST_SANDBOX_LIST_PAGE_BYTES;

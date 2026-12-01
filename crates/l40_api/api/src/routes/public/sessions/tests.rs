@@ -492,7 +492,6 @@ mod not_running {
     #[tokio::test]
     async fn a_command_that_cannot_wake_the_sandbox_is_a_conflict() -> TestDbResult<()> {
         let fixture = fixture().await?;
-        let mut seeded = Vec::new();
         for (lifecycle, wake_on, state, action) in [
             ("suspended", &[][..], "suspended", Some("wake")),
             ("paused", &[], "paused", Some("wake")),
@@ -509,23 +508,12 @@ mod not_running {
                 let answer = command(&fixture, sandbox_id, route).await?;
                 assert_not_running(sandbox_id, state, action, &answer);
             }
-            seeded.push(sandbox_id);
         }
-        // Every session a command writes is its sandbox's, and live: its
-        // deadlines are set ahead of the database clock.
-        let mut sessions = 0;
-        for sandbox_id in seeded {
-            sessions += pplx_space_data_plane_session_store::list_live_sessions(
-                &fixture.db.pool,
-                OrgId::from_uuid(SEED_ORG_ID),
-                sandbox_id.into(),
-                None,
-                None,
-                i64::MAX,
-            )
-            .await?
-            .len();
-        }
+        // Every persisted session row, whatever its org, sandbox or expiry: no
+        // store read returns them all.
+        let sessions: i64 = sqlx::query_scalar(sql!("SELECT count(*) FROM data_plane_sessions"))
+            .fetch_one(&fixture.db.pool)
+            .await?;
         assert_eq!(sessions, 0, "a refused command must not persist a session");
         Ok(())
     }

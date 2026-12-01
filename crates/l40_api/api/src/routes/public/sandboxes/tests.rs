@@ -30,16 +30,21 @@ const CURRENT_EXECUTION_GENERATION: i64 = 7;
 const CURRENT_POD_UID: &str = "pod-attempt-a";
 const REPLACEMENT_POD_UID: &str = "pod-attempt-b";
 
-/// The create's payload, as a claim of it reads it. The claim is rolled
-/// back, so the operation is left as it was.
+/// The create's stored payload, read without claiming it: no read verb
+/// returns a create's payload, and production reads it only through the
+/// executors' claims.
 async fn create_payload(
     pool: &PgPool,
     operation_id: OperationId,
 ) -> TestDbResult<serde_json::Value> {
-    let mut tx = pool.begin().await?;
-    let claimed = operations::claim_created(&mut *tx, operation_id, "payload-read").await?;
-    tx.rollback().await?;
-    Ok(claimed.payload_json)
+    let sqlx::types::Json(payload): sqlx::types::Json<serde_json::Value> =
+        sqlx::query_scalar(pplx_space_sql_locator::sql!(
+            "SELECT payload_json FROM public_operations WHERE operation_id = $1"
+        ))
+        .bind(operation_id.as_uuid())
+        .fetch_one(pool)
+        .await?;
+    Ok(payload)
 }
 
 /// A native API key for `key` in the seed org with no creator, as a key
@@ -2778,12 +2783,14 @@ fn sandboxes_page_continues_after_a_budget_cut() {
 /// `metadata_bytes` bytes, as one stored before the input limits could be:
 /// the create verb stores metadata of any size, and the limits apply before
 /// it. The sandbox is created on a Direct node and then stopped, which keeps
-/// its node. Returns the sandbox and when it was created.
+/// its node. Its `created_at` is then set to `created_at`, so the list order
+/// is the fixture's and not the database clock's.
 async fn insert_legacy_sandbox(
     pool: &PgPool,
+    created_at: OffsetDateTime,
     metadata_bytes: usize,
     env: std::collections::BTreeMap<String, String>,
-) -> TestDbResult<(SandboxId, OffsetDateTime)> {
+) -> TestDbResult<SandboxId> {
     let mut seed = SandboxSeed::new("space");
     seed.metadata = [(
         "legacy".to_string(),
@@ -2814,11 +2821,14 @@ async fn insert_legacy_sandbox(
     .await?
     .then_some(())
     .ok_or("the stop is stamped")?;
-    let created_at = pplx_space_sandbox_store::get(pool, id)
-        .await?
-        .ok_or("the sandbox is recorded")?
-        .created_at;
-    Ok((id, created_at))
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE sandboxes SET created_at = $2 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(created_at)
+    .execute(pool)
+    .await?;
+    Ok(id)
 }
 
 /// Rows stored before the metadata limits still page within the byte
@@ -2831,22 +2841,17 @@ async fn sandbox_list_query_bounds_the_bytes_it_returns() -> TestDbResult<()> {
     const UNIT: usize = BUDGET as usize / 8;
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let newest = OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
     // Newest first: one row over the whole budget, twelve one-unit rows, then
-    // three small ones. Each is created after the one inserted before it, so
-    // they are inserted oldest first.
+    // three small ones, a second apart.
     let sizes = std::iter::once(9 * UNIT)
         .chain(std::iter::repeat_n(UNIT, 12))
-        .chain(std::iter::repeat_n(16, 3))
-        .collect::<Vec<_>>();
+        .chain(std::iter::repeat_n(16, 3));
     let mut expected = Vec::new();
-    let mut newest = None;
-    for size in sizes.into_iter().rev() {
-        let (id, created_at) = insert_legacy_sandbox(&db.pool, size, Default::default()).await?;
-        expected.push(id);
-        newest = Some(created_at);
+    for (offset, size) in sizes.enumerate() {
+        let created_at = newest - time::Duration::seconds(offset as i64);
+        expected.push(insert_legacy_sandbox(&db.pool, created_at, size, Default::default()).await?);
     }
-    expected.reverse();
-    let newest = newest.ok_or("the rows are inserted")?;
 
     let mut pages = Vec::new();
     let mut cursor = None;
@@ -2901,19 +2906,19 @@ async fn sandbox_list_query_bounds_the_bytes_it_returns() -> TestDbResult<()> {
 #[tokio::test]
 async fn sandbox_list_budget_ignores_env() -> TestDbResult<()> {
     let db = pg_test_db().await?;
+    let newest = OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
+    // Newest first, a second apart.
     let mut expected = Vec::new();
-    for _ in 0..3 {
+    for offset in 0..3 {
         // Were env counted, the three would pass the budget.
         let env = [(
             "LARGE".to_string(),
             "e".repeat(3 * TEST_SANDBOX_LIST_PAGE_BYTES as usize / 8),
         )]
         .into();
-        let (id, _) = insert_legacy_sandbox(&db.pool, 16, env).await?;
-        expected.push(id);
+        let created_at = newest - time::Duration::seconds(offset);
+        expected.push(insert_legacy_sandbox(&db.pool, created_at, 16, env).await?);
     }
-    // Newest first.
-    expected.reverse();
 
     let rows = fetch_sandboxes_page(
         &db.pool,
