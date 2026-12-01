@@ -6,6 +6,8 @@
 //! fixture.
 
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
 
 use super::*;
 
@@ -27,15 +29,21 @@ pub(super) async fn started_recovery_followers_succeed_only_on_a_started_sandbox
         let sandbox_id = SandboxId::new();
         insert_sandbox(&fixture.pool, sandbox_id, lifecycle).await?;
         // The generation a later restore created, already running.
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                 (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active, pod_ip)
-             VALUES ($1, 2, $2, 'space', 'uid-observed-g2', 'running', TRUE, '10.80.0.9')"
-        ))
-        .bind(sandbox_id)
-        .bind(format!("space-sbx-{}-g2", sandbox_id.as_uuid().simple()))
-        .execute(&fixture.pool)
-        .await?;
+        let pod_name = K8sStore::execution_pod_name(sandbox_id, 2);
+        insert_creating_claim(&fixture.pool, sandbox_id, 2, &pod_name, "space")
+            .await?
+            .ok_or("the generation-2 claim inserts")?;
+        if !record_pod_metadata(
+            &fixture.pool,
+            sandbox_id,
+            2,
+            Some("uid-observed-g2"),
+            Some("10.80.0.9"),
+        )
+        .await?
+        {
+            return Err(format!("{lifecycle}: the pod metadata wrote no execution").into());
+        }
 
         let observation = fixture
             .store

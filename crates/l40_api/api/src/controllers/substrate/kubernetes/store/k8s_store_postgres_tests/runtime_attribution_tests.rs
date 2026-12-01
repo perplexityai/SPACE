@@ -23,29 +23,39 @@ async fn record(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<Clien
     )
 }
 
+/// Record `id` as the sandbox's activating client, as the substrate does when
+/// it starts tracking a runtime.
 async fn set_record(pool: &PgPool, sandbox_id: SandboxId, id: Option<&str>) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET activating_client_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(id)
-    .execute(pool)
+    let client_id = id.map(client);
+    let mut tx = pool.begin().await?;
+    let changed = pplx_space_sandbox_store::attribute_runtime::set_activating_client(
+        &mut *tx,
+        sandbox_id,
+        client_id.as_ref(),
+    )
     .await?;
+    tx.commit().await?;
+    if !changed {
+        return Err(format!("recording {id:?} changed no sandbox row").into());
+    }
     Ok(())
 }
 
+/// The pod UID the execution at `generation` tracks. The debug read trims the
+/// UID and maps a blank one to `None`; `K8sStore::persist_pod_metadata` trims
+/// the UID first and stores a blank one as NULL, and this file's direct writer
+/// stores `pod-2`.
 async fn tracked_pod_uid(
     pool: &PgPool,
     sandbox_id: SandboxId,
     generation: i64,
 ) -> TestResult<Option<String>> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT pod_uid FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_one(pool)
-    .await?)
+    let execution = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == generation)
+        .ok_or_else(|| format!("{sandbox_id} has an execution at generation {generation}"))?;
+    Ok(execution.pod_uid.map(String::from))
 }
 
 /// One write of the pod metadata: what it shows, the pod UID, its label, and
@@ -157,6 +167,91 @@ async fn a_labeled_view_repairs_a_lagging_record() -> TestResult {
     Ok(())
 }
 
+/// Move a `started` row whose active execution is at `generation` to
+/// `lifecycle` the way its writer does: a delete's intent, a suspend claim, or
+/// the node's published quarantine or failure (the row placed on that node
+/// first). `stopping` is stored as it is: no control-plane writer sets it, and
+/// the initial public release's transient-lifecycle sweeper names it.
+async fn tear_down(
+    fixture: &PostgresStore,
+    sandbox_id: SandboxId,
+    generation: i64,
+    lifecycle: &str,
+) -> TestResult {
+    let pool = &fixture.pool;
+    let moved = match lifecycle {
+        "deleting" => {
+            let mut intent = pool.begin().await?;
+            pplx_space_sandbox_store::delete::mark_deleting(&mut *intent, sandbox_id).await?;
+            intent.commit().await?;
+            true
+        }
+        "suspending" => {
+            let execution = fixture
+                .store
+                .active_execution_status(sandbox_id)
+                .await?
+                .ok_or("the tracked execution is active")?;
+            let pod_uid = execution
+                .pod_uid
+                .ok_or("the tracked execution has a pod UID")?;
+            matches!(
+                fixture
+                    .store
+                    .claim_suspend_execution(
+                        sandbox_id,
+                        ExecutionGeneration::new(generation)?,
+                        &pod_uid
+                    )
+                    .await?,
+                SuspendExecutionClaim::Claimed
+            )
+        }
+        "quarantined" | "failed" => {
+            let node_id = NodeId::new();
+            let mut placement = pool.begin().await?;
+            pplx_space_sandbox_store::wake::record_pod_node_placement(
+                &mut *placement,
+                sandbox_id,
+                node_id,
+            )
+            .await?;
+            placement.commit().await?;
+            if lifecycle == "quarantined" {
+                pplx_space_sandbox_store::ingest::mark_published_quarantined(
+                    pool,
+                    node_id,
+                    serde_json::json!([{"sandbox_id": sandbox_id, "from_lifecycle": "started"}]),
+                )
+                .await?
+                .contains(&sandbox_id)
+            } else {
+                pplx_space_sandbox_store::ingest::mark_published_failed(
+                    pool,
+                    node_id,
+                    serde_json::json!([{"sandbox_id": sandbox_id, "published_lifecycle": "failed"}]),
+                )
+                .await?
+                .iter()
+                .any(|(failed, _)| *failed == sandbox_id)
+            }
+        }
+        _ => {
+            sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+                .bind(sandbox_id)
+                .bind(lifecycle)
+                .execute(pool)
+                .await?
+                .rows_affected()
+                == 1
+        }
+    };
+    if !moved {
+        return Err(format!("the {lifecycle} writer left the row as it was").into());
+    }
+    Ok(())
+}
+
 /// A sandbox in a lifecycle no activation creates a runtime in (a stop, a
 /// suspend, a teardown) keeps its record when a tracking observer moves it to
 /// a different labeled pod, or a repair observer sees that pod labeled, while
@@ -164,7 +259,15 @@ async fn a_labeled_view_repairs_a_lagging_record() -> TestResult {
 #[tokio::test]
 async fn a_torn_down_sandbox_keeps_its_record() -> TestResult {
     let fixture = postgres_store().await?;
-    for lifecycle in pplx_space_sandbox_store::attribute_runtime::UNATTRIBUTED_LIFECYCLES {
+    // `cleanup_required` is a node-local cleanup status that no control-plane
+    // writer stores in `sandboxes.lifecycle` (`pplx_space_sandbox_store`'s
+    // `lifecycle` module), and only a Direct node's census stores `deleted`
+    // (`ingest::prune_census_absent_sandboxes`): no Kubernetes row holds
+    // either.
+    for lifecycle in pplx_space_sandbox_store::attribute_runtime::UNATTRIBUTED_LIFECYCLES
+        .into_iter()
+        .filter(|lifecycle| !matches!(*lifecycle, "cleanup_required" | "deleted"))
+    {
         let sandbox_id = SandboxId::new();
         insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
         let generation = fixture
@@ -173,12 +276,22 @@ async fn a_torn_down_sandbox_keeps_its_record() -> TestResult {
             .await?
             .row
             .generation;
+        if lifecycle == "suspending" {
+            // A suspend claims a running execution that tracks its pod.
+            fixture
+                .store
+                .persist_pod_metadata(
+                    sandbox_id,
+                    generation,
+                    Some("tracked-pod"),
+                    Some("10.80.0.6"),
+                    None,
+                )
+                .await?
+                .ok_or("the pod metadata wrote the active execution")?;
+        }
         set_record(&fixture.pool, sandbox_id, Some("owner")).await?;
-        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-            .bind(sandbox_id)
-            .bind(lifecycle)
-            .execute(&fixture.pool)
-            .await?;
+        tear_down(&fixture, sandbox_id, generation, lifecycle).await?;
 
         fixture
             .store
@@ -315,20 +428,23 @@ async fn a_write_that_waited_on_the_row_lock_reads_the_committed_record() -> Tes
     pplx_space_sandbox_store::row_locks::lock_id(&mut *writer, sandbox_id)
         .await?
         .ok_or("the sandbox row locks")?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid = 'pod-2'
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .execute(&mut *writer)
+    let moved = pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+        &mut *writer,
+        sandbox_id,
+        generation,
+        Some("pod-2"),
+        None,
+    )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET activating_client_id = 'beta' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&mut *writer)
+    let recorded = pplx_space_sandbox_store::attribute_runtime::set_activating_client(
+        &mut *writer,
+        sandbox_id,
+        Some(&client("beta")),
+    )
     .await?;
+    if !(moved && recorded) {
+        return Err(format!("the concurrent writer wrote nothing: {moved}, {recorded}").into());
+    }
 
     let release = async {
         tokio::time::timeout(Duration::from_secs(10), async {

@@ -6,32 +6,118 @@
 //! `k8s_store_postgres_behaviors`.
 
 use pplx_space_accounts::NodeId;
+use pplx_space_durations::PositiveDuration;
+use pplx_space_node_model::{NodeDrainMode, SubstrateKind};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_snapshot_model::LocalArtifactId;
 
+use super::node_registration_tests::insert_node_row;
 use super::*;
 
-/// Seed a `stopped` row with an optional evacuation marker and residency.
-/// The marker is written while the row stays `stopped`, the shape the
-/// migration admitting `'stopped'` describes for a stopped evacuation: the
-/// clearing trigger only acts on a lifecycle change, so it keeps the marker.
-async fn insert_stopped(
-    pool: &PgPool,
-    marker: Option<&str>,
-    active_node_id: Option<NodeId>,
+/// A `stopped` row a forced drain of its node has claimed for a stopped
+/// evacuation, its disk artifact backed up and pinned, as the drain leaves
+/// it: still on the node until its teardown releases the placement
+/// (`released`).
+async fn insert_stopped_evacuation(
+    fixture: &PostgresStore,
+    released: bool,
 ) -> TestResult<SandboxId> {
+    let pool = &fixture.pool;
     let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
     insert_sandbox(pool, sandbox_id, "stopped").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET evacuation_restore_target = $2,
-                active_node_id = $3
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(marker)
-    .bind(active_node_id)
-    .execute(pool)
+    insert_node_row(
+        pool,
+        node_id,
+        "10.0.0.85",
+        SubstrateKind::Kubernetes,
+        "ready",
+    )
     .await?;
+    let draining = update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(NodeDrainMode::Forced),
+        },
+    )
+    .await?;
+    if !draining {
+        return Err("the drain wrote no node row".into());
+    }
+    let mut placement = pool.begin().await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(&mut *placement, sandbox_id, node_id)
+        .await?;
+    placement.commit().await?;
+    let claimed = pplx_space_sandbox_store::drain::claim_stopped_evacuation(
+        pool, sandbox_id, node_id, true, None,
+    )
+    .await?;
+    if !claimed.holds() {
+        return Err(format!("the drain's claim refused the row: {claimed:?}").into());
+    }
+    // The node publishes the stopped rootfs as a disk artifact: its backup
+    // registers the snapshot, the drain pins the artifact, and the upload
+    // finishes.
+    let artifact_id = LocalArtifactId::new();
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
+    let mut backup = pool.begin().await?;
+    let (_, registered) = pplx_space_snapshot_store::insert(
+        &mut *backup,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            pplx_space_snapshot_model::SnapshotKind::Disk,
+            pplx_space_snapshot_model::SnapshotState::Creating,
+            pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            pplx_space_artifact_model::ExactStorageUri::parse(
+                "s3://space-test/stopped-evacuation-claim?region=us-east-1",
+            )?,
+        )
+        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+            Some(artifact_id),
+            pplx_space_snapshot_model::ArtifactKind::Disk,
+            pplx_space_snapshot_model::ArtifactOrigin::Stop,
+            None,
+        )?),
+    )
+    .await?;
+    backup.commit().await?;
+    if registered != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the disk backup was already registered".into());
+    }
+    if !pplx_space_sandbox_store::drain::record_stopped_evacuation_artifact(
+        pool,
+        sandbox_id,
+        node_id,
+        artifact_id,
+    )
+    .await?
+    {
+        return Err("the drain's artifact pin refused the row".into());
+    }
+    pplx_space_snapshot_store::upload::finalize_attempt(
+        pool,
+        snapshot_id,
+        pplx_space_snapshot_model::SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?
+    .ok_or("the disk backup finalizes")?;
+    if released
+        && !fixture
+            .store
+            .release_stopped_evacuation_placement(sandbox_id, node_id)
+            .await?
+    {
+        return Err("the teardown's release refused the row".into());
+    }
     Ok(sandbox_id)
 }
 
@@ -71,12 +157,12 @@ pub(super) async fn evacuation_claim_takes_only_a_released_stopped_evacuation(
     fixture: &PostgresStore,
 ) -> TestResult {
     let pool = &fixture.pool;
-    let released = insert_stopped(pool, Some("stopped"), None).await?;
-    let markerless = insert_stopped(pool, None, None).await?;
-    let still_on_node = insert_stopped(pool, Some("stopped"), Some(NodeId::new())).await?;
-    let foreign_marker = insert_stopped(pool, Some("started"), None).await?;
-    let user_target = insert_stopped(pool, Some("stopped"), None).await?;
-    let stale_target = insert_stopped(pool, Some("stopped"), None).await?;
+    let released = insert_stopped_evacuation(fixture, true).await?;
+    let markerless = SandboxId::new();
+    insert_sandbox(pool, markerless, "stopped").await?;
+    let still_on_node = insert_stopped_evacuation(fixture, false).await?;
+    let user_target = insert_stopped_evacuation(fixture, true).await?;
+    let stale_target = insert_stopped_evacuation(fixture, true).await?;
 
     let claim = fixture
         .store
@@ -120,17 +206,6 @@ pub(super) async fn evacuation_claim_takes_only_a_released_stopped_evacuation(
         "got {err:?}"
     );
 
-    // Only the stopped evacuation's own marker admits a stopped row.
-    let err = fixture
-        .store
-        .begin_evacuation_restore_lifecycle(foreign_marker, SandboxLifecycle::Stopped)
-        .await
-        .expect_err("a suspend-path marker must not admit a stopped row");
-    assert!(
-        matches!(err, SubstrateError::Conflict { .. }),
-        "got {err:?}"
-    );
-
     // A caller whose target predates the stopped evacuation (here `Started`)
     // must not take the stopped arm: it would restore the row toward that stale
     // target, and a failure would leave it `restoring`, since that claim is
@@ -159,7 +234,6 @@ pub(super) async fn evacuation_claim_takes_only_a_released_stopped_evacuation(
     for (sandbox_id, expected_marker) in [
         (markerless, None),
         (still_on_node, Some("stopped")),
-        (foreign_marker, Some("started")),
         (user_target, Some("stopped")),
         (stale_target, Some("stopped")),
     ] {
@@ -198,12 +272,16 @@ pub(super) async fn a_fresh_stopped_claim_is_not_rolled_back_on_a_clean_failure(
     let clean_err = SubstrateError::Conflict {
         message: "wake failed before live work landed".to_string(),
     };
-    let sandbox_id = insert_stopped(pool, Some("stopped"), None).await?;
+    let sandbox_id = insert_stopped_evacuation(fixture, true).await?;
+    // Three failed restore attempts, the last of whose backoff has run out.
+    let backoff = PositiveDuration::new(Duration::from_secs(30)).ok_or("a positive backoff")?;
+    for _ in 0..3 {
+        pplx_space_sandbox_store::drain::schedule_restore_retry(pool, sandbox_id, backoff, backoff)
+            .await?
+            .ok_or("the retry backoff wrote the marked row")?;
+    }
     sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_attempt_count = 3,
-                next_restore_attempt_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
+        "UPDATE sandboxes SET next_restore_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1"
     ))
     .bind(sandbox_id)
     .execute(pool)

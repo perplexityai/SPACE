@@ -7,6 +7,9 @@
 
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::SandboxRecord;
+use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
+use pplx_space_sandbox_store::k8s_executions::started_recovery;
 
 use super::*;
 
@@ -25,7 +28,7 @@ enum Shape {
     AnotherOwner,
     /// A rollback moved the row back to `suspended`.
     RolledBack,
-    /// The execution has no pod IP yet.
+    /// The execution is `running` with no pod IP.
     Unroutable,
 }
 
@@ -50,20 +53,52 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
                 .begin_restore_lifecycle(sandbox_id, false)
                 .await?,
         );
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                 (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active,
-                  pod_ip)
-             VALUES ($1, 1, $2, 'space', 'uid-owned-g1', 'running', TRUE,
-                     CASE WHEN $3 THEN NULL ELSE '10.80.0.7'::inet END)"
-        ))
-        .bind(sandbox_id)
-        .bind(format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple()))
-        .bind(shape == Shape::Unroutable)
-        .execute(&fixture.pool)
-        .await?;
+        // The restore's execution: claimed, then its pod reports a UID and,
+        // once routable, an IP, which makes it `running`. The unroutable one's
+        // pod reports no IP, and a started-recovery claim then completes it to
+        // `running` without one: `running` with no pod IP.
+        let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
+        insert_creating_claim(&fixture.pool, sandbox_id, 1, &pod_name, "space")
+            .await?
+            .ok_or("the generation-1 claim inserts")?;
+        let pod_ip = (shape != Shape::Unroutable).then_some("10.80.0.7");
+        if !record_pod_metadata(&fixture.pool, sandbox_id, 1, Some("uid-owned-g1"), pod_ip).await? {
+            return Err(format!("{shape:?}: the pod metadata wrote no execution").into());
+        }
+        if shape == Shape::Unroutable {
+            let recovered = started_recovery::claim(&fixture.pool, sandbox_id, 1, false, 60)
+                .await?
+                .is_some()
+                && started_recovery::complete(
+                    &fixture.pool,
+                    sandbox_id,
+                    1,
+                    "running",
+                    "recovering",
+                )
+                .await?
+                    == 1;
+            let execution = fixture
+                .store
+                .active_execution_status(sandbox_id)
+                .await?
+                .ok_or("the unroutable execution is active")?;
+            if !recovered
+                || execution.state != ActiveExecutionState::Running
+                || execution.pod_ip.is_some()
+            {
+                return Err(format!(
+                    "{shape:?}: the recovery left the execution {:?} with pod IP {:?}",
+                    execution.state, execution.pod_ip
+                )
+                .into());
+            }
+        }
         match shape {
             Shape::AnotherOwner => {
+                // Stands for a takeover once the owner's lease and execution
+                // ownership window have expired, which a claim can't do
+                // sooner.
                 sqlx::query(sql!(
                     "UPDATE sandboxes SET restore_lease_token = $2 WHERE id = $1"
                 ))

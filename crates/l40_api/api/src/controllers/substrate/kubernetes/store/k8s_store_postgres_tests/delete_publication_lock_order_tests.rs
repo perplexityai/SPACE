@@ -1,4 +1,5 @@
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
 use super::node_registration_tests::insert_node_row;
 use super::*;
@@ -12,7 +13,7 @@ async fn unfenced_teardown_and_activation_completion_do_not_deadlock() -> TestRe
     let pool = &fixture.pool;
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let attempt = Uuid::now_v7();
+    let attempt = SandboxActivationAttemptId::new();
     insert_sandbox(pool, sandbox_id, "paused").await?;
     insert_node_row(
         pool,
@@ -22,25 +23,28 @@ async fn unfenced_teardown_and_activation_completion_do_not_deadlock() -> TestRe
         "ready",
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2, placement = 'on_node' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-            sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-            active, state, activation_attempt_id, activation_attempt_expires_at,
-            activation_attempt_target_state, route_activation_id
-         ) VALUES ($1, 7, 'sandbox-pod', 'space', 'pod-uid', '10.0.0.123',
-                   TRUE, 'running', $2, NOW() + INTERVAL '5 minutes', 'started', $2)"
-    ))
-    .bind(sandbox_id)
-    .bind(attempt)
-    .execute(pool)
-    .await?;
+    let mut placement = pool.begin().await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(&mut *placement, sandbox_id, node_id)
+        .await?;
+    placement.commit().await?;
+    // The activation's claim fences the execution and publishes its route; the
+    // pod then reports its UID and IP, which makes the execution `running`.
+    let generation = fixture
+        .store
+        .begin_activation_execution_row(sandbox_id, attempt, SandboxTransitionTargetState::Started)
+        .await?
+        .generation;
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            generation,
+            Some("pod-uid"),
+            Some("10.0.0.123"),
+            None,
+        )
+        .await?
+        .ok_or("the pod metadata wrote the activated execution")?;
 
     // A BEFORE UPDATE row trigger runs after Postgres has locked the execution
     // tuple but before the publication can project the sandbox row.
@@ -80,7 +84,7 @@ async fn unfenced_teardown_and_activation_completion_do_not_deadlock() -> TestRe
                 id: Uuid::now_v7().to_string(),
                 kind: "activation_completed".to_owned(),
                 target_state: "started".to_owned(),
-                execution_generation: 7,
+                execution_generation: generation,
                 activation_attempt_id: Some(attempt.to_string()),
                 ..Default::default()
             }),
@@ -118,7 +122,7 @@ async fn unfenced_teardown_and_activation_completion_do_not_deadlock() -> TestRe
         teardown_result.is_ok() && publish_result.is_ok(),
         "teardown={teardown_result:?}, publish={publish_result:?}"
     );
-    let row = execution_by_generation_row(pool, sandbox_id, 7).await?;
+    let row = execution_by_generation_row(pool, sandbox_id, generation).await?;
     assert!(!row.active, "teardown must finish the execution");
     assert_eq!(row.lifecycle, "deleting");
     Ok(())

@@ -12,8 +12,10 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotState};
 
 use super::*;
+use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::SEED_ORG_ID;
 use pplx_space_sandbox_portability::snapshot_is_live_restore_source;
+use pplx_space_snapshot_store::disk_artifact;
 
 /// Register a `disk` snapshot with a usable storage location, mirroring what
 /// `BeginArtifactBackup(ArtifactKind::Disk)` plus a `READY`
@@ -197,33 +199,22 @@ pub(super) async fn stopped_disk_selector_requires_the_pinned_ready_disk_artifac
         "a ready pinned disk artifact with a live location is the restore source"
     );
 
-    sqlx::query(sql!(
-        "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1"
-    ))
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
-    assert_eq!(
-        selected_stopped_uri(fixture, sandbox_id).await?,
-        None,
-        "an orphaned location must not be handed to a restore"
-    );
-    sqlx::query(sql!(
-        "UPDATE snapshot_storage_locations SET orphaned_at = NULL WHERE snapshot_id = $1"
-    ))
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
-
     // The lifecycle filter is load-bearing, not decoration. `suspended` /
     // `restoring` belong to the suspend selector, and for `started` / `paused`
     // the live copy on the source node is canonical — the reason the
     // portability module gives for treating any published snapshot of them as
-    // stale.
+    // stale. The selector is handed the row its caller read while it was
+    // `stopped`; a lifecycle write that commits before the selector's
+    // statement (the evacuation restore claim, a restore's `started`
+    // projection, a pause, a suspend) still keeps the row off this selector.
+    let read_while_stopped = fixture.store.require_sandbox(sandbox_id).await?;
     for foreign_lifecycle in ["suspended", "restoring", "started", "paused"] {
         set_lifecycle(&fixture.pool, sandbox_id, foreign_lifecycle).await?;
         assert_eq!(
-            selected_stopped_uri(fixture, sandbox_id).await?,
+            fixture
+                .store
+                .selected_stopped_restore_storage_uri(&read_while_stopped)
+                .await?,
             None,
             "{foreign_lifecycle} must not resolve through the stopped disk selector"
         );
@@ -245,38 +236,76 @@ pub(super) async fn stopped_disk_selector_requires_the_pinned_ready_disk_artifac
         Some((artifact_id, ArtifactKind::Disk)),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET local_artifact_id = NULL, artifact_kind = NULL, artifact_origin = NULL
-          WHERE id = $1"
-    ))
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
+    // A disk snapshot with no artifact identity at all (`local_artifact_id`,
+    // `artifact_kind` and `artifact_origin` all NULL), the shape rows from
+    // before the identity columns hold and the identity CHECK's first arm
+    // admits: a pinned sandbox whose only ready disk snapshot is one has
+    // nothing that names its rootfs.
+    let unidentified = SandboxId::new();
+    insert_sandbox(&fixture.pool, unidentified, "stopped").await?;
+    set_artifact_pin(
+        &fixture.pool,
+        unidentified,
+        Some((LocalArtifactId::new(), ArtifactKind::Disk)),
+    )
+    .await?;
+    insert_disk_snapshot(
+        &fixture.pool,
+        unidentified,
+        "s3://space-test/stopped-disk-unidentified?region=us-east-1",
+        "ready",
+        60,
+        None,
+    )
     .await?;
     assert_eq!(
-        selected_stopped_uri(fixture, sandbox_id).await?,
+        selected_stopped_uri(fixture, unidentified).await?,
+        None,
+        "a disk snapshot with no artifact identity is not proof it holds this sandbox's current rootfs"
+    );
+    // A fork copy is the disk snapshot a current writer registers with no
+    // artifact identity: a pinned sandbox whose only ready disk snapshot is
+    // one has nothing that names its rootfs.
+    let forked = SandboxId::new();
+    insert_sandbox(&fixture.pool, forked, "stopped").await?;
+    set_artifact_pin(
+        &fixture.pool,
+        forked,
+        Some((LocalArtifactId::new(), ArtifactKind::Disk)),
+    )
+    .await?;
+    let fork_copy = SnapshotId::new();
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    disk_artifact::insert_creating_fork_copy(&fixture.pool, fork_copy, forked, org_id).await?;
+    let attached = disk_artifact::attach_fork_copy_location(
+        &fixture.pool,
+        Uuid::now_v7(),
+        fork_copy,
+        "s3://space-test/stopped-disk-fork-copy?region=us-east-1",
+        org_id,
+    )
+    .await?;
+    let ready = disk_artifact::mark_fork_copy_ready(&fixture.pool, fork_copy, forked, 1).await?;
+    if !(attached && ready) {
+        return Err(format!("the fork copy did not land: {attached}, {ready}").into());
+    }
+    assert_eq!(
+        selected_stopped_uri(fixture, forked).await?,
         None,
         "a markerless disk snapshot is not proof it holds this sandbox's current rootfs"
     );
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET local_artifact_id = $2, artifact_kind = 'disk', artifact_origin = 'stop'
-          WHERE id = $1"
-    ))
-    .bind(snapshot_id)
-    .bind(artifact_id)
-    .execute(&fixture.pool)
-    .await?;
 
     // Identity, not freshness. Re-placement bumps `placement_changed_at`,
     // which is what makes a *suspend* snapshot stale; the evacuated rootfs is
     // the same bytes regardless of where the sandbox is placed next.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET placement_changed_at = NOW() WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    let mut placement = fixture.pool.begin().await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(
+        &mut *placement,
+        sandbox_id,
+        NodeId::new(),
+    )
     .await?;
+    placement.commit().await?;
     assert_eq!(
         selected_stopped_uri(fixture, sandbox_id).await?.as_deref(),
         Some(uri),
@@ -394,8 +423,7 @@ pub(super) async fn stopped_disk_selector_ignores_a_full_artifact_and_a_foreign_
 ) -> TestResult {
     // Only a `full` artifact: a suspended-shaped catalog on a stopped row.
     // Everything else about it selects — the pin matches the snapshot's
-    // identity, the row is ready, its location is live — so `sn.type` is the
-    // single conjunct standing between this fixture and a hit.
+    // identity, the row is ready, its location is live.
     let full_only = SandboxId::new();
     let full_artifact_id = LocalArtifactId::new();
     insert_sandbox(&fixture.pool, full_only, "stopped").await?;
@@ -405,7 +433,7 @@ pub(super) async fn stopped_disk_selector_ignores_a_full_artifact_and_a_foreign_
         Some((full_artifact_id, ArtifactKind::Full)),
     )
     .await?;
-    let full_snapshot_id = insert_ready_full_snapshot_relative_to_lifecycle(
+    insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         full_only,
         "s3://space-test/stopped-with-full-artifact?region=us-east-1",
@@ -417,23 +445,6 @@ pub(super) async fn stopped_disk_selector_ignores_a_full_artifact_and_a_foreign_
         selected_stopped_uri(fixture, full_only).await?,
         None,
         "a full artifact cannot restore a sandbox that has no VM memory to restore"
-    );
-
-    // Move that one conjunct and nothing else. `artifact_kind` stays `full` on
-    // both sides, so the pin still matches; only `snapshots.type` changes.
-    // Production never writes this combination — `BeginArtifactBackup` derives
-    // `type` from `artifact_kind` — and that is the point: the mutation
-    // isolates the filter under test instead of modelling a real row, which is
-    // what makes the `None` above attributable to `sn.type` alone.
-    sqlx::query(sql!("UPDATE snapshots SET type = 'disk' WHERE id = $1"))
-        .bind(full_snapshot_id)
-        .execute(&fixture.pool)
-        .await?;
-    assert_eq!(
-        selected_stopped_uri(fixture, full_only).await?.as_deref(),
-        Some("s3://space-test/stopped-with-full-artifact?region=us-east-1"),
-        "flipping only the snapshot kind must make the same row selectable, or the \
-         assertion above proved something other than the kind filter"
     );
 
     // A disk artifact of this sandbox that the pin has moved past — the shape

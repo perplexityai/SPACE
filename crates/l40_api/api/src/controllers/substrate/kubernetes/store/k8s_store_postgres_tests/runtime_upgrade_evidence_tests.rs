@@ -5,6 +5,20 @@ use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
+use pplx_space_cpu_arch::Arch;
+use pplx_space_execution_spec::{
+    ArtifactComponentKind, ArtifactComponentMetadata, ArtifactVersion, EnvironmentReference,
+    ExecutionMetadata, GuestOperatingSystem, GuestPlatform, RuntimeIdentity, RuntimeKind,
+    RuntimeVersion,
+};
+use pplx_space_internal_api_server::{proto::PublishedSandboxState, publish_sandbox_states};
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_runtime_environment_catalog_store::{
+    CatalogIdentity, CertificationOutcome, CertifiedEnvironment, record_node_certifications,
+};
+use std::collections::BTreeSet;
+
+use super::node_registration_tests::insert_node_row;
 use super::stopped_restore_selector_tests::set_artifact_pin;
 use super::*;
 use pplx_space_db_test_fixtures::SEED_ORG_ID;
@@ -63,6 +77,36 @@ fn bound(environment: &str, kernel: &str) -> serde_json::Value {
             {"kind": "kernel", "version": kernel},
         ],
     })
+}
+
+/// What a node publishes for an execution in `environment` with `kernel`,
+/// under Firecracker `1.15.1` and no state format.
+fn published(environment: &str, kernel: &str) -> TestResult<ExecutionMetadata> {
+    let component = |kind, version: &str| -> TestResult<ArtifactComponentMetadata> {
+        Ok(ArtifactComponentMetadata {
+            kind,
+            role: None,
+            version: Some(ArtifactVersion::parse(version)?),
+            digest: None,
+            format: None,
+        })
+    };
+    Ok(ExecutionMetadata::new(
+        RuntimeIdentity {
+            kind: RuntimeKind::Firecracker,
+            version: RuntimeVersion::parse("1.15.1")?,
+        },
+        GuestPlatform {
+            os: GuestOperatingSystem::Linux,
+            architecture: Arch::X86_64,
+        },
+        None,
+        vec![
+            component(ArtifactComponentKind::Rootfs, "1")?,
+            component(ArtifactComponentKind::Kernel, kernel)?,
+        ],
+    )?
+    .with_environment(environment.parse()?))
 }
 
 #[tokio::test]
@@ -136,26 +180,54 @@ async fn a_restore_reads_the_checkpoint_it_loads() -> TestResult {
         Some((pinned, ArtifactKind::Full)),
     )
     .await?;
-    // A disk artifact holds no checkpoint, even one claiming the same
-    // identity.
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, org_id, local_artifact_id,
-              artifact_kind, artifact_origin)
-         VALUES ($1, $2, 'disk', 'ready', NOW(), $3, $4, 'disk', 'stop')"
-    ))
-    .bind(SnapshotId::new())
-    .bind(sandbox_id)
-    .bind(SEED_ORG_ID)
-    .bind(pinned)
-    .execute(&fixture.pool)
-    .await?;
     let pinned_read = fixture
         .store
         .restore_checkpoint_execution(sandbox_id, None)
         .await?
         .unwrap();
     assert_eq!(pinned_read.subject, older.to_string());
+
+    // A disk artifact holds no checkpoint: a stopped sandbox pinned to the disk
+    // artifact its stop published, with a ready snapshot of that artifact, has
+    // nothing for a restore to load, by its pin or by its URI.
+    let stopped = SandboxId::new();
+    insert_sandbox(&fixture.pool, stopped, "stopped").await?;
+    let disk = LocalArtifactId::new();
+    let disk_uri = "s3://space-test/stopped-disk-checkpoint?region=us-east-1";
+    let mut backup = fixture.pool.begin().await?;
+    let (_, registered) = pplx_space_snapshot_store::insert(
+        &mut *backup,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            SnapshotId::new(),
+            stopped,
+            pplx_space_snapshot_model::SnapshotKind::Disk,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+            pplx_space_artifact_model::ExactStorageUri::parse(disk_uri)?,
+        )
+        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+            Some(disk),
+            pplx_space_snapshot_model::ArtifactKind::Disk,
+            pplx_space_snapshot_model::ArtifactOrigin::Stop,
+            None,
+        )?),
+    )
+    .await?;
+    backup.commit().await?;
+    if registered != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the stopped sandbox's disk snapshot was already registered".into());
+    }
+    set_artifact_pin(&fixture.pool, stopped, Some((disk, ArtifactKind::Disk))).await?;
+    for storage_uri in [None, Some(disk_uri)] {
+        assert_eq!(
+            fixture
+                .store
+                .restore_checkpoint_execution(stopped, storage_uri)
+                .await?,
+            None,
+            "{storage_uri:?}"
+        );
+    }
 
     // A URI no snapshot of this sandbox has, and a sandbox with no snapshot,
     // record nothing.
@@ -188,43 +260,46 @@ async fn a_start_reads_the_published_execution_and_names_it_by_what_it_records()
         None
     );
 
+    // The node the sandbox's pod runs on publishes what it observes.
     let node_id = NodeId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&fixture.pool, node_id).await?;
+    insert_node_row(
+        &fixture.pool,
+        node_id,
+        "10.0.0.91",
+        SubstrateKind::Kubernetes,
+        "ready",
+    )
+    .await?;
+    let mut placement = fixture.pool.begin().await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(&mut *placement, sandbox_id, node_id)
+        .await?;
+    placement.commit().await?;
+    let publish = |execution: Option<ExecutionMetadata>, disk_usage_bytes: u64| {
+        let pool = fixture.pool.clone();
+        async move {
+            let report = PublishedSandboxState {
+                sandbox_id: sandbox_id.to_string(),
+                present: true,
+                status: Some("stopped".to_owned()),
+                runtime: execution.as_ref().map(|_| "firecracker".to_owned()),
+                execution: execution.as_ref().map(Into::into),
+                disk_usage_bytes: Some(disk_usage_bytes),
+                ..Default::default()
+            };
+            let mut publisher = pplx_space_postgres_pool::Db::from(pool).begin().await?;
+            publish_sandbox_states(&mut publisher, node_id, &[report]).await?;
+            publisher.commit().await?;
+            TestResult::Ok(())
+        }
+    };
     // A publish that carried no execution is no evidence, rather than a
     // record from before execution metadata.
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
-         VALUES ($1, $2, 'stopped')"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
+    publish(None, 1).await?;
     assert_eq!(
         fixture.store.last_published_execution(sandbox_id).await?,
         None
     );
-    let publish = |metadata: serde_json::Value| {
-        let pool = fixture.pool.clone();
-        async move {
-            sqlx::query(sql!(
-                "INSERT INTO sandbox_observed_states
-                     (sandbox_id, node_id, status, runtime, runtime_version, execution_metadata)
-                 VALUES ($1, $2, 'stopped', 'firecracker', '1.15.1', $3)
-                 ON CONFLICT (sandbox_id) DO UPDATE
-                    SET execution_metadata = EXCLUDED.execution_metadata,
-                        runtime = EXCLUDED.runtime,
-                        runtime_version = EXCLUDED.runtime_version,
-                        observed_at = NOW()"
-            ))
-            .bind(sandbox_id)
-            .bind(node_id)
-            .bind(sqlx::types::Json(metadata))
-            .execute(&pool)
-            .await
-        }
-    };
-    publish(bound(E0, "6.1.155")).await?;
+    publish(Some(published(E0, "6.1.155")?), 1).await?;
     let first = fixture
         .store
         .last_published_execution(sandbox_id)
@@ -236,8 +311,10 @@ async fn a_start_reads_the_published_execution_and_names_it_by_what_it_records()
     assert_eq!(first.execution.state_format_version, None);
 
     // A republish of the same execution names the same subject, so a retry
-    // reuses its upgrade; another execution names a new one.
-    publish(bound(E0, "6.1.155")).await?;
+    // reuses its upgrade; another execution names a new one. The republish
+    // carries a new disk-usage reading, so the writer rewrites the row (and
+    // its `observed_at`) as a node's later publish does.
+    publish(Some(published(E0, "6.1.155")?), 2).await?;
     assert_eq!(
         fixture
             .store
@@ -266,7 +343,7 @@ async fn a_start_reads_the_published_execution_and_names_it_by_what_it_records()
     assert_ne!(restopped.subject, first.subject);
     assert_eq!(restopped.execution, first.execution);
 
-    publish(bound(E1, "6.1.155")).await?;
+    publish(Some(published(E1, "6.1.155")?), 2).await?;
     let second = fixture
         .store
         .last_published_execution(sandbox_id)
@@ -281,28 +358,56 @@ async fn a_start_reads_the_published_execution_and_names_it_by_what_it_records()
 async fn the_catalog_lists_unretired_environments_with_their_edges() -> TestResult {
     let fixture = postgres_store().await?;
     let e2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-    for (reference, version, format, upgrade, memory, retired) in [
-        (E0, "1.15.1", "9.0.0", vec![E1], vec![], false),
-        (E1, "1.17.0", "12.0.0", vec![E0], vec![], false),
-        (e2, "1.17.1", "12.0.0", vec![E1], vec![E1], true),
+    // One node's build certifies all three environments and their edges, which
+    // makes them the catalog's; an operator then retires e2.
+    let node_id = NodeId::new();
+    insert_node_row(
+        &fixture.pool,
+        node_id,
+        "10.0.0.92",
+        SubstrateKind::Kubernetes,
+        "ready",
+    )
+    .await?;
+    let references = |values: &[&str]| -> TestResult<BTreeSet<EnvironmentReference>> {
+        values
+            .iter()
+            .map(|value| Ok(value.parse::<EnvironmentReference>()?))
+            .collect()
+    };
+    let mut certified = Vec::new();
+    for (reference, version, format, upgrade, memory) in [
+        (E0, "1.15.1", "9.0.0", vec![E1], vec![]),
+        (E1, "1.17.0", "12.0.0", vec![E0], vec![]),
+        (e2, "1.17.1", "12.0.0", vec![E1], vec![E1]),
     ] {
-        sqlx::query(sql!(
-            "INSERT INTO runtime_environments
-                 (environment_ref, runtime, runtime_version, version_sort_key, kernel_version,
-                  state_format_name, state_format_version, upgrade_edges, memory_edges,
-                  retired_at)
-             VALUES ($1, 'firecracker', $2, NULL, '6.1.155', 'firecracker-snapshot', $3,
-                     $4, $5, CASE WHEN $6 THEN NOW() END)"
-        ))
-        .bind(reference)
-        .bind(version)
-        .bind(format)
-        .bind(upgrade)
-        .bind(memory)
-        .bind(retired)
-        .execute(&fixture.pool)
-        .await?;
+        certified.push(CertifiedEnvironment {
+            reference: reference.parse()?,
+            identity: Some(CatalogIdentity {
+                runtime: "firecracker".to_owned(),
+                runtime_version: version.to_owned(),
+                kernel_version: "6.1.155".to_owned(),
+                state_format_name: "firecracker-snapshot".to_owned(),
+                state_format_version: format.to_owned(),
+            }),
+            version_sort_key: None,
+            upgrade_edges: references(&upgrade)?,
+            memory_edges: references(&memory)?,
+        });
     }
+    let mut publication = fixture.pool.begin().await?;
+    let outcome = record_node_certifications(&mut *publication, node_id, &certified).await?;
+    publication.commit().await?;
+    if outcome != CertificationOutcome::Recorded {
+        return Err(format!("the certification recorded nothing: {outcome:?}").into());
+    }
+    // Only an operator retires an environment; no SPACE writer does.
+    sqlx::query(sql!(
+        "UPDATE runtime_environments SET retired_at = NOW() WHERE environment_ref = $1"
+    ))
+    .bind(e2)
+    .execute(&fixture.pool)
+    .await?;
     let catalog = fixture.store.unretired_runtime_environments().await?;
     let e0: pplx_space_execution_spec::EnvironmentReference = E0.parse().unwrap();
     let e1: pplx_space_execution_spec::EnvironmentReference = E1.parse().unwrap();

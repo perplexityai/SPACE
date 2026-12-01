@@ -12,6 +12,7 @@ use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
 use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::node_registration_tests::insert_node_row;
+use super::stopped_restore_selector_tests::set_artifact_pin;
 use super::*;
 
 /// Which execution row the sandbox carries when the revert runs.
@@ -97,6 +98,37 @@ const PRE_RESTORE_URI: &str = "s3://bucket/pre-restore?region=us-east-1";
 
 fn execution_pod_name(sandbox_id: SandboxId) -> String {
     format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple())
+}
+
+/// Record the pod's node as the row's placement, as pod placement does once
+/// the pod binds.
+async fn place_on_node(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(&mut *tx, sandbox_id, node_id)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Leave the `suspended` row unplaced with `node_id` as its wake source
+/// (`target_node_id`), as an activation on that node rolled back to
+/// `suspended` leaves it: placed there, then converged off it.
+async fn keep_wake_source(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
+    place_on_node(pool, sandbox_id, node_id).await?;
+    let mut tx = pool.begin().await?;
+    let converged = pplx_space_sandbox_store::quarantine::converge_activation_rollback(
+        &mut *tx,
+        node_id,
+        sandbox_id,
+        SandboxTransitionTargetState::Suspended,
+        true,
+    )
+    .await?;
+    tx.commit().await?;
+    if !converged {
+        return Err(format!("{sandbox_id}: the rollback left its node").into());
+    }
+    Ok(())
 }
 
 /// `created` offsets the row's `created_at` and `updated_at` from now. An
@@ -248,21 +280,15 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
             ClaimAttempt::Superseded => Some((SandboxActivationAttemptId::new(), 1)),
         };
         let marker = case.marker.then(LocalArtifactId::new);
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET target_node_id = $2,
-                    current_local_artifact_id = $3,
-                    current_local_artifact_kind = CASE WHEN $3::uuid IS NULL THEN NULL
-                                                       ELSE 'full' END,
-                    current_local_artifact_origin = CASE WHEN $3::uuid IS NULL THEN NULL
-                                                         ELSE 'suspend' END
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(node_id)
-        .bind(marker)
-        .execute(&fixture.pool)
-        .await?;
+        keep_wake_source(&fixture.pool, sandbox_id, node_id).await?;
+        if let Some(marker) = marker {
+            set_artifact_pin(
+                &fixture.pool,
+                sandbox_id,
+                Some((marker, ArtifactKind::Full)),
+            )
+            .await?;
+        }
         if case.durable_source {
             insert_ready_full_snapshot_relative_to_lifecycle(
                 &fixture.pool,
@@ -289,17 +315,7 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
         }
         // The pod bound, so the row reads as placed on that node, as of now:
         // after the pre-restore snapshot was taken.
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET placement = 'on_node',
-                    active_node_id = $2,
-                    placement_changed_at = NOW()
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(node_id)
-        .execute(&fixture.pool)
-        .await?;
+        place_on_node(&fixture.pool, sandbox_id, node_id).await?;
         if case.converged_to_started
             && !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
                 &fixture.pool,
@@ -419,13 +435,7 @@ pub(super) async fn without_retirement_a_failed_restore_revert_moves_only_the_li
         "ready",
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
+    keep_wake_source(&fixture.pool, sandbox_id, node_id).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -447,17 +457,7 @@ pub(super) async fn without_retirement_a_failed_restore_revert_moves_only_the_li
         SandboxActivationAttemptId::new(),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement = 'on_node',
-                active_node_id = $2,
-                placement_changed_at = NOW()
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
+    place_on_node(&fixture.pool, sandbox_id, node_id).await?;
     let before = reverted_row(&fixture.pool, sandbox_id).await?;
     let clock = || async {
         TestResult::Ok(

@@ -3,9 +3,14 @@
 //! tombstone that commits mid-upsert rolls back every caller's transaction.
 
 use pplx_space_accounts::NodeId;
+use pplx_space_k8s_node_id::Ec2InstanceId;
+use pplx_space_node_model::NodeDrainMode;
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_registration_store::K8sNodeRegistration;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_registration_store::direct::{AdminNodeRow, admin_node};
+use pplx_space_node_registration_store::drain_v2::start_v2_drain;
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_node_registration_store::lookup::k8s_node_identity;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -73,8 +78,10 @@ impl RegistrationCaller {
     }
 }
 
-/// Insert `node_id`'s `nodes` row alone: a worker at `address` in `state`,
-/// managed by `managed_by`, with no heartbeat and no `node_k8s` row.
+/// Register `node_id` as a worker at `address` in `state`, with no heartbeat:
+/// a Kubernetes node as its inventory registers it, with its `node_k8s` row
+/// (`register_k8s_node`, under a name and UID derived from the id), and a
+/// Direct node as the Direct registry inserts its `nodes` row.
 pub(super) async fn insert_node_row(
     pool: &PgPool,
     node_id: NodeId,
@@ -82,18 +89,43 @@ pub(super) async fn insert_node_row(
     managed_by: SubstrateKind,
     state: &str,
 ) -> TestResult {
-    register_node(
-        pool,
-        node_id,
-        &RegistryNodeWrite {
-            address: Some(address),
-            role: NodeRole::Worker,
-            managed_by,
-            state: Some(state),
-            stamp_heartbeat: false,
-        },
-    )
-    .await?;
+    match managed_by {
+        SubstrateKind::Kubernetes => {
+            let name = format!("space-test-node-{}", node_id.as_uuid().simple());
+            let uid = format!("uid-{node_id}");
+            let mut tx = pool.begin().await?;
+            pplx_space_node_registration_store::register_k8s_node(
+                &mut *tx,
+                K8sNodeRegistration {
+                    node_id,
+                    name: &name,
+                    uid: &uid,
+                    role: NodeRole::Worker,
+                    address: Some(address),
+                    state,
+                    manage_state: true,
+                    instance_id: None,
+                },
+                |_| {},
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        SubstrateKind::Space => {
+            register_node(
+                pool,
+                node_id,
+                &RegistryNodeWrite {
+                    address: Some(address),
+                    role: NodeRole::Worker,
+                    managed_by,
+                    state: Some(state),
+                    stamp_heartbeat: false,
+                },
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -294,14 +326,36 @@ async fn tombstone_committed_mid_registration_rolls_back_every_caller() -> TestR
             .register(&fixture.store, sandbox_id, &node_name, node_id)
             .await?;
 
+        // The admin terminate deletes only a node a v1 drain has moved to
+        // `terminating`.
+        let terminating = update_drain_columns(
+            &fixture.pool,
+            node_id,
+            DrainColumnsUpdate {
+                phase: Some("terminating"),
+                set_started_at: true,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode: Some(NodeDrainMode::Forced),
+            },
+        )
+        .await?;
+        if !terminating {
+            return Err(format!("{caller:?}: the drain wrote no node row").into());
+        }
+
         let mut terminate = fixture.pool.begin().await?;
         let terminate_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
             .fetch_one(&mut *terminate)
             .await?;
-        sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
-            .bind(node_id)
-            .execute(&mut *terminate)
-            .await?;
+        let deleted = pplx_space_node_registration_store::tombstone::delete_terminating_k8s_node(
+            &mut *terminate,
+            node_id,
+        )
+        .await?;
+        if !deleted {
+            return Err(format!("{caller:?}: the terminate deleted no node row").into());
+        }
         pplx_space_node_registration_store::tombstone::record_admin_terminate_tombstone(
             &mut *terminate,
             node_id,
@@ -350,23 +404,46 @@ async fn a_v2_nodes_new_uid_without_an_instance_is_skipped_by_every_caller() -> 
     for caller in RegistrationCaller::ALL {
         let node_name = format!("fenced-{caller:?}").to_lowercase();
         let node_id = NodeId::new();
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_mode,
-                                drain_started_at, drain_engine, drain_status)
-             VALUES ($1, '10.0.0.71'::INET, 'worker', 'k8s', 'ready', 'draining', NULL,
-                     NOW(), 'v2', '{\"generation\": 7, \"deadline_at\": 0}'::JSONB)"
-        ))
-        .bind(node_id)
-        .execute(&fixture.pool)
+        // Registered under its first uid with its instance, then drained by
+        // the v2 engine.
+        let instance = Ec2InstanceId::parse("i-0a1b2c3d").ok_or("a valid instance ID")?;
+        fixture
+            .store
+            .persist_k8s_node_inventory(K8sNodeRoleUpsert {
+                node_name: &node_name,
+                node_uid: "uid-before",
+                node_id,
+                role: NodeRole::Worker,
+                address: Some("10.0.0.71"),
+                state: NodeStateWrite::Manage(NodeLifecycleState::Ready),
+                instance_id: Some(&instance),
+            })
+            .await?;
+        let mut drain = fixture.pool.begin().await?;
+        let draining = update_drain_columns(
+            &mut *drain,
+            node_id,
+            DrainColumnsUpdate {
+                phase: Some("draining"),
+                set_started_at: true,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode: None,
+            },
+        )
         .await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid, instance_id)
-             VALUES ($1, $2, 'uid-before', 'i-0a1b2c3d')"
-        ))
-        .bind(node_id)
-        .bind(&node_name)
-        .execute(&fixture.pool)
-        .await?;
+        if !draining {
+            return Err(format!("{caller:?}: the drain wrote no node row").into());
+        }
+        start_v2_drain(&mut *drain, node_id, 0).await?;
+        drain.commit().await?;
+        let drain_status = node_row(&fixture.pool, node_id)
+            .await?
+            .ok_or_else(|| format!("{caller:?}: the drained node row exists"))?
+            .drain_status;
+        if drain_status.is_none() {
+            return Err(format!("{caller:?}: the v2 drain recorded no status").into());
+        }
         let sandbox_id = insert_placeable_sandbox(&fixture).await?;
 
         let result = caller
@@ -392,7 +469,7 @@ async fn a_v2_nodes_new_uid_without_an_instance_is_skipped_by_every_caller() -> 
             (
                 Some("uid-before".to_owned()),
                 Some("draining".to_owned()),
-                Some(serde_json::json!({"generation": 7, "deadline_at": 0})),
+                drain_status,
             ),
             "{caller:?}"
         );

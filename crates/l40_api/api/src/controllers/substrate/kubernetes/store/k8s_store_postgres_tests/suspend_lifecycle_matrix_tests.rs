@@ -40,7 +40,7 @@ const EXPECTED: &[&str] = &[
 ];
 
 /// A `k8s` row stored in `lifecycle` whose active execution is `running`
-/// under a pod UID, with that execution's generation and UID.
+/// under a pod UID and IP, with that execution's generation and UID.
 async fn seed(
     fixture: &PostgresStore,
     lifecycle: &str,
@@ -51,18 +51,18 @@ async fn seed(
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET pod_uid = $3, state = 'running'
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(claim.generation)
-    .bind(Uuid::now_v7().to_string())
-    .execute(&fixture.pool)
-    .await?;
+    let pod_uid = Uuid::now_v7().to_string();
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            claim.generation,
+            Some(&pod_uid),
+            Some("10.80.0.5"),
+            None,
+        )
+        .await?
+        .ok_or("the pod metadata wrote the active execution")?;
     sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
         .bind(sandbox_id)
         .bind(lifecycle)
