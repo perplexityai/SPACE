@@ -15186,7 +15186,9 @@ mod kubernetes_tests {
     /// activation attempt that holds it. When that attempt's lease runs out
     /// and another attempt takes the same generation, pod UID and IP over,
     /// the selected route changes with nothing else, and the binding the
-    /// first attempt selected is refused.
+    /// first attempt selected is refused. It stays refused once the second
+    /// attempt's Wake is acknowledged and publishes its route on that same
+    /// execution.
     #[tokio::test(flavor = "current_thread")]
     async fn selected_wake_binding_refuses_a_legacy_resident_taken_over_by_another_attempt()
     -> Result<(), BoxError> {
@@ -15255,7 +15257,8 @@ mod kubernetes_tests {
             .expect("selected live pod");
 
         // A second attempt takes the expired attempt's place.
-        adopt(SandboxActivationAttemptId::new_after(first).unwrap()).await?;
+        let second = SandboxActivationAttemptId::new_after(first).unwrap();
+        adopt(second).await?;
         let taken_over = active_execution_status(&pool, sandbox_id).await?;
         assert_eq!(
             (
@@ -15271,6 +15274,41 @@ mod kubernetes_tests {
                 None
             ),
             "only the holding attempt changed"
+        );
+        assert!(matches!(
+            substrate
+                .selected_wake_binding(sandbox_id, &expected, selected_pod_ip)
+                .await,
+            Err(SubstrateError::Unavailable { message })
+                if message.contains("changed before readiness publication")
+        ));
+
+        // The node acknowledged the second attempt's Wake, which publishes it
+        // as the resident's route.
+        pplx_space_sandbox_store::k8s_executions::activation_fence::publish_acknowledged_legacy_route(
+            &pool,
+            sandbox_id,
+            7,
+            second,
+            "legacy-pod-uid",
+        )
+        .await?
+        .ok_or("the second attempt must publish its route")?;
+        let published = active_execution_status(&pool, sandbox_id).await?;
+        assert_eq!(
+            (
+                published.generation,
+                published.pod_uid.map(|uid| uid.as_str().to_string()),
+                published.pod_ip,
+                published.route_activation_id,
+            ),
+            (
+                7,
+                Some("legacy-pod-uid".to_string()),
+                Some("10.90.0.7".to_string()),
+                Some(second)
+            ),
+            "only the route changed"
         );
         assert!(matches!(
             substrate
