@@ -516,27 +516,22 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
     seed_ready_k8s_node(&fixture.pool, node_id, node_name, "10.0.0.51").await?;
 
-    // The sandbox's pod lands on the node, and the sandbox is stopped there.
+    // The sandbox's pod runs on the node and the sandbox is stopped there.
     // Its execution is the row the fallback answers from, naming the drained
-    // node — this is the value that would become `spec.nodeName`.
+    // node — this is the value that would become `spec.nodeName`. The pooled
+    // wake's stamp places the row with an active node and no target.
     fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
-    fixture
-        .store
-        .persist_pod_node_placement(PodNodePlacement {
-            sandbox_id,
-            node_name,
-            node_uid: &format!("uid-{node_name}"),
-            node_id,
-            role: NodeRole::Worker,
-            address: Some("10.0.0.51"),
-            instance_id: None,
-        })
-        .await?;
-    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Stop).await? {
-        return Err("the stop stamp was refused".into());
+    if !k8s_executions::materialize::record_node_name(&fixture.pool, sandbox_id, node_name).await? {
+        return Err("the sandbox has no active execution to record its node on".into());
+    }
+    if !action_stamp::stamp_pooled_post_wake(&fixture.pool, sandbox_id, Some(node_id)).await?
+        || !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Stop)
+            .await?
+    {
+        return Err("the sandbox was not started and stopped on its node".into());
     }
 
     // A forced drain claims the stopped resident, publishes its disk and
@@ -582,18 +577,29 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
     {
         return Err("the stopped execution was not retired".into());
     }
+    let placed = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
+    assert_eq!(
+        (placed.active_node_id, placed.target_node_id),
+        (Some(node_id), None),
+        "the claimed row has an active node and no target"
+    );
     let plan = fixture.store.restore_source_plan(sandbox_id).await?;
     assert!(
         !plan.stopped_evacuation_unplaced,
         "a claimed-but-placed sandbox still has its rootfs on its node, and nothing clears \
          the marker, so it must not read as evacuated"
     );
+    assert_eq!(
+        plan.node_name.as_deref(),
+        Some(node_name),
+        "a sandbox still on its active node is planned against that node"
+    );
 
     // Mid-re-placement: `target_node_id` set, `active_node_id` NULL, as an
     // activation rollback to `stopped` leaves the row. This is the phase that
     // distinguishes `active_node_id IS NULL` from
     // `COALESCE(target_node_id, active_node_id) IS NULL`, and without it nothing
-    // in the suite does — every other phase moves the two columns together, so
+    // in the suite does — the other phases set an active node, or clear both, so
     // "harmonising" the refusal onto the same `COALESCE` the WARN's
     // `placement_node_id` uses would look like tidying an oversight and would
     // leave this test green. It would also stop the refusal firing exactly here,
@@ -4662,6 +4668,40 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
         Some(attempt_b)
     );
 
+    // A restore still converging holds its `started`-target attempt the same
+    // way: its row is `restoring`, not the attempt's target.
+    let restoring = SandboxId::new();
+    seed_sandbox(&fixture.pool, restoring, SandboxLifecycle::Restoring).await?;
+    let restoring_attempt = SandboxActivationAttemptId::new();
+    let restoring_claim = fixture
+        .store
+        .ensure_active_execution_claim_for_lifecycle(
+            restoring,
+            SandboxLifecycle::Restoring,
+            None,
+            Some((restoring_attempt, SandboxTransitionTargetState::Started)),
+        )
+        .await?;
+    assert!(
+        !fixture
+            .store
+            .complete_activation_attempt(
+                restoring,
+                restoring_claim.row.generation,
+                restoring_attempt,
+            )
+            .await?,
+        "a completion must retain the attempt while the restore has not converged"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .active_execution_status(restoring)
+            .await?
+            .and_then(|execution| execution.activation_attempt_id),
+        Some(restoring_attempt)
+    );
+
     if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Resume).await?
     {
         return Err("the resume stamp was refused".into());
@@ -5470,9 +5510,14 @@ async fn persist_pod_metadata_reports_noop_when_retirement_commits_mid_write(
         "a persist that lost to a concurrently-committed retirement must \
          report itself as a no-op, not a successful write"
     );
-    let ExecutionRow {
-        pod_uid, pod_ip, ..
-    } = stored_execution(&fixture.pool, sandbox_id, generation).await?;
+    // The UID as stored, not as the read verbs trim it: a blank write must
+    // fail this too.
+    let pod_uid = execution_by_generation_row(&fixture.pool, sandbox_id, generation)
+        .await?
+        .pod_uid;
+    let pod_ip = stored_execution(&fixture.pool, sandbox_id, generation)
+        .await?
+        .pod_ip;
     assert_eq!((pod_uid, pod_ip), (None, None), "nothing may be written");
     Ok(())
 }
@@ -9434,7 +9479,10 @@ async fn restored_generation_accepts_late_pod_metadata(fixture: &PostgresStore) 
     let active = stored_active_execution(&fixture.pool, sandbox_id).await?;
     assert_eq!(active.state, "running");
     assert_eq!(
-        active.pod_uid.as_ref().map(PodUid::as_str),
+        execution_by_generation_row(&fixture.pool, sandbox_id, restored.generation)
+            .await?
+            .pod_uid
+            .as_deref(),
         Some("restore-pod-uid")
     );
     assert_eq!(active.pod_ip.as_deref(), Some("100.64.101.240"));
