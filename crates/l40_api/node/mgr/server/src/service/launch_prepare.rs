@@ -17,30 +17,38 @@ struct PreparationOwnership {
 }
 
 impl NodeManagerService {
-    async fn launch_admitted_runtime(
+    pub(super) async fn launch_admitted_runtime(
         &self,
-        sandbox_id: &str,
+        lease: &SlotInfo,
         request: pplx_space_node_runtime_core::proto::LaunchRuntimeRequest,
     ) -> Result<pplx_space_node_runtime_core::proto::LaunchRuntimeResponse, Status> {
+        let sandbox_id = lease.sandbox_id.as_str();
         let expected_environment = request
             .verified_runtime
             .as_ref()
             .map(|verified| verified.environment_reference.clone());
-        let launched = self
-            .runtime_supervisor
-            .launch_runtime(request)
-            .await
-            .map_err(pplx_space_node_runtime_core::launch_admission::supervisor_launch_status)?
-            .into_inner();
-        if expected_environment
-            .is_some_and(|reference| launched.accepted_environment_reference != reference)
-        {
-            kill_launched_process_after_pid_persist_failure(self, sandbox_id, launched.pid).await;
-            return Err(Status::failed_precondition(
-                "supervisor did not acknowledge the verified execution environment",
-            ));
-        }
-        Ok(launched)
+        let namespace = request.network_namespace.clone();
+        let launch = async {
+            let launched = self
+                .runtime_supervisor
+                .launch_runtime(request)
+                .await
+                .map_err(pplx_space_node_runtime_core::launch_admission::supervisor_launch_status)?
+                .into_inner();
+            // Inside the gate: the kill cannot confirm a stop, so a rejected
+            // acknowledgement must end a binding like any launch error.
+            if expected_environment
+                .is_some_and(|reference| launched.accepted_environment_reference != reference)
+            {
+                kill_launched_process_after_pid_persist_failure(self, sandbox_id, launched.pid)
+                    .await;
+                return Err(Status::failed_precondition(
+                    "supervisor did not acknowledge the verified execution environment",
+                ));
+            }
+            Ok(launched)
+        };
+        self.admit_launch(lease, &namespace, launch).await
     }
 
     async fn acquire_preparation_ownership(
@@ -720,7 +728,7 @@ impl NodeManagerService {
             self.ensure_guest_dhcp(sandbox_id, req.execution_fence.as_ref())
                 .await?;
         }
-        let launched = self.launch_admitted_runtime(sandbox_id, request).await?;
+        let launched = self.launch_admitted_runtime(&lease, request).await?;
         let fc_pid = launched.pid;
         if let Err(error) = self.pool.set_pid(sandbox_id, fc_pid) {
             tracing::error!(
