@@ -215,6 +215,10 @@ fn only_the_drain_completion_edge_evicts_the_client_and_guards_residency() {
 /// The pod UID the evacuation tests' first execution tracks.
 const POD_UID: &str = "pod-uid";
 
+/// The pod-deletion failure the redrive test's suspend fake reports after
+/// it commits the suspend.
+const POD_DELETION_UNCONFIRMED: &str = "pod deletion remains unconfirmed after suspend commit";
+
 /// What the API's suspend commits once the node reports the artifact: the
 /// active execution marked suspend-committed and, in the same transaction,
 /// the artifact recorded on the `suspending` row.
@@ -285,14 +289,19 @@ async fn evacuation_redrives_pod_retirement_after_suspend_commit()
                     message: error.to_string(),
                 })?;
             Err(SubstrateError::Unavailable {
-                message: "pod deletion remains unconfirmed after suspend commit".to_string(),
+                message: POD_DELETION_UNCONFIRMED.to_string(),
             })
         }
     });
 
-    NodeDrainSink::evacuate_sandbox(&sink, sandbox_id, node_id, SandboxLifecycle::Started)
-        .await
-        .expect_err("pod deletion timeout after artifact commit must remain retryable");
+    let error =
+        NodeDrainSink::evacuate_sandbox(&sink, sandbox_id, node_id, SandboxLifecycle::Started)
+            .await
+            .expect_err("pod deletion timeout after artifact commit must remain retryable");
+    assert!(
+        error.to_string().contains(POD_DELETION_UNCONFIRMED),
+        "the first attempt must fail on the injected pod deletion, got {error}"
+    );
     let (lifecycle, marker, artifact_id): (String, Option<String>, Option<Uuid>) =
         sqlx::query_as(sql!(
             "SELECT lifecycle, evacuation_restore_target, current_local_artifact_id
@@ -310,9 +319,14 @@ async fn evacuation_redrives_pod_retirement_after_suspend_commit()
         "the next drain tick must select the retained claim for pod-retirement redrive"
     );
 
-    NodeDrainSink::evacuate_sandbox(&sink, sandbox_id, node_id, SandboxLifecycle::Started)
-        .await
-        .expect_err("pod retirement redrive must remain retryable");
+    let error =
+        NodeDrainSink::evacuate_sandbox(&sink, sandbox_id, node_id, SandboxLifecycle::Started)
+            .await
+            .expect_err("pod retirement redrive must remain retryable");
+    assert!(
+        error.to_string().contains(POD_DELETION_UNCONFIRMED),
+        "the redrive must reach the injected pod deletion again, got {error}"
+    );
     assert_eq!(
         suspend_calls.load(std::sync::atomic::Ordering::SeqCst),
         2,
