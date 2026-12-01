@@ -214,11 +214,6 @@ pub async fn check_target(
 
 /// What the accepted answer says, if it is about the issued assignment.
 enum Answer {
-    Settled(Verdict),
-    Settling,
-}
-
-enum Verdict {
     /// The census is complete and every slot verified or ineligible, however
     /// few.
     Match,
@@ -226,6 +221,8 @@ enum Verdict {
     Mismatch,
     /// The host names no directory only managed namespaces occupy.
     Unowned,
+    /// None of these yet.
+    Settling,
 }
 
 async fn check(
@@ -295,14 +292,14 @@ async fn check(
             (Some(round), Some(document)) => {
                 let round = non_negative(round)?;
                 match answer(&document, &locked, manager_epoch)? {
-                    Some(Answer::Settled(Verdict::Match)) if fresh => {
+                    Some(Answer::Match) if fresh => {
                         return finish(tx, &judged, Outcome::Done { round }).await;
                     }
-                    Some(Answer::Settled(Verdict::Mismatch)) if fresh => {
+                    Some(Answer::Mismatch) if fresh => {
                         let unproven = Unproven::RulesMismatch { round };
                         return charge(tx, &judged, policy, unproven, wakeup).await;
                     }
-                    Some(Answer::Settled(Verdict::Unowned)) if fresh => {
+                    Some(Answer::Unowned) if fresh => {
                         let unproven = Unproven::CensusUnowned { round };
                         return finish(tx, &judged, Outcome::Failed(unproven)).await;
                     }
@@ -393,11 +390,11 @@ fn answer(
         )
     };
     Ok(Some(if report.slots.iter().any(failed) {
-        Answer::Settled(Verdict::Mismatch)
+        Answer::Mismatch
     } else if report.census_gaps.contains(&CensusGap::Unowned) {
-        Answer::Settled(Verdict::Unowned)
+        Answer::Unowned
     } else if matches!(report.census, CensusV1::Complete) && report.slots.iter().all(verified) {
-        Answer::Settled(Verdict::Match)
+        Answer::Match
     } else {
         Answer::Settling
     }))
