@@ -28,8 +28,8 @@ enum Queue {
     Fails,
     /// Queues, then reports this count.
     Reports(u64),
-    /// Queues, then expires the item's lease at the current clock reading, so
-    /// the check must read the clock at the stamp to refuse.
+    /// Expires the lease at the current clock reading, after queueing or, once
+    /// a held trigger is judged, instead of it. A refusal must read the clock.
     ThenLapses,
     /// Queues, then gives the item another token, so a release matches
     /// nothing.
@@ -37,6 +37,13 @@ enum Queue {
     /// Sets the issuance this long ago after queueing, or after judging a
     /// held trigger, as a long wait on its row could.
     CrossesDeadline(Duration),
+    /// Once a held trigger is judged, runs the rest of the transaction this far
+    /// ahead on `clock_timestamp()`, as a long wait on its row could. Stored
+    /// times stay as they are.
+    HeldAdvancesClock(Duration),
+    /// Queues, then puts every clock reading after the next this far ahead, so
+    /// the round is asked on a live lease that then lapses.
+    LapsesAfterAsking(Duration),
     /// Queues, then adds a check, rolled back with the issuance, that a
     /// release violates.
     ThenBlocksRelease,
@@ -89,6 +96,38 @@ impl Wakeup for Queue {
                     "ALTER TABLE firewall_rules_rollout_items
                      ADD CONSTRAINT test_no_release CHECK (lease_token IS NOT NULL) NOT VALID"
                 ))
+                .execute((&mut *tx).into_sqlx())
+                .await?;
+                Ok(queued)
+            }
+            Self::LapsesAfterAsking(by) => {
+                // Shadows pg_catalog's function until `tx` ends; the test
+                // database is the test's own.
+                for statement in [
+                    sql!("CREATE SCHEMA IF NOT EXISTS stepped"),
+                    sql!(
+                        "CREATE OR REPLACE FUNCTION stepped.clock_timestamp()
+                         RETURNS timestamptz LANGUAGE plpgsql
+                         AS $$
+                         DECLARE ahead float8 := current_setting('stepped.secs')::float8;
+                         BEGIN
+                             PERFORM set_config('stepped.secs', current_setting('stepped.then'), true);
+                             RETURN pg_catalog.clock_timestamp() + make_interval(secs => ahead);
+                         END $$"
+                    ),
+                ] {
+                    sqlx::query(statement)
+                        .execute((&mut *tx).into_sqlx())
+                        .await?;
+                }
+                sqlx::query(sql!(
+                    "SELECT set_config('stepped.secs', '0', true),
+                            set_config('stepped.then', $1, true),
+                            set_config('search_path',
+                                       'stepped, pg_catalog, ' || current_setting('search_path'),
+                                       true)"
+                ))
+                .bind(by.as_secs_f64().to_string())
                 .execute((&mut *tx).into_sqlx())
                 .await?;
                 Ok(queued)

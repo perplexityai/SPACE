@@ -656,6 +656,17 @@ pub async fn requeue(
     target: &LeasedTarget,
     requeue: &Requeue,
 ) -> Result<bool, DbError> {
+    requeue_item(executor, target, requeue, false).await
+}
+
+/// [`requeue`], also refusing a lease lapsed at the update's clock reading
+/// when `live_only`.
+pub(crate) async fn requeue_item(
+    executor: impl Executor<'_>,
+    target: &LeasedTarget,
+    requeue: &Requeue,
+    live_only: bool,
+) -> Result<bool, DbError> {
     let (refund, next_check_in, error): (i64, _, _) = match requeue {
         Requeue::Release { error } => (1, None, error.as_deref()),
         Requeue::Retry {
@@ -679,7 +690,8 @@ pub async fn requeue(
          WHERE rollout_id = $1
            AND node_id = $2
            AND phase = $5
-           AND lease_token = $3"
+           AND lease_token = $3
+           AND (NOT $9::bool OR lease_expires_at > clock_timestamp())"
     ))
     .bind(target.rollout_id)
     .bind(target.node_id)
@@ -689,6 +701,7 @@ pub async fn requeue(
     .bind(refund)
     .bind(next_check_in)
     .bind(error)
+    .bind(live_only)
     .execute(executor.into_sqlx())
     .await?
     .rows_affected();
@@ -697,7 +710,7 @@ pub async fn requeue(
 
 /// `error` as the schema's check allows it: no NULs, which Postgres text can't
 /// hold, at most 4096 characters, and never empty.
-fn stored_error(error: &str) -> Option<String> {
+pub(crate) fn stored_error(error: &str) -> Option<String> {
     let error: String = error.chars().filter(|c| *c != '\0').take(4096).collect();
     (!error.is_empty()).then_some(error)
 }

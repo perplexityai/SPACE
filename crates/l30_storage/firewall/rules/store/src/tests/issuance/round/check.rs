@@ -5,10 +5,14 @@
 use super::*;
 use crate::test_support::make_checks_due;
 
+mod outcome;
+
 /// Fixture values only: no production pacing is approved.
 const POLICY: CheckPolicy = CheckPolicy {
     revisit_in: Duration::from_secs(150),
     attempt_deadline: Duration::from_secs(900),
+    max_attempts: MAX_ATTEMPTS,
+    proof_max_age: Duration::from_secs(600),
 };
 
 const CROSSES_DEADLINE: Queue = Queue::CrossesDeadline(POLICY.attempt_deadline);
@@ -30,14 +34,52 @@ impl RecheckWakeup for Queue {
         .fetch_optional((&mut *tx).into_sqlx())
         .await?;
         let held = held == Some(true);
-        if let Self::CrossesDeadline(by) = *self
-            && held
-        {
-            sqlx::query(AGE_ISSUE)
+        match *self {
+            // Unheld, the wakeup lapses it after queueing.
+            Self::ThenLapses if held => {
+                sqlx::query(sql!(
+                    "UPDATE firewall_rules_rollout_items
+                     SET lease_expires_at = clock_timestamp()
+                     WHERE node_id = $1 AND phase = 'in_flight'"
+                ))
                 .bind(node)
-                .bind(by.as_secs_f64())
                 .execute((&mut *tx).into_sqlx())
                 .await?;
+            }
+            Self::CrossesDeadline(by) if held => {
+                sqlx::query(AGE_ISSUE)
+                    .bind(node)
+                    .bind(by.as_secs_f64())
+                    .execute((&mut *tx).into_sqlx())
+                    .await?;
+            }
+            Self::HeldAdvancesClock(by) if held => {
+                // Shadows pg_catalog's function until `tx` ends; the test
+                // database is the test's own.
+                for statement in [
+                    sql!("CREATE SCHEMA IF NOT EXISTS later"),
+                    sql!(
+                        "CREATE OR REPLACE FUNCTION later.clock_timestamp()
+                         RETURNS timestamptz LANGUAGE sql
+                         AS $$ SELECT pg_catalog.clock_timestamp()
+                                      + make_interval(secs => current_setting('later.secs')::float8) $$"
+                    ),
+                ] {
+                    sqlx::query(statement)
+                        .execute((&mut *tx).into_sqlx())
+                        .await?;
+                }
+                sqlx::query(sql!(
+                    "SELECT set_config('later.secs', $1, true),
+                            set_config('search_path',
+                                       'later, pg_catalog, ' || current_setting('search_path'),
+                                       true)"
+                ))
+                .bind(by.as_secs_f64().to_string())
+                .execute((&mut *tx).into_sqlx())
+                .await?;
+            }
+            _ => {}
         }
         Ok(held)
     }
@@ -170,12 +212,10 @@ async fn state(pool: &PgPool, rollout: RolloutId, node: NodeId) -> TestResult<(E
     ))
 }
 
-/// Catches a check that needs more than the saved stamp and due time, or
-/// issues again; a question bound to anything but the issued generation; an
-/// ask without exactly one wakeup, or one that keeps the lease, charges the
-/// attempt or leaves the item due; a lost reply replayed into a second
-/// question; a live round asked again, retimed or rewoken, or waited on
-/// with a charge or an immediate rescan; and one waited on before it's due.
+/// Catches an ask that issues again, binds another generation, wakes other than
+/// once, keeps or charges the lease, or ends it lapsed. Also a lost reply or a
+/// live round asked again or waited on with a charge, and a check before it's
+/// due.
 #[tokio::test(flavor = "current_thread")]
 async fn a_saved_due_check_asks_once_then_waits() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -201,6 +241,12 @@ async fn a_saved_due_check_asks_once_then_waits() -> TestResult {
     let issued = effects(&db.pool, rollout, node).await?;
 
     let target = due(&db.pool, rollout).await?;
+    let before = state(&db.pool, rollout, node).await?;
+    assert_eq!(
+        check_queued(&db.pool, &target, Queue::LapsesAfterAsking(LEASE)).await?,
+        Check::Refused(OpenRefusal::Lapsed)
+    );
+    assert_eq!(state(&db.pool, rollout, node).await?, before);
     let Check::Asked(question) = checked(&db.pool, &target).await? else {
         panic!("the due check didn't ask");
     };
@@ -246,10 +292,9 @@ async fn a_saved_due_check_asks_once_then_waits() -> TestResult {
     Ok(())
 }
 
-/// Drives assignment generation 12 through round 7, an Applying answer and
-/// round 8. Catches a settling answer asked again before its round is too
-/// old to answer, never, or past the attempt deadline; a new round numbered
-/// or bound wrongly; and one that overwrites the answer it follows.
+/// Drives generation 12 through round 7, an Applying answer and round 8.
+/// Catches a settling answer asked again at the wrong age or charged wrongly,
+/// and a new round numbered or bound wrongly or overwriting the answer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_settling_answer_is_asked_again_once_its_round_is_too_old() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -279,8 +324,8 @@ async fn a_settling_answer_is_asked_again_once_its_round_is_too_old() -> TestRes
         panic!("the due check didn't ask");
     };
     assert_eq!((seventh.round, seventh.assignment_generation), (7, 12));
-    let applying = [SlotOutcome::Verified, SlotOutcome::Applying];
-    let applying = report(&db.pool, rollout, seventh, Census::Complete, &applying).await?;
+    let settling = [SlotOutcome::Verified, SlotOutcome::Applying];
+    let applying = report(&db.pool, rollout, seventh, Census::Complete, &settling).await?;
     accepted(&db.pool, node, &applying).await?;
     let answered = effects(&db.pool, rollout, node).await?.observation;
 
@@ -297,14 +342,8 @@ async fn a_settling_answer_is_asked_again_once_its_round_is_too_old() -> TestRes
     assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
 
     age(&db.pool, AGE_ANSWER, node, REPORT_MAX_AGE).await?;
-    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline).await?;
-    let target = due(&db.pool, rollout).await?;
-    let unsettled = state(&db.pool, rollout, node).await?;
-    assert_eq!(checked(&db.pool, &target).await?, Check::TimedOut);
-    assert_eq!(state(&db.pool, rollout, node).await?, unsettled);
-
-    // Before the deadline, under the same lease.
     age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline / 2).await?;
+    let target = due(&db.pool, rollout).await?;
     let answered = effects(&db.pool, rollout, node).await?.observation;
     let Check::Asked(eighth) = checked(&db.pool, &target).await? else {
         panic!("the old answer wasn't asked again");
@@ -322,94 +361,28 @@ async fn a_settling_answer_is_asked_again_once_its_round_is_too_old() -> TestRes
         })
     };
     assert_eq!(kept(asked.observation), kept(answered));
-    Ok(())
-}
 
-/// Catches a check that asks over a mismatch, an unowned census or a match,
-/// hiding it before the outcome path reads it, or that writes anything, ends
-/// the lease or wakes the node while returning one; a match that stops
-/// counting once its round is old, which would ask a late answerer forever,
-/// or past the deadline; a mismatch outranked by the other gaps; and an
-/// answer read over a round asked after it.
-#[tokio::test(flavor = "current_thread")]
-async fn settled_answers_are_left_for_the_outcome_path_at_any_age() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let (rollout, target, _) = issued_target(&db.pool, "rolling").await?;
-    let node = target.node_id;
-    make_checks_due(&db.pool, rollout).await?;
-    let unowned = Census::Incomplete {
-        gaps: vec![CensusGap::Unowned, CensusGap::ListingFailed],
-        extra_namespaces: 2,
-    };
-    let cases = [
-        (
-            unowned.clone(),
-            vec![
-                SlotOutcome::Applying,
-                SlotOutcome::Failed(Failure::RulesMismatch),
-            ],
-            Verdict::Mismatch,
-        ),
-        (unowned, vec![SlotOutcome::Applying], Verdict::Unowned),
-        (
-            Census::Complete,
-            vec![
-                SlotOutcome::Verified,
-                SlotOutcome::Unknown(UnknownReason::Ineligible),
-            ],
-            Verdict::Match,
-        ),
-    ];
-    for (census, slots, verdict) in cases {
-        // Asked as the outcome path might, under the lease it still holds.
-        let question = opened(&db.pool, &target).await?;
-        let answer = report(&db.pool, rollout, question, census, &slots).await?;
-        accepted(&db.pool, node, &answer).await?;
-        if verdict == Verdict::Match {
-            // Answered late and seen later still, past the deadline.
-            age(&db.pool, AGE_ANSWER, node, REPORT_MAX_AGE * 2).await?;
-            age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline).await?;
-        }
-        let before = state(&db.pool, rollout, node).await?;
-        let round_issued_at = before
-            .0
-            .observation
-            .as_ref()
-            .and_then(|o| o.accepted_round_issued_at)
-            .map(jiff)
-            .expect("an accepted round");
-        assert_eq!(
-            checked(&db.pool, &target).await?,
-            Check::Evidence(Evidence {
-                round: question.round,
-                round_issued_at,
-                verdict,
-            })
-        );
-        assert_eq!(state(&db.pool, rollout, node).await?, before, "{verdict:?}");
-    }
-
-    // A round asked after the match outranks it, live or expired.
-    let question = opened(&db.pool, &target).await?;
-    assert_eq!(
-        checked(&db.pool, &target).await?,
-        Check::Waiting(Wait::Answer(question))
-    );
-    age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
+    let applying = report(&db.pool, rollout, eighth, Census::Complete, &settling).await?;
+    accepted(&db.pool, node, &applying).await?;
+    age(&db.pool, AGE_ANSWER, node, REPORT_MAX_AGE).await?;
+    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline).await?;
     let target = due(&db.pool, rollout).await?;
-    assert_eq!(checked(&db.pool, &target).await?, Check::TimedOut);
+    let Check::Retried {
+        unproven, attempts, ..
+    } = checked(&db.pool, &target).await?
+    else {
+        panic!("the old answer wasn't charged past the deadline");
+    };
+    assert_eq!(
+        (unproven, attempts),
+        (Unproven::NoProof { round: 8 }, target.attempts)
+    );
     Ok(())
 }
 
-/// Catches a check run before it's due, which would skip the first check's
-/// delay; a first question refused past the deadline, which would time out a
-/// node never asked; an unanswered round asked again past the deadline,
-/// judged only before a wakeup that can wait past it, or taken from a round
-/// rather than the issuance, so that reopening rolls it forward; a timeout
-/// that writes anything or ends the lease; and an expired round that isn't
-/// replaced before the deadline.
+/// Catches a check before it's due, a first question refused past the deadline,
+/// and a deadline judged only before the wakeup or from the round. Also a
+/// timeout charged other than once per expired round, or woken twice.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unanswered_round_is_asked_again_until_the_attempt_deadline() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -429,37 +402,54 @@ async fn an_unanswered_round_is_asked_again_until_the_attempt_deadline() -> Test
         panic!("the first question wasn't asked");
     };
 
-    age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
-    let target = due(&db.pool, rollout).await?;
-    let silent = state(&db.pool, rollout, node).await?;
-    assert_eq!(checked(&db.pool, &target).await?, Check::TimedOut);
-    assert_eq!(state(&db.pool, rollout, node).await?, silent);
+    for round in [first.round, first.round + 1] {
+        age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
+        let target = due(&db.pool, rollout).await?;
+        let Check::Retried {
+            unproven,
+            asked,
+            attempts,
+        } = checked(&db.pool, &target).await?
+        else {
+            panic!("expired round {round} wasn't charged");
+        };
+        assert_eq!(
+            (unproven, asked.round, attempts),
+            (Unproven::NoProof { round }, round + 1, target.attempts)
+        );
+        // Charged once for each expired round, kept through the next lease.
+        assert_eq!(attempts, round - first.round + 1);
+    }
 
-    // Before the deadline, under the same lease, then past it while the
-    // wakeup would wait: rolled back, wakeup included.
+    // Past the deadline while the wakeup waits, the savepoint drops that
+    // wakeup, so the charge's own is the only one.
+    age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
     age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline / 2).await?;
-    let silent = state(&db.pool, rollout, node).await?;
-    assert_eq!(
-        check_queued(&db.pool, &target, CROSSES_DEADLINE).await?,
-        Check::TimedOut
-    );
-    assert_eq!(state(&db.pool, rollout, node).await?, silent);
-    let Check::Asked(second) = checked(&db.pool, &target).await? else {
-        panic!("the expired round wasn't asked again");
+    let target = due(&db.pool, rollout).await?;
+    let generation = |effects: Effects| effects.trigger.map(|t| t.1);
+    let woken = generation(effects(&db.pool, rollout, node).await?);
+    let Check::Retried {
+        unproven, asked, ..
+    } = check_queued(&db.pool, &target, CROSSES_DEADLINE).await?
+    else {
+        panic!("the round expired past the deadline wasn't charged");
     };
-    assert_eq!(second.round, first.round + 1);
-    assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
+    let round = first.round + 2;
+    assert_eq!(
+        (unproven, asked.round),
+        (Unproven::NoProof { round }, round + 1)
+    );
+    assert_eq!(
+        generation(effects(&db.pool, rollout, node).await?),
+        woken.map(|g| g + 1)
+    );
     Ok(())
 }
 
-/// Catches a check that queues the wakeup of a trigger backing off, past its
-/// backoff but still counting attempts, claimed after a failure, or
-/// dead-lettered, reviving or resetting another reason's delivery; one that
-/// opens an unwakeable round instead; a held check that charges the attempt,
-/// comes straight back or keeps the observation row it created, which would
-/// refuse a later caller's epoch; a held first question timed out, or a held
-/// re-ask waited on, past the deadline; and repeated checks of a live round
-/// that touch the trigger.
+/// Catches a held check that wakes the trigger, opens an unwakeable round,
+/// charges, rescans or keeps the observation row it created. Also a held wait
+/// on a lapsed lease, a held last lease failed early or kept past the deadline,
+/// and a live round's repeat that touches the trigger.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -517,6 +507,15 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
             assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
         }
     }
+    // The lease lapsing while the hold is judged.
+    let target = due(&db.pool, rollout).await?;
+    let before = state(&db.pool, rollout, node).await?;
+    assert_eq!(
+        check_queued(&db.pool, &target, Queue::ThenLapses).await?,
+        Check::Refused(OpenRefusal::Lapsed)
+    );
+    assert_eq!(state(&db.pool, rollout, node).await?, before);
+    assert!(requeue(&db.pool, &target, &RELEASE).await?);
 
     sqlx::query(sql!(
         "DELETE FROM node_reconcile_triggers WHERE node_id = $1"
@@ -525,7 +524,9 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     .execute(&db.pool)
     .await?;
     let target = due(&db.pool, rollout).await?;
-    assert!(matches!(checked(&db.pool, &target).await?, Check::Asked(_)));
+    let Check::Asked(asked) = checked(&db.pool, &target).await? else {
+        panic!("the unheld wakeup wasn't asked");
+    };
     let woken = trigger().await?;
     assert!(woken.is_some());
     for _ in 0..2 {
@@ -537,23 +538,54 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
         assert_eq!(trigger().await?, woken);
     }
 
-    // Held past the deadline, a re-ask times out rather than waits.
+    // Held past the deadline below `max_attempts`, a re-ask waits uncharged.
     age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline / 2).await?;
     age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
     sqlx::query(held[0]).bind(node).execute(&db.pool).await?;
+    let before = trigger().await?;
     let target = due(&db.pool, rollout).await?;
-    let before = state(&db.pool, rollout, node).await?;
     assert_eq!(
         check_queued(&db.pool, &target, CROSSES_DEADLINE).await?,
-        Check::TimedOut
+        Check::Waiting(Wait::WakeHeld)
     );
-    assert_eq!(state(&db.pool, rollout, node).await?, before);
+    assert_eq!(trigger().await?, before);
+    assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
+
+    // The last lease waits on the hold until the deadline, then fails on the
+    // unchanged stamp.
+    let ahead = Duration::from_secs(60);
+    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline - ahead).await?;
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items SET attempts = $2 WHERE node_id = $1"
+    ))
+    .bind(node)
+    .bind(MAX_ATTEMPTS.cast_signed() - 1)
+    .execute(&db.pool)
+    .await?;
+    let before = effects(&db.pool, rollout, node).await?;
+    let target = due(&db.pool, rollout).await?;
+    assert_eq!(
+        checked(&db.pool, &target).await?,
+        Check::Waiting(Wait::WakeHeld)
+    );
+    let target = due(&db.pool, rollout).await?;
+    assert_eq!(
+        check_queued(&db.pool, &target, Queue::HeldAdvancesClock(ahead * 2)).await?,
+        Check::Failed {
+            unproven: Unproven::NoProof { round: asked.round },
+            attempts: MAX_ATTEMPTS
+        }
+    );
+    let after = effects(&db.pool, rollout, node).await?;
+    assert_eq!(
+        (after.trigger, after.observation),
+        (before.trigger, before.observation)
+    );
     Ok(())
 }
 
-/// Catches a check that asks, waits or ends the lease under stale authority:
-/// a paused or aborted rollout, a lost token, a superseded assignment or
-/// another manager's observations.
+/// Catches a check that asks, waits, ends the lease or writes done under stale
+/// authority. The last call shows the answer held was proof.
 #[tokio::test(flavor = "current_thread")]
 async fn a_check_under_stale_authority_changes_nothing() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -561,7 +593,10 @@ async fn a_check_under_stale_authority_changes_nothing() -> TestResult {
     };
     let (rollout, target, _) = issued_target(&db.pool, "rolling").await?;
     let node = target.node_id;
-    opened(&db.pool, &target).await?;
+    let question = opened(&db.pool, &target).await?;
+    let proof = [SlotOutcome::Verified];
+    let proof = report(&db.pool, rollout, question, Census::Complete, &proof).await?;
+    accepted(&db.pool, node, &proof).await?;
     make_checks_due(&db.pool, rollout).await?;
     let before = state(&db.pool, rollout, node).await?;
     for phase in ["paused", "aborted"] {
@@ -601,12 +636,30 @@ async fn a_check_under_stale_authority_changes_nothing() -> TestResult {
     );
     bump(-1).await?;
     assert_eq!(state(&db.pool, rollout, node).await?, before);
+
+    lapse(&db.pool, rollout, node).await?;
+    let lapsed = state(&db.pool, rollout, node).await?;
+    assert_eq!(
+        checked(&db.pool, &target).await?,
+        Check::Refused(OpenRefusal::LeaseLost)
+    );
+    assert_eq!(state(&db.pool, rollout, node).await?, lapsed);
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items
+         SET lease_expires_at = now() + interval '1 hour' WHERE node_id = $1"
+    ))
+    .bind(node)
+    .execute(&db.pool)
+    .await?;
+    assert!(matches!(
+        checked(&db.pool, &target).await?,
+        Check::Done { .. }
+    ));
     Ok(())
 }
 
-/// Catches a check that decides before the observation lock: a report that
-/// commits ahead of it would be waited past, or asked over, rather than
-/// returned.
+/// Catches a check that decides before the observation lock, so a report that
+/// commits first isn't judged.
 #[tokio::test(flavor = "current_thread")]
 async fn a_report_that_reaches_the_observation_first_is_the_answer() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(5).await? else {
@@ -618,7 +671,6 @@ async fn a_report_that_reaches_the_observation_first_is_the_answer() -> TestResu
     make_checks_due(&db.pool, rollout).await?;
     let mismatch = [SlotOutcome::Failed(Failure::RulesMismatch)];
     let mismatch = report(&db.pool, rollout, question, Census::Complete, &mismatch).await?;
-    let trigger = effects(&db.pool, rollout, node).await?.trigger;
 
     let mut holder = db.pool.begin().await?;
     sqlx::query(sql!(
@@ -638,16 +690,15 @@ async fn a_report_that_reaches_the_observation_first_is_the_answer() -> TestResu
         tokio::time::timeout(WAIT, reporting).await???,
         Acceptance::Accepted
     );
-    let Check::Evidence(evidence) = tokio::time::timeout(WAIT, checking).await??? else {
-        panic!("the check didn't return the report that committed first");
+    let Check::Retried { unproven, .. } = tokio::time::timeout(WAIT, checking).await??? else {
+        panic!("the check didn't judge the report that committed first");
     };
     assert_eq!(
-        (evidence.round, evidence.verdict),
-        (question.round, Verdict::Mismatch)
+        unproven,
+        Unproven::RulesMismatch {
+            round: question.round
+        }
     );
-    let after = effects(&db.pool, rollout, node).await?;
-    assert_eq!(after.trigger, trigger);
-    assert_eq!(after.observation.and_then(|o| o.pending_round), None);
     Ok(())
 }
 
@@ -719,13 +770,11 @@ async fn incomplete_answers_settle_rather_than_match() -> TestResult {
         gaps,
         extra_namespaces,
     };
-    // Every reason in a complete census, classified here and listed below: a
-    // new one fails to compile until it is classified. Ineligible is last: a
-    // match leaves the lease in flight, so a later case couldn't lease the
-    // target.
-    let verdict = |reason| match reason {
-        R::Ineligible => Some(Verdict::Match),
-        R::NamespaceMissing | R::NamespaceUnreadable | R::TableUnreadable | R::Unconfirmed => None,
+    // Classified here, so a new reason fails to compile. Ineligible is last:
+    // its match is done, so a later case couldn't lease the target.
+    let done = |reason| match reason {
+        R::Ineligible => true,
+        R::NamespaceMissing | R::NamespaceUnreadable | R::TableUnreadable | R::Unconfirmed => false,
     };
     let reasons = [
         R::NamespaceMissing,
@@ -738,29 +787,28 @@ async fn incomplete_answers_settle_rather_than_match() -> TestResult {
         (
             incomplete(vec![CensusGap::ListingFailed], 0),
             SlotOutcome::Verified,
-            None,
+            false,
         ),
-        (incomplete(Vec::new(), 1), SlotOutcome::Verified, None),
+        (incomplete(Vec::new(), 1), SlotOutcome::Verified, false),
     ]
     .into_iter()
-    .chain(reasons.map(|reason| {
-        (
-            Census::Complete,
-            SlotOutcome::Unknown(reason),
-            verdict(reason),
-        )
-    }));
-    for (census, outcome, expected) in cases {
+    .chain(reasons.map(|reason| (Census::Complete, SlotOutcome::Unknown(reason), done(reason))));
+    for (census, outcome, done) in cases {
         let target = due(&db.pool, rollout).await?;
         let question = opened(&db.pool, &target).await?;
         let answer = report(&db.pool, rollout, question, census, &[outcome]).await?;
         accepted(&db.pool, node, &answer).await?;
-        let seen = match checked(&db.pool, &target).await? {
-            Check::Evidence(evidence) if evidence.round == question.round => Some(evidence.verdict),
-            Check::Waiting(Wait::Settling { round }) if round == question.round => None,
-            other => panic!("{outcome:?}: {other:?}"),
+        let expected = if done {
+            Check::Done {
+                round: question.round,
+                attempts: target.attempts,
+            }
+        } else {
+            Check::Waiting(Wait::Settling {
+                round: question.round,
+            })
         };
-        assert_eq!(seen, expected, "{outcome:?}");
+        assert_eq!(checked(&db.pool, &target).await?, expected, "{outcome:?}");
     }
     Ok(())
 }
