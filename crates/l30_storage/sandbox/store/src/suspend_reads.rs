@@ -2,7 +2,8 @@
 //! whether a suspend is claimed, committed or projected, which artifact it
 //! committed, the durable snapshot a node can no longer publish, whether a
 //! node-reported local suspend's upload is still `creating`, and whether a
-//! suspend whose pod went missing can finish from the row's current snapshot.
+//! suspend whose pod went missing can finish from the row's current snapshot,
+//! and whether a suspended sandbox is idle.
 //!
 //! Plain reads: none takes a lock. Each runs on the executor its caller
 //! passes, so the ones the suspend flow makes after its row locks run in
@@ -326,4 +327,33 @@ where
             .fetch_optional(tx.into_sqlx())
             .await?,
     )
+}
+
+/// Whether `sandbox_id` is `suspended` with no restore lease, node,
+/// evacuation marker or active execution.
+pub async fn suspended_idle(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM sandboxes s
+              WHERE s.id = $1
+                AND s.lifecycle = 'suspended'
+                AND s.restore_lease_token IS NULL
+                AND s.active_node_id IS NULL
+                AND s.target_node_id IS NULL
+                AND s.evacuation_restore_target IS NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM sandbox_k8s_executions e
+                     WHERE e.sandbox_id = s.id
+                       AND e.active
+                )
+         )"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(executor.into_sqlx())
+    .await?)
 }

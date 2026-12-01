@@ -1216,6 +1216,7 @@ mod postgres {
     use pplx_space_test_env::TestResult;
 
     mod disk_artifacts;
+    mod relocation;
 
     #[tokio::test(flavor = "current_thread")]
     async fn discovery_candidate_cap_keeps_siblings_outside_the_raw_page() -> TestResult {

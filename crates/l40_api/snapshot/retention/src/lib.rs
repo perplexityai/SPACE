@@ -136,6 +136,7 @@ use backend::{DeletePrefixError, DeletePrefixOutcome, StorageBackendRegistry};
 
 pub mod backend;
 pub mod metrics;
+pub mod relocation;
 pub mod store;
 
 #[cfg(test)]

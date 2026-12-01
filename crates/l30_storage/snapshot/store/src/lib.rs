@@ -31,6 +31,7 @@ pub mod disk_artifact;
 pub mod environment;
 pub mod fork_source;
 pub mod listing;
+pub mod location_replace;
 pub mod lost;
 pub mod orphan_locations;
 mod placement;
