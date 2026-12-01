@@ -153,6 +153,10 @@ pub enum RunApiError {
     #[error("failed to initialize the API space_creds pool: {0}")]
     CredentialsPool(#[source] pplx_space_postgres_pool::DatabaseConnectOptionsError),
     #[error(transparent)]
+    TlsInterceptionExemptions(
+        #[from] crate::tls_interception_exemptions::TlsInterceptionExemptionsConfigError,
+    ),
+    #[error(transparent)]
     AppState(#[from] crate::routes::AppStateError),
     #[error("ingress activation service: {0}")]
     Activation(#[from] tonic::Status),
@@ -229,6 +233,10 @@ pub async fn run_with(
         pplx_space_ecw_credential::EcwCredentialKeyring::load_required_from_env()
             .map_err(RunApiError::EcwCredentialConfiguration)?;
     }
+    let tls_interception_exemptions =
+        crate::tls_interception_exemptions::TlsInterceptionExemptions::from_environment(
+            std::env::var(crate::tls_interception_exemptions::ENV_VAR),
+        )?;
 
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
@@ -251,6 +259,7 @@ pub async fn run_with(
         shutdown_token.clone(),
         task_tracker.clone(),
         route_ed25519_authority.map(std::sync::Arc::new),
+        tls_interception_exemptions,
     )
     .await?;
     if let Some(external_console) = external_console {

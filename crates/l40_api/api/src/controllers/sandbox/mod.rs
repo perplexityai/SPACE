@@ -1034,19 +1034,6 @@ pub type SpacedFileInfoStream = tonic::Streaming<SpacedFileInfo>;
 pub type SpacedFileChunkStream = tonic::Streaming<SpacedFileChunk>;
 pub type SpacedFileEventStream = tonic::Streaming<SpacedFileEvent>;
 pub type SpacedProcessEventStream = tonic::Streaming<SpacedProcessEvent>;
-#[derive(Debug, thiserror::Error)]
-pub enum SandboxControllerInitError {
-    #[error(transparent)]
-    TlsInterceptionExemptions(
-        #[from] crate::tls_interception_exemptions::TlsInterceptionExemptionsConfigError,
-    ),
-    #[error(transparent)]
-    EgressProfiles(#[from] crate::egress_profiles::EgressProfilesConfigError),
-    #[error(transparent)]
-    Substrate(#[from] super::substrate::SubstrateError),
-    #[error(transparent)]
-    FederatedIdentity(#[from] crate::federated_identity::FederatedIdentityPolicyError),
-}
 
 impl SandboxController {
     pub fn with_tls_interception_exemptions(
