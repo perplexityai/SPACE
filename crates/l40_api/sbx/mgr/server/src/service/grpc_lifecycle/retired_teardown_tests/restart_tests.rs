@@ -288,8 +288,10 @@ fn the_resumer_skips_a_suspending_row_without_one_readable_teardown() {
     let pending = SandboxId::new();
     insert_stranded_teardown_suspend_sandbox(&conn, pending, generation(GENERATION));
     requeue_teardown_job(&conn, &pending.to_string());
-    let stale = SandboxId::new();
-    insert_stale_teardown(&conn, stale);
+    let older = SandboxId::new();
+    insert_older_teardown(&conn, older);
+    let newer = SandboxId::new();
+    insert_newer_teardown(&conn, newer);
 
     let rows = crate::db::scan::teardown_owned_suspending(&conn).unwrap();
     assert_eq!(
@@ -303,20 +305,22 @@ fn the_resumer_skips_a_suspending_row_without_one_readable_teardown() {
 
 /// Startup leaves a row only to a teardown that will drive it: its one active
 /// job `running`, for the generation the row's runtime belongs to, as the
-/// resumer requires. A job still `pending`, or one for another generation,
-/// isn't one a poll or the resumer would drive, so startup finishes the row as
+/// resumer requires. A job still `pending`, or one for an older or a newer
+/// generation than the runtime's, isn't one a poll or the resumer would drive, so startup finishes the row as
 /// it would without a teardown rather than leave it with no owner.
 #[test]
 fn startup_recovery_leaves_a_row_only_to_a_teardown_that_will_drive_it() {
-    for stale_job in ["pending", "older_generation"] {
+    for stale_job in ["pending", "older_job", "newer_job"] {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new();
         let id = sandbox_id.to_string();
-        if stale_job == "pending" {
-            insert_stranded_teardown_suspend_sandbox(&conn, sandbox_id, generation(GENERATION));
-            requeue_teardown_job(&conn, &id);
-        } else {
-            insert_stale_teardown(&conn, sandbox_id);
+        match stale_job {
+            "pending" => {
+                insert_stranded_teardown_suspend_sandbox(&conn, sandbox_id, generation(GENERATION));
+                requeue_teardown_job(&conn, &id);
+            }
+            "older_job" => insert_older_teardown(&conn, sandbox_id),
+            _ => insert_newer_teardown(&conn, sandbox_id),
         }
 
         let records = crate::db::recover_interrupted_startup_states(&conn).unwrap();
@@ -346,12 +350,82 @@ fn requeue_teardown_job(conn: &crate::db::Connection, sandbox_id: &str) {
 }
 
 /// A `suspending` row whose teardown of [`GENERATION`] staged its capture
-/// while the row's runtime belongs to an earlier execution.
-fn insert_stale_teardown(conn: &crate::db::Connection, sandbox_id: SandboxId) {
+/// while the row's runtime belongs to an earlier execution: a job newer than
+/// its runtime.
+fn insert_newer_teardown(conn: &crate::db::Connection, sandbox_id: SandboxId) {
     super::registration_tests::insert_teardown_staged_under_route(
         conn,
         sandbox_id,
         generation(GENERATION - 1),
         &format!("/var/lib/space/sandboxes/{sandbox_id}/suspend"),
     );
+}
+
+/// The route identity a later execution of the row republishes.
+fn route_at(execution_generation: i64) -> pplx_space_sandbox_model::SpaceApiRouteIdentity {
+    pplx_space_sandbox_model::SpaceApiRouteIdentity {
+        route_generation: Some(
+            pplx_space_sandbox_model::RouteGeneration::new(execution_generation.unsigned_abs())
+                .unwrap(),
+        ),
+        current_node_id: Some(pplx_space_accounts::NodeId::new()),
+        execution_generation: Some(generation(execution_generation)),
+        activation_attempt_id: Some(pplx_space_sandbox_model::SandboxActivationAttemptId::new()),
+        substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+        pod_uid: Some(pplx_space_k8s_ids::PodUid::parse("pod-uid-stranded").unwrap()),
+        ..Default::default()
+    }
+}
+
+/// A `suspending` row whose running teardown job is for [`GENERATION`] while
+/// its runtime belongs to the next execution: a job older than its runtime.
+/// The paused row's teardown job begins, its route is republished for the
+/// next execution (which, unlike a runtime-field write, leaves the job
+/// running), and the row then begins suspending and stages its capture.
+fn insert_older_teardown(conn: &crate::db::Connection, sandbox_id: SandboxId) {
+    let id = sandbox_id.to_string();
+    crate::service::tests::service_tests::insert_platform_owned_sandbox(
+        conn,
+        &id,
+        SandboxState::Paused,
+        None,
+    );
+    let publish = |execution_generation| {
+        crate::db::update_space_api_route_identity(
+            conn,
+            sandbox_id,
+            &route_at(execution_generation),
+            crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+        )
+        .unwrap();
+    };
+    publish(GENERATION);
+    crate::db::begin_teardown_suspend_operation(conn, &id, generation(GENERATION)).unwrap();
+    publish(GENERATION + 1);
+    let staged = LocalArtifactId::new();
+    if !crate::db::begin_suspend(conn, &id, staged).unwrap() {
+        panic!("{id} did not begin suspending");
+    }
+    crate::db::stage_teardown_suspend_artifact(
+        conn,
+        &id,
+        generation(GENERATION),
+        staged,
+        &format!("/var/lib/space/sandboxes/{sandbox_id}/suspend"),
+    )
+    .unwrap();
+    let job = crate::db::latest_teardown_suspend_operation(conn, &id)
+        .unwrap()
+        .expect("the row's teardown job");
+    let route = crate::db::read::sandbox(conn, &id)
+        .unwrap()
+        .unwrap()
+        .space_api_route_identity
+        .execution_generation;
+    if job.status != crate::db::TeardownSuspendOperationStatus::Running
+        || job.execution_generation != generation(GENERATION)
+        || route != Some(generation(GENERATION + 1))
+    {
+        panic!("{id}: expected a running job older than its runtime, got {job:?} under {route:?}");
+    }
 }
