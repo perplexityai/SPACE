@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use pplx_space_cluster_trigger_queue::ref_claims::{
     claim_node_refs, dead_letter_claimed_ref, retry_claimed_ref,
 };
-use pplx_space_cluster_trigger_queue::{QueuedRefConflict, queue_node_reconcile_refs};
+use pplx_space_cluster_trigger_queue::{
+    QueuedRefConflict, claimed_ref_attempts, queue_node_reconcile_refs,
+};
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::{
@@ -53,8 +55,10 @@ enum QueuedRef {
     Ready,
     /// Claimed by the node's reconciler.
     Claimed,
-    /// Claimed, then failed once and released to retry in this many seconds.
-    Backoff(i64),
+    /// Claimed and failed `failures` times, each time released to retry
+    /// `delay_secs` later; before each claim after the first, its backoff
+    /// window has passed.
+    Backoff { failures: i32, delay_secs: i64 },
     /// Claimed, then failed and dead-lettered.
     Dead,
     /// Claimed longer ago than the stale-claim cutoff.
@@ -84,23 +88,46 @@ async fn insert_queue_row(
     if matches!(state, QueuedRef::Ready) {
         return Ok(());
     }
-    let claimed = claim_node_refs(
-        pool,
-        node_id,
-        1,
-        NODE_RECONCILE_CLAIM_STALE_SECS,
-        CLAIM_TOKEN,
-    )
-    .await?;
-    if claimed.len() != 1
-        || claimed[0].facet != facet
-        || claimed[0].element.as_deref() != Some(element)
-    {
-        return Err(format!("the claim took {claimed:?}, not {facet}/{element}").into());
-    }
+    claim_queue_row(pool, node_id, facet, element).await?;
     let transitioned = match state {
         QueuedRef::Ready | QueuedRef::Claimed => 1,
-        QueuedRef::Backoff(delay_secs) => {
+        QueuedRef::Backoff {
+            failures,
+            delay_secs,
+        } => {
+            for failure in 1..failures {
+                if retry_claimed_ref(
+                    pool,
+                    node_id,
+                    facet,
+                    Some(element),
+                    CLAIM_TOKEN,
+                    "apply failed",
+                    delay_secs,
+                )
+                .await?
+                    != 1
+                {
+                    return Err(format!("failure {failure} of {element} matched no claim").into());
+                }
+                // Time passing: the backoff window has run out.
+                backdate_queue_row(
+                    pool,
+                    node_id,
+                    element,
+                    Backdate {
+                        next_attempt_secs: Some(1),
+                        ..Backdate::default()
+                    },
+                )
+                .await?;
+                claim_queue_row(pool, node_id, facet, element).await?;
+            }
+            let attempts =
+                claimed_ref_attempts(pool, node_id, facet, Some(element), CLAIM_TOKEN).await?;
+            if attempts != Some(failures - 1) {
+                return Err(format!("{element} has {attempts:?} failed attempts").into());
+            }
             retry_claimed_ref(
                 pool,
                 node_id,
@@ -140,6 +167,26 @@ async fn insert_queue_row(
     };
     if transitioned != 1 {
         return Err(format!("{facet}/{element} did not reach its state").into());
+    }
+    Ok(())
+}
+
+/// Claim `element` on `node_id` as the node's reconciler does; fails when the
+/// claim takes another ref.
+async fn claim_queue_row(pool: &PgPool, node_id: NodeId, facet: &str, element: &str) -> TestResult {
+    let claimed = claim_node_refs(
+        pool,
+        node_id,
+        1,
+        NODE_RECONCILE_CLAIM_STALE_SECS,
+        CLAIM_TOKEN,
+    )
+    .await?;
+    if claimed.len() != 1
+        || claimed[0].facet != facet
+        || claimed[0].element.as_deref() != Some(element)
+    {
+        return Err(format!("the claim took {claimed:?}, not {facet}/{element}").into());
     }
     Ok(())
 }
@@ -206,7 +253,10 @@ async fn node_queue_metrics_cover_depth_and_stale_claim_counts() -> TestResult {
         node_id,
         FACET_TEMPLATE_INVENTORY,
         "backoff",
-        QueuedRef::Backoff(60),
+        QueuedRef::Backoff {
+            failures: 1,
+            delay_secs: 60,
+        },
     )
     .await?;
     insert_queue_row(
@@ -386,15 +436,18 @@ async fn retrying_ref_does_not_inflate_claim_stage_lag() -> TestResult {
     };
     let node_id = NodeId::new();
     insert_node(&db.pool, node_id).await?;
-    // A ref that has failed applies and is cycling through capped backoff
-    // keeps its original `requested_at`, so its age reflects the retry
-    // schedule (~40 minutes to the attempts cap), not claim latency.
+    // A ref that has failed 12 applies and is cycling through backoff keeps
+    // its original `requested_at`, so its age reflects the retry schedule
+    // (~40 minutes to the attempts cap), not claim latency.
     insert_queue_row(
         &db.pool,
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "retrying",
-        QueuedRef::Backoff(60),
+        QueuedRef::Backoff {
+            failures: 12,
+            delay_secs: 60,
+        },
     )
     .await?;
     backdate_queue_row(
@@ -448,7 +501,10 @@ async fn retry_ref_past_its_backoff_window_surfaces_as_claim_lag() -> TestResult
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "stalled-retry",
-        QueuedRef::Backoff(60),
+        QueuedRef::Backoff {
+            failures: 1,
+            delay_secs: 60,
+        },
     )
     .await?;
     backdate_queue_row(
@@ -491,7 +547,10 @@ async fn ref_inside_its_backoff_window_is_not_claim_lag() -> TestResult {
         node_id,
         FACET_SANDBOX_DESIRED_STATE,
         "backing-off",
-        QueuedRef::Backoff(4 * 60),
+        QueuedRef::Backoff {
+            failures: 9,
+            delay_secs: 4 * 60,
+        },
     )
     .await?;
     backdate_queue_row(
