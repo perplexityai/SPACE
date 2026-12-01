@@ -985,3 +985,72 @@ async fn registered_wait_survives_refusal_map_capacity_eviction() {
         .expect("registered wait must still resolve immediately after map eviction");
     assert!(matches!(resolved, SubstrateError::InvalidRequest { .. }));
 }
+
+/// kubelet's record of a pod whose activation the node refused because a
+/// drain sealed it, as `annotateStatus` prints sandbox-manager's status.
+const SEALED_REFUSAL: &str = "Failed to create pod sandbox: sbx-manager Start \
+    [space-err=FailedPrecondition]: node activations are sealed (generation 3); refusing the \
+    restore activation of sandbox sandbox-a";
+
+fn observed(rejections: &PodSandboxRejections, pod_uid: &str, message: &str) {
+    let mut raw = refusal_event(pod_uid, message);
+    raw["apiVersion"] = serde_json::json!("v1");
+    raw["kind"] = serde_json::json!("Event");
+    let event: Event = serde_json::from_value(raw).expect("valid Event JSON");
+    rejections.observe(&event, jiff::Timestamp::now(), Instant::now());
+}
+
+/// A sealed node's refusal of a pod's activation reaches that pod's sealed
+/// wait, recorded before it registered or after, and never a create's
+/// refusal wait, whose verdicts stay as they were. A `FailedPrecondition`
+/// without the sealed marker is no sealed refusal.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sealed_refusal_reaches_only_the_sealed_wait() {
+    let rejections = PodSandboxRejections::default();
+
+    observed(&rejections, "pod-early", SEALED_REFUSAL);
+    let early = rejections.register("pod-early");
+    let node_said = tokio::time::timeout(Duration::from_millis(100), early.sealed())
+        .await
+        .expect("a sealed refusal kept before the wait registered reaches it");
+    assert!(node_said.contains(ACTIVATIONS_SEALED_MARKER), "{node_said}");
+    for fail_fast in [false, true] {
+        assert!(
+            early.recorded(fail_fast).is_none(),
+            "a sealed refusal is no create refusal (fail fast: {fail_fast})"
+        );
+    }
+
+    let later = rejections.register("pod-later");
+    let sealed = later.sealed();
+    tokio::pin!(sealed);
+    tokio::time::timeout(Duration::from_millis(20), &mut sealed)
+        .await
+        .expect_err("no sealed refusal is recorded for the pod yet");
+    observed(&rejections, "pod-later", SEALED_REFUSAL);
+    tokio::time::timeout(Duration::from_millis(100), sealed)
+        .await
+        .expect("a sealed refusal recorded after the wait registered wakes it");
+
+    observed(&rejections, "pod-other", SEALED_REFUSAL);
+    observed(&rejections, "pod-other", INVALID_REFUSAL);
+    let other = rejections.register("pod-other");
+    assert!(other.recorded_sealed().is_some());
+    assert!(
+        matches!(
+            other.recorded(false),
+            Some(SubstrateError::InvalidRequest { .. })
+        ),
+        "a sealed refusal leaves the pod's create refusal as it was"
+    );
+
+    observed(
+        &rejections,
+        "pod-unsealed",
+        "Failed to create pod sandbox: sbx-manager Start [space-err=FailedPrecondition]: \
+         guest kernel is not installed",
+    );
+    let unsealed = rejections.register("pod-unsealed");
+    assert!(unsealed.recorded_sealed().is_none());
+    assert!(unsealed.recorded(true).is_none());
+}

@@ -8728,6 +8728,98 @@ mod kubernetes_tests {
         Ok(())
     }
 
+    /// A wake waiting for its pod's address answers the retryable
+    /// `NodeSealed` as soon as the node refuses the pod's activation because
+    /// a drain sealed it, instead of waiting out the readiness deadline.
+    /// Without that refusal the wait is unchanged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_sealed_refusal_ends_the_wake_wait_as_retryable() -> Result<(), BoxError> {
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        let pod_name = "space-sbx-sealed-g1";
+        insert_test_sandbox_row(&pool, sandbox_id, "restoring").await?;
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_k8s_executions
+                 (sandbox_id, generation, pod_name, pod_namespace, pod_uid,
+                  state, active)
+             VALUES ($1, 1, $2, 'space', 'sealed-uid', 'creating', TRUE)",
+        ))
+        .bind(sandbox_id)
+        .bind(pod_name)
+        .execute(&pool)
+        .await?;
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": pod_name, "namespace": "space", "uid": "sealed-uid" },
+            "status": { "phase": "Pending" }
+        }))?;
+        let substrate = substrate_with_store_client_proxy_port_pod_and_nodes(
+            pool,
+            replace_existing_pod_kubernetes_client(
+                pod.clone(),
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            ),
+            9,
+            Some(pod),
+            Vec::new(),
+        );
+        let substrate = &substrate;
+        let wake = move |deadline: Duration| {
+            substrate.ensure_active_execution_pod_proxy_reachable(
+                SandboxApiMetricIdentity::ecw("resume"),
+                sandbox_id,
+                Instant::now() + deadline,
+            )
+        };
+
+        assert!(matches!(
+            wake(Duration::from_millis(300)).await,
+            Err(SubstrateError::Timeout { .. })
+        ));
+
+        let event: k8s_openapi::api::core::v1::Event = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": { "name": "sealed-uid.refusal", "namespace": "space" },
+            "involvedObject": { "kind": "Pod", "name": pod_name, "uid": "sealed-uid" },
+            "reason": "FailedCreatePodSandBox",
+            "message": "Failed to create pod sandbox: sbx-manager Start \
+                [space-err=FailedPrecondition]: node activations are sealed (generation 3); \
+                refusing the restore activation of sandbox sandbox-a",
+            "type": "Warning",
+        }))?;
+        substrate
+            .pod_sandbox_rejections
+            .observe(&event, jiff::Timestamp::now(), Instant::now());
+        let error = tokio::time::timeout(Duration::from_secs(5), wake(Duration::from_secs(60)))
+            .await
+            .expect("the sealed refusal ends the wait before its deadline")
+            .expect_err("a sealed node cannot wake the sandbox");
+        let SubstrateError::NodeSealed { message } = &error else {
+            panic!("expected the retryable NodeSealed, got {error:?}");
+        };
+        assert!(
+            message.contains("retry shortly") && message.contains("activations are sealed"),
+            "{message}"
+        );
+        let response = axum::response::IntoResponse::into_response(
+            crate::controllers::ControllerError::from(error),
+        );
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER)
+        );
+        Ok(())
+    }
+
     /// A node-reported address binds only once its node affirms the
     /// execution there. A node that serves the sandbox without reporting its
     /// generation, Pod UID and address leaves the wait to kubelet's

@@ -33,6 +33,7 @@ use kube::{
     runtime::{utils::Backoff, watcher::DefaultBackoff},
 };
 use pplx_space_node_mgr_client::MEMORY_ADMISSION_REFUSAL_PREFIX;
+use pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER;
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::{
     sync::{CancellationToken, DropGuard},
@@ -49,6 +50,10 @@ const FAILED_CREATE_POD_SANDBOX_REASON: &str = "FailedCreatePodSandBox";
 /// `failure_status` decides which node-manager codes reach the shim intact.
 const INVALID_ARGUMENT_MARKER: &str = "[space-err=InvalidArgument]";
 const RESOURCE_EXHAUSTED_MARKER: &str = "[space-err=ResourceExhausted]";
+/// The marker for sandbox-manager's `FailedPrecondition`, which a node whose
+/// activations a drain sealed refuses one with, beside
+/// [`ACTIVATIONS_SEALED_MARKER`].
+const FAILED_PRECONDITION_MARKER: &str = "[space-err=FailedPrecondition]";
 
 /// How long a refusal is kept for a wait that hasn't registered yet. A create
 /// registers as soon as its pod create returns, so this only needs to cover
@@ -81,6 +86,11 @@ const WATCH_RECOVERY_WINDOW: Duration = Duration::from_secs(120);
 enum ParsedRefusal {
     InvalidRequest(Box<str>),
     MemoryAdmission(Box<str>),
+    /// The node's drain sealed its activations, so it refused this pod's:
+    /// what the node said. Retryable once the sandbox can land elsewhere,
+    /// so it is read only through [`RejectionWait::sealed`], never as a
+    /// create's terminal refusal.
+    NodeSealed(Box<str>),
 }
 
 fn parse_refusal(event_message: &str) -> Option<ParsedRefusal> {
@@ -92,6 +102,12 @@ fn parse_refusal(event_message: &str) -> Option<ParsedRefusal> {
             )
             .into_boxed_str(),
         ));
+    }
+    if let Some((_, reason)) = event_message.split_once(FAILED_PRECONDITION_MARKER) {
+        let reason = reason.trim_start_matches(':').trim();
+        return reason
+            .contains(ACTIVATIONS_SEALED_MARKER)
+            .then(|| ParsedRefusal::NodeSealed(reason.into()));
     }
     let (_, reason) = event_message.split_once(RESOURCE_EXHAUSTED_MARKER)?;
     // ResourceExhausted also covers transient queue/slot pressure. The
@@ -150,6 +166,7 @@ struct Verdict {
 struct VerdictSlots {
     invalid_request: Option<Verdict>,
     memory_admission: Option<Verdict>,
+    node_sealed: Option<Verdict>,
 }
 
 impl VerdictSlots {
@@ -157,6 +174,7 @@ impl VerdictSlots {
         let (slot, message) = match parsed {
             ParsedRefusal::InvalidRequest(msg) => (&mut self.invalid_request, msg),
             ParsedRefusal::MemoryAdmission(msg) => (&mut self.memory_admission, msg),
+            ParsedRefusal::NodeSealed(msg) => (&mut self.node_sealed, msg),
         };
         if let Some(existing) = slot {
             if let Some(next) = expires_at
@@ -191,17 +209,25 @@ impl VerdictSlots {
         {
             self.memory_admission = None;
         }
+        if self
+            .node_sealed
+            .as_ref()
+            .is_none_or(|verdict| verdict.expires_at.is_none_or(|exp| exp <= now))
+        {
+            self.node_sealed = None;
+        }
         self.latest_expiry()
     }
 
     fn latest_expiry(&self) -> Option<Instant> {
-        let invalid = self.invalid_request.as_ref().and_then(|v| v.expires_at);
-        let memory = self.memory_admission.as_ref().and_then(|v| v.expires_at);
-        match (invalid, memory) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        [
+            &self.invalid_request,
+            &self.memory_admission,
+            &self.node_sealed,
+        ]
+        .into_iter()
+        .filter_map(|verdict| verdict.as_ref().and_then(|v| v.expires_at))
+        .max()
     }
 
     fn error(&self, fail_fast_on_memory_refusal: bool) -> Option<SubstrateError> {
@@ -387,6 +413,11 @@ impl State {
             .verdicts
             .error(fail_fast_on_memory_refusal)
     }
+
+    fn sealed_refusal(&self, pod_uid: &str) -> Option<Box<str>> {
+        let verdict = self.waiters.get(pod_uid)?.verdicts.node_sealed.as_ref()?;
+        Some(verdict.message.clone())
+    }
 }
 
 impl PodSandboxRejections {
@@ -570,6 +601,26 @@ impl RejectionWait {
             notified.as_mut().enable();
             if let Some(error) = self.recorded(fail_fast_on_memory_refusal) {
                 return error;
+            }
+            notified.await;
+        }
+    }
+
+    /// What the node said when it refused the pod's activation because a
+    /// drain sealed it, if that is recorded, without waiting.
+    pub(super) fn recorded_sealed(&self) -> Option<Box<str>> {
+        State::lock(&self.shared).sealed_refusal(&self.pod_uid)
+    }
+
+    /// Resolve with what the node said once it has refused the pod's
+    /// activation because a drain sealed it; otherwise never. The create
+    /// waits' refusals ([`Self::refused`]) never include this one.
+    pub(super) async fn sealed(&self) -> Box<str> {
+        loop {
+            let mut notified = pin!(self.notify.notified());
+            notified.as_mut().enable();
+            if let Some(node_said) = self.recorded_sealed() {
+                return node_said;
             }
             notified.await;
         }

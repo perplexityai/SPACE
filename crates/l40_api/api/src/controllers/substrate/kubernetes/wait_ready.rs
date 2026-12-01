@@ -774,25 +774,57 @@ impl KubernetesSubstrate {
             return Ok(());
         }
 
-        self.wait_for_pod_proxy_reachable(
-            metric_identity,
-            sandbox_id,
-            PodProxyWaitTarget {
-                pod_name: &execution.pod_name,
-                pod_uid: None,
-                generation: execution.generation,
-            },
-            "wake",
-            phase_deadline,
-        )
-        .instrument(tracing::info_span!(
-            "substrate.k8s.wait_wake_pod_proxy_reachable",
-            sandbox_id = %sandbox_id,
-            pod_name = %execution.pod_name,
-            namespace = %self.k8s.sandbox_namespace,
-        ))
-        .await?;
-        Ok(())
+        // A node whose drain sealed its activations refuses this pod's, and
+        // kubelet then retries the pod until the deadline without an IP.
+        // Registered before the wait, so a refusal recorded meanwhile is
+        // seen; only that refusal ends this wait early.
+        let sealed = execution
+            .pod_uid
+            .as_ref()
+            .map(|pod_uid| self.pod_sandbox_rejections.register(pod_uid.as_str()));
+        let reachable = self
+            .wait_for_pod_proxy_reachable(
+                metric_identity,
+                sandbox_id,
+                PodProxyWaitTarget {
+                    pod_name: &execution.pod_name,
+                    pod_uid: None,
+                    generation: execution.generation,
+                },
+                "wake",
+                phase_deadline,
+            )
+            .instrument(tracing::info_span!(
+                "substrate.k8s.wait_wake_pod_proxy_reachable",
+                sandbox_id = %sandbox_id,
+                pod_name = %execution.pod_name,
+                namespace = %self.k8s.sandbox_namespace,
+            ));
+        tokio::pin!(reachable);
+        let node_said = tokio::select! {
+            biased;
+            reached = &mut reachable => return reached.map(drop),
+            node_said = async {
+                match &sealed {
+                    Some(wait) => wait.sealed().await,
+                    None => std::future::pending().await,
+                }
+            } => node_said,
+        };
+        // A refusal the node has since got past, its drain cancelled and the
+        // pod given an IP on kubelet's retry, is not this wait's answer.
+        if self
+            .lookup_sandbox_pod(&execution.pod_name)
+            .is_some_and(|pod| assigned_pod_ip(&pod).ok().flatten().is_some())
+        {
+            return reachable.await.map(drop);
+        }
+        self.store.note_sealed_refusal(sandbox_id, &node_said).await;
+        Err(SubstrateError::NodeSealed {
+            message: format!(
+                "sandbox cannot be woken yet: its node is draining; retry shortly: {node_said}"
+            ),
+        })
     }
 }
 
