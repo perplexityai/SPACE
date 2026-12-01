@@ -94,8 +94,10 @@ func (m *groupModel) validate() error {
 			return fmt.Errorf("group name %q is empty or repeated", g.Name)
 		case g.ASG == "" || asgs[g.ASG]:
 			return fmt.Errorf("group %s: asg %q is empty or repeated", g.Name, g.ASG)
-		case g.Scaling.MinSize < 0 || g.Scaling.MinSize > g.Scaling.DesiredSize || g.Scaling.DesiredSize > g.Scaling.MaxSize:
-			return fmt.Errorf("group %s: scaling must be 0 <= minSize <= desiredSize <= maxSize", g.Name)
+		case g.Scaling.MinSize < 0 || g.Scaling.MinSize > g.Scaling.DesiredSize || g.Scaling.DesiredSize > g.Scaling.MaxSize ||
+			g.Scaling.MaxSize < 1:
+			// EKS's ranges, which UpdateNodegroupConfig (eks.go) also holds to.
+			return fmt.Errorf("group %s: scaling must be 0 <= minSize <= desiredSize <= maxSize and maxSize >= 1", g.Name)
 		}
 		if g.Status != "" && !nodegroupStatuses[g.Status] {
 			return fmt.Errorf("group %s: unknown status %q", g.Name, g.Status)

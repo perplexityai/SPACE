@@ -154,7 +154,7 @@ func (f *fakeEC2) serveEKS(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, "InvalidParameterException", "this fake answers only a scalingConfig update")
 		return
 	}
-	s, err := f.groups.updateScaling(name, func(s scaling) (scaling, error) {
+	s, err := f.groups.updateScaling(cluster, name, func(s scaling) (scaling, error) {
 		for _, size := range []struct {
 			into *int
 			from *int
@@ -391,13 +391,17 @@ func (g *groups) lookup(match func(*group) bool) (group, bool) {
 
 var errNoGroup = errors.New("no such group")
 
-// updateScaling replaces the scaling of the group of that name with what
-// apply makes of it, under the same lock as a modeled terminate's
+// updateScaling replaces the scaling of cluster's group of that name with
+// what apply makes of it, under the same lock as a modeled terminate's
 // decrement, so neither overwrites the other. apply's error leaves it as it
-// was; errNoGroup when there is no such group.
-func (g *groups) updateScaling(name string, apply func(scaling) (scaling, error)) (scaling, error) {
+// was; errNoGroup when there is no such group, including when the model was
+// replaced by one for another cluster since the request was checked.
+func (g *groups) updateScaling(cluster, name string, apply func(scaling) (scaling, error)) (scaling, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.model.Cluster != cluster {
+		return scaling{}, errNoGroup
+	}
 	for i := range g.model.Groups {
 		if grp := &g.model.Groups[i]; grp.Name == name {
 			s, err := apply(grp.Scaling)
