@@ -14835,6 +14835,7 @@ mod kubernetes_tests {
         OtherNode,
         MissingPublication,
         NewerActivity,
+        ReplacedExecution,
         ReplacedRecordedUid,
         ClearedByRunning,
         MismatchedPublisherCannotClear,
@@ -14851,6 +14852,7 @@ mod kubernetes_tests {
     #[case::other_node(SuspendEvidenceCase::OtherNode)]
     #[case::missing_publication(SuspendEvidenceCase::MissingPublication)]
     #[case::newer_activity(SuspendEvidenceCase::NewerActivity)]
+    #[case::replaced_execution(SuspendEvidenceCase::ReplacedExecution)]
     #[case::replaced_recorded_uid(SuspendEvidenceCase::ReplacedRecordedUid)]
     #[case::cleared_by_running(SuspendEvidenceCase::ClearedByRunning)]
     #[case::mismatched_publisher_cannot_clear(SuspendEvidenceCase::MismatchedPublisherCannotClear)]
@@ -14949,6 +14951,18 @@ mod kubernetes_tests {
             SuspendEvidenceCase::NewerActivity => {
                 sqlx::query(sql!("UPDATE sandboxes SET last_command_at = NOW() + INTERVAL '1 second' WHERE id = $1"))
                     .bind(sandbox_id).execute(&db.pool).await?;
+            }
+            SuspendEvidenceCase::ReplacedExecution => {
+                // Raw on purpose: the only test of the local-backup-pending
+                // read's generation match, which alone refuses the handoff
+                // while the pod UID still matches. No writer is known to
+                // change an execution's generation in place.
+                sqlx::query(sql!(
+                    "UPDATE sandbox_k8s_executions SET generation = 2 WHERE sandbox_id = $1"
+                ))
+                .bind(sandbox_id)
+                .execute(&db.pool)
+                .await?;
             }
             SuspendEvidenceCase::ReplacedRecordedUid => {
                 record_test_pod(
