@@ -10,10 +10,22 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
 };
+use std::collections::BTreeMap;
+
+use pplx_space_accounts::{ApiKeyId, OrgId, UserId};
+use pplx_space_accounts_store::{ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, users};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
+use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_public_api::PublicSandboxId;
-use pplx_space_sql_locator::sql;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::{
+    SandboxCreate,
+    action_stamp::{ActionStamp, stamp_action_lifecycle},
+    insert_unplaced,
+};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -26,30 +38,109 @@ const KEY: &str = "native-body-validation-key";
 async fn native_app() -> TestDbResult<(pplx_space_db_test_fixtures::TestDb, Router, PublicSandboxId)>
 {
     let db = pg_test_db().await?;
-    sqlx::query(sql!(
-        "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-         VALUES ($1, $2, 'native-body-validation', $3, ARRAY['native'])"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(SEED_ORG_ID)
-    .bind(crate::auth::hash_token(KEY))
-    .execute(&db.pool)
-    .await?;
-    let sandbox = PublicSandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_generation)
-         VALUES ($1, $2, $3, 'stopped', 1)"
-    ))
-    .bind(sandbox.as_uuid())
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .execute(&db.pool)
-    .await?;
+    insert_creatorless_key(&db.pool).await?;
+    let sandbox = PublicSandboxId::from(seed_stopped_sandbox(&db.pool).await?);
     let state = AppState::from_pool(db.pool.clone()).await?;
     let app = Router::new()
         .nest("/v1", crate::routes::public::v1_router(state.clone()))
         .with_state(state);
     Ok((db, app, sandbox))
+}
+
+/// A Native key for `KEY` with no creator, as a key whose creating user was
+/// deleted has: `api_keys.created_by` is `ON DELETE SET NULL`.
+async fn insert_creatorless_key(pool: &PgPool) -> TestDbResult<()> {
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let creator = UserId::new();
+    users::create_user(
+        pool,
+        NewUser {
+            id: creator,
+            email: format!("native-body-validation-{creator}@example.com"),
+            password_hash: "x".to_string(),
+            display_name: "Native Body Validation".to_string(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
+    .await?;
+    api_keys::create_api_key(
+        pool,
+        CreateApiKey {
+            id: ApiKeyId::from_uuid(Uuid::now_v7()),
+            org_id,
+            name: "native-body-validation",
+            key_hash: &crate::auth::hash_token(KEY),
+            created_by: creator,
+            allowed_surfaces: &[ApiSurface::Native],
+        },
+    )
+    .await?;
+    if !users::delete_user(pool, creator).await? {
+        return Err("the key's creator is missing".into());
+    }
+    Ok(())
+}
+
+/// A sandbox created on a Direct node and then stopped, which keeps its node.
+async fn seed_stopped_sandbox(pool: &PgPool) -> TestDbResult<SandboxId> {
+    let id = SandboxId::new();
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "space",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    let node = pplx_space_accounts::NodeId::new();
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        id,
+        "started",
+        "on_node",
+        Some(node),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err(format!("sandbox {id}: the create's finalize was refused").into());
+    }
+    if !stamp_action_lifecycle(pool, id, ActionStamp::Stop).await? {
+        return Err(format!("sandbox {id}: the stop stamp was refused").into());
+    }
+    Ok(id)
 }
 
 /// Sends `body` as JSON to `path` and returns the status and answer.

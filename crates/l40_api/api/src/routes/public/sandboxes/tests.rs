@@ -6,13 +6,11 @@ use pplx_space_auto_lifecycle::{
 };
 use pplx_space_public_operation_store::operations;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{
     FACET_SANDBOX_DESIRED_STATE, SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY,
     SANDBOX_FAILURE_EPISODE_KEY, SANDBOX_FAILURE_EXECUTION_GENERATION_KEY,
     SANDBOX_FAILURE_POD_UID_KEY,
 };
-use sqlx::types::Json as SqlJson;
 use uuid::Uuid;
 
 use super::*;
@@ -22,8 +20,7 @@ use crate::controllers::sandbox::list_page::{
 use crate::metrics::sandbox::api::{ClientIdTag, scope_request_client_id};
 use crate::public_operations::SubjectSandboxQuota;
 use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, TestDbResult, insert_ready_worker_node, pg_test_db,
-    pg_test_db_with_max_connections,
+    SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db, pg_test_db_with_max_connections,
 };
 
 mod substrate_scope;
@@ -32,6 +29,367 @@ const INTERNAL_FAILURE_REASON: &str = "guest health probe timed out: internal so
 const CURRENT_EXECUTION_GENERATION: i64 = 7;
 const CURRENT_POD_UID: &str = "pod-attempt-a";
 const REPLACEMENT_POD_UID: &str = "pod-attempt-b";
+
+/// The create's payload, as a claim of it reads it. The claim is rolled
+/// back, so the operation is left as it was.
+async fn create_payload(
+    pool: &PgPool,
+    operation_id: OperationId,
+) -> TestDbResult<serde_json::Value> {
+    let mut tx = pool.begin().await?;
+    let claimed = operations::claim_created(&mut *tx, operation_id, "payload-read").await?;
+    tx.rollback().await?;
+    Ok(claimed.payload_json)
+}
+
+/// A native API key for `key` in the seed org with no creator, as a key
+/// whose creator was deleted is: the key outlives its creator, whose
+/// deletion clears `created_by`.
+async fn insert_creatorless_api_key(pool: &PgPool, name: &str, key: &str) -> TestDbResult<()> {
+    let creator = UserId::new();
+    pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::NewUser {
+            id: creator,
+            email: format!("{name}-{creator}@example.com"),
+            password_hash: "x".to_string(),
+            display_name: name.to_string(),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            role: pplx_space_accounts_store::UserRole::Member,
+        },
+    )
+    .await?;
+    pplx_space_accounts_store::api_keys::create_api_key(
+        pool,
+        pplx_space_accounts_store::api_keys::CreateApiKey {
+            id: pplx_space_accounts::ApiKeyId::new(),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            name,
+            key_hash: &crate::auth::hash_token(key),
+            created_by: creator,
+            allowed_surfaces: &[pplx_space_accounts_store::ApiSurface::Native],
+        },
+    )
+    .await?;
+    pplx_space_accounts_store::users::delete_user(pool, creator)
+        .await?
+        .then_some(())
+        .ok_or("the key's creator is deleted")?;
+    Ok(())
+}
+
+/// Register a Direct worker as the Direct node registry does.
+async fn register_direct_node(pool: &PgPool) -> TestDbResult<NodeId> {
+    let node_id = NodeId::new();
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node_id,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(node_id)
+}
+
+/// Register a ready Kubernetes worker as the node sync does, with its
+/// `node_k8s` row.
+async fn register_kubernetes_node(pool: &PgPool) -> TestDbResult<NodeId> {
+    let node_id = NodeId::new();
+    let name = format!("node-{}", node_id.as_uuid().simple());
+    let uid = Uuid::now_v7().to_string();
+    let mut tx = pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &uid,
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(node_id)
+}
+
+/// What a seeded sandbox is created with, beyond the seed user, org and
+/// template.
+struct SandboxSeed {
+    managed_by: &'static str,
+    auto_lifecycle: AutoLifecyclePolicy,
+    metadata: pplx_space_sandbox_store::SandboxMetadata,
+    env: std::collections::BTreeMap<String, String>,
+}
+
+impl SandboxSeed {
+    fn new(managed_by: &'static str) -> Self {
+        Self {
+            managed_by,
+            auto_lifecycle: AutoLifecyclePolicy::default(),
+            metadata: Default::default(),
+            env: Default::default(),
+        }
+    }
+
+    /// Insert the sandbox as a create inserts it: `creating` and unplaced,
+    /// with the default network policy.
+    async fn insert(&self, pool: &PgPool) -> TestDbResult<SandboxId> {
+        let id = SandboxId::new();
+        let network_policy =
+            serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+        pplx_space_sandbox_store::insert_unplaced(
+            pool,
+            &pplx_space_sandbox_store::SandboxCreate {
+                id,
+                name: None,
+                user_id: UserId::from_uuid(SEED_USER_ID),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                managed_by: self.managed_by,
+                template: "seed",
+                content_hash: "hash-seed",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: Default::default(),
+                env: &self.env,
+                metadata: &self.metadata,
+                auto_lifecycle: &self.auto_lifecycle,
+                network_policy_override_json: Some(&network_policy),
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            None,
+            0,
+        )
+        .await?;
+        Ok(id)
+    }
+
+    /// [`Self::insert`], with the create finalized `started` on `node_id`.
+    /// With `command_ready` false the create leaves its readiness pending,
+    /// as one the reaper can find wedged does.
+    async fn insert_started(
+        &self,
+        pool: &PgPool,
+        node_id: NodeId,
+        command_ready: bool,
+    ) -> TestDbResult<SandboxId> {
+        let id = self.insert(pool).await?;
+        pplx_space_sandbox_store::create::finalize_created(
+            pool,
+            id,
+            "started",
+            "on_node",
+            Some(node_id),
+            command_ready,
+            None,
+        )
+        .await?
+        .then_some(())
+        .ok_or("the create is finalized started")?;
+        Ok(id)
+    }
+}
+
+/// Fail a Direct sandbox as the reaper fails a started create whose command
+/// readiness never came. Returns the reap's write token.
+async fn reap_wedged_create(pool: &PgPool, id: SandboxId) -> TestDbResult<String> {
+    Ok(
+        pplx_space_sandbox_store::sweeper::reap_command_ready_pending(pool, id, "space")
+            .await?
+            .ok_or("the wedged create is reaped")?,
+    )
+}
+
+/// Tombstone the Direct sandbox `id` on `node_id` as the node's complete
+/// census, which omits it, does.
+async fn tombstone_census_absent(
+    pool: &PgPool,
+    node_id: NodeId,
+    id: SandboxId,
+) -> TestDbResult<()> {
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::ingest::prune_census_absent_sandboxes(
+        &mut *tx,
+        node_id,
+        &[id],
+        pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+    )
+    .await?;
+    tx.commit().await?;
+    let lifecycle = pplx_space_sandbox_store::get(pool, id)
+        .await?
+        .ok_or("the tombstone is retained")?
+        .lifecycle;
+    if lifecycle != "deleted" {
+        return Err(format!("the census leaves {id} {lifecycle}").into());
+    }
+    Ok(())
+}
+
+/// Fail a Kubernetes sandbox on `node_id` as that node's `failed` report does.
+async fn fail_published(pool: &PgPool, node_id: NodeId, id: SandboxId) -> TestDbResult<()> {
+    let failed = pplx_space_sandbox_store::ingest::mark_published_failed(
+        pool,
+        node_id,
+        serde_json::json!([{ "sandbox_id": id, "published_lifecycle": "failed" }]),
+    )
+    .await?;
+    if !failed.iter().any(|(failed_id, _)| *failed_id == id) {
+        return Err("the node's failure report fails the sandbox".into());
+    }
+    Ok(())
+}
+
+/// `node_id` publishes `status` for `id`, with `failure_reason`.
+async fn publish_observed_status(
+    pool: &PgPool,
+    node_id: NodeId,
+    id: SandboxId,
+    status: &str,
+    failure_reason: Option<&str>,
+) -> TestDbResult<()> {
+    let accepted =
+        pplx_space_sandbox_teardown::direct::observed_publication::write_published_observed_states(
+            pool,
+            node_id,
+            &[
+                pplx_space_sandbox_teardown::direct::observed_publication::PublishedObservedState {
+                    sandbox_id: id,
+                    status: Some(status),
+                    state_changed_at: None,
+                    template: None,
+                    runtime: None,
+                    spaced_version: None,
+                    runtime_version: None,
+                    guest_os: None,
+                    guest_arch: None,
+                    state_format_name: None,
+                    state_format_version: None,
+                    execution_metadata: None,
+                    pid: None,
+                    namespace: None,
+                    uptime: None,
+                    sandbox_owner: None,
+                    sandbox_user: None,
+                    image_hash: None,
+                    snapshots_enabled: false,
+                    pool_template: None,
+                    failure_reason,
+                    observed_created_at: None,
+                    network_tx_bytes: None,
+                    network_rx_bytes: None,
+                    disk_usage_bytes: None,
+                    auto_lifecycle_authority: None,
+                },
+            ],
+        )
+        .await?;
+    if !accepted.iter().any(|row| row.sandbox_id == id) {
+        return Err("the node's observation is accepted".into());
+    }
+    Ok(())
+}
+
+/// `node_id` reports `id` failed in the given execution, as its publication
+/// records the failure episode.
+async fn publish_failure_episode(
+    pool: &PgPool,
+    node_id: NodeId,
+    id: SandboxId,
+    execution_generation: i64,
+    pod_uid: Option<&str>,
+    activation_attempt_id: Option<Uuid>,
+) -> TestDbResult<()> {
+    pplx_space_sandbox_teardown::direct::record_failure_episodes(
+        pool,
+        node_id,
+        &serde_json::json!([{
+            "sandbox_id": id,
+            "published_lifecycle": "failed",
+            "state_degraded": false,
+            "execution_generation": execution_generation,
+            "pod_uid": pod_uid,
+            "activation_attempt_id": activation_attempt_id,
+        }]),
+        FACET_SANDBOX_DESIRED_STATE,
+        pplx_space_sandbox_teardown::direct::FailureEpisodeKeys {
+            episode: SANDBOX_FAILURE_EPISODE_KEY,
+            execution_generation: SANDBOX_FAILURE_EXECUTION_GENERATION_KEY,
+            pod_uid: SANDBOX_FAILURE_POD_UID_KEY,
+            activation_attempt_id: SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Claim `id`'s next Kubernetes execution as an activation does, under the
+/// sandbox's row lock, and record its pod `pod_uid`. With
+/// `route_activation_id` the activation publishes it as the execution's
+/// route before the pod exists and completes, holding no attempt; the
+/// sandbox must already be `started`, the attempt's target. Without one the
+/// execution has a pod and no route, as a resident claimed before routes
+/// were published. Returns the execution's generation.
+async fn claim_execution(
+    pool: &PgPool,
+    id: SandboxId,
+    pod_name: &str,
+    pod_uid: &str,
+    route_activation_id: Option<Uuid>,
+) -> TestDbResult<i64> {
+    use pplx_space_sandbox_store::k8s_executions::{activation_fence, claim, materialize};
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::row_locks::lock_id(&mut *tx, id)
+        .await?
+        .ok_or("the sandbox exists")?;
+    let generation = claim::mint_generation(&mut *tx, id).await?;
+    claim::insert_creating_claim(&mut *tx, id, generation, pod_name, "space")
+        .await?
+        .ok_or("the execution is claimed")?;
+    if let Some(route_activation_id) = route_activation_id {
+        activation_fence::claim_attempt_initializing_route(
+            &mut *tx,
+            id,
+            generation,
+            pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(route_activation_id),
+            "started",
+            300,
+        )
+        .await?
+        .ok_or("the activation publishes its route")?;
+        // The activation finishes: the route stays and its attempt's fence is
+        // released, as a completed activation leaves the execution.
+        if activation_fence::complete_attempt(
+            &mut *tx,
+            id,
+            generation,
+            pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(route_activation_id),
+        )
+        .await?
+            != 1
+        {
+            return Err("the activation completes".into());
+        }
+    }
+    tx.commit().await?;
+    materialize::record_pod_metadata(pool, id, generation, Some(pod_uid), None)
+        .await?
+        .then_some(())
+        .ok_or("the execution records its pod")?;
+    Ok(generation)
+}
 
 fn create_request_with_auto_lifecycle(
     auto_lifecycle: Option<AutoLifecyclePolicy>,
@@ -258,12 +616,7 @@ async fn native_create_records_no_client_with_the_attribution_switch_unset() -> 
     .await
     .expect("native create should persist an operation");
 
-    let SqlJson(payload): SqlJson<serde_json::Value> = sqlx::query_scalar(sql!(
-        "SELECT payload_json FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(response.operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let payload = create_payload(&db.pool, response.operation_id).await?;
     assert!(payload.get("metric_client_id").is_none(), "{payload}");
     Ok(())
 }
@@ -346,12 +699,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
             }
         }
 
-        let SqlJson(payload): SqlJson<serde_json::Value> = sqlx::query_scalar(sql!(
-            "SELECT payload_json FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(response.operation_id.as_uuid())
-        .fetch_one(&db.pool)
-        .await?;
+        let payload = create_payload(&db.pool, response.operation_id).await?;
         let payload: CreateSandboxOperationPayload = serde_json::from_value(payload)?;
         assert_eq!(
             payload.metric_client_id.as_deref(),
@@ -608,7 +956,7 @@ async fn hold_org_quota_lock(
 async fn wait_for_advisory_lock_waiter(pool: &PgPool) -> TestDbResult<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let waiting: bool = sqlx::query_scalar(sql!(
+        let waiting: bool = sqlx::query_scalar(pplx_space_sql_locator::sql!(
             "SELECT EXISTS (
                  SELECT 1 FROM pg_stat_activity
                   WHERE datname = current_database()
@@ -1046,34 +1394,61 @@ async fn a_delete_never_sees_another_orgs_create_in_flight() -> TestDbResult<()>
 #[tokio::test]
 async fn sandbox_reads_exclude_deleted_tombstones_before_pagination() -> TestDbResult<()> {
     let db = pg_test_db().await?;
+    let node_id = register_direct_node(&db.pool).await?;
+    let mut seed = SandboxSeed::new("space");
+    seed.auto_lifecycle = with_native_create_defaults(create_request_with_auto_lifecycle(None))
+        .auto_lifecycle
+        .unwrap();
     let mut visible = Vec::new();
     for (offset, lifecycle) in ["started", "failed", "quarantined", "deleted", "deleted"]
         .into_iter()
         .enumerate()
     {
-        let id = SandboxId::new();
-        let created_at = OffsetDateTime::from_unix_timestamp(1_800_000_000 + offset as i64)?;
         let deadline = (offset % 2 == 0).then_some(1_800_021_600 + offset as i64);
-        let policy = with_native_create_defaults(create_request_with_auto_lifecycle(None))
-            .auto_lifecycle
-            .unwrap();
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, created_at,
-                 network_policy_override_json, network_policy_generation,
-                 next_auto_event_at, auto_lifecycle_json
-             ) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)"
-        ))
-        .bind(id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(lifecycle)
-        .bind(created_at)
-        .bind(SqlJson(&pplx_space_net_common::NetworkPolicyV1::default()))
-        .bind(deadline)
-        .bind(SqlJson(&policy))
-        .execute(&db.pool)
-        .await?;
+        // Each row is created after the one before it, so later rows are
+        // newer, and a failed row is a create the reaper found wedged.
+        let id = seed
+            .insert_started(&db.pool, node_id, lifecycle != "failed")
+            .await?;
+        if let Some(deadline) = deadline {
+            pplx_space_sandbox_store::ingest::record_published_idle_deadlines(
+                &db.pool,
+                node_id,
+                serde_json::json!([{
+                    "sandbox_id": id,
+                    "next_auto_event_at": OffsetDateTime::from_unix_timestamp(deadline)?
+                        .format(&time::format_description::well_known::Rfc3339)?,
+                }]),
+            )
+            .await?;
+        }
+        match lifecycle {
+            "started" => {}
+            "failed" => {
+                reap_wedged_create(&db.pool, id).await?;
+            }
+            "quarantined" => {
+                let quarantined = pplx_space_sandbox_store::ingest::mark_published_quarantined(
+                    &db.pool,
+                    node_id,
+                    serde_json::json!([{ "sandbox_id": id, "from_lifecycle": "started" }]),
+                )
+                .await?;
+                if quarantined != vec![id] {
+                    return Err("the node's quarantine hold applies".into());
+                }
+            }
+            _ => {
+                tombstone_census_absent(&db.pool, node_id, id).await?;
+            }
+        }
+        let stored = pplx_space_sandbox_store::get(&db.pool, id)
+            .await?
+            .ok_or("the sandbox is recorded")?;
+        if stored.lifecycle != lifecycle {
+            return Err(format!("{id} is {} rather than {lifecycle}", stored.lifecycle).into());
+        }
+        let created_at = stored.created_at;
 
         let row = fetch_public_sandbox(
             &db.pool,
@@ -1150,34 +1525,17 @@ async fn native_reads_never_show_the_owners_email() -> TestDbResult<()> {
         const KEY: &str = "owner-email-read-test-key";
         const EMAIL: &str = "root@local";
         let db = pg_test_db().await?;
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-             VALUES ($1, $2, 'owner-email-read-test', $3, ARRAY['native'])"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(SEED_ORG_ID)
-        .bind(crate::auth::hash_token(KEY))
-        .execute(&db.pool)
-        .await?;
+        insert_creatorless_api_key(&db.pool, "owner-email-read-test", KEY).await?;
         let owner_email =
             pplx_space_accounts_store::users::get_user(&db.pool, UserId::from_uuid(SEED_USER_ID))
                 .await?
                 .ok_or("the seed user exists")?
                 .email;
         assert_eq!(owner_email, EMAIL);
-        let id = SandboxId::new();
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, network_policy_override_json,
-                 network_policy_generation
-             ) VALUES ($1, $2, $3, 'started', $4, 1)"
-        ))
-        .bind(id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(SqlJson(&pplx_space_net_common::NetworkPolicyV1::default()))
-        .execute(&db.pool)
-        .await?;
+        let node_id = register_direct_node(&db.pool).await?;
+        let id = SandboxSeed::new("space")
+            .insert_started(&db.pool, node_id, true)
+            .await?;
         let state = AppState::from_pool(db.pool.clone()).await?;
         let app = axum::Router::new()
             .nest("/v1", crate::routes::public::v1_router(state.clone()))
@@ -1223,34 +1581,18 @@ async fn reads_answer_a_deleted_tombstone_as_not_found() -> TestDbResult<()> {
     Box::pin(async {
         const KEY: &str = "tombstone-read-test-key";
         let db = pg_test_db().await?;
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-             VALUES ($1, $2, 'tombstone-read-test', $3, ARRAY['native'])"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(SEED_ORG_ID)
-        .bind(crate::auth::hash_token(KEY))
-        .execute(&db.pool)
-        .await?;
+        insert_creatorless_api_key(&db.pool, "tombstone-read-test", KEY).await?;
         let state = AppState::from_pool(db.pool.clone()).await?;
         let app = axum::Router::new()
             .nest("/v1", crate::routes::public::v1_router(state.clone()))
             .with_state(state);
 
-        let id = SandboxId::new();
+        let node_id = register_direct_node(&db.pool).await?;
+        let id = SandboxSeed::new("space")
+            .insert_started(&db.pool, node_id, true)
+            .await?;
+        tombstone_census_absent(&db.pool, node_id, id).await?;
         let public_id = PublicSandboxId::from(id).to_string();
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, network_policy_override_json,
-                 network_policy_generation
-             ) VALUES ($1, $2, $3, 'deleted', $4, 1)"
-        ))
-        .bind(id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(SqlJson(&pplx_space_net_common::NetworkPolicyV1::default()))
-        .execute(&db.pool)
-        .await?;
 
         let request = axum::http::Request::get(format!("/v1/sandboxes/{public_id}"))
             .header("authorization", format!("Bearer {KEY}"))
@@ -1287,79 +1629,56 @@ async fn reads_answer_a_deleted_tombstone_as_not_found() -> TestDbResult<()> {
 #[tokio::test]
 async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult<()> {
     let db = pg_test_db().await?;
-    let sandbox_id = SandboxId::new();
-    let node_id = NodeId::new();
+    let node_id = register_kubernetes_node(&db.pool).await?;
+    let direct_node_id = register_direct_node(&db.pool).await?;
     let route_activation_id = Uuid::now_v7();
-    insert_ready_worker_node(&db.pool, node_id).await?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by, active_node_id,
-             network_policy_override_json, network_policy_generation
-         ) VALUES ($1, $2, $3, 'failed', 'on_node', 'k8s', $4, $5, 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(node_id)
-    .bind(sqlx::types::Json(
-        &pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(&db.pool)
+    let sandbox_id = SandboxSeed::new("k8s")
+        .insert_started(&db.pool, node_id, true)
+        .await?;
+    let pod_name = format!("space-sbx-{}", sandbox_id.as_uuid().simple());
+    // An earlier execution failed; the current one replaced it.
+    let previous_generation = claim_execution(
+        &db.pool,
+        sandbox_id,
+        &format!("{pod_name}-old"),
+        "pod-old",
+        Some(Uuid::now_v7()),
+    )
     .await?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active,
-             route_activation_id
-         ) VALUES
-             ($1, $2 - 1, $3 || '-old', 'space', 'pod-old', 'failed', FALSE, NULL),
-             ($1, $2, $3 || '-current', 'space', $4, 'failed', TRUE, $5)"
-    ))
-    .bind(sandbox_id)
-    .bind(CURRENT_EXECUTION_GENERATION)
-    .bind(format!("space-sbx-{}", sandbox_id.as_uuid().simple()))
-    .bind(CURRENT_POD_UID)
-    .bind(route_activation_id)
-    .execute(&db.pool)
+    pplx_space_sandbox_store::k8s_executions::retire::finish_generation(
+        &db.pool,
+        sandbox_id,
+        previous_generation,
+        "failed",
+    )
+    .await?
+    .then_some(())
+    .ok_or("the earlier execution is retired")?;
+    let generation = claim_execution(
+        &db.pool,
+        sandbox_id,
+        &format!("{pod_name}-current"),
+        CURRENT_POD_UID,
+        Some(route_activation_id),
+    )
     .await?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO sandbox_observed_states (
-             sandbox_id, node_id, status, failure_reason
-         ) VALUES ($1, $2, 'failed', $3)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(INTERNAL_FAILURE_REASON)
-    .execute(&db.pool)
+    fail_published(&db.pool, node_id, sandbox_id).await?;
+    publish_observed_status(
+        &db.pool,
+        node_id,
+        sandbox_id,
+        "failed",
+        Some(INTERNAL_FAILURE_REASON),
+    )
     .await?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO node_facet_observed_status (
-             node_id, facet, element, observed_payload, observed_at
-         ) VALUES (
-             $1,
-             $2,
-             $3,
-             jsonb_build_object(
-                 $4::TEXT,
-                 jsonb_build_object(
-                     $5::TEXT, $6::BIGINT,
-                     $7::TEXT, $8::TEXT,
-                     $9::TEXT, $10::TEXT
-                 )
-             ),
-             NOW()
-         )"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .bind(SANDBOX_FAILURE_EPISODE_KEY)
-    .bind(SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
-    .bind(CURRENT_EXECUTION_GENERATION - 1)
-    .bind(SANDBOX_FAILURE_POD_UID_KEY)
-    .bind(CURRENT_POD_UID)
-    .bind(SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY)
-    .bind(route_activation_id.to_string())
-    .execute(&db.pool)
+    publish_failure_episode(
+        &db.pool,
+        node_id,
+        sandbox_id,
+        previous_generation,
+        Some(CURRENT_POD_UID),
+        Some(route_activation_id),
+    )
     .await?;
     let public_id = PublicSandboxId::from(sandbox_id);
 
@@ -1369,29 +1688,14 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     let stale_generation = public_sandbox_from_row(stale_generation).expect("valid public sandbox");
     assert!(stale_generation.failure_code.is_none());
 
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE node_facet_observed_status
-         SET observed_payload = jsonb_build_object(
-                 $4::TEXT,
-                 jsonb_build_object(
-                     $5::TEXT, $6::BIGINT,
-                     $7::TEXT, $8::TEXT,
-                     $9::TEXT, $10::TEXT
-                 )
-             )
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .bind(SANDBOX_FAILURE_EPISODE_KEY)
-    .bind(SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
-    .bind(CURRENT_EXECUTION_GENERATION)
-    .bind(SANDBOX_FAILURE_POD_UID_KEY)
-    .bind(CURRENT_POD_UID)
-    .bind(SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY)
-    .bind(route_activation_id.to_string())
-    .execute(&db.pool)
+    publish_failure_episode(
+        &db.pool,
+        node_id,
+        sandbox_id,
+        generation,
+        Some(CURRENT_POD_UID),
+        Some(route_activation_id),
+    )
     .await?;
     let current = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
         .await?
@@ -1402,55 +1706,31 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         Some(SandboxFailureCode::RuntimeFailure)
     );
 
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE node_facet_observed_status
-         SET observed_payload = jsonb_set(
-             observed_payload,
-             ARRAY[$4::TEXT],
-             (observed_payload -> $4::TEXT) - $5::TEXT
-         )
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .bind(SANDBOX_FAILURE_EPISODE_KEY)
-    .bind(SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY)
-    .execute(&db.pool)
+    publish_failure_episode(
+        &db.pool,
+        node_id,
+        sandbox_id,
+        generation,
+        Some(CURRENT_POD_UID),
+        None,
+    )
     .await?;
     let missing_attempt = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
         .await?
         .expect("sandbox");
     let missing_attempt = public_sandbox_from_row(missing_attempt).expect("valid public sandbox");
     assert!(missing_attempt.failure_code.is_none());
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE node_facet_observed_status
-         SET observed_payload = jsonb_set(
-             observed_payload,
-             ARRAY[$4::TEXT, $5::TEXT],
-             to_jsonb($6::TEXT),
-             TRUE
-         )
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .bind(SANDBOX_FAILURE_EPISODE_KEY)
-    .bind(SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY)
-    .bind(route_activation_id.to_string())
-    .execute(&db.pool)
-    .await?;
 
-    let replacement_route_activation_id = Uuid::now_v7();
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_k8s_executions
-         SET route_activation_id = $2
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(replacement_route_activation_id)
-    .execute(&db.pool)
+    // The failure the node reports belongs to another activation than the
+    // one the execution routes.
+    publish_failure_episode(
+        &db.pool,
+        node_id,
+        sandbox_id,
+        generation,
+        Some(CURRENT_POD_UID),
+        Some(Uuid::now_v7()),
+    )
     .await?;
     let replacement_route =
         fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
@@ -1459,51 +1739,41 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     let replacement_route =
         public_sandbox_from_row(replacement_route).expect("valid public sandbox");
     assert!(replacement_route.failure_code.is_none());
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_k8s_executions
-         SET route_activation_id = NULL
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
-    let missing_route = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
-        .await?
-        .expect("sandbox");
-    let missing_route = public_sandbox_from_row(missing_route).expect("valid public sandbox");
-    assert!(missing_route.failure_code.is_none());
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_k8s_executions
-         SET route_activation_id = $2
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(route_activation_id)
-    .execute(&db.pool)
+    publish_failure_episode(
+        &db.pool,
+        node_id,
+        sandbox_id,
+        generation,
+        Some(CURRENT_POD_UID),
+        Some(route_activation_id),
+    )
     .await?;
 
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_k8s_executions
-         SET pod_uid = $2
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(REPLACEMENT_POD_UID)
-    .execute(&db.pool)
-    .await?;
+    // The execution's pod is replaced after the failure was reported.
+    pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+        &db.pool,
+        sandbox_id,
+        generation,
+        Some(REPLACEMENT_POD_UID),
+        None,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the execution records its replacement pod")?;
     let replacement_pod = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
         .await?
         .expect("sandbox");
     let replacement_pod = public_sandbox_from_row(replacement_pod).expect("valid public sandbox");
     assert!(replacement_pod.failure_code.is_none());
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_k8s_executions
-         SET pod_uid = $2
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(CURRENT_POD_UID)
-    .execute(&db.pool)
+    // Then the node reports the replacement pod's failure.
+    publish_failure_episode(
+        &db.pool,
+        node_id,
+        sandbox_id,
+        generation,
+        Some(REPLACEMENT_POD_UID),
+        Some(route_activation_id),
+    )
     .await?;
     let listed = fetch_sandboxes_page(
         &db.pool,
@@ -1548,11 +1818,57 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
             .is_none()
     );
 
+    // An execution with a pod and no route, as one claimed before routes
+    // were published, has no current failure.
+    let legacy_id = SandboxSeed::new("k8s")
+        .insert_started(&db.pool, node_id, true)
+        .await?;
+    let legacy_generation = claim_execution(
+        &db.pool,
+        legacy_id,
+        &format!("space-sbx-{}-legacy", legacy_id.as_uuid().simple()),
+        CURRENT_POD_UID,
+        None,
+    )
+    .await?;
+    fail_published(&db.pool, node_id, legacy_id).await?;
+    publish_observed_status(
+        &db.pool,
+        node_id,
+        legacy_id,
+        "failed",
+        Some(INTERNAL_FAILURE_REASON),
+    )
+    .await?;
+    publish_failure_episode(
+        &db.pool,
+        node_id,
+        legacy_id,
+        legacy_generation,
+        Some(CURRENT_POD_UID),
+        Some(route_activation_id),
+    )
+    .await?;
+    let missing_route = fetch_public_sandbox(
+        &db.pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        PublicSandboxId::from(legacy_id),
+    )
+    .await?
+    .expect("sandbox");
+    let missing_route = public_sandbox_from_row(missing_route).expect("valid public sandbox");
+    assert!(missing_route.failure_code.is_none());
+
+    // A Direct sandbox's failure is matched against its route.
+    let direct_id = SandboxSeed::new("space")
+        .insert_started(&db.pool, direct_node_id, false)
+        .await?;
+    let direct_public_id = PublicSandboxId::from(direct_id);
     let direct_attempt_id = Uuid::now_v7();
     let route = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
-        sandbox_id,
+        direct_id,
         pplx_space_sandbox_model::RouteGeneration::new(1)?,
-        node_id,
+        direct_node_id,
         pplx_space_node_model::NodeManagedBy::Space,
         pplx_space_sandbox_model::ExecutionGeneration::new(CURRENT_EXECUTION_GENERATION)?,
         pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(direct_attempt_id),
@@ -1565,34 +1881,25 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     .await?
     .then_some(())
     .ok_or("the sandbox's first direct route is accepted")?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandboxes SET managed_by = 'space' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    let reap_token = reap_wedged_create(&db.pool, direct_id).await?;
+    publish_observed_status(
+        &db.pool,
+        direct_node_id,
+        direct_id,
+        "failed",
+        Some(INTERNAL_FAILURE_REASON),
+    )
     .await?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE node_facet_observed_status
-         SET observed_payload = jsonb_build_object(
-                 $4::TEXT,
-                 jsonb_build_object(
-                     $5::TEXT, $6::BIGINT,
-                     $7::TEXT, $8::TEXT
-                 )
-             )
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .bind(SANDBOX_FAILURE_EPISODE_KEY)
-    .bind(SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
-    .bind(CURRENT_EXECUTION_GENERATION)
-    .bind(SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY)
-    .bind(direct_attempt_id.to_string())
-    .execute(&db.pool)
+    publish_failure_episode(
+        &db.pool,
+        direct_node_id,
+        direct_id,
+        CURRENT_EXECUTION_GENERATION,
+        None,
+        Some(direct_attempt_id),
+    )
     .await?;
-    let direct = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
+    let direct = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
         .await?
         .expect("sandbox");
     let direct = public_sandbox_from_row(direct).expect("valid public sandbox");
@@ -1601,113 +1908,167 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         Some(SandboxFailureCode::RuntimeFailure)
     );
 
-    let replacement_attempt_id = Uuid::now_v7();
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_direct_route_identities
-         SET activation_attempt_id = $2
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(replacement_attempt_id)
-    .execute(&db.pool)
+    // The failure the node reports belongs to another activation attempt.
+    publish_failure_episode(
+        &db.pool,
+        direct_node_id,
+        direct_id,
+        CURRENT_EXECUTION_GENERATION,
+        None,
+        Some(Uuid::now_v7()),
+    )
     .await?;
     let replacement_attempt =
-        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
+        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
             .await?
             .expect("sandbox");
     let replacement_attempt =
         public_sandbox_from_row(replacement_attempt).expect("valid public sandbox");
     assert!(replacement_attempt.failure_code.is_none());
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_direct_route_identities
-         SET activation_attempt_id = $2
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(direct_attempt_id)
-    .execute(&db.pool)
-    .await?;
 
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_direct_route_identities
-         SET execution_generation = $2
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(CURRENT_EXECUTION_GENERATION - 1)
-    .execute(&db.pool)
+    // The failure the node reports belongs to an earlier execution.
+    publish_failure_episode(
+        &db.pool,
+        direct_node_id,
+        direct_id,
+        CURRENT_EXECUTION_GENERATION - 1,
+        None,
+        Some(direct_attempt_id),
+    )
     .await?;
-    let stale_direct = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
-        .await?
-        .expect("sandbox");
+    let stale_direct =
+        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
+            .await?
+            .expect("sandbox");
     let stale_direct = public_sandbox_from_row(stale_direct).expect("valid public sandbox");
     assert!(stale_direct.failure_code.is_none());
 
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_direct_route_identities
-         SET execution_generation = $2
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(CURRENT_EXECUTION_GENERATION)
-    .execute(&db.pool)
+    publish_failure_episode(
+        &db.pool,
+        direct_node_id,
+        direct_id,
+        CURRENT_EXECUTION_GENERATION,
+        None,
+        Some(direct_attempt_id),
+    )
     .await?;
-
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_observed_states SET status = 'started' WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    publish_observed_status(&db.pool, direct_node_id, direct_id, "started", None).await?;
     let mismatched_status =
-        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
+        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
             .await?
             .expect("sandbox");
     let mismatched_status =
         public_sandbox_from_row(mismatched_status).expect("valid public sandbox");
     assert!(mismatched_status.failure_code.is_none());
 
-    let replacement_node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, replacement_node_id).await?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_observed_states SET status = 'failed' WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    // The node reports the failure again; only the lifecycle decides once the
+    // reap is undone.
+    publish_observed_status(
+        &db.pool,
+        direct_node_id,
+        direct_id,
+        "failed",
+        Some(INTERNAL_FAILURE_REASON),
+    )
     .await?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(replacement_node_id)
-    .execute(&db.pool)
-    .await?;
-    let direct_with_stale_sandbox_node =
-        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
+    let failed_again =
+        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
             .await?
             .expect("sandbox");
-    let direct_with_stale_sandbox_node =
-        public_sandbox_from_row(direct_with_stale_sandbox_node).expect("valid public sandbox");
+    let failed_again = public_sandbox_from_row(failed_again).expect("valid public sandbox");
     assert_eq!(
-        direct_with_stale_sandbox_node.failure_code,
+        failed_again.failure_code,
         Some(SandboxFailureCode::RuntimeFailure)
     );
 
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandboxes
-         SET lifecycle = 'started', active_node_id = $2
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
-    let recovered = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
+    // The reap is undone: the sandbox is started again.
+    pplx_space_sandbox_store::sweeper::undo_reap_command_ready_pending(
+        &db.pool,
+        direct_id,
+        "space",
+        &reap_token,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the reap is undone")?;
+    let recovered = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
         .await?
         .expect("sandbox");
     let recovered = public_sandbox_from_row(recovered).expect("valid public sandbox");
     assert_eq!(recovered.state, SandboxLifecycleState::Running);
     assert!(recovered.failure_code.is_none());
+
+    // A Direct create whose route was stored but whose placement never was,
+    // which the transient-lifecycle sweeper then gave up on: the row is
+    // failed with no node of its own, so its route's node is the one read.
+    let unplaced_id = SandboxSeed::new("space").insert(&db.pool).await?;
+    let unplaced_attempt_id = Uuid::now_v7();
+    let unplaced_route = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+        unplaced_id,
+        pplx_space_sandbox_model::RouteGeneration::new(1)?,
+        direct_node_id,
+        pplx_space_node_model::NodeManagedBy::Space,
+        pplx_space_sandbox_model::ExecutionGeneration::new(CURRENT_EXECUTION_GENERATION)?,
+        pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(unplaced_attempt_id),
+        None,
+    )?;
+    pplx_space_direct_store::route_identities::accept_receipt(
+        &mut *db.pool.acquire().await?,
+        &unplaced_route,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the wedged create's route is accepted")?;
+    // An hour passes with the create still wedged.
+    let aged = sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
+    ))
+    .bind(unplaced_id)
+    .execute(&db.pool)
+    .await?;
+    if aged.rows_affected() != 1 {
+        return Err("the wedged create is aged".into());
+    }
+    pplx_space_sandbox_store::sweeper::fail_aged_candidate(
+        &db.pool,
+        unplaced_id,
+        "space",
+        SandboxLifecycle::Creating,
+        pplx_space_durations::PositiveDuration::new_panic(std::time::Duration::from_secs(600)),
+        pplx_space_sandbox_store::sweeper::FailGuard::Aged,
+    )
+    .await?
+    .ok_or("the sweeper fails the wedged create")?;
+    publish_observed_status(
+        &db.pool,
+        direct_node_id,
+        unplaced_id,
+        "failed",
+        Some(INTERNAL_FAILURE_REASON),
+    )
+    .await?;
+    publish_failure_episode(
+        &db.pool,
+        direct_node_id,
+        unplaced_id,
+        CURRENT_EXECUTION_GENERATION,
+        None,
+        Some(unplaced_attempt_id),
+    )
+    .await?;
+    let unplaced = fetch_public_sandbox(
+        &db.pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        PublicSandboxId::from(unplaced_id),
+    )
+    .await?
+    .expect("sandbox");
+    assert_eq!(unplaced.active_node_id, None);
+    let unplaced = public_sandbox_from_row(unplaced).expect("valid public sandbox");
+    assert_eq!(
+        unplaced.failure_code,
+        Some(SandboxFailureCode::RuntimeFailure)
+    );
     Ok(())
 }
 
@@ -2413,30 +2774,51 @@ fn sandboxes_page_continues_after_a_budget_cut() {
     );
 }
 
-/// Inserts a sandbox directly, as one stored before the input limits could
-/// be, with a single metadata string of `metadata_bytes` bytes.
+/// Inserts a stopped sandbox with a single metadata string of
+/// `metadata_bytes` bytes, as one stored before the input limits could be:
+/// the create verb stores metadata of any size, and the limits apply before
+/// it. The sandbox is created on a Direct node and then stopped, which keeps
+/// its node. Returns the sandbox and when it was created.
 async fn insert_legacy_sandbox(
     pool: &PgPool,
-    created_at: OffsetDateTime,
     metadata_bytes: usize,
-) -> TestDbResult<SandboxId> {
-    let id = SandboxId::new();
-    let metadata = serde_json::json!({ "legacy": "m".repeat(metadata_bytes) });
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, created_at, metadata,
-             network_policy_override_json, network_policy_generation
-         ) VALUES ($1, $2, $3, 'stopped', $4, $5, $6, 1)"
-    ))
-    .bind(id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(created_at)
-    .bind(SqlJson(metadata))
-    .bind(SqlJson(&pplx_space_net_common::NetworkPolicyV1::default()))
-    .execute(pool)
-    .await?;
-    Ok(id)
+    env: std::collections::BTreeMap<String, String>,
+) -> TestDbResult<(SandboxId, OffsetDateTime)> {
+    let mut seed = SandboxSeed::new("space");
+    seed.metadata = [(
+        "legacy".to_string(),
+        pplx_space_sandbox_store::SandboxMetadataValue::String("m".repeat(metadata_bytes)),
+    )]
+    .into();
+    seed.env = env;
+    let id = seed.insert(pool).await?;
+    let node = register_direct_node(pool).await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        id,
+        "started",
+        "on_node",
+        Some(node),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err(format!("sandbox {id}: the create's finalize was refused").into());
+    }
+    pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        pool,
+        id,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the stop is stamped")?;
+    let created_at = pplx_space_sandbox_store::get(pool, id)
+        .await?
+        .ok_or("the sandbox is recorded")?
+        .created_at;
+    Ok((id, created_at))
 }
 
 /// Rows stored before the metadata limits still page within the byte
@@ -2449,17 +2831,22 @@ async fn sandbox_list_query_bounds_the_bytes_it_returns() -> TestDbResult<()> {
     const UNIT: usize = BUDGET as usize / 8;
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
-    let newest = OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
     // Newest first: one row over the whole budget, twelve one-unit rows, then
-    // three small ones.
+    // three small ones. Each is created after the one inserted before it, so
+    // they are inserted oldest first.
     let sizes = std::iter::once(9 * UNIT)
         .chain(std::iter::repeat_n(UNIT, 12))
-        .chain(std::iter::repeat_n(16, 3));
+        .chain(std::iter::repeat_n(16, 3))
+        .collect::<Vec<_>>();
     let mut expected = Vec::new();
-    for (offset, size) in sizes.enumerate() {
-        let created_at = newest - time::Duration::seconds(offset as i64);
-        expected.push(insert_legacy_sandbox(&db.pool, created_at, size).await?);
+    let mut newest = None;
+    for size in sizes.into_iter().rev() {
+        let (id, created_at) = insert_legacy_sandbox(&db.pool, size, Default::default()).await?;
+        expected.push(id);
+        newest = Some(created_at);
     }
+    expected.reverse();
+    let newest = newest.ok_or("the rows are inserted")?;
 
     let mut pages = Vec::new();
     let mut cursor = None;
@@ -2514,23 +2901,19 @@ async fn sandbox_list_query_bounds_the_bytes_it_returns() -> TestDbResult<()> {
 #[tokio::test]
 async fn sandbox_list_budget_ignores_env() -> TestDbResult<()> {
     let db = pg_test_db().await?;
-    let newest = OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
     let mut expected = Vec::new();
-    for offset in 0..3 {
-        let created_at = newest - time::Duration::seconds(offset);
-        let id = insert_legacy_sandbox(&db.pool, created_at, 16).await?;
+    for _ in 0..3 {
         // Were env counted, the three would pass the budget.
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "UPDATE sandboxes SET env = $2 WHERE id = $1"
-        ))
-        .bind(id)
-        .bind(SqlJson(serde_json::json!({
-            "LARGE": "e".repeat(3 * TEST_SANDBOX_LIST_PAGE_BYTES as usize / 8)
-        })))
-        .execute(&db.pool)
-        .await?;
+        let env = [(
+            "LARGE".to_string(),
+            "e".repeat(3 * TEST_SANDBOX_LIST_PAGE_BYTES as usize / 8),
+        )]
+        .into();
+        let (id, _) = insert_legacy_sandbox(&db.pool, 16, env).await?;
         expected.push(id);
     }
+    // Newest first.
+    expected.reverse();
 
     let rows = fetch_sandboxes_page(
         &db.pool,
