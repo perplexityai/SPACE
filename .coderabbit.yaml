@@ -154,15 +154,15 @@ reviews:
           - "crates/l10_foundation/rustls/**"
           - "crates/l10_foundation/guest/**"
           - "crates/l10_foundation/pii/**"
-          # Infrastructure, and the Kind charts, which infra/space/cluster's
-          # chart installs as its subcharts. The rest of the Kind test
-          # environment is left out, because Pull CI's Kind smoke runs it.
+          # Infrastructure outside the Kind test environment, which Pull CI's
+          # Kind smoke runs. infra/space/cluster's chart installs Kind charts
+          # as its subcharts, but only for the reference deployment, so they
+          # are approved on their rating like the rest of infra/space/kind.
           - "infra/space/aws/**"
           - "infra/space/cluster/**"
           - "infra/space/identity/**"
           - "infra/space/observability/**"
           - "infra/space/packer/**"
-          - "infra/space/kind/charts/**"
           - "LICENSE"
           - "SECURITY.md"
 
