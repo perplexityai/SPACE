@@ -48,7 +48,8 @@ pub trait RecheckWakeup: Wakeup {
     /// Whether `node`'s trigger row, claimed or not, has `dead_at` set or
     /// `attempts` above 0, which queueing would revive or reset. Locks an
     /// existing row `FOR UPDATE` until `tx` ends, so the wakeup takes no
-    /// stronger lock.
+    /// stronger lock. A missing row locks nothing, so the wakeup must leave a
+    /// row created held meanwhile as it is.
     fn held<C>(
         &mut self,
         tx: &mut C,
