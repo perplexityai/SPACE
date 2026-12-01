@@ -154,7 +154,7 @@ fn probe_status_is_transient(code: tonic::Code) -> bool {
     )
 }
 
-pub(crate) use pplx_space_substrate::GATEWAY_RETRY_AFTER;
+pub(crate) use pplx_space_substrate::retry_after::GATEWAY_RETRY_AFTER;
 
 /// `Retry-After` for a request that lost a race for a database lock.
 ///

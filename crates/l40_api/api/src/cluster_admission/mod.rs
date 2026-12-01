@@ -31,10 +31,8 @@ use crate::controllers::substrate::{
 };
 use pplx_space_accounts::ClientId;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_substrate::cluster_admission::RETRY_AFTER_FLOOR;
-pub(crate) use pplx_space_substrate::cluster_admission::{
-    capacity_retry_after, jittered_retry_after,
-};
+use pplx_space_substrate::retry_after::RETRY_AFTER_FLOOR;
+pub(crate) use pplx_space_substrate::retry_after::{capacity_retry_after, jittered_retry_after};
 
 mod redis_bucket;
 #[cfg(test)]
@@ -659,7 +657,7 @@ fn rate_limited_retry_after(remaining: f64, refill_rps: f64) -> Duration {
 /// rate and `scripts/tests/smoke-kind-rate-limiters.sh` runs at 0.1, so that
 /// regime is exercised rather than hypothetical.
 ///
-/// [`RETRY_AFTER_CAP`]: pplx_space_substrate::cluster_admission::RETRY_AFTER_CAP
+/// [`RETRY_AFTER_CAP`]: pplx_space_substrate::retry_after::RETRY_AFTER_CAP
 fn earliest_refill(deficit: f64, refill_rps: f64) -> Duration {
     let ratio = deficit / refill_rps;
     // A non-positive ratio from a non-positive *deficit* means there is nothing

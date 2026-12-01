@@ -384,11 +384,11 @@ async fn a_lapsed_member_is_never_revived_past_the_cap() -> TestResult {
     let before_lapse = set.read(&ids).await?;
     tokio::time::sleep(Duration::from_millis(1300)).await;
     assert!(
-        !set.renew(&member(lapsing, "first"), short).await?,
+        !set.renew_in_redis(&member(lapsing, "first"), short).await?,
         "not renewed"
     );
     assert!(
-        !set.swap(&member(lapsing, "first"), SandboxId::new(), short)
+        !set.swap_in_redis(&member(lapsing, "first"), SandboxId::new(), short)
             .await?,
         "not moved"
     );

@@ -9,8 +9,8 @@ use tokio::task::JoinHandle;
 
 use super::{Member, PendingMembers, PendingTiming};
 
-/// How often an attempt renews its member while it runs: a third of the
-/// TTL (10 s of the 30 s), so one missed renewal doesn't let it lapse.
+/// How often an attempt renews its member while it runs: a third of the TTL
+/// its owner configures, so one missed renewal doesn't let it lapse.
 fn renew_interval(timing: PendingTiming) -> Duration {
     timing.ttl / 3
 }
@@ -59,7 +59,8 @@ impl LiveHandoff {
 /// two ways:
 ///
 /// - [`Self::keep`] when the activation succeeded: renewal stops and the
-///   member lapses within one TTL of its last renewal (20 to 30 s), which
+///   member lapses within one TTL of its last renewal (two thirds of a TTL to
+///   a whole one after `keep`), which
 ///   covers the watch delay before the reflectors show the pod.
 /// - Dropping it, on a refusal or a failure before any pod can exist,
 ///   removes this attempt's owner token, so the attempt stops counting at

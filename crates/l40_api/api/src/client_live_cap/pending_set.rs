@@ -196,7 +196,7 @@ impl PendingSet {
 
     /// Push `member`'s expiry out by the TTL. `false` once the owner no longer
     /// holds a live member: released, forgotten by a teardown, or lapsed.
-    pub(super) async fn renew(
+    pub(super) async fn renew_in_redis(
         &self,
         member: &Member<'_>,
         timing: PendingTiming,
@@ -215,7 +215,10 @@ impl PendingSet {
     }
 
     /// Remove `member`'s owner. The member goes with its last owner.
-    pub(super) async fn release(&self, member: &Member<'_>) -> Result<(), PendingSetError> {
+    pub(super) async fn release_in_redis(
+        &self,
+        member: &Member<'_>,
+    ) -> Result<(), PendingSetError> {
         let _: i64 = self
             .invoke(vec![
                 "release".into(),
@@ -228,7 +231,7 @@ impl PendingSet {
     }
 
     /// Move `member`'s owner to sandbox `to`, without a cap check.
-    pub(super) async fn swap(
+    pub(super) async fn swap_in_redis(
         &self,
         member: &Member<'_>,
         to: SandboxId,
@@ -278,11 +281,11 @@ impl PendingMembers for PendingSet {
         member: &'a Member<'a>,
         timing: PendingTiming,
     ) -> PendingFuture<'a, bool> {
-        Box::pin(async move { Ok(PendingSet::renew(self, member, timing).await?) })
+        Box::pin(async move { Ok(PendingSet::renew_in_redis(self, member, timing).await?) })
     }
 
     fn release<'a>(&'a self, member: &'a Member<'a>) -> PendingFuture<'a, ()> {
-        Box::pin(async move { Ok(PendingSet::release(self, member).await?) })
+        Box::pin(async move { Ok(PendingSet::release_in_redis(self, member).await?) })
     }
 
     fn swap<'a>(
@@ -291,6 +294,6 @@ impl PendingMembers for PendingSet {
         to: SandboxId,
         timing: PendingTiming,
     ) -> PendingFuture<'a, bool> {
-        Box::pin(async move { Ok(PendingSet::swap(self, member, to, timing).await?) })
+        Box::pin(async move { Ok(PendingSet::swap_in_redis(self, member, to, timing).await?) })
     }
 }

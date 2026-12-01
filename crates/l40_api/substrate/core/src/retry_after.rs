@@ -1,13 +1,19 @@
+//! The `Retry-After` hints substrate refusals and shed activations carry.
+
 use std::time::Duration;
 
 use rand::RngExt as _;
 
-use crate::GATEWAY_RETRY_AFTER;
+/// `Retry-After` hint attached to the structured response returned when a wait
+/// exhausts the budget. The node keeps converging in the background, so a
+/// short delay is enough for a follow-up to reach a ready sandbox.
+pub const GATEWAY_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// Smallest `Retry-After` the header can carry, and so the floor of every hint
 /// this module produces: delay-seconds form is an integer, and
-/// `controllers::retry_after_header_value` rounds a fractional remainder up and
-/// clamps to `1`. Deliberately the same floor, for the same reason, as
+/// `pplx-space-api`'s `controllers::retry_after_header_value` rounds a
+/// fractional remainder up and clamps to `1`. Deliberately the same floor, for
+/// the same reason, as `pplx-space-api`'s
 /// `controllers::substrate::LOCK_CONTENTION_RETRY_AFTER` — its doc carries the
 /// argument in full.
 pub const RETRY_AFTER_FLOOR: Duration = Duration::from_secs(1);
@@ -24,13 +30,14 @@ pub const RETRY_AFTER_FLOOR: Duration = Duration::from_secs(1);
 /// stated here as a comparison against what a converging sandbox waits: that
 /// bound is a clamp ceiling on some paths and a flat hint on others, so any
 /// short version of the comparison is wrong about one of them. Read
-/// `GATEWAY_RETRY_AFTER` and `RESTORE_RETRY_AFTER_FLOOR` in
-/// `controllers::substrate` for what those paths actually advertise.
+/// [`GATEWAY_RETRY_AFTER`] in this module and `RESTORE_RETRY_AFTER_FLOOR` in
+/// `pplx-space-api`'s `controllers::substrate` for what those paths actually
+/// advertise.
 ///
 /// The cost of deriving it: a wait-budget constant now also sets a
 /// load-shedding spread, since narrowing `GATEWAY_RETRY_AFTER` narrows the
 /// number of cohorts a shed population splits into. One test makes that noisy
-/// rather than silent —
+/// rather than silent — `pplx-space-api`'s `cluster_admission` test
 /// `retry_after_hint_spreads_over_every_whole_second_from_one_to_five` oracles
 /// against the literal `{1s..=5s}` as a *set*, so any move fails it. Note the
 /// cluster-controller dispatcher's cross-crate `1s..=5s` bound does not: it
@@ -75,17 +82,19 @@ const _: () = assert!(
 ///
 /// * **The bound is Postgres's `timestamp` range, not integer saturation.** The
 ///   async requeue writes this as `NOW() + make_interval(secs => …)` in
-///   `public_operations`, and that statement fails — abandoning the requeue
+///   `pplx-space-api`'s `public_operations`, and that statement fails — abandoning the requeue
 ///   rather than pacing it — from roughly 9.2e12 seconds upward, about a million
 ///   times lower than where `duration_secs_i64` saturates. So a `== u64::MAX`
 ///   check is *not* an equivalent guard.
-/// * **This ceiling can outrank `earliest_refill`'s token-arrival guarantee,
+/// * **This ceiling can outrank `pplx-space-api`'s `earliest_refill`'s
+///   token-arrival guarantee,
 ///   and it wins.** Once
 ///   the honest wait exceeds the cap, the caller is told to return before its
 ///   token can exist. Accepted: a limiter admitting less than one activation an
 ///   hour is closed for practical purposes, and one futile retry per hour beats
 ///   the hot loop an un-paced hint would cause.
 ///
+/// `pplx-space-api`'s `cluster_admission` tests
 /// `the_cap_is_the_only_reason_a_caller_returns_before_its_token` and
 /// `an_unusable_refill_rate_is_capped_without_flattening_the_jitter` pin the
 /// second, with the worked numbers — read them there rather than deriving them
@@ -129,7 +138,8 @@ pub fn jittered_retry_after(earliest: Duration) -> Duration {
 /// window's ends are pinned by an exact test rather than a statistical one.
 ///
 /// Takes whole seconds from `earliest` and discards any remainder, which is the
-/// *opposite* direction from `earliest_refill`'s deliberate round-up — so a
+/// *opposite* direction from `pplx-space-api`'s `earliest_refill`'s deliberate
+/// round-up — so a
 /// fractional `earliest` would shorten the hint. Safe only because both callers
 /// pass whole seconds; a third caller must round before calling, not after.
 ///
@@ -141,9 +151,10 @@ pub fn jittered_retry_after(earliest: Duration) -> Duration {
 ///
 /// Whole seconds throughout, because both consumers of the hint are
 /// integer-seconds and they truncate in *opposite* directions: the header rounds
-/// a fractional remainder up and clamps to `1`
-/// (`controllers::retry_after_header_value`), while the async create path
-/// truncates down through `duration_secs_i64` in `public_operations`, which is
+/// a fractional remainder up and clamps to `1` (`pplx-space-api`'s
+/// `controllers::retry_after_header_value`), while the async create path
+/// truncates down through `duration_secs_i64` in `pplx-space-api`'s
+/// `public_operations`, which is
 /// `as_secs()` — so a sub-second hint would set `next_attempt_at = NOW()` and
 /// turn backpressure into an immediate re-claim.
 pub fn retry_after_with_jitter(earliest: Duration, jitter: Duration) -> Duration {

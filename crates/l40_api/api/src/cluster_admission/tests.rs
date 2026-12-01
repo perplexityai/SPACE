@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
-use pplx_space_substrate::cluster_admission::{
+use pplx_space_substrate::retry_after::{
     RETRY_AFTER_CAP, RETRY_AFTER_JITTER, retry_after_with_jitter,
 };
 use sqlx::PgPool;
