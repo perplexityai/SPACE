@@ -339,10 +339,7 @@ async fn settled_answers_are_left_for_the_outcome_path_at_any_age() -> TestResul
         (unowned, vec![SlotOutcome::Applying], Verdict::Unowned),
         (
             Census::Complete,
-            vec![
-                SlotOutcome::Verified,
-                SlotOutcome::Unknown(UnknownReason::Ineligible),
-            ],
+            vec![SlotOutcome::Verified],
             Verdict::Match,
         ),
     ];
@@ -666,9 +663,10 @@ async fn racing_checks_ask_once_and_a_pause_first_stops_them() -> TestResult {
 
 /// Catches a census incomplete for a reason other than ownership, or a slot
 /// unknown for a reason other than ineligibility, taken as a match rather
-/// than waited on while it settles.
+/// than waited on while it settles, and an ineligible slot not taken as one.
 #[tokio::test(flavor = "current_thread")]
 async fn incomplete_answers_settle_rather_than_match() -> TestResult {
+    use UnknownReason as R;
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -679,29 +677,48 @@ async fn incomplete_answers_settle_rather_than_match() -> TestResult {
         gaps,
         extra_namespaces,
     };
+    // Every reason in a complete census, classified here and listed below: a
+    // new one fails to compile until it is classified. Ineligible is last: a
+    // match leaves the lease in flight, so a later case couldn't lease the
+    // target.
+    let verdict = |reason| match reason {
+        R::Ineligible => Some(Verdict::Match),
+        R::NamespaceMissing | R::NamespaceUnreadable | R::TableUnreadable | R::Unconfirmed => None,
+    };
+    let reasons = [
+        R::NamespaceMissing,
+        R::NamespaceUnreadable,
+        R::TableUnreadable,
+        R::Unconfirmed,
+        R::Ineligible,
+    ];
     let cases = [
         (
             incomplete(vec![CensusGap::ListingFailed], 0),
             SlotOutcome::Verified,
+            None,
         ),
-        (incomplete(Vec::new(), 1), SlotOutcome::Verified),
+        (incomplete(Vec::new(), 1), SlotOutcome::Verified, None),
+    ]
+    .into_iter()
+    .chain(reasons.map(|reason| {
         (
             Census::Complete,
-            SlotOutcome::Unknown(UnknownReason::Unconfirmed),
-        ),
-    ];
-    for (census, outcome) in cases {
+            SlotOutcome::Unknown(reason),
+            verdict(reason),
+        )
+    }));
+    for (census, outcome, expected) in cases {
         let target = due(&db.pool, rollout).await?;
         let question = opened(&db.pool, &target).await?;
         let answer = report(&db.pool, rollout, question, census, &[outcome]).await?;
         accepted(&db.pool, node, &answer).await?;
-        assert_eq!(
-            checked(&db.pool, &target).await?,
-            Check::Waiting(Wait::Settling {
-                round: question.round
-            }),
-            "{outcome:?}"
-        );
+        let seen = match checked(&db.pool, &target).await? {
+            Check::Evidence(evidence) if evidence.round == question.round => Some(evidence.verdict),
+            Check::Waiting(Wait::Settling { round }) if round == question.round => None,
+            other => panic!("{outcome:?}: {other:?}"),
+        };
+        assert_eq!(seen, expected, "{outcome:?}");
     }
     Ok(())
 }
