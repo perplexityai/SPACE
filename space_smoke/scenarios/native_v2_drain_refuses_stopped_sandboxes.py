@@ -43,8 +43,9 @@ def v2_drain_refuses_stopped_sandboxes(test: smoke.CommandSandboxFixture) -> Non
     `:force-kill`, each of a different one of them, is each refused with the
     drain's retryable 503, and each keeps running there. One the API
     accepted is retried on that refusal until its retry budget runs out, and
-    then fails `service_unavailable` with `cause: node_draining_v2`. Once
-    undrained, a `:stop` goes through."""
+    then fails `service_unavailable` with `cause: node_draining_v2` and the
+    refusal as its message, never still pending. Once undrained, a `:stop`
+    goes through."""
 
     drain = test.drain_v2
 

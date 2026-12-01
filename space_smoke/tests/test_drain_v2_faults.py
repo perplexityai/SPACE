@@ -482,11 +482,19 @@ class StoppedSandboxes(unittest.TestCase):
 
     @staticmethod
     def _refused(*, operation_state: str = "queued", code: str | None = None, cause: str | None = None,
-                 progress: tuple[str, ...] = ()) -> dict[str, Any]:
+                 progress: tuple[str, ...] = (), error_message: str | None = None) -> dict[str, Any]:
         """A stop `request_stop` followed: `progress` as it kept it, the
-        operation's own `progress_message` its last."""
+        operation's own `progress_message` its last. A terminal error's
+        `message` is the controller's error, as the API records it: the
+        first progress unless `error_message` says otherwise."""
 
-        error = None if cause is None else {"reason": "retry_attempts_exhausted", "cause": cause}
+        if error_message is None and progress:
+            error_message = progress[0]
+        error = (
+            None
+            if cause is None
+            else {"reason": "retry_attempts_exhausted", "cause": cause, "message": error_message}
+        )
         return {
             "verb": "stop",
             "refusals": [],
@@ -550,6 +558,32 @@ class StoppedSandboxes(unittest.TestCase):
         ):
             with self.subTest(answer=answer):
                 self.assertFalse(stop_refused_by_the_drain(answer))
+
+    def test_a_stop_followed_for_its_whole_budget_counts_only_once_failed_with_the_stops_refusal(self) -> None:
+        message = f"sandbox cannot stop yet: ...; {STOP_REFUSAL_TEXT}, or delete the sandbox"
+        ran_out = self._refused(
+            operation_state="failed",
+            code=drain_v2.DRAIN_WAIT_CODE,
+            cause=drain_v2.DRAIN_WAIT_CAUSE,
+            progress=(message, f"retry attempts exhausted after 16 attempt(s): {message}"),
+        )
+        pending = self._refused(progress=(message,))
+        self.assertTrue(stop_refused_by_the_drain(ran_out, full_budget=True))
+        # Still pending after the whole budget: retried without spending it.
+        self.assertFalse(stop_refused_by_the_drain(pending, full_budget=True))
+        self.assertTrue(stop_refused_by_the_drain(pending))
+        # A different drain wait ran out: a wake's, whose terminal error isn't
+        # the stop's refusal, whatever its progress said.
+        wake = self._refused(
+            operation_state="failed",
+            code=drain_v2.DRAIN_WAIT_CODE,
+            cause=drain_v2.DRAIN_WAIT_CAUSE,
+            progress=(message,),
+            error_message=f"sandbox cannot be woken yet: its node is draining; {GATE_RETRY_TEXT}",
+        )
+        for full_budget in (True, False):
+            with self.subTest(full_budget=full_budget):
+                self.assertFalse(stop_refused_by_the_drain(wake, full_budget=full_budget))
 
     def test_an_unknown_stop_verb_asks_nothing(self) -> None:
         drain, _ = _assertions()
