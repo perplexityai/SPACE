@@ -1557,6 +1557,9 @@ fn begin_artifact_backup_request(
             pplx_space_snapshot_model::ArtifactOrigin::Fork => {
                 pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Fork as i32
             }
+            pplx_space_snapshot_model::ArtifactOrigin::Archive => {
+                pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Archive as i32
+            }
         },
         snapshot_name: request.snapshot_name.map(str::to_owned),
         execution: Some(request.execution.execution().into()),

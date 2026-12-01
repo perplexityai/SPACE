@@ -406,7 +406,7 @@ impl SnapshotStorageLocationRecord {
     }
 }
 
-/// Typed artifact-backup identity attached to a snapshot record.
+/// Typed artifact identity attached to a snapshot record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotArtifact {
     local_artifact_id: Option<LocalArtifactId>,
@@ -424,8 +424,11 @@ pub enum SnapshotArtifactIdentityError {
     #[error("snapshot name is only valid for snapshot origin")]
     UnexpectedSnapshotName,
 
-    #[error("artifact origin requires a local artifact ID unless it is fork")]
+    #[error("artifact origin requires a local artifact ID unless it is fork or archive")]
     MissingLocalArtifactId,
+
+    #[error("archive origin requires a disk artifact without a local artifact ID")]
+    InvalidArchiveIdentity,
 }
 
 impl SnapshotArtifact {
@@ -443,7 +446,11 @@ impl SnapshotArtifact {
             (ArtifactOrigin::Snapshot, true) | (_, false) => {}
             (_, true) => return Err(SnapshotArtifactIdentityError::UnexpectedSnapshotName),
         }
-        if local_artifact_id.is_none() && origin != ArtifactOrigin::Fork {
+        if origin == ArtifactOrigin::Archive {
+            if kind != ArtifactKind::Disk || local_artifact_id.is_some() {
+                return Err(SnapshotArtifactIdentityError::InvalidArchiveIdentity);
+            }
+        } else if local_artifact_id.is_none() && origin != ArtifactOrigin::Fork {
             return Err(SnapshotArtifactIdentityError::MissingLocalArtifactId);
         }
         Ok(Self {

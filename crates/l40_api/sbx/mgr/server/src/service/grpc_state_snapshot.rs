@@ -1130,22 +1130,28 @@ impl SandboxManagerService {
                     }
                 },
             ),
-            current_local_artifact_origin: sandbox.current_local_artifact_origin.map(|origin| {
-                match origin {
-                    pplx_space_snapshot_model::ArtifactOrigin::Stop => {
-                        crate::proto::ArtifactOrigin::Stop as i32
-                    }
-                    pplx_space_snapshot_model::ArtifactOrigin::Suspend => {
-                        crate::proto::ArtifactOrigin::Suspend as i32
-                    }
-                    pplx_space_snapshot_model::ArtifactOrigin::Snapshot => {
-                        crate::proto::ArtifactOrigin::Snapshot as i32
-                    }
-                    pplx_space_snapshot_model::ArtifactOrigin::Fork => {
-                        crate::proto::ArtifactOrigin::Fork as i32
-                    }
-                }
-            }),
+            current_local_artifact_origin: sandbox
+                .current_local_artifact_origin
+                .map(|origin| {
+                    Ok(match origin {
+                        pplx_space_snapshot_model::ArtifactOrigin::Stop => {
+                            crate::proto::ArtifactOrigin::Stop as i32
+                        }
+                        pplx_space_snapshot_model::ArtifactOrigin::Suspend => {
+                            crate::proto::ArtifactOrigin::Suspend as i32
+                        }
+                        pplx_space_snapshot_model::ArtifactOrigin::Snapshot => {
+                            crate::proto::ArtifactOrigin::Snapshot as i32
+                        }
+                        pplx_space_snapshot_model::ArtifactOrigin::Fork => {
+                            crate::proto::ArtifactOrigin::Fork as i32
+                        }
+                        pplx_space_snapshot_model::ArtifactOrigin::Archive => {
+                            return Err(Status::internal("archive artifacts are not node-local"));
+                        }
+                    })
+                })
+                .transpose()?,
             execution: sandbox
                 .execution_metadata
                 .as_ref()

@@ -714,7 +714,7 @@ impl From<ArtifactKind> for String {
     }
 }
 
-/// Operation that published an immutable local artifact.
+/// Operation that published an immutable snapshot artifact.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -723,6 +723,7 @@ pub enum ArtifactOrigin {
     Suspend,
     Snapshot,
     Fork,
+    Archive,
 }
 
 impl ArtifactOrigin {
@@ -732,12 +733,13 @@ impl ArtifactOrigin {
             Self::Suspend => "suspend",
             Self::Snapshot => "snapshot",
             Self::Fork => "fork",
+            Self::Archive => "archive",
         }
     }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
-#[error("unknown artifact origin: {0:?}; expected stop, suspend, snapshot, or fork")]
+#[error("unknown artifact origin: {0:?}; expected stop, suspend, snapshot, fork, or archive")]
 pub struct ArtifactOriginParseError(String);
 
 impl fmt::Display for ArtifactOrigin {
@@ -755,6 +757,7 @@ impl FromStr for ArtifactOrigin {
             "suspend" => Ok(Self::Suspend),
             "snapshot" => Ok(Self::Snapshot),
             "fork" => Ok(Self::Fork),
+            "archive" => Ok(Self::Archive),
             other => Err(ArtifactOriginParseError(other.to_owned())),
         }
     }

@@ -1286,6 +1286,7 @@ const (
 	ArtifactOrigin_ARTIFACT_ORIGIN_SUSPEND     ArtifactOrigin = 2
 	ArtifactOrigin_ARTIFACT_ORIGIN_SNAPSHOT    ArtifactOrigin = 3
 	ArtifactOrigin_ARTIFACT_ORIGIN_FORK        ArtifactOrigin = 4
+	ArtifactOrigin_ARTIFACT_ORIGIN_ARCHIVE     ArtifactOrigin = 5 // Remote-only disk artifact.
 )
 
 // Enum value maps for ArtifactOrigin.
@@ -1296,6 +1297,7 @@ var (
 		2: "ARTIFACT_ORIGIN_SUSPEND",
 		3: "ARTIFACT_ORIGIN_SNAPSHOT",
 		4: "ARTIFACT_ORIGIN_FORK",
+		5: "ARTIFACT_ORIGIN_ARCHIVE",
 	}
 	ArtifactOrigin_value = map[string]int32{
 		"ARTIFACT_ORIGIN_UNSPECIFIED": 0,
@@ -1303,6 +1305,7 @@ var (
 		"ARTIFACT_ORIGIN_SUSPEND":     2,
 		"ARTIFACT_ORIGIN_SNAPSHOT":    3,
 		"ARTIFACT_ORIGIN_FORK":        4,
+		"ARTIFACT_ORIGIN_ARCHIVE":     5,
 	}
 )
 
@@ -16884,13 +16887,14 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\fArtifactKind\x12\x1d\n" +
 	"\x19ARTIFACT_KIND_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12ARTIFACT_KIND_DISK\x10\x01\x12\x16\n" +
-	"\x12ARTIFACT_KIND_FULL\x10\x02*\xa0\x01\n" +
+	"\x12ARTIFACT_KIND_FULL\x10\x02*\xbd\x01\n" +
 	"\x0eArtifactOrigin\x12\x1f\n" +
 	"\x1bARTIFACT_ORIGIN_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14ARTIFACT_ORIGIN_STOP\x10\x01\x12\x1b\n" +
 	"\x17ARTIFACT_ORIGIN_SUSPEND\x10\x02\x12\x1c\n" +
 	"\x18ARTIFACT_ORIGIN_SNAPSHOT\x10\x03\x12\x18\n" +
-	"\x14ARTIFACT_ORIGIN_FORK\x10\x04*\x95\x01\n" +
+	"\x14ARTIFACT_ORIGIN_FORK\x10\x04\x12\x1b\n" +
+	"\x17ARTIFACT_ORIGIN_ARCHIVE\x10\x05*\x95\x01\n" +
 	"\x15RuntimeUpgradeOutcome\x12'\n" +
 	"#RUNTIME_UPGRADE_OUTCOME_UNSPECIFIED\x10\x00\x12$\n" +
 	" RUNTIME_UPGRADE_OUTCOME_UPGRADED\x10\x01\x12-\n" +

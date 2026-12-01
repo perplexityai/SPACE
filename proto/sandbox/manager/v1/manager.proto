@@ -1293,6 +1293,7 @@ enum ArtifactOrigin {
   ARTIFACT_ORIGIN_SUSPEND = 2;
   ARTIFACT_ORIGIN_SNAPSHOT = 3;
   ARTIFACT_ORIGIN_FORK = 4;
+  ARTIFACT_ORIGIN_ARCHIVE = 5; // Remote-only disk artifact.
 }
 
 message PublishedArtifact {

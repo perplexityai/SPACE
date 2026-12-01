@@ -181,10 +181,30 @@ pub struct SnapshotMeta {
     pub local_artifact_id: Option<LocalArtifactId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_kind: Option<ArtifactKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_sidecar_artifact_origin"
+    )]
     pub artifact_origin: Option<ArtifactOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_snapshot_name: Option<SnapshotName>,
+}
+
+fn deserialize_sidecar_artifact_origin<'de, D>(
+    deserializer: D,
+) -> Result<Option<ArtifactOrigin>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let origin = serde::Deserialize::deserialize(deserializer)?;
+    // No node path reads archive sidecars yet.
+    if origin == Some(ArtifactOrigin::Archive) {
+        return Err(serde::de::Error::custom(
+            "archive artifact origin is not supported in sidecars",
+        ));
+    }
+    Ok(origin)
 }
 
 pub const SNAPSHOT_METADATA_VERSION: u32 = 2;

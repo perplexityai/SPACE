@@ -756,7 +756,7 @@ fn snapshot_meta_artifact_identity_is_typed_but_wire_compatible() {
     meta.artifact_snapshot_name = Some(snapshot_name.clone());
 
     let json = serde_json::to_string(&meta).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(
         value["local_artifact_id"].as_str(),
         Some(local_artifact_id.to_string().as_str())
@@ -768,7 +768,12 @@ fn snapshot_meta_artifact_identity_is_typed_but_wire_compatible() {
 
     let parsed: SnapshotMeta = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.local_artifact_id, Some(local_artifact_id));
+    assert_eq!(parsed.artifact_origin, Some(ArtifactOrigin::Snapshot));
     assert_eq!(parsed.artifact_snapshot_name, Some(snapshot_name));
+
+    value["artifact_origin"] = serde_json::json!("archive");
+    serde_json::from_value::<SnapshotMeta>(value)
+        .expect_err("node sidecars must reject archive origins");
 }
 
 #[test]

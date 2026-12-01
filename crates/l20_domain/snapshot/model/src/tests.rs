@@ -105,6 +105,7 @@ fn artifact_origin_round_trips_through_wire_string() {
         ArtifactOrigin::Suspend,
         ArtifactOrigin::Snapshot,
         ArtifactOrigin::Fork,
+        ArtifactOrigin::Archive,
     ] {
         assert_eq!(ArtifactOrigin::from_str(origin.as_str()).unwrap(), origin);
         assert_eq!(origin.to_string(), origin.as_str());

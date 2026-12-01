@@ -25,6 +25,57 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 #[tokio::test(flavor = "current_thread")]
+async fn archive_snapshot_round_trips_without_local_identity() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation)
+         VALUES ($1, $2, $3, 1)"
+    ))
+    .bind(sandbox_id)
+    .bind(SEEDED_USER_ID)
+    .bind(SEEDED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+
+    let snapshot_id = SnapshotId::new();
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (id, sandbox_id, type, state, artifact_kind, artifact_origin, org_id)
+         VALUES ($1, $2, 'disk', 'ready', 'disk', 'archive', $3)"
+    ))
+    .bind(snapshot_id)
+    .bind(sandbox_id)
+    .bind(SEEDED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+
+    let snapshot = get(&db.pool, snapshot_id).await?.expect("archive exists");
+    let artifact = snapshot.artifact().expect("archive artifact exists");
+    assert_eq!(snapshot.kind(), SnapshotKind::Disk);
+    assert_eq!(artifact.kind(), ArtifactKind::Disk);
+    assert_eq!(artifact.origin(), ArtifactOrigin::Archive);
+    assert_eq!(artifact.local_artifact_id(), None);
+
+    let error = sqlx::query(sql!(
+        "UPDATE snapshots SET local_artifact_id = $1 WHERE id = $2"
+    ))
+    .bind(LocalArtifactId::new())
+    .bind(snapshot_id)
+    .execute(&db.pool)
+    .await
+    .expect_err("an archive cannot have a local artifact ID");
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|error| error.constraint()),
+        Some("snapshots_artifact_identity_check")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn snapshot_catalog_store_contract() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
