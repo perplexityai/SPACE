@@ -302,6 +302,109 @@ pub fn artifact_has_durable_copy(
     )
 }
 
+/// Returns an `EXISTS(...)` SQL fragment evaluating to TRUE iff the catalog
+/// holds the full local artifact `artifact_id` of `sandbox_id` as a
+/// `type='full'`, `state='ready'` snapshot of exactly that artifact
+/// (`local_artifact_id`, `artifact_kind='full'`) with a storage location
+/// that has not been orphaned.
+///
+/// Necessary, not sufficient, for a wake to restore it: whether a wake
+/// would pick it is [`wake_selects_artifact`]. Like
+/// [`artifact_has_durable_copy`], the arguments are SQL expressions, not a
+/// table alias; `idx_snapshots_ready_local_artifact` serves the probe.
+pub fn full_artifact_restorable(sandbox_id: &str, artifact_id: &str) -> String {
+    let matches_artifact = snapshot_matches_artifact("restorable", artifact_id, "'full'");
+    let durable = snapshot_has_durable_copy("restorable");
+    format!(
+        "EXISTS (\n\
+             SELECT 1\n\
+               FROM snapshots restorable\n\
+              WHERE restorable.sandbox_id = {sandbox_id}\n\
+                AND restorable.type = 'full'\n\
+                AND {matches_artifact}\n\
+                AND {durable}\n\
+         )"
+    )
+}
+
+/// Returns an `EXISTS(...)` SQL fragment evaluating to TRUE iff a user wake
+/// of the `sandboxes` row aliased as `sandbox_alias` would restore exactly
+/// the full local artifact `artifact_id` from the catalog, by either suspend
+/// restore selector.
+///
+/// The snapshot (`selected`) is a `type='full'` snapshot of exactly that
+/// artifact (`local_artifact_id`, `artifact_kind='full'`) with a durable
+/// copy ([`snapshot_has_durable_copy`]) that
+/// - is the row's current local artifact when the row marks one
+///   ([`snapshot_is_current_local_artifact`]), the identity the
+///   placement-fresh selector restores a marked row by;
+/// - was taken at or after the row's placement clock
+///   (`placement_changed_at`): the floor the restore-retry window applies
+///   once a user wake claims the row (the claim moves `lifecycle_changed_at`
+///   to now and leaves the placement clock) and the placement-fresh
+///   selector applies to a markerless row;
+/// - is the sandbox's newest full snapshot in any state but a failed retry
+///   of its own artifact ([`no_newer_full_snapshot_ignoring_failed_retry`]),
+///   which makes it the restore-retry window's choice and the placement-fresh
+///   selector's newest.
+///
+/// A ready copy of another artifact never stands in for `artifact_id`.
+/// `artifact_id` is a SQL expression, not an alias.
+pub fn wake_selects_artifact(sandbox_alias: &str, artifact_id: &str) -> String {
+    let selected = wake_selected_artifact_snapshot(sandbox_alias, artifact_id);
+    format!(
+        "EXISTS (\n\
+             SELECT 1\n\
+               FROM snapshots selected\n\
+              WHERE {selected}\n\
+         )"
+    )
+}
+
+/// Returns a scalar SQL subquery: the storage connection string, unvalidated,
+/// a user wake would load for the `sandboxes` row aliased as `sandbox_alias`
+/// when it would restore exactly `artifact_id` ([`wake_selects_artifact`]),
+/// newest first as the selectors order; NULL otherwise. The wake parses
+/// what it loads and refuses a string that isn't a storage URI, so a caller
+/// that stands in for a wake must parse it too.
+pub fn wake_selected_storage_uri(sandbox_alias: &str, artifact_id: &str) -> String {
+    let selected = wake_selected_artifact_snapshot(sandbox_alias, artifact_id);
+    format!(
+        "(\n\
+             SELECT selected_storage.storage_connection_string\n\
+               FROM snapshots selected\n\
+               JOIN snapshot_storage_locations selected_storage\n\
+                 ON selected_storage.snapshot_id = selected.id\n\
+                AND selected_storage.orphaned_at IS NULL\n\
+              WHERE {selected}\n\
+              ORDER BY selected.timestamp DESC, selected.id DESC\n\
+              LIMIT 1\n\
+         )"
+    )
+}
+
+/// The conditions over the snapshot aliased `selected` that make it what a
+/// user wake of `sandbox_alias` loads, and exactly `artifact_id`: the body
+/// shared by [`wake_selects_artifact`] and [`wake_selected_storage_uri`].
+fn wake_selected_artifact_snapshot(sandbox_alias: &str, artifact_id: &str) -> String {
+    let matches_artifact = snapshot_matches_artifact("selected", artifact_id, "'full'");
+    let durable = snapshot_has_durable_copy("selected");
+    let current = snapshot_is_current_local_artifact(sandbox_alias, "selected");
+    let newest = no_newer_full_snapshot_ignoring_failed_retry(sandbox_alias, "selected");
+    format!(
+        "selected.sandbox_id = {sandbox_alias}.id\n\
+                AND selected.type = 'full'\n\
+                AND {matches_artifact}\n\
+                AND {durable}\n\
+                AND ({sandbox_alias}.current_local_artifact_id IS NULL OR {current})\n\
+                AND (\n\
+                    {sandbox_alias}.placement_changed_at IS NULL\n\
+                    OR selected.timestamp >= {sandbox_alias}.placement_changed_at\n\
+                )\n\
+                AND {newest}"
+    )
+}
+
 /// Returns a boolean SQL fragment evaluating to TRUE iff the snapshot aliased
 /// as `snapshot_alias` has a durable copy: it is `state='ready'` and has a
 /// storage location that has not been orphaned.

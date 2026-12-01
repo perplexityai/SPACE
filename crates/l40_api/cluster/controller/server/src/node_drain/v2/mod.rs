@@ -80,17 +80,17 @@
 //!    which the status then says. An answer that isn't a drain report under
 //!    the generation goes to `drain_last_error` and the loop records nothing
 //!    from it.
-//!    Otherwise record each evacuation the node reports: a suspended one
-//!    once the row reads `suspended` and the catalog holds its snapshot
-//!    ready, writing nothing (its next call restores it elsewhere). One
-//!    default-deny answer decides it
+//!    Otherwise record each evacuation the node reports, by one
+//!    default-deny answer for the whole report, driven by the reported ids
 //!    (`pplx_space_sandbox_store::drain_terminate::evacuation_verdict`): a
-//!    row it doesn't release by name, one in a lifecycle that isn't settled,
-//!    not homed on another node, among them, isn't recorded. A v2
-//!    drain doesn't move a stopped sandbox: the node reports one pending,
-//!    and a stopped disk reported evacuated is never recorded, so the drain
-//!    isn't finished. The loop writes no sandbox row while it drains. The
-//!    report is stored in
+//!    suspended sandbox is recorded only once a user wake would restore
+//!    exactly the artifact the node reported from the catalog (a ready copy
+//!    of another artifact never stands in), and any other only once it is
+//!    gone or terminal, or runs on an execution bound to a named other node.
+//!    No row the node doesn't list is read. A v2 drain doesn't move a stopped
+//!    sandbox: the node reports one pending, and a stopped disk reported
+//!    evacuated is never recorded, so the drain isn't finished. The loop
+//!    writes no sandbox row while it drains. The report is stored in
 //!    `drain_status`, each recorded evacuation is added to
 //!    `evacuated_total`, and each pending entry the node reports running,
 //!    but for a warm-pool member, to `observed_running`. A drain the loop
@@ -118,13 +118,15 @@
 //!    `DrainNode` call, whose report is recorded as a draining one's. Only
 //!    an answer with nothing pending or blocked lets the loop fence, so a
 //!    node that still holds a stopped sandbox, which it reports pending, is
-//!    never fenced: the terminate transaction, under the node's row lock,
+//!    never fenced, and every sandbox it lists finished must be recorded,
+//!    by the evacuation verdict. The terminate transaction, under the node's
+//!    row lock, on the Kubernetes UID and recorded instance the tick listed,
 //!    cleans up the references of the rows that no longer need the node, the
 //!    only sandbox-row writes the loop makes (the durable suspended rows
 //!    naming it are released, their executions retired, and counted in
 //!    `evacuated_total`: `pplx_space_sandbox_store::drain_terminate`),
-//!    requires that nothing
-//!    names the node (whose blockers go to `drain_last_error`), and records
+//!    requires that nothing names the node (whose blockers go to
+//!    `drain_last_error`), and records
 //!    the instance to terminate, `node_k8s.instance_id`, as the fence
 //!    (`drain_status.terminate_instance`). Any other outcome, a failed call
 //!    (an unreadable seal among them) or a report that isn't finished, fences
@@ -690,12 +692,12 @@ impl V2LoopState {
 /// What recording one reported evacuation found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvacuationRecord {
-    /// Nothing more to do for it: its row reads `suspended` on the reported
-    /// snapshot, or the sandbox has moved on.
+    /// The sandbox no longer needs the node: a user wake would restore the
+    /// reported artifact from the catalog, or the sandbox is gone, terminal,
+    /// or running on a named other node.
     Recorded,
-    /// Not yet, and why: the catalog doesn't hold the artifact as ready, the
-    /// node's suspend isn't projected onto the row yet, or the row can't
-    /// take the report, a stopped sandbox's disk among them.
+    /// Not yet, and why, naming the reported artifact, or the entry isn't
+    /// one a v2 drain records, a stopped sandbox's disk among them.
     NotYet(String),
 }
 
@@ -822,11 +824,15 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         node: &V2Node,
         request: DrainNodeRequest,
     ) -> impl std::future::Future<Output = Result<DrainNodeResponse, DrainCallError>> + Send;
-    fn record_evacuation(
+    /// Record `evacuated`, the sandboxes `node_id`'s `DrainNode` answer
+    /// lists finished, in one read driven by the reported ids
+    /// (`pplx_space_sandbox_store::drain_terminate::evacuation_verdict::evacuation_verdicts`):
+    /// one answer per entry, in order.
+    fn record_evacuations(
         &self,
         node_id: NodeId,
-        evacuated: &DrainEvacuated,
-    ) -> impl std::future::Future<Output = Result<EvacuationRecord, String>> + Send;
+        evacuated: &[DrainEvacuated],
+    ) -> impl std::future::Future<Output = Result<Vec<EvacuationRecord>, String>> + Send;
     /// Store `report` under `generation`, add `running`, the sandboxes it
     /// lists running, to `drain_status.observed_running`, and `evacuated`,
     /// the evacuations recorded, to `drain_status.evacuated_total`; both
@@ -886,12 +892,13 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         status: Option<&str>,
     ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
     /// The terminate transaction, under the node's row lock: re-check the
-    /// generation's unfenced `terminating` node, release its durable
-    /// suspended rows and count them in `evacuated_total`, require that
-    /// nothing names the node, and write the fence.
+    /// generation's unfenced `terminating` node, on the Kubernetes UID and
+    /// recorded instance `node` was listed with, release its durable
+    /// suspended rows and count them in `evacuated_total`, require that no
+    /// pin names the node, and write the fence.
     fn fence(
         &self,
-        node_id: NodeId,
+        node: &V2Node,
         generation: u64,
     ) -> impl std::future::Future<Output = Result<Fence, String>> + Send;
     /// Record the dispatch for the fenced `instance_id`: Auto Scaling

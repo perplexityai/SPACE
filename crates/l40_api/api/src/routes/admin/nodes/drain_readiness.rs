@@ -12,7 +12,7 @@ use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::{
     StoredSandboxLifecycle,
     drain_terminate::{
-        evacuation_verdict::{EvacuationVerdict, evacuation_verdicts},
+        evacuation_verdict::{EvacuationVerdict, ReportedEvacuation, evacuation_verdicts},
         preview_node_references,
     },
 };
@@ -653,11 +653,18 @@ pub(super) async fn read_postgres(
             );
         }
     }
-    let candidates = candidates.into_iter().collect::<Vec<_>>();
+    let candidates = candidates
+        .into_iter()
+        .map(|(sandbox_id, artifact_id)| ReportedEvacuation {
+            sandbox_id,
+            artifact_id,
+        })
+        .collect::<Vec<_>>();
     let verdicts = evacuation_verdicts(&mut tx, node_id, &candidates).await?;
     tx.commit().await?;
     let mut evacuated = BTreeSet::new();
-    for ((id, _), verdict) in candidates.into_iter().zip(verdicts) {
+    for (ReportedEvacuation { sandbox_id: id, .. }, verdict) in candidates.into_iter().zip(verdicts)
+    {
         match verdict {
             EvacuationVerdict::Released(_) => {
                 evacuated.insert(id);
