@@ -106,10 +106,15 @@ spec:
         {{- with .Values.gateway.receiverPeers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-    {{- if .Values.metrics.enabled }}
+    {{- if or .Values.metrics.enabled .Values.gateway.metricsExport.scrapePeers }}
     - ports: [{protocol: TCP, port: 8888}]
       from:
+        {{- if .Values.metrics.enabled }}
         - podSelector: {matchLabels: {app: prometheus}}
+        {{- end }}
+        {{- with .Values.gateway.metricsExport.scrapePeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     {{- end }}
   egress:
     {{- if .Values.gateway.metricsExport.endpoint }}

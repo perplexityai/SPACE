@@ -472,3 +472,11 @@ def test_metrics_export_requires_a_full_http_url(endpoint: str) -> None:
     )
     assert result.returncode != 0
     assert "must be a full OTLP/HTTP metrics URL" in result.stderr
+
+
+def test_metrics_export_scrape_peers_can_read_the_gateway_metrics() -> None:
+    peer = '{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"monitoring"}}}'
+    docs = by_kind(documents(*OTLP, *METRICS_EXPORT, "--set-json", f"gateway.metricsExport.scrapePeers=[{peer}]"))
+    ingress = docs[("NetworkPolicy", "gateway-collector")]["spec"]["ingress"]
+    (rule,) = [rule for rule in ingress if rule["ports"] == [{"protocol": "TCP", "port": 8888}]]
+    assert rule["from"] == [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}]

@@ -118,7 +118,8 @@ What you get, and what to change:
   NetworkPolicy rules that reach it in `gateway.metricsExport.egress`; the
   chart fails without them. Point `grafana.datasources.prometheus.url` and the
   Grafana `networkPolicy.backendEgress` at the same store, or disable that
-  datasource.
+  datasource. To keep collecting the gateway's own metrics on port 8888, list
+  the store's scraper in `gateway.metricsExport.scrapePeers`.
 
 The per-signal charts are the standalone charts in `../metrics`, `../logs`,
 `../traces` and `../grafana`; every option in their `values.yaml` is available

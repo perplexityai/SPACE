@@ -85,10 +85,13 @@ gateway:
   # rules that let the gateway reach it, for example
   #   [{to: [{namespaceSelector: {...}}], ports: [{protocol: TCP, port: 8428}]}]
   # Point grafana.datasources.prometheus.url (and the Grafana backendEgress)
-  # at the same store, or disable that datasource.
+  # at the same store, or disable that datasource. scrapePeers lists the
+  # NetworkPolicy peers allowed to read the gateway's own metrics on port 8888,
+  # which the bundled Prometheus otherwise scrapes.
   metricsExport:
     endpoint: ""
     egress: []
+    scrapePeers: []
   maxStreams: 10000
   maxStale: 2m
   nodeSelector: {}
