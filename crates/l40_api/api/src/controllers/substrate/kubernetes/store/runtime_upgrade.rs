@@ -18,7 +18,6 @@ pub(in crate::controllers::substrate::kubernetes) struct RecordedActivation {
     pub(in crate::controllers::substrate::kubernetes) execution: RecordedExecution,
 }
 
-#[derive(sqlx::FromRow)]
 struct RecordedExecutionRow {
     subject: String,
     local_artifact_id: Option<LocalArtifactId>,

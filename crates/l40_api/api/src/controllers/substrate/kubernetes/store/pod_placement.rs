@@ -80,29 +80,15 @@ impl K8sStore {
         pod_uid: &str,
         pod_ip: PodIp,
     ) -> Result<bool, SubstrateError> {
-        let recorded = sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-             SET pod_ip = $1::INET,
-                 state = 'running',
-                 updated_at = CASE WHEN state = 'created' THEN NOW() ELSE updated_at END
-             WHERE sandbox_id = $2
-               AND generation = $3
-               AND active
-               AND NULLIF(BTRIM(pod_uid), '') = $4
-               AND (
-                   (state = 'created' AND pod_ip IS NULL)
-                   OR (state = 'running' AND pod_ip = $1::INET)
-               )
-             RETURNING 1"
-        ))
-        .bind(pod_ip.to_string())
-        .bind(sandbox_id)
-        .bind(generation)
-        .bind(pod_uid)
-        .fetch_optional(&self.pool)
+        pplx_space_sandbox_store::k8s_executions::pod_placement::record_confirmed_pod_ip(
+            &self.pool,
+            sandbox_id,
+            generation,
+            pod_uid,
+            &pod_ip.to_string(),
+        )
         .await
-        .db_context("failed to record the confirmed pod IP")?;
-        Ok(recorded.is_some())
+        .db_context("failed to record the confirmed pod IP")
     }
 
     /// [`Self::persist_pod_metadata`]'s path for a write that also changes the

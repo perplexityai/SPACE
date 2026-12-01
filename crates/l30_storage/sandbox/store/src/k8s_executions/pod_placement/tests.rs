@@ -8,7 +8,7 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use super::{claim_pod_materialization, refresh_selected_route_pod_ip};
+use super::{claim_pod_materialization, record_confirmed_pod_ip, refresh_selected_route_pod_ip};
 
 async fn insert_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
     let id = SandboxId::new();
@@ -174,6 +174,92 @@ async fn refresh_selected_route_pod_ip_writes_only_under_the_whole_route() -> Te
     assert!(
         refresh_selected_route_pod_ip(pool, unpublished, 1, &name, attempt, "uid-c", "10.1.0.9")
             .await?
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn record_confirmed_pod_ip_takes_only_an_unaddressed_created_row_of_the_pod() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+
+    let sandbox = insert_sandbox(pool).await?;
+    insert_execution(pool, sandbox, 1, "forgotten", false, Some("uid-old"), None).await?;
+    insert_execution(pool, sandbox, 2, "created", true, Some("uid-a"), None).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_ip = NULL
+          WHERE sandbox_id = $1 AND generation = 2"
+    ))
+    .bind(sandbox)
+    .execute(pool)
+    .await?;
+    let retired_before = read_execution(pool, sandbox, 1).await?;
+    let before = read_execution(pool, sandbox, 2).await?;
+
+    // A retired generation, one that was never minted, and another pod.
+    for (generation, uid) in [(1, "uid-old"), (3, "uid-a"), (2, "uid-b")] {
+        assert!(!record_confirmed_pod_ip(pool, sandbox, generation, uid, "10.1.0.9").await?);
+    }
+    assert_eq!(read_execution(pool, sandbox, 1).await?, retired_before);
+    assert_eq!(read_execution(pool, sandbox, 2).await?, before);
+
+    // The unaddressed `created` row of the pod becomes `running` there.
+    assert!(record_confirmed_pod_ip(pool, sandbox, 2, "uid-a", "10.1.0.9").await?);
+    let (state, pod_uid, pod_ip, _, updated_at) = read_execution(pool, sandbox, 2).await?;
+    assert_eq!(state, "running");
+    assert_eq!(pod_uid.as_deref(), Some("uid-a"));
+    assert_eq!(pod_ip.as_deref(), Some("10.1.0.9"));
+    assert!(updated_at > before.4);
+
+    // The `running` row that records the address matches and keeps
+    // `updated_at`; another address does not.
+    assert!(record_confirmed_pod_ip(pool, sandbox, 2, "uid-a", "10.1.0.9").await?);
+    let running = read_execution(pool, sandbox, 2).await?;
+    assert_eq!(running.4, updated_at);
+    assert!(!record_confirmed_pod_ip(pool, sandbox, 2, "uid-a", "10.1.0.10").await?);
+    assert_eq!(read_execution(pool, sandbox, 2).await?, running);
+
+    // A `created` row that already records an address, and a row in any
+    // other state, such as `recovering`, with or without an address, are
+    // left as they are.
+    let addressed = insert_sandbox(pool).await?;
+    insert_execution(pool, addressed, 1, "created", true, Some("uid-c"), None).await?;
+    let recovering = insert_sandbox(pool).await?;
+    insert_execution(pool, recovering, 1, "recovering", true, Some("uid-d"), None).await?;
+    let unaddressed_recovering = insert_sandbox(pool).await?;
+    insert_execution(
+        pool,
+        unaddressed_recovering,
+        1,
+        "recovering",
+        true,
+        Some("uid-e"),
+        None,
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_ip = NULL
+          WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(unaddressed_recovering)
+    .execute(pool)
+    .await?;
+    let addressed_before = read_execution(pool, addressed, 1).await?;
+    let recovering_before = read_execution(pool, recovering, 1).await?;
+    let unaddressed_recovering_before = read_execution(pool, unaddressed_recovering, 1).await?;
+    assert!(!record_confirmed_pod_ip(pool, addressed, 1, "uid-c", "10.1.0.7").await?);
+    assert!(!record_confirmed_pod_ip(pool, recovering, 1, "uid-d", "10.1.0.7").await?);
+    assert!(!record_confirmed_pod_ip(pool, unaddressed_recovering, 1, "uid-e", "10.1.0.7").await?);
+    assert_eq!(read_execution(pool, addressed, 1).await?, addressed_before);
+    assert_eq!(
+        read_execution(pool, recovering, 1).await?,
+        recovering_before
+    );
+    assert_eq!(
+        read_execution(pool, unaddressed_recovering, 1).await?,
+        unaddressed_recovering_before
     );
     Ok(())
 }

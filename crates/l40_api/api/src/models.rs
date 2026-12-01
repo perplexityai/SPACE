@@ -2,7 +2,6 @@ use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
 
 use serde::{Deserialize, Deserializer, Serialize};
-use sqlx::FromRow;
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -87,7 +86,7 @@ impl From<User> for AdminUserResponse {
     }
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct Session {
     pub id: Uuid,
     pub user_id: UserId,
@@ -154,7 +153,7 @@ impl From<pplx_space_byok_store::MasterKeyRecord> for OrgMasterKey {
 ///
 /// **System templates** (`templates.org_id IS NULL`) cannot have a
 /// sidecar — intentional, shared-infra templates have no org KEK.
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateEncryptedFields {
     pub id: Uuid,
     pub template_name: String,
@@ -176,7 +175,7 @@ pub struct TemplateEncryptedFields {
 /// Storage_locations whose `org_id` is still NULL (pre-rollout
 /// callers) cannot have a sidecar — gates encryption on the caller-
 /// update having happened.
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotStorageLocationEncryptedFields {
     pub id: Uuid,
     pub snapshot_storage_location_id: Uuid,
@@ -192,7 +191,7 @@ pub struct SnapshotStorageLocationEncryptedFields {
 /// artifact replica. Same shape and invariants as
 /// [`SnapshotStorageLocationEncryptedFields`]; system templates
 /// (org_id NULL) propagate NULL down the chain and cannot have one.
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateReleaseStorageLocationEncryptedFields {
     pub id: Uuid,
     pub template_release_storage_location_id: Uuid,
@@ -379,7 +378,7 @@ impl From<pplx_space_sandbox_store::port_exposures::PortExposureRecord> for Sand
     }
 }
 
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Template {
     pub name: String,
     pub description: Option<String>,
@@ -1155,7 +1154,7 @@ pub struct TemplateFilters {
 /// serialized and is omitted from the manual `Debug` below — keep it out of any log,
 /// metric, trace, event, or error path. Owner binding is resolved through the sandbox's
 /// mapped organization and user rows.
-#[derive(Clone, FromRow)]
+#[derive(Clone)]
 pub struct SandboxFederatedServiceGrant {
     pub sandbox_id: SandboxId,
     pub grant_audience: String,

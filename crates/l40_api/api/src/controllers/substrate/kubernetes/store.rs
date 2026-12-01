@@ -30,6 +30,7 @@ use pplx_space_sandbox_model::{
     SandboxTransitionTargetState,
 };
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotState};
+#[cfg(test)]
 use pplx_space_sql_locator::sql;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;

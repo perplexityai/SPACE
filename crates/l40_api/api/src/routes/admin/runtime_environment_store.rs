@@ -8,10 +8,9 @@
 //! stale by the time the caller acts on it.
 
 use pplx_space_postgres_pool::DbError;
-use sqlx::FromRow;
 
 /// Sandboxes grouped by their environment binding and lifecycle.
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 pub(super) struct SandboxPopulationRow {
     /// The `environment` field of the binding record, unparsed. `None` when
     /// the record carries no binding, or when there's no record.
@@ -76,7 +75,7 @@ impl From<pplx_space_sandbox_store::runtime_population::SandboxPopulationRow>
 
 /// Template releases grouped by environment binding and whether anything
 /// still creates sandboxes from them.
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 pub(super) struct TemplateReleasePopulationRow {
     /// Unparsed, like [`SandboxPopulationRow::environment_ref`]. `None` for
     /// a release built before environments were recorded.

@@ -1,6 +1,7 @@
 //! Guarded writes the Kubernetes substrate's pod placement makes to the
 //! active execution row: refreshing the dial address a selected route reads,
-//! and claiming the row for a new pod's materialization.
+//! recording the address a pod's node confirmed, and claiming the row for a
+//! new pod's materialization.
 //!
 //! The caller keeps the executor each write runs on, the `sandboxes` row
 //! lock it takes before a write that needs one, and what to do with each
@@ -56,6 +57,46 @@ pub async fn refresh_selected_route_pod_ip(
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(result.is_some())
+}
+
+/// Record `pod_ip`, the address the pod's node reported for `pod_uid` once
+/// it confirmed it serves the execution there, on the active execution of
+/// `sandbox_id` at `generation`. Only a `created` row that tracks `pod_uid`
+/// and records no address takes it, becoming `running` with `updated_at`
+/// moved; a `running` row that already records `pod_ip` for `pod_uid`
+/// matches and keeps `updated_at`.
+///
+/// `false` when no row matches, such as one a suspend or retire has moved
+/// on, and nothing changes.
+pub async fn record_confirmed_pod_ip(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+    pod_uid: &str,
+    pod_ip: &str,
+) -> Result<bool, DbError> {
+    let recorded = sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+             SET pod_ip = $1::INET,
+                 state = 'running',
+                 updated_at = CASE WHEN state = 'created' THEN NOW() ELSE updated_at END
+             WHERE sandbox_id = $2
+               AND generation = $3
+               AND active
+               AND NULLIF(BTRIM(pod_uid), '') = $4
+               AND (
+                   (state = 'created' AND pod_ip IS NULL)
+                   OR (state = 'running' AND pod_ip = $1::INET)
+               )
+             RETURNING 1"
+    ))
+    .bind(pod_ip)
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(pod_uid)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(recorded.is_some())
 }
 
 /// Claim the active execution of `sandbox_id` at `generation` for a new
