@@ -72,7 +72,6 @@ members = [
     "crates/l10_foundation/unix/socket/path",
     "crates/l10_foundation/uds/peer/auth",
     "crates/l10_foundation/unix/socket/bind",
-    "crates/l10_foundation/valkey",
     "crates/l10_foundation/grpc/rate/limiter",
     "crates/l10_foundation/systemd/watchdog",
     "crates/l40_api/node/api/client",

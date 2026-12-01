@@ -9538,14 +9538,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-valkey"
-version = "0.8.2"
-dependencies = [
- "redis",
- "thiserror 2.0.20",
-]
-
-[[package]]
 name = "pplx-space-volmgr"
 version = "0.8.2"
 dependencies = [
