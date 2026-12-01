@@ -214,10 +214,13 @@ async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
 /// The stack end to end: the opener's round, fetched through Fetch, answered
 /// with every slot outcome and census gap kind, is stored as reported with
 /// the round's original issue time, and Fetch no longer offers it. Catches a
-/// decoder that refuses unfavorable evidence or decodes a wire value as
-/// another's, a write that stores another time, leaves part of the pending
-/// tuple, or drops a census gap, the extra namespace count or the slot order,
-/// and an acceptance that touches the rollout item.
+/// decoder that refuses unfavorable evidence, decodes a slot outcome or
+/// reason as another's, or decodes two gap kinds as one; a swap of two
+/// host-wide gap kinds stores the same sorted document, and is
+/// `each_gap_kind_decodes_to_its_own_gap`'s. Also catches a write that stores
+/// another time, leaves part of the pending tuple, or drops a census gap, the
+/// extra namespace count or the slot order, and an acceptance that touches
+/// the rollout item.
 #[tokio::test(flavor = "current_thread")]
 async fn report_answers_the_round_its_opener_opened() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {

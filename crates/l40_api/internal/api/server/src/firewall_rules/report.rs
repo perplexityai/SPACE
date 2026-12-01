@@ -169,3 +169,6 @@ impl ClusterApiService {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests;
