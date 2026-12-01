@@ -63,8 +63,19 @@ async fn insert_owned_sandbox(
     owner: Owner,
     listed: &Listed,
 ) -> TestResult<SandboxId> {
+    insert_owned_sandbox_as(pool, SandboxId::new(), owner, listed).await
+}
+
+/// [`insert_owned_sandbox`] under `sandbox_id`, minted earlier, as a create
+/// does whose accepted operation published its sandbox's id before the row
+/// was inserted.
+async fn insert_owned_sandbox_as(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    owner: Owner,
+    listed: &Listed,
+) -> TestResult<SandboxId> {
     use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
-    let sandbox_id = SandboxId::new();
     let create = pplx_space_sandbox_store::SandboxCreate {
         id: sandbox_id,
         name: None,
@@ -356,6 +367,18 @@ fn listed_bytes(bytes: usize, in_env: bool) -> Listed {
     listed
 }
 
+/// `count` sandbox ids, smallest first, for rows listed newest first at
+/// these offsets. The tests insert the rows oldest first, so `created_at`
+/// orders them newest first while their ids run the other way: the newest
+/// row has the smallest id, as when creates whose operations published
+/// their ids earlier insert their rows later. Only a cursor on
+/// `(created_at, id)`, not on the id alone, walks such rows in order.
+fn discordant_ids(count: usize) -> Vec<SandboxId> {
+    let mut ids: Vec<SandboxId> = (0..count).map(|_| SandboxId::new()).collect();
+    ids.sort_unstable_by_key(|id| id.as_uuid());
+    ids
+}
+
 /// Follows an ECW list of `limit`-row pages from the first page to the last,
 /// as the route does: the cursor is the last row of a page that has more.
 /// Returns each page's sandbox IDs, and checks that a page of more than one
@@ -409,11 +432,11 @@ async fn scoped_sandbox_page_bounds_the_bytes_it_returns() -> TestResult {
     // three small ones, alternating between a legacy local row and the
     // federated subject's own row so the federated walk crosses both arms.
     // The federated rows carry their bytes in env, which the page holds too.
-    // Each row is inserted after the older ones, so `created_at` orders them.
     let sizes: Vec<usize> = std::iter::once(9 * UNIT)
         .chain(std::iter::repeat_n(UNIT, 12))
         .chain(std::iter::repeat_n(16, 3))
         .collect();
+    let ids = discordant_ids(sizes.len());
     let mut all = Vec::new();
     let mut local = Vec::new();
     for (offset, size) in sizes.into_iter().enumerate().rev() {
@@ -422,8 +445,9 @@ async fn scoped_sandbox_page_bounds_the_bytes_it_returns() -> TestResult {
         } else {
             federated_owner(&fixture.db.pool, UPSTREAM_SUBJECT_ID).await?
         };
-        let sandbox_id = insert_owned_sandbox(
+        let sandbox_id = insert_owned_sandbox_as(
             &fixture.db.pool,
+            ids[offset],
             owner,
             &listed_bytes(size, offset % 2 == 1),
         )
@@ -473,8 +497,7 @@ async fn scoped_sandbox_pages_leave_out_tombstones() -> TestResult {
     )
     .await?;
     // Newest first, alternating between a legacy local row and the federated
-    // subject's own row. Each row is inserted after the older ones, so
-    // `created_at` orders them.
+    // subject's own row.
     let lifecycles = [
         "started",
         "deleted",
@@ -489,6 +512,7 @@ async fn scoped_sandbox_pages_leave_out_tombstones() -> TestResult {
         "deleted",
         "started",
     ];
+    let ids = discordant_ids(lifecycles.len());
     let mut live = Vec::new();
     let mut local_live = Vec::new();
     for (offset, lifecycle) in lifecycles.into_iter().enumerate().rev() {
@@ -502,7 +526,8 @@ async fn scoped_sandbox_pages_leave_out_tombstones() -> TestResult {
             on_node: Some((node_id, lifecycle)),
             ..Listed::default()
         };
-        let sandbox_id = insert_owned_sandbox(&fixture.db.pool, owner, &listed).await?;
+        let sandbox_id =
+            insert_owned_sandbox_as(&fixture.db.pool, ids[offset], owner, &listed).await?;
         if !crate::models::is_tombstone(lifecycle) {
             live.insert(0, sandbox_id);
             if local {
