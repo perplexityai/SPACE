@@ -57,6 +57,8 @@ mod kubernetes_controller;
 pub mod metrics;
 mod orphan_inventory;
 mod outbound_retry;
+#[cfg(feature = "test-hooks")]
+pub mod shutdown_events;
 mod twin_metadata_report;
 mod util;
 
@@ -721,6 +723,9 @@ pub async fn run(
         )))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown);
 
+    // Records when the flock is released, for the handoff test.
+    #[cfg(feature = "test-hooks")]
+    let service_mutex = shutdown_events::ObservedServiceMutex::new(service_mutex);
     let mut service_mutex = Some(service_mutex);
     tokio::select! {
         result = server => {
