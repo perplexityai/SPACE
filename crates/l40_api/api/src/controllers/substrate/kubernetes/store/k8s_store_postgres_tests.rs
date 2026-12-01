@@ -90,8 +90,9 @@ type ForgottenSuspendedRow = (
 /// `(sandbox_id, generation)`. Selecting every column the pod-absence
 /// convergence behaviors touch, rather than the 2-3 columns any one test
 /// asserts on, means one `insta` snapshot pins the full row shape instead of
-/// a hand-picked subset.
-#[derive(Debug, serde::Serialize)]
+/// a hand-picked subset. `pod_uid` is the stored text, not the read verbs'
+/// trimmed value, so a blank UID left by a cleanup reads as `""`, not as NULL.
+#[derive(Debug, sqlx::FromRow, serde::Serialize)]
 struct ExecutionByGenerationRow {
     lifecycle: String,
     state: String,
@@ -104,13 +105,16 @@ async fn execution_by_generation_row(
     sandbox_id: SandboxId,
     generation: i64,
 ) -> TestResult<ExecutionByGenerationRow> {
-    let execution = stored_execution(pool, sandbox_id, generation).await?;
-    Ok(ExecutionByGenerationRow {
-        lifecycle: stored_lifecycle(pool, sandbox_id).await?,
-        state: execution.state,
-        active: execution.active,
-        pod_uid: execution.pod_uid.map(|uid| uid.as_str().to_string()),
-    })
+    Ok(sqlx::query_as(sql!(
+        "SELECT s.lifecycle, e.state, e.active, e.pod_uid
+           FROM sandboxes s
+           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
+          WHERE s.id = $1 AND e.generation = $2"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Typed reader for a `sandboxes` row's restore-lifecycle columns, keyed by
@@ -1150,6 +1154,29 @@ async fn insert_ready_full_snapshot(
     Ok(snapshot_id)
 }
 
+/// Write an already-expired restore lease onto the row, as a memory drop's
+/// seal on a `suspended` row looks once it has outlived its TTL. No writer in
+/// this build seals a `suspended` row, but the lease-clearing trigger keeps
+/// such a seal (`20261124184807_sandboxes_keep_suspended_restore_lease`) for
+/// the memory drop that writes it.
+async fn set_expired_restore_lease(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    let written = sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET restore_lease_expires_at = NOW() - INTERVAL '1 second',
+                restore_lease_token = $2
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if written != 1 {
+        return Err("the sandboxes row is missing".into());
+    }
+    Ok(())
+}
+
 /// Start the `creating` sandbox on a ready node with the pooled wake's stamp
 /// (`stamp_pooled_post_wake`, which admits `creating`; a pooled row itself
 /// starts `paused`), then put the node in a forced drain.
@@ -1226,10 +1253,12 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
         "lease remaining must sit within the lease TTL, got {lease_remaining:?}"
     );
 
-    // An expired lease on a transient lifecycle (a restore whose clean
-    // failure released its lease): the claim CAS adjudicates.
+    // An expired lease on a transient lifecycle: the claim CAS adjudicates.
+    // The lease is a memory drop's seal on a `suspended` row, which the
+    // lease-clearing trigger keeps while the row stays `suspended`, aged out.
     let lapsed = SandboxId::new();
-    seed_sandbox(&fixture.pool, lapsed, SandboxLifecycle::Restoring).await?;
+    seed_sandbox(&fixture.pool, lapsed, SandboxLifecycle::Suspended).await?;
+    set_expired_restore_lease(&fixture.pool, lapsed).await?;
     assert_eq!(
         fixture.store.observe_user_restore(lapsed).await?,
         UserRestoreObservation::Claimable
