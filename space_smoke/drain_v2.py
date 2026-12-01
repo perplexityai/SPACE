@@ -572,11 +572,11 @@ STALL_ERROR_PREFIX = "the drain is stalled"
 # operation's `progress_message`.
 GATE_REFUSAL_STATUS = 503
 GATE_RETRY_TEXT = "retry shortly"
-# What the drain's refusal of a call says in its JSON `error`, beside
-# `GATE_RETRY_TEXT`, whether the gate refused it ("under a node drain") or
-# the sealed node did ("a node drain sealed its node"): the API's
-# `drain_refusal` and its sealed-activation answer. A busy API's 503 says
-# neither.
+# What the drain's refusal of a call says in its JSON `error`, whether the
+# gate refused it ("under a node drain"), beside `GATE_RETRY_TEXT`, or the
+# sealed node did ("a node drain sealed its node"), which says the node
+# refuses it until it is unsealed instead: the API's `drain_refusal` and its
+# sealed-activation answer. A busy API's 503 says neither.
 GATE_DRAIN_TEXT = "node drain"
 # An operation whose wait on the drain's refusal ran out fails with this
 # `terminal_error_code` and `terminal_error.cause`; its `reason` names the

@@ -161,7 +161,8 @@ pub enum ControllerRetryAfterCause {
     /// or a rollback without restart, or a call on a stopped sandbox, which
     /// a drain never moves, so its progress doesn't end the refusal. So does
     /// a wake a node sealed with no drain recorded refuses (an orphaned
-    /// seal), which only an operator ends. The
+    /// seal), which only an operator ends, and a sealed node's own refusal
+    /// of a call the drain gate let through (`From<tonic::Status>`). The
     /// async dispatcher retries it on the transient-error budget: a deferred
     /// stop would hold the sandbox's later operations behind it, and one
     /// that lands after the user restarts the sandbox elsewhere would stop
@@ -731,17 +732,6 @@ impl ControllerError {
             .with_retry_after_header(NODE_DRAIN_RETRY_AFTER)
             .with_retry_after_cause(ControllerRetryAfterCause::NodeDrainUntilUndrained)
     }
-
-    /// This error, with a node drain's refusal for now
-    /// ([`Self::node_draining`]) turned into one until the node is undrained.
-    /// Any other error is left as it is.
-    pub(crate) fn until_undrained(self) -> Self {
-        if self.retry_after_cause == Some(ControllerRetryAfterCause::NodeDrain) {
-            self.with_retry_after_cause(ControllerRetryAfterCause::NodeDrainUntilUndrained)
-        } else {
-            self
-        }
-    }
 }
 
 /// Whether `status` is a node's refusal of a VM activation because a drain
@@ -757,10 +747,19 @@ impl From<tonic::Status> for ControllerError {
     fn from(status: tonic::Status) -> Self {
         use pplx_space_native_files::FileCallFailure as _;
         // A sealed node refuses before any VM work, so the call is retried,
-        // as the drain gate's own refusal is.
+        // as the drain gate's own refusal is, but on the attempt budget. The
+        // gate refuses, as one to defer, the activations a recorded drain
+        // makes wait for the sandbox to be durable, and the wake paths read
+        // the node's drain before they answer a seal
+        // (`SubstrateError::NodeSealed`). A call that meets the seal here
+        // went past both: the seal is orphaned, the drain isn't recorded yet,
+        // or the node refuses the work until it is unsealed. Deferred, it
+        // would hold the sandbox's later operations behind it.
         if is_activation_sealed(&status) {
-            return Self::node_draining(format!(
-                "sandbox cannot be activated yet: a node drain sealed its node; retry shortly: {}",
+            return Self::node_draining_until_undrained(format!(
+                "sandbox cannot be activated yet: a node drain sealed its node, which refuses \
+                 this until it is unsealed, by the drain's end or an undrain, or by an \
+                 operator for a seal with no drain recorded: {}",
                 status.message()
             ));
         }

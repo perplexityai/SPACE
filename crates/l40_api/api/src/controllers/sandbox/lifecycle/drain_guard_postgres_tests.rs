@@ -1005,6 +1005,17 @@ async fn a_draining_v2_drain_refuses_only_activations_with_a_503() -> TestResult
             let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, action)
                 .await
                 .expect_err("the sealed node refuses it");
+            // The gate's refusal of a paused sandbox's activation, its resume
+            // included, waits for the drain, deferred: the sealed node's own
+            // refusal of a resume, which spends the budget, comes only past
+            // this gate.
+            if sandbox_id == paused {
+                assert_eq!(
+                    err.retry_after_cause(),
+                    Some(crate::controllers::ControllerRetryAfterCause::NodeDrain),
+                    "{case}: {action:?}"
+                );
+            }
             assert_retryable(err, &format!("{case}: {action:?} on {sandbox_id}"));
         }
     }

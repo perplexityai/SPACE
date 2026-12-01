@@ -8797,52 +8797,56 @@ mod kubernetes_tests {
         substrate
             .pod_sandbox_rejections
             .observe(&event, jiff::Timestamp::now(), Instant::now());
-        for (case, node, engine, phase, cause) in [
+        // The row starts with no node, so the first case needs no write; each
+        // later one places it on a node of its own.
+        for (case, node, v2_drain, cause, says) in [
             (
                 "no node",
                 false,
-                None,
-                None,
+                false,
                 crate::controllers::ControllerRetryAfterCause::NodeDrain,
+                "its node is draining; retry shortly",
             ),
             (
                 "no drain recorded",
                 true,
-                None,
-                None,
+                false,
                 crate::controllers::ControllerRetryAfterCause::NodeDrainUntilUndrained,
+                "an orphaned seal, which only an operator ends by unsealing the node",
             ),
             (
                 "a v2 drain",
                 true,
-                Some("v2"),
-                Some("draining"),
+                true,
                 crate::controllers::ControllerRetryAfterCause::NodeDrain,
+                "its node is draining; retry shortly",
             ),
         ] {
-            let node_id = node.then(NodeId::new);
-            if let Some(node_id) = node_id {
-                sqlx::query(sql!(
-                    "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase,
-                                        drain_started_at, drain_engine, drain_status)
-                     VALUES ($1, '10.0.0.82', 'worker', 'k8s', 'ready', $3,
-                             CASE WHEN $3::TEXT IS NOT NULL THEN NOW() END, $2,
-                             CASE WHEN $2::TEXT IS NOT NULL
-                                  THEN '{\"generation\": 1, \"deadline_at\": 0}'::JSONB END)"
-                ))
-                .bind(node_id)
-                .bind(engine)
-                .bind(phase)
-                .execute(&pool)
+            if node {
+                let node_id = NodeId::new();
+                pplx_space_db_test_fixtures::insert_ready_worker_node(&pool, node_id).await?;
+                if v2_drain {
+                    use pplx_space_node_registration_store::{drain_v2, drain_write};
+                    let moved = drain_write::update_drain_columns(
+                        &pool,
+                        node_id,
+                        drain_write::DrainColumnsUpdate {
+                            phase: Some("draining"),
+                            set_started_at: true,
+                            clear_started_at: false,
+                            terminate_decrement_capacity: None,
+                            drain_mode: None,
+                        },
+                    )
+                    .await?;
+                    assert!(moved, "{case}: the node has a row to drain");
+                    drain_v2::start_v2_drain(&mut *pool.acquire().await?, node_id, 600).await?;
+                }
+                pplx_space_sandbox_store::create::record_created_placement(
+                    &pool, sandbox_id, node_id,
+                )
                 .await?;
             }
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .bind(node_id)
-            .execute(&pool)
-            .await?;
             let error = tokio::time::timeout(Duration::from_secs(5), wake(Duration::from_secs(60)))
                 .await
                 .expect("the sealed refusal ends the wait before its deadline")
@@ -8851,7 +8855,7 @@ mod kubernetes_tests {
                 panic!("{case}: expected the retryable NodeSealed, got {error:?}");
             };
             assert!(
-                message.contains("retry shortly") && message.contains("activations are sealed"),
+                message.contains(says) && message.contains("activations are sealed"),
                 "{case}: {message}"
             );
             let error = crate::controllers::ControllerError::from(error);

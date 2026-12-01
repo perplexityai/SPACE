@@ -710,10 +710,6 @@ fn generic_429_is_not_marked_admission_backpressure() {
 fn a_node_drain_refusal_defers_without_spending_an_attempt() {
     use crate::controllers::substrate::SubstrateError;
     let op = claimed_create_operation();
-    let sealed_status = tonic::Status::failed_precondition(format!(
-        "{}: synthetic node",
-        pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER
-    ));
     for (producer, error) in [
         (
             "drain gate",
@@ -726,7 +722,6 @@ fn a_node_drain_refusal_defers_without_spending_an_attempt() {
                 orphaned: false,
             }),
         ),
-        ("sealed node, worker", ControllerError::from(sealed_status)),
     ] {
         let message = error.to_string();
         let result = controller_error_result(&op, error);
@@ -789,14 +784,18 @@ fn a_non_drain_503_with_retry_after_still_spends_an_attempt() {
 }
 
 /// A drain's refusal until the node is undrained (a stop, a kill or a
-/// rollback without restart, a call on a stopped sandbox, or a wake an
-/// orphaned seal refuses) is not deferred: it spends an attempt, and still
-/// carries the drain's error for the driver to record when the budget runs
-/// out.
+/// rollback without restart, a call on a stopped sandbox, a wake an
+/// orphaned seal refuses, or a sealed node's own refusal of a call past the
+/// drain gate) is not deferred: it spends an attempt, and still carries the
+/// drain's error for the driver to record when the budget runs out.
 #[test]
 fn a_refusal_until_the_undrain_spends_an_attempt_with_the_drains_error() {
     use crate::controllers::substrate::SubstrateError;
     let op = claimed_create_operation();
+    let sealed_status = tonic::Status::failed_precondition(format!(
+        "{}: synthetic node",
+        pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER
+    ));
     for (producer, error) in [
         (
             "orphaned seal, substrate",
@@ -813,9 +812,16 @@ fn a_refusal_until_the_undrain_spends_an_attempt_with_the_drains_error() {
         ),
         (
             "rollback gate",
-            ControllerError::node_draining("sandbox cannot rollback yet: under a node drain")
-                .until_undrained(),
+            crate::controllers::sandbox::lifecycle::drain_refusal(
+                crate::controllers::sandbox::lifecycle::SandboxAction::Rollback,
+                pplx_space_node_model::NodeDrain::V2 {
+                    phase: pplx_space_node_drain::V2DrainPhase::Draining,
+                },
+                false,
+                true,
+            ),
         ),
+        ("sealed node, worker", ControllerError::from(sealed_status)),
     ] {
         let message = error.to_string();
         let result = controller_error_result(&op, error);
@@ -908,21 +914,20 @@ async fn with_retry_deferral_off_a_drain_refusal_spends_an_attempt() -> TestResu
             std::future::ready(result.into()),
         )
         .await?;
-        let (state, code, error): (String, Option<String>, Option<serde_json::Value>) =
-            sqlx::query_as(sql!(
-                "SELECT state, terminal_error_code, terminal_error_json
-                 FROM public_operations
-                 WHERE operation_id = $1"
-            ))
-            .bind(operation_id.as_uuid())
-            .fetch_one(&db.pool)
-            .await?;
+        let operation = store
+            .fetch_operation(org_id, operation_id)
+            .await?
+            .ok_or("the start is still recorded")?;
+        let error = operation.terminal_error;
         if defer_retry_waits {
-            assert_eq!(state, "queued", "{error:?}");
+            assert_eq!(operation.state, OperationState::Queued, "{error:?}");
             continue;
         }
-        assert_eq!(state, "failed");
-        assert_eq!(code.as_deref(), Some("service_unavailable"));
+        assert_eq!(operation.state, OperationState::Failed);
+        assert_eq!(
+            operation.terminal_error_code,
+            Some(PublicErrorCode::ServiceUnavailable)
+        );
         let error = error.ok_or("a failed operation carries its error envelope")?;
         assert_eq!(error["cause"], NODE_DRAINING_V2_CAUSE, "{error}");
         assert_eq!(error["reason"], "retry_attempts_exhausted", "{error}");

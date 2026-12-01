@@ -1082,12 +1082,10 @@ impl KubernetesSubstrate {
                                         .store
                                         .note_sealed_refusal(sandbox_id, error.message())
                                         .await;
-                                    let error = ControllerError::from(error);
-                                    return Err(if orphaned {
-                                        error.until_undrained()
-                                    } else {
-                                        error
-                                    });
+                                    return Err(ControllerError::from(sealed_wake_refusal(
+                                        orphaned,
+                                        error.message(),
+                                    )));
                                 }
                                 WakeRpcErrorDisposition::Fail => {
                                     return Err(ControllerError::conflict(format!(
