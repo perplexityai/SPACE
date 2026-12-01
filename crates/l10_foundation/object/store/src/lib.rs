@@ -328,8 +328,8 @@ pub trait ObjectStore: Send + Sync {
 
     /// Copies one object to another location without the bytes passing through
     /// this process, which is what lets a caller move a multi-GiB artifact
-    /// between buckets. `source_size` is the size the caller already probed;
-    /// see the S3 implementation for why it is a parameter.
+    /// between buckets. `source_meta` is the metadata the caller already probed;
+    /// see the S3 implementation for how its size and ETag are used.
     ///
     /// Defaults to refusing rather than falling back to get-then-put: the
     /// fallback would silently stream tens of gigabytes through a caller that
@@ -340,7 +340,7 @@ pub trait ObjectStore: Send + Sync {
         _creds: &ObjectCredentials,
         source: ObjectTarget<'_>,
         _dest: ObjectTarget<'_>,
-        _source_size: u64,
+        _source_meta: &ObjectMeta,
     ) -> Result<(), ObjectStoreError> {
         Err(ObjectStoreError::Copy(format!(
             "this object store cannot copy {}/{} server-side",
@@ -357,7 +357,7 @@ pub trait ObjectStore: Send + Sync {
         _creds: &ObjectCredentials,
         _source: ObjectTarget<'_>,
         _dest: ObjectTarget<'_>,
-        _source_size: u64,
+        _source_meta: &ObjectMeta,
         _storage_class: CopyStorageClass,
     ) -> Result<ObjectMeta, ObjectStoreError> {
         Err(ObjectStoreError::CopyStorageClassUnsupported)
@@ -1024,9 +1024,9 @@ impl ObjectStore for S3ObjectStore {
         creds: &ObjectCredentials,
         source: ObjectTarget<'_>,
         dest: ObjectTarget<'_>,
-        source_size: u64,
+        source_meta: &ObjectMeta,
     ) -> Result<(), ObjectStoreError> {
-        self.copy_object_server_side(creds, source, dest, source_size, None)
+        self.copy_object_server_side(creds, source, dest, source_meta, None)
             .await
     }
 
@@ -1035,10 +1035,10 @@ impl ObjectStore for S3ObjectStore {
         creds: &ObjectCredentials,
         source: ObjectTarget<'_>,
         dest: ObjectTarget<'_>,
-        source_size: u64,
+        source_meta: &ObjectMeta,
         storage_class: CopyStorageClass,
     ) -> Result<ObjectMeta, ObjectStoreError> {
-        self.copy_object_server_side(creds, source, dest, source_size, Some(storage_class))
+        self.copy_object_server_side(creds, source, dest, source_meta, Some(storage_class))
             .await?;
         let head = self
             .head_object(creds, dest)

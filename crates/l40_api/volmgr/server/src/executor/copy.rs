@@ -182,7 +182,7 @@ impl TransferExecutor {
                     &creds,
                     source_target,
                     destination_target,
-                    source_meta.size,
+                    &source_meta,
                     class,
                 )
                 .await
@@ -198,7 +198,7 @@ impl TransferExecutor {
                 })?
         } else {
             self.store
-                .copy_object(&creds, source_target, destination_target, source_meta.size)
+                .copy_object(&creds, source_target, destination_target, &source_meta)
                 .await
                 .map_err(|error| classify(&error))?;
             self.store

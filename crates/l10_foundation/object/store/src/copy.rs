@@ -26,9 +26,11 @@
 //! at [`MAX_SINGLE_COPY_BYTES`]), so the per-attempt server-side timeout scales
 //! with the configured part size rather than the object's size.
 //!
-//! A multipart copy reads the source once per part and nothing pins its
-//! revision, so a source replaced mid-copy would yield a destination mixed
-//! from two revisions. Copy only from keys that are written once.
+//! Every `CopyObject` and `UploadPartCopy` sets `x-amz-copy-source-if-match`
+//! when `source_meta` carries an ETag, so the whole copy reads the revision
+//! the caller probed or fails with `PreconditionFailed` (412). An endpoint
+//! that returns no ETag gets no condition; copy from it only keys that are
+//! written once.
 
 use aws_sdk_s3::types::{CompletedMultipartUpload, StorageClass};
 use aws_smithy_types::error::display::DisplayErrorContext;
@@ -38,9 +40,9 @@ use std::fmt;
 use tracing::{info, warn};
 
 use crate::{
-    AbortGuard, ObjectCredentials, ObjectStoreError, ObjectTarget, S3ObjectStore, S3Operation,
-    byte_range_header, classify_terminal_s3_error, collect_completed_parts, download_chunk_ranges,
-    observe_s3_error,
+    AbortGuard, ObjectCredentials, ObjectMeta, ObjectStoreError, ObjectTarget, S3ObjectStore,
+    S3Operation, byte_range_header, classify_terminal_s3_error, collect_completed_parts,
+    download_chunk_ranges, observe_s3_error,
 };
 
 /// Upper bound on the data one server-side copy request may carry.
@@ -137,20 +139,23 @@ impl S3ObjectStore {
     /// taken from `dest`: a cross-region copy is expressed by naming the source
     /// bucket, which S3 resolves itself.
     ///
-    /// `source_size` is the source object's size, which every caller has
+    /// `source_meta` is the source object's metadata, which every caller has
     /// already established (a copy is only issued once the source is known to
     /// exist). Taking it rather than re-`head`ing removes both a round-trip per
-    /// object and the window in which two probes disagree about the size that
-    /// selects the single-vs-multipart path.
+    /// object and the window in which two probes disagree about the size or
+    /// ETag. When `source_meta.etag` is present, every `CopyObject` and
+    /// `UploadPartCopy` sets `x-amz-copy-source-if-match` to pin the source
+    /// revision.
     pub(crate) async fn copy_object_server_side(
         &self,
         creds: &ObjectCredentials,
         source: ObjectTarget<'_>,
         dest: ObjectTarget<'_>,
-        source_size: u64,
+        source_meta: &ObjectMeta,
         storage_class: Option<CopyStorageClass>,
     ) -> Result<(), ObjectStoreError> {
         let copy_source = copy_source_value(source.bucket, source.key);
+        let source_size = source_meta.size;
         let storage_class = storage_class.map(|class| StorageClass::from(class.s3_storage_class()));
         let class_requested = storage_class.is_some();
 
@@ -175,6 +180,7 @@ impl S3ObjectStore {
                 .bucket(dest.bucket)
                 .key(dest.key)
                 .copy_source(&copy_source)
+                .set_copy_source_if_match(source_meta.etag.clone())
                 .set_storage_class(storage_class)
                 .customize()
                 .config_override(self.op_config(creds, &dest, S3Operation::CopyObject))
@@ -202,7 +208,7 @@ impl S3ObjectStore {
             source,
             dest,
             &copy_source,
-            source_size,
+            source_meta,
             storage_class,
         )
         .await
@@ -227,9 +233,10 @@ impl S3ObjectStore {
         source: ObjectTarget<'_>,
         dest: ObjectTarget<'_>,
         copy_source: &str,
-        size: u64,
+        source_meta: &ObjectMeta,
         storage_class: Option<StorageClass>,
     ) -> Result<(), ObjectStoreError> {
+        let size = source_meta.size;
         let part_size = self.copy_part_size();
         let ranges = download_chunk_ranges(size, part_size);
         let part_count = ranges.len();
@@ -283,6 +290,7 @@ impl S3ObjectStore {
             let key = dest.key.to_string();
             let upload_id = upload_id.clone();
             let copy_source = copy_source.to_string();
+            let source_etag = source_meta.etag.clone();
             let source_label = format!("{}/{}", source.bucket, source.key);
             let range_header = byte_range_header(range);
             let cfg = self.op_config(creds, &dest, S3Operation::UploadPartCopy);
@@ -295,6 +303,7 @@ impl S3ObjectStore {
                     .upload_id(&upload_id)
                     .part_number(range.part_number)
                     .copy_source(&copy_source)
+                    .set_copy_source_if_match(source_etag)
                     .copy_source_range(&range_header)
                     .customize()
                     .config_override(cfg)

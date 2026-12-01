@@ -77,6 +77,8 @@ fn copy_part_size_clamps_at_max_single_copy_bytes() {
 
 #[tokio::test]
 async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
+    const SOURCE_ETAG: &str = "\"source-etag-v1\"";
+
     for size in [MAX_SINGLE_COPY_BYTES, MAX_SINGLE_COPY_BYTES + 1] {
         // `accepted: false` is a backend that does not offer the class.
         for (class, accepted, reported_class, verified) in [
@@ -112,11 +114,23 @@ async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
                     let body = match method {
                         Method::PUT if query.contains("partNumber=") => {
                             assert!(class_header.is_none());
+                            assert_eq!(
+                                headers
+                                    .get("x-amz-copy-source-if-match")
+                                    .and_then(|value| value.to_str().ok()),
+                                Some(SOURCE_ETAG),
+                            );
                             "<CopyPartResult><ETag>synthetic-etag</ETag></CopyPartResult>"
                         }
                         Method::PUT => {
                             assert_eq!(size, MAX_SINGLE_COPY_BYTES);
                             assert_eq!(class_header.unwrap(), sent_class);
+                            assert_eq!(
+                                headers
+                                    .get("x-amz-copy-source-if-match")
+                                    .and_then(|value| value.to_str().ok()),
+                                Some(SOURCE_ETAG),
+                            );
                             "<CopyObjectResult><ETag>synthetic-etag</ETag></CopyObjectResult>"
                         }
                         Method::POST if query.contains("uploads") => {
@@ -148,8 +162,12 @@ async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
                 key: "destination",
                 ..target(&endpoint)
             };
+            let source_meta = ObjectMeta {
+                size,
+                etag: Some(SOURCE_ETAG.to_string()),
+            };
             let result = store
-                .copy_object_with_storage_class(&credentials(), source, dest, size, class)
+                .copy_object_with_storage_class(&credentials(), source, dest, &source_meta, class)
                 .await;
             if !accepted {
                 assert!(matches!(
@@ -171,6 +189,8 @@ async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
 
 #[tokio::test]
 async fn copy_errors_retain_their_classification_across_the_multipart_boundary() {
+    const SOURCE_ETAG: &str = "\"source-etag-v1\"";
+
     for failing in [
         S3Operation::CopyObject,
         S3Operation::UploadPartCopy,
@@ -181,15 +201,27 @@ async fn copy_errors_retain_their_classification_across_the_multipart_boundary()
             S3Operation::CopyObject | S3Operation::UploadPartCopy => "NoSuchKey",
             _ => "NoSuchBucket",
         };
-        for (status, code) in [
+        let mut cases = vec![
             (StatusCode::FORBIDDEN, "AccessDenied"),
             (StatusCode::NOT_FOUND, missing_code),
             (StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
-        ] {
+        ];
+        if matches!(
+            failing,
+            S3Operation::CopyObject | S3Operation::UploadPartCopy
+        ) {
+            cases.push((StatusCode::PRECONDITION_FAILED, "PreconditionFailed"));
+        }
+        for (status, code) in cases {
             let failures = Arc::new(AtomicUsize::new(0));
             let aborted = Arc::new(Notify::new());
             let endpoint = serve(copy_error_server(
-                failing, status, code, &failures, &aborted,
+                failing,
+                status,
+                code,
+                SOURCE_ETAG,
+                &failures,
+                &aborted,
             ))
             .await;
             let recorder = Arc::new(Recorder::default());
@@ -216,8 +248,12 @@ async fn copy_errors_retain_their_classification_across_the_multipart_boundary()
             } else {
                 part_size as u64 + 1
             };
+            let source_meta = ObjectMeta {
+                size,
+                etag: Some(SOURCE_ETAG.to_string()),
+            };
             let error = store
-                .copy_object(&credentials(), source, dest, size)
+                .copy_object(&credentials(), source, dest, &source_meta)
                 .await
                 .unwrap_err();
             match status {
@@ -269,6 +305,7 @@ fn copy_error_server(
     failing: S3Operation,
     status: StatusCode,
     code: &'static str,
+    expected_etag: &'static str,
     failures: &Arc<AtomicUsize>,
     aborted: &Arc<Notify>,
 ) -> Router {
@@ -294,6 +331,18 @@ fn copy_error_server(
                 }
                 _ => panic!("unexpected copy request: {method} {uri}"),
             };
+            if matches!(
+                operation,
+                S3Operation::CopyObject | S3Operation::UploadPartCopy
+            ) {
+                assert_eq!(
+                    headers
+                        .get("x-amz-copy-source-if-match")
+                        .and_then(|value| value.to_str().ok()),
+                    Some(expected_etag),
+                    "{operation:?} must pin source ETag with x-amz-copy-source-if-match"
+                );
+            }
             if operation == failing {
                 failures.fetch_add(1, Ordering::SeqCst);
                 return (

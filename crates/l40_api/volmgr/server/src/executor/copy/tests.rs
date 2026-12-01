@@ -36,12 +36,12 @@ impl ObjectStore for CopyStore {
         _: &pplx_space_object_store::ObjectCredentials,
         source: ObjectTarget<'_>,
         destination: ObjectTarget<'_>,
-        size: u64,
+        source_meta: &ObjectMeta,
     ) -> Result<(), ObjectStoreError> {
         assert_eq!(source.key, "source");
         assert_eq!(destination.key, "destination");
         let mut bytes = self.source.clone().expect("source exists");
-        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(source_meta.size, bytes.len() as u64);
         self.copies.fetch_add(1, Ordering::SeqCst);
         if self.corrupt {
             bytes.pop();
@@ -54,7 +54,7 @@ impl ObjectStore for CopyStore {
         _: &pplx_space_object_store::ObjectCredentials,
         source: ObjectTarget<'_>,
         destination: ObjectTarget<'_>,
-        size: u64,
+        source_meta: &ObjectMeta,
         class: CopyStorageClass,
     ) -> Result<ObjectMeta, ObjectStoreError> {
         match *self.supported_copy_class.lock().unwrap() {
@@ -70,9 +70,12 @@ impl ObjectStore for CopyStore {
         assert_eq!(source.key, "source");
         assert_eq!(destination.key, "destination");
         let bytes = self.source.clone().expect("source exists");
-        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(source_meta.size, bytes.len() as u64);
         *self.destination.lock().unwrap() = Some(bytes);
-        Ok(ObjectMeta { size, etag: None })
+        Ok(ObjectMeta {
+            size: source_meta.size,
+            etag: None,
+        })
     }
     async fn put_bytes(
         &self,

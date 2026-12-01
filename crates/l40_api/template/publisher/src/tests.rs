@@ -304,7 +304,7 @@ impl ObjectStore for FakeStore {
         _creds: &pplx_space_object_store::ObjectCredentials,
         source: ObjectTarget<'_>,
         dest: ObjectTarget<'_>,
-        source_size: u64,
+        source_meta: &ObjectMeta,
     ) -> Result<(), ObjectStoreError> {
         self.record(format!(
             "copy {}/{} -> {}/{}",
@@ -313,7 +313,7 @@ impl ObjectStore for FakeStore {
         self.objects
             .lock()
             .expect("objects lock")
-            .insert(format!("{}/{}", dest.bucket, dest.key), source_size);
+            .insert(format!("{}/{}", dest.bucket, dest.key), source_meta.size);
         Ok(())
     }
 
