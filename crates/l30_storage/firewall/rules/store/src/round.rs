@@ -58,7 +58,7 @@ pub enum OpenRefusal {
     Superseded,
     /// The node's observations belong to another manager epoch.
     EpochMismatch,
-    /// The lease lapsed while opening waited.
+    /// The lease lapsed while the call waited, before its write.
     Lapsed,
     /// The node's pending round asks about a later generation than the item
     /// issued. Generations only rise, so only a hand-written row leaves one;
@@ -81,7 +81,8 @@ pub enum OpenRefusal {
 /// be answered. One for a later generation is refused; any other pending
 /// round, an expired one included, is replaced by a new one. The lease is
 /// rechecked at the clock reading that times the round, after the wakeup,
-/// which can wait on a lock.
+/// which can wait on a lock. Due checks go through
+/// [`check_target`](crate::check_target), which bounds asking again.
 ///
 /// A pending round with no generation is a stored-state error (`Err`), not a
 /// refusal to retry; the schema's CHECK forbids it.
@@ -145,7 +146,7 @@ pub(crate) enum Pending {
     /// One asks about it and can still be answered.
     Live(PendingRound),
     /// One asks about it and can no longer be answered.
-    Expired,
+    Expired { round: u64 },
 }
 
 /// Take the opener's locks up to the observation row, creating that row,
@@ -221,7 +222,7 @@ pub(crate) async fn lock_question(
     }
     let pending = match pending_round(round, issued_at, bound)? {
         Some(open) if open.assignment_generation == assignment_generation && expired => {
-            Pending::Expired
+            Pending::Expired { round: open.round }
         }
         Some(open) if open.assignment_generation == assignment_generation => Pending::Live(open),
         Some(open) if open.assignment_generation > assignment_generation => {

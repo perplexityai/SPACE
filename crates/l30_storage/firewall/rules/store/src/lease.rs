@@ -697,7 +697,7 @@ pub async fn requeue(
 
 /// `error` as the schema's check allows it: no NULs, which Postgres text can't
 /// hold, at most 4096 characters, and never empty.
-fn stored_error(error: &str) -> Option<String> {
+pub(crate) fn stored_error(error: &str) -> Option<String> {
     let error: String = error.chars().filter(|c| *c != '\0').take(4096).collect();
     (!error.is_empty()).then_some(error)
 }
