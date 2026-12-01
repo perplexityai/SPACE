@@ -67,6 +67,8 @@ pub enum WarmPoolError {
     PodConfig(#[from] pplx_space_sandbox_pod::NodeSelectorLabelsParseError),
     #[error("warm slot create semaphore closed")]
     CreatePermitsClosed(#[source] tokio::sync::AcquireError),
+    #[error("warm slot observe semaphore closed")]
+    ObservePermitsClosed(#[source] tokio::sync::AcquireError),
     #[error("warm pool config reconcile worker panicked: {0}")]
     WorkerPanicked(String),
     #[error("warm pool reconcile cancelled by shutdown")]
@@ -121,6 +123,15 @@ const FINALIZE_AFTER_K8S_MUTATION_TIMEOUT: Duration = Duration::from_secs(2);
 /// `Reconciler` lifts the realized rate while preventing parallel pool-config
 /// workers from multiplying Kubernetes and node-manager pressure.
 pub const MAX_WARM_SLOT_CREATE_CONCURRENCY: usize = 16;
+
+/// Hard ceiling on warming-slot readiness observations kept in flight across
+/// all concurrently reconciled pool configs.
+///
+/// Each observation probes the warming pod's guest runtime and may update
+/// Postgres on promotion or delete a timed-out pod. Bounding concurrency with a
+/// shared semaphore prevents slow or unready pods from stalling the reconcile
+/// tick while capping concurrent worker probes and database writes.
+pub const MAX_WARM_SLOT_OBSERVE_CONCURRENCY: usize = 32;
 
 const SANDBOX_NAMESPACE_ENV: &str = "SPACE_SANDBOX_NAMESPACE";
 const POD_NAMESPACE_ENV: &str = "POD_NAMESPACE";
@@ -388,6 +399,22 @@ where
     future.await
 }
 
+async fn with_observe_permit_cancellable<T, F>(
+    observe_permits: &Semaphore,
+    shutdown_token: &CancellationToken,
+    future: F,
+) -> Result<T, WarmPoolError>
+where
+    F: Future<Output = Result<T, WarmPoolError>>,
+{
+    let _permit = tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => return Err(WarmPoolError::Shutdown),
+        permit = observe_permits.acquire() => permit.map_err(WarmPoolError::ObservePermitsClosed)?,
+    };
+    future.await
+}
+
 /// Per-config refill fan-out derived from that config's `refill_per_tick`
 /// budget. `Reconciler::create_permits` enforces the aggregate cap across
 /// concurrently reconciled configs.
@@ -428,6 +455,7 @@ struct Reconciler {
     claimed_slot_timeout: Duration,
     max_concurrent_configs: usize,
     create_permits: Arc<Semaphore>,
+    observe_permits: Arc<Semaphore>,
     io_timeouts: ReconcileIoTimeouts,
     ready_probe: SbxManagerWarmSlotReadyProbe,
     inventory_publications: Mutex<HashMap<Uuid, ConfigInventoryPublication>>,
@@ -519,6 +547,7 @@ impl Reconciler {
             claimed_slot_timeout: tuning.claimed_slot_timeout,
             max_concurrent_configs: tuning.max_concurrent_configs,
             create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+            observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
             io_timeouts: tuning.io_timeouts,
             ready_probe: SbxManagerWarmSlotReadyProbe::new(DEFAULT_SANDBOX_PROXY_PORT),
             inventory_publications: Mutex::new(HashMap::new()),

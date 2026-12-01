@@ -17,9 +17,10 @@ use super::probe::{
     ready_slot_matches_pod,
 };
 use super::{
-    FINALIZE_AFTER_K8S_MUTATION_TIMEOUT, ReconcileSummary, Reconciler, TimedIoError, WarmPoolError,
-    cached_warm_pods_by_name, is_not_found_error, should_delete_unready_warming_pod,
-    timed_io_uncancelled, warming_slot_timed_out, with_create_permit_cancellable,
+    FINALIZE_AFTER_K8S_MUTATION_TIMEOUT, MAX_WARM_SLOT_OBSERVE_CONCURRENCY, ReconcileSummary,
+    Reconciler, TimedIoError, WarmPoolError, cached_warm_pods_by_name, is_not_found_error,
+    should_delete_unready_warming_pod, timed_io_uncancelled, warming_slot_timed_out,
+    with_create_permit_cancellable, with_observe_permit_cancellable,
 };
 use crate::metrics::warm_pool::PromoteOutcome;
 use crate::pod::{build_pool_pod, pool_pod_name};
@@ -48,25 +49,50 @@ impl Reconciler {
         }
         let warm_pods_by_name = cached_warm_pods_by_name(&self.pod_cache.store, config);
 
-        for slot in warming_slots {
+        let mut results = stream::iter(warming_slots)
+            .map(|slot| {
+                let pod = warm_pods_by_name.get(&slot.pod_name).cloned();
+                let content_hash = content_hash.as_str();
+                async move {
+                    self.observe_warming_slot(config, content_hash, slot, pod.as_deref())
+                        .await
+                }
+            })
+            .buffer_unordered(MAX_WARM_SLOT_OBSERVE_CONCURRENCY);
+
+        while let Some(result) = results.next().await {
+            summary += result?;
+        }
+
+        Ok(summary)
+    }
+
+    async fn observe_warming_slot(
+        &self,
+        config: &PoolConfig,
+        content_hash: &str,
+        slot: PoolSlot,
+        pod: Option<&pplx_space_api::controllers::substrate::kubernetes::SandboxPodView>,
+    ) -> Result<ReconcileSummary, WarmPoolError> {
+        with_observe_permit_cancellable(&self.observe_permits, &self.shutdown_token, async {
+            let mut summary = ReconcileSummary::default();
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
             }
-            let Some(pod) = warm_pods_by_name.get(&slot.pod_name) else {
+            let Some(pod) = pod else {
                 if warming_slot_timed_out(slot.created_at, self.warming_slot_timeout)
                     && self.delete_slot_pod(&slot).await?
                 {
                     summary.deleted_missing_pods += 1;
                 }
-                continue;
+                return Ok(summary);
             };
-            let pod = pod.as_ref();
 
             match claimable_slot_metadata(
                 &slot,
                 pod,
                 &self.ready_probe,
-                &content_hash,
+                content_hash,
                 &self.shutdown_token,
             )
             .await
@@ -83,7 +109,7 @@ impl Reconciler {
                         ),
                     )
                     .await?;
-                    emit_promote_attempt(&content_hash, PromoteOutcome::Promoted);
+                    emit_promote_attempt(content_hash, PromoteOutcome::Promoted);
                     tracing::info!(
                         config_id = %config.id,
                         content_hash = %content_hash,
@@ -93,10 +119,10 @@ impl Reconciler {
                         "warm pool: slot promoted"
                     );
                     summary.marked_ready_slots += 1;
-                    continue;
+                    return Ok(summary);
                 }
                 ClaimableSlotMetadata::PodNotReady => {
-                    emit_promote_attempt(&content_hash, PromoteOutcome::PodNotReady);
+                    emit_promote_attempt(content_hash, PromoteOutcome::PodNotReady);
                     tracing::info!(
                         config_id = %config.id,
                         content_hash = %content_hash,
@@ -107,7 +133,7 @@ impl Reconciler {
                     );
                 }
                 ClaimableSlotMetadata::ProbeFailed(metadata) => {
-                    emit_promote_attempt(&content_hash, PromoteOutcome::ProbeFailed);
+                    emit_promote_attempt(content_hash, PromoteOutcome::ProbeFailed);
                     tracing::info!(
                         config_id = %config.id,
                         content_hash = %content_hash,
@@ -124,9 +150,10 @@ impl Reconciler {
             {
                 summary.deleted_unready_pods += 1;
             }
-        }
 
-        Ok(summary)
+            Ok(summary)
+        })
+        .await
     }
 
     pub(super) async fn observe_ready_slots(
