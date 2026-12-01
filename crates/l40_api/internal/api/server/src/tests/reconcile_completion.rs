@@ -41,8 +41,41 @@ async fn queued_ref(
     ))
 }
 
-/// Whether `node_id` has an `ApplyFailed` condition for `element`.
-async fn apply_failed(pool: &sqlx::PgPool, node_id: NodeId, element: &str) -> TestResult<bool> {
+/// Whether `node_id` has an `ApplyFailed` condition for `sandbox_id`'s ref,
+/// as the observed-state read reports it for the sandbox's observation on
+/// that node.
+async fn apply_failed(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+) -> TestResult<bool> {
+    let [observed] = <[_; 1]>::try_from(
+        pplx_space_sandbox_teardown::direct::observed_reads::observed_states(
+            pool,
+            &[sandbox_id],
+            FACET,
+        )
+        .await?,
+    )
+    .map_err(|rows| format!("{} observed states of {sandbox_id}", rows.len()))?;
+    if observed.node_id != Some(node_id) {
+        return Err(format!("{sandbox_id} is observed on {:?}", observed.node_id).into());
+    }
+    Ok(observed
+        .network_policy_conditions
+        .iter()
+        .any(|condition| condition.condition_type == "ApplyFailed"))
+}
+
+/// Whether `node_id` has an `ApplyFailed` condition for `element`, for a ref
+/// whose sandbox the node has published no observation of: the completion
+/// writes and clears the condition whether or not one exists, and the
+/// observed-state read reports conditions only for an observed sandbox.
+async fn unobserved_apply_failed(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    element: &str,
+) -> TestResult<bool> {
     Ok(sqlx::query_scalar(sql!(
         "SELECT EXISTS (
              SELECT 1 FROM node_facet_conditions
@@ -75,8 +108,26 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
     let node_id = NodeId::new();
     insert_ready_worker_node(pool, node_id).await?;
 
+    let sandbox_ids: [SandboxId; 5] = std::array::from_fn(|_| SandboxId::new());
     let [applied, failed, refreshed, refreshed_failed, unreported] =
-        std::array::from_fn(|_| format!("sandbox:{}", SandboxId::new()));
+        sandbox_ids.map(|sandbox_id| format!("sandbox:{sandbox_id}"));
+    let [_, _, refreshed_id, refreshed_failed_id, _] = sandbox_ids;
+    // The node's observation of the refreshed refs' sandboxes, which carries
+    // their conditions. The applied and failed refs' sandboxes have none.
+    let observed = [refreshed_id, refreshed_failed_id].map(|sandbox_id| {
+        pplx_space_sandbox_teardown::direct::observed_publication::DegradedObservedState {
+            sandbox_id,
+            status: None,
+        }
+    });
+    let written =
+        pplx_space_sandbox_teardown::direct::observed_publication::write_degraded_observed_states(
+            pool, node_id, &observed,
+        )
+        .await?;
+    if written.len() != observed.len() {
+        return Err(format!("{} of the observed states were written", written.len()).into());
+    }
     let elements = [
         &applied,
         &failed,
@@ -184,9 +235,9 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
             "{element} after the stale completion"
         );
     }
-    assert!(apply_failed(pool, node_id, &applied).await?);
-    assert!(!apply_failed(pool, node_id, &failed).await?);
-    assert!(!apply_failed(pool, node_id, &refreshed_failed).await?);
+    assert!(unobserved_apply_failed(pool, node_id, &applied).await?);
+    assert!(!unobserved_apply_failed(pool, node_id, &failed).await?);
+    assert!(!apply_failed(pool, node_id, refreshed_failed_id).await?);
 
     let completed = fixture
         .service
@@ -196,7 +247,7 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
     assert_eq!((completed.succeeded, completed.failed), (1, 1));
 
     assert_eq!(queued_ref(pool, node_id, &applied).await?, None);
-    assert!(!apply_failed(pool, node_id, &applied).await?);
+    assert!(!unobserved_apply_failed(pool, node_id, &applied).await?);
     assert_eq!(
         queued_ref(pool, node_id, &failed).await?,
         Some(QueuedRef {
@@ -205,7 +256,7 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
             ..claimed(1, "synthetic apply failure")
         })
     );
-    assert!(apply_failed(pool, node_id, &failed).await?);
+    assert!(unobserved_apply_failed(pool, node_id, &failed).await?);
     assert_eq!(
         queued_ref(pool, node_id, &refreshed).await?,
         Some(QueuedRef {
@@ -213,7 +264,7 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
             ..claimed(0, "")
         })
     );
-    assert!(apply_failed(pool, node_id, &refreshed).await?);
+    assert!(apply_failed(pool, node_id, refreshed_id).await?);
     assert_eq!(
         queued_ref(pool, node_id, &refreshed_failed).await?,
         Some(QueuedRef {
@@ -221,7 +272,7 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
             ..claimed(0, "")
         })
     );
-    assert!(!apply_failed(pool, node_id, &refreshed_failed).await?);
+    assert!(!apply_failed(pool, node_id, refreshed_failed_id).await?);
     assert_eq!(
         queued_ref(pool, node_id, &unreported).await?,
         Some(claimed(0, ""))

@@ -2,6 +2,8 @@
 //! failures, for the tests that pin what each internal-api enqueue does to it.
 
 use pplx_space_accounts::NodeId;
+use pplx_space_cluster_trigger_queue::ref_claims::{claim_node_refs, retry_claimed_ref};
+use pplx_space_cluster_trigger_queue::{QueuedRefConflict, queue_node_reconcile_refs};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 
@@ -11,32 +13,48 @@ pub(crate) const CALLER_TRACEPARENT: &str =
 const CALLER_TRACE: &str = "00-0af7651916cd43dd8448eb211c80319c-";
 
 /// Queue `(facet, element)` on `node_id` as a ref a reconciler claimed after
-/// two failures, once its backoff ran out: generation 3, requested an hour
-/// ago, next attempt ten minutes ago.
+/// two failures, once its backoff ran out: queued and coalesced onto, then
+/// twice claimed, failed and queued again, which leaves generation 3, then
+/// claimed by `claimant`. Every write runs on the pool, so each stamps its
+/// own clock and an enqueue after this one stamps a later one.
 pub(crate) async fn queue_claimed_retrying_ref(
     pool: &sqlx::PgPool,
     node_id: NodeId,
     facet: &str,
     element: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_reconcile_queue (
-             node_id, facet, element, generation, attempts, last_error,
-             claim_token, claim_generation, claimed_at, next_attempt_at,
-             requested_at, updated_at
-         )
-         VALUES (
-             $1, $2, $3, 3, 2, 'synthetic failure',
-             'claimant', 3, NOW(), NOW() - INTERVAL '10 minutes',
-             NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour'
-         )"
-    ))
-    .bind(node_id)
-    .bind(facet)
-    .bind(element)
-    .execute(pool)
-    .await?;
-    Ok(())
+    let refs = [(facet.to_string(), element.to_string())];
+    let claim = |claim_token: &'static str| async move {
+        let claimed = claim_node_refs(pool, node_id, 1, 300, claim_token).await?;
+        match claimed.as_slice() {
+            [claimed] if claimed.facet == facet && claimed.element.as_deref() == Some(element) => {
+                TestResult::Ok(())
+            }
+            _ => Err(format!("{claim_token} claimed {claimed:?}").into()),
+        }
+    };
+    for _ in 0..2 {
+        queue_node_reconcile_refs(pool, &[node_id], &refs, QueuedRefConflict::KeepProgress).await?;
+    }
+    for attempt in ["first-claimant", "second-claimant"] {
+        claim(attempt).await?;
+        // No backoff, so the retry is due again at once.
+        let retried = retry_claimed_ref(
+            pool,
+            node_id,
+            facet,
+            Some(element),
+            attempt,
+            "synthetic failure",
+            0,
+        )
+        .await?;
+        if retried != 1 {
+            return Err(format!("{attempt}'s retry matched {retried} refs").into());
+        }
+        queue_node_reconcile_refs(pool, &[node_id], &refs, QueuedRefConflict::KeepProgress).await?;
+    }
+    claim("claimant").await
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -400,22 +400,18 @@ async fn run() -> TestResult {
             expected
         );
     }
-    sqlx::query(sql!("DELETE FROM template_system_publication_grants"))
-        .execute(&db.pool)
+    // Withdraw the grants left from the cases above.
+    for left in [expired, other_template] {
+        pplx_space_template_store::publication_grants::delete_system(
+            &db.pool,
+            pplx_space_accounts::SystemPublicationGrantId::from_uuid(left),
+        )
         .await?;
+    }
     // B publishes while A is still dispatching. Withdrawing A afterward must
     // leave no unused publication authority from B.
-    let grant_a = Uuid::now_v7();
-    let grant_b = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_system_publication_grants (id, template_name, granted_at)
-         VALUES ($1, 'code-runtime', NOW() - INTERVAL '2 seconds'),
-                ($2, 'code-runtime', NOW() - INTERVAL '1 second')"
-    ))
-    .bind(grant_a)
-    .bind(grant_b)
-    .execute(&db.pool)
-    .await?;
+    let grant_a = grant_system_publication(&db.pool, "code-runtime").await?;
+    let grant_b = grant_system_publication(&db.pool, "code-runtime").await?;
     let mut publication_b = release("code-runtime", None);
     publication_b.system_publication_grant_id = Some(grant_b.to_string());
     client
@@ -492,7 +488,7 @@ async fn run() -> TestResult {
     // dispatched, from the builder that took it.
     insert_publishing_builder(&db.pool).await?;
     let tenant_grant =
-        grant_tenant_publication(&db.pool, "tenant-output", owner, None, "0 seconds").await?;
+        grant_tenant_publication(&db.pool, "tenant-output", owner, None, None).await?;
     client
         .register_template(request(
             tenant_registration("tenant-output", owner, Some(tenant_grant.to_string())),
@@ -559,33 +555,63 @@ async fn run() -> TestResult {
         Code::PermissionDenied
     );
     // A legacy release with mismatched ownership cannot be adopted by
-    // publishing, even under a build's grant.
-    sqlx::query(sql!(
-        "UPDATE template_releases SET org_id=NULL WHERE template_name='tenant-output'"
-    ))
-    .execute(&db.pool)
+    // publishing, even under a build's grant. An ownerless template's
+    // releases stay ownerless when an operator later assigns the template
+    // an owner.
+    client
+        .register_template(request(
+            registration("legacy-output", None),
+            "space-template-publish",
+        ))
+        .await?;
+    client
+        .register_template_release(request(
+            release("legacy-output", None),
+            "space-template-publish",
+        ))
+        .await?;
+    pplx_space_template_store::templates::update_visibility(
+        &db.pool,
+        "legacy-output",
+        pplx_space_template_model::TemplateVisibility::OrgSpecific,
+        Some(OrgId::from_uuid(owner)),
+    )
     .await?;
+    (pplx_space_template_store::templates::owner(
+        &db.pool,
+        &pplx_space_template_model::TemplateName::parse("legacy-output")?,
+    )
+    .await?
+        == Some(Some(OrgId::from_uuid(owner))))
+    .then_some(())
+    .ok_or("the operator's owner assignment didn't take")?;
     let adoption_grant =
-        grant_tenant_publication(&db.pool, "tenant-output", owner, None, "0 seconds").await?;
+        grant_tenant_publication(&db.pool, "legacy-output", owner, None, None).await?;
+    let refused = client
+        .register_template_release(request(
+            RegisterTemplateReleaseRequest {
+                tenant_publication_grant_id: Some(adoption_grant.to_string()),
+                ..release("legacy-output", Some(owner))
+            },
+            "space-build-manager",
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
     assert_eq!(
-        client
-            .register_template_release(request(
-                RegisterTemplateReleaseRequest {
-                    tenant_publication_grant_id: Some(adoption_grant.to_string()),
-                    ..release("tenant-output", Some(owner))
-                },
-                "space-build-manager"
-            ))
-            .await
-            .unwrap_err()
-            .code(),
-        Code::PermissionDenied
+        refused.message(),
+        "release ownership does not match template ownership"
     );
-    let release_owner: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT org_id FROM template_releases WHERE template_name='tenant-output'"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let legacy_hash = release("legacy-output", None).hash;
+    let release_owner = pplx_space_template_release_store::registration::original_release(
+        &db.pool,
+        "legacy-output",
+        &legacy_hash,
+        legacy_hash.trim_start_matches("sha256:"),
+    )
+    .await?
+    .ok_or("no legacy release")?
+    .org_id;
     assert_eq!(release_owner, None);
     let managing_org = pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool)
         .await?
@@ -624,35 +650,87 @@ async fn run() -> TestResult {
             .code(),
         Code::PermissionDenied
     );
-    let (stored_owner, hash): (Uuid,String) = sqlx::query_as(sql!("SELECT t.org_id, r.hash FROM templates t JOIN template_release_tags tag ON tag.template_name=t.name JOIN template_releases r ON r.id=tag.template_release_id WHERE t.name='tenant-output' AND tag.tag='latest'")).fetch_one(&db.pool).await?;
-    assert_eq!(stored_owner, owner);
+    let stored_owner = pplx_space_template_store::templates::owner(
+        &db.pool,
+        &pplx_space_template_model::TemplateName::parse("tenant-output")?,
+    )
+    .await?
+    .ok_or("no such template")?;
+    let hash = latest_hash(&db.pool, "tenant-output")
+        .await?
+        .ok_or("no latest release")?;
+    assert_eq!(stored_owner, Some(OrgId::from_uuid(owner)));
     assert_eq!(hash, release("tenant-output", Some(owner)).hash);
     fixture.finish().await
 }
 
 /// What the API records before it dispatches an organization's build, and
-/// the pin it records from the `StartBuild` response.
+/// the pin it records from the `StartBuild` response. A grant recorded `age`
+/// ago, by the database clock, is one whose freshness window has run, or has
+/// run past the unpinned hour.
 async fn grant_tenant_publication(
     pool: &sqlx::PgPool,
     template: &str,
     org: Uuid,
     builder: Option<Uuid>,
-    age: &str,
+    age: Option<&str>,
 ) -> TestResult<Uuid> {
     let grant = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_tenant_publication_grants
-             (id, template_name, org_id, builder_node_id, granted_at)
-         VALUES ($1, $2, $3, $4, NOW() - $5::INTERVAL)"
-    ))
-    .bind(grant)
-    .bind(template)
-    .bind(org)
-    .bind(builder)
-    .bind(age)
-    .execute(pool)
+    if let Some(age) = age {
+        sqlx::query(sql!(
+            "INSERT INTO template_tenant_publication_grants
+                 (id, template_name, org_id, builder_node_id, granted_at)
+             VALUES ($1, $2, $3, $4, NOW() - $5::INTERVAL)"
+        ))
+        .bind(grant)
+        .bind(template)
+        .bind(org)
+        .bind(builder)
+        .bind(age)
+        .execute(pool)
+        .await?;
+        return Ok(grant);
+    }
+    let grant_ref = pplx_space_accounts::TenantPublicationGrantId::from_uuid(grant);
+    pplx_space_template_store::publication_grants::insert_tenant(
+        pool,
+        grant_ref,
+        &pplx_space_template_model::TemplateName::parse(template)?,
+        OrgId::from_uuid(org),
+    )
     .await?;
+    if let Some(builder) = builder {
+        pplx_space_template_store::publication_grants::pin_tenant_to_builder(
+            pool,
+            grant_ref,
+            NodeId::from_uuid(builder),
+        )
+        .await?;
+    }
     Ok(grant)
+}
+
+/// Whether `grant` still authorizes publishing `template` for `org` from
+/// `builder`, which the grant names: `true` only while its row is recorded.
+async fn tenant_grant_covers(
+    pool: &sqlx::PgPool,
+    grant: Uuid,
+    template: &str,
+    org: Uuid,
+    builder: Uuid,
+) -> TestResult<bool> {
+    Ok(
+        pplx_space_template_store::publication_grants::tenant_grant_covers(
+            pool,
+            &pplx_space_template_store::publication_grants::TenantPublication {
+                grant: pplx_space_accounts::TenantPublicationGrantId::from_uuid(grant),
+                template: &pplx_space_template_model::TemplateName::parse(template)?,
+                org_id: OrgId::from_uuid(org),
+                caller_nodes: &[NodeId::from_uuid(builder)],
+            },
+        )
+        .await?,
+    )
 }
 
 async fn tenant_publication_grant_exists(pool: &sqlx::PgPool, grant: Uuid) -> TestResult<bool> {
@@ -713,14 +791,21 @@ fn status_code<T>(result: Result<T, tonic::Status>) -> Code {
 }
 
 async fn latest_hash(pool: &sqlx::PgPool, template: &str) -> TestResult<Option<String>> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT r.hash FROM template_release_tags t
-         JOIN template_releases r ON r.id = t.template_release_id
-         WHERE t.template_name = $1 AND t.tag = 'latest'"
+    let Some(release) = pplx_space_template_store::release_tags::current_release_locked(
+        &mut *pool.acquire().await?,
+        template,
+        "latest",
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        pplx_space_template_release_store::release_subject(pool, release)
+            .await?
+            .ok_or("the tagged release is gone")?
+            .hash,
     ))
-    .bind(template)
-    .fetch_optional(pool)
-    .await?)
 }
 
 #[test]
@@ -769,8 +854,7 @@ fn tenant_publication_requires_a_registered_builder() -> TestResult {
 
         // A fresh, unpinned grant serves registered builders only. The caller
         // connects from 127.0.0.1: first unregistered, then a worker.
-        let grant =
-            grant_tenant_publication(&pool, "tenant-out", tenant, None, "0 seconds").await?;
+        let grant = grant_tenant_publication(&pool, "tenant-out", tenant, None, None).await?;
         assert_eq!(
             publish_as_build_manager(client, "tenant-out", tenant, 'a', Some(grant.to_string()))
                 .await,
@@ -823,20 +907,20 @@ fn tenant_publication_rejects_invalid_grants(
         let tenant = Uuid::from_u128(3);
         let builder = insert_publishing_builder(pool).await?;
         let (name, owner, pinned, age) = match invalid {
-            InvalidGrant::WrongOrg => ("tenant-out", Uuid::from_u128(2), None, "0 seconds"),
-            InvalidGrant::WrongTarget => ("other-target", tenant, None, "0 seconds"),
-            InvalidGrant::ExpiredUnpinned => ("tenant-out", tenant, None, "2 hours"),
-            InvalidGrant::ExpiredPinned => ("tenant-out", tenant, Some(builder), "8 days"),
+            InvalidGrant::WrongOrg => ("tenant-out", Uuid::from_u128(2), None, None),
+            InvalidGrant::WrongTarget => ("other-target", tenant, None, None),
+            InvalidGrant::ExpiredUnpinned => ("tenant-out", tenant, None, Some("2 hours")),
+            InvalidGrant::ExpiredPinned => ("tenant-out", tenant, Some(builder), Some("8 days")),
             InvalidGrant::WrongBuilder | InvalidGrant::DeletedBuilder => {
                 let other =
                     insert_k8s_node(pool, std::net::Ipv4Addr::new(10, 0, 0, 41), "builder").await?;
-                ("tenant-out", tenant, Some(other), "0 seconds")
+                ("tenant-out", tenant, Some(other), None)
             }
             InvalidGrant::Forged
             | InvalidGrant::Malformed
             | InvalidGrant::StaleNodeUid
             | InvalidGrant::WrongNodeName
-            | InvalidGrant::DeletedNode => ("tenant-out", tenant, None, "0 seconds"),
+            | InvalidGrant::DeletedNode => ("tenant-out", tenant, None, None),
         };
         let grant = grant_tenant_publication(pool, name, owner, pinned, age).await?;
         match invalid {
@@ -891,10 +975,7 @@ fn tenant_publication_rejects_invalid_grants(
         }
 
         let control = if matches!(invalid, InvalidGrant::DeletedBuilder) {
-            Some(
-                grant_tenant_publication(pool, "control-out", tenant, Some(builder), "0 seconds")
-                    .await?,
-            )
+            Some(grant_tenant_publication(pool, "control-out", tenant, Some(builder), None).await?)
         } else {
             None
         };
@@ -932,7 +1013,7 @@ fn tenant_publication_rejects_invalid_grants(
         .await?;
         assert_eq!(created, None);
         if let Some(control) = control {
-            assert!(tenant_publication_grant_exists(pool, control).await?);
+            assert!(tenant_grant_covers(pool, control, "control-out", tenant, builder).await?);
             assert_eq!(
                 publish_as_build_manager(
                     &mut fixture.client,
@@ -958,7 +1039,7 @@ fn tenant_grant_cannot_authorize_a_system_template() -> TestResult {
             "tenant-out",
             Uuid::from_u128(3),
             None,
-            "0 seconds",
+            None,
         )
         .await?;
         let mut template = registration("code-runtime", None);
@@ -975,11 +1056,11 @@ fn tenant_grant_cannot_authorize_a_system_template() -> TestResult {
 }
 
 #[rstest::rstest]
-#[case::fresh_unpinned(false, "0 seconds")]
-#[case::queued_pinned(true, "2 days")]
+#[case::fresh_unpinned(false, None)]
+#[case::queued_pinned(true, Some("2 days"))]
 fn tenant_publication_consumes_the_grant_once(
     #[case] pinned: bool,
-    #[case] age: &'static str,
+    #[case] age: Option<&'static str>,
 ) -> TestResult {
     in_publication_process(|| async move {
         let mut fixture = PublicationServer::start().await?;
@@ -997,7 +1078,7 @@ fn tenant_publication_consumes_the_grant_once(
                 "space-build-manager",
             ))
             .await?;
-        assert!(tenant_publication_grant_exists(pool, grant).await?);
+        assert!(tenant_grant_covers(pool, grant, "tenant-out", tenant, builder).await?);
         client
             .register_template_release(request(
                 tenant_release("tenant-out", tenant, 'a', Some(grant.to_string())),
@@ -1034,9 +1115,9 @@ fn tenant_publication_rollback_preserves_grant_and_concurrent_release_consumes_o
         let pool = fixture.db.pool.clone();
         let client = &mut fixture.client;
         let tenant = Uuid::from_u128(3);
-        insert_publishing_builder(&pool).await?;
+        let builder = insert_publishing_builder(&pool).await?;
         let rollback =
-            grant_tenant_publication(&pool, "rollback-tenant", tenant, None, "0 seconds").await?;
+            grant_tenant_publication(&pool, "rollback-tenant", tenant, None, None).await?;
         assert_eq!(
             client
                 .register_template_release(request(
@@ -1048,7 +1129,7 @@ fn tenant_publication_rollback_preserves_grant_and_concurrent_release_consumes_o
                 .code(),
             Code::NotFound
         );
-        assert!(tenant_publication_grant_exists(&pool, rollback).await?);
+        assert!(tenant_grant_covers(&pool, rollback, "rollback-tenant", tenant, builder).await?);
         client
             .register_template(request(
                 tenant_registration("rollback-tenant", tenant, Some(rollback.to_string())),
@@ -1108,8 +1189,7 @@ fn publication_contention_is_retryable(#[case] lock: &'static str) -> TestResult
         let tenant = Uuid::from_u128(3);
         let builder = insert_publishing_builder(pool).await?;
         let grant =
-            grant_tenant_publication(pool, "contended-output", tenant, Some(builder), "0 seconds")
-                .await?;
+            grant_tenant_publication(pool, "contended-output", tenant, Some(builder), None).await?;
         fixture
             .client
             .register_template(request(
@@ -1134,7 +1214,7 @@ fn publication_contention_is_retryable(#[case] lock: &'static str) -> TestResult
                 .is_some()
         );
         blocker.rollback().await?;
-        assert!(tenant_publication_grant_exists(pool, grant).await?);
+        assert!(tenant_grant_covers(pool, grant, "contended-output", tenant, builder).await?);
         assert_eq!(latest_hash(pool, "contended-output").await?, None);
         fixture
             .client
@@ -1151,16 +1231,22 @@ fn publisher_without_inventory_uid_waits_for_verified_inventory_uid() -> TestRes
         let mut fixture = PublicationServer::start().await?;
         let pool = &fixture.db.pool;
         let tenant = Uuid::from_u128(3);
-        // A builder row node sync has registered but not yet stamped with its
-        // Kubernetes node UID.
+        // A builder row not yet stamped with its Kubernetes node UID.
         let builder = NodeId::new();
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '192.0.2.40'::INET, 'builder', 'k8s', 'registered')"
-        ))
-        .bind(builder)
-        .execute(pool)
+        pplx_space_node_registration_store::direct::registry::register_node(
+            pool,
+            builder,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some("192.0.2.40"),
+                role: pplx_space_node_model::NodeRole::Builder,
+                managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
         .await?;
+        // Its `node_k8s` row as an earlier release's bootstrap registration
+        // left it: the name recorded, the UID NULL until node sync stamps it.
         sqlx::query(sql!(
             "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, 'publication-builder')"
         ))
@@ -1172,7 +1258,7 @@ fn publisher_without_inventory_uid_waits_for_verified_inventory_uid() -> TestRes
             "pending-uid-output",
             tenant,
             Some(builder.as_uuid()),
-            "0 seconds",
+            None,
         )
         .await?;
         let publication =
@@ -1187,7 +1273,10 @@ fn publisher_without_inventory_uid_waits_for_verified_inventory_uid() -> TestRes
             pplx_space_node_api_client::cluster::PublicationNotCommitted::from_status(&status)
                 .is_some()
         );
-        assert!(tenant_publication_grant_exists(pool, grant).await?);
+        assert!(
+            tenant_grant_covers(pool, grant, "pending-uid-output", tenant, builder.as_uuid())
+                .await?
+        );
         let exists = pplx_space_template_store::templates::owner(
             pool,
             &pplx_space_template_model::TemplateName::parse("pending-uid-output")?,

@@ -587,10 +587,23 @@ async fn fetch_returns_assignment_and_round_from_one_snapshot() -> TestResult {
         .execute(&mut *writer)
         .await?;
         if delete {
-            sqlx::query(sql!("UPDATE nodes SET state = 'deleted' WHERE id = $1"))
-                .bind(a)
-                .execute(&mut *writer)
-                .await?;
+            pplx_space_node_registration_store::register_k8s_node(
+                &mut *writer,
+                pplx_space_node_registration_store::K8sNodeRegistration {
+                    node_id: a,
+                    name: "worker-a",
+                    uid: "uid-a",
+                    role: pplx_space_node_model::NodeRole::Worker,
+                    address: None,
+                    state: "deleted",
+                    manage_state: true,
+                    instance_id: None,
+                },
+                |_| {},
+            )
+            .await?
+            .then_some(())
+            .ok_or("the registration wasn't deleted")?;
         }
         writer.commit().await?;
 
