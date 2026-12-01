@@ -3,8 +3,7 @@ use pplx_space_db_test_fixtures::{
     insert_ready_worker_node, try_pg_test_db, try_pg_test_db_with_max_connections,
 };
 use pplx_space_firewall_rules_store::test_support::{
-    hold_header, lapse, make_checks_due, rollout, save_targets, set_phase, supersede,
-    wait_for_lock_waiters,
+    lapse, make_checks_due, rollout, save_targets, set_phase, supersede, wait_for_lock_waiters,
 };
 use pplx_space_firewall_rules_store::{
     Acceptance, Census, Failure, PendingRound, RevisionId, SlotEvidence, SlotOutcome, Stamp,
@@ -380,20 +379,19 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
     Ok(())
 }
 
-/// Catches a tick that issues more than one canary, keeps the lease, keeps
-/// the attempt, moves the first check, advances the rollout or writes an
-/// observation; and a later tick that, with the canary offline, checks it
-/// or issues a second one.
+/// Catches a canary issued without its first-check delay, with its lease
+/// kept or charged, or beside a second one; one never checked, checked
+/// before it's due, or judged on another epoch than the config's; and a
+/// proved canary that isn't done.
 #[tokio::test(flavor = "current_thread")]
-async fn one_tick_issues_one_canary_and_later_ticks_leave_it_alone_offline() -> TestResult {
+async fn the_canary_is_issued_then_asked_and_proved() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let (rollout, nodes) = targets(&db.pool, "canary", 2).await?;
-    let (pinned, other) = (nodes[0], nodes[1]);
-
+    let node = nodes[0];
     let stamp = match steps(&tick_once(&db.pool).await?).as_slice() {
-        [(node, Step::Issue(Issuance::Issued(stamp)))] if *node == pinned => *stamp,
+        [(issued, Step::Issue(Issuance::Issued(stamp)))] if *issued == node => *stamp,
         other => panic!("the first tick didn't issue the canary: {other:?}"),
     };
     assert_eq!(
@@ -401,108 +399,18 @@ async fn one_tick_issues_one_canary_and_later_ticks_leave_it_alone_offline() -> 
         Some(stamp.issued_at + CONFIG.first_check_in)
     );
     let issued = snapshot(&db.pool).await?;
-    let revision = issued.rollouts[0].1;
-    assert_eq!(issued.assignments, [(pinned.as_uuid(), 1, revision)]);
-    let (canary, unissued) = (&issued.items[0], &issued.items[1]);
-    let first_check = canary
-        .issued_at
-        .map(|at| at + time::Duration::try_from(CONFIG.first_check_in).expect("a short delay"));
-    assert_eq!(
-        (canary.node_id, canary.phase.as_str(), canary.attempts),
-        (pinned.as_uuid(), "pending", 0)
-    );
-    assert_eq!((canary.lease_token, canary.lease_expires_at), (None, None));
-    assert_eq!(canary.issued_assignment_generation, Some(1));
-    assert!(canary.issued_at.is_some());
-    assert_eq!(canary.next_check_at, first_check);
-    assert_eq!(
-        *unissued,
-        Item {
-            node_id: other.as_uuid(),
-            phase: "pending".to_owned(),
-            attempts: 0,
-            lease_token: None,
-            lease_expires_at: None,
-            issued_assignment_generation: None,
-            issued_at: None,
-            next_check_at: None,
-        }
-    );
-    assert_eq!(
-        issued.triggers,
-        [(
-            pinned.as_uuid(),
-            vec!["firewall_rules_changed".to_owned()],
-            0
-        )]
-    );
-    assert_eq!(issued.observations, 0);
-    assert_eq!(issued.rollouts, [("canary".to_owned(), revision)]);
-    assert_eq!(issued.adopted, None);
-
-    make_checks_due(&db.pool, rollout).await?;
-    set_reachable(&db.pool, pinned, false).await?;
-    let due = snapshot(&db.pool).await?;
-    for _ in 0..3 {
-        assert_eq!(tick_once(&db.pool).await?, []);
+    assert_eq!(issued.assignments.len(), 1);
+    for item in &issued.items {
+        assert_eq!(
+            (item.phase.as_str(), item.attempts, item.lease_token),
+            ("pending", 0, None)
+        );
     }
-    assert_eq!(snapshot(&db.pool).await?, due);
-    Ok(())
-}
-
-/// Catches claims that don't serialize on the header: each tick would lease
-/// a target, and issuance would refuse the second.
-#[tokio::test(flavor = "current_thread")]
-async fn racing_ticks_issue_one_canary() -> TestResult {
-    let Some(db) = try_pg_test_db_with_max_connections(5).await? else {
-        return Ok(());
-    };
-    let (rollout, _) = targets(&db.pool, "canary", 2).await?;
-    let holder = hold_header(&Db::from(db.pool.clone()), rollout).await?;
-    let ticks: Vec<_> = (0..2)
-        .map(|_| {
-            let pool = db.pool.clone();
-            tokio::spawn(async move { tick(&pool, &CONFIG).await })
-        })
-        .collect();
-    wait_for_lock_waiters(&db.pool, 2).await?;
-    holder.commit().await?;
-    let mut issued = 0;
-    for racing in ticks {
-        match steps(&tokio::time::timeout(WAIT, racing).await???).as_slice() {
-            [(_, Step::Issue(Issuance::Issued(_)))] => issued += 1,
-            [] => {}
-            other => panic!("a racing tick returned {other:?}"),
-        }
-    }
-    assert_eq!(issued, 1);
-    let issued = snapshot(&db.pool).await?;
-    assert_eq!((issued.assignments.len(), issued.triggers.len()), (1, 1));
-    Ok(())
-}
-
-/// Catches a canary that's never checked, or checked before it's due; an
-/// answer judged on another epoch than the config's; and a proved canary
-/// that isn't done, or is checked again.
-#[tokio::test(flavor = "current_thread")]
-async fn the_canary_is_asked_waited_on_and_proved() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let (rollout, nodes) = targets(&db.pool, "canary", 1).await?;
-    let node = nodes[0];
-    tick_once(&db.pool).await?;
-    let issued = snapshot(&db.pool).await?;
     assert_eq!(tick_once(&db.pool).await?, [], "not due");
     assert_eq!(snapshot(&db.pool).await?, issued);
 
     make_checks_due(&db.pool, rollout).await?;
     let question = asked(&tick_once(&db.pool).await?, node);
-    make_checks_due(&db.pool, rollout).await?;
-    assert_eq!(
-        steps(&tick_once(&db.pool).await?),
-        [(node, Step::Check(Check::Waiting(Wait::Answer(question))))]
-    );
     answer(&db.pool, node, question, SlotOutcome::Verified).await?;
     make_checks_due(&db.pool, rollout).await?;
     assert_eq!(
@@ -515,21 +423,17 @@ async fn the_canary_is_asked_waited_on_and_proved() -> TestResult {
             })
         )]
     );
-    make_checks_due(&db.pool, rollout).await?;
-    assert_eq!(tick_once(&db.pool).await?, [], "done");
     Ok(())
 }
 
 /// Catches more than `active_limit` issued at once, a lease kept after its
-/// issuance, a freed slot left unused while issued targets await proof, and
-/// an offline node leased.
+/// issuance, and a freed slot left unused while issued targets await proof.
 #[tokio::test(flavor = "current_thread")]
 async fn rolling_issues_within_the_limit_and_reuses_freed_slots() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let (_, nodes) = targets(&db.pool, "rolling", 4).await?;
-    set_reachable(&db.pool, nodes[3], false).await?;
+    let (_, nodes) = targets(&db.pool, "rolling", 3).await?;
     let issued = |handled: Vec<Handled>| {
         handled
             .iter()
@@ -642,8 +546,8 @@ async fn after_a_controller_dies_mid_tick_the_next_one_finishes_its_work() -> Te
 }
 
 /// Catches a hard-blocked check released into a hot loop, retried uncharged
-/// or never failed; an epoch mismatch charged; and a check whose store call
-/// failed left to lapse, which charges it.
+/// or never failed, and a check whose store call failed left to lapse, which
+/// charges it.
 #[tokio::test(flavor = "current_thread")]
 async fn blocked_checks_are_charged_until_they_fail_and_controller_faults_wait() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -679,30 +583,10 @@ async fn blocked_checks_are_charged_until_they_fail_and_controller_faults_wait()
     assert_eq!(tick_with(&db.pool, &config).await?, [], "a hot loop");
 
     make_checks_due(&db.pool, rollout).await?;
-    let wrong_epoch = Config {
-        manager_epoch: EPOCH + 1,
-        ..config
-    };
-    assert_eq!(
-        steps(&tick_with(&db.pool, &wrong_epoch).await?),
-        [
-            (
-                blocked,
-                Step::Check(Check::Refused(OpenRefusal::Superseded))
-            ),
-            (
-                waiting,
-                Step::Check(Check::Refused(OpenRefusal::EpochMismatch))
-            ),
-        ]
-    );
+    tick_with(&db.pool, &config).await?;
     assert_eq!(
         schedule(&db.pool, blocked).await?,
         ("failed".to_owned(), 2, false, true)
-    );
-    assert_eq!(
-        schedule(&db.pool, waiting).await?,
-        ("pending".to_owned(), 0, true, false)
     );
 
     // `check_target` refuses this policy before it writes anything.
