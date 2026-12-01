@@ -26,6 +26,7 @@ use super::support::{
     insert_active_sandbox, insert_k8s_execution, insert_ready_suspend_snapshot,
     published_sandbox_state,
 };
+use super::{finalize_cold_create_started, insert_cold_create_placed, set_activation_attempt};
 use crate::proto::PublishedSandboxState;
 use crate::publish_sandbox_states;
 
@@ -116,28 +117,6 @@ async fn activation_attempt(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<
             .activation_attempt_id
             .map(|attempt| attempt.as_uuid()),
     )
-}
-
-async fn set_activation_attempt(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    attempt: Uuid,
-    target_state: &str,
-) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2,
-                route_activation_id = $2,
-                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
-                activation_attempt_target_state = $3
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(attempt)
-    .bind(target_state)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 fn with_receipt(
@@ -467,13 +446,11 @@ async fn suspended_projection_reads_every_ascii_spelling_of_suspended() -> TestR
 
     let mut mismatches = Vec::new();
     for (status, accepted) in ascii_spellings("suspended") {
-        let sandbox_id = insert_running(pool, node_id, "started").await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
+        // A cold create's `started` row, which records no target node.
+        let sandbox_id = SandboxId::new();
+        insert_cold_create_placed(pool, sandbox_id, node_id).await?;
+        insert_k8s_execution(pool, sandbox_id, 7, "running", Some("100.64.0.7")).await?;
+        finalize_cold_create_started(pool, sandbox_id, node_id, true).await?;
         insert_ready_suspend_snapshot(pool, sandbox_id, node_id).await?;
         publish(pool, node_id, published_sandbox_state(sandbox_id, &status)).await?;
         let actual = lifecycle(pool, sandbox_id).await?;

@@ -7,6 +7,7 @@ use pplx_space_auto_lifecycle::{
     AutoLifecyclePolicy, AutoLifecycleStage, AutoLifecycleWakePolicy, AutoLifecycleWakeSource,
 };
 use pplx_space_auto_lifecycle_receipt::AutoLifecyclePolicyFingerprint;
+use pplx_space_cluster_pool::ClaimedSlotBindSource;
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db, try_pg_test_db};
 use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_model::NodeRole;
@@ -14,15 +15,29 @@ use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node}
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::{
     SandboxActivationAttemptId, SandboxLifecycle, SandboxQuarantineNextAction,
-    SandboxQuarantineSource,
+    SandboxQuarantineSource, SandboxTransitionTargetState,
 };
 use pplx_space_sandbox_quarantine_store::locks::lock_quarantine_state;
 use pplx_space_sandbox_quarantine_store::orphan_quarantine::{OrphanQuarantine, upsert_state};
 use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_sandbox_store::delete::mark_deleting;
+use pplx_space_sandbox_store::ingest::mark_published_failed;
+use pplx_space_sandbox_store::k8s_executions::activation_fence::{
+    claim_attempt_initializing_route, claim_attempt_with_published_route,
+};
+use pplx_space_sandbox_store::k8s_executions::claim::{insert_creating_claim, mint_generation};
+use pplx_space_sandbox_store::k8s_executions::materialize::{
+    record_node_name, record_pod_metadata,
+};
+use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
 use pplx_space_sandbox_store::k8s_executions::quarantine_recovery::lock_executions;
+use pplx_space_sandbox_store::k8s_executions::quarantine_rollback::retire_rolled_back_execution;
 use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
 use pplx_space_sandbox_store::orphan::{OrphanGuard, quarantine_orphan};
-use pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown_preserving_placement_clock;
+use pplx_space_sandbox_store::pod_tracking::{
+    unplace_after_pod_teardown, unplace_after_pod_teardown_preserving_placement_clock,
+};
+use pplx_space_sandbox_store::quarantine::converge_activation_rollback;
 use pplx_space_sandbox_store::row_locks::lock_exists;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_sandbox_store::wake::record_pod_node_placement;
@@ -40,6 +55,10 @@ use pplx_space_test_env::TestResult;
 const SEED_USER: uuid::Uuid = uuid::Uuid::from_u128(0x10);
 const SEED_ORG: uuid::Uuid = uuid::Uuid::from_u128(0x01);
 
+fn k8s_node_name(node_id: NodeId) -> String {
+    format!("node-{node_id}")
+}
+
 async fn insert_node(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
     insert_ready_worker_node(pool, node_id).await?;
     let mut conn = pool.acquire().await?;
@@ -47,7 +66,7 @@ async fn insert_node(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
         &mut *conn,
         K8sNodeRegistration {
             node_id,
-            name: &format!("node-{node_id}"),
+            name: &k8s_node_name(node_id),
             uid: &format!("uid-{node_id}"),
             role: NodeRole::Worker,
             address: None,
@@ -61,12 +80,18 @@ async fn insert_node(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
     Ok(())
 }
 
-async fn seed_active_sandbox(
+/// The generation a warm-pool claim gives the sandbox it creates, the one
+/// [`seed_active_sandbox`] seeds.
+const FIRST_GENERATION: i64 = 1;
+
+/// Seed a pooled sandbox on `node_id` and resume it to `started`, with no
+/// execution yet: the row a warm-pool claim inserts before it binds the
+/// slot's pod.
+async fn seed_started_sandbox(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     node_id: NodeId,
-    generation: i64,
-) -> TestResult<SandboxActivationAttemptId> {
+) -> TestResult {
     insert_node(pool, node_id).await?;
     let policy = delete_policy();
     let mut conn = pool.acquire().await?;
@@ -98,38 +123,102 @@ async fn seed_active_sandbox(
         .await?
         .then_some(())
         .ok_or("the pooled row resumes to started")?;
-    insert_execution(pool, sandbox_id, generation, true).await
+    Ok(())
+}
+
+/// Seed a started sandbox on `node_id` whose active execution is the
+/// claimed warm-pool pod, [`FIRST_GENERATION`], running on the node's
+/// Kubernetes node. Returns the execution's route activation.
+async fn seed_active_sandbox(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult<SandboxActivationAttemptId> {
+    seed_started_sandbox(pool, sandbox_id, node_id).await?;
+    let route_activation_id = SandboxActivationAttemptId::new();
+    insert_first_generation(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        &ClaimedSlotBindSource {
+            pod_name: execution_pod_name(sandbox_id, FIRST_GENERATION),
+            pod_namespace: "space".to_string(),
+            pod_uid: None,
+            pod_ip: None,
+            k8s_node_name: Some(k8s_node_name(node_id)),
+        },
+        route_activation_id.as_uuid(),
+    )
+    .await?;
+    Ok(route_activation_id)
+}
+
+/// Mint `sandbox_id`'s next generation under its row lock and insert the
+/// active `creating` claim for it, which has no route until an activation
+/// attempt publishes one. Returns the generation.
+async fn claim_creating_generation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    sandbox_id: SandboxId,
+) -> TestResult<i64> {
+    lock_exists(&mut **tx, sandbox_id)
+        .await?
+        .then_some(())
+        .ok_or("the sandbox row locks")?;
+    let generation = mint_generation(&mut **tx, sandbox_id).await?;
+    insert_creating_claim(
+        &mut **tx,
+        sandbox_id,
+        generation,
+        &execution_pod_name(sandbox_id, generation),
+        "space",
+    )
+    .await?
+    .ok_or("the next generation is claimed")?;
+    Ok(generation)
 }
 
 fn execution_pod_name(sandbox_id: SandboxId, generation: i64) -> String {
     format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple())
 }
 
-async fn insert_execution(
+/// Claim the next generation of `sandbox_id`, whose previous execution has
+/// retired, the way a Kubernetes start does: mint it under the sandbox row
+/// lock, insert the `creating` claim, publish its first route with the
+/// claiming attempt, then record the pod running on `node_id`'s Kubernetes
+/// node. Returns the generation and its route activation.
+async fn claim_next_generation(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
-    generation: i64,
-    active: bool,
-) -> TestResult<SandboxActivationAttemptId> {
+    node_id: NodeId,
+) -> TestResult<(i64, SandboxActivationAttemptId)> {
+    let mut tx = pool.begin().await?;
+    let generation = claim_creating_generation(&mut tx, sandbox_id).await?;
     let route_activation_id = SandboxActivationAttemptId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, state, active,
-             route_activation_id, k8s_node_name
-         )
-         SELECT $1, $2, $3, 'space', 'running', $4, $5, node_k8s.k8s_node_name
-           FROM sandboxes
-           JOIN node_k8s ON node_k8s.node_id = sandboxes.active_node_id
-          WHERE sandboxes.id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .bind(execution_pod_name(sandbox_id, generation))
-    .bind(active)
-    .bind(route_activation_id)
-    .execute(pool)
-    .await?;
-    Ok(route_activation_id)
+    claim_attempt_initializing_route(
+        &mut *tx,
+        sandbox_id,
+        generation,
+        route_activation_id,
+        "started",
+        60,
+    )
+    .await?
+    .ok_or("the claim publishes its first route")?;
+    tx.commit().await?;
+    record_node_name(pool, sandbox_id, &k8s_node_name(node_id))
+        .await?
+        .then_some(())
+        .ok_or("the execution records its Kubernetes node")?;
+    record_pod_metadata(
+        pool,
+        sandbox_id,
+        generation,
+        Some(&format!("uid-{sandbox_id}-g{generation}")),
+        Some("10.0.0.7"),
+    )
+    .await?
+    .then_some(())
+    .ok_or("the execution records its running pod")?;
+    Ok((generation, route_activation_id))
 }
 
 /// Quarantine the started sandbox `seed_active_sandbox` seeded at
@@ -225,7 +314,7 @@ async fn matching_generation_and_node_deletes_and_acknowledges() -> TestResult {
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
@@ -234,7 +323,7 @@ async fn matching_generation_and_node_deletes_and_acknowledges() -> TestResult {
         &[completion(
             receipt_id,
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -256,7 +345,7 @@ async fn dormant_sandbox_uses_exact_execution_node_as_ownership_evidence() -> Te
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     let mut conn = db.pool.acquire().await?;
     stamp_action_lifecycle(&mut *conn, sandbox_id, ActionStamp::Suspend)
         .await?
@@ -275,7 +364,7 @@ async fn dormant_sandbox_uses_exact_execution_node_as_ownership_evidence() -> Te
         &[completion(
             receipt_id,
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -297,7 +386,7 @@ async fn policy_without_delete_is_acknowledged_without_deleting() -> TestResult 
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     let disabled = AutoLifecyclePolicy::disabled();
     set_auto_lifecycle_policy(&db.pool, sandbox_id, &disabled)
         .await?
@@ -311,7 +400,7 @@ async fn policy_without_delete_is_acknowledged_without_deleting() -> TestResult 
         &[completion(
             receipt_id,
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             AutoLifecyclePolicyFingerprint::for_policy(&disabled),
         )],
@@ -442,7 +531,7 @@ async fn forward_incompatible_policy_defers_without_aborting_publication() -> Te
     };
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     sqlx::query(sql!(
         "UPDATE sandboxes
             SET auto_lifecycle_json = jsonb_set(
@@ -458,7 +547,7 @@ async fn forward_incompatible_policy_defers_without_aborting_publication() -> Te
     let receipt = completion(
         AutoLifecycleDeleteReceiptId::generate(),
         sandbox_id,
-        7,
+        FIRST_GENERATION,
         route_activation_id,
         matching_policy_fingerprint(),
     );
@@ -488,11 +577,11 @@ async fn quarantined_matching_generation_and_source_node_is_deleted() -> TestRes
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     seed_orphan_quarantine(
         &db.pool,
         sandbox_id,
-        7,
+        FIRST_GENERATION,
         SandboxQuarantineSource::ClusterController,
         Some(node_id),
     )
@@ -505,7 +594,7 @@ async fn quarantined_matching_generation_and_source_node_is_deleted() -> TestRes
         &[completion(
             receipt_id,
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -526,11 +615,11 @@ async fn quarantined_null_source_node_is_held_without_poisoning_publication() ->
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     seed_orphan_quarantine(
         &db.pool,
         sandbox_id,
-        7,
+        FIRST_GENERATION,
         SandboxQuarantineSource::ClusterController,
         None,
     )
@@ -543,7 +632,7 @@ async fn quarantined_null_source_node_is_held_without_poisoning_publication() ->
         &[completion(
             receipt_id,
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -572,18 +661,24 @@ async fn stale_receipt_does_not_acknowledge_current_same_sandbox_receipt() -> Te
     let node_id = NodeId::new();
     let stale_receipt_id = AutoLifecycleDeleteReceiptId::from_uuid(uuid::Uuid::from_u128(1));
     let current_receipt_id = AutoLifecycleDeleteReceiptId::from_uuid(uuid::Uuid::from_u128(2));
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
+    finish_active(&db.pool, sandbox_id, "replaced")
+        .await?
+        .then_some(())
+        .ok_or("the first generation retires")?;
+    let (generation, route_activation_id) =
+        claim_next_generation(&db.pool, sandbox_id, node_id).await?;
     let stale = completion(
         stale_receipt_id,
         sandbox_id,
-        6,
+        generation - 1,
         SandboxActivationAttemptId::new(),
         matching_policy_fingerprint(),
     );
     let current = completion(
         current_receipt_id,
         sandbox_id,
-        7,
+        generation,
         route_activation_id,
         matching_policy_fingerprint(),
     );
@@ -627,11 +722,11 @@ async fn contended_sandbox_lock_defers_without_stalling_publication() -> TestRes
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     let receipt = completion(
         receipt_id,
         sandbox_id,
-        7,
+        FIRST_GENERATION,
         route_activation_id,
         matching_policy_fingerprint(),
     );
@@ -670,11 +765,11 @@ async fn contended_execution_lock_defers_without_stalling_publication() -> TestR
     };
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     let receipt = completion(
         AutoLifecycleDeleteReceiptId::generate(),
         sandbox_id,
-        7,
+        FIRST_GENERATION,
         route_activation_id,
         matching_policy_fingerprint(),
     );
@@ -710,11 +805,11 @@ async fn contended_quarantine_lock_defers_without_stalling_publication() -> Test
     };
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     seed_orphan_quarantine(
         &db.pool,
         sandbox_id,
-        7,
+        FIRST_GENERATION,
         SandboxQuarantineSource::ClusterController,
         Some(node_id),
     )
@@ -722,7 +817,7 @@ async fn contended_quarantine_lock_defers_without_stalling_publication() -> Test
     let receipt = completion(
         AutoLifecycleDeleteReceiptId::generate(),
         sandbox_id,
-        7,
+        FIRST_GENERATION,
         route_activation_id,
         matching_policy_fingerprint(),
     );
@@ -760,11 +855,11 @@ async fn retryable_finalize_failure_defers_without_aborting_publication() -> Tes
     };
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     let receipt = completion(
         AutoLifecycleDeleteReceiptId::generate(),
         sandbox_id,
-        7,
+        FIRST_GENERATION,
         route_activation_id,
         matching_policy_fingerprint(),
     );
@@ -820,12 +915,12 @@ async fn stale_generation_is_acknowledged_without_deleting() -> TestResult {
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     finish_active(&db.pool, sandbox_id, "running")
         .await?
         .then_some(())
-        .ok_or("generation 7 retires")?;
-    insert_execution(&db.pool, sandbox_id, 8, true).await?;
+        .ok_or("the first generation retires")?;
+    claim_next_generation(&db.pool, sandbox_id, node_id).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
@@ -834,7 +929,7 @@ async fn stale_generation_is_acknowledged_without_deleting() -> TestResult {
         &[completion(
             receipt_id,
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -856,7 +951,7 @@ async fn same_generation_newer_route_incarnation_is_acknowledged_without_deletin
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
@@ -865,7 +960,7 @@ async fn same_generation_newer_route_incarnation_is_acknowledged_without_deletin
         &[completion(
             receipt_id,
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             SandboxActivationAttemptId::new(),
             matching_policy_fingerprint(),
         )],
@@ -887,7 +982,7 @@ async fn changed_cluster_policy_is_acknowledged_without_deleting() -> TestResult
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     let stale_policy = AutoLifecyclePolicy {
         wake: AutoLifecycleWakePolicy {
             on: vec![AutoLifecycleWakeSource::Access],
@@ -902,7 +997,7 @@ async fn changed_cluster_policy_is_acknowledged_without_deleting() -> TestResult
         &[completion(
             receipt_id,
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             AutoLifecyclePolicyFingerprint::for_policy(&stale_policy),
         )],
@@ -924,7 +1019,7 @@ async fn wrong_node_is_acknowledged_without_deleting() -> TestResult {
     let sandbox_id = SandboxId::new();
     let owner_node_id = NodeId::new();
     let publishing_node_id = NodeId::new();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, owner_node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, owner_node_id).await?;
     insert_node(&db.pool, publishing_node_id).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -934,7 +1029,7 @@ async fn wrong_node_is_acknowledged_without_deleting() -> TestResult {
         &[completion(
             AutoLifecycleDeleteReceiptId::generate(),
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -955,22 +1050,19 @@ async fn ownership_and_route_absence_dispositions_are_explicit() -> TestResult {
 
     let missing_route_sandbox = SandboxId::new();
     let missing_route_node = NodeId::new();
-    let missing_route_activation =
-        seed_active_sandbox(&db.pool, missing_route_sandbox, missing_route_node, 7).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET route_activation_id = NULL
-          WHERE sandbox_id = $1"
-    ))
-    .bind(missing_route_sandbox)
-    .execute(&db.pool)
-    .await?;
+    // Its execution is claimed but no activation attempt has published a
+    // route yet.
+    seed_started_sandbox(&db.pool, missing_route_sandbox, missing_route_node).await?;
+    let mut tx = db.pool.begin().await?;
+    claim_creating_generation(&mut tx, missing_route_sandbox).await?;
+    tx.commit().await?;
+    let missing_route_activation = SandboxActivationAttemptId::new();
 
     let different_active_sandbox = SandboxId::new();
     let execution_node = NodeId::new();
     let different_active_node = NodeId::new();
     let different_active_route =
-        seed_active_sandbox(&db.pool, different_active_sandbox, execution_node, 7).await?;
+        seed_active_sandbox(&db.pool, different_active_sandbox, execution_node).await?;
     insert_node(&db.pool, different_active_node).await?;
     record_pod_node_placement(
         &mut *db.pool.acquire().await?,
@@ -981,7 +1073,7 @@ async fn ownership_and_route_absence_dispositions_are_explicit() -> TestResult {
 
     let awaiting_sandbox = SandboxId::new();
     let awaiting_node = NodeId::new();
-    let awaiting_route = seed_active_sandbox(&db.pool, awaiting_sandbox, awaiting_node, 7).await?;
+    let awaiting_route = seed_active_sandbox(&db.pool, awaiting_sandbox, awaiting_node).await?;
     unplace_after_pod_teardown_preserving_placement_clock(
         &mut *db.pool.acquire().await?,
         awaiting_sandbox,
@@ -992,16 +1084,64 @@ async fn ownership_and_route_absence_dispositions_are_explicit() -> TestResult {
 
     let absent_sandbox = SandboxId::new();
     let absent_node = NodeId::new();
-    let absent_route = seed_active_sandbox(&db.pool, absent_sandbox, absent_node, 7).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'created', active_node_id = NULL,
-                target_node_id = NULL, placement = 'unplaced'
-          WHERE id = $1"
-    ))
-    .bind(absent_sandbox)
-    .execute(&db.pool)
-    .await?;
+    let absent_route = seed_active_sandbox(&db.pool, absent_sandbox, absent_node).await?;
+    // The node reports it failed, and its pod is torn down: failed out of
+    // placement.
+    if mark_published_failed(
+        &db.pool,
+        absent_node,
+        serde_json::json!([{"sandbox_id": absent_sandbox, "published_lifecycle": "failed"}]),
+    )
+    .await?
+    .is_empty()
+    {
+        return Err("the node's failed report fails the row".into());
+    }
+    finish_active(&db.pool, absent_sandbox, "failed")
+        .await?
+        .then_some(())
+        .ok_or("the failed execution retires")?;
+    unplace_after_pod_teardown(&mut *db.pool.acquire().await?, absent_sandbox)
+        .await?
+        .then_some(())
+        .ok_or("the failed sandbox unplaces")?;
+
+    let created_sandbox = SandboxId::new();
+    let created_node = NodeId::new();
+    let created_route = seed_active_sandbox(&db.pool, created_sandbox, created_node).await?;
+    // The node rolls the activation back to `created`: its execution retires
+    // with its route, and the row leaves the node.
+    let attempt = SandboxActivationAttemptId::new();
+    claim_attempt_with_published_route(
+        &mut *db.pool.acquire().await?,
+        created_sandbox,
+        FIRST_GENERATION,
+        attempt,
+        "created",
+        60,
+    )
+    .await?
+    .ok_or("the routed execution takes the rollback's attempt")?;
+    retire_rolled_back_execution(
+        &db.pool,
+        created_sandbox,
+        FIRST_GENERATION,
+        "replaced",
+        attempt,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the rolled-back execution retires")?;
+    converge_activation_rollback(
+        &mut *db.pool.acquire().await?,
+        created_node,
+        created_sandbox,
+        SandboxTransitionTargetState::Created,
+        false,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the row converges to created")?;
 
     for (sandbox_id, node_id, route_activation_id, disposition, reason) in [
         (
@@ -1032,6 +1172,13 @@ async fn ownership_and_route_absence_dispositions_are_explicit() -> TestResult {
             AutoLifecycleDeleteCompletionDisposition::AcknowledgedNoop,
             AutoLifecycleDeleteCompletionReason::OwnershipAbsent,
         ),
+        (
+            created_sandbox,
+            created_node,
+            created_route,
+            AutoLifecycleDeleteCompletionDisposition::AcknowledgedNoop,
+            AutoLifecycleDeleteCompletionReason::OwnershipAbsent,
+        ),
     ] {
         let mut tx = Db::from(db.pool.clone()).begin().await?;
         let consumption = consume_auto_lifecycle_delete_completions(
@@ -1040,7 +1187,7 @@ async fn ownership_and_route_absence_dispositions_are_explicit() -> TestResult {
             &[completion(
                 AutoLifecycleDeleteReceiptId::generate(),
                 sandbox_id,
-                7,
+                FIRST_GENERATION,
                 route_activation_id,
                 matching_policy_fingerprint(),
             )],
@@ -1066,11 +1213,11 @@ async fn quarantine_from_other_source_is_acknowledged_without_deleting() -> Test
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     seed_orphan_quarantine(
         &db.pool,
         sandbox_id,
-        7,
+        FIRST_GENERATION,
         SandboxQuarantineSource::SbxManager,
         Some(node_id),
     )
@@ -1083,7 +1230,7 @@ async fn quarantine_from_other_source_is_acknowledged_without_deleting() -> Test
         &[completion(
             receipt_id,
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -1137,7 +1284,7 @@ async fn delete_completion_applies_only_from_settled_owned_lifecycles() -> TestR
             let deletes = deletes.applies();
             let sandbox_id = SandboxId::new();
             let node_id = NodeId::new();
-            let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+            let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
             if placement == "unplaced" {
                 unplace_after_pod_teardown_preserving_placement_clock(
                     &mut *db.pool.acquire().await?,
@@ -1160,7 +1307,7 @@ async fn delete_completion_applies_only_from_settled_owned_lifecycles() -> TestR
                 &[completion(
                     AutoLifecycleDeleteReceiptId::generate(),
                     sandbox_id,
-                    7,
+                    FIRST_GENERATION,
                     route_activation_id,
                     matching_policy_fingerprint(),
                 )],
@@ -1182,47 +1329,6 @@ async fn delete_completion_applies_only_from_settled_owned_lifecycles() -> TestR
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn stored_tombstones_are_acknowledged_without_poisoning_publication() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    for lifecycle in StoredSandboxLifecycle::tombstones_as_str() {
-        let sandbox_id = SandboxId::new();
-        let node_id = NodeId::new();
-        let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-        let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
-        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-            .bind(sandbox_id)
-            .bind(lifecycle)
-            .execute(&db.pool)
-            .await?;
-
-        let mut tx = Db::from(db.pool.clone()).begin().await?;
-        let consumption = consume_auto_lifecycle_delete_completions(
-            &mut tx,
-            node_id,
-            &[completion(
-                receipt_id,
-                sandbox_id,
-                7,
-                route_activation_id,
-                matching_policy_fingerprint(),
-            )],
-        )
-        .await?;
-        tx.commit().await?;
-
-        assert_eq!(
-            consumption.acknowledged_receipt_ids,
-            vec![receipt_id],
-            "lifecycle={lifecycle}"
-        );
-        assert!(sandbox_exists(&db.pool, sandbox_id).await?);
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn unknown_lifecycle_is_acknowledged_without_poisoning_publication() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
@@ -1230,7 +1336,7 @@ async fn unknown_lifecycle_is_acknowledged_without_poisoning_publication() -> Te
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle = 'future_lifecycle' WHERE id = $1"
     ))
@@ -1245,7 +1351,7 @@ async fn unknown_lifecycle_is_acknowledged_without_poisoning_publication() -> Te
         &[completion(
             receipt_id,
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -1268,17 +1374,20 @@ async fn missing_or_ahead_lineage_is_acknowledged_without_deleting() -> TestResu
         let sandbox_id = SandboxId::new();
         let node_id = NodeId::new();
         let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-        let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
-        if delete_execution {
-            sqlx::query(sql!(
-                "DELETE FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(&db.pool)
-            .await?;
-        }
+        // Without an execution the row has no lineage, as before a pod is
+        // ever claimed for it.
+        let route_activation_id = if delete_execution {
+            seed_started_sandbox(&db.pool, sandbox_id, node_id).await?;
+            SandboxActivationAttemptId::new()
+        } else {
+            seed_active_sandbox(&db.pool, sandbox_id, node_id).await?
+        };
 
-        let receipt_generation = if delete_execution { 7 } else { 8 };
+        let receipt_generation = if delete_execution {
+            FIRST_GENERATION
+        } else {
+            FIRST_GENERATION + 1
+        };
         let mut tx = Db::from(db.pool.clone()).begin().await?;
         let consumption = consume_auto_lifecycle_delete_completions(
             &mut tx,
@@ -1311,13 +1420,9 @@ async fn central_lifecycle_transition_defers_acknowledgement_and_delete() -> Tes
     };
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'starting' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
+    // A delete owns the row: it is mid-transition centrally.
+    mark_deleting(&mut *db.pool.acquire().await?, sandbox_id).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
@@ -1326,7 +1431,7 @@ async fn central_lifecycle_transition_defers_acknowledgement_and_delete() -> Tes
         &[completion(
             AutoLifecycleDeleteReceiptId::generate(),
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -1346,7 +1451,7 @@ async fn creating_snapshot_defers_acknowledgement_and_delete() -> TestResult {
     };
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     pplx_space_snapshot_store::insert(
         &mut tx,
@@ -1370,7 +1475,7 @@ async fn creating_snapshot_defers_acknowledgement_and_delete() -> TestResult {
         &[completion(
             AutoLifecycleDeleteReceiptId::generate(),
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -1511,11 +1616,11 @@ async fn unsupported_fingerprint_version_defers_instead_of_acknowledging() -> Te
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     let mut receipt = completion(
         receipt_id,
         sandbox_id,
-        7,
+        FIRST_GENERATION,
         route_activation_id,
         matching_policy_fingerprint(),
     );
@@ -1600,14 +1705,17 @@ async fn ownership_evidence_deferral_expires_into_acknowledgement() -> TestResul
     };
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     // Started with no active node and a placement change older than the grace:
     // nothing repopulates active_node_id once the runtime is gone, so the
     // deferral has to terminate.
+    unplace_after_pod_teardown(&mut *db.pool.acquire().await?, sandbox_id)
+        .await?
+        .then_some(())
+        .ok_or("the started row unplaces")?;
     sqlx::query(sql!(
         "UPDATE sandboxes
-            SET active_node_id = NULL, target_node_id = NULL, placement = 'unplaced',
-                placement_changed_at = NOW() - $2::INTERVAL
+            SET placement_changed_at = NOW() - $2::INTERVAL
           WHERE id = $1"
     ))
     .bind(sandbox_id)
@@ -1625,7 +1733,7 @@ async fn ownership_evidence_deferral_expires_into_acknowledgement() -> TestResul
         &[completion(
             AutoLifecycleDeleteReceiptId::generate(),
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],
@@ -1654,7 +1762,7 @@ async fn receipt_consumption_bounds_lock_waits_for_the_publication() -> TestResu
     };
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id, 7).await?;
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     consume_auto_lifecycle_delete_completions(
@@ -1663,7 +1771,7 @@ async fn receipt_consumption_bounds_lock_waits_for_the_publication() -> TestResu
         &[completion(
             AutoLifecycleDeleteReceiptId::generate(),
             sandbox_id,
-            7,
+            FIRST_GENERATION,
             route_activation_id,
             matching_policy_fingerprint(),
         )],

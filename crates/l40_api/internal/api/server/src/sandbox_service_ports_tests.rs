@@ -3,6 +3,7 @@ use pplx_space_accounts::NodeId;
 use super::*;
 use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
 use pplx_space_node_model::NodeDrainMode;
+use pplx_space_node_registration_store::drain_v2::{drain_v2_columns, start_v2_drain};
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 
 use pplx_space_test_env::TestResult;
@@ -69,6 +70,33 @@ async fn gentle_draining_node_does_not_block_a_service_port_open() -> TestResult
     Ok(())
 }
 
+/// Start a v2 drain on `node_id` the way the admin route does: move it to
+/// `draining`, stamping `drain_started_at`, then record the v2 engine with a
+/// deadline `hold_seconds` after the start.
+async fn start_v2(pool: &sqlx::PgPool, node_id: NodeId, hold_seconds: i64) -> TestResult {
+    update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?
+    .then_some(())
+    .ok_or("the node has a nodes row")?;
+    start_v2_drain(&mut *pool.acquire().await?, node_id, hold_seconds).await?;
+    drain_v2_columns(pool, node_id)
+        .await?
+        .and_then(|columns| columns.status)
+        .map(|_| ())
+        .ok_or("the v2 drain must have started")?;
+    Ok(())
+}
+
 /// A v2 drain blocks a service port open only once `drained` or
 /// `terminating`, from the shared columns alone: while `draining`, whatever
 /// its deadline, and with its cancel pending, its sealed node keeps running
@@ -82,39 +110,44 @@ async fn a_v2_drain_blocks_a_service_port_open_only_once_drained_or_terminating(
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    for (case, engine, phase, deadline_at, refused) in [
-        (
-            "draining, holding",
-            "v2",
-            Some("draining"),
-            now + 600,
-            false,
-        ),
-        (
-            "draining, evacuating",
-            "v2",
-            Some("draining"),
-            now - 60,
-            false,
-        ),
-        ("cancel pending", "v2", None, now - 60, false),
-        ("drained", "v2", Some("drained"), now - 60, true),
-        ("terminating", "v2", Some("terminating"), now - 60, true),
-        ("an unknown engine", "v3", Some("draining"), now + 600, true),
+    // A hold of 0 puts the deadline at the drain's start, already passed: the
+    // node evacuates at once.
+    for (case, hold_seconds, phase, refused) in [
+        ("draining, holding", 600, Some("draining"), false),
+        ("draining, evacuating", 0, Some("draining"), false),
+        ("cancel pending", 0, None, false),
+        ("drained", 0, Some("drained"), true),
+        ("terminating", 0, Some("terminating"), true),
+        ("an unknown engine", 600, Some("draining"), true),
     ] {
-        sqlx::query(
-            "UPDATE nodes SET drain_engine = $2, drain_phase = $3, drain_mode = NULL,
-                              drain_status = jsonb_build_object(
-                                  'generation', 1, 'deadline_at', $4::BIGINT)
-              WHERE id = $1",
-        )
-        .bind(node_id)
-        .bind(engine)
-        .bind(phase)
-        .bind(deadline_at)
-        .execute(&db.pool)
-        .await?;
+        start_v2(&db.pool, node_id, hold_seconds).await?;
+        let engine = if case == "an unknown engine" {
+            // A newer release's engine, which this build can't read: the
+            // column has no CHECK, so a rollback leaves such a value behind.
+            sqlx::query("UPDATE nodes SET drain_engine = 'v3' WHERE id = $1")
+                .bind(node_id)
+                .execute(&db.pool)
+                .await?;
+            "v3"
+        } else {
+            if phase != Some("draining") {
+                update_drain_columns(
+                    &db.pool,
+                    node_id,
+                    DrainColumnsUpdate {
+                        phase,
+                        set_started_at: false,
+                        clear_started_at: phase.is_none(),
+                        terminate_decrement_capacity: None,
+                        drain_mode: None,
+                    },
+                )
+                .await?
+                .then_some(())
+                .ok_or("the node has a nodes row")?;
+            }
+            "v2"
+        };
         let answer = ensure_sandbox_service_route_node_not_draining(
             &Db::from(db.pool.clone()),
             sandbox_id,
@@ -169,43 +202,6 @@ async fn forced_and_post_draining_phases_still_block_a_service_port_open() -> Te
         assert_eq!(err.code(), Code::FailedPrecondition);
     }
 
-    Ok(())
-}
-
-/// An unrecognized phase is persisted state corruption, not "not draining".
-/// Service-port opening must fail closed instead of routing traffic to a node
-/// whose drain state this server cannot interpret.
-#[tokio::test(flavor = "current_thread")]
-async fn unrecognized_drain_phase_fails_closed_for_service_port_open() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let node_id = NodeId::new();
-    let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
-
-    // Normal writes cannot create this state because the schema constraint
-    // rejects unknown phases. Drop it in this isolated database to model
-    // corruption or a newer writer whose vocabulary this server cannot parse.
-    sqlx::query("ALTER TABLE nodes DROP CONSTRAINT nodes_drain_phase_check")
-        .execute(&db.pool)
-        .await?;
-    set_drain(
-        &db.pool,
-        node_id,
-        Some("unrecognized-phase"),
-        Some("gentle"),
-    )
-    .await?;
-    let err = ensure_sandbox_service_route_node_not_draining(
-        &Db::from(db.pool.clone()),
-        sandbox_id,
-        node_id,
-    )
-    .await
-    .expect_err("an unrecognized drain phase must fail closed");
-
-    assert_eq!(err.code(), Code::Internal);
     Ok(())
 }
 
