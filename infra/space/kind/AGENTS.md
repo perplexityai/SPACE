@@ -43,7 +43,11 @@ or suites.
 
 ## Harness invariants
 
-- Every `kubectl` command includes `--context kind-space-local`.
+- Pass `--context` on every `kubectl` call, never the current context:
+  `kind-space-local`, or the named cluster's where the caller sets one
+  (`SPACE_KIND_CLUSTER` for the bring-up scripts, `KIND_CLUSTER` for the
+  smoke runner). Don't copy `scripts/bootstrap-prod-seed.sh`, which passes
+  none.
 - `scripts/up.sh` is the one bring-up: it creates the cluster and starts Tilt
   on the `Tiltfile`, which owns every build and deploy. Follow
   `docs/installation.md` to provision the harness, then keep the live Tilt
@@ -54,8 +58,11 @@ or suites.
 - Do not add Postgres access to node services. Credential state belongs to the
   control-plane `space-credmgr-authority` Deployment; each node's
   credential-manager runs as its agent without a database URL. Normal node
-  registration and template publication use ClusterApi; templates are not
-  baked into or side-staged onto workers.
+  registration and template publication use ClusterApi; don't bake templates
+  into workers or side-stage them. Existing exceptions: the optional
+  `scripts/bootstrap-prod-seed.sh`, which stages externally built templates,
+  and the throwaway templates that smoke fixtures register on one worker
+  (`register_unpinned_template` in `space_smoke/adapters.py`).
 - Internal RPC (ClusterApi, NodeApi, BuildManager, the credential-manager
   authority) is authenticated TLS, as deployed: do not set
   `SPACE_INTERNAL_RPC_INSECURE_DEV` or plaintext flags in Kind charts.
@@ -87,13 +94,14 @@ or suites.
   `/space` skeleton (with the SPACE accounts and the Kind-only vhost-vsock jail
   unit) come from units baked into the SPACE Kind node image (`node/Dockerfile`)
   that sandbox and builder nodes boot, ordered before kubelet. Install nothing
-  onto nodes at bring-up; change the image. Its tag is the hash of the files
+  new onto nodes at bring-up; change the image. Its tag is the hash of the files
   listed in `scripts/kind-node-image.sh`, so a file the Dockerfile copies must be
   listed there. Clusters on another node image are recreated, not patched
   (`scripts/check-kind-node-image.sh`). Do not move these duties back into a
-  pod. The one exception is the Direct lane, which seeds only the per-node
-  identity file (`scripts/register-direct-nodes.sh seed-ids`) and registers
-  nodes through the admin API; nothing else is written onto nodes.
+  pod. Do not widen the existing exceptions: the SPACE containerd shim and
+  its wrapper (`scripts/install-shim.sh`) and, on the Direct lane, the
+  per-node identity file (`scripts/register-direct-nodes.sh seed-ids`);
+  Direct nodes then register through the admin API.
 - Preserve cache-loop autoclear and the shared `/space/cache` mount (set by
   `space-cache.service`), node-manager's `Bidirectional` view of `/space/cache`
   and `/var/run/netns`, every other pod's `HostToContainer` view of the cache
