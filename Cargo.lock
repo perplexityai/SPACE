@@ -9045,6 +9045,7 @@ name = "pplx-space-sqlite"
 version = "0.8.2"
 dependencies = [
  "hex",
+ "nix 0.31.3",
  "pplx-space-migration-checksums",
  "pplx-space-observability",
  "pplx-space-sql-locator",
