@@ -1233,7 +1233,17 @@ async fn insert_observed_sandbox(
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> TestResult {
-    insert_started_sandbox(pool, sandbox_id, node_id, SubstrateKind::Space, None).await?;
+    insert_observed_suspended_sandbox(pool, sandbox_id, node_id, SubstrateKind::Space).await
+}
+
+/// [`insert_observed_sandbox`] for a row `managed_by` manages.
+async fn insert_observed_suspended_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    managed_by: SubstrateKind,
+) -> TestResult {
+    insert_started_sandbox(pool, sandbox_id, node_id, managed_by, None).await?;
     publish_observed_suspended(pool, sandbox_id, node_id).await?;
     finalize_suspended(pool, sandbox_id).await
 }
@@ -1357,29 +1367,10 @@ async fn insert_ready_worker(
     endpoint: &str,
     state_format_version: &str,
 ) -> TestResult {
-    insert_ready_worker_managed_by(
-        pool,
-        node_id,
-        endpoint,
-        state_format_version,
-        SubstrateKind::Space,
-    )
-    .await
-}
-
-/// [`insert_ready_worker`] for a node that `managed_by` manages.
-async fn insert_ready_worker_managed_by(
-    pool: &PgPool,
-    node_id: NodeId,
-    endpoint: &str,
-    state_format_version: &str,
-    managed_by: SubstrateKind,
-) -> TestResult {
     insert_ready_node(
         pool,
         node_id,
         endpoint,
-        managed_by,
         "fc",
         "1.15.1",
         "firecracker-snapshot",
@@ -1401,7 +1392,6 @@ async fn insert_ready_worker_for_runtime(
         pool,
         node_id,
         endpoint,
-        SubstrateKind::Space,
         runtime,
         version,
         state_format,
@@ -1410,18 +1400,56 @@ async fn insert_ready_worker_for_runtime(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn insert_ready_node(
     pool: &PgPool,
     node_id: NodeId,
     endpoint: &str,
-    managed_by: SubstrateKind,
     runtime: &str,
     version: &str,
     state_format: &str,
     state_format_version: &str,
 ) -> TestResult {
-    register_direct_node(pool, node_id, endpoint, NodeRole::Worker, managed_by).await?;
+    register_direct_node(pool, node_id, endpoint, NodeRole::Worker).await?;
+    report_ready_node(
+        pool,
+        node_id,
+        runtime,
+        version,
+        state_format,
+        state_format_version,
+    )
+    .await
+}
+
+/// A Kubernetes worker with [`insert_ready_worker`]'s status and Firecracker
+/// runtime facts.
+async fn insert_ready_kubernetes_worker(
+    pool: &PgPool,
+    node_id: NodeId,
+    state_format_version: &str,
+) -> TestResult {
+    register_kubernetes_node(pool, node_id, NodeRole::Worker).await?;
+    report_ready_node(
+        pool,
+        node_id,
+        "fc",
+        "1.15.1",
+        "firecracker-snapshot",
+        state_format_version,
+    )
+    .await
+}
+
+/// The registered `node_id` publishes a ready, healthy status and reports
+/// `runtime` at `version` with `state_format` at `state_format_version`.
+async fn report_ready_node(
+    pool: &PgPool,
+    node_id: NodeId,
+    runtime: &str,
+    version: &str,
+    state_format: &str,
+    state_format_version: &str,
+) -> TestResult {
     pplx_space_node_status_store::upsert_from_publish(
         pool,
         &pplx_space_node_status_store::NodeStatusPublication {
@@ -1467,14 +1495,7 @@ async fn insert_unreported_worker(
     endpoint: &str,
     state_format_version: &str,
 ) -> TestResult {
-    register_direct_node(
-        pool,
-        node_id,
-        endpoint,
-        NodeRole::Worker,
-        SubstrateKind::Space,
-    )
-    .await?;
+    register_direct_node(pool, node_id, endpoint, NodeRole::Worker).await?;
     insert_runtime_inventory(
         pool,
         node_id,
@@ -1518,15 +1539,14 @@ async fn insert_runtime_inventory(
     Ok(())
 }
 
-/// Register `node_id` through the Direct coordinator's `create_node`, managed
-/// by `managed_by`: its `nodes` and `node_direct` rows, in state `registered`
-/// with no heartbeat.
+/// Register `node_id` through the Direct coordinator's `create_node`, as the
+/// Direct node registry does: its `nodes` and `node_direct` rows, managed by
+/// Direct, in state `registered` with no heartbeat.
 async fn register_direct_node(
     pool: &PgPool,
     node_id: NodeId,
     endpoint: &str,
     role: NodeRole,
-    managed_by: SubstrateKind,
 ) -> TestResult {
     pplx_space_direct_coordinator::create_node(
         &Db::from(pool.clone()),
@@ -1536,13 +1556,39 @@ async fn register_direct_node(
             address: Some("127.0.0.1"),
             node_api_endpoint: endpoint,
             role,
-            managed_by,
+            managed_by: SubstrateKind::Space,
             state: None,
             metadata: &serde_json::json!({}),
             stamp_heartbeat: false,
         },
     )
     .await?;
+    Ok(())
+}
+
+/// Register `node_id` as the Kubernetes node sync does
+/// (`register_k8s_node`): its `nodes` row, managed by Kubernetes and in state
+/// `registered`, and its `node_k8s` row. It has no `node_direct` row.
+async fn register_kubernetes_node(pool: &PgPool, node_id: NodeId, role: NodeRole) -> TestResult {
+    let name = format!("node-{}", node_id.as_uuid().simple());
+    let uid = Uuid::now_v7().to_string();
+    let mut tx = pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &uid,
+            role,
+            address: Some("127.0.0.1"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -2139,15 +2185,18 @@ async fn fresh_restore_claim_preserves_suspended_source_semantics() -> TestResul
     Ok(())
 }
 
-/// What a retry's selector sees besides the pre-restore source snapshot,
-/// which is `ready` on remote storage and holds the source's local artifact.
+/// The newer failed upload a retry's selector sees besides the pre-restore
+/// source snapshot, which is `ready` on remote storage and holds the source's
+/// local artifact.
 #[derive(Debug, Clone, Copy)]
-enum NewerAttempt {
+enum NewerFailure {
     /// A suspend after the restore claim, whose upload failed in another
     /// state format: not authoritative for the retry.
-    FailedAfterClaim,
+    AfterClaim,
+    /// A newer pre-claim upload of another local artifact that failed.
+    OtherArtifactBeforeClaim,
     /// A newer pre-claim upload of the same local artifact that failed.
-    FailedRetryOfSameArtifact,
+    RetryOfSameArtifact,
 }
 
 /// A sandbox suspended on `source_node_id` with `newer`, whose first restore
@@ -2157,7 +2206,7 @@ async fn restoring_with_newer_attempt(
     fixture: &PostgresFixture,
     sandbox_id: SandboxId,
     source_node_id: NodeId,
-    newer: NewerAttempt,
+    newer: NewerFailure,
 ) -> TestResult<(DirectRestoreLease, time::OffsetDateTime)> {
     insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
     let artifact = (LocalArtifactId::new(), ArtifactKind::Full);
@@ -2183,8 +2232,20 @@ async fn restoring_with_newer_attempt(
     .await?;
     let newer_uri = "s3://bucket/snapshots/sandbox/newer?region=us-east-1";
     match newer {
-        NewerAttempt::FailedAfterClaim => {}
-        NewerAttempt::FailedRetryOfSameArtifact => {
+        NewerFailure::AfterClaim => {}
+        NewerFailure::OtherArtifactBeforeClaim => {
+            insert_full_snapshot(
+                &fixture.pool,
+                sandbox_id,
+                source_node_id,
+                FullSnapshot {
+                    artifact: Some((LocalArtifactId::new(), ArtifactKind::Full)),
+                    ..FullSnapshot::new(SnapshotState::Failed, "9.0.0", newer_uri)
+                },
+            )
+            .await?;
+        }
+        NewerFailure::RetryOfSameArtifact => {
             insert_full_snapshot(
                 &fixture.pool,
                 sandbox_id,
@@ -2205,7 +2266,7 @@ async fn restoring_with_newer_attempt(
     let original_restore_boundary = restore_lease_columns(&fixture.pool, sandbox_id)
         .await?
         .lifecycle_changed_at;
-    if let NewerAttempt::FailedAfterClaim = newer {
+    if let NewerFailure::AfterClaim = newer {
         insert_full_snapshot(
             &fixture.pool,
             sandbox_id,
@@ -2253,7 +2314,7 @@ async fn restoring_direct_selector_ignores_non_authoritative_newer_attempts() ->
         &fixture,
         sandbox_id,
         source_node_id,
-        NewerAttempt::FailedAfterClaim,
+        NewerFailure::AfterClaim,
     )
     .await?;
     let candidates = fixture
@@ -2277,12 +2338,41 @@ async fn restoring_direct_selector_ignores_non_authoritative_newer_attempts() ->
         .expect("source node compatibility uses the pre-restore snapshot");
     assert_eq!(source.storage_uri, None);
 
+    let newer_failure_sandbox_id = SandboxId::new();
+    let (newer_failure_lease, _) = restoring_with_newer_attempt(
+        &fixture,
+        newer_failure_sandbox_id,
+        source_node_id,
+        NewerFailure::OtherArtifactBeforeClaim,
+    )
+    .await?;
+    let candidates_with_newer_failure = fixture
+        .substrate
+        .direct_restore_retry_candidates(newer_failure_sandbox_id)
+        .await?;
+    assert!(
+        candidates_with_newer_failure
+            .iter()
+            .all(|candidate| candidate.kind != DirectRestoreCandidateKind::RemoteSnapshot),
+        "a newer failed upload of another artifact must block stale remote fallback"
+    );
+    assert!(
+        candidates_with_newer_failure
+            .iter()
+            .any(|candidate| candidate.kind == DirectRestoreCandidateKind::SourceNode),
+        "the newer upload's local source remains a valid fast path"
+    );
+    fixture
+        .substrate
+        .release_direct_restore_lease(newer_failure_sandbox_id, newer_failure_lease)
+        .await?;
+
     let failed_retry_sandbox_id = SandboxId::new();
     let (failed_retry_lease, _) = restoring_with_newer_attempt(
         &fixture,
         failed_retry_sandbox_id,
         source_node_id,
-        NewerAttempt::FailedRetryOfSameArtifact,
+        NewerFailure::RetryOfSameArtifact,
     )
     .await?;
     let candidates_with_failed_retry = fixture
