@@ -515,7 +515,10 @@ message SyncFirewallRulesResponse {
 }
 
 // What every slot enforced when node-manager observed a round, in the fields
-// of ReportFirewallRulesRequest. Every scalar is set.
+// of ReportFirewallRulesRequest. Every scalar is set. node-ctl copies it into
+// that request field by field, so add a field to both and have
+// ReportFirewallRules require it: an older node-ctl that drops it then fails
+// closed instead of sending a more favorable report.
 message FirewallRulesObservation {
   string node_id = 1;
   // The round the observation answers.

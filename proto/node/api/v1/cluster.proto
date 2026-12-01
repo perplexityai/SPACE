@@ -1558,6 +1558,9 @@ message FirewallRulesPendingRound {
 
 // A worker's observation, answering one round. Every field is required: an
 // unset field is malformed, never 0. Integers above 2^63-1 are malformed.
+// node-ctl copies these from space.node.v1.FirewallRulesObservation field by
+// field, so add a field to both and require it here: an older node-ctl that
+// drops it then fails closed instead of sending a more favorable report.
 message ReportFirewallRulesRequest {
   // The canonical node ID FetchFirewallRules returned.
   string node_id = 1;
