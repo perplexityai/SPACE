@@ -7455,6 +7455,7 @@ dependencies = [
  "libc",
  "nix 0.31.3",
  "pplx-space-artifact-model",
+ "pplx-space-cgroup-v2",
  "pplx-space-common-grpc",
  "pplx-space-common-proto-build",
  "pplx-space-content-digest",
