@@ -11,7 +11,7 @@ use pplx_space_sandbox_store::artifact_marker;
 use pplx_space_snapshot_model::ArtifactOrigin;
 
 use super::stopped_evacuation_tests::{
-    TestResult, enqueued, forced_draining_node, insert_backup, insert_sandbox, marker_of,
+    TestResult, enqueued, forced_draining_node, insert_sandbox, marker_of, register_backup,
     set_current_artifact,
 };
 use super::*;
@@ -46,8 +46,6 @@ enum Backup {
     Durable,
     /// Still uploading.
     NotReady,
-    /// Ready, but its only storage location is orphaned.
-    Orphaned,
     /// Ready and durable, but recorded for a different sandbox.
     OtherSandbox,
 }
@@ -63,22 +61,12 @@ async fn re_placed(
 ) -> TestResult<SandboxId> {
     let sandbox = insert_sandbox(pool, Some(node_id), "stopped").await?;
     set_current_artifact(pool, sandbox, pin, ArtifactKind::Disk).await?;
-    let (owner, state, orphaned) = match backup {
-        Backup::Durable => (sandbox, "ready", false),
-        Backup::NotReady => (sandbox, "creating", false),
-        Backup::Orphaned => (sandbox, "ready", true),
-        Backup::OtherSandbox => (insert_sandbox(pool, None, "stopped").await?, "ready", false),
+    let (owner, state) = match backup {
+        Backup::Durable => (sandbox, "ready"),
+        Backup::NotReady => (sandbox, "creating"),
+        Backup::OtherSandbox => (insert_sandbox(pool, None, "stopped").await?, "ready"),
     };
-    insert_backup(
-        pool,
-        owner,
-        pin,
-        ArtifactKind::Disk,
-        "disk",
-        state,
-        orphaned,
-    )
-    .await?;
+    register_backup(pool, owner, pin, ArtifactKind::Disk, "disk", state).await?;
     Ok(sandbox)
 }
 
@@ -142,8 +130,7 @@ enum NodePin {
 /// * started since, pin dropped: a start cleared the node's pin, so the cluster
 ///   pin no longer describes the rootfs;
 /// * the node pins a different artifact;
-/// * the cluster pin's backup isn't ready, isn't durable, or belongs to another
-///   sandbox.
+/// * the cluster pin's backup isn't ready, or belongs to another sandbox.
 ///
 /// Each refusal names the cluster pin, claims nothing, publishes nothing and
 /// destroys nothing.
@@ -176,12 +163,6 @@ async fn a_cluster_pin_that_cant_be_attributed_keeps_the_disk() -> TestResult {
         (
             "its backup isn't ready",
             Backup::NotReady,
-            NodePin::Same,
-            at(STOPPED_AT),
-        ),
-        (
-            "its backup isn't durable",
-            Backup::Orphaned,
             NodePin::Same,
             at(STOPPED_AT),
         ),
@@ -236,7 +217,7 @@ async fn a_cluster_pin_that_cant_be_attributed_keeps_the_disk() -> TestResult {
 /// durable.** The caller's node check happens a moment before the claim, so
 /// the claim's own `UPDATE` re-asserts both halves: a pinned row isn't taken
 /// for a different expected pin or for none, and the expected pin isn't taken
-/// once its backup stops being durable. The same row is taken when both hold.
+/// while its backup isn't durable yet. The same row is taken when both hold.
 #[tokio::test(flavor = "current_thread")]
 async fn the_claim_takes_a_pinned_row_only_for_its_own_durable_pin() -> TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
@@ -257,7 +238,7 @@ async fn the_claim_takes_a_pinned_row_only_for_its_own_durable_pin() -> TestResu
         );
     }
     let not_durable_pin = LocalArtifactId::new();
-    let not_durable = re_placed(&db.pool, node_id, not_durable_pin, Backup::Orphaned).await?;
+    let not_durable = re_placed(&db.pool, node_id, not_durable_pin, Backup::NotReady).await?;
     assert_eq!(
         claim_stopped_evacuation(&db.pool, not_durable, node_id, true, Some(not_durable_pin))
             .await?,
@@ -319,14 +300,13 @@ async fn a_re_placed_sandbox_started_and_stopped_since_drains_again() -> TestRes
         }
         // The stop after that start: a new pin, its backup already durable.
         let fresh_pin = LocalArtifactId::new();
-        insert_backup(
+        register_backup(
             &db.pool,
             sandbox,
             fresh_pin,
             ArtifactKind::Disk,
             "disk",
             "ready",
-            false,
         )
         .await?;
         let reported = node_pinning(Some(fresh_pin), at(STOPPED_AT));

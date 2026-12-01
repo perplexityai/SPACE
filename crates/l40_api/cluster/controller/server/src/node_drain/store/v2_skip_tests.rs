@@ -10,12 +10,15 @@
 //! a row under each other engine in the same phase: the v1 row is the
 //! control the writer still takes.
 //!
-//! Two more writers carry the same `drain_engine IS NULL` guard and aren't
-//! driven here: the stopped evacuation's claim
-//! (`pplx_space_sandbox_store::drain::claim_stopped_evacuation`), whose
-//! claim also needs the sandbox's current disk backed up, and the pod-less
-//! give-up's row check (`pplx_space_sandbox_store::pod_less_giveup::read_guards`),
-//! a read whose `row_matches` carries the guard.
+//! One more writer carries the same `drain_engine IS NULL` guard and isn't
+//! driven here: the pod-less give-up's row check
+//! (`pplx_space_sandbox_store::pod_less_giveup::read_guards`), a read whose
+//! `row_matches` carries the guard. The stopped evacuation's claim
+//! (`pplx_space_sandbox_store::drain::claim_stopped_evacuation`) is checked
+//! only as the stopped-artifact writer's seed, which requires it to claim
+//! the v1 row and to refuse the row under each other engine.
+
+use std::str::FromStr;
 
 use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_artifact_model::ExactStorageUri;
@@ -32,9 +35,10 @@ use pplx_space_test_env::TestResult;
 use serde_json::Value;
 use sqlx::PgPool;
 
+use super::tests::seed;
 use super::{
-    DRAIN_RECONCILER_SUBSTRATE, GuardScope, delete_terminating_node_and_record_tombstone,
-    set_drain_phase_query,
+    DRAIN_RECONCILER_SUBSTRATE, NodeDrainSink, PHASE_DRAINED, PHASE_DRAINING, SubstrateSink,
+    delete_terminating_node_and_record_tombstone,
 };
 use crate::drained_node_terminator::DrainedNodeTerminatorSink as _;
 use crate::drained_node_terminator::store::NodeDbStore;
@@ -44,33 +48,89 @@ const UID: &str = "uid-1";
 /// A `nodes.drain_engine` value this build doesn't know.
 const UNKNOWN_ENGINE: &str = "v9";
 
-/// A sandbox in `lifecycle` active on `node_id`, with `marker` as its
-/// `evacuation_restore_target`.
-async fn sandbox_on(
+/// A sandbox `started` on `node_id` as its active node: created, then
+/// finalized there.
+async fn started_active_only_on(
     pool: &PgPool,
     node_id: NodeId,
-    lifecycle: &str,
-    marker: Option<&str>,
 ) -> TestResult<pplx_space_sandbox_model::SandboxId> {
     let id = pplx_space_sandbox_model::SandboxId::new();
+    seed::create(pool, id).await?;
+    seed::finish_create_on(pool, id, Some(node_id)).await?;
+    Ok(id)
+}
+
+/// A sandbox still `creating` whose create recorded `node_id` as its active
+/// node, its create begun an hour ago (`lifecycle_changed_at` backdated):
+/// what the stale-resident sweep ages out.
+async fn stale_creating_on(
+    pool: &PgPool,
+    node_id: NodeId,
+) -> TestResult<pplx_space_sandbox_model::SandboxId> {
+    let id = pplx_space_sandbox_model::SandboxId::new();
+    seed::create(pool, id).await?;
+    pplx_space_sandbox_store::create::record_created_placement(pool, id, node_id).await?;
+    age_lifecycle(pool, id).await?;
+    Ok(id)
+}
+
+/// Backdate `id`'s last lifecycle change by an hour.
+async fn age_lifecycle(pool: &PgPool, id: pplx_space_sandbox_model::SandboxId) -> TestResult {
     sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by, active_node_id,
-             evacuation_restore_target, network_policy_generation
-         ) VALUES ($1, '00000000-0000-0000-0000-000000000010',
-                   '00000000-0000-0000-0000-000000000001', $2, 'on_node', 'k8s', $3, $4, 1)"
+        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour'
+          WHERE id = $1"
     ))
     .bind(id)
-    .bind(lifecycle)
-    .bind(node_id)
-    .bind(marker)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// A `stopped` sandbox active on `node_id` that carries a stopped
+/// evacuation's marker: created on the node, stopped, then claimed for a
+/// stopped evacuation. The claim's guard (`drain_engine IS NULL`) refuses a
+/// node under any engine but v1, so the seed requires the claim on the v1
+/// node (`engine` `None`) and its refusal under any other engine, where it
+/// writes the marker directly: the fixture holds the same row under every
+/// engine.
+async fn marked_stopped_on(
+    pool: &PgPool,
+    node_id: NodeId,
+    engine: Option<&str>,
+) -> TestResult<pplx_space_sandbox_model::SandboxId> {
+    let id = started_active_only_on(pool, node_id).await?;
+    seed::stamp(
+        pool,
+        id,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+    )
+    .await?;
+    let claim =
+        pplx_space_sandbox_store::drain::claim_stopped_evacuation(pool, id, node_id, true, None)
+            .await?;
+    match (engine, claim.holds()) {
+        (None, true) => {}
+        (None, false) => return Err("the v1 node's stopped-evacuation claim refused".into()),
+        (Some(engine), true) => {
+            return Err(format!("the stopped-evacuation claim took a node under {engine}").into());
+        }
+        (Some(_), false) => {
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET evacuation_restore_target = 'stopped' WHERE id = $1"
+            ))
+            .bind(id)
+            .execute(pool)
+            .await?;
+        }
+    }
     Ok(id)
 }
 
 /// A Kubernetes node in `phase` under `engine` (`nodes.drain_engine`, NULL
-/// for v1), with its `node_k8s` row.
+/// for v1), with its `node_k8s` row. Written directly so the rows differ in
+/// their engine alone: an engine this build doesn't know is what a newer
+/// release's drain reads as after a rollback, and the v2 verbs can't leave
+/// a v2 drain in `drained` or `terminating` with the v1 row's mode.
 async fn node(pool: &PgPool, phase: &str, engine: Option<&str>) -> TestResult<NodeId> {
     let node_id = NodeId::new();
     sqlx::query(sql!(
@@ -111,29 +171,18 @@ async fn node(pool: &PgPool, phase: &str, engine: Option<&str>) -> TestResult<No
     Ok(node_id)
 }
 
-/// A `suspended` sandbox pinned to `node_id` with no snapshot.
+/// A `suspended` sandbox pinned to `node_id` (its target node) with no
+/// snapshot and no current local artifact: started there, then suspended
+/// through the Kubernetes suspend's missing-pod finalize.
 async fn suspended_on(
     pool: &PgPool,
     node_id: NodeId,
 ) -> TestResult<pplx_space_sandbox_model::SandboxId> {
-    let id = pplx_space_sandbox_model::SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             target_node_id, network_policy_generation
-         ) VALUES ($1, '00000000-0000-0000-0000-000000000010',
-                   '00000000-0000-0000-0000-000000000001', 'suspended',
-                   'unplaced', 'k8s', $2, 1)"
-    ))
-    .bind(id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    Ok(id)
+    seed::suspended_markerless(pool, node_id).await
 }
 
-/// A full snapshot of `sandbox_id` from `node_id` in `state`, taken now; a
-/// ready one with its storage location.
+/// A full snapshot of `sandbox_id` from `node_id` in `state`, taken now,
+/// registered with its storage location as an upload registers it.
 async fn snapshot_of(
     pool: &PgPool,
     sandbox_id: pplx_space_sandbox_model::SandboxId,
@@ -141,24 +190,12 @@ async fn snapshot_of(
     state: &str,
 ) -> TestResult {
     let snapshot_id = SnapshotId::new();
-    if state != "ready" {
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-             VALUES ($1, $2, 'full', $3, $4, NOW())"
-        ))
-        .bind(snapshot_id)
-        .bind(sandbox_id)
-        .bind(state)
-        .bind(node_id)
-        .execute(pool)
-        .await?;
-        return Ok(());
-    }
+    let state = SnapshotState::from_str(state).map_err(|_| format!("unknown state {state}"))?;
     let snapshot = NewSnapshot::new(
         snapshot_id,
         sandbox_id,
         SnapshotKind::Full,
-        SnapshotState::Ready,
+        state,
         OrgId::from_uuid(SEED_ORG_ID),
         ExactStorageUri::parse(&format!(
             "s3://synthetic-bucket/{snapshot_id}?region=us-east-1"
@@ -244,8 +281,9 @@ impl Writer {
         }
     }
 
-    /// Run the writer over the node; whether it took it.
-    async fn takes(self, pool: &PgPool, node_id: NodeId) -> TestResult<bool> {
+    /// Run the writer over the node, which is under `engine` (`None` for
+    /// v1); whether it took it.
+    async fn takes(self, pool: &PgPool, node_id: NodeId, engine: Option<&str>) -> TestResult<bool> {
         Ok(match self {
             Self::DrainingList => drain_reads::nodes_in_drain_phase_with_mode(
                 pool,
@@ -267,7 +305,7 @@ impl Writer {
             .await?
             .contains(&node_id),
             Self::SuspendClaim => {
-                let id = sandbox_on(pool, node_id, "started", None).await?;
+                let id = started_active_only_on(pool, node_id).await?;
                 pplx_space_sandbox_store::drain::claim_evacuation_suspend(
                     pool,
                     id,
@@ -277,7 +315,7 @@ impl Writer {
                 .await?
             }
             Self::StoppedArtifact => {
-                let id = sandbox_on(pool, node_id, "stopped", Some("stopped")).await?;
+                let id = marked_stopped_on(pool, node_id, engine).await?;
                 pplx_space_sandbox_store::drain::record_stopped_evacuation_artifact(
                     pool,
                     id,
@@ -287,16 +325,13 @@ impl Writer {
                 .await?
             }
             Self::PhaseWrite => {
-                sqlx::query(sqlx::AssertSqlSafe(set_drain_phase_query(
-                    ResidencyEvidence::LifecycleOnly,
-                    GuardScope::None,
-                )))
-                .bind(node_id)
-                .bind("drained")
-                .bind(None::<String>)
-                .bind("draining")
-                .execute(pool)
-                .await?;
+                let mut sink =
+                    SubstrateSink::with_suspend_execution(pool.clone(), |_| async move {
+                        unreachable!("the phase write never suspends");
+                    });
+                sink.residency_evidence = ResidencyEvidence::LifecycleOnly;
+                NodeDrainSink::set_drain_phase(&sink, node_id, PHASE_DRAINING, PHASE_DRAINED, None)
+                    .await?;
                 phase(pool, node_id).await?.as_deref() == Some("drained")
             }
             Self::TerminatingList => drain_reads::nodes_in_drain_phase(
@@ -326,35 +361,23 @@ impl Writer {
             }
             Self::TerminatingDelete => {
                 let deleted = delete_terminating_node_and_record_tombstone(pool, node_id).await?;
-                let tombstoned: bool = sqlx::query_scalar(sql!(
-                    "SELECT EXISTS (SELECT 1 FROM node_k8s_tombstones WHERE node_id = $1)"
-                ))
-                .bind(node_id)
-                .fetch_one(pool)
-                .await?;
+                let tombstoned = seed::tombstoned(pool, node_id).await?;
                 deleted || tombstoned || phase(pool, node_id).await?.is_none()
             }
             Self::AbandonStale => {
-                let id = sandbox_on(pool, node_id, "starting", None).await?;
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour'
-                      WHERE id = $1"
-                ))
-                .bind(id)
-                .execute(pool)
-                .await?;
+                stale_creating_on(pool, node_id).await?;
                 !pplx_space_sandbox_store::drain::abandon_stale_resident_sandboxes(
                     pool,
                     node_id,
                     pplx_space_durations::PositiveDuration::new(std::time::Duration::from_secs(60))
                         .expect("non-zero"),
-                    &["starting"],
+                    &["creating"],
                 )
                 .await?
                 .is_empty()
             }
             Self::GoneNodeFail => {
-                sandbox_on(pool, node_id, "started", None).await?;
+                started_active_only_on(pool, node_id).await?;
                 !crate::gone_node_write_off::fail_gone_node_residents_tx(
                     pool,
                     node_id,
@@ -379,13 +402,7 @@ impl Writer {
             Self::GoneNodeAdopt => {
                 let id = suspended_on(pool, node_id).await?;
                 // Suspended an hour ago, with a ready snapshot of this cycle.
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour'
-                      WHERE id = $1"
-                ))
-                .bind(id)
-                .execute(pool)
-                .await?;
+                age_lifecycle(pool, id).await?;
                 snapshot_of(pool, id, node_id, "ready").await?;
                 pplx_space_sandbox_store::drain::adopt_remote_snapshot_on_gone_node(
                     pool,
@@ -435,13 +452,13 @@ async fn every_v1_writer_skips_a_node_under_another_engine() -> TestResult {
         for engine in ["v2", UNKNOWN_ENGINE] {
             let other = node(&db.pool, writer.phase(), Some(engine)).await?;
             assert!(
-                !writer.takes(&db.pool, other).await?,
+                !writer.takes(&db.pool, other, Some(engine)).await?,
                 "{writer:?} took the {engine} node"
             );
         }
         let v1 = node(&db.pool, writer.phase(), None).await?;
         assert!(
-            writer.takes(&db.pool, v1).await?,
+            writer.takes(&db.pool, v1, None).await?,
             "{writer:?} left the v1 control"
         );
     }
