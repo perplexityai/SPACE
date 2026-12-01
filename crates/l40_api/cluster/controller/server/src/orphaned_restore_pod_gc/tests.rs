@@ -1831,13 +1831,34 @@ async fn terminating_pod_seen_after_restart_is_tracked_for_stuck_teardown() {
 //
 // Exercises the real classify SQL (the `UNNEST` floors and execution
 // `LEFT JOIN`, the `managed_by` handling, the active generation, the
-// tombstone and unrecognized-lifecycle rows) against a throwaway Postgres.
+// tombstone rows) against a throwaway Postgres.
 // They fail without one unless `SPACE_TEST_DEPS_OPTIONAL` is set.
 // ---------------------------------------------------------------------------
 
 mod postgres_backed {
-    use pplx_space_db_test_fixtures::try_pg_test_db;
+    use std::collections::BTreeMap;
+
+    use pplx_space_accounts::{NodeId, OrgId, UserId};
+    use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+    use pplx_space_execution_spec::DiskIoLimits;
+    use pplx_space_node_model::{NodeRole, SubstrateKind};
+    use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+    use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
     use pplx_space_sandbox_model::SandboxId;
+    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use pplx_space_sandbox_store::create::{
+        SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
+    };
+    use pplx_space_sandbox_store::ingest::{
+        SuspendedFinalizationCandidate, finalize_suspended, prune_census_absent_sandboxes,
+    };
+    use pplx_space_sandbox_store::k8s_executions::{
+        claim::{insert_creating_claim, reset_to_creating},
+        materialize::record_pod_metadata,
+        retire::{abandon_unmaterialized_create_claim, finish_generation},
+    };
+    use pplx_space_sandbox_store::restore_lease::claim_user_restore;
     use pplx_space_sql_locator::sql;
     use sqlx::PgPool;
     use uuid::Uuid;
@@ -1850,72 +1871,179 @@ mod postgres_backed {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-    const SEED_ORG_ID: &str = "00000000-0000-0000-0000-000000000001";
-    const SEED_USER_ID: &str = "00000000-0000-0000-0000-000000000010";
-
-    async fn insert_sandbox(
-        pool: &PgPool,
-        id: Uuid,
-        managed_by: &str,
-        lifecycle: &str,
-    ) -> TestResult {
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes
-                (id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation)
-             VALUES ($1, $2::uuid, $3::uuid, $4, $5, 'on_node', 1)"
-        ))
-        .bind(id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(managed_by)
-        .bind(lifecycle)
-        .execute(pool)
-        .await?;
-        Ok(())
-    }
-
-    async fn insert_active_execution(
+    /// An older release recorded `generation`'s pod UID before the
+    /// `pod_materialized_at` record existed, and no backfill has stamped it
+    /// since: the reader counts it as materialized through the UID alone.
+    async fn recorded_before_materialization_record(
         pool: &PgPool,
         sandbox_id: Uuid,
         generation: i64,
-        pod_uid: Option<&str>,
     ) -> TestResult {
-        insert_execution(pool, sandbox_id, generation, pod_uid, true).await
-    }
-
-    async fn insert_execution(
-        pool: &PgPool,
-        sandbox_id: Uuid,
-        generation: i64,
-        pod_uid: Option<&str>,
-        active: bool,
-    ) -> TestResult {
-        let state = if active { "running" } else { "replaced" };
-        insert_execution_in_state(pool, sandbox_id, generation, pod_uid, active, state).await
-    }
-
-    async fn insert_execution_in_state(
-        pool: &PgPool,
-        sandbox_id: Uuid,
-        generation: i64,
-        pod_uid: Option<&str>,
-        active: bool,
-        state: &str,
-    ) -> TestResult {
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active)
-             VALUES ($1, $2, $3, 'sandboxes', $4, $6, $5)"
+        let cleared = sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET pod_materialized_at = NULL
+              WHERE sandbox_id = $1 AND generation = $2 AND pod_uid IS NOT NULL"
         ))
         .bind(sandbox_id)
         .bind(generation)
-        .bind(format!("space-sbx-{}-g{generation}", sandbox_id.simple()))
-        .bind(pod_uid)
-        .bind(active)
-        .bind(state)
         .execute(pool)
+        .await?
+        .rows_affected();
+        if cleared != 1 {
+            return Err(
+                format!("{sandbox_id}: generation {generation} has no recorded pod UID").into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// A worker of `managed_by` for the sandboxes to land on: a Kubernetes
+    /// worker registers as its Node.
+    async fn insert_node(pool: &PgPool, managed_by: SubstrateKind) -> TestResult<NodeId> {
+        let node_id = NodeId::new();
+        if managed_by == SubstrateKind::Kubernetes {
+            let mut tx = pool.begin().await?;
+            register_k8s_node(
+                &mut *tx,
+                K8sNodeRegistration {
+                    node_id,
+                    name: &format!("ip-test-{node_id}"),
+                    uid: &format!("uid-{node_id}"),
+                    role: NodeRole::Worker,
+                    address: Some("192.0.2.30"),
+                    state: "registered",
+                    manage_state: false,
+                    instance_id: None,
+                },
+                |_| {},
+            )
+            .await?;
+            tx.commit().await?;
+        } else {
+            register_node(
+                pool,
+                node_id,
+                &RegistryNodeWrite {
+                    address: Some("192.0.2.30"),
+                    role: NodeRole::Worker,
+                    managed_by,
+                    state: None,
+                    stamp_heartbeat: false,
+                },
+            )
+            .await?;
+        }
+        Ok(node_id)
+    }
+
+    /// A `managed_by` sandbox a create placed on `node_id` and finished
+    /// `started`.
+    async fn create_started(
+        pool: &PgPool,
+        node_id: NodeId,
+        id: Uuid,
+        managed_by: &str,
+    ) -> TestResult {
+        let sandbox_id = SandboxId::from_uuid(id);
+        insert_unplaced(
+            pool,
+            &SandboxCreate {
+                id: sandbox_id,
+                name: None,
+                user_id: UserId::from_uuid(SEED_USER_ID),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                managed_by,
+                template: "base",
+                content_hash: "sha256:base",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: DiskIoLimits::default(),
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::default(),
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            None,
+            0,
+        )
         .await?;
+        record_created_placement(pool, sandbox_id, node_id).await?;
+        if !finalize_created(
+            pool,
+            sandbox_id,
+            "started",
+            "on_node",
+            Some(node_id),
+            true,
+            None,
+        )
+        .await?
+        {
+            return Err(format!("{id}: the create was not finalized").into());
+        }
+        Ok(())
+    }
+
+    /// Claim execution `generation` of `sandbox_id`, then record its pod
+    /// running as `pod_uid` when there is one.
+    async fn claim_execution(
+        pool: &PgPool,
+        sandbox_id: Uuid,
+        generation: i64,
+        pod_uid: Option<&str>,
+    ) -> TestResult {
+        let id = SandboxId::from_uuid(sandbox_id);
+        insert_creating_claim(
+            pool,
+            id,
+            generation,
+            &format!("space-sbx-{}-g{generation}", sandbox_id.simple()),
+            "sandboxes",
+        )
+        .await?
+        .ok_or_else(|| format!("{sandbox_id}: generation {generation} was not claimed"))?;
+        if let Some(pod_uid) = pod_uid
+            && !record_pod_metadata(pool, id, generation, Some(pod_uid), Some("192.0.2.31")).await?
+        {
+            return Err(
+                format!("{sandbox_id}: generation {generation}'s pod was not recorded").into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Retire `sandbox_id`'s active execution `generation` as `state`.
+    async fn retire(pool: &PgPool, sandbox_id: Uuid, generation: i64, state: &str) -> TestResult {
+        if !finish_generation(pool, SandboxId::from_uuid(sandbox_id), generation, state).await? {
+            return Err(format!("{sandbox_id}: generation {generation} is not active").into());
+        }
+        Ok(())
+    }
+
+    /// The node reports `sandbox_id` suspended with no backup artifact: the
+    /// row goes `suspended` and its active execution, if any, retires as
+    /// `suspended`.
+    async fn publish_suspended(pool: &PgPool, sandbox_id: Uuid) -> TestResult {
+        let id = SandboxId::from_uuid(sandbox_id);
+        let mut tx = pool.begin().await?;
+        let finalized = finalize_suspended(
+            &mut *tx,
+            &[SuspendedFinalizationCandidate {
+                sandbox_id: id,
+                clear_marker: false,
+                published_artifact: None,
+                published_execution_identity: None,
+            }],
+        )
+        .await?;
+        if !finalized.iter().any(|(finalized, _)| *finalized == id) {
+            return Err(format!("{sandbox_id}: the suspend was not finalized").into());
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1924,7 +2052,10 @@ mod postgres_backed {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
-        let store = SandboxDbStore::new(db.pool.clone());
+        let pool = &db.pool;
+        let store = SandboxDbStore::new(pool.clone());
+        let k8s_node = insert_node(pool, SubstrateKind::Kubernetes).await?;
+        let direct_node = insert_node(pool, SubstrateKind::Space).await?;
 
         let suspended = Uuid::now_v7();
         let started = Uuid::now_v7();
@@ -1933,26 +2064,60 @@ mod postgres_backed {
         // A soft-delete tombstone (`lifecycle = 'deleted'`) — a value
         // `SandboxLifecycle` has no variant for. Its presence in the batch must
         // NOT abort the query's decode; it is excluded so the caller reaps its
-        // pod via the row-absent (`SandboxMissing`) path.
+        // pod via the row-absent (`SandboxMissing`) path. A complete Direct
+        // census writes it.
         let deleted = Uuid::now_v7();
-        // A node-local lifecycle value with no `SandboxLifecycle` variant. It
-        // must come back as `Unrecognized` (skipped), not fail the batch.
+        // A lifecycle value with no `SandboxLifecycle` variant, standing in for
+        // stray lifecycle text. It must come back as `Unrecognized` (skipped),
+        // not fail the batch.
         let cleanup_required = Uuid::now_v7();
-        insert_sandbox(&db.pool, suspended, "k8s", "suspended").await?;
-        insert_sandbox(&db.pool, started, "k8s", "started").await?;
-        // A retired (inactive) execution at a higher generation comes back as
+        create_started(pool, k8s_node, suspended, "k8s").await?;
+        claim_execution(pool, suspended, 1, Some("uid-first")).await?;
+        retire(pool, suspended, 1, "replaced").await?;
+        claim_execution(pool, suspended, 2, Some("uid-old")).await?;
+        retire(pool, suspended, 2, "replaced").await?;
+        publish_suspended(pool, suspended).await?;
+        create_started(pool, k8s_node, started, "k8s").await?;
+        // A retired (inactive) execution at or above the floor comes back as
         // a row but must not be mistaken for the active one.
-        insert_execution(&db.pool, started, 4, Some("uid-retired"), false).await?;
-        insert_active_execution(&db.pool, started, 3, Some("uid-live")).await?;
-        insert_execution(&db.pool, suspended, 2, Some("uid-old"), false).await?;
-        insert_sandbox(&db.pool, non_k8s, "space", "suspended").await?;
-        insert_sandbox(&db.pool, deleted, "k8s", "deleted").await?;
-        insert_sandbox(&db.pool, cleanup_required, "k8s", "cleanup_required").await?;
+        claim_execution(pool, started, 1, Some("uid-first")).await?;
+        retire(pool, started, 1, "replaced").await?;
+        claim_execution(pool, started, 2, Some("uid-retired")).await?;
+        retire(pool, started, 2, "replaced").await?;
+        claim_execution(pool, started, 3, Some("uid-live")).await?;
+        create_started(pool, direct_node, non_k8s, "space").await?;
+        if !stamp_action_lifecycle(pool, SandboxId::from_uuid(non_k8s), ActionStamp::Suspend)
+            .await?
+        {
+            return Err("the Direct suspend stamp was refused".into());
+        }
+        create_started(pool, direct_node, deleted, "space").await?;
+        let mut tx = pool.begin().await?;
+        prune_census_absent_sandboxes(
+            &mut *tx,
+            direct_node,
+            &[SandboxId::from_uuid(deleted)],
+            "network-policy",
+        )
+        .await?;
+        tx.commit().await?;
+        create_started(pool, k8s_node, cleanup_required, "k8s").await?;
+        let relabeled = sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle = 'cleanup_required' WHERE id = $1"
+        ))
+        .bind(cleanup_required)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if relabeled != 1 {
+            return Err("the cleanup_required row is gone".into());
+        }
+        recorded_before_materialization_record(pool, suspended, 2).await?;
 
         let states = store
             .classify_sandboxes(&[
                 (SandboxId::from_uuid(suspended), 2),
-                (SandboxId::from_uuid(started), 3),
+                (SandboxId::from_uuid(started), 2),
                 (SandboxId::from_uuid(non_k8s), 1),
                 (SandboxId::from_uuid(missing), 1),
                 (SandboxId::from_uuid(deleted), 1),
@@ -1984,8 +2149,8 @@ mod postgres_backed {
         assert_eq!(
             executions,
             vec![
+                ExecutionSupersessionRow::new(2, false, true, true),
                 ExecutionSupersessionRow::new(3, true, false, true),
-                ExecutionSupersessionRow::new(4, false, true, true),
             ]
         );
         // Non-k8s and unrecognized-lifecycle rows are present but
@@ -2009,7 +2174,9 @@ mod postgres_backed {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
-        let store = SandboxDbStore::new(db.pool.clone());
+        let pool = &db.pool;
+        let store = SandboxDbStore::new(pool.clone());
+        let node = insert_node(pool, SubstrateKind::Kubernetes).await?;
 
         // A suspend finalization's shape: the pod's own execution retired as
         // `suspended` with a pod, nothing newer. Rows below the floor are
@@ -2021,25 +2188,48 @@ mod postgres_backed {
         // The active execution comes back even below the floor, so the
         // classifier always sees it.
         let active_below = Uuid::now_v7();
-        insert_sandbox(&db.pool, sandbox, "k8s", "suspended").await?;
-        insert_sandbox(&db.pool, empty, "k8s", "suspended").await?;
-        insert_sandbox(&db.pool, active_below, "k8s", "started").await?;
-        insert_active_execution(&db.pool, active_below, 2, Some("uid-a")).await?;
-        insert_execution_in_state(&db.pool, sandbox, 1, Some("uid-1"), false, "replaced").await?;
-        insert_execution_in_state(&db.pool, sandbox, 2, Some("uid-2"), false, "suspended").await?;
-        insert_execution_in_state(&db.pool, sandbox, 3, None, false, "replaced").await?;
-        // Materialized by the set-once record alone: its `pod_uid` was
-        // cleared after the pod ran.
-        insert_execution_in_state(&db.pool, sandbox, 4, None, false, "suspended").await?;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET pod_materialized_at = NOW()
-              WHERE sandbox_id = $1 AND generation = 4"
-        ))
-        .bind(sandbox)
-        .execute(&db.pool)
-        .await?;
-        insert_execution_in_state(&db.pool, empty, 1, Some("uid-e"), false, "suspended").await?;
+        create_started(pool, node, sandbox, "k8s").await?;
+        claim_execution(pool, sandbox, 1, Some("uid-1")).await?;
+        retire(pool, sandbox, 1, "replaced").await?;
+        claim_execution(pool, sandbox, 2, Some("uid-2")).await?;
+        publish_suspended(pool, sandbox).await?;
+        // A restore whose first claim never created a pod.
+        claim_user_restore(
+            pool,
+            SandboxId::from_uuid(sandbox),
+            60,
+            Uuid::now_v7(),
+            0,
+            None,
+        )
+        .await?
+        .ok_or("the restore claim was refused")?;
+        claim_execution(pool, sandbox, 3, None).await?;
+        if !abandon_unmaterialized_create_claim(pool, SandboxId::from_uuid(sandbox), 3, None)
+            .await?
+        {
+            return Err("generation 3 was not abandoned".into());
+        }
+        // Materialized by the set-once record alone: its pod UID was
+        // cleared after the pod was created, before the node reported the
+        // sandbox suspended again.
+        claim_execution(pool, sandbox, 4, None).await?;
+        if !record_pod_metadata(pool, SandboxId::from_uuid(sandbox), 4, Some("uid-4"), None).await?
+        {
+            return Err("generation 4's pod was not recorded".into());
+        }
+        if !reset_to_creating(pool, SandboxId::from_uuid(sandbox), 4, None).await? {
+            return Err("generation 4 was not reset".into());
+        }
+        publish_suspended(pool, sandbox).await?;
+        create_started(pool, node, empty, "k8s").await?;
+        claim_execution(pool, empty, 1, Some("uid-e")).await?;
+        publish_suspended(pool, empty).await?;
+        create_started(pool, node, active_below, "k8s").await?;
+        claim_execution(pool, active_below, 1, Some("uid-first")).await?;
+        retire(pool, active_below, 1, "replaced").await?;
+        claim_execution(pool, active_below, 2, Some("uid-a")).await?;
+        recorded_before_materialization_record(pool, sandbox, 2).await?;
 
         let states = store
             .classify_sandboxes(&[

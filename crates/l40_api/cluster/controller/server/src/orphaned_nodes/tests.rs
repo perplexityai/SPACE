@@ -25,18 +25,25 @@
 //! - `placement_gate_blocks_on_each_pinning_column_independently`
 //! - `direct_nodes_are_neither_candidates_nor_deleted`
 
-use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{NodeId, OrgId, UserId};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
-use pplx_space_sql_locator::sql;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::create::{finalize_created, record_created_placement};
+use pplx_space_sandbox_store::ingest::{
+    SuspendedFinalizationCandidate, finalize_suspended, mark_published_failed,
+};
+use pplx_space_sandbox_store::{SandboxCreate, SandboxMetadata, insert_pooled, insert_unplaced};
 use pplx_space_test_env::TestResult;
 
 use super::*;
@@ -478,27 +485,29 @@ async fn placement_gate_blocks_on_each_pinning_column_independently() -> TestRes
         (target_pinned, "orphan-target"),
         (terminal_pinned, "orphan-terminal"),
     ] {
-        register_worker(&db.pool, node_id, SubstrateKind::Kubernetes).await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-        ))
-        .bind(node_id)
-        .bind(name)
-        .execute(&db.pool)
-        .await?;
+        register_kubernetes_worker(&db.pool, node_id, name).await?;
     }
     // active-pinned: running sandbox on the node.
-    insert_pinned_sandbox(&db.pool, Some(active_pinned), None, "started").await?;
+    start_sandbox_on(&db.pool, active_pinned).await?;
     // target-pinned: suspended sandbox at rest on the node, active NULL.
-    insert_pinned_sandbox(&db.pool, None, Some(target_pinned), "suspended").await?;
-    // terminal-pinned: rows exist but every one is terminal.
-    insert_pinned_sandbox(
-        &db.pool,
-        Some(terminal_pinned),
-        Some(terminal_pinned),
-        "deleted",
+    let suspended = start_sandbox_on(&db.pool, target_pinned).await?;
+    let mut conn = db.pool.acquire().await?;
+    let finalized = finalize_suspended(
+        &mut *conn,
+        &[SuspendedFinalizationCandidate {
+            sandbox_id: suspended,
+            clear_marker: false,
+            published_artifact: None,
+            published_execution_identity: None,
+        }],
     )
     .await?;
+    drop(conn);
+    if finalized != [(suspended, false)] {
+        return Err(format!("the suspend finalized {finalized:?}, not {suspended}").into());
+    }
+    // terminal-pinned: rows exist but every one is terminal.
+    fail_pooled_sandbox_on(&db.pool, terminal_pinned).await?;
 
     let store = NodeDbStore::new(db.pool.clone());
     let candidates = store.list_candidates(100, None).await?;
@@ -518,17 +527,21 @@ async fn placement_gate_blocks_on_each_pinning_column_independently() -> TestRes
     );
 
     assert!(
-        !store.delete_node_if_orphan(target_pinned, None).await?,
+        !store
+            .delete_node_if_orphan(target_pinned, Some(node_uid(target_pinned)))
+            .await?,
         "delete re-check must refuse a target-only-pinned node"
     );
     assert!(
-        !store.delete_node_if_orphan(active_pinned, None).await?,
+        !store
+            .delete_node_if_orphan(active_pinned, Some(node_uid(active_pinned)))
+            .await?,
         "delete re-check must refuse an active-pinned node"
     );
     Ok(())
 }
 
-/// A worker `managed_by` manages, at `10.0.0.1`, in the default state.
+/// A direct worker of `managed_by`, at `10.0.0.1`, in the default state.
 async fn register_worker(
     pool: &sqlx::PgPool,
     node_id: NodeId,
@@ -549,32 +562,125 @@ async fn register_worker(
     Ok(())
 }
 
-async fn insert_pinned_sandbox(
+/// The Kubernetes Node UID [`register_kubernetes_worker`] registers.
+fn node_uid(node_id: NodeId) -> String {
+    format!("uid-{node_id}")
+}
+
+/// A Kubernetes worker registered as its Node `name` under [`node_uid`].
+async fn register_kubernetes_worker(
     pool: &sqlx::PgPool,
-    active_node_id: Option<NodeId>,
-    target_node_id: Option<NodeId>,
-    lifecycle: &str,
+    node_id: NodeId,
+    name: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle,
-             active_node_id, target_node_id, network_policy_generation
-         )
-         VALUES ($1, $2::uuid, $3::uuid, 'space', $4, $5, $6, 1)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(pplx_space_db_test_fixtures::SEED_USER_ID)
-    .bind(pplx_space_db_test_fixtures::SEED_ORG_ID)
-    .bind(lifecycle)
-    .bind(active_node_id)
-    .bind(target_node_id)
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id,
+            name,
+            uid: &node_uid(node_id),
+            role: NodeRole::Worker,
+            address: Some("10.0.0.1"),
+            state: "registered",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The create input of a Kubernetes sandbox.
+fn sandbox_create<'a>(
+    sandbox_id: SandboxId,
+    env: &'a BTreeMap<String, String>,
+    metadata: &'a SandboxMetadata,
+    auto_lifecycle: &'a AutoLifecyclePolicy,
+) -> SandboxCreate<'a> {
+    SandboxCreate {
+        id: sandbox_id,
+        name: None,
+        user_id: UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+        org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+        managed_by: "k8s",
+        template: "orphan-template",
+        content_hash: "orphan-content",
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        disk_io_limits: DiskIoLimits::default(),
+        env,
+        metadata,
+        auto_lifecycle,
+        network_policy_override_json: None,
+        egress_profiles: &[],
+        activating_client_id: None,
+    }
+}
+
+/// A sandbox created on `node_id` and `started` there (the create's insert,
+/// placement and finalize): active on the node, with no target.
+async fn start_sandbox_on(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult<SandboxId> {
+    let sandbox_id = SandboxId::new();
+    let (env, metadata, auto_lifecycle) = Default::default();
+    insert_unplaced(
+        pool,
+        &sandbox_create(sandbox_id, &env, &metadata, &auto_lifecycle),
+        false,
+        None,
+        0,
+    )
+    .await?;
+    record_created_placement(pool, sandbox_id, node_id).await?;
+    if !finalize_created(
+        pool,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err("the create's finalize matched no row".into());
+    }
+    Ok(sandbox_id)
+}
+
+/// A sandbox adopted from a warm pool on `node_id`, active and targeted
+/// there, that the node then reports `failed`.
+async fn fail_pooled_sandbox_on(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
+    let sandbox_id = SandboxId::new();
+    let (env, metadata, auto_lifecycle) = Default::default();
+    let mut conn = pool.acquire().await?;
+    insert_pooled(
+        &mut *conn,
+        &sandbox_create(sandbox_id, &env, &metadata, &auto_lifecycle),
+        Some(node_id),
+    )
+    .await?;
+    drop(conn);
+    let failed = mark_published_failed(
+        pool,
+        node_id,
+        serde_json::json!([{ "sandbox_id": sandbox_id, "published_lifecycle": "failed" }]),
+    )
+    .await?;
+    if failed != [(sandbox_id, "paused".to_owned())] {
+        return Err(format!("the failure projection moved {failed:?}, not {sandbox_id}").into());
+    }
     Ok(())
 }
 
 /// Both store statements bind the Kubernetes substrate: an otherwise-orphaned
-/// direct node is neither a candidate nor deleted.
+/// direct node is neither a candidate nor deleted. The direct node has no
+/// `node_k8s` row, as no registration writes one for it, so the candidate
+/// listing's `node_k8s` join already leaves it out; the delete reads a missing
+/// uid as the unset expected one, so only the substrate bind refuses it.
 #[tokio::test(flavor = "current_thread")]
 async fn direct_nodes_are_neither_candidates_nor_deleted() -> TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
@@ -582,19 +688,8 @@ async fn direct_nodes_are_neither_candidates_nor_deleted() -> TestResult {
     };
     let k8s_node = NodeId::new();
     let direct_node = NodeId::new();
-    for (node_id, managed_by) in [
-        (k8s_node, SubstrateKind::Kubernetes),
-        (direct_node, SubstrateKind::Space),
-    ] {
-        register_worker(&db.pool, node_id, managed_by).await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-        ))
-        .bind(node_id)
-        .bind(format!("orphan-{managed_by}"))
-        .execute(&db.pool)
-        .await?;
-    }
+    register_kubernetes_worker(&db.pool, k8s_node, "orphan-k8s").await?;
+    register_worker(&db.pool, direct_node, SubstrateKind::Space).await?;
 
     let store = NodeDbStore::new(db.pool.clone());
     let ids: Vec<NodeId> = store
@@ -608,6 +703,10 @@ async fn direct_nodes_are_neither_candidates_nor_deleted() -> TestResult {
         !store.delete_node_if_orphan(direct_node, None).await?,
         "the delete must refuse a direct node"
     );
-    assert!(store.delete_node_if_orphan(k8s_node, None).await?);
+    assert!(
+        store
+            .delete_node_if_orphan(k8s_node, Some(node_uid(k8s_node)))
+            .await?
+    );
     Ok(())
 }

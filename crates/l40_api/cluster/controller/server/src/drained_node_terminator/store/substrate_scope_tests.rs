@@ -1,13 +1,16 @@
 //! Postgres-backed coverage for the terminator's substrate scope: each
 //! statement binds [`SubstrateKind::Kubernetes`] for `nodes.managed_by`, so a
-//! `drained` direct (`'space'`) node that otherwise matches is never listed,
-//! reaped, or used to give up its sandboxes.
+//! `drained` direct (`'space'`) node is never listed, reaped, or used to give
+//! up its sandboxes. A direct node has no `node_k8s` identity, so the reap and
+//! the give-up also refuse it on their identity guards; only the listing reads
+//! the scope alone.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -31,22 +34,44 @@ fn node_uid(node_id: NodeId) -> String {
     format!("uid-{node_id}")
 }
 
-/// A `drained` node of `managed_by` with a `node_k8s` identity, so only the
-/// substrate scope can tell a direct row apart.
+/// A `drained` node of `managed_by`. A Kubernetes node registers its
+/// `node_k8s` identity; a direct node has none, as no writer ever gives one
+/// to a direct node, so a direct row also fails the statements' identity
+/// guards.
 async fn insert_drained_node(pool: &PgPool, managed_by: SubstrateKind) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    register_node(
-        pool,
-        node_id,
-        &RegistryNodeWrite {
-            address: Some("10.0.0.5"),
-            role: NodeRole::Worker,
-            managed_by,
-            state: Some("registered"),
-            stamp_heartbeat: false,
-        },
-    )
-    .await?;
+    if managed_by == SubstrateKind::Kubernetes {
+        let mut tx = pool.begin().await?;
+        register_k8s_node(
+            &mut *tx,
+            K8sNodeRegistration {
+                node_id,
+                name: &format!("ip-test-{node_id}"),
+                uid: &node_uid(node_id),
+                role: NodeRole::Worker,
+                address: Some("10.0.0.5"),
+                state: "registered",
+                manage_state: false,
+                instance_id: None,
+            },
+            |_| {},
+        )
+        .await?;
+        tx.commit().await?;
+    } else {
+        register_node(
+            pool,
+            node_id,
+            &RegistryNodeWrite {
+                address: Some("10.0.0.5"),
+                role: NodeRole::Worker,
+                managed_by,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?;
+    }
     if !update_drain_columns(
         pool,
         node_id,
@@ -62,14 +87,6 @@ async fn insert_drained_node(pool: &PgPool, managed_by: SubstrateKind) -> TestRe
     {
         return Err("the node row is gone".into());
     }
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-    ))
-    .bind(node_id)
-    .bind(format!("ip-test-{node_id}"))
-    .bind(node_uid(node_id))
-    .execute(pool)
-    .await?;
     Ok(node_id)
 }
 
@@ -100,9 +117,11 @@ async fn list_and_reap_skip_direct_nodes() -> TestResult {
             OrphanDeleteOutcome::Deleted
         } else {
             // The diagnosis re-checks the same scope: a direct row reads as
-            // drifted out of the reapable phase, and nothing else blocks it.
+            // drifted out of the reapable phase. With no `node_k8s` identity
+            // it fails the uid guard too, and nothing else blocks it.
             OrphanDeleteOutcome::Refused(OrphanDeleteRefusal {
                 phase_drifted: true,
+                uid_mismatch: true,
                 ..OrphanDeleteRefusal::default()
             })
         };
