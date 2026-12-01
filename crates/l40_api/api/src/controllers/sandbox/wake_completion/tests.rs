@@ -153,6 +153,7 @@ async fn insert_sandbox_managed_by(
     )
     .await?;
     let moved = match lifecycle {
+        "paused" => true,
         "started" => stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Resume).await?,
         "restoring" => {
             if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await? {
@@ -431,6 +432,75 @@ async fn redrive_cas_refuses_a_row_that_left_restoring_during_hydration() -> Tes
     .await;
     assert_eq!(outcome, WakeCompletionRedriveOutcome::AlreadyResolved);
     assert_eq!(lifecycle_of(pool, sandbox_id).await?, "deleting");
+    Ok(())
+}
+
+/// A `restoring` row with no restore lease at all, as a drain evacuation's
+/// restore claim leaves it (`restore_lease::claim_evacuation_restore` writes
+/// no lease), completes: a wake that took that restore over and was
+/// cancelled leaves it to the redrive, and the fenced CAS accepts a NULL
+/// lease as well as an expired one.
+#[tokio::test(flavor = "current_thread")]
+async fn redrive_completes_a_restoring_row_with_no_restore_lease() -> TestResult {
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let sandbox_id = SandboxId::new();
+    let node_id = register_node(pool).await?;
+    // Adopted onto the node, which a forced v1 drain then evacuates: the
+    // evacuation claims and commits the suspend, then claims the restore.
+    insert_sandbox_managed_by(pool, sandbox_id, "paused", "k8s", Some(node_id)).await?;
+    if !pplx_space_node_registration_store::drain_write::update_drain_columns(
+        pool,
+        node_id,
+        pplx_space_node_registration_store::drain_write::DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(pplx_space_node_model::NodeDrainMode::Forced),
+        },
+    )
+    .await?
+    {
+        return Err("the node takes the forced drain".into());
+    }
+    if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
+        pool,
+        sandbox_id,
+        node_id,
+        SandboxLifecycle::Paused,
+    )
+    .await?
+    {
+        return Err("the evacuation claims the paused row's suspend".into());
+    }
+    pplx_space_sandbox_store::drain::commit_evacuation_suspend(pool, sandbox_id).await?;
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
+        pool,
+        sandbox_id,
+        60,
+        60,
+        Some(SandboxLifecycle::Paused),
+    )
+    .await?
+    .ok_or("the evacuation claims the suspended row's restore")?;
+    insert_running_execution(pool, sandbox_id, "10.90.0.24").await?;
+
+    let outcome = redrive_wake_completion(
+        pool,
+        sandbox_id,
+        WakeCompletionAction::Wake,
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        REDRIVE_HYDRATE_BUDGET,
+        || async { Ok(true) },
+    )
+    .await;
+    assert_eq!(outcome, WakeCompletionRedriveOutcome::Completed);
+    assert_eq!(lifecycle_of(pool, sandbox_id).await?, "started");
     Ok(())
 }
 
