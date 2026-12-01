@@ -181,7 +181,14 @@ impl Missing {
         }
     }
 
-    async fn apply(self, pool: &PgPool, node: NodeId) -> TestResult {
+    /// Apply the gap to `node`, which holds `builds` (each a template and
+    /// the environment its build is bound to) at [`HASH`] in format 9.0.0.
+    async fn apply(
+        self,
+        pool: &PgPool,
+        node: NodeId,
+        builds: &[(&str, Option<&str>)],
+    ) -> TestResult {
         // Only another runtime is installed; pruning Firecracker's row, the
         // node's only other one, cascades to its guest and state-format rows.
         let installed = [RuntimeInstallation {
@@ -195,12 +202,8 @@ impl Missing {
         execution_inventory::prune_runtime_installations(&mut *tx, node, &installed).await?;
         tx.commit().await?;
         if let Self::Guest = self {
-            sqlx::query(sql!(
-                "UPDATE node_template_inventory SET runtime = 'other' WHERE node_id = $1"
-            ))
-            .bind(node)
-            .execute(pool)
-            .await?;
+            // The node republishes its builds as builds of that runtime.
+            publish_template_builds(pool, node, HASH, "other", "9.0.0", 1, builds).await?;
         }
         Ok(())
     }
@@ -274,7 +277,7 @@ async fn on_replaces_the_runtime_and_guest_projections_for_bound_work() -> TestR
         degrade(&fixture.pool, degraded).await?;
         inventory_templates(&fixture.pool, &BTreeSet::from([node, degraded]), "9.0.0").await?;
         for holder in [node, degraded] {
-            missing.apply(&fixture.pool, holder).await?;
+            missing.apply(&fixture.pool, holder, &TEMPLATES).await?;
         }
         let runtime = missing.runtime();
 
@@ -425,7 +428,9 @@ async fn on_replaces_the_projections_for_a_holder_a_pull_reaches_by_its_own_bind
         let template = "held-projection";
         inventory(&fixture.pool, lacking, template, Some(E1), "9.0.0").await?;
         inventory(&fixture.pool, projected, template, Some(E0), "9.0.0").await?;
-        missing.apply(&fixture.pool, lacking).await?;
+        missing
+            .apply(&fixture.pool, lacking, &[(template, Some(E1))])
+            .await?;
         let runtime = missing.runtime();
         assert_eq!(
             pull_for(&gated(&fixture, On), template, runtime).await?,
@@ -473,7 +478,9 @@ async fn a_pull_keeps_the_projection_check_for_a_holder_of_the_unbound_build() -
         let template = "held-unbound";
         inventory(&fixture.pool, bound, template, Some(E1), "9.0.0").await?;
         inventory(&fixture.pool, unbound, template, None, "9.0.0").await?;
-        missing.apply(&fixture.pool, unbound).await?;
+        missing
+            .apply(&fixture.pool, unbound, &[(template, None)])
+            .await?;
         let runtime = missing.runtime();
         let on = pull_for(&gated(&fixture, On), template, runtime).await?;
         assert!(

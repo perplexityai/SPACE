@@ -68,7 +68,7 @@ async fn the_last_known_fallback_by_mode() -> TestResult {
     // No node is cached-ready: a stale one listing both environments, one
     // that never reported, and a degraded one with evidence for both.
     let both = [E1, E0];
-    let stale = seed_node(
+    let stale = seed_backdated_node(
         &fixture.pool,
         "127.0.0.1:1",
         SnapshotSeed {
@@ -80,11 +80,7 @@ async fn the_last_known_fallback_by_mode() -> TestResult {
     )
     .await?;
     let unreported = NodeId::new();
-    insert_ready_worker(&fixture.pool, unreported, "127.0.0.1:2", "9.0.0").await?;
-    sqlx::query(sql!("DELETE FROM node_status_snapshots WHERE node_id = $1"))
-        .bind(unreported)
-        .execute(&fixture.pool)
-        .await?;
+    insert_unreported_worker(&fixture.pool, unreported, "127.0.0.1:2", "9.0.0").await?;
     let degraded = seed_node(
         &fixture.pool,
         "127.0.0.1:3",
@@ -123,12 +119,9 @@ async fn the_last_known_fallback_by_mode() -> TestResult {
         assert_eq!(shadow_counted, expected_counts, "{template}, shadow");
     }
 
-    // Base snapshots are format 12 here; the nodes load format 9.
-    sqlx::query(sql!(
-        "UPDATE node_template_inventory SET state_format_version = '12.0.0'"
-    ))
-    .execute(&fixture.pool)
-    .await?;
+    // Base snapshots are format 12 here, as the nodes republish their
+    // builds; the nodes load format 9.
+    inventory_builds(&fixture.pool, &all, "12.0.0").await?;
     for (template, environment) in TEMPLATES {
         assert_eq!(
             cached_create(

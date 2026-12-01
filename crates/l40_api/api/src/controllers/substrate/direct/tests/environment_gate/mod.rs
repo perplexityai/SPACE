@@ -9,8 +9,8 @@
 //! node shows it.
 use std::collections::{BTreeMap, BTreeSet};
 
-use pplx_space_node_status_store::EnvironmentRefusal;
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
+use pplx_space_node_status_store::{EnvironmentRefsWrite, EnvironmentRefusal};
 
 use super::*;
 use crate::controllers::substrate::environment_placement::EnvironmentPlacementGate;
@@ -138,9 +138,52 @@ fn gated(fixture: &PostgresFixture, gate: EnvironmentPlacementGate) -> DirectSub
     DirectSubstrate::new(fixture.pool.clone()).with_environment_placement_gate(gate)
 }
 
-/// A worker whose snapshot is `seed`, with `usable` as its usable
-/// environments when the seed has arrays.
+/// A worker whose last publication reported `seed`, with `usable` as its
+/// usable environments when the seed has arrays. The report is the node's
+/// own, received now: a seed that ages it goes through
+/// [`seed_backdated_node`].
 async fn seed_node(
+    pool: &PgPool,
+    endpoint: &str,
+    seed: SnapshotSeed,
+    usable: &[&str],
+    state_format_version: &str,
+) -> TestResult<NodeId> {
+    if !seed.reachable
+        || seed.observed_secs_ago != 0.0
+        || seed.stale_in_secs <= 0.0
+        || seed.environment_refs_secs_ago.is_some_and(|ago| ago != 0.0)
+    {
+        return Err("a backdated report is seeded by seed_backdated_node".into());
+    }
+    let node = NodeId::new();
+    insert_ready_worker(pool, node, endpoint, state_format_version).await?;
+    let usable: Vec<String> = usable
+        .iter()
+        .map(|environment| (*environment).to_owned())
+        .collect();
+    let environment_refs = match seed.environment_refs_secs_ago {
+        Some(_) => EnvironmentRefsWrite::Record {
+            usable: &usable,
+            known: &usable,
+        },
+        None => EnvironmentRefsWrite::Clear,
+    };
+    publish_status(
+        pool,
+        node,
+        Some(seed.stale_in_secs),
+        None,
+        seed.inventory,
+        environment_refs,
+    )
+    .await?;
+    Ok(node)
+}
+
+/// [`seed_node`] for a report `seed` ages, as time passing does: the store's
+/// seed backdates it, and its arrays, when it has them, list `usable`.
+async fn seed_backdated_node(
     pool: &PgPool,
     endpoint: &str,
     seed: SnapshotSeed,
@@ -164,14 +207,84 @@ async fn seed_node(
     Ok(node)
 }
 
-async fn degrade(pool: &PgPool, node: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE node_status_snapshots SET scheduling_status = 'degraded' WHERE node_id = $1"
-    ))
-    .bind(node)
-    .execute(pool)
+/// Publish `node`'s status: fresh for `window_secs` (`None` keeps its
+/// window), with `scheduling_status`, an execution inventory report of
+/// `inventory` and `environment_refs` where given, keeping what it leaves out.
+async fn publish_status(
+    pool: &PgPool,
+    node: NodeId,
+    window_secs: Option<f64>,
+    scheduling_status: Option<&str>,
+    inventory: Option<&str>,
+    environment_refs: EnvironmentRefsWrite<'_>,
+) -> TestResult {
+    pplx_space_node_status_store::upsert_from_publish(
+        pool,
+        &pplx_space_node_status_store::NodeStatusPublication {
+            node_id: node,
+            reported_window_secs: window_secs,
+            scheduling_status,
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at:
+                pplx_space_node_status_store::LocalBackupReportedAt::Preserve,
+            execution_inventory_status: inventory,
+            execution_policy: None,
+            default_window_secs: Duration::from_secs(60 * 60).as_secs_f64(),
+            environment_refs,
+        },
+    )
     .await?;
     Ok(())
+}
+
+/// `node` publishes `usable` as both its usable and known environments.
+async fn publish_environments(pool: &PgPool, node: NodeId, usable: &[&str]) -> TestResult {
+    let usable: Vec<String> = usable
+        .iter()
+        .map(|environment| (*environment).to_owned())
+        .collect();
+    publish_status(
+        pool,
+        node,
+        None,
+        None,
+        None,
+        EnvironmentRefsWrite::Record {
+            usable: &usable,
+            known: &usable,
+        },
+    )
+    .await
+}
+
+/// `node` publishes `scheduling_status`, such as `degraded` or `draining`.
+async fn publish_scheduling_status(
+    pool: &PgPool,
+    node: NodeId,
+    scheduling_status: &str,
+) -> TestResult {
+    publish_status(
+        pool,
+        node,
+        None,
+        Some(scheduling_status),
+        None,
+        EnvironmentRefsWrite::Preserve,
+    )
+    .await
+}
+
+async fn degrade(pool: &PgPool, node: NodeId) -> TestResult {
+    publish_scheduling_status(pool, node, "degraded").await
 }
 
 async fn seed_nodes(pool: &PgPool, state_format_version: &str) -> TestResult<Nodes> {
@@ -213,7 +326,7 @@ async fn seed_nodes(pool: &PgPool, state_format_version: &str) -> TestResult<Nod
             state_format_version,
         )
         .await?,
-        stale_arrays: seed_node(
+        stale_arrays: seed_backdated_node(
             pool,
             "127.0.0.1:5",
             SnapshotSeed {
@@ -259,20 +372,23 @@ async fn inventory_templates(
     nodes: &BTreeSet<NodeId>,
     state_format_version: &str,
 ) -> TestResult {
+    inventory_builds(pool, nodes, state_format_version).await?;
     for (template, environment) in TEMPLATES {
-        for node in nodes {
-            inventory(pool, *node, template, environment, state_format_version).await?;
-        }
-        sqlx::query(sql!(
-            "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-             VALUES ($1, 'fc', $2, CASE WHEN $3::TEXT IS NULL THEN NULL
-                 ELSE jsonb_build_object('environment', $3::TEXT) END)"
-        ))
-        .bind(template)
-        .bind(HASH)
-        .bind(environment)
-        .execute(pool)
-        .await?;
+        register_release(pool, template, HASH, environment).await?;
+    }
+    Ok(())
+}
+
+/// The three templates on every one of `nodes`, each build bound as
+/// [`TEMPLATES`] says, in one publication per node, without their releases.
+async fn inventory_builds(
+    pool: &PgPool,
+    nodes: &BTreeSet<NodeId>,
+    state_format_version: &str,
+) -> TestResult {
+    for node in nodes {
+        publish_template_builds(pool, *node, HASH, "fc", state_format_version, 1, &TEMPLATES)
+            .await?;
     }
     Ok(())
 }
@@ -376,25 +492,19 @@ async fn suspended_sandbox(
     state_format_version: &str,
 ) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(pool, sandbox_id, Some(source)).await?;
-    insert_observed_source(pool, sandbox_id, source).await?;
-    let snapshot_id = insert_ready_snapshot(
+    insert_observed_sandbox(pool, sandbox_id, source).await?;
+    insert_full_snapshot(
         pool,
         sandbox_id,
         source,
-        state_format_version,
-        Some("s3://synthetic-bucket/checkpoint"),
+        FullSnapshot {
+            environment,
+            ..FullSnapshot::ready(
+                state_format_version,
+                "s3://synthetic-bucket/checkpoint?region=us-east-1",
+            )
+        },
     )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots
-         SET execution_metadata = CASE WHEN $2::TEXT IS NULL THEN NULL
-                 ELSE jsonb_build_object('environment', $2::TEXT, 'components', '[]'::JSONB) END
-         WHERE id = $1"
-    ))
-    .bind(snapshot_id)
-    .bind(environment)
-    .execute(pool)
     .await?;
     Ok(sandbox_id)
 }

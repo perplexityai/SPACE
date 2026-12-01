@@ -242,7 +242,15 @@ async fn seed(
     source: NodeId,
     other: NodeId,
 ) -> TestResult<Row> {
-    insert_sandbox(pool, sandbox_id, Some(source)).await?;
+    let managed_by = match case.seed {
+        Seed::Kubernetes => SubstrateKind::Kubernetes,
+        Seed::Suspended
+        | Seed::ExpiredToken
+        | Seed::LiveLease
+        | Seed::ActiveOnOther
+        | Seed::MovedToDeleting => SubstrateKind::Space,
+    };
+    insert_suspended_sandbox(pool, sandbox_id, Some(source), managed_by).await?;
     if let Some((route_on, generation)) = case.route {
         let node = match route_on {
             RouteOn::Source => source,
@@ -253,44 +261,14 @@ async fn seed(
     if let Some(generation) = case.provenance {
         insert_direct_route_provenance(pool, sandbox_id, generation).await?;
     }
-    let lease_expires = match case.seed {
-        Seed::ExpiredToken => Some("-1 minute"),
-        Seed::LiveLease => Some("1 hour"),
-        Seed::Suspended | Seed::ActiveOnOther | Seed::Kubernetes | Seed::MovedToDeleting => None,
-    };
-    if let Some(lease_expires) = lease_expires {
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET lifecycle = 'restoring',
-                    restore_lease_expires_at = NOW() + $3::interval,
-                    restore_lease_token = $2
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .bind(Uuid::now_v7())
-        .bind(lease_expires)
-        .execute(pool)
-        .await?;
-    }
+    let token = Uuid::now_v7();
     match case.seed {
-        Seed::ActiveOnOther => {
-            sqlx::query(sql!(
-                "UPDATE sandboxes
-                    SET active_node_id = $2, target_node_id = $2, placement = 'on_node'
-                  WHERE id = $1"
-            ))
-            .bind(sandbox_id.as_uuid())
-            .bind(other)
-            .execute(pool)
-            .await?;
+        Seed::ExpiredToken => {
+            claim_restore_lease(pool, sandbox_id, 60 * 60, token).await?;
+            expire_restore_lease(pool, sandbox_id, token).await?;
         }
-        Seed::Kubernetes => {
-            sqlx::query(sql!("UPDATE sandboxes SET managed_by = $2 WHERE id = $1"))
-                .bind(sandbox_id.as_uuid())
-                .bind(SubstrateKind::Kubernetes)
-                .execute(pool)
-                .await?;
-        }
+        Seed::LiveLease => claim_restore_lease(pool, sandbox_id, 60 * 60, token).await?,
+        Seed::ActiveOnOther => place_released_restore(pool, sandbox_id, other).await?,
         Seed::MovedToDeleting => {
             pplx_space_sandbox_store::delete::mark_deleting(
                 &mut *pool.acquire().await?,
@@ -298,7 +276,7 @@ async fn seed(
             )
             .await?;
         }
-        Seed::Suspended | Seed::ExpiredToken | Seed::LiveLease => {}
+        Seed::Suspended | Seed::Kubernetes => {}
     }
     row(pool, sandbox_id).await
 }

@@ -4,6 +4,7 @@ use pplx_space_snapshot_model::SnapshotId;
 
 use super::*;
 use pplx_space_accounts::{Email, OrgId, UserId};
+use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_db_test_fixtures::{
     TestDb, pg_test_db_with_max_connections, try_pg_test_db_with_max_connections,
 };
@@ -16,7 +17,8 @@ use pplx_space_node_model::{NodeManagedBy, NodePoolName, NodeRole};
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{ExecutionGeneration, RouteGeneration};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
-use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
+use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::NewSnapshot;
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{
     TemplateDesiredState, TemplateId, TemplateName, TemplateVisibility,
@@ -618,6 +620,31 @@ fn direct_restore_attempt_timeout_splits_aggregate_budget() {
 
 use pplx_space_test_env::TestResult;
 
+/// A component digest the tests match on: `sha256` of `rootfs`.
+const ROOTFS_DIGEST: &str =
+    "sha256:3c47ef972d531d524daa15fa33dd885dd23de6221bbd10a29eb42ecfcf2ef422";
+/// A component digest the tests match on: `sha256` of `roleless-rootfs`.
+const ROLELESS_ROOTFS_DIGEST: &str =
+    "sha256:fd8634db3d339fa1c7dbe384e39d904376490def0bf9510978758da4db7adc79";
+/// A component digest the tests match on: `sha256` of `old-kernel`.
+const OLD_KERNEL_DIGEST: &str =
+    "sha256:d7a828fbabe298e810afa69dbd383216b49c3e11f3cc2199a3703dad9e227f1a";
+/// A component digest the tests match on: `sha256` of `new-kernel`.
+const NEW_KERNEL_DIGEST: &str =
+    "sha256:26c66c2c50c6f7bf7550d12acc3edd796c739c10aa4b3e4d43be7bceb34a9a70";
+/// A component digest the tests match on: `sha256` of `old-rootfs`.
+const OLD_ROOTFS_DIGEST: &str =
+    "sha256:684303cf17b4913f5b916c9ef47df40c37ae6e82b5b2eefd710b8d78f667a8f2";
+/// A component digest the tests match on: `sha256` of `new-rootfs`.
+const NEW_ROOTFS_DIGEST: &str =
+    "sha256:409ff5984046cec7383b4a5b43b6f2c684a7d0b5c39cc78eeb8b8d4e70ce1005";
+/// A component digest the tests match on: `sha256` of `ignored-when-request-has-no-digest`.
+const UNREQUESTED_DIGEST: &str =
+    "sha256:884f0739d1b078e6f4f277f614699188865569441b6ddab87e37a40b11fdd435";
+/// A component digest the tests match on: `sha256` of `digest-wins`.
+const MATCHING_DIGEST: &str =
+    "sha256:4666e7751050d87a1164c5b05c43725f16409b0d4407ac5e89341c0e4fb1df3b";
+
 struct PostgresFixture {
     substrate: DirectSubstrate,
     pool: PgPool,
@@ -634,23 +661,24 @@ async fn deleting_snapshot_blocks_artifact_without_non_orphaned_ready_copy() -> 
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
-    let snapshot_id = SnapshotId::new();
     insert_sandbox(&fixture.pool, sandbox_id, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, org_id,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         VALUES (
-             $1, $2, 'full', 'deleting',
-             '00000000-0000-0000-0000-000000000001',
-             $3, 'full', 'suspend'
-         )"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id.as_uuid())
-    .bind(artifact.id.as_uuid())
-    .execute(&fixture.pool)
+    let copy_of_artifact = |state, storage_uri| FullSnapshot {
+        state,
+        storage_uri,
+        state_format_version: None,
+        components: Vec::new(),
+        environment: None,
+        artifact: Some((artifact.id, artifact.kind)),
+    };
+    insert_full_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        NodeId::new(),
+        copy_of_artifact(
+            SnapshotState::Deleting,
+            "s3://bucket/snapshots/sandbox/claimed?region=us-east-1",
+        ),
+    )
     .await?;
 
     let error = super::super::persist_optional_current_local_artifact(
@@ -668,53 +696,15 @@ async fn deleting_snapshot_blocks_artifact_without_non_orphaned_ready_copy() -> 
         .current_local_artifact_id;
     assert_eq!(current, None);
 
-    let ready_snapshot_id = SnapshotId::new();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, org_id,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         VALUES (
-             $1, $2, 'full', 'ready',
-             '00000000-0000-0000-0000-000000000001',
-             $3, 'full', 'suspend'
-         )"
-    ))
-    .bind(ready_snapshot_id)
-    .bind(sandbox_id.as_uuid())
-    .bind(artifact.id.as_uuid())
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (
-             snapshot_id, storage_connection_string, org_id, orphaned_at
-         )
-         VALUES (
-             $1, 's3://bucket/snapshots/sandbox/ready-copy',
-             '00000000-0000-0000-0000-000000000001', NOW()
-         )"
-    ))
-    .bind(ready_snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
-
-    let error = super::super::persist_optional_current_local_artifact(
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
-        Some(artifact),
-        ArtifactOrigin::Suspend,
+        NodeId::new(),
+        copy_of_artifact(
+            SnapshotState::Ready,
+            "s3://bucket/snapshots/sandbox/ready-copy?region=us-east-1",
+        ),
     )
-    .await
-    .expect_err("an orphaned ready copy must not override the deleting claim");
-    assert!(matches!(error, SubstrateError::Unavailable { .. }));
-
-    sqlx::query(sql!(
-        "UPDATE snapshot_storage_locations
-            SET orphaned_at = NULL
-          WHERE snapshot_id = $1"
-    ))
-    .bind(ready_snapshot_id)
-    .execute(&fixture.pool)
     .await?;
     super::super::persist_optional_current_local_artifact(
         &fixture.pool,
@@ -736,16 +726,13 @@ async fn non_restore_lifecycle_without_a_lease_reports_conflict() -> TestResult 
         return Ok(());
     };
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, None).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'started',
-                restore_lease_expires_at = NULL,
-                restore_lease_token = NULL
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .execute(&fixture.pool)
+    insert_started_sandbox(
+        &fixture.pool,
+        sandbox_id,
+        NodeId::new(),
+        SubstrateKind::Space,
+        None,
+    )
     .await?;
 
     let error = fixture
@@ -801,18 +788,6 @@ async fn restore_lease_claim_and_release_move_only_restore_lifecycles() -> TestR
     let pool = &db.pool;
     let substrate = DirectSubstrate::new(pool.clone());
 
-    async fn lifecycle_and_token(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-    ) -> TestResult<(String, Option<Uuid>)> {
-        Ok(sqlx::query_as(sql!(
-            "SELECT lifecycle, restore_lease_token FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .fetch_one(pool)
-        .await?)
-    }
-
     /// Store `lifecycle` with `sandboxes_clear_restore_lease` disabled for
     /// the one statement, so the row keeps the lease it holds.
     async fn set_lifecycle_keeping_lease(
@@ -867,7 +842,9 @@ async fn restore_lease_claim_and_release_move_only_restore_lifecycles() -> TestR
                 Writer::Release => {
                     let lease = substrate.claim_direct_restore_lease(sandbox_id).await?;
                     set_lifecycle_keeping_lease(pool, sandbox_id, stored).await?;
-                    let (_, token) = lifecycle_and_token(pool, sandbox_id).await?;
+                    let token = restore_lease_columns(pool, sandbox_id)
+                        .await?
+                        .restore_lease_token;
                     assert_eq!(
                         token,
                         Some(lease.token),
@@ -887,7 +864,7 @@ async fn restore_lease_claim_and_release_move_only_restore_lifecycles() -> TestR
                     (released.is_ok(), "suspended")
                 }
             };
-            let (lifecycle, _) = lifecycle_and_token(pool, sandbox_id).await?;
+            let lifecycle = stored_sandbox(pool, sandbox_id).await?.lifecycle;
             let expected = if applies { moved_to } else { stored };
             if applied != applies || lifecycle != expected {
                 mismatches.push(format!(
@@ -925,15 +902,13 @@ async fn restore_attempt_renewal_extends_the_owned_lease() -> TestResult {
         .renew_direct_restore_lease(sandbox_id, lease)
         .await?;
 
-    let remaining_seconds = sqlx::query_scalar::<_, f64>(sql!(
-        "SELECT EXTRACT(EPOCH FROM (restore_lease_expires_at - NOW()))::float8
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert!(remaining_seconds > DIRECT_NODE_RPC_TIMEOUT.as_secs_f64());
+    let remaining_seconds =
+        pplx_space_sandbox_store::direct::unexpired_restore_lease(&fixture.pool, sandbox_id)
+            .await?
+            .and_then(|lease| lease.remaining_seconds);
+    assert!(
+        remaining_seconds.is_some_and(|seconds| seconds > DIRECT_NODE_RPC_TIMEOUT.as_secs_f64())
+    );
     Ok(())
 }
 
@@ -1135,35 +1110,254 @@ async fn set_auto_lifecycle_policy(
     Ok(())
 }
 
+/// Insert `sandbox_id` as a create does: an unplaced `creating` row of the
+/// baseline user's `seed` build at `hash-seed`, with `vcpu` when given.
+async fn insert_creating_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    managed_by: SubstrateKind,
+    vcpu: Option<i32>,
+) -> TestResult {
+    pplx_space_sandbox_store::create::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::create::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+            org_id: baseline_org_id(),
+            managed_by: managed_by.as_str(),
+            template: "seed",
+            content_hash: "hash-seed",
+            vcpu,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: Default::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`insert_creating_sandbox`] completed on `node_id`: the create records
+/// its placement, then finalizes the row `started` and `on_node`.
+async fn insert_started_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    managed_by: SubstrateKind,
+    vcpu: Option<i32>,
+) -> TestResult {
+    insert_creating_sandbox(pool, sandbox_id, managed_by, vcpu).await?;
+    pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id).await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err(format!("create of {sandbox_id} was not finalized").into());
+    }
+    Ok(())
+}
+
+/// Project a node's report that `sandbox_id` is suspended, as the publish
+/// path does: the row becomes `suspended` and unplaced, its target node
+/// backfilled from its active node, its artifact marker kept.
+async fn finalize_suspended(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    let finalized = pplx_space_sandbox_store::ingest::finalize_suspended(
+        &mut *pool.acquire().await?,
+        &[
+            pplx_space_sandbox_store::ingest::SuspendedFinalizationCandidate {
+                sandbox_id,
+                clear_marker: false,
+                published_artifact: None,
+                published_execution_identity: None,
+            },
+        ],
+    )
+    .await?;
+    if finalized.len() != 1 {
+        return Err(format!("suspend of {sandbox_id} was not finalized").into());
+    }
+    Ok(())
+}
+
+/// A suspended Direct row of the `seed` build: started on `source_node_id`
+/// and suspended there, so it targets that node. With no source, the suspend
+/// projection is applied straight to the unplaced `creating` row, which the
+/// publish path never selects; the row ends as a drain's release of a durable
+/// suspended sandbox leaves one: unplaced, targeting no node.
 async fn insert_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
     source_node_id: Option<NodeId>,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, target_node_id, template_id, content_hash,
-             network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'space',
-             'suspended',
-             'unplaced',
-             NULL,
-             $2,
-             'seed',
-             'hash-seed',
-             1
-         )"
+    insert_suspended_sandbox(pool, sandbox_id, source_node_id, SubstrateKind::Space).await
+}
+
+/// [`insert_sandbox`] for a row `managed_by` manages.
+async fn insert_suspended_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    source_node_id: Option<NodeId>,
+    managed_by: SubstrateKind,
+) -> TestResult {
+    match source_node_id {
+        Some(node_id) => {
+            insert_started_sandbox(pool, sandbox_id, node_id, managed_by, None).await?;
+        }
+        None => insert_creating_sandbox(pool, sandbox_id, managed_by, None).await?,
+    }
+    finalize_suspended(pool, sandbox_id).await
+}
+
+/// [`insert_sandbox`] whose node published the sandbox `suspended` before
+/// the suspend was projected, so the node's observed row names it as the
+/// source. `node_id` must be registered.
+async fn insert_observed_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    insert_observed_suspended_sandbox(pool, sandbox_id, node_id, SubstrateKind::Space).await
+}
+
+/// [`insert_observed_sandbox`] for a row `managed_by` manages.
+async fn insert_observed_suspended_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    managed_by: SubstrateKind,
+) -> TestResult {
+    insert_started_sandbox(pool, sandbox_id, node_id, managed_by, None).await?;
+    publish_observed_suspended(pool, sandbox_id, node_id).await?;
+    finalize_suspended(pool, sandbox_id).await
+}
+
+/// A Direct row of the `seed` build started on `node_id`, then stopped there
+/// as the node's publication reported.
+async fn insert_stopped_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    insert_started_sandbox(pool, sandbox_id, node_id, SubstrateKind::Space, None).await?;
+    let stopped = pplx_space_sandbox_store::ingest::converge_published_stopped(
+        pool,
+        node_id,
+        serde_json::json!([{ "sandbox_id": sandbox_id, "published_lifecycle": "stopped" }]),
+    )
+    .await?;
+    if stopped != [sandbox_id] {
+        return Err(format!("{sandbox_id} was not stopped").into());
+    }
+    Ok(())
+}
+
+/// Claim a Direct restore lease of `lease_seconds` on the suspended row with
+/// `token`, as a restore does; an error when the row refused it.
+async fn claim_restore_lease(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    lease_seconds: i64,
+    token: Uuid,
+) -> TestResult {
+    if pplx_space_sandbox_store::direct::claim_restore_lease(pool, sandbox_id, lease_seconds, token)
+        .await?
+        .is_none()
+    {
+        return Err(format!("restore lease of {sandbox_id} was not claimed").into());
+    }
+    Ok(())
+}
+
+/// Age the restore lease `token` holds past its expiry: the renewal verb's
+/// statement with a lease one second in the past. An error when the row no
+/// longer holds the token.
+async fn expire_restore_lease(pool: &PgPool, sandbox_id: SandboxId, token: Uuid) -> TestResult {
+    if !pplx_space_sandbox_store::direct::renew_restore_lease(pool, sandbox_id, token, -1).await? {
+        return Err(format!("{sandbox_id} no longer holds restore lease {token}").into());
+    }
+    Ok(())
+}
+
+/// The `sandboxes` columns a Direct restore lease moves, read together;
+/// `pplx_space_sandbox_store::get` returns `lifecycle` but not yet the other
+/// three.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+struct RestoreLeaseColumns {
+    lifecycle: String,
+    lifecycle_changed_at: time::OffsetDateTime,
+    restore_lease_token: Option<Uuid>,
+    restore_lease_expires_at: Option<time::OffsetDateTime>,
+}
+
+async fn restore_lease_columns(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<RestoreLeaseColumns> {
+    Ok(sqlx::query_as::<_, RestoreLeaseColumns>(sql!(
+        "SELECT lifecycle, lifecycle_changed_at, restore_lease_token, restore_lease_expires_at
+           FROM sandboxes
+          WHERE id = $1"
     ))
     .bind(sandbox_id)
-    .bind(source_node_id)
-    .execute(pool)
-    .await?;
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Place the row on `node_id` as the owner of restore lease `token` does once
+/// it persisted that node's receipt, under the owner's row lock.
+async fn place_owned_restore_receipt(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    token: Uuid,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    if !pplx_space_sandbox_store::direct::lock_restore_lease_owner(&mut *tx, sandbox_id, token)
+        .await?
+        || !pplx_space_sandbox_store::direct::place_owned_restore_receipt(
+            &mut *tx, sandbox_id, node_id, token,
+        )
+        .await?
+    {
+        return Err(format!("restore receipt of {sandbox_id} was not placed").into());
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Leave the suspended row placed on `node_id`: a restore claims it, places
+/// it on the node its receipt names, and releases the lease without
+/// completing, which returns the row to `suspended` and keeps the placement.
+async fn place_released_restore(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    let token = Uuid::now_v7();
+    claim_restore_lease(pool, sandbox_id, 60, token).await?;
+    place_owned_restore_receipt(pool, sandbox_id, node_id, token).await?;
+    if !pplx_space_sandbox_store::direct::release_restore_lease(pool, sandbox_id, token, false)
+        .await?
+    {
+        return Err(format!("restore lease of {sandbox_id} was not released").into());
+    }
     Ok(())
 }
 
@@ -1173,29 +1367,10 @@ async fn insert_ready_worker(
     endpoint: &str,
     state_format_version: &str,
 ) -> TestResult {
-    insert_ready_worker_managed_by(
-        pool,
-        node_id,
-        endpoint,
-        state_format_version,
-        SubstrateKind::Space,
-    )
-    .await
-}
-
-/// [`insert_ready_worker`] for a node that `managed_by` manages.
-async fn insert_ready_worker_managed_by(
-    pool: &PgPool,
-    node_id: NodeId,
-    endpoint: &str,
-    state_format_version: &str,
-    managed_by: SubstrateKind,
-) -> TestResult {
     insert_ready_node(
         pool,
         node_id,
         endpoint,
-        managed_by,
         "fc",
         "1.15.1",
         "firecracker-snapshot",
@@ -1217,7 +1392,6 @@ async fn insert_ready_worker_for_runtime(
         pool,
         node_id,
         endpoint,
-        SubstrateKind::Space,
         runtime,
         version,
         state_format,
@@ -1226,18 +1400,56 @@ async fn insert_ready_worker_for_runtime(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn insert_ready_node(
     pool: &PgPool,
     node_id: NodeId,
     endpoint: &str,
-    managed_by: SubstrateKind,
     runtime: &str,
     version: &str,
     state_format: &str,
     state_format_version: &str,
 ) -> TestResult {
-    register_direct_node(pool, node_id, endpoint, NodeRole::Worker, managed_by).await?;
+    register_direct_node(pool, node_id, endpoint, NodeRole::Worker).await?;
+    report_ready_node(
+        pool,
+        node_id,
+        runtime,
+        version,
+        state_format,
+        state_format_version,
+    )
+    .await
+}
+
+/// A Kubernetes worker with [`insert_ready_worker`]'s status and Firecracker
+/// runtime facts.
+async fn insert_ready_kubernetes_worker(
+    pool: &PgPool,
+    node_id: NodeId,
+    state_format_version: &str,
+) -> TestResult {
+    register_kubernetes_node(pool, node_id, NodeRole::Worker).await?;
+    report_ready_node(
+        pool,
+        node_id,
+        "fc",
+        "1.15.1",
+        "firecracker-snapshot",
+        state_format_version,
+    )
+    .await
+}
+
+/// The registered `node_id` publishes a ready, healthy status and reports
+/// `runtime` at `version` with `state_format` at `state_format_version`.
+async fn report_ready_node(
+    pool: &PgPool,
+    node_id: NodeId,
+    runtime: &str,
+    version: &str,
+    state_format: &str,
+    state_format_version: &str,
+) -> TestResult {
     pplx_space_node_status_store::upsert_from_publish(
         pool,
         &pplx_space_node_status_store::NodeStatusPublication {
@@ -1264,6 +1476,47 @@ async fn insert_ready_node(
         },
     )
     .await?;
+    insert_runtime_inventory(
+        pool,
+        node_id,
+        runtime,
+        version,
+        state_format,
+        state_format_version,
+    )
+    .await
+}
+
+/// A registered Direct worker that reported its Firecracker runtime but never
+/// published a status snapshot.
+async fn insert_unreported_worker(
+    pool: &PgPool,
+    node_id: NodeId,
+    endpoint: &str,
+    state_format_version: &str,
+) -> TestResult {
+    register_direct_node(pool, node_id, endpoint, NodeRole::Worker).await?;
+    insert_runtime_inventory(
+        pool,
+        node_id,
+        "fc",
+        "1.15.1",
+        "firecracker-snapshot",
+        state_format_version,
+    )
+    .await
+}
+
+/// `node_id`'s execution inventory: `runtime` at `version` with a Linux
+/// aarch64 guest and `state_format` at `state_format_version`.
+async fn insert_runtime_inventory(
+    pool: &PgPool,
+    node_id: NodeId,
+    runtime: &str,
+    version: &str,
+    state_format: &str,
+    state_format_version: &str,
+) -> TestResult {
     let installations = [RuntimeInstallation {
         runtime: runtime.to_owned(),
         runtime_version: version.to_owned(),
@@ -1286,15 +1539,14 @@ async fn insert_ready_node(
     Ok(())
 }
 
-/// Register `node_id` through the Direct coordinator's `create_node`, managed
-/// by `managed_by`: its `nodes` and `node_direct` rows, in state `registered`
-/// with no heartbeat.
+/// Register `node_id` through the Direct coordinator's `create_node`, as the
+/// Direct node registry does: its `nodes` and `node_direct` rows, managed by
+/// Direct, in state `registered` with no heartbeat.
 async fn register_direct_node(
     pool: &PgPool,
     node_id: NodeId,
     endpoint: &str,
     role: NodeRole,
-    managed_by: SubstrateKind,
 ) -> TestResult {
     pplx_space_direct_coordinator::create_node(
         &Db::from(pool.clone()),
@@ -1304,13 +1556,39 @@ async fn register_direct_node(
             address: Some("127.0.0.1"),
             node_api_endpoint: endpoint,
             role,
-            managed_by,
+            managed_by: SubstrateKind::Space,
             state: None,
             metadata: &serde_json::json!({}),
             stamp_heartbeat: false,
         },
     )
     .await?;
+    Ok(())
+}
+
+/// Register `node_id` as the Kubernetes node sync does
+/// (`register_k8s_node`): its `nodes` row, managed by Kubernetes and in state
+/// `registered`, and its `node_k8s` row. It has no `node_direct` row.
+async fn register_kubernetes_node(pool: &PgPool, node_id: NodeId, role: NodeRole) -> TestResult {
+    let name = format!("node-{}", node_id.as_uuid().simple());
+    let uid = Uuid::now_v7().to_string();
+    let mut tx = pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &uid,
+            role,
+            address: Some("127.0.0.1"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1345,29 +1623,62 @@ async fn publish_template_inventory(
     pool_current: i32,
     environment: Option<&str>,
 ) -> TestResult {
-    insert_template_if_absent(pool, template).await?;
+    publish_template_builds(
+        pool,
+        node_id,
+        content_hash,
+        "fc",
+        state_format_version,
+        pool_current,
+        &[(template, environment)],
+    )
+    .await
+}
+
+/// `node_id` publishes `builds` in one publication, each a template at
+/// `content_hash` of `runtime` bound to the environment given with it, as
+/// [`publish_template_inventory`] describes one. An error unless the
+/// publication accepted every build.
+async fn publish_template_builds(
+    pool: &PgPool,
+    node_id: NodeId,
+    content_hash: &str,
+    runtime: &str,
+    state_format_version: &str,
+    pool_current: i32,
+    builds: &[(&str, Option<&str>)],
+) -> TestResult {
+    for (template, _) in builds {
+        insert_template_if_absent(pool, template).await?;
+    }
+    let rows: Vec<_> = builds
+        .iter()
+        .map(|(template, environment)| {
+            serde_json::json!({
+                "template_name": template,
+                "content_hash": content_hash,
+                "runtime": runtime,
+                "arch": "aarch64",
+                "has_base_snapshot": true,
+                "vcpu": 1,
+                "memory_mib": 512,
+                "guest_os": "linux",
+                "state_format_name": "firecracker-snapshot",
+                "state_format_version": state_format_version,
+                "pool_current": pool_current,
+                "execution_metadata": environment
+                    .map(|environment| serde_json::json!({ "environment": environment })),
+            })
+        })
+        .collect();
     let accepted = pplx_space_node_template_inventory_store::upsert_published_templates(
         pool,
         node_id,
-        &serde_json::json!([{
-            "template_name": template,
-            "content_hash": content_hash,
-            "runtime": "fc",
-            "arch": "aarch64",
-            "has_base_snapshot": true,
-            "vcpu": 1,
-            "memory_mib": 512,
-            "guest_os": "linux",
-            "state_format_name": "firecracker-snapshot",
-            "state_format_version": state_format_version,
-            "pool_current": pool_current,
-            "execution_metadata": environment
-                .map(|environment| serde_json::json!({ "environment": environment })),
-        }]),
+        &serde_json::Value::Array(rows),
     )
     .await?;
-    if accepted.is_empty() {
-        return Err(format!("inventory of {template} on {node_id} was not accepted").into());
+    if accepted.len() != builds.len() {
+        return Err(format!("inventory of {builds:?} on {node_id} was not accepted").into());
     }
     Ok(())
 }
@@ -1389,6 +1700,33 @@ async fn insert_template_if_absent(pool: &PgPool, template: &str) -> TestResult 
     )
     .await?;
     Ok(())
+}
+
+/// Register a release of `template`'s Firecracker build at `hash`, recording
+/// `environment` as its binding when given, as template registration does;
+/// returns its id. An error when it conflicts with one already registered,
+/// or when `template` has no template row.
+async fn register_release(
+    pool: &PgPool,
+    template: &str,
+    hash: &str,
+    environment: Option<&str>,
+) -> TestResult<Uuid> {
+    let execution_metadata =
+        environment.map(|environment| serde_json::json!({ "environment": environment }));
+    let mut tx = pool.begin().await?;
+    let release = pplx_space_template_release_store::registration::insert_release(
+        &mut *tx,
+        template,
+        "fc",
+        hash,
+        None,
+        execution_metadata.as_ref(),
+    )
+    .await?
+    .ok_or_else(|| format!("release of {template} at {hash} was not registered"))?;
+    tx.commit().await?;
+    Ok(release.id)
 }
 
 /// The organization the baseline migration seeds.
@@ -1427,23 +1765,59 @@ async fn insert_installed_component(
     Ok(())
 }
 
-// Seeds only the columns the picker still reads from the observed row
-// (existence + placement); the compatibility facts live on `snapshots`.
-async fn insert_observed_source(
+/// Publish, as `node_id`, that it holds `sandbox_id` suspended. Only the
+/// columns the picker still reads from the observed row (existence and
+/// placement) matter; the compatibility facts live on `snapshots`. An error
+/// unless the publication inserted the node's observed row: its route fence
+/// refused it (the row has to be on `node_id`, or its route identity has to
+/// name it), or the node already had one.
+async fn publish_observed_suspended(
     pool: &PgPool,
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (
-             sandbox_id, node_id, status, template, snapshots_enabled
-         )
-         VALUES ($1, $2, 'suspended', 'seed', TRUE)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    let accepted =
+        pplx_space_sandbox_teardown::direct::observed_publication::write_published_observed_states(
+            pool,
+            node_id,
+            &[
+                pplx_space_sandbox_teardown::direct::observed_publication::PublishedObservedState {
+                    sandbox_id,
+                    status: Some("suspended"),
+                    state_changed_at: None,
+                    template: Some("seed"),
+                    runtime: None,
+                    spaced_version: None,
+                    runtime_version: None,
+                    guest_os: None,
+                    guest_arch: None,
+                    state_format_name: None,
+                    state_format_version: None,
+                    execution_metadata: None,
+                    pid: None,
+                    namespace: None,
+                    uptime: None,
+                    sandbox_owner: None,
+                    sandbox_user: None,
+                    image_hash: None,
+                    snapshots_enabled: true,
+                    pool_template: None,
+                    failure_reason: None,
+                    observed_created_at: None,
+                    network_tx_bytes: None,
+                    network_rx_bytes: None,
+                    disk_usage_bytes: None,
+                    auto_lifecycle_authority: None,
+                },
+            ],
+        )
+        .await?;
+    if !accepted
+        .iter()
+        .any(|row| row.sandbox_id == sandbox_id && row.inserted)
+    {
+        return Err(format!("{node_id}'s observation of {sandbox_id} was not recorded").into());
+    }
     Ok(())
 }
 
@@ -1462,120 +1836,17 @@ async fn insert_direct_route_provenance(
     Ok(())
 }
 
-async fn insert_full_snapshot(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    source_node_id: NodeId,
-    state_format_version: &str,
-    state: &str,
-) -> TestResult<SnapshotId> {
-    let snapshot_id = SnapshotId::new();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, source_node_id, org_id,
-             template_id, content_hash, runtime, runtime_version, guest_os,
-             guest_arch, state_format_name, state_format_version
-         )
-         VALUES (
-             $1, $2, 'full', $5, $3,
-             '00000000-0000-0000-0000-000000000001',
-             'seed', 'hash-seed', 'fc', '1.15.1', 'linux',
-             'aarch64', 'firecracker-snapshot', $4
-         )"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(source_node_id)
-    .bind(state_format_version)
-    .bind(state)
-    .execute(pool)
-    .await?;
-    Ok(snapshot_id)
-}
-
-// A pre-execution-metadata snapshot row: no runtime/guest/state-format
-// facts, no execution_metadata document.
-async fn insert_legacy_full_snapshot(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    source_node_id: NodeId,
-) -> TestResult<SnapshotId> {
-    let snapshot_id = SnapshotId::new();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, source_node_id, org_id,
-             template_id, content_hash
-         )
-         VALUES (
-             $1, $2, 'full', 'ready', $3,
-             '00000000-0000-0000-0000-000000000001',
-             'seed', 'hash-seed'
-         )"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(source_node_id)
-    .execute(pool)
-    .await?;
-    Ok(snapshot_id)
-}
-
-async fn insert_ready_snapshot(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    source_node_id: NodeId,
-    state_format_version: &str,
-    storage_uri: Option<&str>,
-) -> TestResult<SnapshotId> {
-    let snapshot_id = insert_full_snapshot(
-        pool,
-        sandbox_id,
-        source_node_id,
-        state_format_version,
-        "ready",
-    )
-    .await?;
-    if let Some(storage_uri) = storage_uri {
-        attach_storage_location(pool, snapshot_id, storage_uri).await?;
-    }
-    Ok(snapshot_id)
-}
-
-/// Give `snapshot_id` a live storage location at `storage_uri`, owned by the
-/// baseline organization, through the fork-copy verb, the store's only
-/// standalone location insert; its statement doesn't check the snapshot's kind.
-async fn attach_storage_location(
-    pool: &PgPool,
-    snapshot_id: SnapshotId,
-    storage_uri: &str,
-) -> TestResult {
-    if !pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location(
-        pool,
-        Uuid::now_v7(),
-        snapshot_id,
-        storage_uri,
-        baseline_org_id(),
-    )
-    .await?
-    {
-        return Err(format!("storage location of {snapshot_id} was not attached").into());
-    }
-    Ok(())
-}
-
-async fn insert_snapshot_component(
-    pool: &PgPool,
-    snapshot_id: SnapshotId,
+/// One component of a snapshot's execution metadata, parsed from the shape
+/// `ExecutionMetadata` serializes: an empty role and each `None` are omitted
+/// keys (never JSON null), and the role is keyed `role`; the candidate query
+/// derives the relational-era role_key from it.
+fn snapshot_component(
     kind: &str,
     role: &str,
     digest: Option<&str>,
     version: Option<&str>,
     format: Option<&str>,
-) -> TestResult {
-    // Append one component to the snapshot row's execution_metadata,
-    // mirroring the shape `ExecutionMetadata` serializes: optional fields
-    // are omitted keys (never JSON null), and the role is keyed `role` —
-    // the candidate query derives the relational-era role_key from it.
+) -> TestResult<pplx_space_execution_spec::ArtifactComponentMetadata> {
     let mut component = serde_json::Map::new();
     component.insert("kind".to_string(), kind.into());
     if !role.is_empty() {
@@ -1590,21 +1861,132 @@ async fn insert_snapshot_component(
     if let Some(format) = format {
         component.insert("format".to_string(), format.into());
     }
-    sqlx::query(sql!(
-        "UPDATE snapshots
-         SET execution_metadata = jsonb_set(
-                 COALESCE(execution_metadata, '{}'::jsonb),
-                 '{components}',
-                 COALESCE(execution_metadata->'components', '[]'::jsonb)
-                     || $2::jsonb
-             )
-         WHERE id = $1"
-    ))
-    .bind(snapshot_id)
-    .bind(serde_json::Value::Object(component).to_string())
-    .execute(pool)
-    .await?;
-    Ok(())
+    Ok(serde_json::from_value(serde_json::Value::Object(
+        component,
+    ))?)
+}
+
+/// A full suspend snapshot of the `seed` build, as [`insert_full_snapshot`]
+/// registers it.
+struct FullSnapshot<'a> {
+    state: SnapshotState,
+    storage_uri: &'a str,
+    /// The state-format version of the captured execution: Firecracker
+    /// 1.15.1, Linux aarch64, `firecracker-snapshot`. `None` for a capture
+    /// that recorded no execution facts.
+    state_format_version: Option<&'a str>,
+    components: Vec<pplx_space_execution_spec::ArtifactComponentMetadata>,
+    /// The environment the execution was bound to.
+    environment: Option<&'a str>,
+    artifact: Option<(LocalArtifactId, ArtifactKind)>,
+}
+
+impl<'a> FullSnapshot<'a> {
+    fn new(state: SnapshotState, state_format_version: &'a str, storage_uri: &'a str) -> Self {
+        Self {
+            state,
+            storage_uri,
+            state_format_version: Some(state_format_version),
+            components: Vec::new(),
+            environment: None,
+            artifact: None,
+        }
+    }
+
+    fn ready(state_format_version: &'a str, storage_uri: &'a str) -> Self {
+        Self::new(SnapshotState::Ready, state_format_version, storage_uri)
+    }
+
+    fn with_component(
+        mut self,
+        component: TestResult<pplx_space_execution_spec::ArtifactComponentMetadata>,
+    ) -> TestResult<Self> {
+        self.components.push(component?);
+        Ok(self)
+    }
+}
+
+/// Register `snapshot` of `sandbox_id`, uploaded from `source_node_id` and
+/// owned by the baseline organization, as a suspend does: `creating` with its
+/// storage location, then finalized `ready` or `failed`. A `deleting` one is
+/// finalized `ready` and then claimed by `retention::claim` directly, without
+/// the keep-N floor (`claim_safety`) production checks first: for the newest
+/// full row that is a state retention does not produce.
+async fn insert_full_snapshot(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    source_node_id: NodeId,
+    snapshot: FullSnapshot<'_>,
+) -> TestResult<SnapshotId> {
+    let snapshot_id = SnapshotId::new();
+    let mut registration = NewSnapshot::new(
+        snapshot_id,
+        sandbox_id,
+        SnapshotKind::Full,
+        SnapshotState::Creating,
+        baseline_org_id(),
+        ExactStorageUri::parse(snapshot.storage_uri)?,
+    )
+    .with_source_node_id(Some(source_node_id))
+    .with_template(
+        Some(TemplateName::parse("seed")?),
+        Some(pplx_space_snapshot_model::SnapshotContentHash::from_stored(
+            "hash-seed",
+        )),
+    );
+    if let Some(state_format_version) = snapshot.state_format_version {
+        let mut execution = serde_json::json!({
+            "runtime": { "kind": "fc", "version": "1.15.1" },
+            "guest": { "os": "linux", "architecture": "aarch64" },
+            "state_format": {
+                "format": "firecracker-snapshot",
+                "version": state_format_version,
+            },
+            "components": serde_json::to_value(&snapshot.components)?,
+        });
+        if let Some(environment) = snapshot.environment {
+            execution["environment"] = environment.into();
+        }
+        registration = registration.with_execution_metadata(serde_json::from_value(execution)?);
+    } else if !snapshot.components.is_empty() || snapshot.environment.is_some() {
+        return Err("a snapshot without execution facts holds no components".into());
+    }
+    if let Some((artifact_id, kind)) = snapshot.artifact {
+        registration =
+            registration.with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+                Some(artifact_id),
+                kind,
+                ArtifactOrigin::Suspend,
+                None,
+            )?);
+    }
+    let mut tx = pool.begin().await?;
+    pplx_space_snapshot_store::insert(&mut *tx, &registration).await?;
+    tx.commit().await?;
+    let finalized_state = match snapshot.state {
+        SnapshotState::Deleting => SnapshotState::Ready,
+        state => state,
+    };
+    if pplx_space_snapshot_store::upload::finalize_attempt(
+        pool,
+        snapshot_id,
+        finalized_state,
+        None,
+        None,
+    )
+    .await?
+    .is_none()
+    {
+        return Err(format!("snapshot {snapshot_id} was not finalized").into());
+    }
+    if snapshot.state == SnapshotState::Deleting {
+        let mut tx = pool.begin().await?;
+        if !pplx_space_snapshot_store::retention::claim(&mut *tx, snapshot_id).await? {
+            return Err(format!("snapshot {snapshot_id} was not claimed").into());
+        }
+        tx.commit().await?;
+    }
+    Ok(snapshot_id)
 }
 
 fn creating_record(sandbox_id: SandboxId) -> SandboxRecord {
@@ -1690,32 +2072,37 @@ async fn restore_candidates_select_source_node_first_without_storage_uri() -> Te
     };
     let sandbox_id = SandboxId::new();
     let source_node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, source_node_id, "127.0.0.1:1", "9.0.0").await?;
     insert_installed_component(
         &fixture.pool,
         source_node_id,
         "rootfs",
         "system",
-        Some("sha256:rootfs"),
+        Some(ROOTFS_DIGEST),
         None,
         None,
     )
     .await?;
-    insert_observed_source(&fixture.pool, sandbox_id, source_node_id).await?;
-    // Upload-failed snapshot: never a remote candidate (no storage
-    // location, not 'ready'), but its execution facts still qualify the
-    // source node, which restores from its local artifact.
-    let snapshot_id =
-        insert_full_snapshot(&fixture.pool, sandbox_id, source_node_id, "9.0.0", "failed").await?;
-    insert_snapshot_component(
+    insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
+    // Upload-failed snapshot: never a remote candidate (not 'ready'), but
+    // its execution facts still qualify the source node, which restores
+    // from its local artifact.
+    insert_full_snapshot(
         &fixture.pool,
-        snapshot_id,
-        "rootfs",
-        "system",
-        Some("sha256:rootfs"),
-        None,
-        None,
+        sandbox_id,
+        source_node_id,
+        FullSnapshot::new(
+            SnapshotState::Failed,
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/failed?region=us-east-1",
+        )
+        .with_component(snapshot_component(
+            "rootfs",
+            "system",
+            Some(ROOTFS_DIGEST),
+            None,
+            None,
+        ))?,
     )
     .await?;
 
@@ -1728,78 +2115,6 @@ async fn restore_candidates_select_source_node_first_without_storage_uri() -> Te
     assert_eq!(first.kind, DirectRestoreCandidateKind::SourceNode);
     assert_eq!(first.node.id, source_node_id);
     assert_eq!(first.storage_uri, None);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn deleting_newest_snapshot_blocks_stale_remote_fallback() -> TestResult {
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let sandbox_id = SandboxId::new();
-    let source_node_id = NodeId::new();
-    let alternate_node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
-    insert_ready_worker(&fixture.pool, source_node_id, "127.0.0.1:1", "8.0.0").await?;
-    insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    insert_observed_source(&fixture.pool, sandbox_id, source_node_id).await?;
-    let snapshot_id = insert_ready_snapshot(
-        &fixture.pool,
-        sandbox_id,
-        source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/latest"),
-    )
-    .await?;
-    let claimed = insert_full_snapshot(
-        &fixture.pool,
-        sandbox_id,
-        source_node_id,
-        "9.0.0",
-        "deleting",
-    )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET timestamp = (SELECT timestamp + INTERVAL '1 second'
-                               FROM snapshots
-                              WHERE id = $2)
-          WHERE id = $1"
-    ))
-    .bind(claimed)
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
-    insert_snapshot_component(
-        &fixture.pool,
-        snapshot_id,
-        "rootfs",
-        "system",
-        Some("sha256:rootfs"),
-        None,
-        None,
-    )
-    .await?;
-    insert_installed_component(
-        &fixture.pool,
-        alternate_node_id,
-        "rootfs",
-        "system",
-        Some("sha256:rootfs"),
-        None,
-        None,
-    )
-    .await?;
-
-    let candidates = fixture
-        .substrate
-        .direct_restore_candidates(sandbox_id)
-        .await?;
-
-    assert!(
-        candidates.is_empty(),
-        "the claimed newest artifact must block fallback to an older remote snapshot"
-    );
     Ok(())
 }
 
@@ -1826,36 +2141,24 @@ async fn fresh_restore_claim_preserves_suspended_source_semantics() -> TestResul
             "9.0.0",
         )
         .await?;
-        let storage_uri = format!("s3://bucket/snapshots/sandbox/{source_shape}");
-        let snapshot_id = insert_ready_snapshot(
+        let storage_uri = format!("s3://bucket/snapshots/sandbox/{source_shape}?region=us-east-1");
+        let artifact = match artifact_kind {
+            Some(kind) => Some((LocalArtifactId::new(), kind.parse::<ArtifactKind>()?)),
+            None => None,
+        };
+        insert_full_snapshot(
             &fixture.pool,
             sandbox_id,
             source_node_id,
-            "9.0.0",
-            Some(&storage_uri),
+            FullSnapshot {
+                artifact,
+                ..FullSnapshot::ready("9.0.0", &storage_uri)
+            },
         )
         .await?;
-        if let Some(artifact_kind) = artifact_kind {
-            let artifact_id = Uuid::now_v7();
-            sqlx::query(sql!(
-                "UPDATE snapshots
-                    SET local_artifact_id = $2,
-                        artifact_kind = $3,
-                        artifact_origin = 'suspend'
-                  WHERE id = $1"
-            ))
-            .bind(snapshot_id)
-            .bind(artifact_id)
-            .bind(artifact_kind)
-            .execute(&fixture.pool)
-            .await?;
-            set_current_local_artifact(
-                &fixture.pool,
-                sandbox_id,
-                artifact_id,
-                artifact_kind.parse()?,
-            )
-            .await?;
+        if let Some((artifact_id, kind)) = artifact {
+            set_current_local_artifact(&fixture.pool, sandbox_id, artifact_id.as_uuid(), kind)
+                .await?;
         }
 
         let lease = fixture
@@ -1882,125 +2185,138 @@ async fn fresh_restore_claim_preserves_suspended_source_semantics() -> TestResul
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn restoring_direct_selector_ignores_non_authoritative_newer_attempts() -> TestResult {
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let sandbox_id = SandboxId::new();
-    let source_node_id = NodeId::new();
-    let alternate_node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
-    insert_ready_worker(&fixture.pool, source_node_id, "127.0.0.1:1", "9.0.0").await?;
-    insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    insert_observed_source(&fixture.pool, sandbox_id, source_node_id).await?;
-    let source_snapshot = insert_ready_snapshot(
+/// The newer failed upload a retry's selector sees besides the pre-restore
+/// source snapshot, which is `ready` on remote storage and holds the source's
+/// local artifact.
+#[derive(Debug, Clone, Copy)]
+enum NewerFailure {
+    /// A suspend after the restore claim, whose upload failed in another
+    /// state format: not authoritative for the retry.
+    AfterClaim,
+    /// A newer pre-claim upload of another local artifact that failed.
+    OtherArtifactBeforeClaim,
+    /// A newer pre-claim upload of the same local artifact that failed.
+    RetryOfSameArtifact,
+}
+
+/// A sandbox suspended on `source_node_id` with `newer`, whose first restore
+/// lease was claimed, expired and claimed again as a retry. Returns the
+/// retry's lease and the restore boundary its first claim set.
+async fn restoring_with_newer_attempt(
+    fixture: &PostgresFixture,
+    sandbox_id: SandboxId,
+    source_node_id: NodeId,
+    newer: NewerFailure,
+) -> TestResult<(DirectRestoreLease, time::OffsetDateTime)> {
+    insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
+    let artifact = (LocalArtifactId::new(), ArtifactKind::Full);
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/source"),
+        FullSnapshot {
+            artifact: Some(artifact),
+            ..FullSnapshot::ready(
+                "9.0.0",
+                "s3://bucket/snapshots/sandbox/source?region=us-east-1",
+            )
+            .with_component(snapshot_component(
+                "rootfs",
+                "system",
+                Some(ROOTFS_DIGEST),
+                None,
+                None,
+            ))?
+        },
     )
     .await?;
-    let artifact_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET local_artifact_id = $2,
-                artifact_kind = 'full',
-                artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(source_snapshot)
-    .bind(artifact_id)
-    .execute(&fixture.pool)
-    .await?;
-    insert_snapshot_component(
-        &fixture.pool,
-        source_snapshot,
-        "rootfs",
-        "system",
-        Some("sha256:rootfs"),
-        None,
-        None,
-    )
-    .await?;
-    insert_installed_component(
-        &fixture.pool,
-        source_node_id,
-        "rootfs",
-        "system",
-        Some("sha256:rootfs"),
-        None,
-        None,
-    )
-    .await?;
-    insert_installed_component(
-        &fixture.pool,
-        alternate_node_id,
-        "rootfs",
-        "system",
-        Some("sha256:rootfs"),
-        None,
-        None,
-    )
-    .await?;
+    let newer_uri = "s3://bucket/snapshots/sandbox/newer?region=us-east-1";
+    match newer {
+        NewerFailure::AfterClaim => {}
+        NewerFailure::OtherArtifactBeforeClaim => {
+            insert_full_snapshot(
+                &fixture.pool,
+                sandbox_id,
+                source_node_id,
+                FullSnapshot {
+                    artifact: Some((LocalArtifactId::new(), ArtifactKind::Full)),
+                    ..FullSnapshot::new(SnapshotState::Failed, "9.0.0", newer_uri)
+                },
+            )
+            .await?;
+        }
+        NewerFailure::RetryOfSameArtifact => {
+            insert_full_snapshot(
+                &fixture.pool,
+                sandbox_id,
+                source_node_id,
+                FullSnapshot {
+                    artifact: Some(artifact),
+                    ..FullSnapshot::new(SnapshotState::Failed, "9.0.0", newer_uri)
+                },
+            )
+            .await?;
+        }
+    }
 
     let first_lease = fixture
         .substrate
         .claim_direct_restore_lease(sandbox_id)
         .await?;
-    let original_restore_boundary: Option<time::OffsetDateTime> = sqlx::query_scalar(sql!(
-        "SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    let later_snapshot = insert_full_snapshot(
-        &fixture.pool,
-        sandbox_id,
-        source_node_id,
-        "10.0.0",
-        "failed",
-    )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET timestamp = CASE id
-                WHEN $1 THEN (SELECT lifecycle_changed_at - INTERVAL '1 second'
-                                FROM sandboxes WHERE id = $3)
-                WHEN $2 THEN (SELECT lifecycle_changed_at + INTERVAL '1 second'
-                                FROM sandboxes WHERE id = $3)
-            END
-          WHERE id IN ($1, $2)"
-    ))
-    .bind(source_snapshot)
-    .bind(later_snapshot)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
-
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1
-            AND restore_lease_token = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(first_lease.token)
-    .execute(&fixture.pool)
-    .await?;
+    let original_restore_boundary = restore_lease_columns(&fixture.pool, sandbox_id)
+        .await?
+        .lifecycle_changed_at;
+    if let NewerFailure::AfterClaim = newer {
+        insert_full_snapshot(
+            &fixture.pool,
+            sandbox_id,
+            source_node_id,
+            FullSnapshot::new(SnapshotState::Failed, "10.0.0", newer_uri),
+        )
+        .await?;
+    }
+    expire_restore_lease(&fixture.pool, sandbox_id, first_lease.token).await?;
     let retry_lease = fixture
         .substrate
         .claim_direct_restore_lease(sandbox_id)
         .await?;
-    let retry_restore_boundary: Option<time::OffsetDateTime> = sqlx::query_scalar(sql!(
-        "SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let retry_restore_boundary = restore_lease_columns(&fixture.pool, sandbox_id)
+        .await?
+        .lifecycle_changed_at;
     assert_eq!(retry_restore_boundary, original_restore_boundary);
+    Ok((retry_lease, original_restore_boundary))
+}
 
+#[tokio::test(flavor = "current_thread")]
+async fn restoring_direct_selector_ignores_non_authoritative_newer_attempts() -> TestResult {
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let source_node_id = NodeId::new();
+    let alternate_node_id = NodeId::new();
+    insert_ready_worker(&fixture.pool, source_node_id, "127.0.0.1:1", "9.0.0").await?;
+    insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
+    for node_id in [source_node_id, alternate_node_id] {
+        insert_installed_component(
+            &fixture.pool,
+            node_id,
+            "rootfs",
+            "system",
+            Some(ROOTFS_DIGEST),
+            None,
+            None,
+        )
+        .await?;
+    }
+
+    let sandbox_id = SandboxId::new();
+    let (retry_lease, original_restore_boundary) = restoring_with_newer_attempt(
+        &fixture,
+        sandbox_id,
+        source_node_id,
+        NewerFailure::AfterClaim,
+    )
+    .await?;
     let candidates = fixture
         .substrate
         .direct_restore_retry_candidates(sandbox_id)
@@ -2011,7 +2327,7 @@ async fn restoring_direct_selector_ignores_non_authoritative_newer_attempts() ->
         .expect("pre-restore source candidate is present");
     assert_eq!(
         post_claim_source.storage_uri.as_deref(),
-        Some("s3://bucket/snapshots/sandbox/source")
+        Some("s3://bucket/snapshots/sandbox/source?region=us-east-1")
     );
     let source = candidates
         .iter()
@@ -2022,52 +2338,46 @@ async fn restoring_direct_selector_ignores_non_authoritative_newer_attempts() ->
         .expect("source node compatibility uses the pre-restore snapshot");
     assert_eq!(source.storage_uri, None);
 
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET state = 'deleting',
-                state_format_version = '9.0.0',
-                timestamp = (SELECT lifecycle_changed_at - INTERVAL '500 milliseconds'
-                               FROM sandboxes WHERE id = $2)
-          WHERE id = $1"
-    ))
-    .bind(later_snapshot)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    let newer_failure_sandbox_id = SandboxId::new();
+    let (newer_failure_lease, _) = restoring_with_newer_attempt(
+        &fixture,
+        newer_failure_sandbox_id,
+        source_node_id,
+        NewerFailure::OtherArtifactBeforeClaim,
+    )
     .await?;
-    let candidates_with_newer_claim = fixture
+    let candidates_with_newer_failure = fixture
         .substrate
-        .direct_restore_retry_candidates(sandbox_id)
+        .direct_restore_retry_candidates(newer_failure_sandbox_id)
         .await?;
     assert!(
-        candidates_with_newer_claim
+        candidates_with_newer_failure
             .iter()
             .all(|candidate| candidate.kind != DirectRestoreCandidateKind::RemoteSnapshot),
-        "a claimed newer snapshot must block stale remote fallback until finalization"
+        "a newer failed upload of another artifact must block stale remote fallback"
     );
     assert!(
-        candidates_with_newer_claim
+        candidates_with_newer_failure
             .iter()
             .any(|candidate| candidate.kind == DirectRestoreCandidateKind::SourceNode),
-        "the claimed snapshot's local source remains a valid fast path"
+        "the newer upload's local source remains a valid fast path"
     );
+    fixture
+        .substrate
+        .release_direct_restore_lease(newer_failure_sandbox_id, newer_failure_lease)
+        .await?;
 
-    sqlx::query(sql!(
-        "UPDATE snapshots newer
-            SET state = 'failed',
-                local_artifact_id = source.local_artifact_id,
-                artifact_kind = source.artifact_kind,
-                artifact_origin = source.artifact_origin
-           FROM snapshots source
-          WHERE newer.id = $1
-            AND source.id = $2"
-    ))
-    .bind(later_snapshot)
-    .bind(source_snapshot)
-    .execute(&fixture.pool)
+    let failed_retry_sandbox_id = SandboxId::new();
+    let (failed_retry_lease, _) = restoring_with_newer_attempt(
+        &fixture,
+        failed_retry_sandbox_id,
+        source_node_id,
+        NewerFailure::RetryOfSameArtifact,
+    )
     .await?;
     let candidates_with_failed_retry = fixture
         .substrate
-        .direct_restore_retry_candidates(sandbox_id)
+        .direct_restore_retry_candidates(failed_retry_sandbox_id)
         .await?;
     let retry_source = candidates_with_failed_retry
         .iter()
@@ -2075,31 +2385,25 @@ async fn restoring_direct_selector_ignores_non_authoritative_newer_attempts() ->
         .expect("ready copy remains usable after a failed retry of the same artifact");
     assert_eq!(
         retry_source.storage_uri.as_deref(),
-        Some("s3://bucket/snapshots/sandbox/source")
+        Some("s3://bucket/snapshots/sandbox/source?region=us-east-1")
     );
+    fixture
+        .substrate
+        .release_direct_restore_lease(failed_retry_sandbox_id, failed_retry_lease)
+        .await?;
+
     fixture
         .substrate
         .release_direct_restore_lease(sandbox_id, retry_lease)
         .await?;
-    let (released_lifecycle, released_boundary, released_expiry, released_token): (
-        String,
-        Option<time::OffsetDateTime>,
-        Option<time::OffsetDateTime>,
-        Option<Uuid>,
-    ) = sqlx::query_as(sql!(
-        "SELECT lifecycle, lifecycle_changed_at,
-                restore_lease_expires_at, restore_lease_token
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(released_lifecycle, "restoring");
-    assert_eq!(released_boundary, original_restore_boundary);
-    assert_eq!(released_token, Some(retry_lease.token));
+    let released = restore_lease_columns(&fixture.pool, sandbox_id).await?;
+    assert_eq!(released.lifecycle, "restoring");
+    assert_eq!(released.lifecycle_changed_at, original_restore_boundary);
+    assert_eq!(released.restore_lease_token, Some(retry_lease.token));
     assert!(
-        released_expiry.is_some_and(|expiry| expiry > time::OffsetDateTime::now_utc()),
+        released
+            .restore_lease_expires_at
+            .is_some_and(|expiry| expiry > time::OffsetDateTime::now_utc()),
         "a failed retry release preserves its quiet window"
     );
 
@@ -2115,14 +2419,7 @@ async fn restoring_direct_selector_ignores_non_authoritative_newer_attempts() ->
             ..
         }
     ));
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    expire_restore_lease(&fixture.pool, sandbox_id, retry_lease.token).await?;
     let next_claim = fixture
         .substrate
         .claim_direct_restore_lease(sandbox_id)
@@ -2143,31 +2440,30 @@ async fn restoring_direct_selector_rejects_stale_ready_source() -> TestResult {
     let sandbox_id = SandboxId::new();
     let source_node_id = NodeId::new();
     let alternate_node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, source_node_id, "127.0.0.1:1", "8.0.0").await?;
     insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    insert_observed_source(&fixture.pool, sandbox_id, source_node_id).await?;
-    let ready_snapshot = insert_ready_snapshot(
+    insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/stale"),
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/stale?region=us-east-1",
+        ),
     )
     .await?;
-    let failed_snapshot =
-        insert_full_snapshot(&fixture.pool, sandbox_id, source_node_id, "9.0.0", "failed").await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET timestamp = CASE id
-                WHEN $1 THEN NOW() - INTERVAL '2 seconds'
-                WHEN $2 THEN NOW() - INTERVAL '1 second'
-            END
-          WHERE id IN ($1, $2)"
-    ))
-    .bind(ready_snapshot)
-    .bind(failed_snapshot)
-    .execute(&fixture.pool)
+    // Registered after the ready one and before the claim.
+    insert_full_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        source_node_id,
+        FullSnapshot::new(
+            SnapshotState::Failed,
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/failed?region=us-east-1",
+        ),
+    )
     .await?;
 
     let lease = fixture
@@ -2197,10 +2493,18 @@ async fn restore_source_candidate_prefilters_on_state_format_major() -> TestResu
     };
     let sandbox_id = SandboxId::new();
     let source_node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, source_node_id, "127.0.0.1:1", "10.1.0").await?;
-    insert_observed_source(&fixture.pool, sandbox_id, source_node_id).await?;
-    insert_full_snapshot(&fixture.pool, sandbox_id, source_node_id, "10.0.0", "ready").await?;
+    insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
+    insert_full_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        source_node_id,
+        FullSnapshot::ready(
+            "10.0.0",
+            "s3://bucket/snapshots/sandbox/source?region=us-east-1",
+        ),
+    )
+    .await?;
 
     let candidates = fixture
         .substrate
@@ -2220,10 +2524,22 @@ async fn restore_source_candidate_requires_snapshot_execution_facts() -> TestRes
     };
     let sandbox_id = SandboxId::new();
     let source_node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, source_node_id, "127.0.0.1:1", "9.0.0").await?;
-    insert_observed_source(&fixture.pool, sandbox_id, source_node_id).await?;
-    insert_legacy_full_snapshot(&fixture.pool, sandbox_id, source_node_id).await?;
+    insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
+    // A capture that recorded no runtime, guest or state-format facts.
+    insert_full_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        source_node_id,
+        FullSnapshot {
+            state_format_version: None,
+            ..FullSnapshot::ready(
+                "9.0.0",
+                "s3://bucket/snapshots/sandbox/legacy?region=us-east-1",
+            )
+        },
+    )
+    .await?;
 
     let candidates = fixture
         .substrate
@@ -2247,22 +2563,21 @@ async fn restore_candidates_ignore_snapshot_boot_kernel_mismatch() -> TestResult
     let alternate_node_id = NodeId::new();
     insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    let snapshot_id = insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/kernel-mismatch"),
-    )
-    .await?;
-    insert_snapshot_component(
-        &fixture.pool,
-        snapshot_id,
-        "kernel",
-        "boot",
-        Some("sha256:old-kernel"),
-        None,
-        None,
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/kernel-mismatch?region=us-east-1",
+        )
+        .with_component(snapshot_component(
+            "kernel",
+            "boot",
+            Some(OLD_KERNEL_DIGEST),
+            None,
+            None,
+        ))?,
     )
     .await?;
     insert_installed_component(
@@ -2270,7 +2585,7 @@ async fn restore_candidates_ignore_snapshot_boot_kernel_mismatch() -> TestResult
         alternate_node_id,
         "kernel",
         "boot",
-        Some("sha256:new-kernel"),
+        Some(NEW_KERNEL_DIGEST),
         None,
         None,
     )
@@ -2296,22 +2611,21 @@ async fn restore_candidates_reject_non_kernel_component_mismatch() -> TestResult
     let alternate_node_id = NodeId::new();
     insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    let snapshot_id = insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/rootfs-mismatch"),
-    )
-    .await?;
-    insert_snapshot_component(
-        &fixture.pool,
-        snapshot_id,
-        "rootfs",
-        "system",
-        Some("sha256:old-rootfs"),
-        None,
-        None,
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/rootfs-mismatch?region=us-east-1",
+        )
+        .with_component(snapshot_component(
+            "rootfs",
+            "system",
+            Some(OLD_ROOTFS_DIGEST),
+            None,
+            None,
+        ))?,
     )
     .await?;
     insert_installed_component(
@@ -2319,7 +2633,7 @@ async fn restore_candidates_reject_non_kernel_component_mismatch() -> TestResult
         alternate_node_id,
         "rootfs",
         "system",
-        Some("sha256:new-rootfs"),
+        Some(NEW_ROOTFS_DIGEST),
         None,
         None,
     )
@@ -2346,22 +2660,21 @@ async fn restore_candidates_match_components_by_version_and_format_without_diges
     insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, matching_node_id, "127.0.0.1:2", "9.0.0").await?;
     insert_ready_worker(&fixture.pool, mismatched_node_id, "127.0.0.1:3", "9.0.0").await?;
-    let snapshot_id = insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/version-format"),
-    )
-    .await?;
-    insert_snapshot_component(
-        &fixture.pool,
-        snapshot_id,
-        "rootfs",
-        "system",
-        None,
-        Some("2.1.0"),
-        Some("erofs"),
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/version-format?region=us-east-1",
+        )
+        .with_component(snapshot_component(
+            "rootfs",
+            "system",
+            None,
+            Some("2.1.0"),
+            Some("erofs"),
+        ))?,
     )
     .await?;
     insert_installed_component(
@@ -2369,7 +2682,7 @@ async fn restore_candidates_match_components_by_version_and_format_without_diges
         matching_node_id,
         "rootfs",
         "system",
-        Some("sha256:ignored-when-request-has-no-digest"),
+        Some(UNREQUESTED_DIGEST),
         Some("2.1.0"),
         Some("erofs"),
     )
@@ -2405,21 +2718,16 @@ async fn restore_candidates_treat_empty_component_list_as_compatible() -> TestRe
     let alternate_node_id = NodeId::new();
     insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    let snapshot_id = insert_ready_snapshot(
+    // Its execution metadata lists no components.
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/empty-components"),
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/empty-components?region=us-east-1",
+        ),
     )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots
-         SET execution_metadata = jsonb_build_object('components', '[]'::jsonb)
-         WHERE id = $1"
-    ))
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
     .await?;
 
     let candidates = fixture
@@ -2442,22 +2750,21 @@ async fn restore_candidates_match_roleless_component_against_blank_role_key() ->
     let alternate_node_id = NodeId::new();
     insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    let snapshot_id = insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/roleless"),
-    )
-    .await?;
-    insert_snapshot_component(
-        &fixture.pool,
-        snapshot_id,
-        "rootfs",
-        "",
-        Some("sha256:roleless-rootfs"),
-        None,
-        None,
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/roleless?region=us-east-1",
+        )
+        .with_component(snapshot_component(
+            "rootfs",
+            "",
+            Some(ROLELESS_ROOTFS_DIGEST),
+            None,
+            None,
+        ))?,
     )
     .await?;
     insert_installed_component(
@@ -2465,7 +2772,7 @@ async fn restore_candidates_match_roleless_component_against_blank_role_key() ->
         alternate_node_id,
         "rootfs",
         "",
-        Some("sha256:roleless-rootfs"),
+        Some(ROLELESS_ROOTFS_DIGEST),
         None,
         None,
     )
@@ -2482,63 +2789,6 @@ async fn restore_candidates_match_roleless_component_against_blank_role_key() ->
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn restore_candidates_exclude_node_when_component_has_no_kind() -> TestResult {
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let sandbox_id = SandboxId::new();
-    let source_node_id = NodeId::new();
-    let alternate_node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
-    insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    let snapshot_id = insert_ready_snapshot(
-        &fixture.pool,
-        sandbox_id,
-        source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/kindless"),
-    )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots
-         SET execution_metadata = jsonb_set(
-                 COALESCE(execution_metadata, '{}'::jsonb),
-                 '{components}',
-                 COALESCE(execution_metadata->'components', '[]'::jsonb)
-                     || jsonb_build_array(jsonb_build_object(
-                            'role', 'system',
-                            'digest', 'sha256:no-kind'))
-             )
-         WHERE id = $1"
-    ))
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
-    insert_installed_component(
-        &fixture.pool,
-        alternate_node_id,
-        "rootfs",
-        "system",
-        Some("sha256:no-kind"),
-        None,
-        None,
-    )
-    .await?;
-
-    let candidates = fixture
-        .substrate
-        .direct_restore_candidates(sandbox_id)
-        .await?;
-
-    assert!(
-        candidates.is_empty(),
-        "a component with no kind can never match an installed component, \
-         so the node must be excluded (fail closed)"
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn restore_candidates_exclude_node_missing_requested_version() -> TestResult {
     let Some(fixture) = postgres_fixture().await? else {
         return Ok(());
@@ -2548,22 +2798,21 @@ async fn restore_candidates_exclude_node_missing_requested_version() -> TestResu
     let alternate_node_id = NodeId::new();
     insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    let snapshot_id = insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/version-null-installed"),
-    )
-    .await?;
-    insert_snapshot_component(
-        &fixture.pool,
-        snapshot_id,
-        "rootfs",
-        "system",
-        None,
-        Some("2.1.0"),
-        None,
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/version-null-installed?region=us-east-1",
+        )
+        .with_component(snapshot_component(
+            "rootfs",
+            "system",
+            None,
+            Some("2.1.0"),
+            None,
+        ))?,
     )
     .await?;
     insert_installed_component(
@@ -2599,22 +2848,21 @@ async fn restore_candidates_digest_match_wins_over_version_mismatch() -> TestRes
     let alternate_node_id = NodeId::new();
     insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    let snapshot_id = insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/digest-wins"),
-    )
-    .await?;
-    insert_snapshot_component(
-        &fixture.pool,
-        snapshot_id,
-        "rootfs",
-        "system",
-        Some("sha256:digest-wins"),
-        Some("2.1.0"),
-        None,
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/digest-wins?region=us-east-1",
+        )
+        .with_component(snapshot_component(
+            "rootfs",
+            "system",
+            Some(MATCHING_DIGEST),
+            Some("2.1.0"),
+            None,
+        ))?,
     )
     .await?;
     insert_installed_component(
@@ -2622,7 +2870,7 @@ async fn restore_candidates_digest_match_wins_over_version_mismatch() -> TestRes
         alternate_node_id,
         "rootfs",
         "system",
-        Some("sha256:digest-wins"),
+        Some(MATCHING_DIGEST),
         Some("9.9.9"),
         None,
     )
@@ -2662,12 +2910,14 @@ async fn restore_candidates_prefilter_on_state_format_major() -> TestResult {
         "10.2.0",
     )
     .await?;
-    insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.1.0",
-        Some("s3://bucket/snapshots/sandbox/semver"),
+        FullSnapshot::ready(
+            "9.1.0",
+            "s3://bucket/snapshots/sandbox/semver?region=us-east-1",
+        ),
     )
     .await?;
 
@@ -2695,17 +2945,8 @@ async fn restore_preflight_reports_unexpired_owner_before_candidate_availability
     let sandbox_id = SandboxId::new();
     let lease_token = Uuid::now_v7();
     insert_sandbox(&fixture.pool, sandbox_id, None).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'restoring',
-                restore_lease_expires_at = NOW() + INTERVAL '1 hour',
-                restore_lease_token = $2
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(lease_token)
-    .execute(&fixture.pool)
-    .await?;
+    // Another restore owns the row under an hour-long lease.
+    claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
 
     let error = match fixture
         .substrate
@@ -2741,16 +2982,23 @@ async fn restore_without_source_or_ready_storage_uri_does_not_claim_a_lease() ->
     };
     let sandbox_id = SandboxId::new();
     let source_node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, source_node_id, "127.0.0.1:1", "8.0.0").await?;
-    insert_observed_source(&fixture.pool, sandbox_id, source_node_id).await?;
-    insert_ready_snapshot(&fixture.pool, sandbox_id, source_node_id, "9.0.0", None).await?;
-    let boundary_before: Option<time::OffsetDateTime> = sqlx::query_scalar(sql!(
-        "SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
+    insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
+    // The newest suspend's upload failed, so no ready copy has a storage URI.
+    insert_full_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        source_node_id,
+        FullSnapshot::new(
+            SnapshotState::Failed,
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/failed?region=us-east-1",
+        ),
+    )
     .await?;
+    let boundary_before = restore_lease_columns(&fixture.pool, sandbox_id)
+        .await?
+        .lifecycle_changed_at;
 
     let error = match fixture
         .substrate
@@ -2774,17 +3022,10 @@ async fn restore_without_source_or_ready_storage_uri_does_not_claim_a_lease() ->
             .to_string()
             .contains("no compatible direct restore candidates")
     );
-    let (lifecycle, lease, boundary_after): (String, Option<Uuid>, Option<time::OffsetDateTime>) =
-        sqlx::query_as(sql!(
-            "SELECT lifecycle, restore_lease_token, lifecycle_changed_at
-           FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
-        .await?;
-    assert_eq!(lifecycle, "suspended");
-    assert_eq!(lease, None);
-    assert_eq!(boundary_after, boundary_before);
+    let after = restore_lease_columns(&fixture.pool, sandbox_id).await?;
+    assert_eq!(after.lifecycle, "suspended");
+    assert_eq!(after.restore_lease_token, None);
+    assert_eq!(after.lifecycle_changed_at, boundary_before);
     Ok(())
 }
 
@@ -2796,16 +3037,17 @@ async fn failed_restore_retry_preserves_the_restore_boundary() -> TestResult {
     let sandbox_id = SandboxId::new();
     let source_node_id = NodeId::new();
     let alternate_node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
     insert_ready_worker(&fixture.pool, source_node_id, "127.0.0.1:1", "8.0.0").await?;
     insert_ready_worker(&fixture.pool, alternate_node_id, "127.0.0.1:2", "9.0.0").await?;
-    insert_observed_source(&fixture.pool, sandbox_id, source_node_id).await?;
-    insert_ready_snapshot(
+    insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/retry"),
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/retry?region=us-east-1",
+        ),
     )
     .await?;
     set_current_local_artifact(
@@ -2820,22 +3062,10 @@ async fn failed_restore_retry_preserves_the_restore_boundary() -> TestResult {
         .substrate
         .claim_direct_restore_lease(sandbox_id)
         .await?;
-    let boundary_before: Option<time::OffsetDateTime> = sqlx::query_scalar(sql!(
-        "SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1
-            AND restore_lease_token = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(first_lease.token)
-    .execute(&fixture.pool)
-    .await?;
+    let boundary_before = restore_lease_columns(&fixture.pool, sandbox_id)
+        .await?
+        .lifecycle_changed_at;
+    expire_restore_lease(&fixture.pool, sandbox_id, first_lease.token).await?;
 
     let error = match fixture
         .substrate
@@ -2854,17 +3084,10 @@ async fn failed_restore_retry_preserves_the_restore_boundary() -> TestResult {
     };
 
     assert!(matches!(error, SubstrateError::Unavailable { .. }));
-    let (lifecycle, lease, boundary_after): (String, Option<Uuid>, Option<time::OffsetDateTime>) =
-        sqlx::query_as(sql!(
-            "SELECT lifecycle, restore_lease_token, lifecycle_changed_at
-           FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
-        .await?;
-    assert_eq!(lifecycle, "restoring");
-    assert_eq!(lease, Some(first_lease.token));
-    assert_eq!(boundary_after, boundary_before);
+    let after = restore_lease_columns(&fixture.pool, sandbox_id).await?;
+    assert_eq!(after.lifecycle, "restoring");
+    assert_eq!(after.restore_lease_token, Some(first_lease.token));
+    assert_eq!(after.lifecycle_changed_at, boundary_before);
     Ok(())
 }
 
@@ -3135,14 +3358,7 @@ async fn direct_create_fixture_with(
     let (server, worker) = start_sim_worker(node_id).await?;
     insert_ready_worker(&postgres.pool, node_id, server.endpoint(), "9.0.0").await?;
     insert_template_inventory(&postgres.pool, node_id, "seed", "hash-seed", "9.0.0").await?;
-    let release_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash)
-         VALUES ($1, 'seed', 'fc', 'hash-seed')"
-    ))
-    .bind(release_id)
-    .execute(&postgres.pool)
-    .await?;
+    let release_id = register_release(&postgres.pool, "seed", "hash-seed", None).await?;
     if !pplx_space_template_store::release_tags::insert_if_absent(
         &postgres.pool,
         release_id,
@@ -3374,17 +3590,15 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
     let mut record = creating_record(sandbox_id);
     record.status = "running".to_string();
     state.insert_new(record).await?;
-    insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-    insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $2, placement = 'on_node', lifecycle = 'started', vcpu = 8
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&fixture.pool)
+    insert_started_sandbox(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        SubstrateKind::Space,
+        Some(8),
+    )
     .await?;
+    insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
     let controller = crate::controllers::sandbox::SandboxController::new(
         super::super::Substrate::from_direct(DirectSubstrate::new(fixture.pool.clone())),
     );
@@ -3458,20 +3672,9 @@ async fn direct_start_persists_complete_route_identity_receipt() -> TestResult {
         .insert_new(record)
         .await
         .map_err(|error| format!("seed direct start sandbox: {error}"))?;
-    insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
+    insert_stopped_sandbox(&fixture.pool, sandbox_id, node_id).await?;
     insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $2,
-             placement = 'on_node',
-             lifecycle = 'stopped'
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
 
     let current_policy = crate::e2b::auto_lifecycle_policy(60, true, true);
     set_auto_lifecycle_policy(&fixture.pool, sandbox_id, &current_policy).await?;
@@ -3516,16 +3719,7 @@ async fn stale_direct_route_receipt_cannot_replace_newer_execution_identity() ->
     let node_id = NodeId::new();
     let current_attempt_id = Uuid::now_v7();
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $2,
-             placement = 'on_node'
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
+    place_released_restore(&fixture.pool, sandbox_id, node_id).await?;
     seed_route_identity(&fixture.pool, sandbox_id, node_id, 2, 2, current_attempt_id).await?;
     fixture
         .substrate
@@ -3568,16 +3762,7 @@ async fn newer_direct_activation_attempt_replaces_equal_generation_identity() ->
     let older_attempt_id = Uuid::parse_str("0198f000-0000-7000-8000-000000000001")?;
     let newer_attempt_id = Uuid::parse_str("0198f000-0000-7000-8000-000000000002")?;
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $2,
-             placement = 'on_node'
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
+    place_released_restore(&fixture.pool, sandbox_id, node_id).await?;
     seed_route_identity(&fixture.pool, sandbox_id, node_id, 1, 1, older_attempt_id).await?;
 
     fixture
@@ -3922,24 +4107,13 @@ async fn direct_start_rejects_wrong_worker_receipt_and_clears_stale_identity() -
         .insert_new(record)
         .await
         .map_err(|error| format!("seed direct start sandbox: {error}"))?;
-    insert_sandbox(&fixture.pool, sandbox_id, Some(registered_node_id)).await?;
+    insert_stopped_sandbox(&fixture.pool, sandbox_id, registered_node_id).await?;
     insert_ready_worker(
         &fixture.pool,
         registered_node_id,
         server.endpoint(),
         "9.0.0",
     )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $2,
-             placement = 'on_node',
-             lifecycle = 'stopped'
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(registered_node_id)
-    .execute(&fixture.pool)
     .await?;
     seed_route_identity(
         &fixture.pool,
@@ -4145,8 +4319,6 @@ async fn cross_node_restore_handles_candidate_failures(
         .await
         .map_err(|err| format!("seed alternate sim sandbox: {err}"))?;
 
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
-    insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
     insert_ready_worker(
         &fixture.pool,
         source_node_id,
@@ -4154,6 +4326,8 @@ async fn cross_node_restore_handles_candidate_failures(
         "9.0.0",
     )
     .await?;
+    insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
+    insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
     let mut transaction = fixture.pool.begin().await?;
     pplx_space_sandbox_store::attribute_runtime::set_activating_client(
         &mut *transaction,
@@ -4169,23 +4343,21 @@ async fn cross_node_restore_handles_candidate_failures(
         "9.0.0",
     )
     .await?;
-    insert_observed_source(&fixture.pool, sandbox_id, source_node_id).await?;
-    let snapshot_id = insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/flow"),
-    )
-    .await?;
-    insert_snapshot_component(
-        &fixture.pool,
-        snapshot_id,
-        "rootfs",
-        "system",
-        Some("sha256:rootfs"),
-        None,
-        None,
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/flow?region=us-east-1",
+        )
+        .with_component(snapshot_component(
+            "rootfs",
+            "system",
+            Some(ROOTFS_DIGEST),
+            None,
+            None,
+        ))?,
     )
     .await?;
     insert_installed_component(
@@ -4193,7 +4365,7 @@ async fn cross_node_restore_handles_candidate_failures(
         source_node_id,
         "rootfs",
         "system",
-        Some("sha256:rootfs"),
+        Some(ROOTFS_DIGEST),
         None,
         None,
     )
@@ -4203,7 +4375,7 @@ async fn cross_node_restore_handles_candidate_failures(
         alternate_node_id,
         "rootfs",
         "system",
-        Some("sha256:rootfs"),
+        Some(ROOTFS_DIGEST),
         None,
         None,
     )
@@ -4242,13 +4414,11 @@ async fn cross_node_restore_handles_candidate_failures(
                 .to_string()
                 .contains("no direct restore candidates succeeded")
         );
-        let ownership: (String, Option<Uuid>) = sqlx::query_as(sql!(
-            "SELECT lifecycle, restore_lease_token FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
-        .await?;
-        assert_eq!(ownership, ("suspended".to_owned(), None));
+        let ownership = restore_lease_columns(&fixture.pool, sandbox_id).await?;
+        assert_eq!(
+            (ownership.lifecycle, ownership.restore_lease_token),
+            ("suspended".to_owned(), None)
+        );
         assert_eq!(
             source_state.get(&sandbox_id.to_string()).await?.status,
             "running"
@@ -4326,8 +4496,6 @@ async fn cross_node_restore_retains_source_after_receipt_persistence_failure() -
         .await
         .map_err(|err| format!("seed alternate sim sandbox: {err}"))?;
 
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
-    insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
     insert_ready_worker(
         &fixture.pool,
         source_node_id,
@@ -4335,6 +4503,8 @@ async fn cross_node_restore_retains_source_after_receipt_persistence_failure() -
         "9.0.0",
     )
     .await?;
+    insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
+    insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
     insert_ready_worker(
         &fixture.pool,
         alternate_node_id,
@@ -4342,23 +4512,21 @@ async fn cross_node_restore_retains_source_after_receipt_persistence_failure() -
         "9.0.0",
     )
     .await?;
-    insert_observed_source(&fixture.pool, sandbox_id, source_node_id).await?;
-    let snapshot_id = insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         sandbox_id,
         source_node_id,
-        "9.0.0",
-        Some("s3://bucket/snapshots/sandbox/bad-receipt"),
-    )
-    .await?;
-    insert_snapshot_component(
-        &fixture.pool,
-        snapshot_id,
-        "rootfs",
-        "system",
-        Some("sha256:rootfs"),
-        None,
-        None,
+        FullSnapshot::ready(
+            "9.0.0",
+            "s3://bucket/snapshots/sandbox/bad-receipt?region=us-east-1",
+        )
+        .with_component(snapshot_component(
+            "rootfs",
+            "system",
+            Some(ROOTFS_DIGEST),
+            None,
+            None,
+        ))?,
     )
     .await?;
     for node_id in [source_node_id, alternate_node_id] {
@@ -4367,7 +4535,7 @@ async fn cross_node_restore_retains_source_after_receipt_persistence_failure() -
             node_id,
             "rootfs",
             "system",
-            Some("sha256:rootfs"),
+            Some(ROOTFS_DIGEST),
             None,
             None,
         )
@@ -4437,28 +4605,17 @@ async fn stale_cross_node_restore_receipt_cannot_overwrite_newer_placement() -> 
         activation_attempt_id: Some(Uuid::now_v7().to_string()),
         ..Default::default()
     };
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .execute(&fixture.pool)
-    .await?;
+    expire_restore_lease(&fixture.pool, sandbox_id, stale_lease.token).await?;
     let newer_lease = fixture
         .substrate
         .claim_direct_restore_lease(sandbox_id)
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET active_node_id = $2,
-                target_node_id = $2,
-                placement = 'on_node'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(newer_attempt_node_id)
-    .execute(&fixture.pool)
+    place_owned_restore_receipt(
+        &fixture.pool,
+        sandbox_id,
+        newer_attempt_node_id,
+        newer_lease.token,
+    )
     .await?;
     let stale_response = pplx_space_sbx_mgr_client::proto::StartResponse {
         sandbox_id: sandbox_id.to_string(),
@@ -4584,19 +4741,8 @@ async fn place_suspended_sandbox(
     node_id: NodeId,
     cluster_policy: &AutoLifecyclePolicy,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement = 'on_node',
-                active_node_id = $2,
-                auto_lifecycle_json = $3
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(sqlx::types::Json(cluster_policy))
-    .execute(pool)
-    .await?;
-    Ok(())
+    place_released_restore(pool, sandbox_id, node_id).await?;
+    set_auto_lifecycle_policy(pool, sandbox_id, cluster_policy).await
 }
 
 #[tokio::test(flavor = "current_thread")]

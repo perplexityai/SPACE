@@ -2,28 +2,22 @@
 //! claim and release touch only Direct sandboxes, and a stored route
 //! identity's substrate is read by its exact label.
 //!
-//! Each node test registers a Direct node and an otherwise identical twin
-//! whose `managed_by` is `'k8s'`. The twin keeps its own live `node_direct`
-//! row, so only the `managed_by` predicate can exclude it.
+//! Each node test registers a Direct node and a Kubernetes twin with the same
+//! status and runtime facts, registered as the Kubernetes node sync registers
+//! one: in state `registered`, with its `node_k8s` row and no `node_direct`
+//! row. Sandboxes on the twin are Kubernetes rows.
 
 use std::collections::HashSet;
 
 use super::*;
 
-/// Two ready workers with the same runtime facts; the second is registered
-/// as a Kubernetes node.
+/// Two ready workers with the same runtime facts; the second is a Kubernetes
+/// node.
 async fn insert_worker_twins(pool: &PgPool) -> TestResult<(NodeId, NodeId)> {
     let direct = NodeId::new();
     let kubernetes = NodeId::new();
     insert_ready_worker(pool, direct, "127.0.0.1:1", "9.0.0").await?;
-    insert_ready_worker_managed_by(
-        pool,
-        kubernetes,
-        "127.0.0.1:2",
-        "9.0.0",
-        SubstrateKind::Kubernetes,
-    )
-    .await?;
+    insert_ready_kubernetes_worker(pool, kubernetes, "9.0.0").await?;
     Ok((direct, kubernetes))
 }
 
@@ -123,15 +117,16 @@ async fn placement_lookups_read_only_direct_nodes() -> TestResult {
     let (direct, kubernetes) = insert_worker_twins(&fixture.pool).await?;
     let on_direct = SandboxId::new();
     let on_kubernetes = SandboxId::new();
-    for (sandbox_id, node_id) in [(on_direct, direct), (on_kubernetes, kubernetes)] {
-        insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET active_node_id = target_node_id WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&fixture.pool)
-        .await?;
-    }
+    insert_sandbox(&fixture.pool, on_direct, Some(direct)).await?;
+    place_released_restore(&fixture.pool, on_direct, direct).await?;
+    insert_started_sandbox(
+        &fixture.pool,
+        on_kubernetes,
+        kubernetes,
+        SubstrateKind::Kubernetes,
+        None,
+    )
+    .await?;
 
     assert_eq!(fixture.substrate.sandbox_node(on_direct).await?.id, direct);
     assert!(matches!(
@@ -177,10 +172,22 @@ async fn restore_candidates_read_only_direct_nodes() -> TestResult {
     // and has no durable copy, so only its holder can restore it.
     let held_by_direct = SandboxId::new();
     let held_by_kubernetes = SandboxId::new();
-    for (sandbox_id, node_id) in [(held_by_direct, direct), (held_by_kubernetes, kubernetes)] {
-        insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-        insert_observed_source(&fixture.pool, sandbox_id, node_id).await?;
-        insert_full_snapshot(&fixture.pool, sandbox_id, node_id, "9.0.0", "failed").await?;
+    for (sandbox_id, node_id, managed_by) in [
+        (held_by_direct, direct, SubstrateKind::Space),
+        (held_by_kubernetes, kubernetes, SubstrateKind::Kubernetes),
+    ] {
+        insert_observed_suspended_sandbox(&fixture.pool, sandbox_id, node_id, managed_by).await?;
+        insert_full_snapshot(
+            &fixture.pool,
+            sandbox_id,
+            node_id,
+            FullSnapshot::new(
+                SnapshotState::Failed,
+                "9.0.0",
+                "s3://synthetic-bucket/failed?region=us-east-1",
+            ),
+        )
+        .await?;
     }
     let candidates = fixture
         .substrate
@@ -207,12 +214,11 @@ async fn restore_candidates_read_only_direct_nodes() -> TestResult {
     insert_ready_worker(&fixture.pool, source, "127.0.0.1:3", "9.0.0").await?;
     let durable = SandboxId::new();
     insert_sandbox(&fixture.pool, durable, Some(source)).await?;
-    insert_ready_snapshot(
+    insert_full_snapshot(
         &fixture.pool,
         durable,
         source,
-        "9.0.0",
-        Some("s3://synthetic-bucket/durable"),
+        FullSnapshot::ready("9.0.0", "s3://synthetic-bucket/durable?region=us-east-1"),
     )
     .await?;
     let candidates = fixture.substrate.direct_restore_candidates(durable).await?;
@@ -231,25 +237,13 @@ async fn builder_lookup_reads_only_direct_nodes() -> TestResult {
     let Some(fixture) = postgres_fixture().await? else {
         return Ok(());
     };
-    // The Direct builder points at a listener, so a dial is observable. Live
-    // registrations need distinct endpoints.
+    // The Direct builder points at a listener, so a dial is observable.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let direct_endpoint = listener.local_addr()?.to_string();
     let direct = NodeId::new();
     let kubernetes = NodeId::new();
-    for (node_id, managed_by, endpoint) in [
-        (direct, SubstrateKind::Space, direct_endpoint.as_str()),
-        (kubernetes, SubstrateKind::Kubernetes, "127.0.0.1:1"),
-    ] {
-        register_direct_node(
-            &fixture.pool,
-            node_id,
-            endpoint,
-            NodeRole::Builder,
-            managed_by,
-        )
-        .await?;
-    }
+    register_direct_node(&fixture.pool, direct, &direct_endpoint, NodeRole::Builder).await?;
+    register_kubernetes_node(&fixture.pool, kubernetes, NodeRole::Builder).await?;
 
     let refused = match fixture.substrate.builder_client_for_node(kubernetes).await {
         Ok(_) => panic!("a Kubernetes builder must not be dialed through Direct"),
