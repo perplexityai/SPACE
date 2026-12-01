@@ -954,6 +954,7 @@ async fn non_execution_outcomes_preserve_durable_authority() {
     use tonic::Code::{Aborted, FailedPrecondition};
     for (case, expected_status, expected_code) in [
         ("cancelled", Cancelled, Aborted),
+        ("replacement_generation", Cancelled, Aborted),
         ("unknown_state", Failed, FailedPrecondition),
         ("quarantined", Failed, FailedPrecondition),
         ("absent_without_receipt", Cancelled, Aborted),
@@ -961,7 +962,7 @@ async fn non_execution_outcomes_preserve_durable_authority() {
     ] {
         let conn = crate::db::test_conn();
         let (id, work) = match case {
-            "covered_delete" => {
+            "covered_delete" | "replacement_generation" => {
                 delete_work_of_execution(&conn, ExecutionGeneration::new(1).unwrap())
             }
             "quarantined" => stop_work(&conn),
@@ -1019,6 +1020,50 @@ async fn non_execution_outcomes_preserve_durable_authority() {
                     .unwrap()
                     .then_some(())
                     .expect("the stopping row is quarantined");
+                }
+                "replacement_generation" => {
+                    // Another caller finishes this Delete, the sandbox is
+                    // created again under the same requested id, runs a newer
+                    // execution and is admitted for its own Delete: the row
+                    // carries a current `delete_row` intent, so only the
+                    // job's execution generation tells the two Deletes apart.
+                    crate::db::complete_row_intent_cleanup_with_receipt(
+                        &conn,
+                        &subject,
+                        CleanupCompletion::DeleteRow,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    insert_test_sandbox(&conn, &subject, SandboxState::Started);
+                    crate::db::update_space_api_route_identity(
+                        &conn,
+                        work.sandbox_id,
+                        &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+                            execution_generation: Some(ExecutionGeneration::new(2).unwrap()),
+                            ..Default::default()
+                        },
+                        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+                    )
+                    .unwrap();
+                    let tx = crate::db::Transaction::immediate(&conn).unwrap();
+                    crate::db::update_state_superseding_activation_in_transaction(
+                        &tx,
+                        &subject,
+                        SandboxState::Deleting,
+                    )
+                    .unwrap();
+                    assert!(
+                        crate::db::set_cleanup_intent(
+                            &tx,
+                            &subject,
+                            false,
+                            CleanupCompletion::DeleteRow
+                        )
+                        .unwrap(),
+                        "the newer Delete persists its intent"
+                    );
+                    tx.commit().unwrap();
                 }
                 "absent_without_receipt" | "covered_delete" => {
                     crate::db::complete_row_intent_cleanup_with_receipt(
