@@ -149,8 +149,18 @@
 //!    unknown for its own instances only) and,
 //!    while EC2 lists it in
 //!    a state other than `shutting-down` or `terminated` and no dispatch has
-//!    succeeded, asks Auto Scaling to terminate exactly it, recording
-//!    `dispatched_at` on success; it never dispatches after that, and an
+//!    been recorded, reads Auto Scaling's lifecycle for exactly that instance.
+//!    `InService` or `Standby` permits termination; a terminating or terminated
+//!    lifecycle confirms it without another send. Either records
+//!    `dispatched_at` through the dispatch CAS. A confirmation sends nothing,
+//!    so it adds no decrement, and the loop can't tell whose termination it
+//!    confirms: an earlier request of this drain (accepted, its answer lost)
+//!    carried the drain's `decrement_capacity`; otherwise that decrement is
+//!    never sent, and the group's desired capacity is what the termination's
+//!    initiator left (a scale-in lowered it, a replacement Auto Scaling
+//!    started itself keeps it, another caller chose). Missing, unknown or
+//!    failed lifecycle evidence
+//!    waits out the backoff. It never dispatches after that record, and an
 //!    instance EC2 doesn't list is never dispatched. Once the instance reads
 //!    terminated and a direct GET of the Kubernetes Node answers 404, the
 //!    loop deletes the row while the heartbeat is stale and the row still
@@ -186,6 +196,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_aws_client::autoscaling::LifecycleState;
 use pplx_space_k8s_node_id::Ec2InstanceId;
 use pplx_space_node_registration_store::drain_v2::StoredV2Report;
 use pplx_space_sandbox_model::SandboxId;
@@ -338,6 +349,12 @@ pub trait V2InstanceAuthority: Send + Sync + 'static {
         instance_ids: &[String],
     ) -> impl std::future::Future<Output = HashMap<String, InstanceEvidence>> + Send;
 
+    /// Fresh Auto Scaling lifecycle evidence for exactly the fenced instance.
+    fn instance_lifecycle(
+        &self,
+        instance_id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<LifecycleState>, String>> + Send;
+
     /// Ask Auto Scaling to terminate exactly `instance_id`.
     fn terminate_instance(
         &self,
@@ -475,6 +492,26 @@ impl V2InstanceAuthority for V2Terminator {
             .await,
         );
         answers
+    }
+
+    async fn instance_lifecycle(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<LifecycleState>, String> {
+        let Self::Ec2 { autoscaling, .. } = self else {
+            return Err(NOT_AWS_TERMINATOR.to_owned());
+        };
+        let instance = Ec2InstanceId::parse(instance_id)
+            .ok_or_else(|| format!("{instance_id} is not an instance id"))?;
+        match tokio::time::timeout(
+            AWS_CALL_TIMEOUT,
+            autoscaling.describe_auto_scaling_instance(instance.as_str()),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(_) => Err("the Auto Scaling lifecycle lookup timed out".to_owned()),
+        }
     }
 
     async fn terminate_instance(
@@ -874,9 +911,10 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         node_id: NodeId,
         generation: u64,
     ) -> impl std::future::Future<Output = Result<Fence, String>> + Send;
-    /// Record that Auto Scaling accepted the termination of the fenced
-    /// `instance_id`; false when the row no longer carries that fence
-    /// without a dispatch.
+    /// Record the dispatch for the fenced `instance_id`: Auto Scaling
+    /// accepted its termination, or already reports it terminating or
+    /// terminated; false when the row no longer carries that fence without
+    /// a dispatch.
     fn record_dispatched(
         &self,
         node_id: NodeId,
