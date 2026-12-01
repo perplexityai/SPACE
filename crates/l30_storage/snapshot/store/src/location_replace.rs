@@ -8,8 +8,9 @@ use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
-/// Whether `snapshot_id` is a `ready` full suspend snapshot with no newer full
-/// snapshot of its sandbox in any state.
+/// Whether `snapshot_id` is a `ready` full suspend snapshot with no newer or
+/// equally old full snapshot of its sandbox in any state, that both suspend
+/// restore selectors would pick.
 pub async fn is_newest_ready_suspend(
     executor: impl Executor<'_>,
     snapshot_id: SnapshotId,
@@ -27,6 +28,15 @@ pub async fn is_newest_ready_suspend(
                     AND sn.artifact_kind = 'full'
                     AND sn.artifact_origin = 'suspend'
                     AND {newest}
+                    -- Conservatively inside a later restore retry's source
+                    -- window, and not tied with a full sibling.
+                    AND (s.placement_changed_at IS NULL OR sn.timestamp >= s.placement_changed_at)
+                    AND (s.current_local_artifact_id IS NULL OR sn.local_artifact_id IS NOT NULL)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM snapshots tie
+                         WHERE tie.sandbox_id = s.id AND tie.type = 'full'
+                           AND tie.timestamp = sn.timestamp AND tie.id <> sn.id
+                    )
              )"
         ))
     });

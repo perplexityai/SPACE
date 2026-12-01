@@ -118,7 +118,7 @@ async fn refused_replacements_write_nothing() -> TestResult {
     >;
     let not_newest = Ineligible("snapshot is not the newest ready full suspend snapshot");
     let location = Ineligible("live location is not the unencrypted old one");
-    let cases: [(Setup, LocationReplaceOutcome); 10] = [
+    let cases: [(Setup, LocationReplaceOutcome); 11] = [
         (
             |_, r| {
                 Box::pin(async move {
@@ -211,6 +211,11 @@ async fn refused_replacements_write_nothing() -> TestResult {
                     async move { insert_full_ready(pool, r.sandbox_id, SnapshotId::new()).await },
                 )
             },
+            not_newest,
+        ),
+        (
+            // Placed again after the snapshot: a retry would not restore it.
+            |pool, r| Box::pin(backdate_sandbox_clocks(pool, r.sandbox_id, None, Some(0))),
             not_newest,
         ),
         (

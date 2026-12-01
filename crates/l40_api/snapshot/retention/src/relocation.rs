@@ -5,8 +5,8 @@
 //! row, snapshot, location), and idleness is checked before any snapshot lock,
 //! so a snapshot-first writer of a placed sandbox can't deadlock with it. A
 //! wake selects its source only after it moves the row out of `suspended`, and
-//! both suspend restore selectors then pick the newest ready full snapshot when
-//! no newer full row exists, so the next wake carries the new route.
+//! the snapshot must be one both suspend restore selectors then pick (see
+//! `is_newest_ready_suspend`), so the next wake carries the new route.
 
 use pplx_space_artifact_model::StorageUri;
 use pplx_space_postgres_pool::{DbError, Executor};
