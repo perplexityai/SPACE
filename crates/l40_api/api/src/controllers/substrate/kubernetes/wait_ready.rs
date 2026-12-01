@@ -152,15 +152,15 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
-        deadline: Instant,
-        for_terminal_or_absent: bool,
+        (deadline, for_terminal_or_absent): (Instant, bool),
         observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
         (rx, closed, fallback_since): (
             &mut tokio::sync::broadcast::Receiver<pod_reflector::PodEventSignal>,
             &mut bool,
             &mut Option<Instant>,
         ),
-    ) -> Result<Option<ReadinessFallback>, SubstrateError> {
+        unseen_dispatched: &mut bool,
+    ) -> Result<ReadinessFallback, SubstrateError> {
         let permit = match self
             .acquire_readiness_fallback_permit(target.pod_name, deadline, rx, closed, |is_closed| {
                 self.pre_ip_fallback_settled_or_in_grace(
@@ -173,20 +173,18 @@ impl KubernetesSubstrate {
             .await
         {
             Ok(Some(permit)) => permit,
-            Ok(None) => return Ok(Some(ReadinessFallback::TimedOut { dispatched: false })),
-            Err(()) => return Ok(None),
+            Ok(None) => return Ok(ReadinessFallback::TimedOut),
+            Err(()) => return Ok(ReadinessFallback::DeferredInGrace),
         };
-        let mut dispatched = false;
         self.fallback_resolve_pod_ip_for_readiness(
             sandbox_id,
             target,
-            (deadline, false),
+            (deadline, false, for_terminal_or_absent),
             &permit,
             observed,
-            &mut dispatched,
+            (fallback_since, unseen_dispatched),
         )
         .await
-        .map(Some)
     }
 
     /// Wait on the shared pod reflector until Kubernetes publishes `target`'s
@@ -367,34 +365,31 @@ impl KubernetesSubstrate {
                 continue;
             }
 
-            let Some(outcome) = self
+            let mut unseen_dispatched = false;
+            let res = self
                 .gated_fallback_resolve_pod_ip_for_readiness(
                     sandbox_id,
                     target,
-                    deadline,
-                    is_term,
+                    (deadline, is_term),
                     observed,
                     (&mut rx, &mut channel_closed, &mut fallback_since),
+                    &mut unseen_dispatched,
                 )
-                .await?
-            else {
-                next_fallback_at = None;
-                continue;
-            };
-            fallback_polled = true;
-            let healthy_unseen = healthy_now
-                && self.pod_reflector_watch_healthy()
-                && !seen_in_store
-                && cached.is_none();
-            if healthy_unseen
-                && !matches!(outcome, ReadinessFallback::TimedOut { dispatched: false })
-            {
+                .await;
+            if !seen_in_store && unseen_dispatched {
                 unseen_done = true;
                 if let Some(h) = handoff {
                     h.mark_unseen_get_done();
                 }
             }
+            let outcome = res?;
+            if matches!(outcome, ReadinessFallback::DeferredInGrace) {
+                next_fallback_at = None;
+                continue;
+            }
+            fallback_polled = true;
             match outcome {
+                ReadinessFallback::DeferredInGrace => {}
                 ReadinessFallback::Ip(resolved, rv) => {
                     if let (Some(h), PodIpSource::Published) = (handoff, resolved.1) {
                         h.record_live_get(rv);
@@ -412,7 +407,7 @@ impl KubernetesSubstrate {
                     verified_terminal_or_absent = true;
                     terminal_retry_at = None;
                 }
-                ReadinessFallback::TimedOut { .. } => {
+                ReadinessFallback::TimedOut => {
                     if is_term {
                         terminal_retry_at = Some(
                             deadline.min(Instant::now() + start_wait_poll_interval(started_at)),

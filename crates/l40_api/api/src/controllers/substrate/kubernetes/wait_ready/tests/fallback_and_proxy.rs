@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use pplx_space_db_test_fixtures::pg_test_db;
@@ -83,6 +84,7 @@ async fn fallback_gate_caps_in_flight_concurrency_spaces_admissions_and_times_ou
 #[case::unseen_polls_once(2u8)]
 #[case::unseen_dispatched_timeout_polls_once(3u8)]
 #[case::queued_unseen_respects_grace_after_watch_fault(4u8)]
+#[case::row_lookup_watch_fault_respects_grace(5u8)]
 #[tokio::test(flavor = "current_thread")]
 async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     #[case] mode: u8,
@@ -116,15 +118,22 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
 
     let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
     sub.budgets.readiness_quiet_reflector =
-        Duration::from_millis(if mode == 4 { 240 } else { 120 });
+        Duration::from_millis(if mode >= 4 { 240 } else { 120 });
     sub.budgets.readiness_unseen_pod_fallback =
-        Duration::from_millis(if mode == 4 { 30 } else { 60 });
+        Duration::from_millis(if mode >= 4 { 30 } else { 60 });
+    let mut held = None;
+    if mode >= 4 {
+        sub.readiness_fallback_gate = ReadinessFallbackGate::new(1, Duration::ZERO);
+        let far = Instant::now() + Duration::from_secs(5);
+        held = sub.readiness_fallback_gate.acquire_until(far).await;
+    }
     if mode == 3 {
         sub.budgets.readiness_pod_get = Duration::from_millis(35);
     }
     let sub = Arc::new(sub);
 
     let ready = sandbox_pod(name, uid, id, 1, "Running", Some("10.0.4.9"));
+    let pool = db.pool.clone();
     let driver = tokio::spawn({
         let (dsub, writer, hits) = (Arc::clone(&sub), Arc::clone(&writer), Arc::clone(&hits));
         async move {
@@ -137,17 +146,39 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
                 if mode == 0 {
                     apply_pod(&writer, &tx, name, ready);
                 }
-            } else if mode == 4 {
-                let far = Instant::now() + Duration::from_secs(2);
-                let held = dsub
-                    .readiness_fallback_gate
-                    .acquire_until(far)
-                    .await
-                    .unwrap();
-                tokio::time::sleep(Duration::from_millis(55)).await;
-                writer.lock().unwrap().mark_watch_error();
-                drop(held);
-                tokio::time::sleep(Duration::from_millis(75)).await;
+            } else if mode >= 4 {
+                let gate = &dsub.readiness_fallback_gate;
+                gate.wait_queued(true).await;
+                if mode == 5 {
+                    use sqlx::Connection as _;
+                    let mut lock_c = sqlx::PgConnection::connect_with(&pool.connect_options())
+                        .await
+                        .unwrap();
+                    let mut lock_tx = lock_c.begin().await.unwrap();
+                    let lock_q = sql!("LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE");
+                    sqlx::query(lock_q).execute(&mut *lock_tx).await.unwrap();
+                    drop(held.take());
+                    gate.wait_queued(false).await;
+                    let wait_q = sql!(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
+                    );
+                    while !sqlx::query_scalar::<_, bool>(wait_q)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap()
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    writer.lock().unwrap().mark_watch_error();
+                    lock_tx.rollback().await.unwrap();
+                } else {
+                    writer.lock().unwrap().mark_watch_error();
+                    drop(held.take());
+                    gate.wait_queued(false).await;
+                }
+                while gate.available_permits() == 0 {
+                    tokio::task::yield_now().await;
+                }
                 assert_eq!(hits.load(Ordering::SeqCst), 0);
                 apply_pod(&writer, &tx, name, ready);
             } else {
@@ -171,7 +202,7 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     let expected = Some((PodIp::parse("10.0.4.9")?, PodIpSource::Published));
     assert_eq!(
         (res, requests_matching(&log, &Method::GET).len()),
-        (expected, usize::from(!matches!(mode, 0 | 4)))
+        (expected, usize::from(!matches!(mode, 0 | 4 | 5)))
     );
     Ok(())
 }
@@ -208,8 +239,16 @@ async fn post_ip_proxy_reresolve_prefers_reflector_and_tolerates_transient_apise
     }
 
     let probe_notify = Arc::new(Notify::new());
-    let obs_p = Arc::clone(&probe_notify);
+    let shared_writer: Arc<OnceLock<Arc<Mutex<SandboxPodWriter>>>> = Arc::new(OnceLock::new());
+    let (obs_p, obs_w) = (Arc::clone(&probe_notify), Arc::clone(&shared_writer));
     let obs: CallObserver = Arc::new(move || {
+        if mode == 2
+            && let Some(w) = obs_w.get()
+        {
+            let mut guard = w.lock().unwrap();
+            guard.apply_watcher_event(&Event::Init);
+            guard.apply_watcher_event(&Event::InitDone);
+        }
         obs_p.notify_one();
         Box::pin(async {})
     });
@@ -236,9 +275,13 @@ async fn post_ip_proxy_reresolve_prefers_reflector_and_tolerates_transient_apise
     }
 
     let ready_get = sandbox_pod(name, uid, id, 1, "Running", Some("127.0.0.1"));
+    let get_w = Arc::clone(&shared_writer);
     let (client, log) = scripted_kube_client(move |req| {
         if req.method == Method::GET && req.path == pod_path(name) {
             if mode == 2 {
+                if let Some(w) = get_w.get() {
+                    w.lock().unwrap().mark_watch_error();
+                }
                 pod_reply(&ready_get)
             } else {
                 kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
@@ -249,6 +292,7 @@ async fn post_ip_proxy_reresolve_prefers_reflector_and_tolerates_transient_apise
     });
 
     let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, Some(&node_w));
+    let _ = shared_writer.set(Arc::clone(&writer));
     sub.k8s.sandbox_proxy_port = proxy_w.port;
     sub.budgets.readiness_quiet_reflector = Duration::from_millis(20);
     sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(30);
@@ -389,29 +433,34 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     step!(far, started, unseen_503);
     step!(far, started, unseen_503);
     assert_eq!(requests_matching(&log, &Method::GET).len(), 3);
-    let held_q = gate.acquire_until(far).await.unwrap();
+    let mut held_q = Vec::new();
+    for _ in 0..4 {
+        held_q.push(gate.acquire_until(far).await.unwrap());
+    }
     let mut queued = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
+    let qfut = sub.reresolve_post_ip_proxy_candidate(id, &target, far, started, &mut queued);
     let (qres, ()) = tokio::join!(
-        sub.reresolve_post_ip_proxy_candidate(id, &target, far, started, &mut queued),
+        tokio::time::timeout(Duration::from_millis(150), qfut),
         async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            gate.wait_queued(true).await;
             apply_pod(
                 &writer,
                 &tx,
                 name,
                 pod_with_rv(Some("10.0.4.1"), "100", false),
             );
-            drop(held_q);
-        },
+        }
     );
-    qres?;
+    qres??;
     assert_eq!(
         (
             queued.candidate,
-            requests_matching(&log, &Method::GET).len()
+            requests_matching(&log, &Method::GET).len(),
+            gate.available_permits(),
         ),
-        (Some((ip1, PodIpSource::Published)), 3)
+        (Some((ip1, PodIpSource::Published)), 3, 0)
     );
+    drop(held_q);
 
     // Carried pre-IP live GET rev 200 rejects reflector rev 110 (> initial 100) & stale/faulted Unschedulable.
     let mut carried = PostIpProxyState::new(&sub, &target, (ip3, PodIpSource::Published), &handoff);

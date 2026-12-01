@@ -13,7 +13,8 @@ pub(in crate::controllers::substrate::kubernetes) enum ReadinessFallback {
     Ip((PodIp, PodIpSource), Option<u64>),
     PendingAlive,
     TerminalOrAbsent,
-    TimedOut { dispatched: bool },
+    DeferredInGrace,
+    TimedOut,
 }
 
 #[derive(Default)]
@@ -21,6 +22,9 @@ struct ReadinessResolveObs {
     timed_out: bool,
     alive_observed: bool,
     dispatched_get: bool,
+    dispatched_healthy_unseen: bool,
+    deferred_in_grace: bool,
+    fallback_since: Option<Instant>,
     resource_version: Option<u64>,
 }
 
@@ -36,6 +40,7 @@ enum ReadinessLookupMode<'a> {
     ImmediateGetFallback {
         deadline: Instant,
         bypass_settled_cache: bool,
+        for_terminal_or_absent: bool,
         permit: &'a ReadinessFallbackPermit,
         target: &'a PodProxyWaitTarget<'a>,
         observed: &'a tokio::sync::watch::Sender<Option<SandboxPodView>>,
@@ -647,6 +652,31 @@ impl KubernetesSubstrate {
         if now >= deadline {
             return Ok(PodGet::TimedOut);
         }
+        if let ReadinessLookupMode::ImmediateGetFallback {
+            bypass_settled_cache,
+            for_terminal_or_absent,
+            target,
+            ..
+        } = mode
+            && let Some(o) = obs.as_deref_mut().filter(|o| !o.dispatched_get)
+        {
+            let cached = self
+                .lookup_sandbox_pod(pod_name)
+                .filter(|p| target.names(p));
+            let is_term = for_terminal_or_absent
+                || kind == ResolutionGetKind::FreshConfirmation
+                || cached.as_deref().and_then(terminal_pod_phase).is_some();
+            let closed = self.pod_events.is_closed();
+            let deg_at = self.pod_reflector_degrade_at(now, closed, &mut o.fallback_since);
+            if !is_term
+                && (deg_at.is_some_and(|due| now < due)
+                    || (bypass_settled_cache && deg_at.is_none() && cached.is_some()))
+            {
+                o.deferred_in_grace = true;
+                return Ok(PodGet::TimedOut);
+            }
+            o.dispatched_healthy_unseen = !is_term && deg_at.is_none() && cached.is_none();
+        }
         if let Some(o) = obs.as_deref_mut() {
             o.dispatched_get = true;
         }
@@ -893,12 +923,15 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
-        (deadline, bypass_settled_cache): (Instant, bool),
+        (deadline, bypass_settled_cache, for_terminal_or_absent): (Instant, bool, bool),
         permit: &ReadinessFallbackPermit,
         observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
-        dispatched: &mut bool,
+        (fallback_since, unseen_dispatched): (&mut Option<Instant>, &mut bool),
     ) -> Result<ReadinessFallback, SubstrateError> {
-        let mut obs = ReadinessResolveObs::default();
+        let mut obs = ReadinessResolveObs {
+            fallback_since: *fallback_since,
+            ..Default::default()
+        };
         let res = self
             .resolve_pod_ip_with_mode(
                 sandbox_id,
@@ -906,6 +939,7 @@ impl KubernetesSubstrate {
                 ReadinessLookupMode::ImmediateGetFallback {
                     deadline,
                     bypass_settled_cache,
+                    for_terminal_or_absent,
                     permit,
                     target,
                     observed,
@@ -913,12 +947,13 @@ impl KubernetesSubstrate {
                 Some(&mut obs),
             )
             .await;
-        *dispatched = obs.dispatched_get;
+        *fallback_since = obs.fallback_since;
+        *unseen_dispatched = obs.dispatched_healthy_unseen;
         let resolved = res?;
-        Ok(if obs.timed_out {
-            ReadinessFallback::TimedOut {
-                dispatched: obs.dispatched_get,
-            }
+        Ok(if obs.deferred_in_grace {
+            ReadinessFallback::DeferredInGrace
+        } else if obs.timed_out {
+            ReadinessFallback::TimedOut
         } else if let Some(ip) = resolved {
             ReadinessFallback::Ip(ip, obs.resource_version)
         } else if obs.alive_observed {

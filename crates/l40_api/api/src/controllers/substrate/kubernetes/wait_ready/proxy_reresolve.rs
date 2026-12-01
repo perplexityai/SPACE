@@ -326,24 +326,33 @@ impl KubernetesSubstrate {
             else {
                 return Ok(());
             };
-            let healthy_unseen = !degraded && !state.seen_in_store && !unverified_term;
             let (observed, _) = tokio::sync::watch::channel(None);
             let get_dl = deadline.min(Instant::now() + POST_IP_MAX_GET);
             let retry_at = || deadline.min(Instant::now() + start_wait_poll_interval(started_at));
-            let mut dispatched = false;
+            let mut unseen_dispatched = false;
             let res = self
                 .fallback_resolve_pod_ip_for_readiness(
                     sandbox_id,
                     target,
-                    (get_dl, true),
+                    (get_dl, true, unverified_term),
                     &permit,
                     &observed,
-                    &mut dispatched,
+                    (&mut state.fallback_since, &mut unseen_dispatched),
                 )
                 .await;
+            if !state.seen_in_store && unseen_dispatched {
+                state.healthy_unseen_get_done = true;
+            }
             match res {
+                Ok(ReadinessFallback::DeferredInGrace) => {
+                    let _ = self
+                        .eval_post_ip_reflector(
+                            sandbox_id, target, deadline, started_at, state, None,
+                        )
+                        .await?;
+                    return Ok(());
+                }
                 Ok(ReadinessFallback::Ip(resolved, rv)) => {
-                    state.healthy_unseen_get_done |= healthy_unseen;
                     state.missing_checked_alive |= unverified_term;
                     state.verified_terminal_or_absent = false;
                     state.terminal_retry_at = None;
@@ -352,24 +361,20 @@ impl KubernetesSubstrate {
                         (resolved.1 == PodIpSource::Published).then_some((resolved.0, rv));
                 }
                 Ok(ReadinessFallback::PendingAlive) => {
-                    state.healthy_unseen_get_done |= healthy_unseen;
                     state.missing_checked_alive |= unverified_term;
                     state.verified_terminal_or_absent = false;
                     state.terminal_retry_at = None;
                 }
                 Ok(ReadinessFallback::TerminalOrAbsent) => {
-                    state.healthy_unseen_get_done |= healthy_unseen;
                     state.missing_checked_alive = true;
                     state.verified_terminal_or_absent = true;
                     state.terminal_retry_at = None;
                     state.candidate = None;
                 }
-                Ok(ReadinessFallback::TimedOut { dispatched }) => {
-                    state.healthy_unseen_get_done |= healthy_unseen && dispatched;
+                Ok(ReadinessFallback::TimedOut) => {
                     state.terminal_retry_at = unverified_term.then(retry_at);
                 }
                 Err(err) if is_transient_reresolve_error(&err) => {
-                    state.healthy_unseen_get_done |= healthy_unseen && dispatched;
                     state.terminal_retry_at = unverified_term.then(retry_at);
                 }
                 Err(err) => return Err(err),

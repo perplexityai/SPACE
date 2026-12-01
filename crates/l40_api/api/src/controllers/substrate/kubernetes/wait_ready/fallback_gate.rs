@@ -16,10 +16,22 @@ pub(in crate::controllers::substrate::kubernetes) struct ReadinessFallbackGate {
     in_flight: Arc<Semaphore>,
     min_spacing: Duration,
     last_dispatched_at: Arc<Mutex<Option<Instant>>>,
+    #[cfg(test)]
+    queued: tokio::sync::watch::Sender<usize>,
 }
 
 pub(in crate::controllers::substrate::kubernetes) struct ReadinessFallbackPermit {
     _permit: OwnedSemaphorePermit,
+}
+
+#[cfg(test)]
+struct QueuedGuard<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+#[cfg(test)]
+impl Drop for QueuedGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 impl ReadinessFallbackGate {
@@ -31,7 +43,19 @@ impl ReadinessFallbackGate {
             in_flight: Arc::new(Semaphore::new(max_in_flight.max(1))),
             min_spacing,
             last_dispatched_at: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            queued: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::controllers::substrate::kubernetes) async fn wait_queued(&self, want: bool) {
+        let _ = self.queued.subscribe().wait_for(|&n| (n > 0) == want).await;
+    }
+
+    #[cfg(test)]
+    pub(in crate::controllers::substrate::kubernetes) fn available_permits(&self) -> usize {
+        self.in_flight.available_permits()
     }
 
     pub(in crate::controllers::substrate::kubernetes) async fn acquire_until(
@@ -41,6 +65,11 @@ impl ReadinessFallbackGate {
         if Instant::now() >= deadline {
             return None;
         }
+        #[cfg(test)]
+        let _queued = {
+            self.queued.send_modify(|n| *n += 1);
+            QueuedGuard(&self.queued)
+        };
         let fut = self.in_flight.clone().acquire_owned();
         let permit = tokio::time::timeout_at(deadline, fut).await.ok()?.ok()?;
         let mut last = tokio::time::timeout_at(deadline, self.last_dispatched_at.lock())
