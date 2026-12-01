@@ -8,10 +8,11 @@ use pplx_space_auto_lifecycle::{
 };
 use pplx_space_auto_lifecycle_receipt::AutoLifecyclePolicyFingerprint;
 use pplx_space_cluster_pool::ClaimedSlotBindSource;
-use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db, try_pg_test_db};
+use pplx_space_db_test_fixtures::{pg_test_db, try_pg_test_db};
 use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::{
     SandboxActivationAttemptId, SandboxLifecycle, SandboxQuarantineNextAction,

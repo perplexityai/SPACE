@@ -3014,7 +3014,7 @@ mod kubernetes_tests {
         let pod_name = "space-sbx-local-suspend-gap-g1";
         let storage_uri = "s3://space-test/suspend-snapshots/reconnect-gap?region=us-east-1";
         insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
-        pplx_space_db_test_fixtures::insert_ready_worker_node(&pool, node_id).await?;
+        pplx_space_node_test_fixtures::insert_ready_worker_node(&pool, node_id).await?;
         record_test_pod_node(&pool, sandbox_id, node_id).await?;
         if let Some(prior_artifact_id) = prior_artifact_id {
             set_suspend_artifact_marker(&pool, sandbox_id, prior_artifact_id).await?;
@@ -7222,7 +7222,7 @@ mod kubernetes_tests {
         ] {
             if node {
                 let node_id = NodeId::new();
-                pplx_space_db_test_fixtures::insert_ready_worker_node(&pool, node_id).await?;
+                pplx_space_node_test_fixtures::insert_ready_worker_node(&pool, node_id).await?;
                 if v2_drain {
                     use pplx_space_node_registration_store::{drain_v2, drain_write};
                     let moved = drain_write::update_drain_columns(
@@ -12611,7 +12611,7 @@ mod kubernetes_tests {
         let node_id = NodeId::new();
         let route = SandboxActivationAttemptId::new();
         insert_test_sandbox_row(&db.pool, sandbox_id, "started").await?;
-        pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
+        pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
         set_suspend_artifact_marker(&db.pool, sandbox_id, artifact_id).await?;
         record_test_pod_node(&db.pool, sandbox_id, node_id).await?;
         insert_suspend_snapshot(
@@ -12663,7 +12663,7 @@ mod kubernetes_tests {
             }
             SuspendEvidenceCase::OtherNode => {
                 publishing_node = NodeId::new();
-                pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, publishing_node)
+                pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, publishing_node)
                     .await?;
             }
             _ => {}

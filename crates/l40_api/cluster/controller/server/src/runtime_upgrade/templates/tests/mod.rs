@@ -88,7 +88,7 @@ impl Fixture {
         // A worker that reads twin metadata, without which every campaign
         // holds (`nodes_dont_read_twins`).
         let worker = pplx_space_accounts::NodeId::new();
-        pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, worker).await?;
+        pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, worker).await?;
         let (catalog, e0, e1) = environments();
         worker_snapshot(
             &db.pool,
@@ -523,7 +523,7 @@ impl ReleaseObjects for HookedObjects {
                 )
             }
             OnWrite::AddWorkerThatDoesntReadTwins => {
-                pplx_space_db_test_fixtures::insert_ready_worker_node(
+                pplx_space_node_test_fixtures::insert_ready_worker_node(
                     &self.pool,
                     pplx_space_accounts::NodeId::new(),
                 )

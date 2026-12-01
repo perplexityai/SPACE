@@ -938,7 +938,7 @@ async fn route_reset_enqueue_keeps_a_claimed_refs_progress_and_saves_the_trace()
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
     let reference = ReconcileRef::sandbox_desired_state(sandbox_id);
     let element = sandbox_id.to_string();
     queue_claimed_retrying_ref(&db.pool, node_id, reference.facet_str(), &element).await?;

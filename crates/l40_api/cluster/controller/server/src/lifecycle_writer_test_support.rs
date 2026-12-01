@@ -21,6 +21,9 @@ use pplx_space_bearer_token::{
 };
 use pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV;
 use pplx_space_db_test_fixtures::TestDb;
+use pplx_space_node_model::{NodeDrainMode, NodeRole};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
@@ -109,22 +112,58 @@ pub(crate) async fn insert_sandbox(
     Ok(())
 }
 
-/// A `k8s` worker `nodes` row with the given drain columns.
+/// The Kubernetes Node name [`insert_node`] registers its nodes under.
+pub(crate) const NODE_NAME: &str = "ip-10-0-0-99.synthetic.internal";
+/// The Kubernetes Node UID [`insert_node`] registers its nodes under.
+pub(crate) const NODE_UID: &str = "uid-synthetic";
+
+/// A `registered` Kubernetes worker at `10.0.0.99`, registered as the
+/// Kubernetes node inventory registers a Node (`register_k8s_node`, as
+/// [`NODE_NAME`] with UID [`NODE_UID`]). A drain phase or mode is then
+/// written as a drain writes it (`update_drain_columns`), which stamps
+/// `drain_started_at` when it writes a phase.
+///
+/// Every node it registers shares that Node name and UID, which production
+/// gives only one node.
 pub(crate) async fn insert_node(
     pool: &PgPool,
-    drain_phase: Option<&str>,
-    drain_mode: Option<&str>,
+    drain_phase: Option<&'static str>,
+    drain_mode: Option<NodeDrainMode>,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_mode)
-         VALUES ($1, '10.0.0.99'::inet, 'worker', 'k8s', 'registered', $2, $3)"
-    ))
-    .bind(node_id)
-    .bind(drain_phase)
-    .bind(drain_mode)
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id,
+            name: NODE_NAME,
+            uid: NODE_UID,
+            role: NodeRole::Worker,
+            address: Some("10.0.0.99"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    if (drain_phase.is_some() || drain_mode.is_some())
+        && !update_drain_columns(
+            &mut *tx,
+            node_id,
+            DrainColumnsUpdate {
+                phase: drain_phase,
+                set_started_at: drain_phase.is_some(),
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode,
+            },
+        )
+        .await?
+    {
+        return Err("the drain columns matched no node".into());
+    }
+    tx.commit().await?;
     Ok(node_id)
 }
 
@@ -271,19 +310,17 @@ pub(crate) async fn relabel_keeping_lifecycle_age(
     lifecycle: &str,
 ) -> TestResult {
     let mut tx = pool.begin().await?;
-    let changed_at: String = sqlx::query_scalar(sql!(
-        "SELECT lifecycle_changed_at::text FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let changed_at = pplx_space_sandbox_store::get(&mut *tx, sandbox_id)
+        .await?
+        .ok_or("the sandbox row is gone")?
+        .lifecycle_changed_at;
     sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
         .bind(sandbox_id)
         .bind(lifecycle)
         .execute(&mut *tx)
         .await?;
     sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = $2::timestamptz WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle_changed_at = $2 WHERE id = $1"
     ))
     .bind(sandbox_id)
     .bind(changed_at)

@@ -349,7 +349,12 @@ pub async fn raise_sqlstate(pool: &PgPool, sqlstate: &str) -> sqlx::Error {
 }
 
 /// Insert a `ready`, `k8s`-managed worker node row at `127.0.0.1` with the
-/// given id.
+/// given id, and no `node_k8s` row: a shape no writer produces. It stays for
+/// store crates' tests, some of which can't depend on
+/// `pplx-space-node-test-fixtures` without a dependency cycle, and for a test
+/// that needs a Kubernetes worker without a `node_k8s` row on purpose; other
+/// tests use `pplx_space_node_test_fixtures::insert_ready_worker_node`, which
+/// registers the node through `register_k8s_node`.
 ///
 /// This is the fixed shape re-declared verbatim across several suites that
 /// only need a node row to satisfy a foreign key or placement lookup; suites

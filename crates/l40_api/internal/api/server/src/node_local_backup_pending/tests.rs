@@ -23,10 +23,10 @@ use crate::proto::{
     PublishedSandboxState,
 };
 use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, TestDb, insert_ready_worker_node,
-    try_pg_test_db_with_max_connections,
+    SEED_ORG_ID, SEED_USER_ID, TestDb, try_pg_test_db_with_max_connections,
 };
 use pplx_space_node_status_store::test_support::snapshot_stamps;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sbx_mgr_client::proto::{ArtifactKind as ProtoArtifactKind, PendingLocalBackup};
 use pplx_space_sql_locator::sql;
