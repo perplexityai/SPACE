@@ -1262,7 +1262,7 @@ async fn daemon_migrations_converge_jobs_from_each_supported_schema() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sandbox-manager.db");
         if schema != "fresh" {
-            crate::db::migrate_at(&path).await.unwrap();
+            crate::db::migrate_at_for_test(&path).await.unwrap();
             let conn = crate::db::Connection::open_at(&path).unwrap();
             jobs::insert_job(
                 conn.raw(),
@@ -1284,7 +1284,7 @@ async fn daemon_migrations_converge_jobs_from_each_supported_schema() {
             )
             .unwrap();
         }
-        crate::db::migrate_at(&path).await.unwrap();
+        crate::db::migrate_at_for_test(&path).await.unwrap();
         let conn = crate::db::Connection::open_at(&path).unwrap();
         conn.prepare("SELECT activation_attempt_id, operation_activation_attempt_id FROM sandbox_cleanup_episodes")
             .expect("real daemon migrations install independent operation ownership");
@@ -1390,7 +1390,7 @@ async fn a_database_holding_a_recorded_capture_reopens_at_startup() {
     use pplx_space_common_jobs::{JobPriority, db as jobs};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sandbox-manager.db");
-    crate::db::migrate_at(&path).await.unwrap();
+    crate::db::migrate_at_for_test(&path).await.unwrap();
     let conn = crate::db::Connection::open_at(&path).unwrap();
     let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
     let generation = pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap();
@@ -1462,7 +1462,7 @@ async fn daemon_migration_failure_preserves_durable_jobs() {
     for history in ["_sqlx_migrations", "_space_common_schema_migrations"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sandbox-manager.db");
-        crate::db::migrate_at(&path).await.unwrap();
+        crate::db::migrate_at_for_test(&path).await.unwrap();
         let conn = crate::db::Connection::open_at(&path).unwrap();
 
         jobs::insert_job(

@@ -523,7 +523,7 @@ async fn embedded_migrations_accept_registered_revisions_and_preserve_history() 
             };
 
             for _ in 0..2 {
-                let result = migrate_once("test", &path, migrators, &checksums).await;
+                let result = migrate_once("test", &path, migrators, &checksums, None).await;
 
                 assert_eq!(result.is_ok(), previous != Some(3), "{store}: {result:?}");
             }

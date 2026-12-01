@@ -22,7 +22,7 @@ use rusqlite::trace::{TraceEvent, TraceEventCodes};
 #[cfg(test)]
 use sqlx::SqlitePool;
 use sqlx::migrate::{Migration, Migrator};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 use tracing::Instrument as _;
 
 pub type SqliteResult<T> = Result<T, SqliteError>;
@@ -154,6 +154,32 @@ pub async fn migrate_embedded(
     db_path: &Path,
     migrators: EmbeddedMigrators<'_>,
 ) -> SqliteResult<()> {
+    migrate_embedded_with_synchronous(db_name, db_path, migrators, None).await
+}
+
+/// [`migrate_embedded`] with `synchronous=OFF`, for tests that model daemon
+/// startup or restarts rather than host crashes.
+///
+/// Every commit still reaches the operating system before returning, so later
+/// connections observe the migrated schema and history tables identically; only
+/// per-migration fsync waits are omitted. Production callers use
+/// [`migrate_embedded`].
+#[cfg(any(test, feature = "test-support"))]
+pub async fn migrate_embedded_for_test(
+    db_name: &str,
+    db_path: &Path,
+    migrators: EmbeddedMigrators<'_>,
+) -> SqliteResult<()> {
+    migrate_embedded_with_synchronous(db_name, db_path, migrators, Some(SqliteSynchronous::Off))
+        .await
+}
+
+async fn migrate_embedded_with_synchronous(
+    db_name: &str,
+    db_path: &Path,
+    migrators: EmbeddedMigrators<'_>,
+    synchronous: Option<SqliteSynchronous>,
+) -> SqliteResult<()> {
     if std::env::var_os(RETIRED_ACCEPT_NEWER_MIGRATIONS).is_some() {
         tracing::warn!(
             store = db_name,
@@ -162,7 +188,7 @@ pub async fn migrate_embedded(
         );
     }
     let checksums = AcceptedChecksums::embedded().context("invalid migration checksum manifest")?;
-    migrate_once(db_name, db_path, migrators, &checksums)
+    migrate_once(db_name, db_path, migrators, &checksums, synchronous)
         .await
         .with_context(|| migrate_failure(db_name, db_path))
 }
@@ -531,6 +557,7 @@ async fn migrate_once(
     db_path: &Path,
     migrators: EmbeddedMigrators<'_>,
     checksums: &AcceptedChecksums,
+    synchronous: Option<SqliteSynchronous>,
 ) -> SqliteResult<()> {
     checksums
         .validate(db_name, migrators.service)
@@ -553,9 +580,12 @@ async fn migrate_once(
             })?;
         }
 
-        let connect_options = SqliteConnectOptions::new()
+        let mut connect_options = SqliteConnectOptions::new()
             .filename(db_path)
             .create_if_missing(true);
+        if let Some(synchronous) = synchronous {
+            connect_options = connect_options.synchronous(synchronous);
+        }
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(connect_options)

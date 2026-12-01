@@ -349,6 +349,23 @@ pub async fn migrate_at(db_path: &Path) -> Result<(), OpenError> {
     .await?)
 }
 
+/// [`migrate_at`] with `synchronous=OFF`, for tests that model daemon startup
+/// or restarts rather than host crashes.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn migrate_at_for_test(db_path: &Path) -> Result<(), OpenError> {
+    use pplx_space_sbx_mgr_migrations::COMMON_SCHEMA_MIGRATOR;
+    let target = migration::target();
+    Ok(pplx_space_sqlite::migrate_embedded_for_test(
+        target.name,
+        db_path,
+        pplx_space_sqlite::EmbeddedMigrators {
+            service: target.service,
+            common: Some(&COMMON_SCHEMA_MIGRATOR),
+        },
+    )
+    .await?)
+}
+
 /// Open the migrated database, with the connection settings every store
 /// operation assumes.
 pub fn open() -> Result<Connection, OpenError> {

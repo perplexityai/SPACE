@@ -42,7 +42,7 @@ default = []
 # `serialize` provides `sqlite3_serialize`, which the test-schema helpers use
 # to migrate once per test process and stamp the resulting image into each
 # fixture database instead of replaying every migration per connection.
-test-support = ["rusqlite/serialize"]
+test-support = ["pplx-space-sqlite/test-support", "rusqlite/serialize"]
 
 [dependencies]
 dashmap = { workspace = true }
@@ -91,8 +91,9 @@ pplx-space-spaced-update = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }
-pplx-space-test-hooks = { workspace = true, features = ["test-hooks"] }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
+pplx-space-sqlite = { workspace = true, features = ["test-support"] }
+pplx-space-test-hooks = { workspace = true, features = ["test-hooks"] }
 prost-types = { workspace = true }
 rstest = { workspace = true }
 rusqlite = { workspace = true, features = ["serialize"] }

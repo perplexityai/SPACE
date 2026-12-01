@@ -10,6 +10,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Exposes fsync-free migration helpers for tests that model startup or process
+# restarts rather than host crashes. Never enabled for release builds.
+test-support = []
+
 [dependencies]
 hex = { workspace = true }
 rusqlite = { workspace = true }
