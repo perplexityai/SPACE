@@ -1,5 +1,4 @@
 use super::*;
-use pplx_space_sql_locator::sql;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -8,6 +7,67 @@ use tokio::sync::Notify;
 
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
+
+/// The [`pplx_space_sandbox_store::SandboxCreate`] the stored-ingress tests
+/// seed: the seed owner, template `seed`, and `policy`.
+fn seed_create<'a>(
+    id: SandboxId,
+    managed_by: &'a str,
+    policy: &'a AutoLifecyclePolicy,
+) -> pplx_space_sandbox_store::SandboxCreate<'a> {
+    static ENV: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    static METADATA: pplx_space_sandbox_store::SandboxMetadata =
+        pplx_space_sandbox_store::SandboxMetadata::new();
+    pplx_space_sandbox_store::SandboxCreate {
+        id,
+        name: None,
+        user_id: pplx_space_accounts::UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+        org_id: pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+        managed_by,
+        template: "seed",
+        content_hash: "hash-seed",
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+        env: &ENV,
+        metadata: &METADATA,
+        auto_lifecycle: policy,
+        network_policy_override_json: None,
+        egress_profiles: &[],
+        activating_client_id: None,
+    }
+}
+
+/// Insert `id` as a warm-pool adoption does, `paused` and `on_node` with
+/// `node` as its active and target node, and resume it to `started` when
+/// `started` is set.
+async fn seed_pooled(
+    pool: &PgPool,
+    id: SandboxId,
+    managed_by: &str,
+    node: pplx_space_accounts::NodeId,
+    policy: &AutoLifecyclePolicy,
+    started: bool,
+) -> pplx_space_test_env::TestResult {
+    pplx_space_sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &seed_create(id, managed_by, policy),
+        Some(node),
+    )
+    .await?;
+    if started
+        && !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            pool,
+            id,
+            pplx_space_sandbox_store::action_stamp::ActionStamp::Resume,
+        )
+        .await?
+    {
+        return Err("the paused row takes the resume stamp".into());
+    }
+    Ok(())
+}
 
 struct Backend {
     state: Mutex<Observation>,
@@ -338,14 +398,15 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         if wake_enabled {
             policy.wake.on.push(AutoLifecycleWakeSource::Access);
         }
-        let lifecycle = if pause_after_observation {
-            "started"
-        } else {
-            "paused"
-        };
-        sqlx::query(sql!("INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id, template_id, content_hash, auto_lifecycle_json, network_policy_generation)
-            VALUES ($1, '00000000-0000-0000-0000-000000000010', '00000000-0000-0000-0000-000000000001', 'space', $2, 'on_node', $3, 'seed', 'hash-seed', $4, 1)"))
-            .bind(id.as_uuid()).bind(lifecycle).bind(node).bind(sqlx::types::Json(&policy)).execute(&db.pool).await?;
+        seed_pooled(
+            &db.pool,
+            id,
+            "space",
+            NodeId::from_uuid(node),
+            &policy,
+            pause_after_observation,
+        )
+        .await?;
         let route = SandboxRouteIdentity::try_new(
             id,
             RouteGeneration::new(1)?,
@@ -487,9 +548,25 @@ async fn stored_ingress_access_to_a_suspended_sandbox_admits_its_access_wake()
         if wake_enabled {
             policy.wake.on.push(AutoLifecycleWakeSource::Access);
         }
-        sqlx::query(sql!("INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, template_id, content_hash, auto_lifecycle_json, network_policy_generation)
-            VALUES ($1, '00000000-0000-0000-0000-000000000010', '00000000-0000-0000-0000-000000000001', 'space', 'suspended', 'unplaced', 'seed', 'hash-seed', $2, 1)"))
-            .bind(id.as_uuid()).bind(sqlx::types::Json(&policy)).execute(&db.pool).await?;
+        // Inserted `creating` and unplaced, as a create does, then suspended
+        // by a Direct suspend's stamp.
+        pplx_space_sandbox_store::insert_unplaced(
+            &db.pool,
+            &seed_create(id, "space", &policy),
+            false,
+            None,
+            0,
+        )
+        .await?;
+        if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            &db.pool,
+            id,
+            pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+        )
+        .await?
+        {
+            return Err("the creating row takes the suspend stamp".into());
+        }
 
         let outcome = backend.access(id).await;
 

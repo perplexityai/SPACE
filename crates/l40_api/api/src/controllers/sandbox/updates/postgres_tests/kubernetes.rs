@@ -36,16 +36,7 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
     let pool = &db.pool;
     let actor = insert_actor(pool).await?;
     let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
-    let sandbox_id = seed_sandbox(pool, &actor).await?.id;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $2, placement = 'on_node', lifecycle = 'started', vcpu = 8
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    let sandbox_id = seed_started(pool, &actor, Some(node_id), (8, 512)).await?;
     let LiveExecution {
         pod,
         route_activation_id,
@@ -162,17 +153,7 @@ async fn a_memory_update_the_node_refuses_leaves_the_saved_memory() -> TestResul
     let pool = &db.pool;
     let actor = insert_actor(pool).await?;
     let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
-    let sandbox_id = seed_sandbox(pool, &actor).await?.id;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $2, placement = 'on_node', lifecycle = 'started',
-             memory_mib = 1024
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    let sandbox_id = seed_started(pool, &actor, Some(node_id), (2, 1024)).await?;
     let LiveExecution {
         pod,
         route_activation_id,

@@ -6,26 +6,97 @@ use pplx_space_sandbox_store::StoredSandboxLifecycle;
 
 use pplx_space_test_env::TestResult;
 
+/// Seed an unplaced Kubernetes sandbox in `lifecycle`, as the store's writers
+/// leave one: a create inserts it `creating` (and its finalize can report
+/// `created`), `delete::mark_deleting` writes `deleting`, and the post-action stamp that ends in `started`, `paused`,
+/// `stopped` or `suspended` writes that. A `restoring` row is a suspended
+/// one whose user restore claimed it and then released its lease
+/// (`restore_lease::claim_user_restore`, `release_user_restore_lease`), so
+/// no live lease owns it. Any other lifecycle is a sweep over the stored
+/// vocabulary, written over the inserted row.
+///
+/// On a Kubernetes row the suspend stamp stands in for the Kubernetes
+/// suspend's claim and finalize, which need a running execution; it sets
+/// only the lifecycle, so the row keeps the node columns it had before the
+/// stamp, where the finalize would clear `active_node_id`.
 async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             network_policy_override_json, network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $2, 'unplaced', 'k8s', $3, 1
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(lifecycle)
-    .bind(sqlx::types::Json(
-        &pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(pool)
+    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    pplx_space_sandbox_store::create::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(
+                pplx_space_db_test_fixtures::SEED_USER_ID,
+            ),
+            org_id: pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "seed",
+            content_hash: "hash-seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: Some(&network_policy),
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
     .await?;
+    let stamp = match lifecycle {
+        "started" => Some(ActionStamp::Resume),
+        "paused" => Some(ActionStamp::Pause),
+        "stopped" => Some(ActionStamp::Stop),
+        "suspended" | "restoring" => Some(ActionStamp::Suspend),
+        _ => None,
+    };
+    if let Some(stamp) = stamp
+        && !stamp_action_lifecycle(pool, sandbox_id, stamp).await?
+    {
+        return Err(format!("the creating row {sandbox_id} takes {stamp:?}").into());
+    }
+    if lifecycle == "restoring" {
+        use pplx_space_sandbox_store::restore_lease::{
+            claim_user_restore, release_user_restore_lease,
+        };
+        let token = uuid::Uuid::now_v7();
+        claim_user_restore(pool, sandbox_id, 60, token, 60, None)
+            .await?
+            .ok_or("the suspended row takes the user restore claim")?;
+        release_user_restore_lease(pool, sandbox_id, token).await?;
+    } else if lifecycle == "deleting" {
+        pplx_space_sandbox_store::delete::mark_deleting(&mut *pool.acquire().await?, sandbox_id)
+            .await?;
+    } else if lifecycle == "created" {
+        if !pplx_space_sandbox_store::create::finalize_created(
+            pool, sandbox_id, "created", "unplaced", None, true, None,
+        )
+        .await?
+        {
+            return Err(format!("the creating row {sandbox_id} finalizes as created").into());
+        }
+    } else if stamp.is_none() && lifecycle != "creating" {
+        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+            .bind(sandbox_id)
+            .bind(lifecycle)
+            .execute(pool)
+            .await?;
+    }
+    if lifecycle_and_placement(pool, sandbox_id)
+        .await?
+        .map(|(stored, _)| stored)
+        .as_deref()
+        != Some(lifecycle)
+    {
+        return Err(format!("sandbox {sandbox_id} was not seeded {lifecycle:?}").into());
+    }
     Ok(())
 }
 

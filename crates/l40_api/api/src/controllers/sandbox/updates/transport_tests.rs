@@ -22,10 +22,53 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
 use super::*;
-use pplx_space_sql_locator::sql;
 
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
+
+/// Insert `sandbox` as a warm-pool adoption does, `paused` and `on_node`
+/// with `node` as its active and target node, and resume it to `started`.
+async fn seed_started(
+    pool: &PgPool,
+    sandbox: SandboxId,
+    managed_by: &str,
+    node: NodeId,
+) -> TestResult {
+    pplx_space_sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(SEED_USER_ID),
+            org_id: pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+            managed_by,
+            template: "seed",
+            content_hash: "hash-seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        Some(node),
+    )
+    .await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        pool,
+        sandbox,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Resume,
+    )
+    .await?
+    {
+        return Err("the paused row takes the resume stamp".into());
+    }
+    Ok(())
+}
 
 const GENERATION: i64 = 7;
 const HTTP2_PREFACE_LEN: usize = 24;
@@ -259,18 +302,7 @@ impl Fixture {
         )
         .await?;
         let sandbox = SandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes
-                 (id, user_id, org_id, managed_by, lifecycle, placement,
-                  active_node_id, network_policy_generation)
-             VALUES ($1, $2, $3, 'space', 'started', 'on_node', $4, 1)"
-        ))
-        .bind(sandbox)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(node)
-        .execute(&db.pool)
-        .await?;
+        seed_started(&db.pool, sandbox, "space", node).await?;
         let controller =
             SandboxController::new(crate::controllers::substrate::Substrate::from_direct(
                 crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),

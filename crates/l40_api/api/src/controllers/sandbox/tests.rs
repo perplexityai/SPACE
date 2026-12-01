@@ -1,7 +1,6 @@
 use super::*;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
-use pplx_space_sql_locator::sql;
 use pplx_space_template_model::TemplateId;
 
 mod activation_timeout_tests {
@@ -952,13 +951,26 @@ mod template_release_resolution_postgres_tests {
             assert_eq!(error.status(), axum::http::StatusCode::NOT_FOUND);
         }
 
-        let counts: (i64, i64) = sqlx::query_as(sql!(
-            "SELECT (SELECT COUNT(*) FROM template_releases WHERE template_name = $1),
-                    (SELECT COUNT(*) FROM template_release_tags WHERE template_name = $1)"
-        ))
-        .bind(name)
-        .fetch_one(&db.pool)
-        .await?;
+        // Every release of the template (it is present, and unowned or owned
+        // by `owner`), and their tags: a tag names its template's release
+        // (the tags' foreign key is on the release id and template name), so
+        // these are all of the template's tags.
+        let owner_orgs = owner
+            .map(|owner| Uuid::parse_str(owner).map(OrgId::from_uuid))
+            .transpose()?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let releases = pplx_space_template_release_store::lookup::releases_unowned_or_owned_by(
+            &db.pool,
+            &owner_orgs,
+        )
+        .await?
+        .into_iter()
+        .filter(|release| release.template_name == name)
+        .map(|release| release.id)
+        .collect::<Vec<_>>();
+        let tags = release_tags::list_for_releases(&db.pool, &releases).await?;
+        let counts = (releases.len(), tags.len());
         assert_eq!(counts, (0, 0));
         Ok(())
     }
@@ -967,35 +979,15 @@ mod template_release_resolution_postgres_tests {
     async fn published_latest_wins_over_observed_inventory() -> TestResult {
         let db = pg_test_db().await?;
         let template_name = "observed-retag";
-        let republished_release_id = Uuid::now_v7();
-        let newer_release_id = Uuid::now_v7();
         let republished_hash =
             "sha256:1212121212121212121212121212121212121212121212121212121212121212";
         let newer_hash = "sha256:1313131313131313131313131313131313131313131313131313131313131313";
 
         insert_template(&db.pool, template_name, None, TemplateVisibility::Generic).await?;
-        sqlx::query(
-            "INSERT INTO template_releases (id, template_name, type, hash, created_at)
-             VALUES
-                 ($1, $3, 'fc', $4, NOW() - INTERVAL '2 days'),
-                 ($2, $3, 'fc', $5, NOW() - INTERVAL '1 day')",
-        )
-        .bind(republished_release_id)
-        .bind(newer_release_id)
-        .bind(template_name)
-        .bind(republished_hash)
-        .bind(newer_hash)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO template_release_tags (
-                 template_release_id, template_name, tag, created_at, modified_at
-             ) VALUES ($1, $2, 'latest', NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day')",
-        )
-        .bind(newer_release_id)
-        .bind(template_name)
-        .execute(&db.pool)
-        .await?;
+        // Registered in this order, so the republished build is the older.
+        insert_release(&db.pool, template_name, republished_hash, None, None).await?;
+        let newer_release_id =
+            insert_release_with_latest_tag(&db.pool, template_name, newer_hash, None).await?;
         pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
             &db.pool,
             &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
@@ -1961,23 +1953,58 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
         (None, vec![]),
     ] {
         let id = SandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement,
-                                    active_node_id, template_id, content_hash,
-                                    network_policy_generation)
-             VALUES ($1, '00000000-0000-0000-0000-000000000010',
-                     '00000000-0000-0000-0000-000000000001', 'space', 'suspended', $2, $3,
-                     'seed', 'hash-seed', 1)"
-        ))
-        .bind(id)
-        .bind(if active_node.is_some() {
-            "on_node"
+        let create = pplx_space_sandbox_store::SandboxCreate {
+            id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(
+                pplx_space_db_test_fixtures::SEED_USER_ID,
+            ),
+            org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: "space",
+            template: "seed",
+            content_hash: "hash-seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        };
+        if let Some(node) = active_node {
+            // Adopted from a warm pool on the node, then suspended there.
+            pplx_space_sandbox_store::insert_pooled(
+                &mut *db.pool.acquire().await?,
+                &create,
+                Some(node),
+            )
+            .await?;
+            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+                &db.pool,
+                id,
+                pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+            )
+            .await?
+            {
+                return Err("the paused row takes the suspend stamp".into());
+            }
         } else {
-            "unplaced"
-        })
-        .bind(active_node)
-        .execute(&db.pool)
-        .await?;
+            // Inserted `creating` and unplaced, as a create does, then
+            // suspended by a Direct suspend's stamp.
+            pplx_space_sandbox_store::insert_unplaced(&db.pool, &create, false, None, 0).await?;
+            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+                &db.pool,
+                id,
+                pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+            )
+            .await?
+            {
+                return Err("the creating row takes the suspend stamp".into());
+            }
+        }
         let sandbox = fetch_sandbox(&db.pool, id).await?.ok_or("seeded sandbox")?;
 
         let opened = controller

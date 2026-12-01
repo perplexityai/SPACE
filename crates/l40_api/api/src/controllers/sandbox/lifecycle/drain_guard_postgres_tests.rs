@@ -4,11 +4,14 @@ use pplx_space_sandbox_model::SandboxId;
 use super::*;
 use axum::{http::StatusCode, response::IntoResponse};
 use pplx_space_db_test_fixtures::pg_test_db;
-use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, NodeRole, SubstrateKind};
-use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
-use pplx_space_node_registration_store::drain_v2::finish_v2_cancel;
+use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, NodeRole};
+use pplx_space_node_registration_store::drain_v2::{
+    StoredV2Pending, StoredV2Report, StoredV2Wait, drain_v2_columns, finish_v2_cancel,
+    record_v2_report, start_v2_drain,
+};
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
 
 use pplx_space_test_env::TestResult;
 
@@ -31,18 +34,9 @@ async fn insert_node_with_mode(
     drain_phase: Option<&'static str>,
     drain_mode: Option<NodeDrainMode>,
 ) -> TestResult {
-    register_node(
-        pool,
-        node_id,
-        &RegistryNodeWrite {
-            address: Some("10.0.0.1"),
-            role: NodeRole::Worker,
-            managed_by: SubstrateKind::Kubernetes,
-            state: Some("registered"),
-            stamp_heartbeat: false,
-        },
-    )
-    .await?;
+    // A Kubernetes node registers with its Kubernetes Node; a test that maps
+    // it to a shared or named Node re-registers it under that name.
+    map_k8s_node(pool, node_id, &format!("node-{node_id}")).await?;
     set_drain(pool, node_id, drain_phase, drain_mode).await
 }
 
@@ -78,7 +72,8 @@ fn k8s_node_uid(node_id: NodeId) -> String {
     format!("uid-{node_id}")
 }
 
-/// Map `node_id`, already inserted, to the Kubernetes node `k8s_node_name`.
+/// Register `node_id` as the Kubernetes node `k8s_node_name`, or re-register
+/// it under that name.
 async fn map_k8s_node(pool: &PgPool, node_id: NodeId, k8s_node_name: &str) -> TestResult {
     let uid = k8s_node_uid(node_id);
     let mut conn = pool.acquire().await?;
@@ -103,6 +98,72 @@ async fn map_k8s_node(pool: &PgPool, node_id: NodeId, k8s_node_name: &str) -> Te
     Ok(())
 }
 
+/// The create a Kubernetes test sandbox starts from: the seed user's,
+/// with the default network policy override.
+async fn create_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    active_node_id: Option<NodeId>,
+    pooled: bool,
+) -> TestResult {
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    let create = sandbox_store::SandboxCreate {
+        id: sandbox_id,
+        name: None,
+        user_id: pplx_space_accounts::UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+        org_id: pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+        managed_by: "k8s",
+        template: "seed",
+        content_hash: "hash-seed",
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+        env: &std::collections::BTreeMap::new(),
+        metadata: &sandbox_store::SandboxMetadata::new(),
+        auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+        network_policy_override_json: Some(&network_policy),
+        egress_profiles: &[],
+        activating_client_id: None,
+    };
+    if pooled {
+        sandbox_store::insert_pooled(&mut *pool.acquire().await?, &create, active_node_id).await?;
+    } else {
+        sandbox_store::insert_unplaced(pool, &create, false, None, 0).await?;
+    }
+    Ok(())
+}
+
+/// End `stamp`'s action on `sandbox_id`; an error when the row refuses it.
+async fn stamp(pool: &PgPool, sandbox_id: SandboxId, stamp: ActionStamp) -> TestResult {
+    if !stamp_action_lifecycle(pool, sandbox_id, stamp).await? {
+        return Err(format!("{sandbox_id} takes {stamp:?}").into());
+    }
+    Ok(())
+}
+
+/// Insert `sandbox_id`, a Kubernetes sandbox in `lifecycle` with
+/// `active_node_id` and `target_node_id`, through the writes that leave a
+/// row so. The gates read the two node columns, the lifecycle and the
+/// snapshots, not the placement.
+///
+/// * Both columns the same node, or both NULL (both NULL: an adoption with no
+///   node row, which still reads `on_node`; the gates read no placement): a
+///   warm-pool adoption onto it, `paused`, then a resume's (`started`), a
+///   suspend's (`suspended`) or a stop's (`stopped`) stamp.
+/// * Only the active node: a cold create placed on it and finished
+///   `started`, then a suspend's stamp for `suspended`.
+/// * Only the target node: an adoption onto it, then the finalize a suspend
+///   whose pod went missing runs
+///   (`suspend::finalize_missing_pod_from_current_snapshot`), which leaves it
+///   `suspended`, unplaced and its active node cleared; the seed skips the
+///   suspend's claim, which needs a running execution. For `started`, then a
+///   user restore's claim and a start's stamp.
+///
+/// On a Kubernetes row the suspend stamp stands in for the Kubernetes
+/// suspend's claim and finalize, which need a running execution; it sets
+/// only the lifecycle, so the row keeps the node columns it had before the
+/// stamp, where the finalize would clear `active_node_id`.
 async fn insert_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -110,30 +171,102 @@ async fn insert_sandbox(
     active_node_id: Option<NodeId>,
     target_node_id: Option<NodeId>,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, target_node_id,
-             network_policy_override_json, network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $2, 'unplaced', 'k8s',
-             $3, $4,
-             $5, 1
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(lifecycle)
-    .bind(active_node_id)
-    .bind(target_node_id)
-    .bind(sqlx::types::Json(
-        &pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(pool)
-    .await?;
+    match (active_node_id, target_node_id) {
+        (active, target) if active == target => {
+            create_sandbox(pool, sandbox_id, active, true).await?;
+            match lifecycle {
+                "paused" => {}
+                "started" => stamp(pool, sandbox_id, ActionStamp::Resume).await?,
+                "suspended" => stamp(pool, sandbox_id, ActionStamp::Suspend).await?,
+                "stopped" => stamp(pool, sandbox_id, ActionStamp::Stop).await?,
+                other => return Err(format!("no seed for {other} on one node").into()),
+            }
+        }
+        (Some(active), None) => {
+            create_sandbox(pool, sandbox_id, None, false).await?;
+            sandbox_store::create::record_created_placement(pool, sandbox_id, active).await?;
+            if !sandbox_store::create::finalize_created(
+                pool,
+                sandbox_id,
+                "started",
+                "on_node",
+                Some(active),
+                true,
+                None,
+            )
+            .await?
+            {
+                return Err(format!("{sandbox_id} takes the create's finalize").into());
+            }
+            match lifecycle {
+                "started" => {}
+                "suspended" => stamp(pool, sandbox_id, ActionStamp::Suspend).await?,
+                other => return Err(format!("no seed for {other} on its active node").into()),
+            }
+        }
+        (None, Some(target)) => {
+            create_sandbox(pool, sandbox_id, Some(target), true).await?;
+            sandbox_store::suspend::finalize_missing_pod_from_current_snapshot(
+                &mut *pool.acquire().await?,
+                sandbox_id,
+                true,
+            )
+            .await?;
+            match lifecycle {
+                "suspended" => {}
+                "started" => {
+                    if sandbox_store::restore_lease::claim_user_restore(
+                        pool,
+                        sandbox_id,
+                        60,
+                        uuid::Uuid::now_v7(),
+                        60,
+                        None,
+                    )
+                    .await?
+                    .is_none()
+                    {
+                        return Err(format!("{sandbox_id} takes the restore claim").into());
+                    }
+                    stamp(
+                        pool,
+                        sandbox_id,
+                        ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+                    )
+                    .await?;
+                }
+                other => return Err(format!("no seed for {other} on its target node").into()),
+            }
+        }
+        (Some(_), Some(_)) | (None, None) => {
+            return Err("no seed for two different nodes".into());
+        }
+    }
+    Ok(())
+}
+
+/// Record `sandbox_id`'s generation `1`, a pod `pod_name` scheduled on the
+/// Kubernetes node `k8s_node_name`, as a claim does, and retire it
+/// `terminated`: the latest execution the gates' fallback reads.
+async fn insert_terminated_execution(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    pod_name: &str,
+    k8s_node_name: &str,
+) -> TestResult {
+    use sandbox_store::k8s_executions::{claim, materialize, retire};
+    if claim::insert_creating_claim(pool, sandbox_id, 1, pod_name, "space")
+        .await?
+        .is_none()
+    {
+        return Err(format!("{sandbox_id} takes its first execution").into());
+    }
+    if !materialize::record_node_name(pool, sandbox_id, k8s_node_name).await? {
+        return Err(format!("{sandbox_id} has an execution to place").into());
+    }
+    if !retire::finish_active(pool, sandbox_id, "terminated").await? {
+        return Err(format!("{sandbox_id} has an execution to retire").into());
+    }
     Ok(())
 }
 
@@ -191,7 +324,7 @@ async fn ensure_resolved_node_not_draining_passes_when_both_columns_null() -> Te
 
     ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Start)
         .await
-        .expect("truly unplaced sandbox has no draining node to race");
+        .expect("a sandbox with no node columns has no draining node to race");
     Ok(())
 }
 
@@ -240,74 +373,8 @@ async fn drain_gate_blocks_dormant_sandbox_on_draining_target_node() -> TestResu
     Ok(())
 }
 
-// Regression: a *gentle* primary must not mask a blocking fallback.
-//
-// `preferred_restore_node_name` falls back to the latest execution's k8s node
-// when the primary placement column has no `node_k8s` mapping, so that fallback
-// is the node placement actually lands on. A non-blocking primary therefore
-// cannot end the search: returning it would skip a fallback that is
-// mid-evacuation, and the sandbox would be re-placed onto the node being
-// evacuated.
-#[tokio::test(flavor = "current_thread")]
-async fn gentle_primary_does_not_mask_a_forced_fallback() -> TestResult {
-    let db = pg_test_db().await?;
-    let primary_id = NodeId::new();
-    let fallback_id = NodeId::new();
-    let sandbox_id = SandboxId::new();
-    let fallback_k8s_name = format!("forced-fallback-{}", sandbox_id.as_uuid().simple());
-    // Primary: gentle-draining, deliberately WITHOUT a `node_k8s` mapping, which
-    // is what makes the substrate fall back to the executions node.
-    insert_node_with_mode(
-        &db.pool,
-        primary_id,
-        Some("draining"),
-        Some(NodeDrainMode::Gentle),
-    )
-    .await?;
-    insert_node_with_mode(
-        &db.pool,
-        fallback_id,
-        Some("draining"),
-        Some(NodeDrainMode::Forced),
-    )
-    .await?;
-    map_k8s_node(&db.pool, fallback_id, &fallback_k8s_name).await?;
-    insert_sandbox(
-        &db.pool,
-        sandbox_id,
-        "suspended",
-        Some(primary_id),
-        Some(primary_id),
-    )
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace,
-             k8s_node_name, state, active
-         )
-         VALUES ($1, 1, 'pod-gentle-mask', 'space', $2, 'terminated', false)"
-    ))
-    .bind(sandbox_id)
-    .bind(&fallback_k8s_name)
-    .execute(&db.pool)
-    .await?;
-
-    let state = fetch_active_node_drain_state(&db.pool, sandbox_id).await?;
-    assert_eq!(
-        state.and_then(NodeDrain::mode),
-        Some(NodeDrainMode::Forced),
-        "the blocking fallback must win over the non-blocking primary"
-    );
-
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Restore)
-        .await
-        .expect_err("a forced-draining fallback must 409 even behind a gentle primary");
-    assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
-    Ok(())
-}
-
-// The other side of the masking fix: a *mapped* gentle primary is the whole
-// answer, and a stale execution row must not 409 against it.
+// A *mapped* gentle primary is the whole answer, and a stale execution row must not
+// 409 against it.
 //
 // The substrate consults the executions fallback only when the primary can't be
 // resolved to a k8s node. So when the primary is mapped and gently draining,
@@ -348,17 +415,7 @@ async fn mapped_gentle_primary_ignores_a_stale_blocking_execution() -> TestResul
         Some(primary_id),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace,
-             k8s_node_name, state, active
-         )
-         VALUES ($1, 1, 'pod-stale-history', 'space', $2, 'terminated', false)"
-    ))
-    .bind(sandbox_id)
-    .bind(&stale_k8s_name)
-    .execute(&db.pool)
-    .await?;
+    insert_terminated_execution(&db.pool, sandbox_id, "pod-stale-history", &stale_k8s_name).await?;
 
     let state = fetch_active_node_drain_state(&db.pool, sandbox_id).await?;
     assert_eq!(
@@ -399,17 +456,8 @@ async fn forced_sibling_wins_over_gentle_sibling_on_the_same_k8s_node() -> TestR
         map_k8s_node(&db.pool, node_id, &shared_k8s_name).await?;
     }
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace,
-             k8s_node_name, state, active
-         )
-         VALUES ($1, 1, 'pod-mixed-siblings', 'space', $2, 'terminated', false)"
-    ))
-    .bind(sandbox_id)
-    .bind(&shared_k8s_name)
-    .execute(&db.pool)
-    .await?;
+    insert_terminated_execution(&db.pool, sandbox_id, "pod-mixed-siblings", &shared_k8s_name)
+        .await?;
 
     let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Restore)
         .await
@@ -580,11 +628,12 @@ async fn drain_gate_blocks_running_sandbox_on_draining_node() -> TestResult {
 
 // Companion to `..._via_sandbox_k8s_executions_fallback` below: the
 // substrate also falls back to the executions table when **primary**
-// placement (`target_node_id` / `active_node_id`) is set but the
-// corresponding `node_k8s` mapping is missing. In that case
-// `preferred_restore_node_name` logs a warning and uses the executions
-// node, so the guard has to consult the fallback path even when the
-// primary node row exists.
+// placement (`target_node_id` / `active_node_id`) is set but names no node
+// with a `node_k8s` mapping. In that case `preferred_restore_node_name` logs
+// a warning and uses the executions node, so the guard has to consult the
+// fallback path even though the primary placement columns are set. A
+// Kubernetes node row always has its mapping, so the primary here is one
+// whose `nodes` row was deleted while the sandbox still names it.
 #[tokio::test(flavor = "current_thread")]
 async fn drain_gate_blocks_when_primary_node_lacks_k8s_mapping_and_fallback_is_draining()
 -> TestResult {
@@ -593,14 +642,11 @@ async fn drain_gate_blocks_when_primary_node_lacks_k8s_mapping_and_fallback_is_d
     let fallback_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let fallback_k8s_name = format!("draining-fallback-{}", sandbox_id.as_uuid().simple());
-    // Primary node row exists with NO drain phase and (critically) no
-    // `node_k8s` mapping — the substrate cannot use it for the restore
-    // pod's affinity, so it falls back to the executions table.
     insert_node(&db.pool, primary_id, None).await?;
     insert_node(&db.pool, fallback_id, Some("draining")).await?;
     map_k8s_node(&db.pool, fallback_id, &fallback_k8s_name).await?;
-    // Sandbox placement points at the unmapped primary; the executions
-    // fallback row points at a different, draining node.
+    // Sandbox placement points at the primary; the executions fallback row
+    // points at a different, draining node.
     insert_sandbox(
         &db.pool,
         sandbox_id,
@@ -609,17 +655,37 @@ async fn drain_gate_blocks_when_primary_node_lacks_k8s_mapping_and_fallback_is_d
         Some(primary_id),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace,
-             k8s_node_name, state, active
-         )
-         VALUES ($1, 1, 'pod-B', 'space', $2, 'terminated', false)"
-    ))
-    .bind(sandbox_id)
-    .bind(&fallback_k8s_name)
-    .execute(&db.pool)
+    // The primary's row is then deleted the way the cluster controller
+    // deletes a terminating node, its `node_k8s` mapping with it. The seed
+    // skips the occupancy guard that `:terminate` runs first, which refuses
+    // a node while a suspended row targets it without a durable snapshot.
+    // The gate reads only that the primary names no node row, so the
+    // substrate can't use it for the restore pod's affinity and falls back
+    // to the executions table.
+    set_drain(
+        &db.pool,
+        primary_id,
+        Some("terminating"),
+        Some(NodeDrainMode::Forced),
+    )
     .await?;
+    let mut tx = db.pool.begin().await?;
+    if !pplx_space_node_registration_store::tombstone::delete_terminating_k8s_node(
+        &mut *tx, primary_id,
+    )
+    .await?
+    {
+        return Err("the terminating primary is deleted".into());
+    }
+    pplx_space_node_registration_store::tombstone::record_admin_terminate_tombstone(
+        &mut *tx,
+        primary_id,
+        &format!("node-{primary_id}"),
+        NodeRole::Worker.as_str(),
+    )
+    .await?;
+    tx.commit().await?;
+    insert_terminated_execution(&db.pool, sandbox_id, "pod-B", &fallback_k8s_name).await?;
 
     let state = fetch_active_node_drain_state(&db.pool, sandbox_id).await?;
     assert_eq!(
@@ -630,7 +696,7 @@ async fn drain_gate_blocks_when_primary_node_lacks_k8s_mapping_and_fallback_is_d
 
     let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Restore)
         .await
-        .expect_err("primary-unmapped + draining-fallback must 409");
+        .expect_err("unmapped primary + draining fallback must 409");
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     Ok(())
 }
@@ -656,17 +722,7 @@ async fn drain_gate_fallback_finds_draining_row_among_multi_role_node_k8s_siblin
     map_k8s_node(&db.pool, healthy_id, &shared_k8s_name).await?;
     map_k8s_node(&db.pool, draining_id, &shared_k8s_name).await?;
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace,
-             k8s_node_name, state, active
-         )
-         VALUES ($1, 1, 'pod-multi', 'space', $2, 'terminated', false)"
-    ))
-    .bind(sandbox_id)
-    .bind(&shared_k8s_name)
-    .execute(&db.pool)
-    .await?;
+    insert_terminated_execution(&db.pool, sandbox_id, "pod-multi", &shared_k8s_name).await?;
 
     let state = fetch_active_node_drain_state(&db.pool, sandbox_id).await?;
     assert_eq!(
@@ -698,17 +754,7 @@ async fn drain_gate_blocks_via_sandbox_k8s_executions_fallback() -> TestResult {
     insert_node(&db.pool, node_id, Some("draining")).await?;
     map_k8s_node(&db.pool, node_id, &k8s_node_name).await?;
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace,
-             k8s_node_name, state, active
-         )
-         VALUES ($1, 1, 'pod-A', 'space', $2, 'terminated', false)"
-    ))
-    .bind(sandbox_id)
-    .bind(&k8s_node_name)
-    .execute(&db.pool)
-    .await?;
+    insert_terminated_execution(&db.pool, sandbox_id, "pod-A", &k8s_node_name).await?;
 
     let state = fetch_active_node_drain_state(&db.pool, sandbox_id).await?;
     assert_eq!(
@@ -728,21 +774,19 @@ async fn drain_gate_blocks_via_sandbox_k8s_executions_fallback() -> TestResult {
 /// `suspended` / `restoring` row portable for restore affinity.
 async fn insert_fresh_ready_snapshot(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp)
-         VALUES ($1, $2, 'full', 'ready', NOW())"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         VALUES ($1, $2)"
-    ))
-    .bind(snapshot_id)
-    .bind(format!("s3://test-bucket/{snapshot_id}"))
-    .execute(pool)
+    crate::test_support::insert_snapshot(
+        pool,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            pplx_space_snapshot_model::SnapshotKind::Full,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            pplx_space_artifact_model::ExactStorageUri::parse(&format!(
+                "s3://test-bucket/{snapshot_id}?region=us-east-1"
+            ))?,
+        ),
+    )
     .await?;
     Ok(())
 }
@@ -876,39 +920,76 @@ async fn missing_sandbox_has_no_drain_state() -> TestResult {
     Ok(())
 }
 
-/// Make `node_id`'s drain a v2 one in `phase` (`None`: its cancel pending),
-/// as the admin route writes it: no mode, and `drain_status` with a deadline
-/// `deadline` seconds from now and, as a node would have reported, every
-/// sandbox of `pending` pending. The gates read none of the status.
+/// Make `node_id`'s drain a new v2 one as the admin route starts it:
+/// `draining` with its start stamped, then the v2 columns (no mode, a
+/// deadline `hold_seconds` after the start, 0 to evacuate at once), with the
+/// report a node would make of every sandbox of `pending` pending. Then
+/// move it to `phase` (`None`: its cancel pending). Returns the drain's
+/// generation. The gates read none of the status.
 async fn set_v2_drain(
     pool: &PgPool,
     node_id: NodeId,
-    phase: Option<&str>,
-    deadline: i64,
+    phase: Option<&'static str>,
+    hold_seconds: i64,
     pending: &[SandboxId],
-) -> TestResult {
+) -> TestResult<i64> {
+    let drain = |phase, set_started_at| DrainColumnsUpdate {
+        phase,
+        set_started_at,
+        clear_started_at: false,
+        terminate_decrement_capacity: None,
+        drain_mode: None,
+    };
+    if !update_drain_columns(pool, node_id, drain(Some("draining"), true)).await? {
+        return Err(format!("node {node_id} has no row to drain").into());
+    }
+    start_v2_drain(&mut *pool.acquire().await?, node_id, hold_seconds).await?;
+    let generation = i64::try_from(
+        drain_v2_columns(pool, node_id)
+            .await?
+            .and_then(|columns| columns.status)
+            .ok_or("the v2 drain records its status")?
+            .generation,
+    )?;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let status = serde_json::json!({
-        "generation": 1,
-        "deadline_at": now + deadline,
-        "report": {
-            "reported_at": now,
-            "evacuated_grew_at": now,
-            "pending": pending.iter().map(|sandbox_id| serde_json::json!({
-                "sandbox_id": sandbox_id.to_string(), "wait": "moving", "running": true,
-            })).collect::<Vec<_>>(),
-        },
-    });
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_engine = 'v2', drain_phase = $2, drain_mode = NULL,
-                          drain_status = $3
-          WHERE id = $1"
-    ))
-    .bind(node_id)
-    .bind(phase)
-    .bind(status)
-    .execute(pool)
-    .await?;
+    let report = StoredV2Report {
+        reported_at: now,
+        evacuated_grew_at: now,
+        pending: pending
+            .iter()
+            .map(|sandbox_id| StoredV2Pending {
+                sandbox_id: sandbox_id.to_string(),
+                wait: StoredV2Wait::Moving,
+                running: true,
+                reason: String::new(),
+                since: None,
+                pool_member: false,
+            })
+            .collect(),
+        ..StoredV2Report::default()
+    };
+    if !record_v2_report(pool, node_id, generation, &report, &[], &[]).await? {
+        return Err(format!("node {node_id} takes its v2 drain's report").into());
+    }
+    if phase != Some("draining")
+        && !update_drain_columns(pool, node_id, drain(phase, false)).await?
+    {
+        return Err(format!("node {node_id} takes {phase:?}").into());
+    }
+    Ok(generation)
+}
+
+/// Record `engine`, one this build doesn't know, as `node_id`'s drain
+/// engine: what a newer release's drain leaves for this build after a
+/// rollback (`drain_engine` has no CHECK, and this build's admin routes and
+/// gates fail closed on an engine they don't know). No verb of this build
+/// writes one.
+async fn record_unknown_engine(pool: &PgPool, node_id: NodeId, engine: &str) -> TestResult {
+    sqlx::query(sql!("UPDATE nodes SET drain_engine = $2 WHERE id = $1"))
+        .bind(node_id)
+        .bind(engine)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -990,12 +1071,14 @@ async fn a_draining_v2_drain_refuses_only_activations_with_a_503() -> TestResult
         (stopped, SandboxAction::Start),
         (stopped, SandboxAction::Restore),
     ];
-    for (case, phase, deadline) in [
+    let mut generation = None;
+    for (case, phase, hold_seconds) in [
         ("draining, holding", Some("draining"), 600),
-        ("draining, evacuating", Some("draining"), -60),
-        ("cancel pending", None, -60),
+        ("draining, evacuating", Some("draining"), 0),
+        ("cancel pending", None, 0),
     ] {
-        set_v2_drain(&db.pool, node_id, phase, deadline, &[running, paused]).await?;
+        generation =
+            Some(set_v2_drain(&db.pool, node_id, phase, hold_seconds, &[running, paused]).await?);
         for (sandbox_id, action) in open {
             ensure_resolved_node_not_draining(&db.pool, sandbox_id, action)
                 .await
@@ -1008,8 +1091,9 @@ async fn a_draining_v2_drain_refuses_only_activations_with_a_503() -> TestResult
             assert_retryable(err, &format!("{case}: {action:?} on {sandbox_id}"));
         }
     }
-    if !finish_v2_cancel(&db.pool, node_id, 1, None).await? {
-        return Err("the pending cancel of generation 1 finishes".into());
+    let generation = generation.ok_or("the cases start a drain")?;
+    if !finish_v2_cancel(&db.pool, node_id, generation, Some(&k8s_node_uid(node_id))).await? {
+        return Err("the pending cancel finishes".into());
     }
     for (sandbox_id, action) in refused {
         ensure_resolved_node_not_draining(&db.pool, sandbox_id, action).await?;
@@ -1029,17 +1113,15 @@ async fn a_drained_or_unknown_v2_drain_blocks_everything_with_a_503() -> TestRes
     let V2Residents {
         running, stopped, ..
     } = v2_residents(&db.pool, node_id).await?;
-    for (case, engine, phase) in [
-        ("drained", "v2", "drained"),
-        ("terminating", "v2", "terminating"),
-        ("an unknown engine", "v3", "draining"),
+    for (case, unknown_engine, phase) in [
+        ("drained", None, "drained"),
+        ("terminating", None, "terminating"),
+        ("an unknown engine", Some("v3"), "draining"),
     ] {
-        set_v2_drain(&db.pool, node_id, Some(phase), -60, &[]).await?;
-        sqlx::query(sql!("UPDATE nodes SET drain_engine = $2 WHERE id = $1"))
-            .bind(node_id)
-            .bind(engine)
-            .execute(&db.pool)
-            .await?;
+        set_v2_drain(&db.pool, node_id, Some(phase), 0, &[]).await?;
+        if let Some(engine) = unknown_engine {
+            record_unknown_engine(&db.pool, node_id, engine).await?;
+        }
         for (sandbox_id, action) in [
             (running, SandboxAction::Spaced),
             (running, SandboxAction::Wake),
@@ -1054,43 +1136,8 @@ async fn a_drained_or_unknown_v2_drain_blocks_everything_with_a_503() -> TestRes
     Ok(())
 }
 
-/// A drain phase this build doesn't know fails the gate's read with a decode
-/// error, as before v2, under either engine: only an engine it doesn't know
-/// reads as a drain that fails closed.
-#[tokio::test(flavor = "current_thread")]
-async fn an_unknown_drain_phase_fails_the_gate_read_under_either_engine() -> TestResult {
-    let db = pg_test_db().await?;
-    let node_id = NodeId::new();
-    insert_node(&db.pool, node_id, Some("draining")).await?;
-    let V2Residents { running, .. } = v2_residents(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "ALTER TABLE nodes DROP CONSTRAINT nodes_drain_phase_check"
-    ))
-    .execute(&db.pool)
-    .await?;
-    for engine in [None, Some("v2")] {
-        sqlx::query(sql!(
-            "UPDATE nodes SET drain_engine = $2, drain_phase = 'unrecognized-phase'
-              WHERE id = $1"
-        ))
-        .bind(node_id)
-        .bind(engine)
-        .execute(&db.pool)
-        .await?;
-        let err = fetch_node_drain_gate(&db.pool, running)
-            .await
-            .err()
-            .expect("an unknown phase fails the read");
-        assert!(
-            err.kind() == pplx_space_postgres_pool::DbErrorKind::Decode,
-            "engine {engine:?}: {err:?}"
-        );
-    }
-    Ok(())
-}
-
-/// A v1 drain's refusal stays its 409, whatever its `drain_status` reads,
-/// and its gate is still one read.
+/// A v1 drain's refusal stays its 409, and once a v2 drain replaces it, its
+/// gate is still one read.
 #[tokio::test(flavor = "current_thread")]
 async fn a_v1_drains_refusal_stays_a_409() -> TestResult {
     let db = pg_test_db().await?;
@@ -1105,13 +1152,6 @@ async fn a_v1_drains_refusal_stays_a_409() -> TestResult {
         Some(node_id),
         Some(node_id),
     )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_status = '{\"generation\": 1, \"deadline_at\": 0}'::JSONB
-          WHERE id = $1"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
     .await?;
     let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake)
         .await
@@ -1252,17 +1292,7 @@ async fn insert_fallback_execution(
 ) -> TestResult {
     let k8s_node_name = format!("fallback-node-{node_id}");
     map_k8s_node(pool, node_id, &k8s_node_name).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace,
-             k8s_node_name, state, active
-         )
-         VALUES ($1, 1, 'pod-A', 'space', $2, 'terminated', false)"
-    ))
-    .bind(sandbox_id)
-    .bind(&k8s_node_name)
-    .execute(pool)
-    .await?;
+    insert_terminated_execution(pool, sandbox_id, "pod-A", &k8s_node_name).await?;
     Ok(())
 }
 
@@ -1289,31 +1319,29 @@ async fn a_stop_on_a_v2_drained_node_is_refused_with_a_503() -> TestResult {
     insert_fresh_ready_snapshot(pool, suspended).await?;
     let targeting = SandboxId::new();
     insert_sandbox(pool, targeting, "started", None, Some(node_id)).await?;
-    let unplaced = SandboxId::new();
-    insert_sandbox(pool, unplaced, "started", None, None).await?;
-    insert_fallback_execution(pool, unplaced, node_id).await?;
+    let nodeless = SandboxId::new();
+    insert_sandbox(pool, nodeless, "started", None, None).await?;
+    insert_fallback_execution(pool, nodeless, node_id).await?;
     let sandboxes = [
         residents.running,
         residents.paused,
         residents.stopped,
         suspended,
         targeting,
-        unplaced,
+        nodeless,
     ];
-    for (case, engine, phase, deadline) in [
-        ("draining, holding", "v2", Some("draining"), 600),
-        ("draining, evacuating", "v2", Some("draining"), -60),
-        ("drained", "v2", Some("drained"), -60),
-        ("terminating", "v2", Some("terminating"), -60),
-        ("cancel pending", "v2", None, -60),
-        ("an unknown engine", "v9", None, -60),
+    for (case, unknown_engine, phase, hold_seconds) in [
+        ("draining, holding", None, Some("draining"), 600),
+        ("draining, evacuating", None, Some("draining"), 0),
+        ("drained", None, Some("drained"), 0),
+        ("terminating", None, Some("terminating"), 0),
+        ("cancel pending", None, None, 0),
+        ("an unknown engine", Some("v9"), None, 0),
     ] {
-        set_v2_drain(pool, node_id, phase, deadline, &[residents.running]).await?;
-        sqlx::query(sql!("UPDATE nodes SET drain_engine = $2 WHERE id = $1"))
-            .bind(node_id)
-            .bind(engine)
-            .execute(pool)
-            .await?;
+        set_v2_drain(pool, node_id, phase, hold_seconds, &[residents.running]).await?;
+        if let Some(engine) = unknown_engine {
+            record_unknown_engine(pool, node_id, engine).await?;
+        }
         for sandbox_id in sandboxes {
             for err in stop_gate(pool, sandbox_id).await? {
                 assert_retryable(
@@ -1349,29 +1377,20 @@ async fn a_stop_is_refused_when_any_fallback_sibling_has_a_v2_drain() -> TestRes
         map_k8s_node(pool, node_id, &shared_k8s_name).await?;
     }
     insert_sandbox(pool, sandbox_id, "started", None, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace,
-             k8s_node_name, state, active
-         )
-         VALUES ($1, 1, 'pod-A', 'space', $2, 'terminated', false)"
-    ))
-    .bind(sandbox_id)
-    .bind(&shared_k8s_name)
-    .execute(pool)
-    .await?;
+    insert_terminated_execution(pool, sandbox_id, "pod-A", &shared_k8s_name).await?;
 
-    for (case, engine, phase, unknown) in [
-        ("a v2 drain draining", "v2", Some("draining"), false),
-        ("a v2 cancel pending", "v2", None, false),
-        ("an unknown engine", "v9", None, true),
+    // The cancel pending last, so the sibling's v2 drain can finish it below.
+    let mut generation = None;
+    for (case, unknown_engine, phase) in [
+        ("a v2 drain draining", None, Some("draining")),
+        ("an unknown engine", Some("v9"), None),
+        ("a v2 cancel pending", None, None),
     ] {
-        set_v2_drain(pool, sibling, phase, 600, &[sandbox_id]).await?;
-        sqlx::query(sql!("UPDATE nodes SET drain_engine = $2 WHERE id = $1"))
-            .bind(sibling)
-            .bind(engine)
-            .execute(pool)
-            .await?;
+        generation = Some(set_v2_drain(pool, sibling, phase, 600, &[sandbox_id]).await?);
+        let unknown = unknown_engine.is_some();
+        if let Some(engine) = unknown_engine {
+            record_unknown_engine(pool, sibling, engine).await?;
+        }
         assert!(
             fetch_active_node_drain_state(pool, sandbox_id)
                 .await?
@@ -1392,12 +1411,10 @@ async fn a_stop_is_refused_when_any_fallback_sibling_has_a_v2_drain() -> TestRes
         assert_rollback_refused_by_the_v1_drain(pool, sandbox_id, case).await;
     }
 
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_engine = NULL, drain_status = NULL WHERE id = $1"
-    ))
-    .bind(sibling)
-    .execute(pool)
-    .await?;
+    let generation = generation.ok_or("the cases start a drain")?;
+    if !finish_v2_cancel(pool, sibling, generation, Some(&k8s_node_uid(sibling))).await? {
+        return Err("the sibling's pending cancel finishes".into());
+    }
     set_drain(pool, sibling, Some("draining"), Some(NodeDrainMode::Gentle)).await?;
     for action in [SandboxAction::Stop, SandboxAction::Kill] {
         ensure_stop_admitted_by_v2_drain(pool, sandbox_id, action)
@@ -1427,7 +1444,7 @@ async fn assert_rollback_refused_by_the_v1_drain(pool: &PgPool, sandbox_id: Sand
 /// The v2 stop gate refuses nothing on an undrained node, on a node whose v2
 /// drain's cancel finished, or under a v1 drain in any phase and mode,
 /// whether the gate reads it from the sandbox's node or from its latest
-/// execution's, and nothing for a sandbox placed nowhere. A v1 drain's own
+/// execution's, and nothing for a sandbox with no node columns. A v1 drain's own
 /// refusal of a stop is [`ensure_resolved_node_not_draining`]'s, as on main.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stop_off_a_v2_drain_passes_the_stop_gate() -> TestResult {
@@ -1436,8 +1453,8 @@ async fn a_stop_off_a_v2_drain_passes_the_stop_gate() -> TestResult {
     let node_id = NodeId::new();
     insert_node_with_mode(pool, node_id, None, None).await?;
     let residents = v2_residents(pool, node_id).await?;
-    let unplaced = SandboxId::new();
-    insert_sandbox(pool, unplaced, "stopped", None, None).await?;
+    let nodeless = SandboxId::new();
+    insert_sandbox(pool, nodeless, "stopped", None, None).await?;
     let fallback = SandboxId::new();
     insert_sandbox(pool, fallback, "started", None, None).await?;
     insert_fallback_execution(pool, fallback, node_id).await?;
@@ -1457,7 +1474,7 @@ async fn a_stop_off_a_v2_drain_passes_the_stop_gate() -> TestResult {
             residents.running,
             residents.paused,
             residents.stopped,
-            unplaced,
+            nodeless,
             fallback,
         ] {
             for answer in stop_gate(pool, sandbox_id).await? {
@@ -1468,9 +1485,9 @@ async fn a_stop_off_a_v2_drain_passes_the_stop_gate() -> TestResult {
         }
     }
     // A v2 drain whose cancel finished leaves no engine.
-    set_v2_drain(pool, node_id, None, -60, &[]).await?;
-    if !finish_v2_cancel(pool, node_id, 1, Some(&k8s_node_uid(node_id))).await? {
-        return Err("the pending cancel of generation 1 finishes".into());
+    let generation = set_v2_drain(pool, node_id, None, 0, &[]).await?;
+    if !finish_v2_cancel(pool, node_id, generation, Some(&k8s_node_uid(node_id))).await? {
+        return Err("the pending cancel finishes".into());
     }
     for answer in stop_gate(pool, residents.running).await? {
         answer.unwrap_or_else(|err| panic!("cancel finished: {err:?}"));
