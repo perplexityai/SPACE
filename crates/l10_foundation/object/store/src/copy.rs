@@ -40,18 +40,30 @@ use crate::{
 /// that would be rejected.
 const MAX_SINGLE_COPY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Supported destination classes for an explicitly classed server-side copy.
+/// Provider-neutral destination tiers for an explicitly classed server-side
+/// copy.
+///
+/// Both tiers are readable without a restore step. `Cold` costs less to
+/// store and more to read. Each backend maps a tier to its own class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopyStorageClass {
-    Standard,
-    GlacierInstantRetrieval,
+    Hot,
+    Cold,
 }
 
 impl CopyStorageClass {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Standard => "STANDARD",
-            Self::GlacierInstantRetrieval => "GLACIER_IR",
+            Self::Hot => "hot",
+            Self::Cold => "cold",
+        }
+    }
+
+    /// The S3 storage class that holds this tier.
+    pub(crate) const fn s3_storage_class(self) -> &'static str {
+        match self {
+            Self::Hot => "STANDARD",
+            Self::Cold => "GLACIER_IR",
         }
     }
 }
@@ -128,7 +140,7 @@ impl S3ObjectStore {
         storage_class: Option<CopyStorageClass>,
     ) -> Result<(), ObjectStoreError> {
         let copy_source = copy_source_value(source.bucket, source.key);
-        let storage_class = storage_class.map(|class| StorageClass::from(class.as_str()));
+        let storage_class = storage_class.map(|class| StorageClass::from(class.s3_storage_class()));
         let class_requested = storage_class.is_some();
 
         if source_size <= MAX_SINGLE_COPY_BYTES {

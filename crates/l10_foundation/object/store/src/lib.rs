@@ -149,7 +149,7 @@ pub enum ObjectStoreError {
     Copy(String),
     #[error("this object store cannot apply or verify the requested copy storage class")]
     CopyStorageClassUnsupported,
-    #[error("copied object has storage class {actual}, expected {expected}")]
+    #[error("copied object has backend storage class {actual}, not the requested {expected} class")]
     CopyStorageClassMismatch {
         expected: CopyStorageClass,
         actual: String,
@@ -1046,7 +1046,7 @@ impl ObjectStore for S3ObjectStore {
         let actual = head
             .storage_class()
             .map_or("STANDARD", |class| class.as_str());
-        if actual != storage_class.as_str() {
+        if actual != storage_class.s3_storage_class() {
             return Err(ObjectStoreError::CopyStorageClassMismatch {
                 expected: storage_class,
                 actual: actual.into(),

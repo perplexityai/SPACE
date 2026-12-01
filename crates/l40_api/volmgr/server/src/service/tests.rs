@@ -74,10 +74,7 @@ async fn copy_jobs_deduplicate_live_work_without_claiming_a_pull_writer_barrier(
         );
     }
     let mut classed_ids = Vec::new();
-    for class in [
-        CopyStorageClass::Standard,
-        CopyStorageClass::GlacierInstantRetrieval,
-    ] {
+    for class in [CopyStorageClass::Hot, CopyStorageClass::Cold] {
         let classed = crate::proto::CopyObjectRequest {
             destination_storage_class: Some(class as i32),
             ..request.clone()

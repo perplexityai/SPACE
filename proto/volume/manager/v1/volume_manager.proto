@@ -419,10 +419,13 @@ message CopyObjectRequest {
     optional CopyStorageClass destination_storage_class = 4;
 }
 
+// Provider-neutral storage tiers. Both are readable without a restore step;
+// COLD costs less to store and more to read. The object store maps each tier
+// to its backend's class.
 enum CopyStorageClass {
     COPY_STORAGE_CLASS_UNSPECIFIED = 0;
-    COPY_STORAGE_CLASS_STANDARD = 1;
-    COPY_STORAGE_CLASS_GLACIER_INSTANT_RETRIEVAL = 2;
+    COPY_STORAGE_CLASS_HOT = 1;
+    COPY_STORAGE_CLASS_COLD = 2;
 }
 
 enum TransferJobStatus {

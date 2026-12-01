@@ -67,27 +67,16 @@ async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
     for size in [MAX_SINGLE_COPY_BYTES, MAX_SINGLE_COPY_BYTES + 1] {
         // `accepted: false` is a backend that does not offer the class.
         for (class, accepted, reported_class, verified) in [
-            (CopyStorageClass::Standard, true, None, true),
-            (
-                CopyStorageClass::Standard,
-                true,
-                Some("FUTURE_CLASS"),
-                false,
-            ),
-            (
-                CopyStorageClass::GlacierInstantRetrieval,
-                true,
-                Some("GLACIER_IR"),
-                true,
-            ),
-            (CopyStorageClass::GlacierInstantRetrieval, true, None, false),
-            (
-                CopyStorageClass::GlacierInstantRetrieval,
-                false,
-                None,
-                false,
-            ),
+            (CopyStorageClass::Hot, true, None, true),
+            (CopyStorageClass::Hot, true, Some("FUTURE_CLASS"), false),
+            (CopyStorageClass::Cold, true, Some("GLACIER_IR"), true),
+            (CopyStorageClass::Cold, true, None, false),
+            (CopyStorageClass::Cold, false, None, false),
         ] {
+            let sent_class = match class {
+                CopyStorageClass::Hot => "STANDARD",
+                CopyStorageClass::Cold => "GLACIER_IR",
+            };
             let endpoint = serve(Router::new().fallback(
                 move |method: Method, uri: Uri, headers: HeaderMap| async move {
                     let query = uri.query().unwrap_or_default();
@@ -102,7 +91,7 @@ async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
                     }
                     let class_header = headers.get("x-amz-storage-class");
                     if !accepted {
-                        assert_eq!(class_header.unwrap(), class.as_str());
+                        assert_eq!(class_header.unwrap(), sent_class);
                         let body = "<Error><Code>InvalidStorageClass</Code><Message>unsupported</Message></Error>";
                         return (StatusCode::BAD_REQUEST, [("content-type", "application/xml")], body)
                             .into_response();
@@ -114,12 +103,12 @@ async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
                         }
                         Method::PUT => {
                             assert_eq!(size, MAX_SINGLE_COPY_BYTES);
-                            assert_eq!(class_header.unwrap(), class.as_str());
+                            assert_eq!(class_header.unwrap(), sent_class);
                             "<CopyObjectResult><ETag>synthetic-etag</ETag></CopyObjectResult>"
                         }
                         Method::POST if query.contains("uploads") => {
                             assert!(size > MAX_SINGLE_COPY_BYTES);
-                            assert_eq!(class_header.unwrap(), class.as_str());
+                            assert_eq!(class_header.unwrap(), sent_class);
                             "<InitiateMultipartUploadResult><UploadId>synthetic-upload</UploadId></InitiateMultipartUploadResult>"
                         }
                         Method::POST if query.contains("uploadId=") => {

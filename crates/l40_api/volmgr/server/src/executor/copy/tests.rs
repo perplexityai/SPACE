@@ -227,7 +227,7 @@ async fn classed_copies_never_execute_a_legacy_copy() {
     let (store, executor, mut job) = fixture(Some(vec![1, 2, 3]), false);
     let legacy_payload = job.payload.clone();
     let mut request = request();
-    request.destination_storage_class = Some(WireCopyStorageClass::GlacierInstantRetrieval as i32);
+    request.destination_storage_class = Some(WireCopyStorageClass::Cold as i32);
     let classed_payload = serde_json::to_string(&CopyPayload::try_from(request).unwrap()).unwrap();
     for (kind, payload) in [
         (CLASSED_KIND, &legacy_payload),
@@ -246,14 +246,14 @@ async fn classed_copies_never_execute_a_legacy_copy() {
     assert!(store.destination.lock().unwrap().is_none());
 
     // A valid request the backend stored under another class is not caller error.
-    *store.supported_copy_class.lock().unwrap() = Some(CopyStorageClass::Standard);
+    *store.supported_copy_class.lock().unwrap() = Some(CopyStorageClass::Hot);
     let error = executor
         .execute(&job, CancellationToken::new())
         .await
         .unwrap_err();
     assert_eq!(error.failure_reason(), Some(JobFailureReason::Internal));
 
-    *store.supported_copy_class.lock().unwrap() = Some(CopyStorageClass::GlacierInstantRetrieval);
+    *store.supported_copy_class.lock().unwrap() = Some(CopyStorageClass::Cold);
     assert_eq!(
         executor
             .execute(&job, CancellationToken::new())

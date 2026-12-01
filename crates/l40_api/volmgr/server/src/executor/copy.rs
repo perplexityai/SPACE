@@ -64,10 +64,8 @@ impl TryFrom<CopyObjectRequest> for CopyPayload {
         let storage_class = request
             .destination_storage_class
             .map(|value| match WireCopyStorageClass::try_from(value) {
-                Ok(WireCopyStorageClass::Standard) => Ok(CopyStorageClass::Standard),
-                Ok(WireCopyStorageClass::GlacierInstantRetrieval) => {
-                    Ok(CopyStorageClass::GlacierInstantRetrieval)
-                }
+                Ok(WireCopyStorageClass::Hot) => Ok(CopyStorageClass::Hot),
+                Ok(WireCopyStorageClass::Cold) => Ok(CopyStorageClass::Cold),
                 Ok(WireCopyStorageClass::Unspecified) | Err(_) => {
                     Err(CopyInputError::InvalidStorageClass(value))
                 }
@@ -89,10 +87,8 @@ impl From<CopyPayload> for CopyObjectRequest {
             source_s3_uri: payload.source.as_wire().to_string(),
             destination_s3_uri: payload.destination.as_wire().to_string(),
             destination_storage_class: payload.storage_class.map(|class| match class {
-                CopyStorageClass::Standard => WireCopyStorageClass::Standard as i32,
-                CopyStorageClass::GlacierInstantRetrieval => {
-                    WireCopyStorageClass::GlacierInstantRetrieval as i32
-                }
+                CopyStorageClass::Hot => WireCopyStorageClass::Hot as i32,
+                CopyStorageClass::Cold => WireCopyStorageClass::Cold as i32,
             }),
         }
     }
