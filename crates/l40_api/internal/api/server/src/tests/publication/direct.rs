@@ -149,10 +149,27 @@ async fn run(grant: Grant, expected: Code) -> TestResult {
         published.map_or_else(|status| status.code(), |_| Code::Ok),
         expected
     );
-    let (templates, releases, grants): (i64, i64, i64) = sqlx::query_as(sql!(
-        "SELECT (SELECT count(*) FROM templates WHERE name = 'direct-output'),
-                (SELECT count(*) FROM template_releases WHERE template_name = 'direct-output'),
-                (SELECT count(*) FROM template_tenant_publication_grants WHERE id = $1)"
+    let output = pplx_space_template_model::TemplateName::parse("direct-output")?;
+    // `name` is the key, so one row at most.
+    let templates = i64::from(
+        pplx_space_template_store::templates::owner(&db.pool, &output)
+            .await?
+            .is_some(),
+    );
+    // A release's template row must exist (a foreign key), and a publication
+    // creates it present and owned by `owner`, so this lists every release
+    // of it.
+    let releases = pplx_space_template_release_store::lookup::releases_unowned_or_owned_by(
+        &db.pool,
+        &[OrgId::from_uuid(owner)],
+    )
+    .await?
+    .into_iter()
+    .filter(|release| release.template_name == output.as_str())
+    .count();
+    let releases = i64::try_from(releases)?;
+    let grants: i64 = sqlx::query_scalar(sql!(
+        "SELECT count(*) FROM template_tenant_publication_grants WHERE id = $1"
     ))
     .bind(grant_id)
     .fetch_one(&db.pool)

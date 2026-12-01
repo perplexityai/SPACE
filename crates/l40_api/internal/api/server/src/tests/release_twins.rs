@@ -82,15 +82,19 @@ async fn register_hash(
         .into_inner())
 }
 
+/// Every release of [`TEMPLATE`], which must be present and unowned, with
+/// the environment it's bound to, oldest first.
 async fn release_rows(pool: &sqlx::PgPool) -> TestResult<Vec<(Uuid, Option<String>)>> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT id, execution_metadata->>'environment'
-         FROM template_releases
-         WHERE template_name = 'code-runtime'
-         ORDER BY created_at, id"
-    ))
-    .fetch_all(pool)
-    .await?)
+    let mut releases = unowned_releases(pool, TEMPLATE).await?;
+    releases.sort_by_key(|release| (release.created_at, release.id));
+    let mut rows = Vec::with_capacity(releases.len());
+    for release in releases {
+        let environment =
+            pplx_space_template_release_store::lookup::release_environment_by_id(pool, release.id)
+                .await?;
+        rows.push((release.id, environment));
+    }
+    Ok(rows)
 }
 
 /// Insert a release of [`TEMPLATE`] under `hash`, as registration inserts
@@ -312,12 +316,9 @@ async fn twin_registration_is_refused_while_the_old_index_stands() -> TestResult
         release_rows(pool).await?,
         vec![(original.id.parse()?, Some(environment(1).to_string()))]
     );
-    let twin_tags: i64 = sqlx::query_scalar(sql!(
-        "SELECT count(*) FROM template_release_tags WHERE tag = 'twin'"
-    ))
-    .fetch_one(pool)
-    .await?;
-    assert_eq!(twin_tags, 0);
+    // The test database holds no template but `TEMPLATE`, so its tags are
+    // every tag.
+    assert_eq!(stored_tag(pool, "twin").await?, None);
     Ok(())
 }
 
@@ -770,14 +771,17 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
     let mut tx = pplx_space_postgres_pool::Db::from(pool.clone())
         .begin()
         .await?;
-    let row: RegisteredRelease = sqlx::query_as(sql!(
-        "SELECT id, template_name, type, hash, org_id, created_at,
-                execution_metadata->>'environment' AS environment
-         FROM template_releases WHERE id = $1"
-    ))
-    .bind(unevidenced.id.parse::<Uuid>()?)
-    .fetch_one(pplx_space_postgres_pool::Executor::into_sqlx(&mut tx))
-    .await?;
+    // The digest's original: the evidence-less release, registered first and
+    // owning the storage location.
+    let row: RegisteredRelease = registration::original_release(
+        &mut tx,
+        TEMPLATE,
+        HASH,
+        HASH.strip_prefix("sha256:").expect("canonical hash"),
+    )
+    .await?
+    .filter(|release| release.id.to_string() == unevidenced.id)
+    .ok_or("the evidence-less release is not the digest's original")?;
     let accepted = crate::release_registration::accept_existing_release(
         &mut tx,
         row.into(),
@@ -799,13 +803,27 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
     Ok(())
 }
 
-async fn tag_target(pool: &sqlx::PgPool, tag: &str) -> TestResult<Uuid> {
+/// The release `tag` of [`TEMPLATE`] names, `None` without such a tag.
+async fn stored_tag(pool: &sqlx::PgPool, tag: &str) -> TestResult<Option<Uuid>> {
     let mut tx = pool.begin().await?;
-    let target = release_tags::current_release_locked(&mut *tx, TEMPLATE, tag)
-        .await?
-        .ok_or("no such tag")?;
+    let target = release_tags::current_release_locked(&mut *tx, TEMPLATE, tag).await?;
     tx.commit().await?;
     Ok(target)
+}
+
+async fn tag_target(pool: &sqlx::PgPool, tag: &str) -> TestResult<Uuid> {
+    Ok(stored_tag(pool, tag).await?.ok_or("no such tag")?)
+}
+
+/// When tag `stable` of [`TEMPLATE`] last moved: no verb reads it back, and
+/// warm-pool retention ranks releases by it.
+async fn stable_tag_modified_at(pool: &sqlx::PgPool) -> TestResult<time::OffsetDateTime> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT modified_at FROM template_release_tags
+         WHERE template_name = 'code-runtime' AND tag = 'stable'"
+    ))
+    .fetch_one(pool)
+    .await?)
 }
 
 /// A twin shares its original's template and hash. The tags a registration
@@ -1125,14 +1143,7 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
     .await?;
     seed_tag(pool, TEMPLATE, originals[1], "stable").await?;
 
-    let tag_moved_at = || {
-        sqlx::query_scalar::<_, String>(sql!(
-            "SELECT modified_at::TEXT FROM template_release_tags
-             WHERE template_name = 'code-runtime' AND tag = 'stable'"
-        ))
-        .fetch_one(pool)
-    };
-    let moved_at = tag_moved_at().await?;
+    let moved_at = stable_tag_modified_at(pool).await?;
     let first = register(service, Some(&bound(2)), &["stable"]).await;
     let bare_locations = || async {
         TestResult::Ok(
@@ -1148,7 +1159,7 @@ async fn a_registration_never_attaches_to_the_other_spellings_original(
             "the tag stays on the preferred original"
         );
         assert_eq!(
-            tag_moved_at().await?,
+            stable_tag_modified_at(pool).await?,
             moved_at,
             "the tag's modified_at moved"
         );
@@ -1514,12 +1525,9 @@ async fn a_twin_registration_never_moves_a_tag_off_another_hash() -> TestResult 
         .unwrap_err();
     assert_eq!(error.code(), Code::FailedPrecondition);
     assert_eq!(release_rows(pool).await?, before);
-    let created: i64 = sqlx::query_scalar(sql!(
-        "SELECT count(*) FROM template_release_tags WHERE tag = 'twin-new'"
-    ))
-    .fetch_one(pool)
-    .await?;
-    assert_eq!(created, 0);
+    // The test database holds no template but `TEMPLATE`, so its tags are
+    // every tag.
+    assert_eq!(stored_tag(pool, "twin-new").await?, None);
     Ok(())
 }
 
@@ -1536,21 +1544,12 @@ async fn a_twin_registration_leaves_an_existing_tag_untouched() -> TestResult {
     drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     register(service, Some(&bound(1)), &["stable"]).await?;
-    sqlx::query(sql!(
-        "UPDATE template_release_tags SET modified_at = '2026-01-01 00:00:00+00'
-         WHERE template_name = 'code-runtime' AND tag = 'stable'"
-    ))
-    .execute(pool)
-    .await?;
+    // The registrations run in separate transactions, so a write of the tag
+    // would stamp a later `NOW()`.
+    let moved_at = stable_tag_modified_at(pool).await?;
 
     register(service, Some(&bound(2)), &["stable"]).await?;
-    let untouched: bool = sqlx::query_scalar(sql!(
-        "SELECT modified_at = TIMESTAMPTZ '2026-01-01 00:00:00+00'
-         FROM template_release_tags
-         WHERE template_name = 'code-runtime' AND tag = 'stable'"
-    ))
-    .fetch_one(pool)
-    .await?;
+    let untouched = stable_tag_modified_at(pool).await? == moved_at;
     assert!(untouched, "the tag's modified_at moved");
     Ok(())
 }
@@ -1735,29 +1734,13 @@ async fn a_selected_listing_orders_a_digest_by_its_first_spelling() -> TestResul
     const LATER: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
     let mut ids = Vec::new();
-    for (hash, created_at, storage) in [
-        (bare, "2026-01-01 00:00:00+00", None),
-        (
-            LATER,
-            "2026-01-02 00:00:00+00",
-            Some("s3://bucket/later?region=us-east-1"),
-        ),
-        (
-            HASH,
-            "2026-01-03 00:00:00+00",
-            Some("s3://bucket/prefixed?region=us-east-1"),
-        ),
+    // Registered in this order, each stamped after the one before.
+    for (hash, storage) in [
+        (bare, None),
+        (LATER, Some("s3://bucket/later?region=us-east-1")),
+        (HASH, Some("s3://bucket/prefixed?region=us-east-1")),
     ] {
-        let id: Uuid = sqlx::query_scalar(sql!(
-            "INSERT INTO template_releases (template_name, type, hash, execution_metadata, created_at)
-             VALUES ('code-runtime', 'fc', $1, $2, $3::TEXT::TIMESTAMPTZ)
-             RETURNING id"
-        ))
-        .bind(hash)
-        .bind(serde_json::to_value(bound(2))?)
-        .bind(created_at)
-        .fetch_one(pool)
-        .await?;
+        let id = seed_release(pool, hash, Some(&bound(2))).await?;
         if let Some(storage) = storage {
             seed_location(pool, id, None, storage).await?;
         }
@@ -1920,12 +1903,15 @@ async fn a_twin_takes_its_original_s_owner() -> TestResult {
         error.message(),
         "release ownership does not match template ownership"
     );
-    let rows: i64 = sqlx::query_scalar(sql!(
-        "SELECT count(*) FROM template_releases WHERE template_name = $1"
-    ))
-    .bind(&name)
-    .fetch_one(pool)
-    .await?;
+    // The template is present and now owned by `owner`.
+    let rows = pplx_space_template_release_store::lookup::releases_unowned_or_owned_by(
+        pool,
+        &[OrgId::from_uuid(owner)],
+    )
+    .await?
+    .into_iter()
+    .filter(|release| release.template_name == name)
+    .count();
     assert_eq!(rows, 1);
     Ok(())
 }
@@ -1943,16 +1929,9 @@ async fn a_selected_tag_lookup_reaches_a_twin_under_the_other_spelling() -> Test
     drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
-    // The older, artifact-less bare release holds `latest`.
-    let tagged: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata, created_at)
-         VALUES ('code-runtime', 'fc', $1, $2, NOW() - INTERVAL '1 hour')
-         RETURNING id"
-    ))
-    .bind(bare)
-    .bind(serde_json::to_value(bound(1))?)
-    .fetch_one(pool)
-    .await?;
+    // The older, artifact-less bare release, registered first, holds
+    // `latest`.
+    let tagged = seed_release(pool, bare, Some(&bound(1))).await?;
     seed_tag(pool, TEMPLATE, tagged, "latest").await?;
     // The `sha256:` release owns the storage location, so it's the original.
     let original = seed_release(pool, HASH, Some(&bound(1))).await?;
@@ -1998,30 +1977,14 @@ async fn a_selected_tag_lookup_prefers_the_tagged_release() -> TestResult {
     register_template(service, TEMPLATE).await?;
     let bare = HASH.strip_prefix("sha256:").expect("canonical hash");
     let mut ids = Vec::new();
-    for (hash, age, storage) in [
-        (bare, "2 hours", "s3://bucket/bare?region=us-east-1"),
-        (HASH, "1 hour", "s3://bucket/prefixed?region=us-east-1"),
+    // Registered in this order, so the bare release and its storage location
+    // are the older ones.
+    for (hash, storage) in [
+        (bare, "s3://bucket/bare?region=us-east-1"),
+        (HASH, "s3://bucket/prefixed?region=us-east-1"),
     ] {
-        let id: Uuid = sqlx::query_scalar(sql!(
-            "INSERT INTO template_releases (template_name, type, hash, execution_metadata, created_at)
-             VALUES ('code-runtime', 'fc', $1, $2, NOW() - $3::INTERVAL)
-             RETURNING id"
-        ))
-        .bind(hash)
-        .bind(serde_json::to_value(bound(1))?)
-        .bind(age)
-        .fetch_one(pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO template_release_storage_locations
-                 (template_release_id, storage_connection_string, created_at)
-             VALUES ($1, $2, NOW() - $3::INTERVAL)"
-        ))
-        .bind(id)
-        .bind(storage)
-        .bind(age)
-        .execute(pool)
-        .await?;
+        let id = seed_release(pool, hash, Some(&bound(1))).await?;
+        seed_location(pool, id, None, storage).await?;
         ids.push(id);
     }
     seed_tag(pool, TEMPLATE, ids[1], "latest").await?;
@@ -2066,20 +2029,10 @@ async fn an_unselected_lookup_never_answers_with_a_twin() -> TestResult {
     let service = &fixture.service;
     drop_index(pool, OLD_INDEX).await?;
     register_template(service, TEMPLATE).await?;
+    // The original, then its twin, registered after it.
     let mut ids = Vec::new();
-    for (seed, age) in [(1, "2 hours"), (2, "1 hour")] {
-        ids.push(
-            sqlx::query_scalar::<_, Uuid>(sql!(
-                "INSERT INTO template_releases (template_name, type, hash, execution_metadata, created_at)
-                 VALUES ('code-runtime', 'fc', $1, $2, NOW() - $3::INTERVAL)
-                 RETURNING id"
-            ))
-            .bind(HASH)
-            .bind(serde_json::to_value(bound(seed))?)
-            .bind(age)
-            .fetch_one(pool)
-            .await?,
-        );
+    for seed in [1, 2] {
+        ids.push(seed_release(pool, HASH, Some(&bound(seed))).await?);
     }
     seed_location(pool, ids[1], None, STORAGE).await?;
 
@@ -2133,19 +2086,23 @@ async fn a_private_twin_resolves_only_on_its_placed_node() -> TestResult {
         == pplx_space_template_model::TemplateVisibility::OrgSpecific.as_str())
     .then_some(())
     .ok_or("the template is not org-specific")?;
+    // The original, then its twin, registered after it.
     let mut ids = Vec::new();
-    for (seed, age) in [(1, "2 hours"), (2, "1 hour")] {
-        let id = sqlx::query_scalar::<_, Uuid>(sql!(
-            "INSERT INTO template_releases (template_name, type, hash, org_id, execution_metadata, created_at)
-             VALUES ('private-base', 'fc', $1, $2, $3, NOW() - $4::INTERVAL)
-             RETURNING id"
-        ))
-        .bind(HASH)
-        .bind(owner)
-        .bind(serde_json::to_value(bound(seed))?)
-        .bind(age)
-        .fetch_one(pool)
-        .await?;
+    for seed in [1, 2] {
+        let metadata = serde_json::to_value(bound(seed))?;
+        let mut tx = pool.begin().await?;
+        let id = registration::insert_release(
+            &mut *tx,
+            PRIVATE,
+            "fc",
+            HASH,
+            Some(OrgId::from_uuid(owner)),
+            Some(&metadata),
+        )
+        .await?
+        .ok_or("the release conflicts with one already stored")?
+        .id;
+        tx.commit().await?;
         seed_location(pool, id, Some(OrgId::from_uuid(owner)), STORAGE).await?;
         ids.push(id);
     }
@@ -2154,20 +2111,7 @@ async fn a_private_twin_resolves_only_on_its_placed_node() -> TestResult {
     let other_ip = std::net::Ipv4Addr::new(10, 0, 0, 31);
     let placed = insert_k8s_node(pool, placed_ip, "worker").await?;
     insert_k8s_node(pool, other_ip, "worker").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, target_node_id, command_ready_pending,
-             network_policy_generation, template_id
-         )
-         VALUES ($1, $2::uuid, $3::uuid, 'k8s', 'started', 'on_node', $4, $4, TRUE, 1, 'private-base')"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(SEEDED_USER_ID)
-    .bind(owner)
-    .bind(placed)
-    .execute(pool)
-    .await?;
+    place_started_sandbox(pool, PRIVATE, OrgId::from_uuid(owner), placed).await?;
 
     // Every node-facing read from `node_ip`, as the ids it answers with:
     // by tag, by hash, then the listing.
@@ -2250,5 +2194,61 @@ async fn a_private_twin_resolves_only_on_its_placed_node() -> TestResult {
             "a node without a placement finds nothing ({environment:?})"
         );
     }
+    Ok(())
+}
+
+/// Create a sandbox of `template` for `org_id` as a Kubernetes create does:
+/// inserted unplaced, placed on `node_id`, then finished `started` there
+/// while it still waits for command readiness.
+async fn place_started_sandbox(
+    pool: &sqlx::PgPool,
+    template: &str,
+    org_id: OrgId,
+    node_id: Uuid,
+) -> TestResult {
+    use pplx_space_sandbox_store::create::{
+        SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
+    };
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::from_uuid(node_id);
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(SEEDED_USER_ID),
+            org_id,
+            managed_by: "k8s",
+            template,
+            content_hash: HASH,
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    record_created_placement(pool, sandbox_id, node_id).await?;
+    finalize_created(
+        pool,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        false,
+        None,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the create's finalize matched no row")?;
     Ok(())
 }

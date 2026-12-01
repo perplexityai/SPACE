@@ -13,12 +13,19 @@ use crate::runtime_desired_state::RuntimeDesiredState;
 use crate::runtime_provisioning_cohort::{RuntimeProvisioningCohort, hash_bucket};
 use pplx_space_content_digest::Digest;
 use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_execution_spec::VersionSortKey;
 use pplx_space_node_api_client::MAX_RECIPE_ENVIRONMENTS;
+use pplx_space_runtime_environment_catalog_store::{
+    self as catalog_store, CatalogIdentity, CertificationOutcome, CertifiedEnvironment,
+};
 use pplx_space_runtime_environment_policy_store::{
     self as policy_store, PolicyChange, PolicyChangeReason, RuntimeEnvironmentState,
 };
 
 const NODE_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 0, 40);
+/// Where the nodes that publish catalog rows are registered, apart from the
+/// nodes under test.
+const PUBLISHER_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 250);
 
 fn environment(byte: u8) -> EnvironmentReference {
     EnvironmentReference::new(Digest::sha256([byte; 32]))
@@ -60,32 +67,81 @@ fn request_as(
     )
 }
 
-/// A catalog row as a node publish would write it.
-async fn insert_catalog(pool: &sqlx::PgPool, environment: &str, retired: bool) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO runtime_environments (
-             environment_ref, runtime, runtime_version, version_sort_key,
-             kernel_version, state_format_name, state_format_version, retired_at
-         )
-         VALUES ($1, 'firecracker', '1.17.0', '{1,17,0}', '6.1.155',
-                 'firecracker-snapshot', '12.0.0',
-                 CASE WHEN $2 THEN now() END)"
-    ))
-    .bind(environment)
-    .bind(retired)
-    .execute(pool)
+/// Catalog rows for `environments`, written as a node publish writes them:
+/// a node of its own certifies each, in that order.
+async fn certify(
+    pool: &sqlx::PgPool,
+    environments: impl IntoIterator<Item = EnvironmentReference>,
+) -> TestResult {
+    let publisher = NodeId::new();
+    let name = format!("catalog-publisher-{publisher}");
+    let mut registration = pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *registration,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: publisher,
+            name: &name,
+            uid: &format!("{name}-uid"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some(&PUBLISHER_IP.to_string()),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    registration.commit().await?;
+    let version_sort_key = VersionSortKey::new(vec![1, 17, 0])?;
+    let certified: Vec<_> = environments
+        .into_iter()
+        .map(|reference| CertifiedEnvironment {
+            reference,
+            identity: Some(CatalogIdentity {
+                runtime: "firecracker".to_owned(),
+                runtime_version: "1.17.0".to_owned(),
+                kernel_version: "6.1.155".to_owned(),
+                state_format_name: "firecracker-snapshot".to_owned(),
+                state_format_version: "12.0.0".to_owned(),
+            }),
+            version_sort_key: Some(version_sort_key.clone()),
+            upgrade_edges: std::collections::BTreeSet::new(),
+            memory_edges: std::collections::BTreeSet::new(),
+        })
+        .collect();
+    let mut tx = pool.begin().await?;
+    let outcome =
+        catalog_store::record_node_certifications(&mut *tx, publisher, &certified).await?;
+    tx.commit().await?;
+    (outcome == CertificationOutcome::Recorded)
+        .then_some(())
+        .ok_or("the certification wrote no catalog row")?;
     Ok(())
 }
 
-/// e2, e5 and e7 certified, e6 retired. `write_policy` blocks e2 and gives e5
-/// and e7 no state; installation ignores both.
-async fn write_catalog(pool: &sqlx::PgPool) -> TestResult {
-    insert_catalog(pool, &environment(7).to_string(), false).await?;
-    insert_catalog(pool, &environment(6).to_string(), true).await?;
-    insert_catalog(pool, &environment(5).to_string(), false).await?;
-    insert_catalog(pool, &environment(2).to_string(), false).await?;
+/// Retire `environment` as an operator does, by setting `retired_at` by hand:
+/// no release writes it.
+async fn retire(pool: &sqlx::PgPool, environment: EnvironmentReference) -> TestResult {
+    let retired = sqlx::query(sql!(
+        "UPDATE runtime_environments SET retired_at = now() WHERE environment_ref = $1"
+    ))
+    .bind(environment.to_string())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    (retired == 1)
+        .then_some(())
+        .ok_or("no catalog row to retire")?;
     Ok(())
+}
+
+/// e2, e5 and e7 certified, e6 retired, published out of order. `write_policy`
+/// blocks e2 and gives e5 and e7 no state; installation ignores both.
+async fn write_catalog(pool: &sqlx::PgPool) -> TestResult {
+    for byte in [7, 6, 5, 2] {
+        certify(pool, [environment(byte)]).await?;
+    }
+    retire(pool, environment(6)).await
 }
 
 fn catalog_recipe() -> Option<RuntimeProvisioningRecipe> {
@@ -107,18 +163,6 @@ fn cohort(canary_nodes: &[&str], percent: u8) -> RuntimeProvisioningCohort {
 
 fn admit_every_node() -> RuntimeProvisioningCohort {
     cohort(&[], 100)
-}
-
-/// A catalog row this binary can't parse. The schema refuses one, so drop its
-/// CHECK in this isolated database to stand in for it.
-async fn insert_unreadable_catalog(pool: &sqlx::PgPool) -> TestResult {
-    sqlx::query(sql!(
-        "ALTER TABLE runtime_environments
-         DROP CONSTRAINT runtime_environments_environment_ref_check"
-    ))
-    .execute(pool)
-    .await?;
-    insert_catalog(pool, "sha256:not-a-digest", false).await
 }
 
 /// Default e0, deprecated e1, blocked e2, legacy off.
@@ -366,7 +410,14 @@ async fn an_unreadable_catalog_omits_the_recipe_but_serves_the_policy() -> TestR
     let node_id = insert_worker(&fixture.db.pool).await?;
     write_policy(&fixture.db.pool).await?;
     write_catalog(&fixture.db.pool).await?;
-    insert_unreadable_catalog(&fixture.db.pool).await?;
+    // The catalog read fails: its pool can't hand out a connection.
+    let unreachable_catalog =
+        sqlx::PgPool::connect_lazy_with((*fixture.db.pool.connect_options()).clone());
+    unreachable_catalog.close().await;
+    fixture.service = fixture
+        .service
+        .clone()
+        .with_runtime_catalog_pool(unreachable_catalog);
 
     let response = fixture
         .service
@@ -548,9 +599,7 @@ async fn a_catalog_over_the_recipe_limit_omits_the_recipe_but_serves_the_policy(
     fixture.service.runtime_provisioning_cohort = admit_every_node();
     let node_id = insert_worker(&fixture.db.pool).await?;
     let count = u8::try_from(MAX_RECIPE_ENVIRONMENTS + 1)?;
-    for byte in 0..count {
-        insert_catalog(&fixture.db.pool, &environment(byte).to_string(), false).await?;
-    }
+    certify(&fixture.db.pool, (0..count).map(environment)).await?;
 
     let response = fixture
         .service
@@ -561,12 +610,7 @@ async fn a_catalog_over_the_recipe_limit_omits_the_recipe_but_serves_the_policy(
     assert!(response.execution_policy.is_some());
 
     // At the limit the recipe is served.
-    sqlx::query(sql!(
-        "UPDATE runtime_environments SET retired_at = now() WHERE environment_ref = $1"
-    ))
-    .bind(environment(0).to_string())
-    .execute(&fixture.db.pool)
-    .await?;
+    retire(&fixture.db.pool, environment(0)).await?;
     let response = fixture
         .service
         .get_node_runtime_desired_state(request(node_id))
@@ -689,9 +733,7 @@ async fn a_cluster_catalog_over_the_limit_still_serves_nodes_that_know_fewer() -
     fixture.service.runtime_provisioning_cohort = admit_every_node();
     // Two node builds, say two architectures, each certifying its own half.
     let count = u8::try_from(MAX_RECIPE_ENVIRONMENTS + 8)?;
-    for byte in 0..count {
-        insert_catalog(&fixture.db.pool, &environment(byte).to_string(), false).await?;
-    }
+    certify(&fixture.db.pool, (0..count).map(environment)).await?;
     let half: Vec<_> = (0..count)
         .filter(|byte| byte % 2 == 0)
         .map(environment)

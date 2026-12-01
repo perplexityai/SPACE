@@ -242,11 +242,7 @@ async fn a_registration_and_its_tag_land_on_the_digest_original(#[case] twins: b
     Ok(())
 }
 
-async fn release_count(pool: &sqlx::PgPool) -> TestResult<i64> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT count(*) FROM template_releases WHERE template_name = $1"
-    ))
-    .bind(TEMPLATE)
-    .fetch_one(pool)
-    .await?)
+/// How many releases `TEMPLATE`, present and unowned, has.
+async fn release_count(pool: &sqlx::PgPool) -> TestResult<usize> {
+    Ok(unowned_releases(pool, TEMPLATE).await?.len())
 }
