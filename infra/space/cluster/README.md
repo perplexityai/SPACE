@@ -140,10 +140,11 @@ copy for being idle: the copy stays in the node's cache until another path
 removes it, such as the sandbox's delete, a runtime upgrade that replaces the
 copy, or the node's replacement, so idle suspended sandboxes accumulate on the
 node's disk. To reclaim them, set
-`space-sandbox-manager-local.sandboxEviction` in your values file: `enabled`,
-`engageFraction`, `targetFraction`, `minIdleSecs`, `intervalSecs` and
-`reuploadMaxPerTick`. The chart's `templates/daemonset.yaml` renders them as the
-`SPACE_SBX_EVICT_*` variables. `EvictionConfig` in
+`space-sandbox-manager-local.sandboxEviction.enabled: true` in your values file,
+and any of `engageFraction`, `targetFraction`, `minIdleSecs`, `intervalSecs` and
+`reuploadMaxPerTick` you want to differ from the binary's defaults. The chart's
+`templates/daemonset.yaml` renders each one you set as its `SPACE_SBX_EVICT_*`
+variable; one you leave out keeps its default. `EvictionConfig` in
 `crates/l40_api/sbx/mgr/server/src/sandbox_eviction.rs` documents each one and
 its default, and the comments in the chart's `values-kind.yaml` explain the
 bench's choices. `install.sh` passes your file to the `space-builder` release
