@@ -901,7 +901,7 @@ async fn gone_node_give_up_fails_only_resident_rows_of_the_node() -> TestResult 
 
     let sink_on = sink_without_suspend(pool).with_fail_gone_node_stopped_residents(true);
     let flipped_on = sink_on
-        .fail_resident_sandboxes_on_gone_node(node_id, Some("uid-observed"))
+        .fail_resident_sandboxes_on_gone_node(node_id, Some(OBSERVED_UID))
         .await?;
     assert_eq!(flipped_on, super::GoneNodeResidentGiveup::complete(1));
     assert_eq!(row(pool, stopped_id.unwrap()).await?, given_up());

@@ -57,8 +57,12 @@ fn secs(secs: u64) -> TestResult<PositiveDuration> {
 /// of the suspended execution, which clears `active_node_id`, and the
 /// controller's `suspended` commit (see
 /// [`redrive_stranded_suspending_evacuations`]); no single production write
-/// leaves it, so it is seeded directly. `created`, which no writer in this
-/// release leaves, is written directly in the same shape.
+/// leaves it, so it is seeded directly. `created` is written directly in
+/// the same shape, for the gone-node give-up tests. Production leaves such
+/// a row when a node rolls an activation back to `created`
+/// (`pplx_space_sandbox_store::quarantine::converge_activation_rollback`):
+/// unplaced, no active node, its target node kept or backfilled from the
+/// active one.
 async fn insert_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
