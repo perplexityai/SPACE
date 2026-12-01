@@ -214,10 +214,11 @@ async fn state(pool: &PgPool, rollout: RolloutId, node: NodeId) -> TestResult<(E
 
 /// Catches a check that needs more than the saved stamp and due time, or
 /// issues again; a question bound to anything but the issued generation; an
-/// ask without exactly one wakeup, or one that keeps the lease, charges the
-/// attempt or leaves the item due; a lost reply replayed into a second
-/// question; a live round asked again, retimed or rewoken, or waited on
-/// with a charge or an immediate rescan; and one waited on before it's due.
+/// ask without exactly one wakeup, or one that keeps the lease, ends it after
+/// it lapsed, charges the attempt or leaves the item due; a lost reply
+/// replayed into a second question; a live round asked again, retimed or
+/// rewoken, or waited on with a charge or an immediate rescan; and one waited
+/// on before it's due.
 #[tokio::test(flavor = "current_thread")]
 async fn a_saved_due_check_asks_once_then_waits() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -243,6 +244,12 @@ async fn a_saved_due_check_asks_once_then_waits() -> TestResult {
     let issued = effects(&db.pool, rollout, node).await?;
 
     let target = due(&db.pool, rollout).await?;
+    let before = state(&db.pool, rollout, node).await?;
+    assert_eq!(
+        check_queued(&db.pool, &target, Queue::LapsesAfterAsking(LEASE)).await?,
+        Check::Refused(OpenRefusal::Lapsed)
+    );
+    assert_eq!(state(&db.pool, rollout, node).await?, before);
     let Check::Asked(question) = checked(&db.pool, &target).await? else {
         panic!("the due check didn't ask");
     };

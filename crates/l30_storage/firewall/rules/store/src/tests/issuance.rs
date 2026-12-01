@@ -43,6 +43,10 @@ enum Queue {
     /// far ahead on `clock_timestamp()`, as a long wait on its row could,
     /// leaving every stored time as it is.
     HeldAdvancesClock(Duration),
+    /// Queues, then runs every `clock_timestamp()` after the next this far
+    /// ahead, so the round is asked on a live lease and the lease ends on a
+    /// lapsed one.
+    LapsesAfterAsking(Duration),
     /// Queues, then adds a check, rolled back with the issuance, that a
     /// release violates.
     ThenBlocksRelease,
@@ -95,6 +99,38 @@ impl Wakeup for Queue {
                     "ALTER TABLE firewall_rules_rollout_items
                      ADD CONSTRAINT test_no_release CHECK (lease_token IS NOT NULL) NOT VALID"
                 ))
+                .execute((&mut *tx).into_sqlx())
+                .await?;
+                Ok(queued)
+            }
+            Self::LapsesAfterAsking(by) => {
+                // Shadows pg_catalog's function until `tx` ends; the test
+                // database is the test's own.
+                for statement in [
+                    sql!("CREATE SCHEMA IF NOT EXISTS stepped"),
+                    sql!(
+                        "CREATE OR REPLACE FUNCTION stepped.clock_timestamp()
+                         RETURNS timestamptz LANGUAGE plpgsql
+                         AS $$
+                         DECLARE ahead float8 := current_setting('stepped.secs')::float8;
+                         BEGIN
+                             PERFORM set_config('stepped.secs', current_setting('stepped.then'), true);
+                             RETURN pg_catalog.clock_timestamp() + make_interval(secs => ahead);
+                         END $$"
+                    ),
+                ] {
+                    sqlx::query(statement)
+                        .execute((&mut *tx).into_sqlx())
+                        .await?;
+                }
+                sqlx::query(sql!(
+                    "SELECT set_config('stepped.secs', '0', true),
+                            set_config('stepped.then', $1, true),
+                            set_config('search_path',
+                                       'stepped, pg_catalog, ' || current_setting('search_path'),
+                                       true)"
+                ))
+                .bind(by.as_secs_f64().to_string())
                 .execute((&mut *tx).into_sqlx())
                 .await?;
                 Ok(queued)

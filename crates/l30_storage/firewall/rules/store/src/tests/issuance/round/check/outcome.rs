@@ -330,7 +330,8 @@ async fn settled_answers_take_their_outcome() -> TestResult {
 
 /// Catches a charge that asks over a held trigger, reviving or resetting it,
 /// or that charges without the new round it pairs with; and a retry or a held
-/// wait that ends a lease lapsed while the wakeup or the hold waited.
+/// wait that ends a lease lapsed while the wakeup or the hold waited, or after
+/// the round was asked.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_wakeup_never_charges() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -352,6 +353,11 @@ async fn a_held_wakeup_never_charges() -> TestResult {
     let answered = state(&db.pool, rollout, node).await?;
     assert_eq!(
         check_queued(&db.pool, &target, Queue::ThenLapses).await?,
+        Check::Refused(OpenRefusal::Lapsed)
+    );
+    assert_eq!(state(&db.pool, rollout, node).await?, answered);
+    assert_eq!(
+        check_queued(&db.pool, &target, Queue::LapsesAfterAsking(LEASE)).await?,
         Check::Refused(OpenRefusal::Lapsed)
     );
     assert_eq!(state(&db.pool, rollout, node).await?, answered);

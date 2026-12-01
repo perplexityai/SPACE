@@ -41,12 +41,12 @@ use sqlx::{Connection, PgConnection};
 use time::OffsetDateTime;
 
 use crate::fetch::{PendingRound, non_negative};
-use crate::lease::stored_error;
+use crate::lease::{requeue_item, stored_error};
 use crate::report::{CensusV1, ReportV1, SlotV1};
 use crate::round::{Locked, Pending, Unasked, ask, lock_question};
 use crate::{
     CensusGap, ItemPhase, LeasedTarget, OpenRefusal, REPORT_MAX_AGE, Requeue, UnknownReason,
-    Wakeup, requeue, roll_back,
+    Wakeup, roll_back,
 };
 
 /// How a check paces and judges its node. No production values are approved.
@@ -343,7 +343,7 @@ async fn check(
             .execute(&mut **tx)
             .await?;
         }
-        return wait_held(tx, target, policy).await;
+        return wait(tx, target, policy, Wait::WakeHeld).await;
     }
     // The wakeup may wait on a trigger row past the deadline; the savepoint
     // keeps it out of the charge.
@@ -364,8 +364,7 @@ async fn check(
     let waiting = Requeue::Wait {
         next_check_in: policy.revisit_in,
     };
-    end_lease(tx, target, &waiting).await?;
-    Ok(Check::Asked(question))
+    end_lease(tx, target, &waiting, Check::Asked(question)).await
 }
 
 /// `document`'s answer, if it is about `locked`'s assignment and epoch. A
@@ -429,7 +428,7 @@ async fn charge(
     // A charge without a new round could be charged again on the same
     // evidence.
     if wakeup.held(&mut **tx, target.node_id).await? {
-        return wait_held(tx, target, policy).await;
+        return wait(tx, target, policy, Wait::WakeHeld).await;
     }
     let generation = judged.locked.assignment_generation;
     // Charged, so past any deadline.
@@ -440,12 +439,12 @@ async fn charge(
         next_check_in: policy.revisit_in,
         error: Some(unproven.to_string()),
     };
-    end_lease(tx, target, &retry).await?;
-    Ok(Check::Retried {
+    let retried = Check::Retried {
         unproven,
         asked,
         attempts: judged.attempts,
-    })
+    };
+    end_lease(tx, target, &retry, retried).await
 }
 
 enum Outcome {
@@ -505,27 +504,6 @@ async fn finish(
     })
 }
 
-/// Whether `target`'s lease is live at a clock reading after any lock wait;
-/// the item lock keeps its token as judged.
-async fn lease_live(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    target: &LeasedTarget,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT lease_expires_at > clock_timestamp()
-         FROM firewall_rules_rollout_items
-         WHERE rollout_id = $1
-           AND node_id = $2
-           AND lease_token = $3"
-    ))
-    .bind(target.rollout_id)
-    .bind(target.node_id)
-    .bind(target.lease_token)
-    .fetch_optional(&mut **tx)
-    .await
-    .map(|live| live == Some(true))
-}
-
 /// Whether `target` is past its attempt deadline at a new clock reading. The
 /// item lock keeps its stamp as judged.
 async fn past_deadline(
@@ -546,19 +524,6 @@ async fn past_deadline(
     .await
 }
 
-/// `held` may have waited on the trigger row past the lease, and `requeue`
-/// doesn't judge expiry.
-async fn wait_held(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    target: &LeasedTarget,
-    policy: &CheckPolicy,
-) -> Result<Check, sqlx::Error> {
-    if !lease_live(tx, target).await? {
-        return Ok(Check::Refused(OpenRefusal::Lapsed));
-    }
-    wait(tx, target, policy, Wait::WakeHeld).await
-}
-
 async fn wait(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     target: &LeasedTarget,
@@ -568,22 +533,22 @@ async fn wait(
     let waiting = Requeue::Wait {
         next_check_in: policy.revisit_in,
     };
-    end_lease(tx, target, &waiting).await?;
-    Ok(Check::Waiting(wait))
+    end_lease(tx, target, &waiting, Check::Waiting(wait)).await
 }
 
-/// Under the item lock held since the opener's locks; the caller rolls back
-/// on error, so a round never commits without the requeue it pairs with.
+/// End the lease as `ending`, returning `ended`. Any wait since the judgment
+/// may have outlasted the lease, and under the item lock held since the
+/// opener's locks only that matches no row. The caller rolls back a refusal or
+/// an error, so a round never commits without the requeue it pairs with.
 async fn end_lease(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     target: &LeasedTarget,
     ending: &Requeue,
-) -> Result<(), sqlx::Error> {
-    if requeue(&mut **tx, target, ending).await? {
-        return Ok(());
-    }
-    Err(sqlx::Error::Protocol(format!(
-        "firewall rules item {}/{} was checked but didn't requeue",
-        target.rollout_id, target.node_id
-    )))
+    ended: Check,
+) -> Result<Check, sqlx::Error> {
+    Ok(if requeue_item(&mut **tx, target, ending, true).await? {
+        ended
+    } else {
+        Check::Refused(OpenRefusal::Lapsed)
+    })
 }
