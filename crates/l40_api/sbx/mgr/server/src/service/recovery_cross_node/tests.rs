@@ -1911,6 +1911,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
             .run_cross_node_restore(CrossNodeRestoreRequest {
                 sandbox_id: "not-a-sandbox-id",
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
+                storage_class: crate::metrics::snapshot::StorageClassTag::Default,
                 execution_generation: None,
                 activation_attempt_id: None,
                 recovery: None,
@@ -1935,6 +1936,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
             .run_cross_node_restore(CrossNodeRestoreRequest {
                 sandbox_id: &valid_id,
                 storage_uri: Some("not a storage uri"),
+                storage_class: crate::metrics::snapshot::StorageClassTag::Default,
                 execution_generation: None,
                 activation_attempt_id: None,
                 recovery: None,
@@ -2074,6 +2076,7 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
             .run_cross_node_restore(CrossNodeRestoreRequest {
                 sandbox_id: &sandbox_id,
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
+                storage_class: crate::metrics::snapshot::StorageClassTag::Default,
                 execution_generation: Some(generation(7)),
                 activation_attempt_id: Some(attempt(3)),
                 recovery: None,
@@ -2112,6 +2115,7 @@ async fn foreground_cross_node_restore_refuses_while_staging_is_held() {
         service.run_cross_node_restore(CrossNodeRestoreRequest {
             sandbox_id: &sandbox_id,
             storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
+            storage_class: crate::metrics::snapshot::StorageClassTag::Default,
             execution_generation: Some(generation(7)),
             activation_attempt_id: Some(attempt(1)),
             recovery: None,
@@ -2291,6 +2295,7 @@ async fn rowless_restore_keeps_a_superseded_scope_it_cannot_retire() {
             .run_cross_node_restore(CrossNodeRestoreRequest {
                 sandbox_id: &sandbox_id,
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
+                storage_class: crate::metrics::snapshot::StorageClassTag::Default,
                 execution_generation: Some(generation(7)),
                 activation_attempt_id: Some(attempt(3)),
                 recovery: None,

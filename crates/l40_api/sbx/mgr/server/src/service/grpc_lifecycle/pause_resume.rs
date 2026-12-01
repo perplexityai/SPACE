@@ -542,6 +542,7 @@ impl SandboxManagerService {
                 target_state,
                 suspend_restore_storage_uri: start_context.suspend_restore_storage_uri.clone(),
                 suspend_restore_source_node: start_context.suspend_restore_source_node.clone(),
+                suspend_restore_storage_class: start_context.suspend_restore_storage_class,
                 expected_local_artifact_id: start_context.expected_local_artifact_id.clone(),
                 requested_space_api_route_identity: Some(space_api_route_identity.clone()),
                 space_api_route_identity,
@@ -685,6 +686,7 @@ impl SandboxManagerService {
                 target_state: req.target_state,
                 suspend_restore_storage_uri: start.suspend_restore_storage_uri.clone(),
                 suspend_restore_source_node: start.suspend_restore_source_node.clone(),
+                suspend_restore_storage_class: start.suspend_restore_storage_class,
                 expected_local_artifact_id: start.expected_local_artifact_id.clone(),
                 route_identity: space_api_route_identity_to_wire(&start.space_api_route_identity),
                 operation_activation_attempt_id: start

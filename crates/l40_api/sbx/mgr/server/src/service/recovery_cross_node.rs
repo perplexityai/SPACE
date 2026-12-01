@@ -354,6 +354,7 @@ pub(super) enum CrossNodeRestoreTarget {
 pub(super) struct CrossNodeRestoreRequest<'a> {
     pub(super) sandbox_id: &'a str,
     pub(super) storage_uri: Option<&'a str>,
+    pub(super) storage_class: crate::metrics::snapshot::StorageClassTag,
     pub(super) execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     pub(super) activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     pub(super) recovery: Option<QuarantineRecoveryContext<'a>>,
@@ -1184,6 +1185,7 @@ impl SandboxManagerService {
         let restore = self.run_cross_node_restore(CrossNodeRestoreRequest {
             sandbox_id: &sandbox_id,
             storage_uri: Some(&plan.storage_uri),
+            storage_class: crate::metrics::snapshot::StorageClassTag::Default,
             execution_generation: Some(plan.execution_generation),
             activation_attempt_id: None,
             recovery: Some(QuarantineRecoveryContext {
@@ -1355,6 +1357,7 @@ impl SandboxManagerService {
         let CrossNodeRestoreRequest {
             sandbox_id,
             storage_uri,
+            storage_class,
             execution_generation,
             activation_attempt_id,
             recovery,
@@ -1845,6 +1848,7 @@ impl SandboxManagerService {
                 staged.meta.rootfs_diff_format.as_deref(),
             ),
             staged.meta.encrypted,
+            storage_class,
             "pull_metadata",
             stage_started_at,
         );
@@ -1899,6 +1903,7 @@ impl SandboxManagerService {
             "cross_node",
             codec,
             staged.meta.encrypted,
+            storage_class,
             "repopulate_row",
             repopulate_started_at,
         );
@@ -2157,6 +2162,7 @@ impl SandboxManagerService {
             "cross_node",
             codec,
             staged.meta.encrypted,
+            storage_class,
             "pull_rootfs",
             phase2_started_at,
         );

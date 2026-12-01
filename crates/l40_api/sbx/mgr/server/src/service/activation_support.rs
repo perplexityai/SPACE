@@ -49,6 +49,8 @@ pub(super) struct WakeStartConfig {
     pub(super) target_state: SandboxState,
     pub(super) suspend_restore_storage_uri: Option<String>,
     pub(super) suspend_restore_source_node: Option<String>,
+    /// `WakeStartContext.suspend_restore_storage_class`, forwarded as is.
+    pub(super) suspend_restore_storage_class: Option<i32>,
     /// Which artifact `suspend_restore_storage_uri` resolves to, forwarded to
     /// the delegated `Start` so a stopped target can be checked locally.
     pub(super) expected_local_artifact_id: Option<String>,
@@ -78,6 +80,7 @@ impl Default for WakeStartConfig {
             target_state: SandboxState::Started,
             suspend_restore_storage_uri: None,
             suspend_restore_source_node: None,
+            suspend_restore_storage_class: None,
             expected_local_artifact_id: None,
             requested_space_api_route_identity: None,
             space_api_route_identity: SpaceApiRouteIdentity::default(),

@@ -40,6 +40,13 @@
 //! emits a consistent codec dimension across its `started`, per-step
 //! `step.duration_ms`, terminal `completed` / `failed`, and per-artifact
 //! `bytes` records.
+//!
+//! ## Storage class dimension
+//!
+//! Restore metrics also carry `storage_class:hot|cold|default`: the class
+//! recorded for the location the restore reads from, as the start request
+//! names it. `default` is a location with no recorded class, a restore with
+//! no remote source, or a sender that names none.
 
 use std::time::Instant;
 
@@ -206,11 +213,23 @@ pub fn fork_copy_queue_wait(started_at: Instant) {
 }
 
 metric_vocabulary! {
-    /// Requested destination tier on a fork copy transfer.
-    ForkCopyStorageClass {
+    /// The `storage_class` tag: a fork copy's requested destination tier, or
+    /// the recorded tier of the location a restore reads from.
+    StorageClassTag {
         Hot => "hot",
         Cold => "cold",
+        /// No class named, or the wire's unspecified value.
         Default => "default",
+    }
+}
+
+impl From<ForkDiskStorageClass> for StorageClassTag {
+    fn from(class: ForkDiskStorageClass) -> Self {
+        match class {
+            ForkDiskStorageClass::Hot => Self::Hot,
+            ForkDiskStorageClass::Cold => Self::Cold,
+            ForkDiskStorageClass::Unspecified => Self::Default,
+        }
     }
 }
 
@@ -222,11 +241,7 @@ pub fn fork_copy_transfer(
     disk_storage_class: Option<ForkDiskStorageClass>,
     started_at: Instant,
 ) {
-    let storage_class = match disk_storage_class {
-        Some(ForkDiskStorageClass::Hot) => ForkCopyStorageClass::Hot,
-        Some(ForkDiskStorageClass::Cold) => ForkCopyStorageClass::Cold,
-        Some(ForkDiskStorageClass::Unspecified) | None => ForkCopyStorageClass::Default,
-    };
+    let storage_class = disk_storage_class.map_or(StorageClassTag::Default, StorageClassTag::from);
     timing_ms(
         "snapshot.fork_copy.transfer_duration_ms",
         elapsed_ms(started_at),
@@ -375,27 +390,40 @@ pub fn backup_marker_repair_unidentifiable(reason: &str, count: u64) {
 
 /// Emit at the start of a restore flow. Pair with exactly one of
 /// [`restore_completed`] or [`restore_failed`].
-pub fn restore_started(kind: &str, codec: &str, encrypted: bool) {
+pub fn restore_started(kind: &str, codec: &str, encrypted: bool, storage_class: StorageClassTag) {
     counter(
         "snapshot.restore.started",
         1,
-        &[
-            restore_kind_tag(kind),
-            codec_tag(codec),
-            encrypted_tag(encrypted),
-        ],
+        &restore_tags(kind, codec, encrypted, storage_class),
     );
+}
+
+fn restore_tags(
+    kind: &str,
+    codec: &str,
+    encrypted: bool,
+    storage_class: StorageClassTag,
+) -> [String; 4] {
+    [
+        restore_kind_tag(kind),
+        codec_tag(codec),
+        encrypted_tag(encrypted),
+        tag("storage_class", storage_class),
+    ]
 }
 
 /// Emit at the end of a named step within restore. See the catalog for the
 /// step vocabulary.
-pub fn restore_step(kind: &str, codec: &str, encrypted: bool, step: &str, started_at: Instant) {
-    let tags = [
-        restore_kind_tag(kind),
-        codec_tag(codec),
-        encrypted_tag(encrypted),
-        tag("step", step),
-    ];
+pub fn restore_step(
+    kind: &str,
+    codec: &str,
+    encrypted: bool,
+    storage_class: StorageClassTag,
+    step: &str,
+    started_at: Instant,
+) {
+    let mut tags = restore_tags(kind, codec, encrypted, storage_class).to_vec();
+    tags.push(tag("step", step));
     timing_ms(
         "snapshot.restore.step.duration_ms",
         elapsed_ms(started_at),
@@ -404,13 +432,15 @@ pub fn restore_step(kind: &str, codec: &str, encrypted: bool, step: &str, starte
 }
 
 /// Emit on successful completion of the restore flow.
-pub fn restore_completed(kind: &str, codec: &str, encrypted: bool, started_at: Instant) {
-    let tags = [
-        restore_kind_tag(kind),
-        codec_tag(codec),
-        encrypted_tag(encrypted),
-        tag("result", "success"),
-    ];
+pub fn restore_completed(
+    kind: &str,
+    codec: &str,
+    encrypted: bool,
+    storage_class: StorageClassTag,
+    started_at: Instant,
+) {
+    let mut tags = restore_tags(kind, codec, encrypted, storage_class).to_vec();
+    tags.push(tag("result", "success"));
     counter("snapshot.restore.completed", 1, &tags);
     timing_ms(
         "snapshot.restore.duration_ms",
@@ -454,11 +484,18 @@ pub fn restore_failed(
     kind: &str,
     codec: &str,
     encrypted: bool,
+    storage_class: StorageClassTag,
     step: &str,
     reason: &str,
     started_at: Instant,
 ) {
-    restore_failed_tagged(kind, codec, encrypted, step, reason, None, started_at);
+    restore_failed_tagged(
+        restore_tags(kind, codec, encrypted, storage_class),
+        step,
+        reason,
+        None,
+        started_at,
+    );
 }
 
 /// [`restore_failed`] for a stage-in failure no specific `reason` covers:
@@ -467,13 +504,12 @@ pub fn restore_stage_failed(
     kind: &str,
     codec: &str,
     encrypted: bool,
+    storage_class: StorageClassTag,
     error_kind: RestoreStageErrorKind,
     started_at: Instant,
 ) {
     restore_failed_tagged(
-        kind,
-        codec,
-        encrypted,
+        restore_tags(kind, codec, encrypted, storage_class),
         "stage",
         "stage_failed",
         Some(error_kind),
@@ -482,32 +518,22 @@ pub fn restore_stage_failed(
 }
 
 fn restore_failed_tagged(
-    kind: &str,
-    codec: &str,
-    encrypted: bool,
+    base: [String; 4],
     step: &str,
     reason: &str,
     error_kind: Option<RestoreStageErrorKind>,
     started_at: Instant,
 ) {
-    let mut tags = vec![
-        restore_kind_tag(kind),
-        codec_tag(codec),
-        encrypted_tag(encrypted),
-        tag("step", step),
-        tag("reason", reason),
-    ];
+    let mut tags = base.to_vec();
+    tags.extend([tag("step", step), tag("reason", reason)]);
     tags.extend(error_kind.map(|kind| tag("error_kind", kind)));
     counter("snapshot.restore.failed", 1, &tags);
+    let mut duration_tags = base.to_vec();
+    duration_tags.push(tag("result", "failure"));
     timing_ms(
         "snapshot.restore.duration_ms",
         elapsed_ms(started_at),
-        &[
-            restore_kind_tag(kind),
-            codec_tag(codec),
-            encrypted_tag(encrypted),
-            tag("result", "failure"),
-        ],
+        &duration_tags,
     );
 }
 
@@ -617,3 +643,6 @@ pub fn scheduler_capture_skipped(reason: SchedulerCaptureSkip) {
 pub fn scheduler_unowned_staging(count: usize) {
     gauge("snapshot.scheduler.unowned_staging", count as f64, &[]);
 }
+
+#[cfg(test)]
+mod tests;
