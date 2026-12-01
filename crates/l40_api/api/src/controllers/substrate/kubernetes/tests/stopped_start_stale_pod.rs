@@ -21,25 +21,38 @@ async fn a_start_that_meets_a_stale_pod_keeps_the_stopped_sandbox_on_its_node() 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "stopped").await?;
+    insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
     let node_id = insert_kubernetes_worker_node(&pool).await?;
-    sqlx::query("UPDATE sandboxes SET active_node_id = $2 WHERE id = $1")
-        .bind(sandbox_id)
-        .bind(node_id)
-        .execute(&pool)
-        .await?;
-    // The execution the stop left active: created before the stop, and
-    // recording no node, so only the row's placement says where the disk is.
+    pplx_space_sandbox_store::create::record_created_placement(&pool, sandbox_id, node_id).await?;
+    // The execution the stop left active: claimed before the stop, its pod
+    // recorded, and recording no node, so only the row's placement says
+    // where the disk is.
     let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
-    insert_k8s_execution(&pool, sandbox_id, 1, &pod_name, "uid-stale", None, true).await?;
-    sqlx::query(
-        "UPDATE sandbox_k8s_executions
-            SET created_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1",
+    pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
+        &pool, sandbox_id, 1, &pod_name, "space",
     )
-    .bind(sandbox_id)
-    .execute(&pool)
-    .await?;
+    .await?
+    .ok_or("the execution claim conflicted")?;
+    if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+        &pool,
+        sandbox_id,
+        1,
+        Some("uid-stale"),
+        None,
+    )
+    .await?
+    {
+        return Err("no execution to record the pod on".into());
+    }
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        &pool,
+        sandbox_id,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+    )
+    .await?
+    {
+        return Err("no started row to stamp stopped".into());
+    }
     let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
     // The reflector is empty, so the stale pod is a cache miss; the apiserver
     // answers the first POST 409 and GETs back a `Succeeded` pod at the name.

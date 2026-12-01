@@ -173,13 +173,12 @@ async fn pre_wake_restore_annotation_get_503_keeps_restoring_and_releases_lease(
     let initial_token = initial_claim
         .restore_lease_token()
         .expect("fresh restore claim carries a lease token");
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    // The attempt exits, releasing its lease.
+    pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
+        &db.pool,
+        sandbox_id,
+        initial_token,
+    )
     .await?;
     let exec = substrate
         .store

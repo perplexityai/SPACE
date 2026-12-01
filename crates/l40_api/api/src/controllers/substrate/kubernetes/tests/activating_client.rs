@@ -9,7 +9,6 @@ use pplx_space_sandbox_model::{
     SandboxActivationAttemptId, SandboxId, SandboxTransitionTargetState,
 };
 use pplx_space_sandbox_pod::SANDBOX_CLIENT_ID_LABEL;
-use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use uuid::Uuid;
 
@@ -47,16 +46,52 @@ async fn sandbox_with_a_lost_background_execution(pool: &sqlx::PgPool) -> TestRe
         artifact_id,
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active)
-         VALUES
-             ($1, 2, 'space-sbx-missing-g2', 'space', 'missing-pod-uid', 'recovering', TRUE)"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
+    insert_recovering_execution(
+        pool,
+        sandbox_id,
+        2,
+        "space-sbx-missing-g2",
+        "missing-pod-uid",
+        None,
+    )
     .await?;
     Ok(sandbox_id)
+}
+
+/// Seed `sandbox_id`'s active execution at `generation` as a started
+/// recovery leaves it: each earlier generation replaced, this one's pod
+/// recorded, and its recovery claimed. Fails when a step matches no row.
+async fn insert_recovering_execution(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    generation: i64,
+    pod_name: &str,
+    pod_uid: &str,
+    pod_ip: Option<&str>,
+) -> TestResult {
+    use pplx_space_sandbox_store::k8s_executions::{claim, materialize, retire, started_recovery};
+
+    for replaced in 1..generation {
+        let replaced_pod = format!("{pod_name}-replaced-g{replaced}");
+        claim::insert_creating_claim(pool, sandbox_id, replaced, &replaced_pod, "space")
+            .await?
+            .ok_or("an earlier generation's claim conflicted")?;
+        if !retire::finish_generation(pool, sandbox_id, replaced, "replaced").await? {
+            return Err("no earlier generation to replace".into());
+        }
+    }
+    claim::insert_creating_claim(pool, sandbox_id, generation, pod_name, "space")
+        .await?
+        .ok_or("the execution claim conflicted")?;
+    if !materialize::record_pod_metadata(pool, sandbox_id, generation, Some(pod_uid), pod_ip)
+        .await?
+    {
+        return Err("no execution to record the pod on".into());
+    }
+    started_recovery::claim(pool, sandbox_id, generation, false, 60)
+        .await?
+        .ok_or("the recovery claim found no execution")?;
+    Ok(())
 }
 
 /// The age limit the execution status read takes for its `create_age_expired`
@@ -342,16 +377,25 @@ async fn a_record_only_repair_leaves_the_execution_state_alone() -> TestResult {
     let mut tx = pool.begin().await?;
     record_activating_client(&mut tx, sandbox_id, "stale-client").await?;
     tx.commit().await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip, state, active)
-         VALUES ($1, 1, $2, 'space', 'tracked-pod-uid', '127.0.0.1'::INET,
-                 'recovery_failed', TRUE)"
-    ))
-    .bind(sandbox_id)
-    .bind(pod_name)
-    .execute(&pool)
+    insert_recovering_execution(
+        &pool,
+        sandbox_id,
+        1,
+        pod_name,
+        "tracked-pod-uid",
+        Some("127.0.0.1"),
+    )
     .await?;
+    pplx_space_sandbox_store::k8s_executions::started_recovery::fail(
+        &pool,
+        sandbox_id,
+        1,
+        "recovery_failed",
+        "recovering",
+        None,
+    )
+    .await?
+    .ok_or("no recovery to fail")?;
     let pod = Pod {
         metadata: kube::api::ObjectMeta {
             name: Some(pod_name.to_string()),

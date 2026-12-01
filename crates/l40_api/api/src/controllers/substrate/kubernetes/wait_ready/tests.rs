@@ -6,7 +6,6 @@ use axum::http::{Method, StatusCode};
 use k8s_openapi::api::core::v1::{Node, NodeAddress, NodeStatus, Pod, PodCondition};
 use kube::runtime::watcher::Event;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
 
 use super::super::adapter_characterization_tests::sandbox_pod;
 use super::super::pod_reflector::{PodEventSignal, PodEvents};
@@ -93,24 +92,41 @@ fn apply_pod(
     let _ = events_tx.send(PodEventSignal::Pod(pod_name.to_string()));
 }
 
+/// Seed generation 1's active execution as a create claims it: `creating`
+/// with no pod, or, with a pod UID, `recovering` with its pod recorded.
 async fn insert_execution_state(
     pool: &PgPool,
     sandbox_id: SandboxId,
     pod_name: &str,
     pod_uid: Option<&str>,
     state: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active)
-         VALUES ($1, 1, $2, 'space', $3, $4, TRUE)"
-    ))
-    .bind(sandbox_id)
-    .bind(pod_name)
-    .bind(pod_uid)
-    .bind(state)
-    .execute(pool)
-    .await?;
+) -> Result<(), BoxError> {
+    use pplx_space_sandbox_store::k8s_executions::{claim, materialize, transition};
+
+    claim::insert_creating_claim(pool, sandbox_id, 1, pod_name, "space")
+        .await?
+        .ok_or("the execution claim conflicted")?;
+    if state == "recovering"
+        && transition::compare_and_set_active_state(pool, sandbox_id, 1, "recovering", "creating")
+            .await?
+            != 1
+    {
+        return Err("no creating claim to mark recovering".into());
+    }
+    if pod_uid.is_some()
+        && !materialize::record_pod_metadata(pool, sandbox_id, 1, pod_uid, None).await?
+    {
+        return Err("no execution to record the pod on".into());
+    }
+    let seeded = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 1)
+        .ok_or("no generation-1 execution")?
+        .state;
+    if seeded != state {
+        return Err(format!("seeded {seeded}, not {state}").into());
+    }
     Ok(())
 }
 
@@ -469,15 +485,16 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
         (ip, source),
         (PodIp::parse("192.0.2.99")?, PodIpSource::Published)
     );
-    let (stored_uid, stored_ip, stored_state): (Option<String>, Option<String>, String) =
-        sqlx::query_as(sql!(
-            "SELECT pod_uid, host(pod_ip), state
-             FROM sandbox_k8s_executions
-             WHERE sandbox_id = $1 AND generation = 1 AND active"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let execution = pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 1 && execution.active)
+        .ok_or("no active generation-1 execution")?;
+    let (stored_uid, stored_ip, stored_state) = (
+        execution.pod_uid.map(|uid| uid.as_str().to_owned()),
+        execution.pod_ip,
+        execution.state,
+    );
     assert_eq!(stored_uid.as_deref(), Some(pod_uid));
     assert_eq!(stored_ip.as_deref(), Some("192.0.2.99"));
     assert_eq!(

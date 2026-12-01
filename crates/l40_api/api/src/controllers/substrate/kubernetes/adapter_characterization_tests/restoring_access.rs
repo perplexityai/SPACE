@@ -30,42 +30,79 @@ struct Restoring {
     substrate: KubernetesSubstrate,
     pod_name: String,
     sandbox: Sandbox,
-    lease_token: Uuid,
+    /// The user restore's lease token; `None` for a drain's evacuation
+    /// restore, which the marker fences instead.
+    lease_token: Option<Uuid>,
     kube_log: KubeLog,
     worker: ScriptedWorker,
 }
 
+/// Who holds the `restoring` row.
+#[derive(Debug, Clone, Copy)]
+enum RestoreOwner {
+    /// A user restore whose lease is live.
+    LiveLease,
+    /// A user restore whose lease lapsed: the row has no live owner.
+    LapsedLease,
+    /// A drain's evacuation restore, fenced by the evacuation marker.
+    Evacuation,
+}
+
+/// Whether the restore's pod is up yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestorePod {
+    /// `running` with the pod's UID and IP.
+    Routable,
+    /// Still `creating`, with no pod recorded.
+    Unresolved,
+}
+
+/// The lease a user restore takes, in seconds.
+const RESTORE_LEASE_SECS: i64 = 120;
+
 /// A `restoring` sandbox whose restore pod is up, routable and dialable: its
-/// execution is `running` with the pod's IP. `lease` is how long the restore
-/// lease another request holds has left; a lapsed one leaves no owner.
+/// execution is `running` with the pod's IP.
 async fn restoring_with_live_pod(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    lease: &str,
+    owner: RestoreOwner,
 ) -> Result<Restoring, BoxError> {
-    insert_test_sandbox_row(pool, sandbox_id, "restoring").await?;
-    let lease_token = Uuid::now_v7();
+    restoring_with_pod(pool, sandbox_id, owner, RestorePod::Routable).await
+}
+
+/// A `restoring` sandbox held by `owner`, its restore pod at `pod`, claimed
+/// through the restore's own writes.
+async fn restoring_with_pod(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    owner: RestoreOwner,
+    pod: RestorePod,
+) -> Result<Restoring, BoxError> {
+    let lease_token = match owner {
+        RestoreOwner::LiveLease | RestoreOwner::LapsedLease => {
+            Some(user_restoring_row(pool, sandbox_id, owner).await?)
+        }
+        RestoreOwner::Evacuation => {
+            evacuation_restoring_row(pool, sandbox_id).await?;
+            None
+        }
+    };
     let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() + $2::interval,
-                restore_lease_token = $3
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(lease)
-    .bind(lease_token)
-    .execute(pool)
-    .await?;
-    insert_execution(
-        pool,
-        sandbox_id,
-        ExecutionSeed {
-            pod_ip: Some(POD_IP),
-            ..ExecutionSeed::running(&pod_name, POD_UID)
+    let seed = ExecutionSeed {
+        pod_ip: Some(POD_IP),
+        ..ExecutionSeed::running(&pod_name, POD_UID)
+    };
+    let seed = match pod {
+        RestorePod::Routable => seed,
+        RestorePod::Unresolved => ExecutionSeed {
+            pod_uid: None,
+            pod_ip: None,
+            k8s_node_name: None,
+            state: "creating",
+            ..seed
         },
-    )
-    .await?;
+    };
+    insert_execution(pool, sandbox_id, seed).await?;
     let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
     let (client, kube_log) = scripted_kube_client(|request| match request.method {
         Method::GET => kube_status(StatusCode::NOT_FOUND, "NotFound"),
@@ -97,23 +134,174 @@ async fn restoring_with_live_pod(
     })
 }
 
+/// A user restore of a `suspended` sandbox, its lease live or, for
+/// [`RestoreOwner::LapsedLease`], released so nothing owns the row. Returns
+/// the lease token.
+async fn user_restoring_row(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    owner: RestoreOwner,
+) -> Result<Uuid, BoxError> {
+    use pplx_space_sandbox_store::restore_lease;
+
+    insert_test_sandbox_row(pool, sandbox_id, "suspended").await?;
+    let lease_token = Uuid::now_v7();
+    restore_lease::claim_user_restore(
+        pool,
+        sandbox_id,
+        RESTORE_LEASE_SECS,
+        lease_token,
+        RESTORE_LEASE_SECS,
+        None,
+    )
+    .await?
+    .ok_or("the restore claim lost")?;
+    if matches!(owner, RestoreOwner::LapsedLease) {
+        restore_lease::release_user_restore_lease(pool, sandbox_id, lease_token).await?;
+    }
+    Ok(lease_token)
+}
+
+/// A drain's evacuation of a `started` sandbox off a force-draining node:
+/// suspended under the evacuation marker, then claimed for its restore.
+async fn evacuation_restoring_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    use pplx_space_sandbox_store::{create, drain, restore_lease};
+
+    let node_id = register_worker_node(pool).await?;
+    let draining = pplx_space_node_registration_store::drain_write::update_drain_columns(
+        pool,
+        node_id,
+        pplx_space_node_registration_store::drain_write::DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(pplx_space_node_model::NodeDrainMode::Forced),
+        },
+    )
+    .await?;
+    if !draining {
+        return Err("no node to drain".into());
+    }
+    insert_test_sandbox_row(pool, sandbox_id, "started").await?;
+    create::record_created_placement(pool, sandbox_id, node_id).await?;
+    if !drain::claim_evacuation_suspend(pool, sandbox_id, node_id, SandboxLifecycle::Started)
+        .await?
+    {
+        return Err("the evacuation suspend claim lost".into());
+    }
+    drain::commit_evacuation_suspend(pool, sandbox_id).await?;
+    restore_lease::claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
+        .await?
+        .ok_or("the evacuation restore claim lost")?;
+    Ok(())
+}
+
+/// How the restore's owner finishes it.
+#[derive(Debug, Clone, Copy)]
+enum RestoreCompletion {
+    /// The user restore commits `started` under its lease token.
+    UserRestore(Uuid),
+    /// The drain finalizes its evacuation restore.
+    Evacuation,
+}
+
+impl Restoring {
+    fn completion(&self) -> RestoreCompletion {
+        self.lease_token.map_or(
+            RestoreCompletion::Evacuation,
+            RestoreCompletion::UserRestore,
+        )
+    }
+}
+
+/// Finish the restore as its owner does.
+async fn complete_restore(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    completion: RestoreCompletion,
+) -> TestResult {
+    let completed = match completion {
+        RestoreCompletion::UserRestore(lease_token) => {
+            pplx_space_sandbox_store::restore_lease::complete_owned_user_restore(
+                pool,
+                sandbox_id,
+                lease_token,
+            )
+            .await?
+        }
+        RestoreCompletion::Evacuation => {
+            pplx_space_sandbox_store::drain::finalize_evacuation_restore(
+                pool,
+                sandbox_id,
+                pplx_space_sandbox_model::SandboxLifecycle::Started,
+            )
+            .await?
+        }
+    };
+    if !completed {
+        return Err("the restore's completion matched no row".into());
+    }
+    Ok(())
+}
+
 /// The restore's owner finishes it after `delay`.
 fn complete_restore_after(
     pool: &PgPool,
     sandbox_id: SandboxId,
+    completion: RestoreCompletion,
     delay: Duration,
 ) -> tokio::task::JoinHandle<Result<(), BoxError>> {
     let pool = pool.clone();
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
-        Ok(())
+        complete_restore(&pool, sandbox_id, completion).await
     })
+}
+
+/// Register [`WORKER_NODE`] as a ready Kubernetes worker, as node sync does,
+/// under the UID the test apiserver reports for it, and return its id.
+async fn register_worker_node(pool: &PgPool) -> Result<pplx_space_accounts::NodeId, BoxError> {
+    use crate::test_support::kubernetes::{POD_IP, WORKER_NODE};
+
+    let node_id = pplx_space_k8s_node_id::space_k8s_node_id(WORKER_NODE, "worker");
+    let uid = format!("{WORKER_NODE}-uid");
+    let mut tx = pool.begin().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: WORKER_NODE,
+            uid: &uid,
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some(POD_IP),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    if !registered {
+        return Err("the node registration wrote nothing".into());
+    }
+    tx.commit().await?;
+    Ok(node_id)
+}
+
+/// Place the restoring sandbox on the worker node its restore pod was
+/// scheduled on, as tracking the pod does, and return the node's id.
+async fn place_restore_pod(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> Result<pplx_space_accounts::NodeId, BoxError> {
+    let node_id = register_worker_node(pool).await?;
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(&mut *tx, sandbox_id, node_id)
+        .await?;
+    tx.commit().await?;
+    Ok(node_id)
 }
 
 fn access_identity() -> SandboxApiMetricIdentity {
@@ -140,8 +328,13 @@ async fn access_on_a_restoring_sandbox_joins_the_restore_before_dialing() -> Tes
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, "120 seconds").await?;
-    let owner = complete_restore_after(&db.pool, sandbox_id, Duration::from_millis(300));
+    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::LiveLease).await?;
+    let owner = complete_restore_after(
+        &db.pool,
+        sandbox_id,
+        restoring.completion(),
+        Duration::from_millis(300),
+    );
 
     let client = restoring
         .substrate
@@ -180,7 +373,10 @@ async fn a_restore_run_that_completes_before_started_is_dialed_only_once_started
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, "-1 hour").await?;
+    let restoring =
+        restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::LapsedLease).await?;
+    // Time passing: the restore's execution last did work an hour ago, past
+    // the execution-ownership TTL, so nothing but the run owns the restore.
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
             SET updated_at = NOW() - INTERVAL '1 hour'
@@ -240,7 +436,12 @@ async fn a_restore_run_that_completes_before_started_is_dialed_only_once_started
     // Let the request reach the run and join it, then finish the run.
     tokio::time::sleep(Duration::from_millis(300)).await;
     release.notify_one();
-    let owner = complete_restore_after(&db.pool, sandbox_id, Duration::from_millis(300));
+    let owner = complete_restore_after(
+        &db.pool,
+        sandbox_id,
+        restoring.completion(),
+        Duration::from_millis(300),
+    );
 
     let (client, lifecycle_at_return) = request.await?;
     owner.await??;
@@ -263,8 +464,8 @@ async fn a_restore_that_finished_before_the_join_is_dialed() -> TestResult {
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, "120 seconds").await?;
-    complete_restore_after(&db.pool, sandbox_id, Duration::ZERO).await??;
+    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::LiveLease).await?;
+    complete_restore_after(&db.pool, sandbox_id, restoring.completion(), Duration::ZERO).await??;
 
     let client = restoring
         .substrate
@@ -291,7 +492,7 @@ async fn access_on_a_restoring_sandbox_is_refused_retryably_when_the_restore_lin
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, "120 seconds").await?;
+    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::LiveLease).await?;
 
     let error = restoring
         .substrate
@@ -319,8 +520,13 @@ async fn runtime_client_on_a_restoring_sandbox_joins_the_restore_before_dialing(
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, "120 seconds").await?;
-    let owner = complete_restore_after(&db.pool, sandbox_id, Duration::from_millis(300));
+    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::LiveLease).await?;
+    let owner = complete_restore_after(
+        &db.pool,
+        sandbox_id,
+        restoring.completion(),
+        Duration::from_millis(300),
+    );
 
     let client = restoring
         .substrate
@@ -349,7 +555,7 @@ async fn reachable_runtime_client_finds_no_client_for_a_restoring_sandbox() -> T
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    for lease in ["120 seconds", "-1 hour"] {
+    for lease in [RestoreOwner::LiveLease, RestoreOwner::LapsedLease] {
         let sandbox_id = SandboxId::new();
         let restoring = restoring_with_live_pod(&db.pool, sandbox_id, lease).await?;
         let started = std::time::Instant::now();
@@ -359,11 +565,11 @@ async fn reachable_runtime_client_finds_no_client_for_a_restoring_sandbox() -> T
             .await?;
         assert!(
             client.is_none(),
-            "{lease}: a restoring pod must not be dialed"
+            "{lease:?}: a restoring pod must not be dialed"
         );
         assert!(
             started.elapsed() < Duration::from_secs(5),
-            "{lease}: the probe must not wait out the restore: {:?}",
+            "{lease:?}: the probe must not wait out the restore: {:?}",
             started.elapsed()
         );
         assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "restoring");
@@ -382,14 +588,13 @@ async fn access_on_an_evacuating_sandbox_waits_for_the_drain() -> TestResult {
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, "-1 hour").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
-    let drain = complete_restore_after(&db.pool, sandbox_id, Duration::from_millis(300));
+    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::Evacuation).await?;
+    let drain = complete_restore_after(
+        &db.pool,
+        sandbox_id,
+        restoring.completion(),
+        Duration::from_millis(300),
+    );
 
     let client = restoring
         .substrate
@@ -424,7 +629,7 @@ async fn a_joined_restore_that_its_owner_abandons_starts_no_restore(
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, "120 seconds").await?;
+    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::LiveLease).await?;
     // A durable source, so a fresh restore of the reverted row could
     // start.
     insert_ready_full_snapshot_relative_to_lifecycle(
@@ -435,12 +640,12 @@ async fn a_joined_restore_that_its_owner_abandons_starts_no_restore(
         Uuid::now_v7(),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET created_at = NOW() WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    // A node holding the restore's pod, which reports it failed.
+    let restore_node = if abandoned_to == "failed" {
+        Some(place_restore_pod(&db.pool, sandbox_id).await?)
+    } else {
+        None
+    };
     let owner_substrate = restoring.substrate.clone();
     let owner_pool = db.pool.clone();
     let lease_token = restoring.lease_token;
@@ -451,18 +656,24 @@ async fn a_joined_restore_that_its_owner_abandons_starts_no_restore(
                 .store
                 .revert_restore_claim_to_suspended(
                     sandbox_id,
-                    Some(lease_token),
+                    lease_token,
                     None,
                     crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
                 )
                 .await?;
-        } else {
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle = 'failed' WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(&owner_pool)
+        } else if let Some(node_id) = restore_node {
+            let failed = pplx_space_sandbox_store::ingest::mark_published_failed(
+                &owner_pool,
+                node_id,
+                serde_json::json!([{
+                    "sandbox_id": sandbox_id,
+                    "published_lifecycle": "failed",
+                }]),
+            )
             .await?;
+            if failed.len() != 1 {
+                return Err("the node's failed report moved no row".into());
+            }
         }
         Ok::<_, BoxError>(())
     });
@@ -508,7 +719,7 @@ async fn a_rolled_back_restore_discards_no_request_it_served() -> TestResult {
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, "120 seconds").await?;
+    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::LiveLease).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &db.pool,
         sandbox_id,
@@ -516,12 +727,6 @@ async fn a_rolled_back_restore_discards_no_request_it_served() -> TestResult {
         -60,
         Uuid::now_v7(),
     )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET created_at = NOW() WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
     .await?;
 
     let refused = restoring
@@ -542,7 +747,7 @@ async fn a_rolled_back_restore_discards_no_request_it_served() -> TestResult {
         .store
         .revert_restore_claim_to_suspended(
             sandbox_id,
-            Some(restoring.lease_token),
+            restoring.lease_token,
             None,
             crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
         )
@@ -572,7 +777,8 @@ async fn a_failed_restore_rollback_deletes_its_pod_only_with_retirement_enabled(
         crate::controllers::substrate::AbandonedRestoreRetirement::Disabled,
     ] {
         let sandbox_id = SandboxId::new();
-        let mut restoring = restoring_with_live_pod(&db.pool, sandbox_id, "120 seconds").await?;
+        let mut restoring =
+            restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::LiveLease).await?;
         restoring.substrate.k8s.abandoned_restore_retirement = retirement;
         insert_ready_full_snapshot_relative_to_lifecycle(
             &db.pool,
@@ -582,19 +788,13 @@ async fn a_failed_restore_rollback_deletes_its_pod_only_with_retirement_enabled(
             Uuid::now_v7(),
         )
         .await?;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET created_at = NOW() WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
 
         restoring
             .substrate
             .revert_failed_restore_claim(
                 sandbox_id,
                 super::super::store::RestoreClaim::FreshFromSuspended {
-                    restore_lease_token: Some(restoring.lease_token),
+                    restore_lease_token: restoring.lease_token,
                 },
                 None,
             )
@@ -637,34 +837,30 @@ async fn a_restoring_sandbox_without_a_resolved_pod_joins_the_restore(
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, "120 seconds").await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET state = 'creating', pod_uid = NULL, pod_ip = NULL
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    let restoring = restoring_with_pod(
+        &db.pool,
+        sandbox_id,
+        RestoreOwner::LiveLease,
+        RestorePod::Unresolved,
+    )
     .await?;
     let pool = db.pool.clone();
+    let completion = restoring.completion();
     let owner = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET state = 'running', pod_uid = $2, pod_ip = $3::INET
-              WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(POD_UID)
-        .bind(POD_IP)
-        .execute(&pool)
+        // The restore's pod comes up, then its owner commits `started`.
+        let recorded = pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+            &pool,
+            sandbox_id,
+            1,
+            Some(POD_UID),
+            Some(POD_IP),
+        )
         .await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
+        if !recorded {
+            return Err("no restore execution to record the pod on".into());
+        }
+        complete_restore(&pool, sandbox_id, completion).await?;
         Ok::<_, BoxError>(())
     });
 
@@ -710,7 +906,7 @@ async fn probe_runtime_client_finds_no_client_for_a_restoring_pod() -> TestResul
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, "120 seconds").await?;
+    let restoring = restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::LiveLease).await?;
     assert!(
         restoring
             .substrate

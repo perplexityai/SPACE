@@ -5,13 +5,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::http::{Method, StatusCode};
+use futures_util::FutureExt as _;
 use pplx_space_sbx_mgr_client::proto as sbx;
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 
 use super::super::pod_ops::ExecutionHydrationOutcome;
 use super::super::scripted_test_doubles::{
-    KubeReply, KubeRequest, ScriptedReply, ScriptedWorkerConfig, kube_status, pod_path, pod_reply,
-    requests_matching, scripted_kube_client, scripted_kube_client_async, start_scripted_worker,
+    CallObserver, KubeReply, KubeRequest, ScriptedReply, ScriptedWorkerConfig, kube_status,
+    pod_path, pod_reply, requests_matching, scripted_kube_client, scripted_kube_client_async,
+    start_scripted_worker,
 };
 use super::super::tests::{
     deleted_pod_kubernetes_client, insert_test_sandbox_row, node_api_pod_on_node,
@@ -264,13 +266,16 @@ async fn hydrate_restored_execution_does_not_hydrate_an_execution_retired_mid_re
         let retire_pool = retire_pool.clone();
         let pod = pod.clone();
         async move {
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(&retire_pool)
+            let retired = pplx_space_sandbox_store::k8s_executions::retire::finish_active(
+                &retire_pool,
+                sandbox_id,
+                "forgotten",
+            )
             .await
             .expect("retire the execution mid-read");
+            retired
+                .then_some(())
+                .expect("the execution was active to retire");
             pod_reply(&pod)
         }
     });
@@ -283,7 +288,7 @@ async fn hydrate_restored_execution_does_not_hydrate_an_execution_retired_mid_re
     assert_eq!(outcome, ExecutionHydrationOutcome::NotRoutable);
     let (state, active, pod_uid, pod_ip) = execution_row(&db.pool, sandbox_id, 1).await?;
     assert!(!active);
-    assert_eq!((state.as_str(), pod_uid, pod_ip), ("creating", None, None));
+    assert_eq!((state.as_str(), pod_uid, pod_ip), ("forgotten", None, None));
     Ok(())
 }
 
@@ -367,7 +372,8 @@ fn delete_precondition_uid(request: &KubeRequest) -> Option<&str> {
         .and_then(serde_json::Value::as_str)
 }
 
-/// The sandbox's current suspend artifact, if any.
+/// The sandbox's current suspend artifact, if any. Raw until the store's
+/// row read returns the marker's origin.
 async fn suspend_artifact_id(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -626,62 +632,76 @@ async fn substrate_suspend_finishes_after_its_waiter_disconnects() -> TestResult
     Ok(())
 }
 
-/// Records a ready full suspend snapshot of `artifact`, taken by the
-/// sandbox's active node after the suspend claim this test is about to make,
-/// with a live storage location: the control plane's evidence that a suspend
-/// the node then deleted had already become durable.
+/// Place the sandbox on a registered Kubernetes worker node, its active
+/// node, and return the node's id.
+async fn place_on_a_worker_node(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> Result<pplx_space_accounts::NodeId, BoxError> {
+    let node_name = format!("suspend-node-{}", Uuid::now_v7().simple());
+    let node_id = pplx_space_k8s_node_id::space_k8s_node_id(&node_name, "worker");
+    let node_uid = format!("{node_name}-uid");
+    let mut tx = pool.begin().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &node_name,
+            uid: &node_uid,
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    if !registered {
+        return Err("the node registration wrote nothing".into());
+    }
+    tx.commit().await?;
+    pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id).await?;
+    Ok(node_id)
+}
+
+/// Registers a ready full suspend snapshot of `artifact`, taken by the
+/// sandbox's active node `node_id`, with a live storage location: the
+/// control plane's evidence that a suspend the node then deleted had already
+/// become durable. Run while the node handles the suspend, so it is
+/// registered after the suspend's claim, as the node registers it.
 async fn insert_durable_suspend_snapshot(
     pool: &PgPool,
     sandbox_id: SandboxId,
+    node_id: pplx_space_accounts::NodeId,
     artifact: LocalArtifactId,
 ) -> TestResult {
-    let node_id = Uuid::now_v7();
-    // The Direct registry's insert, used for its column set: no Kubernetes
-    // verb writes a `nodes` row without its `node_k8s` row.
-    pplx_space_node_registration_store::direct::registry::register_node(
-        pool,
-        pplx_space_accounts::NodeId::from_uuid(node_id),
-        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
-            address: Some("127.0.0.1"),
-            role: pplx_space_node_model::NodeRole::Worker,
-            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
-            state: Some("ready"),
-            stamp_heartbeat: false,
-        },
+    let mut tx = pool.begin().await?;
+    let (_, outcome) = pplx_space_snapshot_store::insert(
+        &mut *tx,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            pplx_space_snapshot_model::SnapshotId::new(),
+            sandbox_id,
+            pplx_space_snapshot_model::SnapshotKind::Full,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            pplx_space_artifact_model::ExactStorageUri::parse(
+                "s3://space-test/suspend?region=us-east-1",
+            )?,
+        )
+        .with_source_node_id(Some(node_id))
+        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+            Some(artifact),
+            ArtifactKind::Full,
+            pplx_space_snapshot_model::ArtifactOrigin::Suspend,
+            None,
+        )?),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    let snapshot_id = Uuid::now_v7();
-    // The claim stamps `lifecycle_changed_at` when the test runs the suspend,
-    // so the snapshot is dated ahead of it.
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, source_node_id, org_id,
-              local_artifact_id, artifact_kind, artifact_origin)
-         VALUES ($1, $2, 'full', 'ready', NOW() + INTERVAL '1 minute', $3,
-                 '00000000-0000-0000-0000-000000000001', $4, 'full', 'suspend')"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(artifact.as_uuid())
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://space-test/suspend?region=us-east-1',
-                 '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(snapshot_id)
-    .execute(pool)
-    .await?;
+    tx.commit().await?;
+    if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the suspend snapshot was already registered".into());
+    }
     Ok(())
 }
 
@@ -723,9 +743,12 @@ async fn suspend_execution_commits_the_durable_artifact_before_retiring_the_pod(
         ExecutionSeed::running(pod_name, "node-suspend-uid"),
     )
     .await?;
-    if matches!(answer, NodeSuspendAnswer::DeletedAfterDurableSnapshot) {
-        insert_durable_suspend_snapshot(&db.pool, sandbox_id, node_artifact).await?;
-    }
+    let node_id = match answer {
+        NodeSuspendAnswer::DeletedAfterDurableSnapshot => {
+            Some(place_on_a_worker_node(&db.pool, sandbox_id).await?)
+        }
+        NodeSuspendAnswer::Durable | NodeSuspendAnswer::DeletedWithoutEvidence => None,
+    };
     let suspend_reply = match answer {
         NodeSuspendAnswer::Durable => sbx::PrepareTeardownSuspendResponse {
             outcome: sbx::TeardownSuspendOutcome::Durable as i32,
@@ -744,10 +767,25 @@ async fn suspend_execution_commits_the_durable_artifact_before_retiring_the_pod(
             published_artifact: None,
         },
     };
-    let worker = start_scripted_worker(ScriptedWorkerConfig::new([(
-        "WorkerApi/PrepareTeardownSuspend",
-        ScriptedReply::message(&suspend_reply),
-    )]))
+    let snapshot_pool = db.pool.clone();
+    let register_snapshot: CallObserver = Arc::new(move || {
+        let pool = snapshot_pool.clone();
+        async move {
+            if let Some(node_id) = node_id {
+                insert_durable_suspend_snapshot(&pool, sandbox_id, node_id, node_artifact)
+                    .await
+                    .expect("register the suspend snapshot");
+            }
+        }
+        .boxed()
+    });
+    let worker = start_scripted_worker(ScriptedWorkerConfig {
+        observers: [("WorkerApi/PrepareTeardownSuspend", register_snapshot)].into(),
+        ..ScriptedWorkerConfig::new([(
+            "WorkerApi/PrepareTeardownSuspend",
+            ScriptedReply::message(&suspend_reply),
+        )])
+    })
     .await?;
     // The sandbox's suspend artifact as the apiserver sees the pod DELETE.
     let artifact_at_delete: Arc<Mutex<Vec<Option<Uuid>>>> = Arc::default();

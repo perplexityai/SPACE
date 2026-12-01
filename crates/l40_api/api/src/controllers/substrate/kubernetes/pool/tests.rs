@@ -1,5 +1,4 @@
 use pplx_space_accounts::NodeId;
-use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_sandbox_model::SandboxId;
 
 use super::*;
@@ -20,17 +19,6 @@ use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
 
 use pplx_space_test_env::TestResult;
-type PooledExecutionRow = (
-    i64,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    bool,
-    Option<Uuid>,
-);
 
 struct ReadyPoolSlotFixture {
     org_id: OrgId,
@@ -43,14 +31,20 @@ struct ReadyPoolSlotFixture {
 }
 
 async fn insert_ready_pool_slot(pool: &PgPool) -> TestResult<ReadyPoolSlotFixture> {
-    let limits = DiskIoLimits::default();
+    insert_ready_pool_slot_owned_by(pool, PoolConfigOwner::Manual).await
+}
+
+/// [`insert_ready_pool_slot`], with the tagged release's 4 vCPU / 2048 MiB
+/// pool config owned by `owner`: an operator's, or one the autoscaler made
+/// from a policy that retains the template's releases.
+async fn insert_ready_pool_slot_owned_by(
+    pool: &PgPool,
+    owner: PoolConfigOwner,
+) -> TestResult<ReadyPoolSlotFixture> {
     let org_id = OrgId::new();
     let user_id = UserId::new();
-    let latest_release_id = Uuid::now_v7();
-    let newer_untagged_release_id = Uuid::now_v7();
-    let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let content_hash = "sha256:latest".to_string();
+    let content_hash = format!("sha256:{}", "a".repeat(64));
 
     pplx_space_accounts_store::organizations::create_organization(
         pool,
@@ -91,17 +85,11 @@ async fn insert_ready_pool_slot(pool: &PgPool) -> TestResult<ReadyPoolSlotFixtur
     )
     .await?
     .ok_or("template seed already exists")?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash, created_at)
-         VALUES
-           ($1, 'seed', 'fc', $2, NOW() - INTERVAL '1 hour'),
-           ($3, 'seed', 'fc', 'sha256:newer-untagged', NOW())"
-    ))
-    .bind(latest_release_id)
-    .bind(&content_hash)
-    .bind(newer_untagged_release_id)
-    .execute(pool)
-    .await?;
+    // The tagged release first, then a newer untagged one.
+    let mut conn = pool.acquire().await?;
+    let latest_release_id = register_seed_release(&mut conn, &content_hash, None).await?;
+    register_seed_release(&mut conn, "sha256:newer-untagged", None).await?;
+    drop(conn);
     let tagged = pplx_space_template_store::release_tags::insert_if_absent(
         pool,
         latest_release_id,
@@ -112,30 +100,27 @@ async fn insert_ready_pool_slot(pool: &PgPool) -> TestResult<ReadyPoolSlotFixtur
     if !tagged {
         return Err("tag latest already exists".into());
     }
-    let config_id =
-        insert_manual_pool_config(pool, "space", latest_release_id, 4, 2048, 1, true).await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_slots (
-             config_id, template_release_id, reserved_sandbox_id, template_name,
-             content_hash, vcpu, memory_mib, pod_name, pod_namespace, pod_uid,
-             pod_ip, k8s_node_name, state, ready_at,
-             disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec
-         )
-         VALUES (
-             $1, $2, $3, 'seed', $4, 4, 2048, 'space-sbx-pooled-g1',
-             'space', 'pod-uid', '10.90.0.11'::inet, 'pool-node-1', 'ready', NOW(), $5, $6
-         )"
-    ))
-    .bind(config_id)
-    .bind(latest_release_id)
-    .bind(sandbox_id)
-    .bind(&content_hash)
-    .bind(i64::try_from(limits.max_operations_per_sec())?)
-    .bind(i64::try_from(limits.max_bandwidth_mib_per_sec())?)
-    .execute(pool)
+    let config_id = match owner {
+        PoolConfigOwner::Manual => {
+            insert_manual_pool_config(pool, "space", latest_release_id, 4, 2048, 1, true).await?
+        }
+        PoolConfigOwner::Autoscaler => {
+            insert_autoscaled_pool_config(pool, latest_release_id, AutoscalePolicy::default())
+                .await?
+        }
+    };
+    let sandbox_id = insert_ready_slot(
+        pool,
+        config_id,
+        latest_release_id,
+        &content_hash,
+        4,
+        2048,
+        ("space-sbx-pooled-g1", "10.90.0.11"),
+    )
     .await?;
     let mut tx = pool.begin().await?;
-    pplx_space_node_registration_store::register_k8s_node(
+    let registered = pplx_space_node_registration_store::register_k8s_node(
         &mut *tx,
         pplx_space_node_registration_store::K8sNodeRegistration {
             node_id,
@@ -150,6 +135,9 @@ async fn insert_ready_pool_slot(pool: &PgPool) -> TestResult<ReadyPoolSlotFixtur
         |_| {},
     )
     .await?;
+    if !registered {
+        return Err("the node registration wrote nothing".into());
+    }
     tx.commit().await?;
 
     Ok(ReadyPoolSlotFixture {
@@ -161,6 +149,122 @@ async fn insert_ready_pool_slot(pool: &PgPool) -> TestResult<ReadyPoolSlotFixtur
         node_id,
         content_hash,
     })
+}
+
+/// Register a release of `seed` at `hash` and return its id. With an
+/// `environment`, its execution metadata holds only that `environment` key,
+/// where a release registration writes a full execution record. A second
+/// release of a hash, a twin, is bound to another environment.
+async fn register_seed_release(
+    conn: &mut sqlx::PgConnection,
+    hash: &str,
+    environment: Option<&str>,
+) -> TestResult<Uuid> {
+    let execution_metadata =
+        environment.map(|environment| serde_json::json!({ "environment": environment }));
+    Ok(
+        pplx_space_template_release_store::registration::insert_release(
+            conn,
+            "seed",
+            "fc",
+            hash,
+            None,
+            execution_metadata.as_ref(),
+        )
+        .await?
+        .ok_or("a release of that hash is already registered there")?
+        .id,
+    )
+}
+
+/// Register a twin of the fixture's untagged release bound to
+/// `environment`, after its original, and return its id.
+async fn register_newer_untagged_twin(pool: &PgPool, environment: &str) -> TestResult<Uuid> {
+    register_seed_release(
+        &mut *pool.acquire().await?,
+        "sha256:newer-untagged",
+        Some(environment),
+    )
+    .await
+}
+
+/// The policy [`insert_autoscaled_pool_config`] has the autoscaler apply.
+#[derive(Clone, Copy)]
+struct AutoscalePolicy {
+    min_ready_slots: i32,
+    /// The policy's disk I/O limits (operations per second, MiB per
+    /// second); `None` leaves the defaults.
+    disk_io: Option<(i64, i64)>,
+    /// Whether creates boot the twin their build resolves to, so pools
+    /// follow it.
+    resolve_twins: bool,
+}
+
+impl Default for AutoscalePolicy {
+    fn default() -> Self {
+        Self {
+            min_ready_slots: 1,
+            disk_io: None,
+            resolve_twins: false,
+        }
+    }
+}
+
+/// The 4 vCPU / 2048 MiB pool config of `release_id` the autoscaler makes
+/// from a `seed` policy that retains the template's two newest releases.
+/// Fails when the autoscaler skipped work or made no such config.
+async fn insert_autoscaled_pool_config(
+    pool: &PgPool,
+    release_id: Uuid,
+    policy: AutoscalePolicy,
+) -> TestResult<Uuid> {
+    let AutoscalePolicy {
+        min_ready_slots,
+        disk_io,
+        resolve_twins,
+    } = policy;
+    pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
+        pool,
+        &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
+            template_name: "seed",
+            vcpu: 4,
+            memory_mib: 2048,
+            disk_mib: None,
+            min_ready_slots,
+            max_ready_slots: min_ready_slots,
+            refill_per_tick: 1,
+            max_warming_slots: 1,
+            retain_releases: 2,
+            disk_io_max_operations_per_sec: disk_io.map(|(operations, _)| operations),
+            disk_io_max_bandwidth_mib_per_sec: disk_io.map(|(_, bandwidth)| bandwidth),
+            enabled: true,
+            reset_disk_to_template_default: false,
+            reset_disk_io_to_default: false,
+        },
+    )
+    .await?;
+    let initial_environment =
+        pplx_space_execution_catalog::catalog::initial_environment_reference().to_string();
+    let run = warm_pool_store(pool)
+        .autoscale_configs(
+            "space",
+            resolve_twins.then_some(initial_environment.as_str()),
+        )
+        .await?;
+    if !run.failed_candidates.is_empty() || !run.invalid_rows.is_empty() {
+        return Err(format!("the autoscaler skipped work: {run:?}").into());
+    }
+    Ok(warm_pool_store(pool)
+        .release_configs_with_counts(&[release_id])
+        .await?
+        .into_iter()
+        .find(|config| {
+            config.vcpu == 4
+                && config.memory_mib == 2048
+                && config.managed_by == PoolConfigOwner::Autoscaler
+        })
+        .ok_or("the autoscaler made no config for the release")?
+        .id)
 }
 
 async fn insert_pool_config(
@@ -277,6 +381,8 @@ async fn seed_release_at(pool: &PgPool, hash: &str) -> TestResult<Uuid> {
     )
 }
 
+/// A slot of `config_id` warmed and then marked ready on `pool-node-1`, as
+/// the warm-pool reconciler records one, and the sandbox id it reserves.
 async fn insert_ready_slot(
     pool: &PgPool,
     config_id: Uuid,
@@ -286,54 +392,59 @@ async fn insert_ready_slot(
     memory_mib: i32,
     pod: (&str, &str),
 ) -> TestResult<SandboxId> {
-    let limits = DiskIoLimits::default();
     let (pod_name, pod_ip) = pod;
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_slots (
-             config_id, template_release_id, reserved_sandbox_id, template_name,
-             content_hash, vcpu, memory_mib, pod_name, pod_namespace, pod_uid,
-             pod_ip, k8s_node_name, state, ready_at,
-             disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec
-         )
-         VALUES (
-             $1, $2, $3, 'seed', $4, $5, $6, $7,
-             'space', 'pod-uid', $8::inet, 'pool-node-1', 'ready', NOW(), $9, $10
-         )"
-    ))
-    .bind(config_id)
-    .bind(release_id)
-    .bind(sandbox_id)
-    .bind(content_hash)
-    .bind(vcpu)
-    .bind(memory_mib)
-    .bind(pod_name)
-    .bind(pod_ip)
-    .bind(i64::try_from(limits.max_operations_per_sec())?)
-    .bind(i64::try_from(limits.max_bandwidth_mib_per_sec())?)
-    .execute(pool)
-    .await?;
+    let store = warm_pool_store(pool);
+    let warming = store
+        .insert_warming_slot(pplx_space_cluster_pool::NewPoolSlot {
+            config_id,
+            template_release_id: release_id,
+            reserved_sandbox_id: sandbox_id,
+            template_name: &pplx_space_template_model::TemplateName::parse("seed")?,
+            content_hash: content_hash.parse()?,
+            vcpu: pplx_space_execution_spec::VcpuCount::try_from_u32(u32::try_from(vcpu)?)?,
+            memory: pplx_space_byte_size::MemorySize::mib(u64::try_from(memory_mib)?)?,
+            pod_name,
+            pod_namespace: "space",
+        })
+        .await?;
+    store
+        .mark_slot_ready(warming.id, "pod-uid", pod_ip, "pool-node-1")
+        .await?;
     Ok(sandbox_id)
 }
 
+/// The sandbox row a pooled create inserts for `claim`, in the create's
+/// transaction.
 async fn insert_claimed_sandbox(
     tx: &mut Transaction<'_, Postgres>,
     claim: &PooledExecutionClaim,
     user_id: UserId,
     org_id: OrgId,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, target_node_id, network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'k8s', 'paused', 'on_node', $4, $4, 1)"
-    ))
-    .bind(claim.sandbox_id)
-    .bind(user_id)
-    .bind(org_id)
-    .bind(claim.active_node_id)
-    .execute(&mut **tx)
+    pplx_space_sandbox_store::create::insert_pooled(
+        &mut **tx,
+        &pplx_space_sandbox_store::create::SandboxCreate {
+            id: claim.sandbox_id,
+            name: None,
+            user_id,
+            org_id,
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes.as_str(),
+            template: "seed",
+            content_hash: &claim.content_hash,
+            vcpu: claim.vcpu.map(i32::try_from).transpose()?,
+            memory_mib: claim.memory_mib.map(i32::try_from).transpose()?,
+            disk_mib: claim.disk_mib.map(i32::try_from).transpose()?,
+            disk_io_limits: claim.disk_io_limits,
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        claim.active_node_id,
+    )
     .await?;
     Ok(())
 }
@@ -501,35 +612,32 @@ async fn postgres_claim_and_bind_pool_slot() -> TestResult {
     assert_eq!(state, "bound");
     assert_eq!(claim_id, Some(claim.claim_id));
 
-    let (
-        generation,
-        pod_name,
-        pod_namespace,
-        pod_uid,
-        pod_ip,
-        k8s_node_name,
-        state,
-        active,
-        route_activation_id,
-    ): PooledExecutionRow = sqlx::query_as(sql!(
-        "SELECT generation, pod_name, pod_namespace, pod_uid, host(pod_ip),
-                k8s_node_name, state, active, route_activation_id
-         FROM sandbox_k8s_executions
-         WHERE sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .fetch_one(&db.pool)
+    let [execution] = <[_; 1]>::try_from(
+        pplx_space_sandbox_store::debug_reads::executions(&db.pool, slot.sandbox_id).await?,
+    )
+    .map_err(|executions| format!("expected one execution, got {executions:?}"))?;
+    assert_eq!(execution.generation, 1);
+    assert_eq!(execution.pod_name, "space-sbx-pooled-g1");
+    assert_eq!(execution.pod_namespace, "space");
+    assert_eq!(
+        execution.pod_uid.as_ref().map(|uid| uid.as_str()),
+        Some("pod-uid")
+    );
+    assert_eq!(execution.pod_ip.as_deref(), Some("10.90.0.11"));
+    assert_eq!(execution.k8s_node_name.as_deref(), Some("pool-node-1"));
+    assert_eq!(execution.state, "running");
+    assert!(execution.active);
+    let route_activation_id = pplx_space_sandbox_store::k8s_executions::active_route_activation_id(
+        &db.pool,
+        slot.sandbox_id,
+        execution.generation,
+        "pod-uid",
+    )
     .await?;
-    assert_eq!(generation, 1);
-    assert_eq!(pod_name, "space-sbx-pooled-g1");
-    assert_eq!(pod_namespace, "space");
-    assert_eq!(pod_uid.as_deref(), Some("pod-uid"));
-    assert_eq!(pod_ip.as_deref(), Some("10.90.0.11"));
-    assert_eq!(k8s_node_name.as_deref(), Some("pool-node-1"));
-    assert_eq!(state, "running");
-    assert!(active);
     assert_eq!(route_activation_id, Some(expected_slot_id));
     assert_ne!(route_activation_id, Some(claim.claim_id));
+    // No read verb returns `pod_materialized_at`: production reads it only
+    // inside the predicates that also accept a recorded pod UID.
     let materialized: bool = sqlx::query_scalar(sql!(
         "SELECT pod_materialized_at IS NOT NULL FROM sandbox_k8s_executions WHERE sandbox_id = $1"
     ))
@@ -552,33 +660,21 @@ async fn postgres_claim_resolves_the_worker_sharing_a_builder_node_name() -> Tes
     let db = pg_test_db().await?;
     let slot = insert_ready_pool_slot(&db.pool).await?;
     let builder_id = NodeId::new();
-    // Re-register the worker after the builder so a name-only read meets the
+    // Reap the worker, as a stale node nothing references is reaped, and
+    // register it again after the builder, so a name-only read meets the
     // builder first.
-    sqlx::query(sql!("DELETE FROM node_k8s WHERE node_id = $1"))
-        .bind(slot.node_id)
-        .execute(&db.pool)
-        .await?;
-    // The Direct registry's insert, used for its column set: no Kubernetes
-    // verb writes a `nodes` row without its `node_k8s` row.
-    pplx_space_node_registration_store::direct::registry::register_node(
+    reap_pool_node(&db.pool, slot.node_id).await?;
+    register_pool_node(
         &db.pool,
         builder_id,
-        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
-            address: Some("10.0.0.10"),
-            role: pplx_space_node_model::NodeRole::Builder,
-            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
-            state: Some("registered"),
-            stamp_heartbeat: false,
-        },
+        pplx_space_node_model::NodeRole::Builder,
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, 'pool-node-1', 'node-uid'), ($2, 'pool-node-1', 'node-uid')"
-    ))
-    .bind(builder_id)
-    .bind(slot.node_id)
-    .execute(&db.pool)
+    register_pool_node(
+        &db.pool,
+        slot.node_id,
+        pplx_space_node_model::NodeRole::Worker,
+    )
     .await?;
     let actor = ActorRef::new(slot.user_id, slot.org_id, Email::parse("pool@example.com")?);
     let env = BTreeMap::new();
@@ -592,14 +688,61 @@ async fn postgres_claim_resolves_the_worker_sharing_a_builder_node_name() -> Tes
         .expect("ready pool slot should be claimed");
     assert_eq!(claim.active_node_id, Some(slot.node_id));
 
-    sqlx::query(sql!("DELETE FROM node_k8s WHERE node_id = $1"))
-        .bind(slot.node_id)
-        .execute(&db.pool)
-        .await?;
+    reap_pool_node(&db.pool, slot.node_id).await?;
     let mut tx = db.pool.begin().await?;
     let builder_only = resolve_pool_slot_node_id(&mut tx, Some("pool-node-1")).await?;
     assert_eq!(builder_only, None);
 
+    Ok(())
+}
+
+/// Register `node_id` in `role` on the Kubernetes Node `pool-node-1`, as
+/// node sync does.
+async fn register_pool_node(
+    pool: &PgPool,
+    node_id: NodeId,
+    role: pplx_space_node_model::NodeRole,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: "pool-node-1",
+            uid: "node-uid",
+            role,
+            address: Some("10.0.0.10"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    if !registered {
+        return Err("the node registration wrote nothing".into());
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Delete `node_id`'s registration, its `node_k8s` row with it, as the
+/// guarded delete of a stale node that nothing references does. Fails when
+/// the delete refuses.
+async fn reap_pool_node(pool: &PgPool, node_id: NodeId) -> TestResult {
+    let mut tx = pool.begin().await?;
+    let deleted =
+        pplx_space_node_registration_store::guarded_delete::delete_unreferenced_stale_node(
+            &mut *tx,
+            node_id,
+            pplx_space_node_model::SubstrateKind::Kubernetes,
+            Some("pool-node-1"),
+        )
+        .await?;
+    if !deleted {
+        return Err("the stale node's guarded delete refused".into());
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -617,10 +760,29 @@ async fn postgres_claim_requires_matching_disk_capacity_and_reports_it() -> Test
     let template_network_policy = NetworkPolicyV1::deny_all();
     let request = pooled_claim_request(&actor, &env, &auto_lifecycle, &template_network_policy);
 
-    sqlx::query("UPDATE kubernetes_pool_configs SET disk_mib = 32768 WHERE id = $1")
-        .bind(slot.config_id)
-        .execute(&db.pool)
-        .await?;
+    // An operator gives the pool a disk size its warm slot wasn't made with.
+    let mut tx = db.pool.begin().await?;
+    let config_id = pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
+        &mut *tx,
+        slot.release_id,
+        &pplx_space_cluster_pool::ManualPoolConfigSpec {
+            vcpu: 4,
+            memory_mib: 2048,
+            disk_mib: Some(32768),
+            reset_disk_to_template_default: false,
+            target_ready_slots: 1,
+            refill_per_tick: 1,
+            max_warming_slots: 1,
+            namespace: "space",
+            enabled: true,
+            encryptable: false,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    if config_id != slot.config_id {
+        return Err("the upsert made a new config instead of changing the pool's".into());
+    }
 
     let stale = claim_pooled_execution(&db.pool, &request, "space", false).await?;
     assert!(stale.claim.is_none());
@@ -634,10 +796,17 @@ async fn postgres_claim_requires_matching_disk_capacity_and_reports_it() -> Test
         ))
     );
 
-    sqlx::query("UPDATE kubernetes_pool_slots SET disk_mib = 32768 WHERE config_id = $1")
-        .bind(slot.config_id)
-        .execute(&db.pool)
-        .await?;
+    // A slot warmed after the change takes the pool's disk size.
+    insert_ready_slot(
+        &db.pool,
+        slot.config_id,
+        slot.release_id,
+        &slot.content_hash,
+        4,
+        2048,
+        ("space-sbx-pooled-disk-g1", "10.90.0.12"),
+    )
+    .await?;
 
     let matched = claim_pooled_execution(&db.pool, &request, "space", false).await?;
     assert_eq!(
@@ -708,12 +877,17 @@ async fn postgres_default_shape_hit_reports_claimed_ready_slot_shape() -> TestRe
 async fn postgres_default_shape_miss_reports_preferred_enabled_config() -> TestResult {
     let db = pg_test_db().await?;
     let slot = insert_ready_pool_slot(&db.pool).await?;
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_slots SET state = 'claimed' WHERE config_id = $1"
-    ))
-    .bind(slot.config_id)
-    .execute(&db.pool)
-    .await?;
+    // The pool's only slot is out of the claimable inventory.
+    let mut tx = db.pool.begin().await?;
+    let reserved =
+        pplx_space_cluster_pool::WarmPoolStore::lock_reserved_slot(&mut *tx, slot.sandbox_id)
+            .await?
+            .ok_or("no slot reserves the sandbox")?;
+    if !pplx_space_cluster_pool::WarmPoolStore::fence_ready_slot(&mut *tx, reserved.slot.id).await?
+    {
+        return Err("the slot was not ready".into());
+    }
+    tx.commit().await?;
     insert_pool_config(&db.pool, slot.release_id, 8, 8192, 10, true).await?;
     insert_pool_config(&db.pool, slot.release_id, 16, 16384, 20, false).await?;
     let (actor, env, auto_lifecycle, template_network_policy) = claim_test_context(&slot)?;
@@ -784,49 +958,6 @@ async fn postgres_explicit_shape_hit_and_miss_stay_exact() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn postgres_claim_blank_pool_slot_pod_uid_as_absent() -> TestResult {
-    let db = pg_test_db().await?;
-    let slot = insert_ready_pool_slot(&db.pool).await?;
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_slots
-         SET pod_uid = '   '
-         WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .execute(&db.pool)
-    .await?;
-
-    let actor = ActorRef::new(slot.user_id, slot.org_id, Email::parse("pool@example.com")?);
-    let env = BTreeMap::new();
-    let auto_lifecycle = AutoLifecyclePolicy::disabled();
-    let template_network_policy = NetworkPolicyV1::deny_all();
-    let request = pooled_claim_request(&actor, &env, &auto_lifecycle, &template_network_policy);
-
-    let claim = claim_pooled_execution(&db.pool, &request, "space", false)
-        .await?
-        .claim
-        .expect("ready pool slot should be claimed");
-    assert_eq!(claim.pod_uid, None);
-
-    let mut tx = db.pool.begin().await?;
-    insert_claimed_sandbox(&mut tx, &claim, slot.user_id, slot.org_id).await?;
-    persist_pooled_execution_claim(&mut tx, &request, &claim).await?;
-    tx.commit().await?;
-
-    let execution_pod_uid: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT pod_uid
-         FROM sandbox_k8s_executions
-         WHERE sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(execution_pod_uid, None);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn postgres_release_claimed_pool_slot_restores_ready_slot() -> TestResult {
     let db = pg_test_db().await?;
     let slot = insert_ready_pool_slot(&db.pool).await?;
@@ -842,15 +973,17 @@ async fn postgres_release_claimed_pool_slot_restores_ready_slot() -> TestResult 
 
     release_claimed_pool_slot(&db.pool, &claim).await?;
 
-    let (state, claim_id, claimed_at): (String, Option<Uuid>, Option<time::OffsetDateTime>) =
-        sqlx::query_as(sql!(
-            "SELECT state, claim_id, claimed_at
-             FROM kubernetes_pool_slots
-             WHERE reserved_sandbox_id = $1"
-        ))
-        .bind(slot.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let released = warm_pool_store(&db.pool)
+        .open_slots(slot.config_id)
+        .await?
+        .into_iter()
+        .find(|open| open.reserved_sandbox_id == slot.sandbox_id)
+        .ok_or("the slot is not back in the pool's open inventory")?;
+    let (state, claim_id, claimed_at) = (
+        released.state.as_str(),
+        released.claim_id,
+        released.claimed_at,
+    );
     assert_eq!(state, "ready");
     assert_eq!(claim_id, None);
     assert_eq!(claimed_at, None);
@@ -880,15 +1013,17 @@ async fn postgres_invalidate_claimed_pool_slot_keeps_slot_unclaimable() -> TestR
 
     invalidate_claimed_pool_slot(&db.pool, &claim).await?;
 
-    let (state, claim_id, claimed_at): (String, Option<Uuid>, Option<time::OffsetDateTime>) =
-        sqlx::query_as(sql!(
-            "SELECT state, claim_id, claimed_at
-             FROM kubernetes_pool_slots
-             WHERE reserved_sandbox_id = $1"
-        ))
-        .bind(slot.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let (state, claim_id) = reserved_slot_state(&db.pool, slot.sandbox_id)
+        .await?
+        .ok_or("no slot reserves the sandbox")?;
+    // The stale-claim sweep's read lists a claimed slot only once it records
+    // when it was claimed.
+    let claimed_at = warm_pool_store(&db.pool)
+        .stale_unbound_claimed_slots(Duration::ZERO, 100)
+        .await?
+        .into_iter()
+        .find(|stale| stale.reserved_sandbox_id == slot.sandbox_id)
+        .and_then(|stale| stale.claimed_at);
     assert_eq!(state, "claimed");
     assert_eq!(claim_id, None);
     assert!(claimed_at.is_some());
@@ -940,26 +1075,14 @@ async fn upsert_pool_config_uses_store_namespace() -> TestResult {
 }
 
 /// A pinned hash resolves to its original release, never a twin bound to
-/// another environment that was registered after it. Twins exist only once
-/// `idx_template_releases_template_name_hash_unique` is dropped, which the
-/// test does to stand in for the contract migration.
+/// another environment that was registered after it. Twins exist since the
+/// contract migration dropped `idx_template_releases_template_name_hash_unique`.
 #[tokio::test(flavor = "current_thread")]
 async fn upsert_pool_config_resolves_the_original_not_a_twin() -> TestResult {
     let db = pg_test_db().await?;
     insert_ready_pool_slot(&db.pool).await?;
     let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, created_at, execution_metadata)
-         VALUES ('seed', 'fc', 'sha256:newer-untagged', NOW() + INTERVAL '1 minute',
-                 jsonb_build_object('environment', 'sha256:' || repeat('7', 64)))"
-    ))
-    .execute(&db.pool)
-    .await?;
+    register_newer_untagged_twin(&db.pool, &format!("sha256:{}", "7".repeat(64))).await?;
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
@@ -1000,22 +1123,7 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
     insert_ready_pool_slot(&db.pool).await?;
     let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
-    // Twins exist only once the `(template_name, hash)` unique index is
-    // dropped; the test drops it to stand in for the contract migration.
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
-    let twin: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, created_at, execution_metadata)
-         VALUES ('seed', 'fc', 'sha256:newer-untagged', NOW() + INTERVAL '1 minute',
-                 jsonb_build_object('environment', $1::TEXT))
-         RETURNING id"
-    ))
-    .bind(&e1)
-    .fetch_one(&db.pool)
-    .await?;
+    let twin = register_newer_untagged_twin(&db.pool, &e1).await?;
     crate::test_support::set_default_environment(&db.pool, &e1).await?;
     let store = K8sStore::new(
         db.pool.clone(),
@@ -1038,6 +1146,18 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
         template_release_id: None,
     };
 
+    // The original's pool, as the autoscaler made it from a policy with its
+    // own disk I/O limits, before an operator takes the config over.
+    insert_autoscaled_pool_config(
+        &db.pool,
+        original,
+        AutoscalePolicy {
+            disk_io: Some((1234, 56)),
+            ..AutoscalePolicy::default()
+        },
+    )
+    .await?;
+
     // Where creates don't boot the twin they resolve to, they run the
     // original's pools, and the twin's are left alone.
     upsert_pool_config(
@@ -1054,16 +1174,6 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
         .await?
         .len();
     assert_eq!(twin_configs, 0);
-    // The original's disk I/O limits, as a policy the autoscaler applied
-    // before an operator took the config over would have set them.
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_configs
-         SET disk_io_max_operations_per_sec = 1234, disk_io_max_bandwidth_mib_per_sec = 56
-         WHERE template_release_id = $1"
-    ))
-    .bind(original)
-    .execute(&db.pool)
-    .await?;
 
     for target in [1u32, 3] {
         let config = upsert_pool_config(&store, request(target), true).await?;
@@ -1131,15 +1241,8 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
     };
     // A superseded twin, in an environment with no state, whose config an
     // operator disables: the twin creates use keeps its pool.
-    let superseded: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, created_at, execution_metadata)
-         VALUES ('seed', 'fc', 'sha256:newer-untagged', NOW() + INTERVAL '2 minutes',
-                 jsonb_build_object('environment', $1::TEXT))
-         RETURNING id"
-    ))
-    .bind(format!("sha256:{}", "8".repeat(64)))
-    .fetch_one(&db.pool)
-    .await?;
+    let superseded =
+        register_newer_untagged_twin(&db.pool, &format!("sha256:{}", "8".repeat(64))).await?;
     let superseded_config =
         insert_manual_pool_config(&db.pool, "sandboxes", superseded, 4, 2048, 1, true).await?;
     disable_pool_config(&store, superseded_config).await?;
@@ -1169,34 +1272,10 @@ async fn a_named_twins_detach_after_the_default_moves_changes_only_that_twin() -
     let db = pg_test_db().await?;
     insert_ready_pool_slot(&db.pool).await?;
     let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
-    // Twins exist only once the `(template_name, hash)` unique index is
-    // dropped; the test drops it to stand in for the contract migration.
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
-    let insert_twin = |environment: String, minutes: i32| {
-        let pool = db.pool.clone();
-        async move {
-            sqlx::query_scalar::<_, Uuid>(sql!(
-                "INSERT INTO template_releases (template_name, type, hash, created_at, execution_metadata)
-                 VALUES ('seed', 'fc', 'sha256:newer-untagged',
-                         NOW() + make_interval(mins => $2),
-                         jsonb_build_object('environment', $1::TEXT))
-                 RETURNING id"
-            ))
-            .bind(environment)
-            .bind(minutes)
-            .fetch_one(&pool)
-            .await
-        }
-    };
     let e1 = format!("sha256:{}", "7".repeat(64));
     let e2 = format!("sha256:{}", "8".repeat(64));
-    let twin_b = insert_twin(e1.clone(), 1).await?;
-    let twin_c = insert_twin(e2.clone(), 2).await?;
-    crate::test_support::set_default_environment(&db.pool, &e1).await?;
+    let twin_b = register_newer_untagged_twin(&db.pool, &e1).await?;
+    let twin_c = register_newer_untagged_twin(&db.pool, &e2).await?;
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
@@ -1241,15 +1320,20 @@ async fn a_named_twins_detach_after_the_default_moves_changes_only_that_twin() -
     let state =
         |release, enabled, target: i32, owner: &str| (release, enabled, target, owner.to_string());
 
-    // A's pool, with the default in B's environment, reaches B's config.
+    // A's pool, while creates still resolve to A.
     upsert_pool_config(&store, request(2, true, None), true).await?;
-    // The autoscaler owns B's config, as one it took over would be.
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_configs SET managed_by = 'autoscaler'
-         WHERE template_release_id = $1"
-    ))
-    .bind(twin_b)
-    .execute(&db.pool)
+    // The default moves to B's environment, and the autoscaler makes the
+    // pool of B, which creates resolve to now, and owns it.
+    crate::test_support::set_default_environment(&db.pool, &e1).await?;
+    insert_autoscaled_pool_config(
+        &db.pool,
+        twin_b,
+        AutoscalePolicy {
+            min_ready_slots: 2,
+            resolve_twins: true,
+            ..AutoscalePolicy::default()
+        },
+    )
     .await?;
     assert_eq!(
         states().await?,
@@ -1331,32 +1415,15 @@ async fn another_spellings_release_elsewhere_leaves_the_originals_pool() -> Test
         crate::controllers::substrate::ActivationClientAttribution::Enabled,
     );
     let bare = "c".repeat(64);
-    let mut releases = Vec::new();
-    for (hash, environment, offset) in [
-        (bare.clone(), None, "3 minutes"),
-        (
-            format!("sha256:{bare}"),
-            Some(format!("sha256:{}", "7".repeat(64))),
-            "4 minutes",
-        ),
-    ] {
-        releases.push(
-            sqlx::query_scalar::<_, Uuid>(sql!(
-                "INSERT INTO template_releases
-                     (template_name, type, hash, created_at, execution_metadata)
-                 VALUES ('seed', 'fc', $1, NOW() + $3::INTERVAL,
-                         CASE WHEN $2::TEXT IS NULL THEN NULL
-                              ELSE jsonb_build_object('environment', $2::TEXT) END)
-                 RETURNING id"
-            ))
-            .bind(hash)
-            .bind(environment)
-            .bind(offset)
-            .fetch_one(&db.pool)
-            .await?,
-        );
-    }
-    let (original, elsewhere) = (releases[0], releases[1]);
+    let mut conn = db.pool.acquire().await?;
+    let original = register_seed_release(&mut conn, &bare, None).await?;
+    let elsewhere = register_seed_release(
+        &mut conn,
+        &format!("sha256:{bare}"),
+        Some(&format!("sha256:{}", "7".repeat(64))),
+    )
+    .await?;
+    drop(conn);
     pplx_space_template_release_store::registration::insert_storage_location(
         &db.pool,
         original,
@@ -1425,29 +1492,10 @@ async fn disabling_an_original_disables_every_twins_config_for_the_shape() -> Te
     let db = pg_test_db().await?;
     insert_ready_pool_slot(&db.pool).await?;
     let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
     let e2 = format!("sha256:{}", "8".repeat(64));
-    let mut twins = Vec::new();
-    for (environment, offset) in [(&e1, "1 minute"), (&e2, "2 minutes")] {
-        twins.push(
-            sqlx::query_scalar::<_, Uuid>(sql!(
-                "INSERT INTO template_releases (template_name, type, hash, created_at, execution_metadata)
-                 VALUES ('seed', 'fc', 'sha256:newer-untagged', NOW() + $2::INTERVAL,
-                         jsonb_build_object('environment', $1::TEXT))
-                 RETURNING id"
-            ))
-            .bind(environment)
-            .bind(offset)
-            .fetch_one(&db.pool)
-            .await?,
-        );
-    }
-    let (twin_e1, twin_e2) = (twins[0], twins[1]);
+    let twin_e1 = register_newer_untagged_twin(&db.pool, &e1).await?;
+    let twin_e2 = register_newer_untagged_twin(&db.pool, &e2).await?;
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
@@ -1520,11 +1568,6 @@ async fn a_disable_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
     insert_ready_pool_slot(&db.pool).await?;
     let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
     crate::test_support::set_default_environment(&db.pool, &e1).await?;
     let store = K8sStore::new(
         db.pool.clone(),
@@ -1560,15 +1603,7 @@ async fn a_disable_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
         &pplx_space_template_model::TemplateName::parse("seed")?,
     )
     .await?;
-    let twin: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, created_at, execution_metadata)
-         VALUES ('seed', 'fc', 'sha256:newer-untagged', NOW() + INTERVAL '1 minute',
-                 jsonb_build_object('environment', $1::TEXT))
-         RETURNING id"
-    ))
-    .bind(&e1)
-    .fetch_one(&mut *campaign)
-    .await?;
+    let twin = register_seed_release(&mut campaign, "sha256:newer-untagged", Some(&e1)).await?;
 
     let holder: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
         .fetch_one(&mut *campaign)
@@ -1624,7 +1659,7 @@ async fn a_disable_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
 async fn a_pool_write_on_a_template_being_deleted_takes_no_template_lock() -> TestResult {
     // The delete's transaction and the disable's.
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
-    insert_ready_pool_slot(&db.pool).await?;
+    let slot = insert_ready_pool_slot(&db.pool).await?;
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
@@ -1650,17 +1685,43 @@ async fn a_pool_write_on_a_template_being_deleted_takes_no_template_lock() -> Te
         true,
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE templates SET desired_state = 'deleting' WHERE name = 'seed'"
-    ))
-    .execute(&db.pool)
+    // The delete an operator requested: its operation, then the mark.
+    let template = pplx_space_template_model::TemplateName::parse("seed")?;
+    let operation_id = pplx_space_public_api::OperationId::new();
+    pplx_space_public_operation_store::operations::insert(
+        &db.pool,
+        pplx_space_public_operation_store::operations::NewOperation {
+            operation_id,
+            org_id: slot.org_id,
+            actor_user_id: Some(slot.user_id),
+            api_product: crate::public_operations::ApiProduct::Admin.as_str(),
+            kind: pplx_space_public_api::OperationKind::DeleteTemplate,
+            target_type: Some(&pplx_space_public_api::OperationTargetType::Template),
+            target_id: Some(template.as_str()),
+            payload_json: crate::public_template_operations::DeleteTemplateOperationPayload::new(
+                template.clone(),
+            )
+            .into_json(),
+            gc_after_days: 7,
+            traceparent: None,
+        },
+    )
     .await?;
+    let marked = pplx_space_template_store::templates::request_delete(
+        &db.pool,
+        &template,
+        slot.user_id,
+        operation_id.as_uuid(),
+        None,
+    )
+    .await?;
+    if marked != 1 {
+        return Err("the template delete request marked nothing".into());
+    }
     let mut delete = db.pool.begin().await?;
-    sqlx::query(sql!(
-        "SELECT 1 FROM templates WHERE name = 'seed' FOR UPDATE"
-    ))
-    .execute(&mut *delete)
-    .await?;
+    pplx_space_template_store::templates::lock_visibility(&mut *delete, template.as_str())
+        .await?
+        .ok_or("no template row to lock")?;
 
     let disabled = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -1688,11 +1749,6 @@ async fn an_upsert_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
     insert_ready_pool_slot(&db.pool).await?;
     let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
     crate::test_support::set_default_environment(&db.pool, &e1).await?;
     let store = K8sStore::new(
         db.pool.clone(),
@@ -1800,24 +1856,12 @@ async fn an_upsert_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
 async fn a_pool_claim_takes_the_twins_slots_only_where_creates_boot_it() -> TestResult {
     let db = pg_test_db().await?;
     let slot = insert_ready_pool_slot(&db.pool).await?;
-    // Twins exist only once the `(template_name, hash)` unique index is
-    // dropped; the test drops it to stand in for the contract migration.
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
-    let twin: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, created_at, execution_metadata)
-         SELECT template_name, type, hash, NOW() + INTERVAL '1 minute',
-                jsonb_build_object('environment', $2::TEXT)
-         FROM template_releases WHERE id = $1
-         RETURNING id"
-    ))
-    .bind(slot.release_id)
-    .bind(&e1)
-    .fetch_one(&db.pool)
+    let twin = register_seed_release(
+        &mut *db.pool.acquire().await?,
+        &slot.content_hash,
+        Some(&e1),
+    )
     .await?;
     crate::test_support::set_default_environment(&db.pool, &e1).await?;
     let actor = ActorRef::new(slot.user_id, slot.org_id, Email::parse("pool@example.com")?);
@@ -1832,27 +1876,16 @@ async fn a_pool_claim_takes_the_twins_slots_only_where_creates_boot_it() -> Test
     assert!(miss.claim.is_none(), "the twin has no ready slot");
 
     // Once the twin has a ready slot, the claim takes it.
-    let twin_sandbox_id = SandboxId::new();
-    let limits = DiskIoLimits::default();
     let twin_config = insert_manual_pool_config(&db.pool, "space", twin, 4, 2048, 1, true).await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_slots (
-             config_id, template_release_id, reserved_sandbox_id, template_name,
-             content_hash, vcpu, memory_mib, pod_name, pod_namespace, pod_uid,
-             pod_ip, k8s_node_name, state, ready_at,
-             disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec
-         )
-         SELECT $1, $2, $3, template_name, hash, 4, 2048, 'space-sbx-pooled-twin',
-                'space', 'twin-pod-uid', '10.90.0.12'::inet, 'pool-node-1', 'ready', NOW(),
-                $4, $5
-         FROM template_releases WHERE id = $2"
-    ))
-    .bind(twin_config)
-    .bind(twin)
-    .bind(twin_sandbox_id)
-    .bind(i64::try_from(limits.max_operations_per_sec())?)
-    .bind(i64::try_from(limits.max_bandwidth_mib_per_sec())?)
-    .execute(&db.pool)
+    let twin_sandbox_id = insert_ready_slot(
+        &db.pool,
+        twin_config,
+        twin,
+        &slot.content_hash,
+        4,
+        2048,
+        ("space-sbx-pooled-twin", "10.90.0.12"),
+    )
     .await?;
     let twin_hit = claim_pooled_execution(&db.pool, &request, "space", true)
         .await?
@@ -1977,23 +2010,13 @@ async fn upsert_pool_config_preserves_and_explicitly_resets_disk_capacity() -> T
 async fn disable_pool_config_preserves_autoscaler_ownership() -> TestResult {
     // arrange
     let db = pg_test_db().await?;
-    let slot = insert_ready_pool_slot(&db.pool).await?;
+    let slot = insert_ready_pool_slot_owned_by(&db.pool, PoolConfigOwner::Autoscaler).await?;
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
         crate::controllers::substrate::ActivationClientAttribution::Enabled,
     );
-    let config_id: Uuid = sqlx::query_scalar(sql!(
-        "UPDATE kubernetes_pool_configs
-         SET managed_by = 'autoscaler'
-         WHERE template_release_id = (
-             SELECT id FROM template_releases WHERE hash = $1
-         )
-         RETURNING id"
-    ))
-    .bind(&slot.content_hash)
-    .fetch_one(&db.pool)
-    .await?;
+    let config_id = slot.config_id;
 
     // act
     disable_pool_config(&store, config_id).await?;
@@ -2011,22 +2034,12 @@ async fn disable_pool_config_preserves_autoscaler_ownership() -> TestResult {
 async fn upsert_pool_config_takes_manual_ownership_from_autoscaler() -> TestResult {
     // arrange
     let db = pg_test_db().await?;
-    let slot = insert_ready_pool_slot(&db.pool).await?;
+    let slot = insert_ready_pool_slot_owned_by(&db.pool, PoolConfigOwner::Autoscaler).await?;
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
         crate::controllers::substrate::ActivationClientAttribution::Enabled,
     );
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_configs
-         SET managed_by = 'autoscaler'
-         WHERE template_release_id = (
-             SELECT id FROM template_releases WHERE hash = $1
-         )"
-    ))
-    .bind(&slot.content_hash)
-    .execute(&db.pool)
-    .await?;
 
     // act
     let config = upsert_pool_config(
@@ -2064,20 +2077,39 @@ async fn admit_fixture_slot(
     slot: &ReadyPoolSlotFixture,
 ) -> TestResult<AdmittedPoolClaim> {
     let claim_id = Uuid::now_v7();
-    let pool_slot_id: Uuid = sqlx::query_scalar(sql!(
-        "UPDATE kubernetes_pool_slots
-         SET state = 'claimed', claim_id = $2, claimed_at = NOW()
-         WHERE reserved_sandbox_id = $1
-         RETURNING id"
-    ))
-    .bind(slot.sandbox_id)
-    .bind(claim_id)
-    .fetch_one(pool)
-    .await?;
+    let mut tx = pool.begin().await?;
+    let claimed = pplx_space_cluster_pool::WarmPoolStore::claim_ready_slot(
+        &mut *tx,
+        slot.release_id,
+        pplx_space_execution_spec::VcpuCount::try_from_u32(4)?,
+        pplx_space_byte_size::MemorySize::mib(2048)?,
+        "space",
+        claim_id,
+        false,
+    )
+    .await?
+    .ok_or("no ready slot to claim")?;
+    tx.commit().await?;
+    if claimed.reserved_sandbox_id != slot.sandbox_id {
+        return Err("the admission claimed another slot than the fixture's".into());
+    }
     Ok(AdmittedPoolClaim {
         claim_id,
-        pool_slot_id,
+        pool_slot_id: claimed.id,
     })
+}
+
+/// Stamp the slot `claim_id` holds for `sandbox_id` `bound`, as a create's
+/// bind does. Fails when the bind's compare-and-set matches nothing.
+async fn bind_slot(pool: &PgPool, claim_id: Uuid, sandbox_id: SandboxId) -> TestResult {
+    let mut tx = pool.begin().await?;
+    if !pplx_space_cluster_pool::WarmPoolStore::bind_claimed_slot(&mut *tx, claim_id, sandbox_id)
+        .await?
+    {
+        return Err("no claimed slot to bind".into());
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn fixture_slot_state(
@@ -2236,25 +2268,23 @@ async fn postgres_admitted_claim_missing_or_bound_slot_is_released() -> TestResu
 
     // Bound: the slot's pod is a sandbox execution now, and its row only
     // disappears with that sandbox, so it no longer holds a pool pod here.
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_slots SET state = 'bound'
-         WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    bind_slot(&db.pool, admitted.claim_id, slot.sandbox_id).await?;
     let lookup =
         lookup_admitted_pooled_execution(&db.pool, &request, admitted, slot.sandbox_id, "space")
             .await?;
     assert!(matches!(lookup, AdmittedPoolClaimLookup::Released));
 
-    // Missing: the stale-unbound sweep collected the slot and its pod.
-    sqlx::query(sql!(
-        "DELETE FROM kubernetes_pool_slots WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    // Missing: the slot's row went with its sandbox's retired execution.
+    let mut tx = db.pool.begin().await?;
+    if !pplx_space_cluster_pool::WarmPoolStore::delete_claimed_slot_for_retired_execution(
+        &mut *tx,
+        slot.sandbox_id,
+    )
+    .await?
+    {
+        return Err("no bound slot to delete".into());
+    }
+    tx.commit().await?;
     let lookup =
         lookup_admitted_pooled_execution(&db.pool, &request, admitted, slot.sandbox_id, "space")
             .await?;
@@ -2268,15 +2298,19 @@ async fn postgres_admitted_pool_cleanup_pending_reports_failed_adoptions() -> Te
     let db = pg_test_db().await?;
     let slot = insert_ready_pool_slot(&db.pool).await?;
     assert!(!admitted_pool_cleanup_pending(&db.pool, slot.sandbox_id).await?);
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_slots
-         SET state = 'cleanup_pending', claim_id = $2, claimed_at = NOW()
-         WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    // An adoption that failed after the admission claimed the slot.
+    let admitted = admit_fixture_slot(&db.pool, &slot).await?;
+    let mut tx = db.pool.begin().await?;
+    if !pplx_space_cluster_pool::WarmPoolStore::mark_claimed_slot_cleanup_pending(
+        &mut *tx,
+        admitted.claim_id,
+        slot.sandbox_id,
+    )
+    .await?
+    {
+        return Err("no claimed slot to mark".into());
+    }
+    tx.commit().await?;
     assert!(admitted_pool_cleanup_pending(&db.pool, slot.sandbox_id).await?);
     Ok(())
 }
@@ -2622,13 +2656,7 @@ async fn postgres_rollback_pooled_execution_claim_removes_the_adoption_label(
     let slot = insert_ready_pool_slot(&db.pool).await?;
     let claim = claim_ready_pool_slot(&db.pool, &slot).await?;
     if bound {
-        sqlx::query(sql!(
-            "UPDATE kubernetes_pool_slots SET state = 'bound'
-             WHERE reserved_sandbox_id = $1"
-        ))
-        .bind(slot.sandbox_id)
-        .execute(&db.pool)
-        .await?;
+        bind_slot(&db.pool, claim.claim_id, slot.sandbox_id).await?;
     }
     let (client, log) = scripted_kube_client(|_| pod_patch_reply(StatusCode::OK));
     let mut substrate =
@@ -2650,40 +2678,6 @@ async fn postgres_rollback_pooled_execution_claim_removes_the_adoption_label(
         return Ok(());
     }
     assert_slot_after(&db.pool, &slot, &claim, slot_after).await
-}
-
-/// A claim with no recorded pod UID can't fence the patch to the claimed pod,
-/// so it's invalidated without asking the apiserver.
-#[tokio::test(flavor = "current_thread")]
-async fn postgres_label_adopted_execution_invalidates_a_claim_without_a_pod_uid() -> TestResult {
-    use super::super::scripted_test_doubles::{kube_status, scripted_kube_client};
-    use pplx_space_accounts::ClientId;
-
-    let db = pg_test_db().await?;
-    let slot = insert_ready_pool_slot(&db.pool).await?;
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_slots SET pod_uid = NULL WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .execute(&db.pool)
-    .await?;
-    let claim = claim_ready_pool_slot(&db.pool, &slot).await?;
-    assert_eq!(claim.pod_uid, None);
-    let (client, log) = scripted_kube_client(|_| kube_status(StatusCode::OK, "unexpected"));
-    let substrate = super::super::tests::substrate_with_store_and_client(db.pool.clone(), client);
-    let adopter = ClientId::parse("adopter").expect("test client id");
-
-    let outcome = substrate
-        .label_adopted_execution(&claim, Some(&adopter), AdoptionLabelTransient::ReleaseSlot)
-        .await?;
-
-    assert_eq!(outcome, AdoptionLabelOutcome::Invalidated);
-    assert!(log.lock().expect("kube log mutex poisoned").is_empty());
-    assert_eq!(
-        fixture_slot_state(&db.pool, &slot).await?,
-        Some(("claimed".to_string(), None))
-    );
-    Ok(())
 }
 
 /// An adopter with no id to stamp leaves the pod unlabeled without asking the
@@ -2851,7 +2845,7 @@ async fn pool_template_release_resolution_characterization() -> TestResult {
 #[case::with_twins(true)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_pinned_pool_targets_the_digest_original(#[case] twins: bool) -> TestResult {
-    use pplx_space_template_release_store::spelling_pairs::{OLD_INDEX, seed_spelling_pairs};
+    use pplx_space_template_release_store::spelling_pairs::seed_spelling_pairs;
     use pplx_space_template_store::test_support::tag_release;
     const TEMPLATE: &str = "spelling-pairs";
     let db = pg_test_db().await?;
@@ -2869,14 +2863,7 @@ async fn a_pinned_pool_targets_the_digest_original(#[case] twins: bool) -> TestR
     )
     .await?
     .ok_or("template already exists")?;
-    if twins {
-        sqlx::query(sqlx::AssertSqlSafe(sql!(format!(
-            "DROP INDEX IF EXISTS {OLD_INDEX}"
-        ))))
-        .execute(&db.pool)
-        .await?;
-    }
-    let twin_metadata = twins.then_some(r#"{"environment": "fixture-twin"}"#);
+    let twin_metadata = twins.then_some(r#"{"environment": "sha256:2222222222222222222222222222222222222222222222222222222222222222"}"#);
     for pair in seed_spelling_pairs(&db.pool, TEMPLATE, twin_metadata).await? {
         for hash in [&pair.canonical_hash, &pair.bare_hash] {
             let mut tx = db.pool.begin().await?;

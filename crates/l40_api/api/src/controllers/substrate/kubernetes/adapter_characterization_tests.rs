@@ -31,7 +31,6 @@ use pplx_space_template_model::TemplateName;
 use sqlx::PgPool;
 
 use super::scripted_test_doubles::{BoxError, WORKER_NODE};
-use super::tests::insert_k8s_execution;
 use super::*;
 use crate::controllers::substrate::{ActorRef, CreateBootMode, SandboxResources, TemplateRef};
 
@@ -50,7 +49,6 @@ const IGNORED_AGE_SECS: i64 = 0;
 struct ExecutionSeed<'a> {
     generation: i64,
     pod_name: &'a str,
-    /// `None` is stored as the empty UID the store reads as absent.
     pod_uid: Option<&'a str>,
     pod_ip: Option<&'a str>,
     k8s_node_name: Option<&'a str>,
@@ -70,32 +68,82 @@ impl<'a> ExecutionSeed<'a> {
     }
 }
 
+/// Seed the active execution through the writes production makes: each
+/// earlier generation claimed and replaced, then this one claimed, the pod
+/// it tracks recorded, and its state moved by the writer that moves it there
+/// (the replacement's recovery CAS for `recovering`, the suspend commit for
+/// `suspended`).
 async fn insert_execution(
     pool: &PgPool,
     sandbox_id: SandboxId,
     seed: ExecutionSeed<'_>,
 ) -> TestResult {
-    insert_k8s_execution(
-        pool,
-        sandbox_id,
-        seed.generation,
-        seed.pod_name,
-        seed.pod_uid.unwrap_or_default(),
-        seed.pod_ip,
-        true,
-    )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET k8s_node_name = $3, state = $4
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(seed.generation)
-    .bind(seed.k8s_node_name)
-    .bind(seed.state)
-    .execute(pool)
-    .await?;
+    use pplx_space_sandbox_store::k8s_executions::{
+        claim, materialize, retire, suspend, transition,
+    };
+
+    for generation in 1..seed.generation {
+        let replaced = format!("{}-replaced-g{generation}", seed.pod_name);
+        claim::insert_creating_claim(pool, sandbox_id, generation, &replaced, "space")
+            .await?
+            .ok_or("an earlier generation's claim conflicted")?;
+        if !retire::finish_generation(pool, sandbox_id, generation, "replaced").await? {
+            return Err("no earlier generation to replace".into());
+        }
+    }
+    claim::insert_creating_claim(pool, sandbox_id, seed.generation, seed.pod_name, "space")
+        .await?
+        .ok_or("the execution claim conflicted")?;
+    if seed.state == "recovering"
+        && transition::compare_and_set_active_state(
+            pool,
+            sandbox_id,
+            seed.generation,
+            "recovering",
+            "creating",
+        )
+        .await?
+            != 1
+    {
+        return Err("no creating claim to mark recovering".into());
+    }
+    if (seed.pod_uid.is_some() || seed.pod_ip.is_some())
+        && !materialize::record_pod_metadata(
+            pool,
+            sandbox_id,
+            seed.generation,
+            seed.pod_uid,
+            seed.pod_ip,
+        )
+        .await?
+    {
+        return Err("no execution to record the pod on".into());
+    }
+    if let Some(node_name) = seed.k8s_node_name
+        && !materialize::record_node_name(pool, sandbox_id, node_name).await?
+    {
+        return Err("no active execution to record the node on".into());
+    }
+    if seed.state == "suspended" {
+        let pod_uid = seed.pod_uid.ok_or("a committed suspend tracks a pod")?;
+        if suspend::mark_committed(
+            pool,
+            sandbox_id,
+            seed.generation,
+            pod_uid,
+            "suspended",
+            "running",
+        )
+        .await?
+            != 1
+        {
+            return Err("no running execution to commit the suspend on".into());
+        }
+    }
+    let state = execution_row(pool, sandbox_id, seed.generation).await?.0;
+    if state != seed.state {
+        return Err(format!("seeded {state}, not {}", seed.state).into());
+    }
     Ok(())
 }
 
@@ -106,22 +154,24 @@ async fn sandbox_lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> Result<Strin
         .lifecycle)
 }
 
-/// `(state, active, pod_uid, pod_ip)` of one execution generation, with an
-/// empty UID read as absent the way the store reads it.
+/// `(state, active, pod_uid, pod_ip)` of one execution generation, with a
+/// blank UID read as absent.
 async fn execution_row(
     pool: &PgPool,
     sandbox_id: SandboxId,
     generation: i64,
 ) -> Result<(String, bool, Option<String>, Option<String>), BoxError> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT state, active, NULLIF(BTRIM(pod_uid), ''), host(pod_ip)
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
+    let execution = debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == generation)
+        .ok_or("no execution at that generation")?;
+    Ok((
+        execution.state,
+        execution.active,
+        execution.pod_uid.map(|uid| uid.as_str().to_owned()),
+        execution.pod_ip,
     ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_one(pool)
-    .await?)
 }
 
 async fn active_execution_count(pool: &PgPool, sandbox_id: SandboxId) -> Result<i64, BoxError> {
