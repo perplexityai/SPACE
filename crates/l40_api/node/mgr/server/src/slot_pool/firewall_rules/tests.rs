@@ -82,7 +82,8 @@ pub(crate) fn pool(slots: u32) -> (Arc<NetworkPool>, mpsc::Receiver<()>) {
 
 /// Takes slot `slot_id` to `state` at `generation` through the writes
 /// node-manager makes: a healthy ephemeral lease held by `sandbox-{slot_id}`
-/// when leased, that lease released when dirty, a healthy ready pooled slot
+/// when leased (any lease the slot holds is released and reset first), that
+/// lease released when dirty, a healthy ready pooled slot
 /// when ready (created, or torn down and created again after a lease), and,
 /// when missing, a missing slot that still records `sandbox-{slot_id}`,
 /// which no writer leaves. Panics on any other state, and on a slot held in
@@ -118,14 +119,7 @@ fn drive_slot(conn: &Connection, slot_id: u32, state: SlotState, generation: u64
                 && (row.state == SlotState::Missing
                     || (row.state == SlotState::Ready && row.health == SlotHealth::Healthy));
             if !idle {
-                if row.sandbox_id.as_deref() != Some(sandbox_id.as_str())
-                    || !matches!(row.state, SlotState::Leased | SlotState::Dirty)
-                {
-                    panic!(
-                        "slot {slot_id} is neither idle nor leased or dirty under {sandbox_id}: {row:?}"
-                    );
-                }
-                drive_slot(conn, slot_id, SlotState::Ready, row.generation);
+                unwind_lease(conn, &row, now);
             }
             let idle = slots::slot_by_id(conn, slot_id).unwrap().unwrap();
             let claim = slots::EphemeralClaim {
@@ -209,6 +203,42 @@ fn drive_slot(conn: &Connection, slot_id: u32, state: SlotState, generation: u64
         ),
         other => panic!("set_slot cannot reach {other:?}"),
     }
+}
+
+/// Releases the lease `row` holds, whichever sandbox holds it, and resets
+/// its slot as the reset worker does: a pooled lease's slot is scrubbed back
+/// to ready, an ephemeral one's torn down to missing. Panics on a slot that
+/// is neither leased nor dirty with a lease.
+fn unwind_lease(conn: &Connection, row: &slots::SlotRow, now: u64) {
+    let wrote = |what: &str, rows: usize| {
+        if rows != 1 {
+            panic!("{what} matched {rows} rows");
+        }
+    };
+    let (slot_id, generation) = (row.slot_id, row.generation);
+    let holder = match (&row.sandbox_id, row.state) {
+        (Some(holder), SlotState::Leased | SlotState::Dirty) => holder,
+        _ => panic!("slot {slot_id} is neither idle nor leased or dirty: {row:?}"),
+    };
+    if row.state == SlotState::Leased {
+        wrote(
+            "release_lease",
+            slots::release_lease(conn, slot_id, generation, holder, now).unwrap(),
+        );
+    }
+    wrote(
+        "begin_reset",
+        slots::reset::begin_reset(conn, slot_id, generation, now).unwrap(),
+    );
+    let reset = match row.lease_kind {
+        slots::LeaseKind::Pooled => {
+            slots::reset::finish_pooled_reset(conn, slot_id, generation, None, now)
+        }
+        slots::LeaseKind::Ephemeral => {
+            slots::reset::finish_ephemeral_reset(conn, slot_id, generation, now)
+        }
+    };
+    wrote("finish reset", reset.unwrap());
 }
 
 /// Holds the slot as other work would, until dropped.
