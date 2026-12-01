@@ -1481,85 +1481,101 @@ fn an_ordinary_cross_node_retry_takes_no_write_lock() {
 ///
 /// The state is read before the upsert, so a sandbox that is no longer
 /// quarantined or restoring is refused as a superseded claim rather than
-/// failing in the upsert. Here the eviction sweep claims the quarantined row
-/// for deletion after the recovery claim was taken.
+/// failing in the upsert. The row leaves in two ways after the recovery claim
+/// was taken: the eviction sweep claims the quarantined row for deletion, or
+/// it is `failed`, a lifecycle the initial public release wrote.
 #[test]
 fn a_sandbox_that_left_an_activatable_state_is_refused_before_adoption() {
-    let conn = crate::db::test_conn();
-    let reason_code =
-        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
-    let sandbox_id =
-        crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
-    let candidate = crate::db::scan_quarantine_recovery_candidates(&conn)
+    for left in ["deleting", "failed"] {
+        let conn = crate::db::test_conn();
+        let reason_code =
+            pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        let sandbox_id =
+            crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
+        let candidate = crate::db::scan_quarantine_recovery_candidates(&conn)
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|candidate| candidate.sandbox_id == sandbox_id)
+            .expect("the seeded episode should be admissible");
+        let claim = crate::db::claim_quarantine_recovery_candidate(
+            &conn,
+            &candidate,
+            crate::db::PlanRejectionRunEffect::Leaves,
+        )
         .unwrap()
-        .candidates
-        .into_iter()
-        .find(|candidate| candidate.sandbox_id == sandbox_id)
-        .expect("the seeded episode should be admissible");
-    let claim = crate::db::claim_quarantine_recovery_candidate(
-        &conn,
-        &candidate,
-        crate::db::PlanRejectionRunEffect::Leaves,
-    )
-    .unwrap()
-    .expect("claiming a fresh episode should succeed");
+        .expect("claiming a fresh episode should succeed");
 
-    // A concurrent path takes the sandbox after the claim was taken: the
-    // eviction sweep claims the quarantined row for deletion.
-    let observed = crate::db::read::sandbox(&conn, &sandbox_id.to_string())
-        .unwrap()
-        .unwrap();
-    let evicted = crate::db::claim_quarantined_sandbox_for_eviction(
-        &conn,
-        &sandbox_id.to_string(),
-        &observed.updated_at,
-    )
-    .unwrap();
-    let crate::db::QuarantinedEvictionClaim::Claimed = evicted else {
-        panic!("the eviction sweep must claim the quarantined row: {evicted:?}");
-    };
+        if left == "deleting" {
+            // The eviction sweep claims the quarantined row for deletion.
+            let observed = crate::db::read::sandbox(&conn, &sandbox_id.to_string())
+                .unwrap()
+                .unwrap();
+            let evicted = crate::db::claim_quarantined_sandbox_for_eviction(
+                &conn,
+                &sandbox_id.to_string(),
+                &observed.updated_at,
+            )
+            .unwrap();
+            let crate::db::QuarantinedEvictionClaim::Claimed = evicted else {
+                panic!("the eviction sweep must claim the quarantined row: {evicted:?}");
+            };
+        } else {
+            // The row is `failed`, which the initial public release wrote and
+            // the lifecycle validators still admit; no current writer does.
+            let failed = conn
+                .execute(
+                    "UPDATE sandboxes SET state = 'failed' WHERE id = ?1",
+                    [sandbox_id.to_string()],
+                )
+                .unwrap();
+            assert_eq!(failed, 1, "the seed must write the row");
+        }
 
-    let (mut meta, _) = disk_artifact_meta();
-    meta.sandbox_id = sandbox_id.to_string();
-    let restore_source = pplx_space_artifact_model::ExactStorageUri::parse(
-        "s3://bucket/snapshots/orphan/vmstate?region=us-east-1",
-    )
-    .expect("the fixture URI should parse");
-    let plan = crate::snapshot_restore::QuarantineRecoveryPlan {
-        recovery_id: pplx_space_sandbox_model::SandboxCleanupEpisodeId::new(),
-        snapshot_id: SnapshotId::new(),
-        storage_uri: "s3://bucket/snapshots/orphan/vmstate?region=us-east-1".to_string(),
-        local_artifact_id: None,
-        execution_generation: pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap(),
-        reason_code,
-    };
-    let recovery = super::QuarantineRecoveryContext {
-        plan: &plan,
-        claim: &claim,
-    };
+        let (mut meta, _) = disk_artifact_meta();
+        meta.sandbox_id = sandbox_id.to_string();
+        let restore_source = pplx_space_artifact_model::ExactStorageUri::parse(
+            "s3://bucket/snapshots/orphan/vmstate?region=us-east-1",
+        )
+        .expect("the fixture URI should parse");
+        let plan = crate::snapshot_restore::QuarantineRecoveryPlan {
+            recovery_id: pplx_space_sandbox_model::SandboxCleanupEpisodeId::new(),
+            snapshot_id: SnapshotId::new(),
+            storage_uri: "s3://bucket/snapshots/orphan/vmstate?region=us-east-1".to_string(),
+            local_artifact_id: None,
+            execution_generation: pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap(),
+            reason_code,
+        };
+        let recovery = super::QuarantineRecoveryContext {
+            plan: &plan,
+            claim: &claim,
+        };
 
-    let outcome = super::adopt_restoring_row_under_recovery_claim(
-        &conn,
-        sandbox_id,
-        &sandbox_id.to_string(),
-        super::RestoringRowInput::new(&meta, &restore_source, None),
-        Some(&recovery),
-        false,
-    );
-    assert!(
-        matches!(
-            outcome,
-            Err(crate::snapshot_restore::RestoreError::QuarantineRecoveryClaimSuperseded { .. })
-        ),
-        "a non-activatable sandbox must be refused, got {outcome:?}"
-    );
-    let state: String =
-        crate::service::recovery::tests::status_label(&conn, &sandbox_id.to_string()).unwrap();
-    assert_eq!(
-        state, "deleting",
-        "and the refusal must happen before anything rewrites the state back to \
-         restoring, which is what made the CAS's own conjunct self-satisfying"
-    );
+        let outcome = super::adopt_restoring_row_under_recovery_claim(
+            &conn,
+            sandbox_id,
+            &sandbox_id.to_string(),
+            super::RestoringRowInput::new(&meta, &restore_source, None),
+            Some(&recovery),
+            false,
+        );
+        assert!(
+            matches!(
+                outcome,
+                Err(
+                    crate::snapshot_restore::RestoreError::QuarantineRecoveryClaimSuperseded { .. }
+                )
+            ),
+            "a non-activatable sandbox must be refused, got {outcome:?}"
+        );
+        let state: String =
+            crate::service::recovery::tests::status_label(&conn, &sandbox_id.to_string()).unwrap();
+        assert_eq!(
+            state, left,
+            "and the refusal must happen before anything rewrites the state back to \
+             restoring, which is what made the CAS's own conjunct self-satisfying"
+        );
+    }
 }
 
 /// The renewal budget must abort before the lease can lapse, whatever the
