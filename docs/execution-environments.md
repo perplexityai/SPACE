@@ -1611,11 +1611,15 @@ is the cluster default (`target_not_default`), the target is a compiled environm
 (`target_not_compiled`), for a compiled source, the catalog certifies the
 edge from it (`edge_not_certified`), and every worker reads a twin's own
 metadata (`nodes_dont_read_twins`). That last hold counts each of the
-substrate's workers, draining or not and whatever environments it lists,
+substrate's live workers, draining or not and whatever environments it lists,
 whose node status isn't current evidence of its environments (no snapshot, or
 an incomplete or stale one) or whose node-ctl `reads_twin_metadata` isn't
 `true`: node-ctl's labels decide where a create lands, and a draining node can
-still admit pods. A substrate with no worker registered holds too, since a
+still admit pods. On Kubernetes, worker rows absent from the node reflector are
+checked with a bounded `GET /api/v1/nodes/{name}` and omitted only when the API
+server confirms `404 NotFound`; a cold node reflector, a worker row missing
+`node_k8s.k8s_node_name`, or a failed or timed-out `Node` lookup still holds. A
+substrate with no live worker registered holds too, since a
 node that joins later takes creates whatever it supports; a node that runs
 pods before its `nodes` row exists isn't seen at all. A node from before that
 report never sends it, so a fleet mid-rollout holds until its last old worker

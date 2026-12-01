@@ -705,7 +705,7 @@ async fn the_api_starts_campaigns_of_exactly_the_kinds_this_build_drives() {
             lazy_pool(),
             lazy_pool(),
             false,
-            "k8s",
+            TwinWorkerReader::unfiltered("k8s"),
             TemplateStorageOrigins::default()
         )
         .kinds(),

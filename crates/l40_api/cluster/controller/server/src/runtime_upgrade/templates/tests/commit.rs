@@ -499,3 +499,221 @@ async fn the_plan_holds_until_every_worker_reads_twins() -> TestResult {
     );
     Ok(())
 }
+
+/// On Kubernetes, a worker row absent from the node reflector and confirmed
+/// `404 NotFound` by a direct `Node` `GET` neither holds [`TemplateDriver::plan`]
+/// nor releases [`TemplateDriver::move_release`], while cold reflectors,
+/// reflector-lagged live `Node`s, lookup errors, nameless `k8s` rows, and zero
+/// remaining live workers all fail closed.
+#[tokio::test(flavor = "current_thread")]
+async fn confirmed_gone_kubernetes_workers_dont_hold_plan_or_commit_while_unverified_ones_do()
+-> TestResult {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    use pplx_space_api::controllers::substrate::KubernetesNodePresence;
+    use pplx_space_node_model::NodeRole;
+    use pplx_space_node_registration_store::{
+        K8sNodeRegistration, orphaned_nodes::delete_if_orphan, register_k8s_node,
+    };
+
+    #[derive(Default)]
+    struct StubState {
+        live: Option<HashSet<String>>,
+        direct: HashMap<String, Result<bool, &'static str>>,
+        calls: Vec<String>,
+    }
+
+    struct StubPresence(Mutex<StubState>);
+
+    impl KubernetesNodePresence for StubPresence {
+        fn live_node_names(&self) -> Option<HashSet<String>> {
+            self.0.lock().expect("stub mutex").live.clone()
+        }
+
+        fn kube_node_exists<'a>(
+            &'a self,
+            node_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            let mut state = self.0.lock().expect("stub mutex");
+            state.calls.push(node_name.to_owned());
+            let outcome = state
+                .direct
+                .get(node_name)
+                .cloned()
+                .unwrap_or(Ok(false))
+                .map_err(str::to_owned);
+            Box::pin(async move { outcome })
+        }
+    }
+
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    fixture.template("seed").await?;
+    let (release, hash) = fixture.release("seed", 1, None).await?;
+    fixture.set_default(fixture.e1).await?;
+
+    let gone_worker = pplx_space_accounts::NodeId::new();
+    let mut tx = fixture.pool().begin().await?;
+    for (node, name, uid, address) in [
+        (fixture.worker, "node-live", "uid-live", None),
+        (gone_worker, "node-gone", "uid-gone", Some("10.0.0.99")),
+    ] {
+        register_k8s_node(
+            &mut *tx,
+            K8sNodeRegistration {
+                node_id: node,
+                name,
+                uid,
+                role: NodeRole::Worker,
+                address,
+                state: "ready",
+                manage_state: true,
+                instance_id: None,
+            },
+            |_| {},
+        )
+        .await?;
+    }
+    tx.commit().await?;
+
+    let presence = Arc::new(StubPresence(Mutex::new(StubState::default())));
+    let driver = fixture
+        .driver()
+        .with_workers(TwinWorkerReader::with_kubernetes_presence(
+            "k8s",
+            Arc::clone(&presence) as Arc<dyn KubernetesNodePresence>,
+        ));
+    let campaign = store::Campaign {
+        id: CampaignId(Uuid::now_v7()),
+        from: fixture.e0,
+        to: fixture.e1,
+        kind: CampaignKind::Templates,
+        phase: CampaignPhase::Rolling,
+        max_in_flight_per_node: 1,
+        max_in_flight_per_cluster: 1,
+        failure_budget: 1,
+        include_running: false,
+        generation: 0,
+    };
+
+    // Cold reflector: holds plan and releases commit without hitting the API server.
+    assert_eq!(
+        driver.plan(&campaign).await?,
+        Plan::Hold("nodes_dont_read_twins")
+    );
+    assert!(matches!(
+        driver.move_release(&campaign, release).await,
+        Err(MoveError::Released(_))
+    ));
+    assert!(presence.0.lock().expect("stub mutex").calls.is_empty());
+
+    // Reflector-absent worker whose direct GET finds a live Node or errors still holds.
+    for outcome in [Ok(true), Err("apiserver unavailable")] {
+        {
+            let mut state = presence.0.lock().expect("stub mutex");
+            state.live = Some(HashSet::from(["node-live".to_owned()]));
+            state.direct = HashMap::from([("node-gone".to_owned(), outcome)]);
+            state.calls.clear();
+        }
+        assert_eq!(
+            driver.plan(&campaign).await?,
+            Plan::Hold("nodes_dont_read_twins"),
+            "{outcome:?}"
+        );
+        assert!(
+            matches!(
+                driver.move_release(&campaign, release).await,
+                Err(MoveError::Released(_))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(fixture.twin("seed", &hash).await?, None);
+    }
+
+    // Confirmed 404 NotFound on the absent worker lets both plan and commit
+    // proceed while skipping the reflector-live worker.
+    {
+        let mut state = presence.0.lock().expect("stub mutex");
+        state.direct = HashMap::from([("node-gone".to_owned(), Ok(false))]);
+        state.calls.clear();
+    }
+    assert!(matches!(
+        driver.plan(&campaign).await?,
+        Plan::Scan(ScanPlan { moves: true, .. })
+    ));
+    assert!(matches!(
+        driver.move_release(&campaign, release).await,
+        Ok(Moved::Done)
+    ));
+    assert!(fixture.twin("seed", &hash).await?.is_some());
+    assert_eq!(
+        presence.0.lock().expect("stub mutex").calls,
+        vec!["node-gone".to_owned(), "node-gone".to_owned()]
+    );
+
+    // If a same-name replacement Node registers a new k8s_node_uid after
+    // prepare() probed 404 and before read_in_tx() runs, read_in_tx() fails closed.
+    let reader = TwinWorkerReader::with_kubernetes_presence(
+        "k8s",
+        Arc::clone(&presence) as Arc<dyn KubernetesNodePresence>,
+    );
+    let prepared = reader.prepare(fixture.pool()).await?;
+    let mut replace_tx = fixture.pool().begin().await?;
+    register_k8s_node(
+        &mut *replace_tx,
+        K8sNodeRegistration {
+            node_id: gone_worker,
+            name: "node-gone",
+            uid: "uid-gone-replaced",
+            role: NodeRole::Worker,
+            address: Some("10.0.0.99"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    replace_tx.commit().await?;
+    let mut check_tx = Db::from(fixture.pool().clone()).begin().await?;
+    let fenced_readers = prepared.read_in_tx(&mut check_tx).await?;
+    assert!(
+        fenced_readers.holds(),
+        "same-name UID replacement after prepare must fail closed"
+    );
+    assert_eq!(fenced_readers.sample, vec![gone_worker.as_uuid()]);
+    drop(check_tx);
+
+    // A k8s worker without a node_k8s row still holds, even with fresh twin support.
+    let nameless = pplx_space_accounts::NodeId::new();
+    pplx_space_db_test_fixtures::insert_ready_worker_node(fixture.pool(), nameless).await?;
+    worker_snapshot(
+        fixture.pool(),
+        nameless,
+        &[fixture.e0, fixture.e1],
+        r#"{"reachable": true, "reads_twin_metadata": true}"#,
+    )
+    .await?;
+    assert_eq!(
+        driver.plan(&campaign).await?,
+        Plan::Hold("nodes_dont_read_twins")
+    );
+    if !delete_if_orphan(fixture.pool(), nameless, None).await? {
+        return Err("nameless worker was not deleted".into());
+    }
+
+    // If every remaining worker is confirmed gone (0 live workers left), plan still holds.
+    if !delete_if_orphan(fixture.pool(), fixture.worker, Some("uid-live")).await? {
+        return Err("fixture.worker was not deleted".into());
+    }
+    presence.0.lock().expect("stub mutex").live = Some(HashSet::new());
+    assert_eq!(
+        driver.plan(&campaign).await?,
+        Plan::Hold("nodes_dont_read_twins")
+    );
+    Ok(())
+}

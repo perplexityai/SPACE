@@ -95,6 +95,7 @@ mod recovery_charge;
 pub mod runtime_upgrade;
 mod sandbox_state_probe;
 mod slot_headroom;
+pub mod twin_readers;
 mod unscheduled_backlog;
 
 pub use execution_fence::*;
@@ -105,6 +106,7 @@ pub use pool_claims::*;
 pub use recovery_charge::*;
 pub use sandbox_state_probe::*;
 pub use slot_headroom::*;
+pub use twin_readers::{KubernetesNodePresence, PreparedTwinReaders, TwinWorkerReader};
 pub use unscheduled_backlog::*;
 
 /// Outcome of a non-recovering guest command-readiness probe.
@@ -1938,6 +1940,20 @@ impl Substrate {
             Inner::Direct(_) => None,
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(substrate) => substrate.live_node_names(),
+        }
+    }
+
+    /// Reader for [`pplx_space_runtime_upgrade_campaign_store::TwinReaders`] on
+    /// this substrate: unfiltered on Direct, and filtered against the node
+    /// reflector plus direct `Node` `404` confirmation on Kubernetes.
+    pub fn twin_worker_reader(&self) -> TwinWorkerReader {
+        match &self.inner {
+            Inner::Direct(substrate) => TwinWorkerReader::unfiltered(substrate.managed_by()),
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => TwinWorkerReader::with_kubernetes_presence(
+                substrate.managed_by(),
+                Arc::new((**substrate).clone()),
+            ),
         }
     }
 
