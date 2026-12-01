@@ -64,6 +64,11 @@ pub const SANDBOX_VCPU_ANNOTATION: &str = "space.pplx.net/vcpu";
 pub const SANDBOX_MEMORY_MIB_ANNOTATION: &str = "space.pplx.net/memory-mib";
 pub const SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION: &str =
     "space.pplx.net/suspend-restore-storage-uri";
+/// `hot` or `cold`: the storage class recorded for the location
+/// [`SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION`] names. The shim forwards
+/// it as `StartRequest.suspend_restore_storage_class`; absent is unclassified.
+pub const SANDBOX_SUSPEND_RESTORE_STORAGE_CLASS_ANNOTATION: &str =
+    "space.pplx.net/suspend-restore-storage-class";
 pub const SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION: &str =
     "space.pplx.net/suspend-restore-source-node";
 pub const SANDBOX_FORK_DISK_RESTORE_ANNOTATION: &str = "space.pplx.net/fork-disk-restore";

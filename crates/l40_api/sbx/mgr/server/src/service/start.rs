@@ -100,6 +100,8 @@ struct StartSandboxContext {
     operation_activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     checkpoint: String,
     suspend_restore_storage_uri: Option<String>,
+    /// The `storage_class` the restore metrics carry.
+    suspend_restore_storage_class: crate::metrics::snapshot::StorageClassTag,
     restore_placement: SuspendRestorePlacement,
     netns_path: Option<String>,
     ready_timeout_secs: u32,
@@ -167,14 +169,20 @@ enum InterruptedRestoreAction {
 struct DeferredRestoreStart {
     kind: &'static str,
     codec: &'static str,
+    storage_class: crate::metrics::snapshot::StorageClassTag,
     emitted: std::cell::Cell<bool>,
 }
 
 impl DeferredRestoreStart {
-    fn new(kind: &'static str, codec: &'static str) -> Self {
+    fn new(
+        kind: &'static str,
+        codec: &'static str,
+        storage_class: crate::metrics::snapshot::StorageClassTag,
+    ) -> Self {
         Self {
             kind,
             codec,
+            storage_class,
             emitted: std::cell::Cell::new(false),
         }
     }
@@ -186,7 +194,12 @@ impl DeferredRestoreStart {
         if self.emitted.replace(true) {
             return;
         }
-        crate::metrics::snapshot::restore_started(self.kind, self.codec, encrypted);
+        crate::metrics::snapshot::restore_started(
+            self.kind,
+            self.codec,
+            encrypted,
+            self.storage_class,
+        );
     }
 }
 
@@ -420,6 +433,7 @@ impl StartSandboxContext {
             )?,
             checkpoint,
             suspend_restore_storage_uri,
+            suspend_restore_storage_class: req.suspend_restore_storage_class().into(),
             restore_placement,
             netns_path: req.netns_path.clone(),
             ready_timeout_secs,
@@ -1098,11 +1112,16 @@ impl SandboxManagerService {
         // itself with the same value, so the pair always agrees. Failures
         // that happen before the stamp is knowable pair as `false`, which
         // is self-consistent rather than merely provisional.
-        let cross_node_start = DeferredRestoreStart::new("cross_node", cross_node_codec_at_start);
+        let cross_node_start = DeferredRestoreStart::new(
+            "cross_node",
+            cross_node_codec_at_start,
+            ctx.suspend_restore_storage_class,
+        );
         match self
             .run_cross_node_restore(CrossNodeRestoreRequest {
                 sandbox_id,
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
+                storage_class: ctx.suspend_restore_storage_class,
                 execution_generation: ctx.execution_generation,
                 activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
                 recovery: None,
@@ -1121,6 +1140,7 @@ impl SandboxManagerService {
                         "cross_node",
                         cross_node_codec_at_start,
                         observed_encrypted,
+                        ctx.suspend_restore_storage_class,
                         "repopulate_row",
                         "post_insert_lookup_failed",
                         cross_node_started_at,
@@ -1137,6 +1157,7 @@ impl SandboxManagerService {
                     "cross_node",
                     codec,
                     sandbox.volume_encryption,
+                    ctx.suspend_restore_storage_class,
                     cross_node_started_at,
                 );
                 let restored_snapshot = match provenance {
@@ -1163,6 +1184,7 @@ impl SandboxManagerService {
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
+                    ctx.suspend_restore_storage_class,
                     "cluster_lookup",
                     "snapshot_not_registered",
                     cross_node_started_at,
@@ -1182,6 +1204,7 @@ impl SandboxManagerService {
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
+                    ctx.suspend_restore_storage_class,
                     "cluster_lookup",
                     "cluster_api_unconfigured",
                     cross_node_started_at,
@@ -1201,6 +1224,7 @@ impl SandboxManagerService {
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
+                    ctx.suspend_restore_storage_class,
                     "stage",
                     "admission_rejected",
                     cross_node_started_at,
@@ -1215,6 +1239,7 @@ impl SandboxManagerService {
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
+                    ctx.suspend_restore_storage_class,
                     "stage",
                     "rootfs_policy",
                     cross_node_started_at,
@@ -1229,6 +1254,7 @@ impl SandboxManagerService {
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
+                    ctx.suspend_restore_storage_class,
                     "stage",
                     "canonical_root_conflict",
                     cross_node_started_at,
@@ -1248,6 +1274,7 @@ impl SandboxManagerService {
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
+                    ctx.suspend_restore_storage_class,
                     error.stage_error_kind(),
                     cross_node_started_at,
                 );
@@ -1396,6 +1423,7 @@ impl SandboxManagerService {
             self.run_cross_node_restore(CrossNodeRestoreRequest {
                 sandbox_id: &sandbox.id,
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
+                storage_class: ctx.suspend_restore_storage_class,
                 execution_generation: ctx.execution_generation,
                 activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
                 recovery: None,
@@ -1720,7 +1748,12 @@ impl SandboxManagerService {
         };
         let restore_started_at = std::time::Instant::now();
         let codec = codec_from_local_sidecar(&sandbox);
-        crate::metrics::snapshot::restore_started("in_place", codec, sandbox.volume_encryption);
+        crate::metrics::snapshot::restore_started(
+            "in_place",
+            codec,
+            sandbox.volume_encryption,
+            ctx.suspend_restore_storage_class,
+        );
         // Placement alone cannot distinguish a local checkpoint from a remote
         // snapshot staged on the same node. Record provenance after staging;
         // this span measures checkpoint resume, not the preceding transfer.
@@ -1767,12 +1800,14 @@ impl SandboxManagerService {
                 "in_place",
                 codec,
                 sandbox.volume_encryption,
+                ctx.suspend_restore_storage_class,
                 restore_started_at,
             ),
             Err(status) => crate::metrics::snapshot::restore_failed(
                 "in_place",
                 codec,
                 sandbox.volume_encryption,
+                ctx.suspend_restore_storage_class,
                 "start_from_checkpoint",
                 short_grpc_code(status.code()),
                 restore_started_at,

@@ -581,8 +581,11 @@ the `reason` on `template.gc.tick` and `template.gc.tick_duration_ms` errors,
 the `hash` on `template.fetch.error`, and the `error_kind` on
 `template.build.latency_ms`, `template.build.step.latency_ms` and
 `snapshot.restore.failed`, the `fault` on `gateway.tcp.connection`, the
-`io_kind` on `gateway.tls.connection_error` and `gateway.tls.handshake`, and the
-`certificate` on `gateway.tls.handshake`. Add them to the
+`io_kind` on `gateway.tls.connection_error` and `gateway.tls.handshake`, the
+`certificate` on `gateway.tls.handshake`, and the `storage_class` on
+`snapshot.restore.started`, `snapshot.restore.step.duration_ms`,
+`snapshot.restore.completed`, `snapshot.restore.failed` and
+`snapshot.restore.duration_ms`. Add them to the
 metric's tag configuration before relying on them; series without them are
 unaffected.
 

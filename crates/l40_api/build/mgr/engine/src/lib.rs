@@ -592,6 +592,7 @@ fn build_vm_start_request(sandbox_id: String, vcpu: u32, memory_mib: u32) -> Sta
         target_state: 0,
         suspend_restore_storage_uri: None,
         suspend_restore_source_node: None,
+        suspend_restore_storage_class: None,
         route_identity: None,
     }
 }

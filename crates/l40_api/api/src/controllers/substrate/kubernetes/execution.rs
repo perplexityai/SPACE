@@ -1268,6 +1268,7 @@ impl KubernetesSubstrate {
                                     netns_path: None,
                                     suspend_restore_storage_uri: None,
                                     suspend_restore_source_node: None,
+                                    suspend_restore_storage_class: None,
                                     expected_local_artifact_id: None,
                                     route_identity: Some(wake_request_route_identity(
                                         route_identity,
@@ -2237,6 +2238,7 @@ impl KubernetesSubstrate {
                                     suspend_restore_source_node: restore_plan
                                         .as_ref()
                                         .and_then(|plan| plan.source_node_name.clone()),
+                                    suspend_restore_storage_class: None,
                                     route_identity: Some(wake_request_route_identity(
                                         route_identity,
                                     )),
