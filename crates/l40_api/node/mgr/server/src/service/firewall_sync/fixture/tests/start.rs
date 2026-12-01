@@ -3,7 +3,10 @@
 
 use std::sync::Mutex;
 
-use pplx_space_node_runtime_core::proto::{LaunchRuntimeRequest, LaunchRuntimeResponse};
+use pplx_space_node_runtime_core::proto::{
+    ArtifactIntegrityRequirement, LaunchRuntimeRequest, LaunchRuntimeResponse,
+    VerifiedRuntimeLaunch,
+};
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
 use serde_json::Value;
 
@@ -17,6 +20,17 @@ use crate::slot_pool::NewLeaseMemoryReservation;
 type Seen = (Option<u64>, Option<Vec<Value>>);
 
 type Launched = Arc<Mutex<Vec<Seen>>>;
+
+/// The execution environment every start's launch is verified against.
+const ENVIRONMENT: &str = "sha256:abababababababababababababababababababababababababababababababab";
+
+/// A supervisor reply that acknowledges [`ENVIRONMENT`].
+pub(super) fn acknowledged() -> Result<LaunchRuntimeResponse, Status> {
+    Ok(LaunchRuntimeResponse {
+        accepted_environment_reference: ENVIRONMENT.into(),
+        ..Default::default()
+    })
+}
 
 /// Two ready slots under a node-wide binding, with `accepted` in the record.
 async fn bind_all(fault: Option<Fault>, accepted: Option<u64>) -> Bound {
@@ -38,7 +52,7 @@ pub(super) async fn pooled(service: &NodeManagerService) -> SlotInfo {
 fn launcher(
     bound: &mut Bound,
     lease: &SlotInfo,
-    reply: impl Fn() -> Result<(), Status> + Send + Sync + 'static,
+    reply: impl Fn() -> Result<LaunchRuntimeResponse, Status> + Send + Sync + 'static,
 ) -> Launched {
     let launched = Launched::default();
     let (seen, host) = (launched.clone(), bound.host.clone());
@@ -57,7 +71,7 @@ fn launcher(
             seen.lock()
                 .unwrap()
                 .push((accepted.map(|accepted| accepted.generation), table));
-            reply().map(|()| LaunchRuntimeResponse::default())
+            reply()
         })),
         ..Default::default()
     });
@@ -72,7 +86,8 @@ fn identity(path: &Path) -> NamespaceIdentity {
     }
 }
 
-/// Launches `lease`'s runtime into the namespace entry `namespace`.
+/// Launches `lease`'s runtime, verified against [`ENVIRONMENT`], into the
+/// namespace entry `namespace`.
 pub(super) async fn start(
     service: &NodeManagerService,
     lease: &SlotInfo,
@@ -86,6 +101,12 @@ pub(super) async fn start(
         runtime_binary: "/runtime/bin/firecracker".into(),
         workspace_root: "/runtime/jails".into(),
         network_namespace: namespace.display().to_string(),
+        verified_runtime: Some(VerifiedRuntimeLaunch {
+            sandbox_id: lease.sandbox_id.clone(),
+            environment_reference: ENVIRONMENT.into(),
+            integrity_requirement: ArtifactIntegrityRequirement::AuthenticatedImmutableSources
+                .into(),
+        }),
         ..Default::default()
     };
     bounded(service.launch_admitted_runtime(lease, request))
@@ -143,7 +164,7 @@ async fn a_start_that_does_not_verify_never_launches() {
             assert_eq!(swept, [(0, matched), (1, matched)]);
         }
         let lease = pooled(&bound.service).await;
-        let launched = launcher(&mut bound, &lease, || Ok(()));
+        let launched = launcher(&mut bound, &lease, acknowledged);
         let mut link = bound.host.link(0);
         let mut pass = None;
         match case {
@@ -207,7 +228,7 @@ async fn acceptance_is_ordered_against_a_start() {
     // 13 is accepted first, so the start verifies 13 itself after 13's sweep.
     let mut bound = bind_all(None, Some(12)).await;
     let lease = pooled(&bound.service).await;
-    let launched = launcher(&mut bound, &lease, || Ok(()));
+    let launched = launcher(&mut bound, &lease, acknowledged);
     sync_all(&bound.service, 13).await;
     start(&bound.service, &lease, &bound.host.link(0))
         .await
@@ -222,7 +243,7 @@ async fn acceptance_is_ordered_against_a_start() {
     // The start wins: 13 queues behind it from its install of 12 to its launch.
     let mut bound = bind_all(None, Some(12)).await;
     let lease = pooled(&bound.service).await;
-    let launched = launcher(&mut bound, &lease, || Ok(()));
+    let launched = launcher(&mut bound, &lease, acknowledged);
     let (started, accepting) = queued_behind_a_start(&bound, &lease).await;
     started.unwrap();
     let committed = FirewallAssignmentAcceptance::Committed;
@@ -273,29 +294,32 @@ async fn queued_behind_a_start(bound: &Bound, lease: &SlotInfo) -> (Result<(), S
     (bounded(starting).await.unwrap(), accepting)
 }
 
-// Catches a launch whose outcome is unknown treated as never started: the
-// acceptance queued behind it and any later start must be refused.
+// Catches a launch whose outcome is unknown, or whose acknowledgement is
+// rejected with a kill that cannot confirm a stop, treated as never started:
+// the acceptance queued behind it and any later start must be refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_launch_outcome_ends_the_binding() {
-    let mut bound = bind_all(None, Some(12)).await;
-    let lease = pooled(&bound.service).await;
-    let launched = launcher(&mut bound, &lease, || {
-        Err(Status::deadline_exceeded("launch timed out"))
-    });
-    let (started, accepting) = queued_behind_a_start(&bound, &lease).await;
-    started.unwrap_err();
-    let refused = bounded(accepting).await.unwrap().unwrap_err();
-    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
-    assert_eq!(launched.lock().unwrap().len(), 1);
+    let timed_out = Err(Status::deadline_exceeded("launch timed out"));
+    let unacknowledged = Ok(LaunchRuntimeResponse::default());
+    for reply in [timed_out, unacknowledged] {
+        let mut bound = bind_all(None, Some(12)).await;
+        let lease = pooled(&bound.service).await;
+        let launched = launcher(&mut bound, &lease, move || reply.clone());
+        let (started, accepting) = queued_behind_a_start(&bound, &lease).await;
+        started.unwrap_err();
+        let refused = bounded(accepting).await.unwrap().unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+        assert_eq!(launched.lock().unwrap().len(), 1);
 
-    let refused = start(&bound.service, &lease, &bound.host.link(0))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
-    assert_eq!(launched.lock().unwrap().len(), 1);
-    assert_eq!(bound.host.installs(), [bound.namespaces[0]]);
-    let sync = bound.service.firewall_sync.clone().unwrap();
-    assert_eq!(sync.assignments.current().unwrap().unwrap().generation, 12);
+        let refused = start(&bound.service, &lease, &bound.host.link(0))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+        assert_eq!(launched.lock().unwrap().len(), 1);
+        assert_eq!(bound.host.installs(), [bound.namespaces[0]]);
+        let sync = bound.service.firewall_sync.clone().unwrap();
+        assert_eq!(sync.assignments.current().unwrap().unwrap().generation, 12);
+    }
 }
 
 // Catches a start dropped while its nft job is unresolved leaving the binding
@@ -304,7 +328,7 @@ async fn an_unknown_launch_outcome_ends_the_binding() {
 async fn a_start_dropped_during_its_apply_ends_the_binding() {
     let mut bound = bind_all(None, Some(12)).await;
     let lease = pooled(&bound.service).await;
-    let launched = launcher(&mut bound, &lease, || Ok(()));
+    let launched = launcher(&mut bound, &lease, acknowledged);
     let (starting, accepting, release) = held_start_with_queued_delivery(&bound, &lease).await;
     starting.abort();
     assert!(bounded(starting).await.unwrap_err().is_cancelled());

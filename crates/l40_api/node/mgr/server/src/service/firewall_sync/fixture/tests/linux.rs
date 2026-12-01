@@ -4,8 +4,6 @@
 use std::fs::File;
 use std::sync::Mutex;
 
-use pplx_space_node_runtime_core::proto::LaunchRuntimeResponse;
-
 use super::*;
 use crate::firewall::rules::{PRIORITY, render};
 use crate::netns_tests::{TestNamespace, contained, inside, link_guest};
@@ -219,7 +217,7 @@ fn a_start_s_first_guest_traffic_meets_the_accepted_assignment() {
                         (denied, allowed.map(drop).map_err(|error| error.kind()))
                     });
                     *reached.lock().unwrap() = Some(reply);
-                    Ok(LaunchRuntimeResponse::default())
+                    super::start::acknowledged()
                 };
                 service.runtime_supervisor = scripted_in_process_client(SupervisorScript {
                     launch: Some(Arc::new(launch)),

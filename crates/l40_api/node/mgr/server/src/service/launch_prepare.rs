@@ -29,24 +29,26 @@ impl NodeManagerService {
             .map(|verified| verified.environment_reference.clone());
         let namespace = request.network_namespace.clone();
         let launch = async {
-            self.runtime_supervisor
+            let launched = self
+                .runtime_supervisor
                 .launch_runtime(request)
                 .await
-                .map_err(pplx_space_node_runtime_core::launch_admission::supervisor_launch_status)
+                .map_err(pplx_space_node_runtime_core::launch_admission::supervisor_launch_status)?
+                .into_inner();
+            // Inside the gate: the kill cannot confirm a stop, so a rejected
+            // acknowledgement must end a binding like any launch error.
+            if expected_environment
+                .is_some_and(|reference| launched.accepted_environment_reference != reference)
+            {
+                kill_launched_process_after_pid_persist_failure(self, sandbox_id, launched.pid)
+                    .await;
+                return Err(Status::failed_precondition(
+                    "supervisor did not acknowledge the verified execution environment",
+                ));
+            }
+            Ok(launched)
         };
-        let launched = self
-            .admit_launch(lease, &namespace, launch)
-            .await?
-            .into_inner();
-        if expected_environment
-            .is_some_and(|reference| launched.accepted_environment_reference != reference)
-        {
-            kill_launched_process_after_pid_persist_failure(self, sandbox_id, launched.pid).await;
-            return Err(Status::failed_precondition(
-                "supervisor did not acknowledge the verified execution environment",
-            ));
-        }
-        Ok(launched)
+        self.admit_launch(lease, &namespace, launch).await
     }
 
     async fn acquire_preparation_ownership(
