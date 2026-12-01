@@ -639,6 +639,18 @@ pub(in crate::node_drain) mod seed {
         id: SandboxId,
         org_id: OrgId,
     ) -> TestResult {
+        create_managed_by(pool, id, org_id, "k8s").await
+    }
+
+    /// Insert a sandbox of `org_id` managed by `managed_by` (`k8s`, or
+    /// `space` for Direct) as the API's create does: `creating` and
+    /// unplaced.
+    pub(in crate::node_drain) async fn create_managed_by(
+        pool: &PgPool,
+        id: SandboxId,
+        org_id: OrgId,
+        managed_by: &str,
+    ) -> TestResult {
         insert_unplaced(
             pool,
             &SandboxCreate {
@@ -646,7 +658,7 @@ pub(in crate::node_drain) mod seed {
                 name: None,
                 user_id: UserId::from_uuid(SEED_USER_ID),
                 org_id,
-                managed_by: "k8s",
+                managed_by,
                 template: "base",
                 content_hash: "sha256:base",
                 vcpu: None,

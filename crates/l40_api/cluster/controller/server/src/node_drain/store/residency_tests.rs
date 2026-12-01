@@ -14,7 +14,12 @@ use pplx_space_sandbox_model::SandboxId;
 
 use std::time::Duration;
 
+use pplx_space_accounts::OrgId;
+use pplx_space_db_test_fixtures::SEED_ORG_ID;
+use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_status_store::create_failure::record_create_failure;
 use pplx_space_node_status_store::{
     EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
 };
@@ -27,11 +32,16 @@ use super::*;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// The heartbeat state a node's `node_status_snapshots` row is in — the
-/// field the discount reads, plus its absence. A Kubernetes node's snapshot
-/// is always `reachable`: only the Direct create path writes `FALSE`.
+/// two fields the discount reads, plus their absence. A Kubernetes node's
+/// snapshot is always `reachable`: only the Direct create path writes
+/// `FALSE`, so the unreachable node is a Direct one.
 enum Heartbeat {
-    /// The heartbeat has not expired: the node's answer counts.
+    /// Reachable, and the heartbeat has not expired: the node's answer counts.
     Fresh,
+    /// A Direct node whose last create failed as unreachable
+    /// (`create_failure::record_create_failure`): `reachable = FALSE`, its
+    /// `stale_after` still ahead.
+    Unreachable,
     /// The node published, but `stale_after` has passed.
     Expired,
     /// The node has never published a status snapshot.
@@ -77,7 +87,25 @@ async fn insert_node_with_census(
     heartbeat: Heartbeat,
     census: Census,
 ) -> TestResult<NodeId> {
-    let node_id = seed::worker(pool, "10.0.0.99").await?;
+    let node_id = match heartbeat {
+        Heartbeat::Unreachable => {
+            let node_id = NodeId::new();
+            register_node(
+                pool,
+                node_id,
+                &RegistryNodeWrite {
+                    address: Some("10.0.0.99"),
+                    role: NodeRole::Worker,
+                    managed_by: SubstrateKind::Space,
+                    state: None,
+                    stamp_heartbeat: false,
+                },
+            )
+            .await?;
+            node_id
+        }
+        _ => seed::worker(pool, "10.0.0.99").await?,
+    };
     if matches!(heartbeat, Heartbeat::Absent) {
         return Ok(node_id);
     }
@@ -110,6 +138,11 @@ async fn insert_node_with_census(
         .await?
         .and_then(|node| node.status_observed_at)
         .ok_or("the publication must have written a snapshot")?;
+    if matches!(heartbeat, Heartbeat::Unreachable) {
+        // The Direct substrate's write after a create on the node failed as
+        // unreachable: fresh for another 30 s, the census kept.
+        record_create_failure(pool, node_id, false, "unreachable", 30, "ready").await?;
+    }
     // Time passing since the publication: its heartbeat window running out,
     // and the census it accepted aging.
     let expired_secs = matches!(heartbeat, Heartbeat::Expired).then_some(60.0);
@@ -176,8 +209,20 @@ async fn insert_sandbox_placed(
     lifecycle: &str,
     placed: Placed,
 ) -> TestResult<SandboxId> {
+    insert_sandbox_placed_by(pool, node_id, lifecycle, placed, "k8s").await
+}
+
+/// [`insert_sandbox_placed`] for a sandbox managed by `managed_by`: `k8s`,
+/// or `space` for one on a Direct node.
+async fn insert_sandbox_placed_by(
+    pool: &PgPool,
+    node_id: NodeId,
+    lifecycle: &str,
+    placed: Placed,
+    managed_by: &str,
+) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
-    seed::create(pool, sandbox_id).await?;
+    seed::create_managed_by(pool, sandbox_id, OrgId::from_uuid(SEED_ORG_ID), managed_by).await?;
     seed::finish_create_on(pool, sandbox_id, Some(node_id)).await?;
     match lifecycle {
         "started" => {}
@@ -280,8 +325,8 @@ async fn fresh_node_discounts_only_the_rows_its_census_omits() -> TestResult {
     Ok(())
 }
 
-/// Fail-closed: an expired heartbeat and a node that never published one are
-/// both "the control plane cannot see this node", not
+/// Fail-closed: an unreachable node, an expired heartbeat, and a node that
+/// never published one are all "the control plane cannot see this node", not
 /// "this node is empty". A brief node outage reading as "every sandbox is
 /// gone" would end the drain in a termination.
 #[tokio::test(flavor = "current_thread")]
@@ -291,11 +336,27 @@ async fn a_node_the_control_plane_cannot_see_keeps_every_row_counting() -> TestR
     };
     let sink = residency_sink(db.pool.clone(), ResidencyEvidence::NodeCensusAware);
 
-    for heartbeat in [Heartbeat::Expired, Heartbeat::Absent] {
+    for heartbeat in [
+        Heartbeat::Unreachable,
+        Heartbeat::Expired,
+        Heartbeat::Absent,
+    ] {
+        let managed_by = if matches!(heartbeat, Heartbeat::Unreachable) {
+            "space"
+        } else {
+            "k8s"
+        };
         let node_id = insert_node(&db.pool, heartbeat).await?;
         // No census row at all — the exact shape that IS discounted on a
         // fresh node. Only the heartbeat differs.
-        let sandbox_id = insert_sandbox(&db.pool, node_id, "started").await?;
+        let sandbox_id = insert_sandbox_placed_by(
+            &db.pool,
+            node_id,
+            "started",
+            Placed::Ago(CENSUS_PLACEMENT_SETTLE * 2),
+            managed_by,
+        )
+        .await?;
 
         assert_eq!(
             NodeDrainSink::count_resident_sandboxes_on_node(&sink, node_id).await?,
