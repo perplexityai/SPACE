@@ -102,6 +102,53 @@ async fn an_aged_channel_redials_without_failing_requests() {
     }
 }
 
+/// Requests queued behind a full channel buffer must all be served, even when
+/// they outnumber its slots. Re-acquiring the channel on every `poll_ready`
+/// drops a slot as soon as the buffer grants it, so the slot passes from waiter
+/// to waiter and no request is ever sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_waiters_than_buffer_slots_all_complete() {
+    // tonic's balanced-channel buffer: 1,024 slots plus the one request its
+    // worker holds, then more waiters than slots.
+    const BUFFER: usize = 1024;
+    const REQUESTS: usize = 1 + 2 * BUFFER + 100;
+
+    let (addr, _connections) = serve_health().await;
+    // No endpoint yet, so nothing drains the buffer and every request waits.
+    let (channel, endpoints) = tonic::transport::Channel::balance_channel(1);
+    let client = HealthClient::new(RotatingChannel::from_channel("test", channel));
+    let requests: Vec<_> = (0..REQUESTS)
+        .map(|_| {
+            let mut client = client.clone();
+            tokio::spawn(async move { check(&mut client).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let endpoint = Endpoint::from_shared(format!("http://{addr}")).expect("endpoint");
+    endpoints
+        .send(tonic::transport::channel::Change::Insert(addr, endpoint))
+        .await
+        .expect("insert endpoint");
+
+    // A livelocked request never resolves, so resolving at all is the property
+    // under test. A transport error from this burst on one connection still
+    // means the request left the buffer.
+    let completed = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut succeeded = 0;
+        for request in requests {
+            succeeded += usize::from(request.await.expect("request task").is_ok());
+        }
+        succeeded
+    })
+    .await;
+    let succeeded = completed.expect("requests queued behind a full buffer never completed");
+    assert!(
+        succeeded > 0,
+        "no request queued behind a full buffer succeeded"
+    );
+}
+
 async fn connect(addr: SocketAddr, max_age: Option<Duration>) -> RotatingChannel {
     let endpoint = Endpoint::from_shared(format!("http://{addr}")).expect("endpoint");
     RotatingChannel::connect("test", endpoint, None, max_age)
