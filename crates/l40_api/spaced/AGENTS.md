@@ -20,7 +20,8 @@ floor.
   from the explicitly selected executable. Any change to it bumps the protocol
   version the worker reports in `Ready`, which the parent checks.
 - A feature that needs a newer guest answers older ones with
-  `guest_capability_unsupported_status` (`crates/l10_foundation/common/grpc/transport`).
+  `guest_capability_unsupported_status` (`crates/l10_foundation/guest/capability`,
+  re-exported by `pplx_space_common_grpc`).
 - Host fallbacks to legacy guest RPCs fall back only on `Unimplemented`; a
   transport failure never switches protocol or repeats a started stream
   (`crates/l40_api/spaced/host/server/src/compat.rs`). Mark each legacy path with

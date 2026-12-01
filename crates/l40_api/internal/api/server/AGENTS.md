@@ -20,10 +20,8 @@ table (`node_direct`, `sandbox_direct_route_*`), read the
   only reviewed node name/UID and never the address), never by a
   request field alone; one that names a node uses `authenticated_origin_node_id`. Existing exception:
   `TouchArtifactBackup` binds no node.
-- ClusterApi never creates a node registration. `nodes` and `node_k8s` rows
-  come from the cluster controller's Kubernetes node sync, sandbox pod
-  placement and Direct admin registration; a request naming an unregistered
-  node fails with `NotFound`.
+- ClusterApi never creates a node registration: a request naming an
+  unregistered node fails with `NotFound`.
 - `PublishNodeState` writes inventory, projections, node status and receipt
   consumption in one transaction (`src/publish.rs`), after resolving the
   publisher to its existing registration. Keep receipts last, so their fencing

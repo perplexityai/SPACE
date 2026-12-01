@@ -86,8 +86,9 @@ text; keep deployment-specific values in private caller configuration.
 Treat live SPACE infrastructure as production-sensitive. Prefer read-only
 inspection and normal reconciliation. Destructive operations require explicit
 approval from a cluster administrator who understands the exact target, blast
-radius, rollback, and verification plan. The `space-infrastructure` skill owns
-the execution requirements.
+radius, rollback, and verification plan. The `space-infrastructure` skill,
+when the deployment supplies it, or the deployment's administration runbook
+otherwise, owns the execution requirements.
 
 ## Completion boundary
 
