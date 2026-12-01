@@ -807,13 +807,11 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
 /// all 0 and whose census lists every gap kind, is INVALID_ARGUMENT and
 /// writes nothing, and the report itself is accepted: 0 is a value, and an
 /// unset field never reads as 0. Catches a decoder that defaults an unset
-/// field or enum, accepts an unknown or removed enum value, a duplicate slot,
-/// a slot with two gaps, a repeated gap, a gap for a slot the report doesn't
-/// list or whose outcome contradicts it, a reason or gap slot that doesn't
-/// fit, an incomplete census with neither gaps nor extra namespaces or a
-/// complete one with either, an out-of-range integer, too many extra
-/// namespaces, an oversized report, or a bare census standing in for
-/// evidence.
+/// field or enum, accepts an unknown or removed enum value, a reason or gap
+/// slot that doesn't fit, a complete census with gaps or extra namespaces, or
+/// a bare census standing in for evidence, and a report the store refuses,
+/// here a duplicate slot, answered as anything but INVALID_ARGUMENT. The
+/// store's own tests cover each of its refusals.
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_reports_write_nothing() -> TestResult {
     let Some(mut r) = reporter(2).await? else {
@@ -837,84 +835,52 @@ async fn malformed_reports_write_nothing() -> TestResult {
         slot(3, 0, Slot::Failed, Reason::RulesMismatch),
     ];
     let before = row(pool, r.node).await?;
-    let too_large = u64::try_from(i64::MAX)? + 1;
-    type Malform = fn(&mut ReportFirewallRulesRequest, u64);
-    let malformations: [(&str, Malform); 32] = [
-        ("node_id unset", |q, _| q.node_id.clear()),
-        ("round unset", |q, _| q.round = None),
-        ("generation unset", |q, _| q.assignment_generation = None),
-        ("epoch unset", |q, _| q.manager_epoch = None),
-        ("revision not a UUID", |q, _| q.revision_id = "ssh".into()),
-        ("extra_namespaces unset", |q, _| q.extra_namespaces = None),
-        ("bare census", |q, _| {
+    type Malform = fn(&mut ReportFirewallRulesRequest);
+    let malformations: [(&str, Malform); 20] = [
+        ("node_id unset", |q| q.node_id.clear()),
+        ("round unset", |q| q.round = None),
+        ("generation unset", |q| q.assignment_generation = None),
+        ("epoch unset", |q| q.manager_epoch = None),
+        ("revision not a UUID", |q| q.revision_id = "ssh".into()),
+        ("extra_namespaces unset", |q| q.extra_namespaces = None),
+        ("bare census", |q| {
             q.census = 0;
             q.census_gaps.clear();
             q.slots.clear();
         }),
-        ("complete census with gaps", |q, _| {
+        ("complete census with gaps", |q| {
             q.census = Census::Complete.into();
         }),
-        ("complete census with extras", |q, _| {
+        ("complete census with extras", |q| {
             q.census = Census::Complete.into();
             q.census_gaps.clear();
             q.extra_namespaces = Some(1);
         }),
-        ("incomplete census without", |q, _| q.census_gaps.clear()),
-        ("too many extras", |q, _| {
-            q.extra_namespaces = Some(1_048_577)
-        }),
-        ("removed gap kind", |q, _| q.census_gaps[1].kind = 6),
-        ("slot gap without its slot", |q, _| {
+        ("removed gap kind", |q| q.census_gaps[1].kind = 6),
+        ("slot gap without its slot", |q| {
             q.census_gaps[0].slot_id = None;
         }),
-        ("slot on a gap without one", |q, _| {
+        ("slot on a gap without one", |q| {
             q.census_gaps[1].slot_id = Some(0);
         }),
-        ("two gaps for a slot", |q, _| {
-            q.census_gaps[2].slot_id = Some(0);
-        }),
-        ("repeated gap", |q, _| {
-            q.census_gaps[3] = gap(Gap::Unowned, None);
-        }),
-        ("gap for an unlisted slot", |q, _| {
-            q.census_gaps.push(gap(Gap::Missing, Some(7)));
-        }),
-        ("gap contradicting its slot", |q, _| {
-            q.census_gaps[2] = gap(Gap::Unread, Some(2));
-        }),
-        ("missing gap on an unconfirmed slot", |q, _| {
-            q.census_gaps[2] = gap(Gap::Missing, Some(1));
-        }),
-        ("slot_id unset", |q, _| q.slots[0].slot_id = None),
-        ("slot generation unset", |q, _| {
+        ("slot_id unset", |q| q.slots[0].slot_id = None),
+        ("slot generation unset", |q| {
             q.slots[0].slot_generation = None;
         }),
-        ("slot outcome unset", |q, _| q.slots[2].outcome = 0),
-        ("verified with a reason", |q, _| {
+        ("slot outcome unset", |q| q.slots[2].outcome = 0),
+        ("verified with a reason", |q| {
             q.slots[2].reason = Reason::RulesMismatch.into();
         }),
-        ("failed without one", |q, _| q.slots[3].reason = 0),
-        ("failed with an unknown's reason", |q, _| {
+        ("failed without one", |q| q.slots[3].reason = 0),
+        ("failed with an unknown's reason", |q| {
             q.slots[3].reason = Reason::TableUnreadable.into();
         }),
-        ("duplicate slot", |q, _| q.slots[3].slot_id = Some(2)),
-        ("round out of range", |q, n| q.round = Some(n)),
-        ("generation out of range", |q, n| {
-            q.assignment_generation = Some(n);
-        }),
-        ("epoch out of range", |q, n| q.manager_epoch = Some(n)),
-        ("slot generation out of range", |q, n| {
-            q.slots[0].slot_generation = Some(n);
-        }),
-        ("too many slots", |q, _| {
-            q.slots
-                .extend((4..16_385).map(|id| slot(id, 0, Slot::Verified, Reason::Unspecified)));
-        }),
-        ("node_id not a node", |q, _| q.node_id = "worker-a".into()),
+        ("duplicate slot", |q| q.slots[3].slot_id = Some(2)),
+        ("node_id not a node", |q| q.node_id = "worker-a".into()),
     ];
     for (label, malform) in malformations {
         let mut request = base.clone();
-        malform(&mut request, too_large);
+        malform(&mut request);
         let outcome = report(client, &r.token, request).await?;
         assert_eq!(
             outcome.map_err(|(code, _)| code),
