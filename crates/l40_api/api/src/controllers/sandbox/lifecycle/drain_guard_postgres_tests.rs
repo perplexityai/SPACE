@@ -149,8 +149,8 @@ async fn stamp(pool: &PgPool, sandbox_id: SandboxId, stamp: ActionStamp) -> Test
 ///
 /// * Both columns the same node, or both NULL (both NULL: an adoption with no
 ///   node row, which still reads `on_node`; the gates read no placement): a
-///   warm-pool adoption onto it, `paused`, then a resume's (`started`), a
-///   suspend's (`suspended`) or a stop's (`stopped`) stamp.
+///   warm-pool adoption onto it, `paused`, then a resume's (`started`) or a
+///   stop's (`stopped`) stamp, or for `suspended` [`suspend_keeping_nodes`].
 /// * Only the active node: a cold create placed on it and finished
 ///   `started`, then a suspend's stamp for `suspended`.
 /// * Only the target node: an adoption onto it, then the finalize a suspend
@@ -163,11 +163,10 @@ async fn stamp(pool: &PgPool, sandbox_id: SandboxId, stamp: ActionStamp) -> Test
 /// On a Kubernetes row the suspend stamp stands in for the Kubernetes
 /// suspend's claim and finalize, which need a running execution; it sets
 /// only the lifecycle, so the row keeps the node columns it had before the
-/// stamp, where the finalize would clear `active_node_id`. A `suspended` row
-/// that needs no active node is seeded target-only instead, which is the
-/// shape a Kubernetes suspend leaves; the stamp stays only for rows whose
-/// test reads the active node: `..._blocks_via_active_node_id` and the
-/// active-node row of `a_stop_on_a_v2_drained_node_is_refused_with_a_503`.
+/// stamp, where the finalize would clear `active_node_id`. It stays only for
+/// the active-node-only `suspended` row of
+/// `a_stop_on_a_v2_drained_node_is_refused_with_a_503`, whose claim needs the
+/// target node unset: the reverted restore claim sets both node columns.
 async fn insert_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -181,7 +180,7 @@ async fn insert_sandbox(
             match lifecycle {
                 "paused" => {}
                 "started" => stamp(pool, sandbox_id, ActionStamp::Resume).await?,
-                "suspended" => stamp(pool, sandbox_id, ActionStamp::Suspend).await?,
+                "suspended" => suspend_keeping_nodes(pool, sandbox_id, active).await?,
                 "stopped" => stamp(pool, sandbox_id, ActionStamp::Stop).await?,
                 other => return Err(format!("no seed for {other} on one node").into()),
             }
@@ -245,6 +244,58 @@ async fn insert_sandbox(
         (Some(_), Some(_)) | (None, None) => {
             return Err("no seed for two different nodes".into());
         }
+    }
+    Ok(())
+}
+
+/// Suspend the adopted `sandbox_id` as a Kubernetes suspend whose pod went
+/// missing does (`suspend::finalize_missing_pod_from_current_snapshot`,
+/// without its claim, which needs a running execution). On `node` it then
+/// keeps both node columns, as a reverted restore claim leaves them: a user
+/// restore claims the row, its pod is recorded on the node
+/// (`wake::record_pod_node_placement`, active and target node), and the
+/// claim is reverted to `suspended` with the placement the restore left
+/// (`restore_lease::revert_restore_claim_lifecycle`, the revert's arm for a
+/// source it can't prove or a retirement that is off).
+async fn suspend_keeping_nodes(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node: Option<NodeId>,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    sandbox_store::suspend::finalize_missing_pod_from_current_snapshot(&mut *tx, sandbox_id, true)
+        .await?;
+    tx.commit().await?;
+    let Some(node) = node else {
+        return Ok(());
+    };
+    if sandbox_store::restore_lease::claim_user_restore(
+        pool,
+        sandbox_id,
+        60,
+        uuid::Uuid::now_v7(),
+        60,
+        None,
+    )
+    .await?
+    .is_none()
+    {
+        return Err(format!("{sandbox_id} takes the restore claim").into());
+    }
+    let mut tx = pool.begin().await?;
+    sandbox_store::wake::record_pod_node_placement(&mut *tx, sandbox_id, node).await?;
+    sandbox_store::restore_lease::revert_restore_claim_lifecycle(&mut *tx, sandbox_id).await?;
+    tx.commit().await?;
+    let record = sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the seeded sandbox exists")?;
+    if (
+        record.lifecycle.as_str(),
+        record.active_node_id,
+        record.target_node_id,
+    ) != ("suspended", Some(node), Some(node))
+    {
+        return Err(format!("{sandbox_id} was not left suspended on {node}: {record:?}").into());
     }
     Ok(())
 }
@@ -1064,7 +1115,9 @@ async fn a_draining_v2_drain_refuses_only_activations_with_a_503() -> TestResult
     let mut generation = None;
     for (case, phase, hold_seconds) in [
         ("draining, holding", Some("draining"), 600),
-        ("draining, evacuating", Some("draining"), 0),
+        // A hold that ended a minute before now: the deadline is strictly
+        // past on every run.
+        ("draining, evacuating", Some("draining"), -60),
         ("cancel pending", None, 0),
     ] {
         generation =
@@ -1158,6 +1211,112 @@ async fn a_v1_drains_refusal_stays_a_409() -> TestResult {
     Ok(())
 }
 
+/// Under a draining v2 drain, an access path whose runtime client would wake
+/// a dormant sandbox is refused on a suspended row whose snapshot isn't
+/// durable elsewhere, with the caller's own action in the 503: a `spaced`
+/// connect with an activity and a port open. Two suspended rows: the one a
+/// Kubernetes suspend leaves (target node kept, active node cleared), whose
+/// port open isn't driven because a port open refuses a row with no active
+/// node before it reaches the drain gate; and one a reverted restore claim
+/// left on the node, which drives both. A started sandbox's access passes
+/// that gate; with no pod to reach, its `spaced` fallback and the port open
+/// then try to recover its runtime, and the recovery gate refuses that with
+/// the same retryable 503 instead of booting it elsewhere.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_v2_drain_refuses_access_that_would_wake_a_dormant_sandbox() -> TestResult {
+    use crate::controllers::substrate::Substrate;
+    use crate::controllers::substrate::kubernetes::tests::substrate_with_store;
+
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    let suspended = SandboxId::new();
+    let placed = SandboxId::new();
+    let running = SandboxId::new();
+    insert_node(pool, node_id, Some("draining")).await?;
+    insert_sandbox(pool, suspended, "suspended", None, Some(node_id)).await?;
+    insert_sandbox(pool, placed, "suspended", Some(node_id), Some(node_id)).await?;
+    insert_sandbox(pool, running, "started", Some(node_id), Some(node_id)).await?;
+    set_v2_drain(pool, node_id, Some("draining"), 600, &[running]).await?;
+    let controller = SandboxController::new(Substrate::from_kubernetes(substrate_with_store(
+        pool.clone(),
+    )));
+
+    for (sandbox_id, refused, opens_port) in [
+        (suspended, true, false),
+        (placed, true, true),
+        (running, false, true),
+    ] {
+        let sandbox = crate::controllers::sandbox::fetch_sandbox(pool, sandbox_id)
+            .await?
+            .expect("inserted sandbox must be visible");
+        // Both rows answer at once: the suspended one at the drain gate, the
+        // started one at the recovery gate.
+        let wait = std::time::Duration::from_secs(10);
+        let spaced = tokio::time::timeout(
+            wait,
+            crate::controllers::sandbox::spaced::connect_spaced_runtime_client(
+                &controller.substrate,
+                None,
+                true,
+                pool,
+                &sandbox,
+                SandboxApiMetricIdentity::ecw("test"),
+                Some(ExecutionActivityKind::Access),
+            ),
+        )
+        .await
+        .map(|result| result.err());
+        let mut calls = vec![("spaced", spaced, "spaced")];
+        if opens_port {
+            let port = tokio::time::timeout(
+                wait,
+                controller.ensure_sandbox_port_exposure_applied(pool, &sandbox, 8080, "test"),
+            )
+            .await
+            .map(|result| result.err());
+            calls.push(("port", port, "open_port"));
+        }
+        for (call, error, action) in calls {
+            let drain_refusal = error
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .filter(|error| {
+                    error.status() == 503 && error.to_string().contains("under a node drain")
+                });
+            if refused {
+                let error = drain_refusal.unwrap_or_else(|| {
+                    panic!("{call} on the suspended row must be refused: {error:?}")
+                });
+                assert!(
+                    error.to_string().contains(&format!("cannot {action} yet")),
+                    "{call}: {error}"
+                );
+            } else {
+                assert!(
+                    drain_refusal.is_none(),
+                    "{call} on the started row must pass the drain gate: {error:?}"
+                );
+                let recovery = error
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .filter(|error| {
+                        error.status() == 503
+                            && error.to_string().contains("is not recovered elsewhere")
+                    });
+                assert!(
+                    recovery.is_some(),
+                    "{call} on the started row must stop at the recovery gate: {error:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The v2 stop gate's answer for `sandbox_id`, for each action that ends a
 /// sandbox stopped: `:stop`/`:force-stop` ([`SandboxAction::Stop`]),
 /// `:kill`/`:force-kill` ([`SandboxAction::Kill`]) and a rollback without
@@ -1230,7 +1389,7 @@ async fn a_stop_on_a_v2_drained_node_is_refused_with_a_503() -> TestResult {
     ];
     for (case, unknown_engine, phase, hold_seconds) in [
         ("draining, holding", None, Some("draining"), 600),
-        ("draining, evacuating", None, Some("draining"), 0),
+        ("draining, evacuating", None, Some("draining"), -60),
         ("drained", None, Some("drained"), 0),
         ("terminating", None, Some("terminating"), 0),
         ("cancel pending", None, None, 0),

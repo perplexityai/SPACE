@@ -580,7 +580,9 @@ async fn non_lifecycle_actions_are_bad_requests_and_write_nothing() -> TestResul
     ];
 
     for action in internal_labels {
-        // No action writes `created`, so any lifecycle write is visible.
+        // No lifecycle action writes `created` (an activation rollback does,
+        // `quarantine::converge_activation_rollback`), so any write by the
+        // action under test is visible.
         let sandbox_id = SandboxId::new();
         seed_sandbox(pool, sandbox_id, "space", "created", Placed::Nowhere).await?;
         let sandbox = tracked(pool, sandbox_id).await?;
