@@ -1,4 +1,4 @@
-use crate::proto::ForkDiskStorageClass;
+use crate::{metrics::snapshot::fork_copy_transfer, proto::ForkDiskStorageClass};
 use pplx_space_accounts::JobId;
 use pplx_space_artifact_model::SnapshotArtifact;
 use pplx_space_node_disk_admission::{
@@ -498,6 +498,7 @@ async fn copy_remote_disk(
         },
         FORK_COPY_TRANSFER_DEADLINE,
         "copy",
+        disk_storage_class,
     )
     .await
 }
@@ -685,6 +686,7 @@ async fn pull_object(
         }),
         FORK_COPY_TRANSFER_DEADLINE,
         "pull",
+        None,
     )
     .await
     .map_err(|error| map_pull_error(artifact.file_name(), error))?
@@ -715,6 +717,7 @@ async fn push_object(
         }),
         FORK_COPY_TRANSFER_DEADLINE,
         "push",
+        None,
     )
     .await
     .map_err(|error| Status::unavailable(format!("push fork artifact: {error}")))?
@@ -726,19 +729,20 @@ async fn bounded_transfer<T>(
     future: impl std::future::Future<Output = Result<T, Status>>,
     deadline: Duration,
     operation: &'static str,
+    disk_storage_class: Option<ForkDiskStorageClass>,
 ) -> Result<T, Status> {
     let started_at = Instant::now();
     match tokio::time::timeout(deadline, future).await {
         Ok(Ok(value)) => {
-            crate::metrics::snapshot::fork_copy_transfer(operation, "success", started_at);
+            fork_copy_transfer(operation, "success", disk_storage_class, started_at);
             Ok(value)
         }
         Ok(Err(error)) => {
-            crate::metrics::snapshot::fork_copy_transfer(operation, "error", started_at);
+            fork_copy_transfer(operation, "error", disk_storage_class, started_at);
             Err(error)
         }
         Err(_) => {
-            crate::metrics::snapshot::fork_copy_transfer(operation, "timeout", started_at);
+            fork_copy_transfer(operation, "timeout", disk_storage_class, started_at);
             Err(Status::deadline_exceeded(format!(
                 "fork copy {operation} exceeded {} seconds",
                 deadline.as_secs()

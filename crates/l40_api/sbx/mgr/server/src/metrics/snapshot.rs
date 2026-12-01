@@ -45,6 +45,8 @@ use std::time::Instant;
 
 use pplx_space_metrics_emit::{counter, elapsed_ms, gauge, metric_vocabulary, tag, timing_ms};
 
+use crate::proto::ForkDiskStorageClass;
+
 /// Bounded `size_bucket:` tag value for a snapshot or artifact of `bytes`.
 /// Callers pass apparent (logical) bytes, the same size vol-mgr reports as an
 /// upload's bytes, so one snapshot lands in the same bucket on create and on
@@ -203,14 +205,36 @@ pub fn fork_copy_queue_wait(started_at: Instant) {
     );
 }
 
-/// Per-transfer fork latency: `operation:pull|push|copy` and
-/// `outcome:success|error|timeout`. Copy includes job admission and waiting
-/// for server-side completion, not worker payload traffic.
-pub fn fork_copy_transfer(operation: &str, outcome: &str, started_at: Instant) {
+metric_vocabulary! {
+    /// Requested destination tier on a fork copy transfer.
+    ForkCopyStorageClass {
+        Hot => "hot",
+        Cold => "cold",
+        Default => "default",
+    }
+}
+
+/// Per-transfer fork latency by operation, outcome, and requested storage class.
+/// Copy includes job admission and waiting for server-side completion.
+pub fn fork_copy_transfer(
+    operation: &str,
+    outcome: &str,
+    disk_storage_class: Option<ForkDiskStorageClass>,
+    started_at: Instant,
+) {
+    let storage_class = match disk_storage_class {
+        Some(ForkDiskStorageClass::Hot) => ForkCopyStorageClass::Hot,
+        Some(ForkDiskStorageClass::Cold) => ForkCopyStorageClass::Cold,
+        Some(ForkDiskStorageClass::Unspecified) | None => ForkCopyStorageClass::Default,
+    };
     timing_ms(
         "snapshot.fork_copy.transfer_duration_ms",
         elapsed_ms(started_at),
-        &[tag("operation", operation), tag("outcome", outcome)],
+        &[
+            tag("operation", operation),
+            tag("outcome", outcome),
+            tag("storage_class", storage_class),
+        ],
     );
 }
 
