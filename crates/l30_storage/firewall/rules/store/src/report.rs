@@ -10,6 +10,7 @@
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
+pub use pplx_space_firewall_rules_model::{Failure, SlotOutcome, UnknownReason};
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
 use serde::{Deserialize, Serialize};
@@ -111,36 +112,6 @@ impl CensusGap {
             Self::InventoryFailed | Self::Unowned | Self::ListingFailed => true,
         }
     }
-}
-
-/// What the worker observed in one slot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SlotOutcome {
-    Verified,
-    /// Mismatched while apply work for the slot was pending.
-    Applying,
-    Failed(Failure),
-    Unknown(UnknownReason),
-}
-
-/// Its serde form is the document's.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Failure {
-    RulesMismatch,
-}
-
-/// Its serde form is the document's.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnknownReason {
-    /// Not a slot the apply takes.
-    Ineligible,
-    NamespaceMissing,
-    NamespaceUnreadable,
-    TableUnreadable,
-    /// Read, but not shown unchanged at the end.
-    Unconfirmed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

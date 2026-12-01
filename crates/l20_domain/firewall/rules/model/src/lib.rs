@@ -6,10 +6,12 @@
 //! The caller supplies the comparisons; SPACE owns placement, the interface
 //! guard and the verdict, and must render nft input as structured JSON with
 //! namespaced rule IDs in comments. A revision that decodes may still be one
-//! Linux cannot install or enforce.
+//! Linux cannot install or enforce. [`SlotOutcome`] is what a worker
+//! observed in one slot when verifying its rules.
 
 mod diff;
 mod model;
+mod observation;
 mod shape;
 
 #[cfg(test)]
@@ -21,3 +23,4 @@ pub use model::{
     PayloadHeader, PrefixLengthError, Read, ReversedRangeError, Rule, RuleId, RuleRevisionError,
     Value,
 };
+pub use observation::{Failure, SlotOutcome, UnknownReason};

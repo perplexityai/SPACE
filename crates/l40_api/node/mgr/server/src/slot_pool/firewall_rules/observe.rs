@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use pplx_space_accounts::NodeId;
 use pplx_space_firewall_rules_model::FirewallRuleRevision;
+pub use pplx_space_firewall_rules_model::{Failure, SlotOutcome, UnknownReason as Unknown};
 use uuid::Uuid;
 
 use super::{
@@ -144,32 +145,6 @@ pub struct SlotEvidence {
     /// The namespace is set once it was pinned.
     pub target: SlotTarget,
     pub outcome: SlotOutcome,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SlotOutcome {
-    Verified,
-    /// Mismatched while apply work for this target and generation was pending.
-    Applying,
-    Failed(Failure),
-    Unknown(Unknown),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
-    RulesMismatch,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unknown {
-    /// Not a slot the apply takes, such as a transitional one.
-    Ineligible,
-    NamespaceMissing,
-    NamespaceUnreadable,
-    TableUnreadable,
-    /// No reading stands: read but not shown unchanged at the end, or not
-    /// read before the sweep's deadline.
-    Unconfirmed,
 }
 
 /// Why no observation describes the requested generation.
