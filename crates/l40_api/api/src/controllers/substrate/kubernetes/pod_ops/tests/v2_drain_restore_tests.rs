@@ -27,6 +27,62 @@ async fn insert_suspended(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     .await
 }
 
+/// A `paused` sandbox whose only execution, generation 1, lost its pod while
+/// the node's full backup of it was still uploading: created, started,
+/// paused, its backup registered `creating`, and its execution retired as
+/// `forgotten`. That backup is its prior state, so its next pod is
+/// generation 2 with prior state and no restore source.
+async fn paused_with_a_backup_in_flight(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
+
+    seed::creating_sandbox(pool, sandbox_id).await?;
+    let generation =
+        seed::claim_execution(pool, sandbox_id, &format!("space-sbx-{sandbox_id}-g1")).await?;
+    seed::record_pod(
+        pool,
+        sandbox_id,
+        generation,
+        "backed-up-pod-uid",
+        Some("10.0.0.5"),
+    )
+    .await?;
+    seed::stamp(
+        pool,
+        sandbox_id,
+        ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+    )
+    .await?;
+    seed::stamp(pool, sandbox_id, ActionStamp::Pause).await?;
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
+    let mut tx = pool.begin().await?;
+    let (_, outcome) = pplx_space_snapshot_store::insert(
+        &mut *tx,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            pplx_space_snapshot_model::SnapshotKind::Full,
+            pplx_space_snapshot_model::SnapshotState::Creating,
+            pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            pplx_space_artifact_model::ExactStorageUri::parse(&format!(
+                "s3://space-test/{sandbox_id}/{snapshot_id}?region=us-east-1"
+            ))?,
+        )
+        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+            Some(LocalArtifactId::new()),
+            pplx_space_snapshot_model::ArtifactKind::Full,
+            pplx_space_snapshot_model::ArtifactOrigin::Suspend,
+            None,
+        )?)
+        .with_generation(Some(ExecutionGeneration::new(generation)?)),
+    )
+    .await?;
+    tx.commit().await?;
+    if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the backup was already registered".into());
+    }
+    seed::retire_active(pool, sandbox_id, "forgotten").await
+}
+
 /// A worker registered as Kubernetes node `k8s_node_name` in drain `engine`
 /// and `phase`, each reached the way the drain's writers reach it, except a
 /// drain under an engine this build doesn't know, written raw. Each case
@@ -234,45 +290,59 @@ async fn no_restore_context_is_retryable_only_under_a_v2_drain() -> TestResult {
     .into_iter()
     .enumerate()
     {
-        let sandbox_id = SandboxId::new();
-        seed::paused_after_restore(
-            &pool,
-            sandbox_id,
-            &format!("space-sbx-{sandbox_id}-g1"),
-            &format!("space-sbx-{sandbox_id}-g2"),
-        )
-        .await?;
-        let node_id =
-            insert_source_node(&pool, &format!("home-node-{drain}"), engine, phase).await?;
-        // The node its last pod was scheduled on, as the pod's placement
-        // records it.
-        let mut tx = pool.begin().await?;
-        pplx_space_sandbox_store::wake::record_pod_node_placement(&mut *tx, sandbox_id, node_id)
+        for generation in [2, 3] {
+            let case = &format!("{case}, next generation {generation}");
+            let sandbox_id = SandboxId::new();
+            if generation == 2 {
+                paused_with_a_backup_in_flight(&pool, sandbox_id).await?;
+            } else {
+                seed::paused_after_restore(
+                    &pool,
+                    sandbox_id,
+                    &format!("space-sbx-{sandbox_id}-g1"),
+                    &format!("space-sbx-{sandbox_id}-g2"),
+                )
+                .await?;
+            }
+            let node_id = insert_source_node(
+                &pool,
+                &format!("home-node-{drain}-g{generation}"),
+                engine,
+                phase,
+            )
             .await?;
-        tx.commit().await?;
-        let creates = Arc::new(Mutex::new(Vec::new()));
-        let substrate = substrate_with_store_and_client(
-            pool.clone(),
-            mock_kubernetes_client(Arc::clone(&creates)),
-        );
-        let sandbox = fetch_sandbox(&pool, sandbox_id)
-            .await?
-            .expect("the fixture just inserted this sandbox");
-
-        let error = substrate
-            .ensure_pod_exists(&sandbox, None, None, None, Default::default())
-            .await
-            .expect_err(case);
-
-        if retryable {
-            assert_retryable_drain_refusal(case, error);
-        } else {
-            assert!(
-                matches!(error, SubstrateError::RestoreContextUnavailable { .. }),
-                "{case}: {error:?}"
+            // The node its last pod was scheduled on, as the pod's placement
+            // records it.
+            let mut tx = pool.begin().await?;
+            pplx_space_sandbox_store::wake::record_pod_node_placement(
+                &mut *tx, sandbox_id, node_id,
+            )
+            .await?;
+            tx.commit().await?;
+            let creates = Arc::new(Mutex::new(Vec::new()));
+            let substrate = substrate_with_store_and_client(
+                pool.clone(),
+                mock_kubernetes_client(Arc::clone(&creates)),
             );
+            let sandbox = fetch_sandbox(&pool, sandbox_id)
+                .await?
+                .expect("the fixture just inserted this sandbox");
+
+            let error = substrate
+                .ensure_pod_exists(&sandbox, None, None, None, Default::default())
+                .await
+                .expect_err(case);
+
+            if retryable {
+                assert_retryable_drain_refusal(case, error);
+            } else {
+                assert!(
+                    matches!(error, SubstrateError::RestoreContextUnavailable { .. }),
+                    "{case}: {error:?}"
+                );
+            }
+            assert!(creates.lock().unwrap().is_empty(), "{case}");
         }
-        assert!(creates.lock().unwrap().is_empty(), "{case}");
     }
     Ok(())
 }
