@@ -683,8 +683,7 @@ async fn drain_gate_blocks_running_sandbox_on_draining_node() -> TestResult {
 // Kubernetes node row always has its mapping, so the primary here is one
 // whose `nodes` row was deleted while the sandbox still names it.
 #[tokio::test(flavor = "current_thread")]
-async fn drain_gate_blocks_when_primary_node_lacks_k8s_mapping_and_fallback_is_draining()
--> TestResult {
+async fn drain_gate_blocks_when_primary_node_is_gone_and_fallback_is_draining() -> TestResult {
     let db = pg_test_db().await?;
     let primary_id = NodeId::new();
     let fallback_id = NodeId::new();
