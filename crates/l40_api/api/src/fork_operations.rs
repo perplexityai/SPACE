@@ -226,11 +226,30 @@ impl From<ForkSandboxLifetimeSeconds> for u32 {
     }
 }
 
+/// Storage class an explicitly classed fork's copied disk must land in. The
+/// persisted names are part of the stored payload and request fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ForkDiskStorageClass {
+    #[serde(rename = "STANDARD")]
+    Standard,
+    #[serde(rename = "GLACIER_IR")]
+    GlacierInstantRetrieval,
+}
+
+impl From<ForkDiskStorageClass> for pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass {
+    fn from(class: ForkDiskStorageClass) -> Self {
+        match class {
+            ForkDiskStorageClass::Standard => Self::Standard,
+            ForkDiskStorageClass::GlacierInstantRetrieval => Self::GlacierInstantRetrieval,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForkRequest {
     timeout: ForkSandboxLifetimeSeconds,
     count: ForkCount,
-    disk_storage_class: Option<pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass>,
+    disk_storage_class: Option<ForkDiskStorageClass>,
 }
 
 impl ForkRequest {
@@ -243,17 +262,12 @@ impl ForkRequest {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_disk_storage_class(
-        mut self,
-        class: pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass,
-    ) -> Self {
+    pub(crate) fn with_disk_storage_class(mut self, class: ForkDiskStorageClass) -> Self {
         self.disk_storage_class = Some(class);
         self
     }
 
-    pub(crate) const fn disk_storage_class(
-        &self,
-    ) -> Option<pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass> {
+    pub(crate) const fn disk_storage_class(&self) -> Option<ForkDiskStorageClass> {
         self.disk_storage_class
     }
 
@@ -294,7 +308,7 @@ pub struct ForkSandboxPayloadV1 {
     client_id: Option<ClientId>,
     // An explicit class may only be encoded by the V2 envelope.
     #[serde(skip)]
-    disk_storage_class: Option<pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass>,
+    disk_storage_class: Option<ForkDiskStorageClass>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,7 +595,7 @@ pub(crate) enum ForkSandboxPayload {
     V1(ForkSandboxPayloadV1),
     #[serde(rename = "2")]
     V2 {
-        disk_storage_class: pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass,
+        disk_storage_class: ForkDiskStorageClass,
         #[serde(flatten)]
         fork: ForkSandboxPayloadV1,
     },
@@ -662,9 +676,7 @@ impl ForkSandboxPayloadV1 {
         }
     }
 
-    pub(crate) const fn disk_storage_class(
-        &self,
-    ) -> Option<pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass> {
+    pub(crate) const fn disk_storage_class(&self) -> Option<ForkDiskStorageClass> {
         self.disk_storage_class
     }
 
@@ -1190,7 +1202,7 @@ struct ForkRequestFingerprint {
     #[serde(skip_serializing_if = "crate::egress_profiles::EgressProfileSelection::is_empty")]
     egress_profile_additions: crate::egress_profiles::EgressProfileSelection,
     #[serde(skip_serializing_if = "Option::is_none")]
-    disk_storage_class: Option<pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass>,
+    disk_storage_class: Option<ForkDiskStorageClass>,
 }
 
 fn fork_request_fingerprint(
