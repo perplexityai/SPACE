@@ -12,7 +12,7 @@ use pplx_space_sql_locator::sql;
 
 use pplx_space_test_env::TestResult;
 
-use crate::routes::admin::test_fixtures::{managing_org_admin, seed_node};
+use crate::routes::admin::test_fixtures::{managing_org_admin, seed_k8s_node, seed_node};
 
 mod native_build;
 mod substrate_scope;
@@ -256,34 +256,22 @@ async fn named_release_tag_moves_existing_release_into_warm_retention() -> TestR
     let actor = managing_org_admin(&db.pool).await?;
     let managing_org_id = actor.org_id;
     let template = TemplateName::parse("named-retag")?;
-    let republished_release_id = Uuid::now_v7();
-    let newer_release_id = Uuid::now_v7();
     let republished_hash =
         "sha256:1414141414141414141414141414141414141414141414141414141414141414";
     let newer_hash = "sha256:1515151515151515151515151515151515151515151515151515151515151515";
     insert_template_owned_by(&db.pool, &template, Some(managing_org_id)).await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash, created_at, org_id)
-         VALUES
-             ($1, $3, 'fc', $4, NOW() - INTERVAL '2 days', $6),
-             ($2, $3, 'fc', $5, NOW() - INTERVAL '1 day', $6)"
-    ))
-    .bind(republished_release_id)
-    .bind(newer_release_id)
-    .bind(template.as_str())
-    .bind(republished_hash)
-    .bind(newer_hash)
-    .bind(managing_org_id)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (
-             template_release_id, template_name, tag, created_at, modified_at
-         ) VALUES ($1, $2, 'prod', NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day')"
-    ))
-    .bind(newer_release_id)
-    .bind(template.as_str())
-    .execute(&db.pool)
+    // Registered in this order and tagged after both, so the newer release
+    // is the one published last until the retag moves `prod`.
+    let republished_release_id =
+        register_release(&db.pool, &template, republished_hash, Some(managing_org_id)).await?;
+    let newer_release_id =
+        register_release(&db.pool, &template, newer_hash, Some(managing_org_id)).await?;
+    insert_tag(
+        &mut *db.pool.acquire().await?,
+        newer_release_id,
+        &template,
+        "prod",
+    )
     .await?;
     pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
         &db.pool,
@@ -724,7 +712,13 @@ async fn a_fieldless_template_update_reaches_the_fanout_without_writing()
     // enqueue call deleted. `managed_by = 'k8s'` satisfies the discovery
     // predicate's `!= 'space'` branch without needing a `node_direct` row.
     let node_id = NodeId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
+    seed_k8s_node(
+        &db.pool,
+        node_id,
+        "127.0.0.1",
+        pplx_space_node_model::NodeRole::Worker,
+    )
+    .await?;
 
     // The role-level bound, so the blocked read aborts instead of waiting out
     // the lock.
@@ -772,14 +766,13 @@ async fn a_fieldless_template_update_reaches_the_fanout_without_writing()
         "a fieldless update still runs the fanout and commits"
     );
 
-    let policies: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM template_default_auto_lifecycle_policies WHERE template = $1"
-    ))
-    .bind(template.as_str())
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(
-        policies, 0,
+    // No builder publishes the template, so the listed default is the
+    // template's own policy row or nothing.
+    let policy = listed_template(&db.pool, &template)
+        .await?
+        .default_auto_lifecycle;
+    assert!(
+        policy.is_none(),
         "no field was sent, so the policy write must have been skipped"
     );
     let description = listed_description(&db.pool, &template).await?;
@@ -790,12 +783,12 @@ async fn a_fieldless_template_update_reaches_the_fanout_without_writing()
 
     // The fanout's writes really ran, on a request that wrote nothing of its
     // own. Without this the test would pass with the enqueue call deleted.
-    let queued: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM node_reconcile_queue WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    // `node_id` is the database's only node, so every queued ref is its.
+    let queued: i64 = pplx_space_cluster_trigger_queue::reconcile_queue_depth(&db.pool)
+        .await?
+        .iter()
+        .map(|depth| depth.count)
+        .sum();
     assert!(
         queued > 0,
         "the fieldless update must still enqueue the reconcile fanout"
@@ -1056,13 +1049,10 @@ async fn a_delete_after_a_failed_delete_operation_starts_a_replacement()
 
     // The dispatcher fails the operation, e.g. after exhausting its retry
     // budget while a sandbox still used the template on a node.
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET state = 'failed', completed_at = NOW()
-         WHERE operation_id = $1"
-    ))
-    .bind(first_id)
-    .execute(&db.pool)
+    fail_delete_operation(
+        &db.pool,
+        pplx_space_public_api::OperationId::from_uuid(first_id),
+    )
     .await?;
 
     let second = delete("failed-delete-retry-second").await;
@@ -1085,13 +1075,10 @@ async fn a_delete_after_a_failed_delete_operation_starts_a_replacement()
     // The replacement fails too. Replaying the first key answers with its
     // original, failed operation and must not reinstall it as the current
     // delete; a fresh key then starts a dispatchable third attempt.
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET state = 'failed', completed_at = NOW()
-         WHERE operation_id = $1"
-    ))
-    .bind(second_id)
-    .execute(&db.pool)
+    fail_delete_operation(
+        &db.pool,
+        pplx_space_public_api::OperationId::from_uuid(second_id),
+    )
     .await?;
     assert_eq!(delete("failed-delete-retry-first").await, first);
     assert_eq!(
@@ -1348,14 +1335,7 @@ async fn a_use_added_after_the_delete_was_accepted_fails_the_operation() -> Test
     );
 
     // The dispatcher records the failure; the operator disables the policy.
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET state = 'failed', completed_at = NOW()
-         WHERE operation_id = $1"
-    ))
-    .bind(first.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    fail_delete_operation(&db.pool, first).await?;
 
     // While the use remains, replaying the first key answers with its
     // original, failed operation, as any replay does, and a new key is
@@ -1370,12 +1350,31 @@ async fn a_use_added_after_the_delete_was_accepted_fails_the_operation() -> Test
     let operations = operations_on(&db.pool, &template).await?;
     assert_eq!(operations, 1, "neither request recorded an operation");
 
-    sqlx::query(sql!(
-        "UPDATE warm_pool_policies SET enabled = FALSE WHERE template_name = $1"
-    ))
-    .bind(template.as_str())
-    .execute(&db.pool)
+    // The admin warm-pool route's write, the policy `insert_policy` made
+    // turned off.
+    let disabled = pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
+        &db.pool,
+        &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
+            template_name: template.as_str(),
+            vcpu: 2,
+            memory_mib: 4096,
+            disk_mib: None,
+            min_ready_slots: 1,
+            max_ready_slots: 2,
+            refill_per_tick: 5,
+            max_warming_slots: 10,
+            retain_releases: 2,
+            disk_io_max_operations_per_sec: None,
+            disk_io_max_bandwidth_mib_per_sec: None,
+            enabled: false,
+            reset_disk_to_template_default: false,
+            reset_disk_io_to_default: false,
+        },
+    )
     .await?;
+    if disabled.created_at == disabled.updated_at {
+        return Err("the policy to disable was not there".into());
+    }
 
     let (status, body) = request_template_delete(&state, &template, "late-policy-second").await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -1394,6 +1393,46 @@ async fn a_use_added_after_the_delete_was_accepted_fails_the_operation() -> Test
         template_desired_state(&db.pool, &template).await?,
         TemplateDesiredState::Deleted.as_str()
     );
+    Ok(())
+}
+
+/// Fail delete operation `operation_id` as the dispatcher does: claim it,
+/// then record its terminal failure.
+async fn fail_delete_operation(
+    pool: &sqlx::PgPool,
+    operation_id: pplx_space_public_api::OperationId,
+) -> TestResult {
+    use crate::public_operations::{
+        ClaimLimits, ClaimPublicOperations, FailClaimedPublicOperation, PublicOperationStore,
+    };
+
+    let store = PublicOperationStore::new(pool.clone());
+    let mut claim = store
+        .claim_operations(ClaimPublicOperations {
+            limits: ClaimLimits::any(1),
+            claim_stale_after: crate::public_operation_driver::DEFAULT_CLAIM_STALE_AFTER,
+            claimable_kinds: &[OperationKind::DeleteTemplate],
+        })
+        .await?;
+    let claimed = claim
+        .operations
+        .pop()
+        .ok_or("no delete operation is claimable")?;
+    if claimed.id != operation_id {
+        return Err(format!("claimed {} rather than {operation_id}", claimed.id).into());
+    }
+    let failed = store
+        .fail_claimed_operation(FailClaimedPublicOperation {
+            claim_token: claim.claim_token,
+            operation_id,
+            progress_message: "synthetic delete failure".to_string(),
+            terminal_error_code: PublicErrorCode::OperationFailed,
+            terminal_error_json: serde_json::json!({}),
+        })
+        .await?;
+    if !failed {
+        return Err(format!("the claim on {operation_id} was lost").into());
+    }
     Ok(())
 }
 
@@ -1488,19 +1527,26 @@ async fn operations_on(pool: &sqlx::PgPool, template: &TemplateName) -> TestResu
     .len())
 }
 
-/// `template`'s description, as the admin listing reads it.
-async fn listed_description(
+/// `template` as the admin listing reads it.
+async fn listed_template(
     pool: &sqlx::PgPool,
     template: &TemplateName,
-) -> TestResult<Option<String>> {
+) -> TestResult<pplx_space_template_store::templates::AdminTemplate<serde_json::Value>> {
     Ok(
         pplx_space_template_store::templates::list_admin::<serde_json::Value>(pool, Some(template))
             .await?
             .into_iter()
             .next()
-            .ok_or("the template is not listed")?
-            .description,
+            .ok_or("the template is not listed")?,
     )
+}
+
+/// `template`'s description, as the admin listing reads it.
+async fn listed_description(
+    pool: &sqlx::PgPool,
+    template: &TemplateName,
+) -> TestResult<Option<String>> {
+    Ok(listed_template(pool, template).await?.description)
 }
 
 /// Template delete takes the same `Idempotency-Key` rule as the native routes.
@@ -1634,16 +1680,49 @@ async fn insert_direct_builder(
         &endpoint.to_string(),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots
-         (node_id, observed_at, stale_after, reachable, role, scheduling_status,
-          health_healthy, services, updated_at)
-         VALUES ($1, NOW(), NOW() + INTERVAL '1 hour', TRUE, 'builder', 'ready',
-                 TRUE, '[]'::JSONB, NOW())"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    publish_ready_status(pool, node_id).await
+}
+
+/// Publish a ready, healthy status for registered node `node_id`, fresh for
+/// an hour, as a node-state publication writes it.
+async fn publish_ready_status(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
+    use pplx_space_node_status_store::{
+        EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication,
+    };
+
+    pplx_space_node_status_store::upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(3600.0),
+            scheduling_status: Some("ready"),
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            // Any node-ctl status records the node healthy.
+            node_ctl: Some(&serde_json::json!({})),
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 3600.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
     .await?;
+    let published = pplx_space_node_status_store::status_summaries::<
+        serde_json::Value,
+        serde_json::Value,
+    >(pool, &[node_id])
+    .await?;
+    if published.is_empty() {
+        return Err(format!("node {node_id} is not registered").into());
+    }
     Ok(())
 }
 
@@ -1748,29 +1827,52 @@ async fn template_builds_list_reports_each_jobs_builder_status() -> TestResult {
     )
     .await?;
 
-    // Newest first: (job, builder, minutes ago).
-    let recorded: [(Option<BuildRunId>, Option<NodeId>, i32); 7] = [
-        (Some(succeeded), Some(reachable), 1),
-        (Some(failed), Some(reachable), 2),
-        (Some(foreign), Some(reachable), 3),
-        (Some(down_a), Some(unreachable), 4),
-        (Some(down_b), Some(unreachable), 5),
-        (Some(unpinned), None, 6),
-        (None, None, 7),
+    // Newest first: (job, builder). Each is recorded in its own statement,
+    // oldest first, so each is newer than the last; the oldest only has its
+    // spec, as a build not yet submitted.
+    let recorded: [(Option<BuildRunId>, Option<NodeId>); 7] = [
+        (Some(succeeded), Some(reachable)),
+        (Some(failed), Some(reachable)),
+        (Some(foreign), Some(reachable)),
+        (Some(down_a), Some(unreachable)),
+        (Some(down_b), Some(unreachable)),
+        (Some(unpinned), None),
+        (None, None),
     ];
-    for (index, (job, builder, minutes_ago)) in recorded.into_iter().enumerate() {
-        sqlx::query(sql!(
-            "INSERT INTO template_build_jobs
-                 (template_id, build_id, daemon_job_id, builder_node_id, created_at)
-             VALUES ($1, $2, $3, $4, NOW() - make_interval(mins => $5))"
-        ))
-        .bind(built.as_str())
-        .bind(format!("build-{index}"))
-        .bind(job.map(|job| job.to_string()))
-        .bind(builder)
-        .bind(minutes_ago)
-        .execute(&db.pool)
-        .await?;
+    for (index, (job, builder)) in recorded.into_iter().enumerate().rev() {
+        let build_id = format!("build-{index}");
+        let recorded = match job {
+            Some(daemon_job_id) => {
+                pplx_space_template_store::build_jobs::record_accepted(
+                    &db.pool,
+                    pplx_space_template_store::build_jobs::AcceptedBuild {
+                        template: &built,
+                        build_id: &build_id,
+                        daemon_job_id,
+                        builder_node_id: builder,
+                        org_id: managing_org_id,
+                    },
+                )
+                .await?
+            }
+            None => {
+                pplx_space_template_store::build_jobs::record_spec(
+                    &db.pool,
+                    &built,
+                    &build_id,
+                    managing_org_id,
+                    pplx_space_template_store::build_jobs::BuildSpec {
+                        tags: &[],
+                        cpu_count: None,
+                        memory_mb: None,
+                    },
+                )
+                .await?
+            }
+        };
+        if !recorded {
+            return Err(format!("{build_id} was not recorded").into());
+        }
     }
 
     let list = |template: &TemplateName, limit: Option<u32>| {
@@ -1874,39 +1976,51 @@ async fn template_builds_list_reports_each_jobs_builder_status() -> TestResult {
     Ok(())
 }
 
-/// Twins exist only once `idx_template_releases_template_name_hash_unique`
-/// is dropped, which the test does to stand in for the contract migration.
 /// An admin can't tag a twin (tags resolve to the original) or delete an
 /// original that has twins (a twin would become the original); deleting the
-/// twin, then the original, works.
+/// twin, then the original, works. The twin is inserted as a runtime upgrade
+/// campaign inserts one.
 #[tokio::test]
 async fn admin_tags_and_deletes_keep_the_original_release() -> TestResult {
     let db = pg_test_db().await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("twin-admin")?;
-    let original = Uuid::now_v7();
-    let twin = Uuid::now_v7();
     insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
+    let original = register_release(
+        &db.pool,
+        &template,
+        "sha256:1818181818181818181818181818181818181818181818181818181818181818",
+        Some(actor.org_id),
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash, org_id, created_at, execution_metadata)
-         VALUES
-             ($1, $3, 'fc', 'sha256:1818181818181818181818181818181818181818181818181818181818181818', $4,
-              NOW() - INTERVAL '1 hour', NULL),
-             ($2, $3, 'fc', 'sha256:1818181818181818181818181818181818181818181818181818181818181818', $4,
-              NOW(), jsonb_build_object('environment', 'sha256:' || repeat('7', 64)))"
-    ))
-    .bind(original)
-    .bind(twin)
-    .bind(template.as_str())
-    .bind(actor.org_id)
-    .execute(&db.pool)
-    .await?;
+    // A twin shares its original's storage locations; give it one.
+    let location = "s3://synthetic-bucket/twin-admin".to_owned();
+    pplx_space_template_release_store::registration::insert_storage_location(
+        &db.pool, original, None, &location,
+    )
+    .await?
+    .ok_or("the original is gone")?;
+    let environment = format!("sha256:{}", "7".repeat(64));
+    let mut campaign = pplx_space_postgres_pool::Db::from(db.pool.clone())
+        .begin()
+        .await?;
+    let twin = match pplx_space_template_release_store::insert_twin(
+        &mut campaign,
+        original,
+        pplx_space_template_release_store::PartitionSelector {
+            environment: environment.parse::<pplx_space_execution_spec::EnvironmentReference>()?,
+            includes_unbound: false,
+        },
+        &serde_json::json!({ "environment": environment }),
+        std::slice::from_ref(&location),
+    )
+    .await?
+    {
+        pplx_space_template_release_store::InsertTwin::Inserted(twin) => twin,
+        other => return Err(format!("the twin wasn't inserted: {other:?}").into()),
+    };
+    campaign.commit().await?;
 
     let tag = |release_id: Uuid| {
         let state = state.clone();
@@ -1965,20 +2079,13 @@ async fn admin_tags_and_deletes_keep_the_original_release() -> TestResult {
 #[case::with_twins(true)]
 #[tokio::test]
 async fn admin_tags_only_the_digest_original(#[case] twins: bool) -> TestResult {
-    use pplx_space_template_release_store::spelling_pairs::{OLD_INDEX, seed_spelling_pairs};
+    use pplx_space_template_release_store::spelling_pairs::seed_spelling_pairs;
     use pplx_space_template_store::test_support::tag_release;
     let db = pg_test_db().await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("spelling-pairs")?;
     insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
-    if twins {
-        sqlx::query(sqlx::AssertSqlSafe(sql!(format!(
-            "DROP INDEX IF EXISTS {OLD_INDEX}"
-        ))))
-        .execute(&db.pool)
-        .await?;
-    }
     let twin_metadata = twins.then_some(r#"{"environment": "fixture-twin"}"#);
     let pairs = seed_spelling_pairs(&db.pool, template.as_str(), twin_metadata).await?;
 
@@ -2060,17 +2167,14 @@ async fn deleting_a_digest_original_waits_for_a_tag_on_the_other_spelling() -> T
     assert!(!delete.is_finished(), "the delete waits for the tag insert");
     writer.commit().await?;
     assert_eq!(delete.await?, StatusCode::CONFLICT);
-    let tagged: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT t.template_release_id
-         FROM template_release_tags t
-         JOIN template_releases r ON r.id = $3
-         WHERE t.template_name = $1 AND t.tag = $2"
-    ))
-    .bind(template.as_str())
-    .bind("legacy")
-    .bind(original)
-    .fetch_optional(&db.pool)
-    .await?;
+    let tagged = if pplx_space_template_release_store::release_subject(&db.pool, original)
+        .await?
+        .is_some()
+    {
+        tagged_release(&db.pool, &template, "legacy").await?
+    } else {
+        None
+    };
     assert_eq!(tagged, Some(pair.other()), "the original and its tag stay");
     Ok(())
 }
@@ -2096,10 +2200,9 @@ async fn deleting_a_release_waits_for_a_registration_holding_the_template() -> T
 
     // A registration's publication lock.
     let mut registration = db.pool.begin().await?;
-    sqlx::query(sql!("SELECT 1 FROM templates WHERE name = $1 FOR UPDATE"))
-        .bind(template.as_str())
-        .execute(&mut *registration)
-        .await?;
+    pplx_space_template_store::templates::lock_publication_owner(&mut *registration, &template)
+        .await?
+        .ok_or("the template is gone")?;
 
     let delete = tokio::spawn(async move {
         delete_template_release(State(state), Extension(AuthUser(actor)), Path(release))
@@ -2135,13 +2238,10 @@ async fn tagging_a_release_locks_the_template_before_the_release() -> TestResult
     )
     .await?;
 
+    // A registration's metadata check and fill holds the release row alone.
     let mut holder = db.pool.begin().await?;
-    sqlx::query(sql!(
-        "SELECT 1 FROM template_releases WHERE id = $1 FOR UPDATE"
-    ))
-    .bind(release)
-    .execute(&mut *holder)
-    .await?;
+    pplx_space_template_release_store::registration::lock_execution_metadata(&mut *holder, release)
+        .await?;
     let tag = tokio::spawn(async move {
         tag_template_release(
             State(state),
@@ -2203,13 +2303,17 @@ async fn an_admin_release_delete_and_the_template_mark_queue_rather_than_deadloc
         crate::public_template_operations::tests::create_delete_operation(&db.pool, &template)
             .await?;
 
+    // The release's only tag, `prod`, locked as a tag move locks it.
     let mut holder = db.pool.begin().await?;
-    sqlx::query(sql!(
-        "SELECT 1 FROM template_release_tags WHERE template_release_id = $1 FOR UPDATE"
-    ))
-    .bind(release)
-    .execute(&mut *holder)
+    let tagged = pplx_space_template_store::release_tags::current_release_locked(
+        &mut *holder,
+        template.as_str(),
+        "prod",
+    )
     .await?;
+    if tagged != Some(release) {
+        return Err(format!("prod names {tagged:?}, not {release}").into());
+    }
 
     let admin = tokio::spawn({
         let actor = actor.clone();

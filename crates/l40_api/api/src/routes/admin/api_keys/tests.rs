@@ -231,18 +231,17 @@ async fn a_new_key_acts_as_its_chosen_user_under_the_released_lookup() -> TestRe
     };
     let pool = &harness.db.pool;
     let org = harness.tenant_org;
-    // A member older than the harness's tenant admin: a key that chooses the
-    // tenant admin acts as that admin, not as the organization's oldest user.
-    let member = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role, created_at)
-         VALUES ($1, $2, '!', 'Member', $3, 'member', '2020-01-01T00:00:00Z')"
-    ))
-    .bind(member)
-    .bind(format!("{member}@example.invalid"))
-    .bind(org)
-    .execute(pool)
-    .await?;
+    // A member newer than the harness's tenant admin, the organization's
+    // oldest user: a key that chooses the member acts as the member, not as
+    // the oldest user.
+    let member = seed_user(
+        pool,
+        org,
+        pplx_space_accounts_store::UserRole::Member,
+        "Member",
+    )
+    .await?
+    .id;
     let keys_path = format!("/orgs/{org}/api-keys");
 
     for expected in [member, harness.tenant_admin] {

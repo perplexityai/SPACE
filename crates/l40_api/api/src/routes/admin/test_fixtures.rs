@@ -325,6 +325,42 @@ pub(super) async fn seed_node(
     Ok(())
 }
 
+/// Register Kubernetes node `node_id` in `role` at `address`, with its
+/// `node_k8s` row, as the Kubernetes node sync does. A new node starts `ready`.
+/// Returns the Kubernetes Node UID it records.
+pub(super) async fn seed_k8s_node(
+    pool: &sqlx::PgPool,
+    node_id: pplx_space_accounts::NodeId,
+    address: &str,
+    role: pplx_space_node_model::NodeRole,
+) -> TestResult<String> {
+    let mut tx = pplx_space_postgres_pool::Db::from(pool.clone())
+        .begin()
+        .await?;
+    let name = format!("node-{node_id}");
+    let uid = format!("uid-{node_id}");
+    let changed = pplx_space_node_registration_store::register_k8s_node(
+        &mut tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &uid,
+            role,
+            address: Some(address),
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    tx.commit().await?;
+    if !changed {
+        return Err(format!("registering node {node_id} wrote nothing").into());
+    }
+    Ok(uid)
+}
+
 /// Assert that an admin error body's `error` message contains `needle`.
 #[track_caller]
 pub(super) fn assert_error_contains(body: &serde_json::Value, needle: &str) {

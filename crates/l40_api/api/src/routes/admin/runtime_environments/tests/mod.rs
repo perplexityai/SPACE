@@ -12,7 +12,6 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::*;
-use pplx_space_db_test_fixtures::insert_ready_worker_node;
 
 use crate::routes::admin::test_fixtures::{
     Fixture, TestResult, assert_error_contains, postgres_fixture, seed_node, seed_session,
@@ -21,6 +20,8 @@ use crate::routes::admin::test_fixtures::{
 
 /// The managing org the migrations seed.
 const SEED_ORG: Uuid = Uuid::from_u128(0x1);
+/// A user of [`SEED_ORG`] the migrations seed.
+const SEED_USER: Uuid = Uuid::from_u128(0x10);
 
 fn environment(byte: u8) -> EnvironmentReference {
     EnvironmentReference::new(Digest::sha256([byte; 32]))
@@ -695,74 +696,165 @@ fn metadata(environment: Option<EnvironmentReference>) -> Value {
     value
 }
 
-/// A Kubernetes-managed sandbox in `lifecycle`.
-async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
-    insert_sandbox_on(pool, SubstrateKind::Kubernetes, lifecycle).await
-}
+/// A `substrate` sandbox as a create inserts it: `creating` and unplaced.
+async fn insert_creating(pool: &PgPool, substrate: SubstrateKind) -> TestResult<SandboxId> {
+    use pplx_space_sandbox_store::create::{SandboxCreate, insert_unplaced};
 
-async fn insert_sandbox_on(
-    pool: &PgPool,
-    substrate: SubstrateKind,
-    lifecycle: &str,
-) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement,
-                                network_policy_generation)
-         VALUES ($1, '00000000-0000-0000-0000-000000000010', $2, $3, $4, 'unplaced', 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(OrgId::from_uuid(SEED_ORG))
-    .bind(substrate)
-    .bind(lifecycle)
-    .execute(pool)
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER),
+            org_id: OrgId::from_uuid(SEED_ORG),
+            managed_by: substrate.as_str(),
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
     .await?;
     Ok(sandbox_id)
 }
 
-/// An observation of `sandbox_id` as failed: its node no longer reports a
-/// live VM.
-async fn observe_failed(
+/// End `sandbox_id`'s create as `lifecycle` at `placement` on `node`, as the
+/// create's finalize does.
+async fn finalize_create(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    node_id: NodeId,
-    execution_metadata: Option<Value>,
+    lifecycle: &str,
+    placement: &str,
+    node: Option<NodeId>,
 ) -> TestResult {
-    observe_sandbox(pool, sandbox_id, node_id, execution_metadata).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_observed_states SET status = 'failed' WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool, sandbox_id, lifecycle, placement, node, true, None,
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id}: the create's finalize was refused").into());
+    }
     Ok(())
 }
 
-async fn observe_sandbox(
+/// A Kubernetes sandbox created and started on `node`, as a create's insert
+/// and its finalize leave it.
+async fn create_started_sandbox(pool: &PgPool, node: NodeId) -> TestResult<SandboxId> {
+    create_started_on(pool, SubstrateKind::Kubernetes, node).await
+}
+
+/// A `substrate` sandbox created and started on `node`.
+async fn create_started_on(
+    pool: &PgPool,
+    substrate: SubstrateKind,
+    node: NodeId,
+) -> TestResult<SandboxId> {
+    let sandbox_id = insert_creating(pool, substrate).await?;
+    finalize_create(pool, sandbox_id, "started", "on_node", Some(node)).await?;
+    Ok(sandbox_id)
+}
+
+/// Stamp `stamp`'s lifecycle onto `sandbox_id`, as the action dispatcher does
+/// once the substrate call succeeds.
+async fn stamp(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    node_id: NodeId,
+    stamp: pplx_space_sandbox_store::action_stamp::ActionStamp,
+) -> TestResult {
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(pool, sandbox_id, stamp)
+        .await?
+    {
+        return Err(format!("sandbox {sandbox_id}: the {stamp:?} stamp was refused").into());
+    }
+    Ok(())
+}
+
+/// `node`'s publication of `sandbox_id` running, carrying
+/// `execution_metadata`. The sandbox must be on `node`.
+async fn publish_running(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node: NodeId,
     execution_metadata: Option<Value>,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, execution_metadata)
-         VALUES ($1, $2, 'running', $3)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(execution_metadata.map(sqlx::types::Json))
-    .execute(pool)
+    publish(pool, sandbox_id, node, "running", None, execution_metadata).await
+}
+
+/// `node`'s publication of `sandbox_id` in `status` with `pid`, carrying
+/// `execution_metadata`. The sandbox must be on `node`.
+async fn publish(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node: NodeId,
+    status: &str,
+    pid: Option<i32>,
+    execution_metadata: Option<Value>,
+) -> TestResult {
+    use pplx_space_sandbox_teardown::direct::observed_publication::{
+        PublishedObservedState, write_published_observed_states,
+    };
+
+    let accepted = write_published_observed_states(
+        pool,
+        node,
+        &[PublishedObservedState {
+            sandbox_id,
+            status: Some(status),
+            state_changed_at: None,
+            template: None,
+            runtime: None,
+            spaced_version: None,
+            runtime_version: None,
+            guest_os: None,
+            guest_arch: None,
+            state_format_name: None,
+            state_format_version: None,
+            execution_metadata: execution_metadata.as_ref(),
+            pid,
+            namespace: None,
+            uptime: None,
+            sandbox_owner: None,
+            sandbox_user: None,
+            image_hash: None,
+            snapshots_enabled: false,
+            pool_template: None,
+            failure_reason: None,
+            observed_created_at: None,
+            network_tx_bytes: None,
+            network_rx_bytes: None,
+            disk_usage_bytes: None,
+            auto_lifecycle_authority: None,
+        }],
+    )
     .await?;
+    if accepted.is_empty() {
+        return Err(format!("{node} may not publish sandbox {sandbox_id}").into());
+    }
     Ok(())
 }
 
 /// A `full` snapshot of `sandbox_id`, `age_secs` old. `located` gives it the
-/// storage location every uploaded snapshot has.
+/// storage location every uploaded snapshot has. The snapshot store stamps a
+/// snapshot with the time it registers it, and these tests compare snapshot
+/// ages with a sandbox's placement and lifecycle clocks, so the row is
+/// written here with its age.
 async fn insert_snapshot(
     pool: &PgPool,
     sandbox_id: SandboxId,
     (state, origin, age_secs, located): (&str, Option<&str>, i64, bool),
-    execution_metadata: Value,
+    execution_metadata: Option<Value>,
 ) -> TestResult<Option<Uuid>> {
     // An origin needs an artifact kind, and every origin but `fork` a local
     // artifact identity (`snapshots_artifact_identity_check`).
@@ -781,7 +873,7 @@ async fn insert_snapshot(
     .bind(origin)
     .bind(local_artifact_id)
     .bind(age_secs as f64)
-    .bind(sqlx::types::Json(execution_metadata))
+    .bind(execution_metadata.map(sqlx::types::Json))
     .fetch_one(pool)
     .await?;
     if located {
@@ -797,6 +889,9 @@ async fn insert_snapshot(
 }
 
 /// Point `sandbox_id`'s current local artifact marker at a suspend artifact.
+/// This is the Direct substrate's marker write; it stands in for the marker a
+/// Kubernetes node's suspended report records (`ingest::finalize_suspended`
+/// with a published artifact), which leaves the same row.
 async fn mark_current_artifact(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -840,13 +935,24 @@ async fn insert_template_release(
     name: &str,
     execution_metadata: Option<Value>,
 ) -> TestResult<Uuid> {
+    let hash = format!("sha256:{}", Uuid::now_v7().simple());
+    insert_template_release_hashed(pool, name, &hash, execution_metadata).await
+}
+
+/// [`insert_template_release`] under `hash`, as spelled.
+async fn insert_template_release_hashed(
+    pool: &PgPool,
+    name: &str,
+    hash: &str,
+    execution_metadata: Option<Value>,
+) -> TestResult<Uuid> {
     insert_template(pool, name).await?;
     Ok(
         pplx_space_template_release_store::registration::insert_release(
             &mut *pool.acquire().await?,
             name,
             "fc",
-            &format!("sha256:{}", Uuid::now_v7().simple()),
+            hash,
             None,
             execution_metadata.as_ref(),
         )
@@ -854,6 +960,43 @@ async fn insert_template_release(
         .ok_or("the release was not registered")?
         .id,
     )
+}
+
+/// The twin of release `original` bound to `environment`, as a runtime
+/// upgrade campaign inserts one: it gives the original a storage location and
+/// copies it. Returns the twin's id.
+async fn insert_twin(
+    pool: &PgPool,
+    original: Uuid,
+    environment: EnvironmentReference,
+) -> TestResult<Uuid> {
+    use pplx_space_template_release_store::{
+        InsertTwin, PartitionSelector, registration::insert_storage_location,
+    };
+
+    let location = format!("s3://synthetic-bucket/templates/{original}");
+    insert_storage_location(pool, original, None, &location)
+        .await?
+        .ok_or("the original release is gone")?;
+    let mut tx = pplx_space_postgres_pool::Db::from(pool.clone())
+        .begin()
+        .await?;
+    let twin = pplx_space_template_release_store::insert_twin(
+        &mut tx,
+        original,
+        PartitionSelector {
+            environment,
+            includes_unbound: false,
+        },
+        &metadata(Some(environment)),
+        &[location],
+    )
+    .await?;
+    tx.commit().await?;
+    match twin {
+        InsertTwin::Inserted(twin) => Ok(twin),
+        other => Err(format!("no twin of {original} in {environment}: {other:?}").into()),
+    }
 }
 
 /// Point `tag` of template `name` at `release`.
@@ -890,34 +1033,50 @@ async fn pool_release(pool: &PgPool, release: Uuid, enabled: bool) -> TestResult
     )
 }
 
+/// `node_id`'s node-state publication carrying `execution_policy`, fresh for
+/// an hour, or with `stale` a window already past.
 async fn publish_policy(
     pool: &PgPool,
     node_id: NodeId,
     stale: bool,
-    execution_policy: Option<Value>,
+    execution_policy: Option<&ExecutionPolicyObservation>,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, services, updated_at,
-             execution_policy, execution_policy_received_at
-         )
-         VALUES (
-             $1, NOW(),
-             CASE WHEN $2 THEN NOW() - INTERVAL '1 minute' ELSE NOW() + INTERVAL '1 hour' END,
-             TRUE, '[]'::jsonb, NOW(),
-             $3, CASE WHEN $3::JSONB IS NULL THEN NULL ELSE NOW() END
-         )"
-    ))
-    .bind(node_id)
-    .bind(stale)
-    .bind(execution_policy.map(sqlx::types::Json))
-    .execute(pool)
-    .await?;
-    Ok(())
-}
+    use pplx_space_node_status_store::{
+        EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+    };
 
-fn published(observation: &ExecutionPolicyObservation) -> Value {
-    serde_json::to_value(observation).unwrap()
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(if stale { -60.0 } else { 3600.0 }),
+            scheduling_status: None,
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy,
+            default_window_secs: 3600.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
+    .await?;
+    // The publication writes nothing for a node that isn't registered.
+    if pplx_space_node_status_store::status_summaries::<Value, Value>(pool, &[node_id])
+        .await?
+        .is_empty()
+    {
+        return Err(format!("node {node_id} is not registered").into());
+    }
+    Ok(())
 }
 
 mod nodes;
