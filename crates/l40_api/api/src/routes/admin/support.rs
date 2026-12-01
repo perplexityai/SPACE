@@ -166,8 +166,8 @@ impl ContentionScope {
 /// the drained-node terminator's cascade, so it never carries the 409's
 /// meaning.
 ///
-/// `err` is the driver's `sqlx::Error` or a converted store's `DbError`
-/// ([`crate::controllers::DbErrorLike`]); the two classify and log identically.
+/// `err` is any [`crate::controllers::DbErrorLike`]: a store's `DbError`, or
+/// a [`crate::auth::AuthLookupError`] from a session user lookup.
 pub(in crate::routes) fn contention_disposition(
     scope: ContentionScope,
     err: &impl crate::controllers::DbErrorLike,

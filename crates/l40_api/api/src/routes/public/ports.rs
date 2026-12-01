@@ -8,6 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use pplx_space_guest_process::IdempotencyKey;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_public_api::{
     ClosePortExposureRequest, ListPortExposuresResponse, OpenPortExposureRequest, PortExposure,
     PortExposureApplyState, PortExposureDesiredState, PortExposureProtocol, PortExposureResponse,
@@ -288,7 +289,11 @@ async fn record_idempotent_port_response(
         tracing::error!(%error, "failed to serialize port response for idempotency");
         PublicApiError::internal()
     })?;
-    let mut tx = state.pool.begin().await.map_err(database_error)?;
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| database_error(DbError::from(error)))?;
     delete_expired_idempotency_record_tx(
         &mut *tx,
         org_id,
@@ -313,11 +318,15 @@ async fn record_idempotent_port_response(
         .map_err(database_error)?;
 
     if inserted {
-        tx.commit().await.map_err(database_error)?;
+        tx.commit()
+            .await
+            .map_err(|error| database_error(DbError::from(error)))?;
         return Ok(response.clone());
     }
 
-    tx.commit().await.map_err(database_error)?;
+    tx.commit()
+        .await
+        .map_err(|error| database_error(DbError::from(error)))?;
 
     find_idempotent_port_response(state, org_id, &key, path_template, &fingerprint)
         .await?

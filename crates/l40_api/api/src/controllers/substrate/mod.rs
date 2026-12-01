@@ -838,9 +838,9 @@ pub(crate) fn durable_snapshot_rpc_error(error: tonic::Status) -> DurableSnapsho
 /// The `warn` lives here so the level tracks the disposition — a bounded lock
 /// wait is the expected outcome of enabling the bound, not a page.
 ///
-/// It takes the driver's `sqlx::Error` or a converted store's `DbError`
-/// ([`crate::controllers::DbErrorLike`]); the two classify, render and log
-/// identically.
+/// It takes a store's `DbError` ([`crate::controllers::DbErrorLike`]). A
+/// caller still holding the driver's error converts it with `DbError::from`
+/// first, which changes neither the rendered message nor the disposition.
 pub(crate) fn substrate_db_error(
     what: &str,
     error: &impl crate::controllers::DbErrorLike,
@@ -860,14 +860,14 @@ pub(crate) fn substrate_db_error(
 /// An extension trait rather than an inherent method because `Result` is
 /// foreign: the orphan rule permits `impl LocalTrait for ForeignType` in the
 /// crate that owns the trait, which is what makes `.db_context(..)` available
-/// on a database result here. It is implemented only for `sqlx::Error`, the
-/// warm-pool store's `PoolError` (which wraps a `DbError`) and postgres-pool's
-/// `DbError` (which converted store verbs return), so reaching for it on a
+/// on a database result here. It is implemented only for postgres-pool's
+/// `DbError` (which store verbs, `Db` and `Tx` return) and the warm-pool
+/// store's `PoolError` (which wraps a `DbError`), so reaching for it on a
 /// `kube` or `tonic` result does not compile. The type checker, not review, is
-/// what keeps the classification on database errors. During the store
-/// conversions, the `sqlx::Error` and `DbError` impls both hand their error to
-/// [`substrate_db_error`], which classifies the two identically, so a converted
-/// verb's error classifies as before.
+/// what keeps the classification on database errors. A result that still
+/// carries the driver's `sqlx::Error` takes `crate::driver_db::DriverDbContext`
+/// instead, whose methods have the same names and convert the error to a
+/// `DbError` before classifying it here.
 pub(crate) trait DbContext<T> {
     /// Classify, prefixing `what` onto the message. Phrase `what` as the
     /// existing messages are — `"failed to load the sandbox row"` — since the
@@ -877,16 +877,6 @@ pub(crate) trait DbContext<T> {
     /// [`Self::db_context`] for a message that has to interpolate. The closure
     /// runs only on the error path, so the `format!` costs nothing on success.
     fn db_context_with<F: FnOnce() -> String>(self, what: F) -> Result<T, SubstrateError>;
-}
-
-impl<T> DbContext<T> for Result<T, sqlx::Error> {
-    fn db_context(self, what: &'static str) -> Result<T, SubstrateError> {
-        self.map_err(|error| substrate_db_error(what, &error))
-    }
-
-    fn db_context_with<F: FnOnce() -> String>(self, what: F) -> Result<T, SubstrateError> {
-        self.map_err(|error| substrate_db_error(&what(), &error))
-    }
 }
 
 impl<T> DbContext<T> for Result<T, pplx_space_postgres_pool::DbError> {

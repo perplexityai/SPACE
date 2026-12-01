@@ -64,9 +64,10 @@ impl From<crate::public_sessions::PublicSessionStoreError> for PublicApiError {
 /// this one does not) and so branch on this rather than going through
 /// [`database_error`].
 ///
-/// This and [`database_error`] take the driver's `sqlx::Error` or a
-/// converted store's `DbError` ([`crate::controllers::DbErrorLike`]); both
-/// error types classify and log identically.
+/// This and [`database_error`] take any [`crate::controllers::DbErrorLike`]:
+/// a store's `DbError`, or a [`crate::auth::AuthLookupError`] from a session
+/// user lookup. A caller holding the driver's `sqlx::Error` converts it with
+/// `DbError::from` first.
 pub(crate) fn lock_contention_error(
     error: &impl crate::controllers::DbErrorLike,
 ) -> Option<PublicApiError> {
