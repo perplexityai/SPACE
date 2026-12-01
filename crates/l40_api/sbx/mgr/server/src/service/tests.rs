@@ -12132,6 +12132,62 @@ pub(crate) mod service_tests {
     }
 
     #[tokio::test]
+    async fn observed_execution_cleanup_fails_closed_without_readable_generation_lineage() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let sandbox_id_string = sandbox_id.to_string();
+        insert_test_sandbox(&conn, &sandbox_id_string, SandboxState::Started);
+        let service = service_for_teardown_test(conn);
+        let generation = ExecutionGeneration::new(1).unwrap();
+        service
+            .update_runtime_fields(sandbox_id, runtime_fields(generation, 7))
+            .unwrap();
+        // The execution-generation read fails, as any SQLite read can.
+        service
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE sandboxes
+                 RENAME COLUMN space_api_route_execution_generation
+                 TO space_api_route_execution_generation_unreadable",
+            )
+            .unwrap();
+
+        let error = service
+            .admit_lifecycle_cleanup_for_observed_execution(
+                sandbox_id,
+                SandboxState::Stopping,
+                true,
+                CleanupCompletion::MarkStopped,
+                true,
+                Some(Some(generation)),
+            )
+            .await
+            .err()
+            .expect("a generation fence needs readable lineage");
+        assert_eq!(error.into_status().code(), tonic::Code::Unavailable);
+        assert_eq!(
+            crate::db::current_status(&service.db.lock().unwrap(), &sandbox_id_string).unwrap(),
+            Some(SandboxStatus::from(SandboxState::Started))
+        );
+
+        // Unfenced cleanup keeps its best-effort node cleanup fallback.
+        let admission = service
+            .admit_lifecycle_cleanup_for_observed_execution(
+                sandbox_id,
+                SandboxState::Stopping,
+                true,
+                CleanupCompletion::MarkStopped,
+                true,
+                None,
+            )
+            .await
+            .expect("unfenced cleanup falls back to unpersisted node cleanup");
+        assert!(admission.is_unpersisted_for_sandbox(sandbox_id).unwrap());
+    }
+
+    #[tokio::test]
     async fn auto_lifecycle_delete_fails_closed_when_cleanup_intent_cannot_be_persisted() {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new();
