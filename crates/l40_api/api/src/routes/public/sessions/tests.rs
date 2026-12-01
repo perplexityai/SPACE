@@ -1365,35 +1365,24 @@ mod not_running {
     }
 
     /// The payload of each wake operation for `sandbox_id`, in request
-    /// order: the admin listing says which wakes there are, and a dispatcher
-    /// claim, which each of them must be due for, reads their payloads. The
-    /// claim leaves them running.
+    /// order, read without claiming it: no read verb returns an operation's
+    /// payload.
     async fn wake_payloads(
         fixture: &Fixture,
         sandbox_id: PublicSandboxId,
     ) -> TestDbResult<Vec<Value>> {
-        let wakes = wake_ids(fixture, sandbox_id).await?;
-        if wakes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let claim = PublicOperationStore::new(fixture.db.pool.clone())
-            .claim_operations(ClaimPublicOperations {
-                limits: ClaimLimits::any(16),
-                claim_stale_after: OperationExecutionConfig::default().claim_stale_after,
-                claimable_kinds: &[OperationKind::WakeSandbox],
-            })
-            .await?;
-        wakes
-            .into_iter()
-            .map(|(wake, _)| {
-                claim
-                    .operations
-                    .iter()
-                    .find(|operation| operation.id.as_uuid() == wake)
-                    .map(|operation| operation.payload.clone())
-                    .ok_or_else(|| format!("wake {wake} is not due for a claim").into())
-            })
-            .collect()
+        Ok(sqlx::query_scalar::<_, sqlx::types::Json<Value>>(sql!(
+            "SELECT payload_json
+               FROM public_operations
+              WHERE kind = 'wake_sandbox' AND target_id = $1
+              ORDER BY requested_at, operation_id"
+        ))
+        .bind(sandbox_id.to_string())
+        .fetch_all(&fixture.db.pool)
+        .await?
+        .into_iter()
+        .map(|payload| payload.0)
+        .collect())
     }
 
     /// A policy updated to allow the attach's activity after the resolver's

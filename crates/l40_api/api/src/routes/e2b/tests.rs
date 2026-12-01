@@ -4820,6 +4820,14 @@ async fn connect_route_redrives_when_suspend_finalization_retires_started_execut
     pplx_space_sandbox_store::row_locks::lock_id(&mut *finalization, race.sandbox_id)
         .await?
         .ok_or("the sandbox row exists")?;
+    // The test checks connect's response to a suspend that commits while the
+    // connect attaches. The production finalizer (the Kubernetes store's
+    // `finish_suspended_execution`) runs this verb only after re-checking,
+    // under the same locks, that the row is `suspending` and the execution it
+    // suspended is still active and `suspended`; the connect has already
+    // moved generation 1 to `recovering`, so that finalizer would refuse here.
+    // The verb stands in for it and writes what it writes: the execution
+    // retired, the row `suspended` and unplaced with the suspend's artifact.
     pplx_space_sandbox_store::suspend::finalize_with_committed_artifact(
         &mut *finalization,
         race.sandbox_id,

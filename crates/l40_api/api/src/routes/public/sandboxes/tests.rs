@@ -1410,11 +1410,13 @@ async fn sandbox_reads_exclude_deleted_tombstones_before_pagination() -> TestDbR
         .enumerate()
     {
         let deadline = (offset % 2 == 0).then_some(1_800_021_600 + offset as i64);
-        // Each row is created after the one before it, so later rows are
-        // newer, and a failed row is a create the reaper found wedged.
+        // Later rows are newer, a second apart, and a failed row is a create
+        // the reaper found wedged.
+        let created_at = OffsetDateTime::from_unix_timestamp(1_800_000_000 + offset as i64)?;
         let id = seed
             .insert_started(&db.pool, node_id, lifecycle != "failed")
             .await?;
+        set_created_at(&db.pool, id, created_at).await?;
         if let Some(deadline) = deadline {
             pplx_space_sandbox_store::ingest::record_published_idle_deadlines(
                 &db.pool,
@@ -1453,7 +1455,6 @@ async fn sandbox_reads_exclude_deleted_tombstones_before_pagination() -> TestDbR
         if stored.lifecycle != lifecycle {
             return Err(format!("{id} is {} rather than {lifecycle}", stored.lifecycle).into());
         }
-        let created_at = stored.created_at;
 
         let row = fetch_public_sandbox(
             &db.pool,
@@ -2821,6 +2822,17 @@ async fn insert_legacy_sandbox(
     .await?
     .then_some(())
     .ok_or("the stop is stamped")?;
+    set_created_at(pool, id, created_at).await?;
+    Ok(id)
+}
+
+/// Set `id`'s `created_at` to the fixture's `created_at`, so a list's order
+/// is the fixture's and not the database clock's.
+async fn set_created_at(
+    pool: &PgPool,
+    id: SandboxId,
+    created_at: OffsetDateTime,
+) -> TestDbResult<()> {
     sqlx::query(pplx_space_sql_locator::sql!(
         "UPDATE sandboxes SET created_at = $2 WHERE id = $1"
     ))
@@ -2828,7 +2840,7 @@ async fn insert_legacy_sandbox(
     .bind(created_at)
     .execute(pool)
     .await?;
-    Ok(id)
+    Ok(())
 }
 
 /// Rows stored before the metadata limits still page within the byte

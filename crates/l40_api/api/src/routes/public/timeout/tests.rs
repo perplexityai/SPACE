@@ -638,6 +638,11 @@ async fn running_timeout_restarts_clock_without_using_stale_publication() -> Tes
             if pause { "suspend" } else { "delete" }
         );
         assert_ne!(public["expires_at"], before["expires_at"]);
+        let public_expires = OffsetDateTime::parse(
+            public["expires_at"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )?;
+        assert_eq!(public_expires.unix_timestamp(), published);
         assert!(expires.unix_timestamp() <= published);
         worker
             .state()
