@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::time::{Instant, timeout_at};
@@ -11,6 +12,34 @@ const POST_IP_MAX_GET: Duration = Duration::from_secs(1);
 
 fn pod_rv(pod: &SandboxPodView) -> Option<u64> {
     pod.resource_version()?.parse().ok()
+}
+
+#[derive(Default)]
+pub(in crate::controllers::substrate::kubernetes) struct PreIpHandoff {
+    unseen_get_done: AtomicBool,
+    from_live_get: AtomicBool,
+    has_live_rv: AtomicBool,
+    live_rv: AtomicU64,
+}
+
+impl PreIpHandoff {
+    pub(super) fn mark_unseen_get_done(&self) {
+        self.unseen_get_done.store(true, Ordering::Relaxed);
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) fn record_live_get(&self, rv: Option<u64>) {
+        self.from_live_get.store(true, Ordering::Relaxed);
+        self.has_live_rv.store(rv.is_some(), Ordering::Relaxed);
+        self.live_rv.store(rv.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    fn live_rv(&self) -> Option<Option<u64>> {
+        self.from_live_get.load(Ordering::Relaxed).then(|| {
+            self.has_live_rv
+                .load(Ordering::Relaxed)
+                .then(|| self.live_rv.load(Ordering::Relaxed))
+        })
+    }
 }
 
 #[derive(Default)]
@@ -35,7 +64,7 @@ impl PostIpProxyState {
         sub: &KubernetesSubstrate,
         target: &PodProxyWaitTarget<'_>,
         (ip, source): (PodIp, PodIpSource),
-        unseen_get_done: bool,
+        handoff: &PreIpHandoff,
     ) -> Self {
         let cached = sub
             .lookup_sandbox_pod(target.pod_name)
@@ -45,25 +74,22 @@ impl PostIpProxyState {
             .and_then(|p| assigned_pod_ip(p).ok().flatten());
         let stale_cached = source == PodIpSource::Published && cached_ip.is_some_and(|c| c != ip);
         let healthy = sub.pod_reflector_watch_healthy();
+        let live_published = (source == PodIpSource::Published)
+            .then(|| handoff.live_rv().or_else(|| stale_cached.then_some(None)))
+            .flatten()
+            .map(|rv| (ip, rv));
         Self {
             candidate: Some((ip, source)),
-            last_store_published_ip: cached_ip
-                .filter(|&p| healthy && source == PodIpSource::Published && p == ip),
-            live_published: stale_cached.then(|| {
-                (
-                    ip,
-                    cached
-                        .as_deref()
-                        .and_then(pod_rv)
-                        .map(|r| r.saturating_add(1)),
-                )
+            last_store_published_ip: cached_ip.filter(|&p| {
+                healthy && source == PodIpSource::Published && p == ip && live_published.is_none()
             }),
+            live_published,
             placed_node: cached
                 .as_deref()
                 .and_then(assigned_pod_node_name)
                 .map(str::to_owned),
             seen_in_store: cached.is_some(),
-            healthy_unseen_get_done: unseen_get_done,
+            healthy_unseen_get_done: handoff.unseen_get_done.load(Ordering::Relaxed),
             had_unhealthy_watch: !healthy,
             ..Default::default()
         }
@@ -91,9 +117,35 @@ impl KubernetesSubstrate {
         state.verified_terminal_or_absent = false;
         state.missing_checked_alive = false;
         state.terminal_retry_at = None;
+        let pub_ip = assigned_pod_ip(pod)?;
+        if let Some((live_ip, live_rv)) = state.live_published {
+            let caught_up = match (live_rv, pod_rv(pod)) {
+                (Some(lrv), Some(crv)) => crv >= lrv,
+                _ => pub_ip == Some(live_ip),
+            };
+            if !caught_up {
+                return Ok(());
+            }
+            state.live_published = None;
+        }
         let settled = self.pod_reflector_watch_healthy();
         let node = assigned_pod_node_name(pod);
         if (settled || state.placed_node.is_none()) && state.placed_node.as_deref() != node {
+            match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
+                Ok(Ok(Some(row)))
+                    if row.generation == target.generation
+                        && target.pod_uid.is_none_or(|uid| {
+                            row.pod_uid.as_ref().map(PodUid::as_str) == Some(uid)
+                        }) => {}
+                Ok(Ok(_)) => {
+                    state.execution_retired = true;
+                    state.verified_terminal_or_absent = true;
+                    state.candidate = None;
+                    return Ok(());
+                }
+                Ok(Err(err)) if !is_transient_reresolve_error(&err) => return Err(err),
+                Ok(Err(_)) | Err(_) => return Ok(()),
+            }
             let disp = PlacementRetryDisposition::RetryDuplicatesExecution;
             let fut = self.remember_pod_node_placement(sandbox_id, pod, disp);
             match timeout_at(deadline, fut).await {
@@ -103,19 +155,9 @@ impl KubernetesSubstrate {
                 Err(_) => return Ok(()),
             }
         }
-        let Some(pub_ip) = assigned_pod_ip(pod)? else {
+        let Some(pub_ip) = pub_ip else {
             return Ok(());
         };
-        if let Some((live_ip, live_rv)) = state.live_published {
-            let caught_up = match (live_rv, pod_rv(pod)) {
-                (Some(lrv), Some(crv)) => crv >= lrv,
-                _ => pub_ip == live_ip,
-            };
-            if !caught_up {
-                return Ok(());
-            }
-            state.live_published = None;
-        }
         let from_node = state
             .candidate
             .is_none_or(|(_, s)| s == PodIpSource::NodeReported);
@@ -178,7 +220,13 @@ impl KubernetesSubstrate {
             match self.lookup_sandbox_pod(target.pod_name) {
                 Some(pod) if target.names(&pod) => {
                     state.seen_in_store = true;
-                    if let Some(msg) = unbound_unschedulable_message(&pod) {
+                    let fresh = state
+                        .live_published
+                        .is_none_or(|(_, lrv)| lrv.zip(pod_rv(&pod)).is_some_and(|(l, c)| c >= l));
+                    if self.pod_reflector_watch_healthy()
+                        && fresh
+                        && let Some(msg) = unbound_unschedulable_message(&pod)
+                    {
                         return Err(SubstrateError::Unschedulable {
                             message: format!("sandbox pod is unschedulable: {msg}"),
                         });
@@ -221,6 +269,7 @@ impl KubernetesSubstrate {
             let (observed, _) = tokio::sync::watch::channel(None);
             let get_dl = deadline.min(Instant::now() + POST_IP_MAX_GET);
             let retry_at = || deadline.min(Instant::now() + start_wait_poll_interval(started_at));
+            let mut dispatched = false;
             let res = self
                 .fallback_resolve_pod_ip_for_readiness(
                     sandbox_id,
@@ -228,6 +277,7 @@ impl KubernetesSubstrate {
                     (get_dl, true),
                     &permit,
                     &observed,
+                    &mut dispatched,
                 )
                 .await;
             match res {
@@ -258,6 +308,7 @@ impl KubernetesSubstrate {
                     state.terminal_retry_at = unverified_term.then(retry_at);
                 }
                 Err(err) if is_transient_reresolve_error(&err) => {
+                    state.healthy_unseen_get_done |= healthy_unseen && dispatched;
                     state.terminal_retry_at = unverified_term.then(retry_at);
                 }
                 Err(err) => return Err(err),

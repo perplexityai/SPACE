@@ -12,7 +12,7 @@ use super::super::scripted_test_doubles::{
     CallObserver, ScriptedReply, scripted_kube_client_async,
 };
 use super::fallback_gate::ReadinessFallbackGate;
-use super::proxy_reresolve::PostIpProxyState;
+use super::proxy_reresolve::{PostIpProxyState, PreIpHandoff};
 use super::*;
 
 async fn seed_exec(pool: &PgPool, name: &str, uid: &str) -> Result<SandboxId, BoxError> {
@@ -134,7 +134,9 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
                     apply_pod(&writer, &tx, name, ready);
                 }
             } else {
-                notify.notified().await;
+                tokio::time::timeout(Duration::from_secs(1), notify.notified())
+                    .await
+                    .expect("expected first fallback GET");
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 assert_eq!(hits.load(Ordering::SeqCst), 1);
                 apply_pod(&writer, &tx, name, ready);
@@ -142,8 +144,13 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
         }
     });
 
-    let res = wait_create_ip(&sub, id, &tgt(name, uid), Duration::from_secs(2)).await?;
-    driver.await?;
+    let res = wait_create_ip(&sub, id, &tgt(name, uid), Duration::from_secs(2)).await;
+    if res.is_err() || (mode >= 2 && hits.load(Ordering::SeqCst) == 0) {
+        driver.abort();
+    } else {
+        driver.await?;
+    }
+    let res = res?;
     let expected = Some((PodIp::parse("10.0.4.9")?, PodIpSource::Published));
     assert_eq!(
         (res, requests_matching(&log, &Method::GET).len()),
@@ -275,11 +282,21 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     let (name, uid) = ("space-sbx-guards-g1", "guards-uid");
     let id = SandboxId::new();
     insert_test_sandbox_row(&db.pool, id, "creating").await?;
-    insert_k8s_execution(&db.pool, id, 1, name, uid, Some("10.0.4.1"), true).await?;
+    insert_k8s_execution(&db.pool, id, 1, name, uid, Some("10.0.4.3"), true).await?;
 
-    let pod_with_rv = move |ip: &str, rv: &str| {
-        let mut p = sandbox_pod(name, uid, id, 1, "Running", Some(ip));
+    let pod_with_rv = move |ip: Option<&str>, rv: &str, unsched: bool| {
+        let mut p = sandbox_pod(name, uid, id, 1, "Pending", ip);
         p.metadata.resource_version = Some(rv.to_string());
+        if unsched {
+            p.spec.as_mut().unwrap().node_name = None;
+            p.status.as_mut().unwrap().conditions = Some(vec![PodCondition {
+                type_: "PodScheduled".to_string(),
+                status: "False".to_string(),
+                reason: Some("Unschedulable".to_string()),
+                message: Some("0/1 nodes".to_string()),
+                ..Default::default()
+            }]);
+        }
         p
     };
     let mode = Arc::new(AtomicUsize::new(0));
@@ -293,10 +310,11 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
             match rmode.load(Ordering::SeqCst) {
                 1 => {
                     tokio::time::sleep(Duration::from_millis(120)).await;
-                    pod_reply(&pod_with_rv("10.0.4.1", "10"))
+                    pod_reply(&pod_with_rv(Some("10.0.4.1"), "10", false))
                 }
-                2 => pod_reply(&pod_with_rv("10.0.4.2", "20")),
-                _ => pod_reply(&pod_with_rv("10.0.4.1", "10")),
+                2 => pod_reply(&pod_with_rv(Some("10.0.4.2"), "20", false)),
+                3 => kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
+                _ => pod_reply(&pod_with_rv(Some("10.0.4.3"), "200", false)),
             }
         }
     });
@@ -305,9 +323,8 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(20);
     sub.budgets.readiness_pod_get = Duration::from_millis(35);
 
-    // 1. Precheck GET honors replica-wide admission gate.
-    let target = tgt(name, uid);
-    let far = Instant::now() + Duration::from_secs(5);
+    let (target, far) = (tgt(name, uid), Instant::now() + Duration::from_secs(5));
+    let handoff = PreIpHandoff::default();
     let gate = &sub.readiness_fallback_gate;
     let mut held = Vec::new();
     for _ in 0..4 {
@@ -315,7 +332,7 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     }
     let short = Instant::now() + Duration::from_millis(40);
     let blocked = sub
-        .resolve_cached_pod_ip_for_readiness(id, &target, short)
+        .resolve_cached_pod_ip_for_readiness(id, &target, short, Some(&handoff))
         .await?;
     assert_eq!(
         (blocked, requests_matching(&log, &Method::GET).len()),
@@ -323,41 +340,76 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     );
     held.pop();
     let admitted = sub
-        .resolve_cached_pod_ip_for_readiness(id, &target, far)
+        .resolve_cached_pod_ip_for_readiness(id, &target, far, Some(&handoff))
         .await?;
-    let (ip1, ip2, ip3) = (
-        PodIp::parse("10.0.4.1")?,
-        PodIp::parse("10.0.4.2")?,
-        PodIp::parse("10.0.4.3")?,
-    );
+    let [ip1, ip2, ip3] = ["10.0.4.1", "10.0.4.2", "10.0.4.3"].map(|s| PodIp::parse(s).unwrap());
     assert_eq!(
         (admitted, requests_matching(&log, &Method::GET).len()),
-        (Some((ip1, PodIpSource::Published)), 1)
+        (Some((ip3, PodIpSource::Published)), 1)
     );
 
-    // 2. Post-IP unseen GET: gate timeout preserves retry; dispatched timeout consumes it.
     macro_rules! step {
         ($dl:expr, $s:expr, $st:expr) => {
             sub.reresolve_post_ip_proxy_candidate(id, &target, $dl, $s, &mut $st)
                 .await?
         };
     }
+    // Post-IP unseen GET (empty store): gate timeout retries; dispatched timeout and 503 each consume allowance.
+    let def_h = PreIpHandoff::default();
     held.push(gate.acquire_until(far).await.unwrap());
     let started = Instant::now() - Duration::from_secs(1);
-    let mut unseen = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), false);
+    let mut unseen = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
     step!(Instant::now() + Duration::from_millis(30), started, unseen);
     assert_eq!(requests_matching(&log, &Method::GET).len(), 1);
     drop(held);
     mode.store(1, Ordering::SeqCst);
     step!(far, started, unseen);
-    assert_eq!(requests_matching(&log, &Method::GET).len(), 2);
     step!(far, started, unseen);
     assert_eq!(requests_matching(&log, &Method::GET).len(), 2);
+    mode.store(3, Ordering::SeqCst);
+    let mut unseen_503 =
+        PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
+    step!(far, started, unseen_503);
+    step!(far, started, unseen_503);
+    assert_eq!(requests_matching(&log, &Method::GET).len(), 3);
 
-    // 3. Unhealthy cache doesn't promote NodeReported; stale cached IP doesn't clobber live GET;
-    //    retired execution clears candidate instead of adopting a new cached IP.
-    let mut state = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), false);
-    apply_pod(&writer, &tx, name, pod_with_rv("10.0.4.1", "10"));
+    // Carried pre-IP live GET rev 200 rejects reflector rev 110 (> initial 100) & stale/faulted Unschedulable.
+    apply_pod(
+        &writer,
+        &tx,
+        name,
+        pod_with_rv(Some("10.0.4.1"), "100", false),
+    );
+    let mut carried = PostIpProxyState::new(&sub, &target, (ip3, PodIpSource::Published), &handoff);
+    apply_pod(
+        &writer,
+        &tx,
+        name,
+        pod_with_rv(Some("10.0.4.2"), "110", false),
+    );
+    step!(far, Instant::now(), carried);
+    assert_eq!(carried.candidate, Some((ip3, PodIpSource::Published)));
+    apply_pod(&writer, &tx, name, pod_with_rv(None, "150", true));
+    step!(far, Instant::now(), carried);
+    assert_eq!(carried.candidate, Some((ip3, PodIpSource::Published)));
+    apply_pod(&writer, &tx, name, pod_with_rv(None, "250", true));
+    writer.lock().unwrap().mark_watch_error();
+    step!(far, Instant::now(), carried);
+    assert_eq!(carried.candidate, Some((ip3, PodIpSource::Published)));
+    apply_pod(&writer, &tx, name, pod_with_rv(None, "250", true));
+    let unsched = sub
+        .reresolve_post_ip_proxy_candidate(id, &target, far, Instant::now(), &mut carried)
+        .await;
+    assert!(matches!(unsched, Err(SubstrateError::Unschedulable { .. })));
+
+    // Unhealthy cache preserves NodeReported; stale cache doesn't clobber live GET; retired row clears candidate.
+    let mut state = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
+    apply_pod(
+        &writer,
+        &tx,
+        name,
+        pod_with_rv(Some("10.0.4.1"), "10", false),
+    );
     writer.lock().unwrap().mark_watch_error();
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, Some((ip1, PodIpSource::NodeReported)));
@@ -365,11 +417,20 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     tokio::time::sleep(Duration::from_millis(30)).await;
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, Some((ip2, PodIpSource::Published)));
-    apply_pod(&writer, &tx, name, pod_with_rv("10.0.4.1", "10"));
-    assert!(sub.pod_reflector_watch_healthy());
+    apply_pod(
+        &writer,
+        &tx,
+        name,
+        pod_with_rv(Some("10.0.4.1"), "10", false),
+    );
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, Some((ip2, PodIpSource::Published)));
-    apply_pod(&writer, &tx, name, pod_with_rv("10.0.4.3", "21"));
+    apply_pod(
+        &writer,
+        &tx,
+        name,
+        pod_with_rv(Some("10.0.4.3"), "21", false),
+    );
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, Some((ip3, PodIpSource::Published)));
     sqlx::query(sql!(
@@ -378,7 +439,12 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     .bind(id)
     .execute(&db.pool)
     .await?;
-    apply_pod(&writer, &tx, name, pod_with_rv("10.0.4.4", "22"));
+    apply_pod(
+        &writer,
+        &tx,
+        name,
+        pod_with_rv(Some("10.0.4.4"), "22", false),
+    );
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, None);
     Ok(())

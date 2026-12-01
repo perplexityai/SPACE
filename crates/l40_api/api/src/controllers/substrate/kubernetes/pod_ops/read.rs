@@ -849,16 +849,13 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
+        handoff: Option<&super::wait_ready::PreIpHandoff>,
     ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
-        self.resolve_pod_ip_with_mode(
-            sandbox_id,
-            target,
-            ReadinessLookupMode::SettledOrGet {
-                deadline: Some(deadline),
-            },
-            None,
-        )
-        .await
+        let mode = ReadinessLookupMode::SettledOrGet {
+            deadline: Some(deadline),
+        };
+        self.resolve_pod_ip_recording_handoff(sandbox_id, target, mode, handoff)
+            .await
     }
 
     pub(in crate::controllers::substrate::kubernetes) async fn resolve_cached_pod_ip_for_readiness(
@@ -866,14 +863,30 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
+        handoff: Option<&super::wait_ready::PreIpHandoff>,
     ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
-        self.resolve_pod_ip_with_mode(
-            sandbox_id,
-            target,
-            ReadinessLookupMode::CachedPrecheck { deadline, target },
-            None,
-        )
-        .await
+        let mode = ReadinessLookupMode::CachedPrecheck { deadline, target };
+        self.resolve_pod_ip_recording_handoff(sandbox_id, target, mode, handoff)
+            .await
+    }
+
+    async fn resolve_pod_ip_recording_handoff<'a>(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'a>,
+        mode: ReadinessLookupMode<'a>,
+        handoff: Option<&super::wait_ready::PreIpHandoff>,
+    ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
+        let mut obs = ReadinessResolveObs::default();
+        let res = self
+            .resolve_pod_ip_with_mode(sandbox_id, target, mode, Some(&mut obs))
+            .await?;
+        if let (Some(h), Some((_, PodIpSource::Published))) = (handoff, res)
+            && obs.dispatched_get
+        {
+            h.record_live_get(obs.resource_version);
+        }
+        Ok(res)
     }
 
     pub(in crate::controllers::substrate::kubernetes) async fn fallback_resolve_pod_ip_for_readiness(
@@ -883,9 +896,10 @@ impl KubernetesSubstrate {
         (deadline, bypass_settled_cache): (Instant, bool),
         permit: &ReadinessFallbackPermit,
         observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
+        dispatched: &mut bool,
     ) -> Result<ReadinessFallback, SubstrateError> {
         let mut obs = ReadinessResolveObs::default();
-        let resolved = self
+        let res = self
             .resolve_pod_ip_with_mode(
                 sandbox_id,
                 target,
@@ -898,7 +912,9 @@ impl KubernetesSubstrate {
                 },
                 Some(&mut obs),
             )
-            .await?;
+            .await;
+        *dispatched = obs.dispatched_get;
+        let resolved = res?;
         Ok(if obs.timed_out {
             ReadinessFallback::TimedOut {
                 dispatched: obs.dispatched_get,
@@ -1008,6 +1024,11 @@ impl KubernetesSubstrate {
             )
             .await?
         } else {
+            let expected_uid = row.pod_uid.as_ref().map(PodUid::as_str);
+            let coalesced = ResolutionGetKind::CoalescedFallback {
+                expected_uid,
+                policy,
+            };
             match mode {
                 ReadinessLookupMode::SettledOrGet { deadline } => {
                     let reflector_wait = deadline.map_or(self.budgets.reflector_wait, |deadline| {
@@ -1015,7 +1036,6 @@ impl KubernetesSubstrate {
                             .reflector_wait
                             .min(deadline.saturating_duration_since(Instant::now()))
                     });
-                    let expected_uid = row.pod_uid.as_ref().map(PodUid::as_str);
                     if let Some(pod) = self
                         .read_cached_sandbox_pod_for_uid(
                             &row.pod_name,
@@ -1027,14 +1047,10 @@ impl KubernetesSubstrate {
                     {
                         PodGet::Observed(Some(pod))
                     } else {
-                        let kind = ResolutionGetKind::CoalescedFallback {
-                            expected_uid,
-                            policy,
-                        };
                         self.get_pod_for_mode(
                             &row.pod_name,
                             mode,
-                            kind,
+                            coalesced,
                             "failed to query K8s pod",
                             &mut obs,
                         )
@@ -1061,15 +1077,10 @@ impl KubernetesSubstrate {
                             return Ok(None);
                         }
                     } else if row.pod_ip.is_some() {
-                        let expected_uid = row.pod_uid.as_ref().map(PodUid::as_str);
-                        let kind = ResolutionGetKind::CoalescedFallback {
-                            expected_uid,
-                            policy,
-                        };
                         self.get_pod_for_mode(
                             &row.pod_name,
                             mode,
-                            kind,
+                            coalesced,
                             "failed to query K8s pod",
                             &mut obs,
                         )
@@ -1092,15 +1103,10 @@ impl KubernetesSubstrate {
                     {
                         PodGet::Observed(Some(pod))
                     } else {
-                        let expected_uid = row.pod_uid.as_ref().map(PodUid::as_str);
-                        let kind = ResolutionGetKind::CoalescedFallback {
-                            expected_uid,
-                            policy,
-                        };
                         self.get_pod_for_mode(
                             &row.pod_name,
                             mode,
-                            kind,
+                            coalesced,
                             "failed to query K8s pod",
                             &mut obs,
                         )
