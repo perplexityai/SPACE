@@ -5485,6 +5485,7 @@ dependencies = [
  "pplx-space-runtime-environment-catalog-store",
  "pplx-space-runtime-environment-policy-store",
  "pplx-space-runtime-upgrade-campaign-store",
+ "pplx-space-sandbox-fixtures",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-pod",
  "pplx-space-sandbox-portability",
@@ -7989,6 +7990,24 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "tracing",
+]
+
+[[package]]
+name = "pplx-space-sandbox-fixtures"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-node-model",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
