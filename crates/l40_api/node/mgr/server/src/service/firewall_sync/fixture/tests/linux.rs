@@ -57,7 +57,8 @@ fn a_delivery_applies_only_to_the_bound_namespace() {
 }
 
 // Catches a node-wide delivery that misses a leased or the idle slot's
-// namespace, or touches an ineligible one.
+// namespace, or touches an ineligible one; or a redelivery that rewrites a
+// table nft lists as matching, or leaves one a reset removed.
 #[test]
 fn a_delivery_applies_to_every_eligible_namespace() {
     if !pplx_space_test_env::root_or_skip("create network namespaces and nftables tables") {
@@ -98,11 +99,27 @@ fn a_delivery_applies_to_every_eligible_namespace() {
                     })
                     .unwrap();
                 sync_all(&service, 12).await;
-                passed(&service, 12).await
+                let first = passed(&service, 12).await;
+                // The idle slot is reset, which leaves its namespace without the table.
+                let idle = File::open(format!("/run/netns/{}", eligible[2].name())).unwrap();
+                let budget = crate::host_command::PROBE_BUDGET;
+                let reset = b"delete table ip space_firewall_rules";
+                let reset = crate::firewall::rules::nft(&idle, &["-f", "-"], reset, budget);
+                assert!(reset.unwrap().status.success());
+                // With its handle, which a rewrite changes.
+                let table = ["-j", "list", "table", "ip", "space_firewall_rules"];
+                let leased = list(&eligible[0], &table);
+                sync_all(&service, 12).await;
+                let again = passed(&service, 12).await;
+                let unchanged = list(&eligible[0], &table);
+                (first, again, unchanged == leased)
             })
     });
+    let (first, again, unchanged) = passed;
     let matched = Some(Outcome::Matched);
-    assert_eq!(passed.unwrap(), [(0, matched), (1, matched), (2, matched)]);
+    assert_eq!(first.unwrap(), [(0, matched), (1, matched), (2, matched)]);
+    assert_eq!(again.unwrap(), [(0, matched), (1, matched), (2, matched)]);
+    assert!(unchanged, "a matching table was rewritten");
     for namespace in &eligible {
         assert_eq!(owned_table(namespace), installed(12), "{namespace:?}");
     }

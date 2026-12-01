@@ -139,24 +139,27 @@ impl FirewallAssignments {
     /// mutex, which keeps a second process from writing; the store's own mutex
     /// serializes acceptance within the process.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
-        let current = read_record(path)?
-            .map(|record| {
-                Ok::<_, OpenError>(Arc::new(DesiredAssignment {
-                    node_id: NodeId::from_uuid(record.node_id),
-                    generation: record.generation,
-                    revision_id: record.revision_id,
-                    revision: decode_revision(&record.revision)?,
-                }))
-            })
-            .transpose()?;
         Ok(Self {
             path: path.to_owned(),
             writer: Mutex::new(()),
-            current: ArcSwapOption::new(current),
+            current: ArcSwapOption::new(load(path)?),
             unavailable: AtomicBool::new(false),
             #[cfg(test)]
             write: write_record,
         })
+    }
+
+    /// Loads the record again as [`open`](Self::open) does, which ends
+    /// [`Unavailable`]: the read makes what it reads durable first.
+    pub fn reopen(&self) -> Result<(), OpenError> {
+        // A writer that panicked published nothing, so the record decides.
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.current.store(load(&self.path)?);
+        self.unavailable.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// The accepted assignment, or `None` before the first one.
@@ -252,6 +255,19 @@ impl FirewallAssignments {
             _ => Some(Arc::clone(&assignment)),
         });
     }
+}
+
+fn load(path: &Path) -> Result<Option<Arc<DesiredAssignment>>, OpenError> {
+    read_record(path)?
+        .map(|record| {
+            Ok(Arc::new(DesiredAssignment {
+                node_id: NodeId::from_uuid(record.node_id),
+                generation: record.generation,
+                revision_id: record.revision_id,
+                revision: decode_revision(&record.revision)?,
+            }))
+        })
+        .transpose()
 }
 
 fn encode_record(assignment: &DesiredAssignment) -> Vec<u8> {

@@ -461,6 +461,7 @@ async fn apply_expecting(
         generation,
         slot_id,
         expected,
+        skip_matching: false,
     };
     bounded(pool.apply_firewall_rules_with(store, request, host.clone(), fake_nft(host)))
         .await
@@ -647,7 +648,7 @@ async fn submit_outcome_and_readback_are_reported_separately() {
         set_slot(&pool, 0, SlotState::Leased, 1);
         let attempt = attempted(apply(&pool, &store, &host, 12, 0).await);
         let observed = (
-            match attempt.submitted {
+            match attempt.submitted.as_ref().unwrap() {
                 InstallOutcome::Committed => "committed",
                 InstallOutcome::Rejected { .. } => "rejected",
                 InstallOutcome::Unknown { .. } => "unknown",

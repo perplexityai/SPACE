@@ -35,8 +35,8 @@ impl NodeManagerService {
                 .await
                 .map_err(pplx_space_node_runtime_core::launch_admission::supervisor_launch_status)?
                 .into_inner();
-            // Inside the gate: the kill cannot confirm a stop, so a rejected
-            // acknowledgement must end a binding like any launch error.
+            // Inside the gate, so the kill runs before an acceptance the
+            // gate holds back.
             if expected_environment
                 .is_some_and(|reference| launched.accepted_environment_reference != reference)
             {

@@ -134,8 +134,8 @@ enum Refusal {
 // Catches a start launched without a usable assignment, on an idle slot's
 // earlier result, on a readback that mismatched, was inconclusive or never
 // ran, for an occupant or namespace other than the launch's own, or while the
-// pass still runs; or an inconclusive readback that leaves the binding open,
-// or drift that ends it.
+// pass still runs; a refusal that ends the binding, or an unavailable store a
+// later delivery doesn't reopen.
 #[tokio::test]
 async fn a_start_that_does_not_verify_never_launches() {
     use Refusal::*;
@@ -201,11 +201,11 @@ async fn a_start_that_does_not_verify_never_launches() {
         );
         assert_eq!(*launched.lock().unwrap(), [], "{case:?}");
         let binding = bound.service.firewall_sync.clone().unwrap();
-        assert_eq!(
-            binding.ended.is_cancelled(),
-            matches!(case, Inconclusive),
-            "{case:?}"
-        );
+        assert!(!binding.ended.is_cancelled(), "{case:?}");
+        if let Unavailable = case {
+            let replayed = FirewallAssignmentAcceptance::Replayed;
+            assert_eq!(sync_all(&bound.service, 12).await, replayed);
+        }
         if let PassRunning = case {
             // The held pass owns the slot, so an apply would be refused too.
             assert!(refused.message().contains("still running"), "{refused}");
@@ -294,82 +294,47 @@ async fn queued_behind_a_start(bound: &Bound, lease: &SlotInfo) -> (Result<(), S
     (bounded(starting).await.unwrap(), accepting)
 }
 
-// Catches a launch whose outcome is unknown, or whose acknowledgement is
-// rejected with a kill that cannot confirm a stop, treated as never started:
-// the acceptance queued behind it and any later start must be refused.
+// Catches a start dropped during its apply, or a launch whose outcome is
+// unknown, that ends the binding or holds back the acceptance queued behind it,
+// or a slot that dropped start's job kept on 12 that a redelivery of 13 leaves.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_launch_outcome_ends_the_binding() {
-    let timed_out = Err(Status::deadline_exceeded("launch timed out"));
-    let unacknowledged = Ok(LaunchRuntimeResponse::default());
-    for reply in [timed_out, unacknowledged] {
-        let mut bound = bind_all(None, Some(12)).await;
-        let lease = pooled(&bound.service).await;
-        let launched = launcher(&mut bound, &lease, move || reply.clone());
-        let (started, accepting) = queued_behind_a_start(&bound, &lease).await;
-        started.unwrap_err();
-        let refused = bounded(accepting).await.unwrap().unwrap_err();
-        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
-        assert_eq!(launched.lock().unwrap().len(), 1);
-
-        let refused = start(&bound.service, &lease, &bound.host.link(0))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
-        assert_eq!(launched.lock().unwrap().len(), 1);
-        assert_eq!(bound.host.installs(), [bound.namespaces[0]]);
-        let sync = bound.service.firewall_sync.clone().unwrap();
-        assert_eq!(sync.assignments.current().unwrap().unwrap().generation, 12);
-    }
-}
-
-// Catches a start dropped while its nft job is unresolved leaving the binding
-// open, so the acceptance queued behind it commits 13 after an unknown apply.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_start_dropped_during_its_apply_ends_the_binding() {
+async fn an_uncertain_start_refuses_only_itself() {
     let mut bound = bind_all(None, Some(12)).await;
     let lease = pooled(&bound.service).await;
-    let launched = launcher(&mut bound, &lease, acknowledged);
+    // Only the first launch's outcome is unknown.
+    let launches = std::sync::atomic::AtomicUsize::new(0);
+    let launched = launcher(&mut bound, &lease, move || {
+        match launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => Err(Status::deadline_exceeded("launch timed out")),
+            _ => acknowledged(),
+        }
+    });
     let (starting, accepting, release) = held_start_with_queued_delivery(&bound, &lease).await;
     starting.abort();
     assert!(bounded(starting).await.unwrap_err().is_cancelled());
-    // The install hook still holds the detached job, so the apply is unresolved.
-    let refused = bounded(accepting).await.unwrap().unwrap_err();
-    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
-    let binding = bound.service.firewall_sync.clone().unwrap();
-    assert!(binding.ended.is_cancelled());
+    let committed = FirewallAssignmentAcceptance::Committed;
+    let accepted = bounded(accepting).await.unwrap().unwrap();
+    assert_eq!(accepted.acceptance(), committed);
+    // The detached job still holds slot 0, which it then leaves on 12.
+    let (matched, not_run) = (Some(Outcome::Matched), Some(Outcome::NotRun));
     assert_eq!(
-        binding.assignments.current().unwrap().unwrap().generation,
-        12
+        passed(&bound.service, 13).await.unwrap(),
+        [(0, not_run), (1, matched)]
     );
     release.send(()).unwrap();
     applied(&bound.service).await;
-    assert_eq!(*launched.lock().unwrap(), []);
-    let refused = start(&bound.service, &lease, &bound.host.link(0))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
-}
+    sync_all(&bound.service, 13).await;
+    assert_eq!(
+        passed(&bound.service, 13).await.unwrap(),
+        [(0, matched), (1, matched)]
+    );
 
-// Catches a start that launches after another start's unknown outcome ended
-// the binding during its apply.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_start_after_another_s_unknown_outcome_never_launches() {
-    let mut bound = bind_all(None, Some(12)).await;
-    let (first, second) = (pooled(&bound.service).await, pooled(&bound.service).await);
-    let launched = launcher(&mut bound, &first, || {
-        Err(Status::deadline_exceeded("launch timed out"))
-    });
-    // The second start is held after its install while the first one fails.
-    let (entered, release) = gate(&bound.host.installed);
-    let (service, link) = (bound.service.clone(), bound.host.link(second.slot));
-    let held = tokio::spawn(async move { start(&service, &second, &link).await });
-    bounded(entered).await.unwrap();
-    start(&bound.service, &first, &bound.host.link(first.slot))
+    let link = |lease: &SlotInfo| bound.host.link(lease.slot);
+    start(&bound.service, &lease, &link(&lease))
         .await
         .unwrap_err();
-    assert_eq!(launched.lock().unwrap().len(), 1);
-    release.send(()).unwrap();
-    let refused = bounded(held).await.unwrap().unwrap_err();
-    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
-    assert_eq!(launched.lock().unwrap().len(), 1);
+    let other = pooled(&bound.service).await;
+    start(&bound.service, &other, &link(&other)).await.unwrap();
+    let seen = (Some(13), Some(installed(13)));
+    assert_eq!(*launched.lock().unwrap(), [seen.clone(), seen]);
 }

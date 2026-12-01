@@ -204,8 +204,9 @@ impl FirewallSync {
     }
 
     /// A tracked task, so a cancelled caller can't strand the round; sweeps
-    /// run one at a time, and one whose round was evicted while it waited
-    /// never runs, since nobody can join it once its entry is gone.
+    /// run one at a time, after the generation's pass, and one whose round was
+    /// evicted while it waited never runs, since nobody can join it once its
+    /// entry is gone.
     fn sweep(
         self: &Arc<Self>,
         pool: &Arc<NetworkPool>,
@@ -220,6 +221,9 @@ impl FirewallSync {
                 round,
                 observed: false,
             };
+            // Else a slot the pass is about to reach reads applying, or a mismatch
+            // it just retried does each round.
+            sync.settle(generation).await;
             let _serial = sync.sweeps.lock().await;
             if !lock(&sync.rounds)
                 .retained

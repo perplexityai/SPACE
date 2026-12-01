@@ -146,7 +146,9 @@ async fn a_round_is_observed_once_and_never_recreated() {
 #[tokio::test]
 async fn only_pending_apply_work_is_applying() {
     use SlotState::Leased;
-    let bound = bind_slots(BoundSlots::All, None, None, WAIT, &[Leased, Leased]).await;
+    // No wait, so a round reads the pass as it stands.
+    let wait = Duration::ZERO;
+    let bound = bind_slots(BoundSlots::All, None, None, wait, &[Leased, Leased]).await;
     let (sync, pool) = (
         bound.service.firewall_sync.clone().unwrap(),
         &bound.service.pool,
