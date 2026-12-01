@@ -79,6 +79,18 @@ async fn the_org_limit_counts_every_owner_and_a_subject_limit_its_own() -> TestR
     ] {
         seed_sandbox(pool, sandbox_id, owner, owner_org, lifecycle).await?;
     }
+    // A quarantined row the orphan reconciler left unplaced, with no node,
+    // is not counted either.
+    crate::test_support::seed_sandbox(
+        pool,
+        crate::test_support::SandboxSeed {
+            lifecycle: pplx_space_sandbox_store::StoredSandboxLifecycle::Live(
+                pplx_space_sandbox_model::SandboxLifecycle::Quarantined,
+            ),
+            ..started_k8s_sandbox(SandboxId::new(), local, org_id)
+        },
+    )
+    .await?;
     let store = PublicOperationStore::new(pool.clone());
     // In flight past its row insert, so already counted by its row.
     record_create(&store, org_id, local, materialized).await?;

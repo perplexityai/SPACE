@@ -555,12 +555,14 @@ pub(crate) async fn seed_sandbox(
 /// Kubernetes row the stamp stands in for that suspend's finalize, since a
 /// Kubernetes suspend writes no stamp), a Kubernetes suspend in flight claims
 /// the running execution (`suspending`), a delete marks it `deleting`, a node's
-/// quarantine hold marks it `quarantined`, a node's activation rollback returns
-/// it to `created`, and a node census that omits a Direct row tombstones it
-/// `deleted`. The hold needs the row on a node; the rollback and the census
-/// start from one and leave the row unplaced. A row the create finishes on a
-/// node has no `target_node_id`, and a `created` row keeps the node it rolled
-/// back from as its `target_node_id`.
+/// quarantine hold marks a row on that node `quarantined`, the Kubernetes
+/// orphan reconciler quarantines an unplaced row whose running execution's pod
+/// is gone (leaving it with no active or target node), a node's activation
+/// rollback returns it to `created`, and a node census that omits a Direct row
+/// tombstones it `deleted`. The rollback and the census start from a node and
+/// leave the row unplaced. A row the create finishes on a node has no
+/// `target_node_id`, and a `created` row keeps the node it rolled back from as
+/// its `target_node_id`.
 pub(crate) async fn seed_sandbox_in(
     connection: &mut sqlx::PgConnection,
     seed: SandboxSeed<'_>,
@@ -677,6 +679,14 @@ pub(crate) async fn seed_sandbox_in(
         Stored::Live(L::Deleting) => {
             pplx_space_sandbox_store::delete::mark_deleting(&mut *connection, seed.id).await?;
         }
+        Stored::Live(L::Quarantined) if placement == SeedPlacement::Unplaced => {
+            if seed.managed_by != pplx_space_node_model::SubstrateKind::Kubernetes {
+                return Err(
+                    "only the Kubernetes orphan reconciler quarantines an unplaced row".into(),
+                );
+            }
+            quarantine_orphaned_running_execution(connection, seed.id).await?;
+        }
         Stored::Live(L::Quarantined) => {
             let claimed = serde_json::json!([{
                 "sandbox_id": seed.id,
@@ -721,6 +731,27 @@ async fn claim_suspend_of_running_execution(
     connection: &mut sqlx::PgConnection,
     sandbox_id: pplx_space_sandbox_model::SandboxId,
 ) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+    let (_, pod_uid) = record_running_execution(connection, sandbox_id).await?;
+    if !pplx_space_sandbox_store::suspend::claim(
+        &mut *connection,
+        sandbox_id,
+        pplx_space_sandbox_model::ExecutionGeneration::new(1)?,
+        &pod_uid,
+        pplx_space_sandbox_model::SandboxLifecycle::Started,
+    )
+    .await?
+    {
+        return Err("the suspend was not claimed".into());
+    }
+    Ok(())
+}
+
+/// Record a running execution of `sandbox_id`, generation 1, with its pod's
+/// UID and IP, and return the pod's name and UID.
+async fn record_running_execution(
+    connection: &mut sqlx::PgConnection,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+) -> pplx_space_db_test_fixtures::TestDbResult<(String, pplx_space_k8s_ids::PodUid)> {
     use pplx_space_sandbox_store::k8s_executions::{claim, materialize};
 
     let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
@@ -739,17 +770,34 @@ async fn claim_suspend_of_running_execution(
     {
         return Err("the pod's metadata was not recorded".into());
     }
-    if !pplx_space_sandbox_store::suspend::claim(
+    Ok((pod_name, pod_uid))
+}
+
+/// Record a running execution of the `started` row `sandbox_id`, then
+/// quarantine the row as the Kubernetes orphan reconciler does when that
+/// execution's pod is gone and nothing proves the sandbox recoverable: it
+/// leaves the row `quarantined` and unplaced, with no active or target node.
+async fn quarantine_orphaned_running_execution(
+    connection: &mut sqlx::PgConnection,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+    let (pod_name, pod_uid) = record_running_execution(connection, sandbox_id).await?;
+    pplx_space_sandbox_store::orphan::quarantine_orphan(
         &mut *connection,
         sandbox_id,
-        pplx_space_sandbox_model::ExecutionGeneration::new(1)?,
-        &pod_uid,
-        pplx_space_sandbox_model::SandboxLifecycle::Started,
+        &[],
+        &pplx_space_sandbox_store::orphan::OrphanGuard::PodName {
+            name: &pod_name,
+            uid: Some(&pod_uid),
+            live_pod_required_lifecycles: &[
+                pplx_space_sandbox_model::SandboxLifecycle::Started.as_str()
+            ],
+            pending_pod_lifecycles: &[],
+            create_age_threshold_secs: 0,
+        },
     )
     .await?
-    {
-        return Err("the suspend was not claimed".into());
-    }
+    .ok_or("the orphan reconciler did not quarantine the row")?;
     Ok(())
 }
 
