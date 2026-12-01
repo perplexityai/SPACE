@@ -232,38 +232,6 @@ async fn lock_v2_node(
         .map_err(sqlx::Error::from)
 }
 
-/// Add every row still naming the `drained` v2 node under `generation` that
-/// the terminate would release to the drain's `evacuated_total`: its
-/// suspended rows whose state a durable snapshot holds and whose restore or
-/// activation isn't in flight
-/// ([`pplx_space_sandbox_store::drain_terminate::releasable_suspended_rows_naming`]).
-/// A v2 drain never moves a stopped sandbox, so none is counted. It takes
-/// no row lock: the read is a plain read, and the write re-checks that the
-/// row is still that generation's `drained` node
-/// ([`add_v2_evacuated`]). A `drain_status` write only, made only when a row
-/// isn't counted yet; no sandbox row is written. Returns the ids it found,
-/// which a row no longer that generation's `drained` node didn't add.
-pub(crate) async fn count_v2_drained_evacuations(
-    pool: &PgPool,
-    node_id: NodeId,
-    generation: i64,
-) -> Result<Vec<SandboxId>, sqlx::Error> {
-    let releasable = pplx_space_sandbox_store::drain_terminate::releasable_suspended_rows_naming(
-        pool,
-        node_id,
-        execution_ownership_ttl_secs(),
-    )
-    .await?;
-    // The node evicts a durable copy on its own, and one it evicted before a
-    // report named it evacuated leaves the report: these rows are the
-    // count's only witness of it.
-    if !releasable.is_empty() {
-        let ids: Vec<String> = releasable.iter().map(ToString::to_string).collect();
-        add_v2_evacuated(pool, node_id, generation, "drained", &ids).await?;
-    }
-    Ok(releasable)
-}
-
 /// The terminate transaction of the v2 node under `generation`, under its
 /// row lock, once the terminating tick's fresh check found nothing pending
 /// or blocked: it must still be that generation's `terminating` node,
@@ -272,8 +240,8 @@ pub(crate) async fn count_v2_drained_evacuations(
 /// durable suspended rows naming it are released
 /// ([`pplx_space_sandbox_store::drain_terminate::release_durable_suspended`]),
 /// each with its execution on the node retired, and added to the drain's
-/// `evacuated_total`, so a row the node evicted before any report or
-/// drained tick named it is counted too. Then nothing may name the
+/// `evacuated_total`, so a row the node evicted before any report named it
+/// is counted too. Then nothing may name the
 /// node any more (the require-empty predicate,
 /// [`pplx_space_sandbox_store::drain_terminate::node_references`]), and
 /// `drain_status.terminate_instance` records `node_k8s.instance_id`, the
@@ -703,16 +671,6 @@ impl DrainV2Sink for V2Sink {
         status: Option<&str>,
     ) -> Result<bool, String> {
         write_v2_status(&self.pool, node_id, generation_i64(generation)?, status)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn count_drained_evacuations(
-        &self,
-        node_id: NodeId,
-        generation: u64,
-    ) -> Result<Vec<SandboxId>, String> {
-        count_v2_drained_evacuations(&self.pool, node_id, generation_i64(generation)?)
             .await
             .map_err(|error| error.to_string())
     }

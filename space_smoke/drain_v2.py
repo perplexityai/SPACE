@@ -2157,8 +2157,7 @@ class DrainV2Assertions:
 
     def evacuated_total(self, report: dict[str, Any]) -> set[str]:
         """Every sandbox the controller recorded as evacuated in this drain
-        (`evacuated_total`), the drained ticks' count of the rows the
-        terminate would release included, by bare id."""
+        (`evacuated_total`), by bare id."""
 
         total = report.get(VIEW_EVACUATED_TOTAL_FIELD)
         return {str(sandbox_id) for sandbox_id in total} if isinstance(total, list) else set()
@@ -2259,13 +2258,14 @@ class DrainV2Assertions:
     def expect_evacuated(
         self, report: dict[str, Any], expected: Iterable[str], *, timeout: float = 60
     ) -> None:
-        """The report, or one this run read before it, names each resident
-        (sandbox ids, either form) evacuated as a suspended snapshot, the
-        only artifact a v2 drain makes. A resident the node evicted before
-        any report named it is counted by the controller's ticks after
-        `drained`, which add every row still naming the node that the
-        terminate would release, so this reads the drain again for up to `timeout` until
-        `evacuated_total` holds every resident."""
+        """Each resident (sandbox ids, either form) is evacuated: the report,
+        or one this run read before it, names it evacuated as a suspended
+        snapshot, the only artifact a v2 drain makes, and `evacuated_total`
+        holds it; or no report named it, because the node evicted its durable
+        copy first, and it is `suspended` and unplaced with a durable
+        snapshot. The controller counts only what a report names, so this
+        reads the drain again for up to `timeout` until every resident is
+        one or the other."""
 
         wanted = {self.bare_id(sandbox_id): EVACUATED_FULL for sandbox_id in expected}
         deadline = time.monotonic() + timeout
@@ -2279,8 +2279,15 @@ class DrainV2Assertions:
                 }
             )
             total = self.evacuated_total(report)
+            evicted = sorted(
+                sandbox_id
+                for sandbox_id in wanted
+                if sandbox_id not in kinds
+                and sandbox_id not in total
+                and self._unless_suspended_unplaced(sandbox_id) is None
+            )
             covered = all(
-                sandbox_id in total and kinds.get(sandbox_id, kind) == kind
+                (sandbox_id in total and kinds.get(sandbox_id, kind) == kind) or sandbox_id in evicted
                 for sandbox_id, kind in wanted.items()
             )
             if covered or time.monotonic() >= deadline:
@@ -2291,11 +2298,14 @@ class DrainV2Assertions:
         # `evacuated_total`; its artifact is judged where a report this run
         # read named it.
         self._fixture.record("evacuated_total", sorted(total))
+        self._fixture.record("evicted_unreported", evicted)
         self._fixture.verify(
             covered,
-            "the controller did not record each resident evacuated, or a report named another artifact",
+            "a resident is neither recorded evacuated from a report nor durable and unplaced, "
+            "or a report named another artifact",
             reported=kinds,
             evacuated_total=sorted(total),
+            evicted_unreported=evicted,
             expected=wanted,
         )
 

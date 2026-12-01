@@ -915,9 +915,7 @@ static ADD_V2_EVACUATED_STATEMENT: std::sync::LazyLock<String> = std::sync::Lazy
 
 /// Add `evacuated`, sandboxes the drain under `generation` no longer needs
 /// its node for, to `drain_status.evacuated_total`, which only grows, while
-/// the row is still that generation's v2 drain in `phase`: the drained
-/// tick's count of the rows the terminate would release, which needs no row
-/// lock because this statement re-checks the phase, and the terminate's own
+/// the row is still that generation's v2 drain in `phase`: the terminate's
 /// released rows. A sandbox the node evicted before a report named it
 /// evacuated is counted this way. The row is written only when one of them
 /// isn't in the set yet. Returns whether it wrote: false when every one was
