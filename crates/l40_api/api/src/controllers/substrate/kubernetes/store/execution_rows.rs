@@ -481,7 +481,7 @@ impl K8sStore {
         )
         .await
         .db_context("failed to lock sandbox for execution materialization")?;
-        row.map(|(lifecycle, engine, phase, mode)| {
+        row.map(|(lifecycle, engine, phase, mode, _node_id)| {
             let lifecycle =
                 lifecycle
                     .parse::<SandboxLifecycle>()
@@ -494,6 +494,30 @@ impl K8sStore {
             ))
         })
         .transpose()
+    }
+
+    /// [`Self::lock_sandbox_for_execution_mutation_in`] for a pod-tracking
+    /// cleanup that may have to leave the row placed: the statement
+    /// [`Self::lock_sandbox_for_claim_in`] runs, which takes the same
+    /// `FOR UPDATE` lock of the sandbox row alone and also reads its stored
+    /// lifecycle, unparsed, and the node it is active on with that node's
+    /// drain. `None` when the row is absent.
+    pub(super) async fn lock_sandbox_for_pod_teardown_in(
+        conn: &mut PgConnection,
+        sandbox_id: SandboxId,
+    ) -> Result<Option<(String, Option<NodeId>, Option<NodeDrain>)>, SubstrateError> {
+        let row = pplx_space_sandbox_store::row_locks::lock_lifecycle_with_active_node_drain(
+            conn, sandbox_id,
+        )
+        .await
+        .db_context("failed to lock sandbox row for Kubernetes execution")?;
+        Ok(row.map(|(lifecycle, engine, phase, mode, node_id)| {
+            (
+                lifecycle,
+                node_id,
+                NodeDrain::from_columns(engine.as_deref(), phase.as_deref(), mode.as_deref()),
+            )
+        }))
     }
 
     pub(super) async fn lock_sandbox_for_execution_lifecycle_in(
@@ -1000,8 +1024,9 @@ pub(super) fn refuse_started_recovery_under_v2_drain(
     drain: Option<NodeDrain>,
 ) -> Result<(), SubstrateError> {
     match drain {
-        Some(drain @ (NodeDrain::V2 { .. } | NodeDrain::Unknown))
-            if lifecycle == SandboxLifecycle::Started =>
+        Some(drain)
+            if lifecycle == SandboxLifecycle::Started
+                && drain_may_be_suspending_resident(drain) =>
         {
             Err(SubstrateError::NodeSealed {
                 message: format!(
@@ -1013,4 +1038,17 @@ pub(super) fn refuse_started_recovery_under_v2_drain(
         }
         _ => Ok(()),
     }
+}
+
+/// Whether `drain`, of the node a resident row (`started` or `paused`) is
+/// active on, may be suspending that sandbox on the node while the row still
+/// reads its resident lifecycle: a v2 drain in any phase, its cancel
+/// included, or a drain this build doesn't know. A v2 drain's node suspends
+/// a paused VM even while it holds, and a started one once it evacuates or
+/// through its idle auto-suspend. The recovery gate refuses a `started` row's
+/// claim under it, and a missing or terminal pod's tracking cleanup keeps a
+/// resident row placed under it, so the gate and the ready backup's
+/// projection still see it.
+pub(super) const fn drain_may_be_suspending_resident(drain: NodeDrain) -> bool {
+    matches!(drain, NodeDrain::V2 { .. } | NodeDrain::Unknown)
 }

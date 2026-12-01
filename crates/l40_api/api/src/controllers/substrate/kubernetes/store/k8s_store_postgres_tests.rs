@@ -1993,6 +1993,11 @@ async fn abandon_unmaterialized_create_claim_serializes_with_lease_takeover() ->
     Ok(())
 }
 
+/// The text of the generation-scoped pod-tracking cleanup's row lock
+/// (`row_locks::lock_lifecycle_with_active_node_drain`), as
+/// `pg_stat_activity` shows it while it waits.
+const CLEANUP_LOCK_PATTERN: &str = "%FROM sandboxes s%LEFT JOIN nodes n%FOR UPDATE OF s%";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_pod_placement_and_cleanup_do_not_deadlock() -> TestResult {
     // Arrange.
@@ -2019,12 +2024,8 @@ async fn concurrent_pod_placement_and_cleanup_do_not_deadlock() -> TestResult {
             )
             .await
     });
-    wait_for_blocked_query(
-        &fixture.pool,
-        "%SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE%",
-        None,
-    )
-    .await?;
+    // The cleanup's lock: the row lock that also reads the node's drain.
+    wait_for_blocked_query(&fixture.pool, CLEANUP_LOCK_PATTERN, None).await?;
 
     let placement_store = fixture.store.clone();
     let placement = tokio::spawn(async move {
@@ -2040,10 +2041,11 @@ async fn concurrent_pod_placement_and_cleanup_do_not_deadlock() -> TestResult {
             })
             .await
     });
+    // The placement's row lock, and the cleanup's still behind it.
     wait_for_blocked_query_count(
         &fixture.pool,
-        "%UPDATE sandboxes%active_node_id%",
-        Some("%SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE%"),
+        "%SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE%",
+        Some(CLEANUP_LOCK_PATTERN),
         2,
     )
     .await?;

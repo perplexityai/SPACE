@@ -957,19 +957,24 @@ enum SandboxPod {
 /// taken before it materializes the pod, is an inference from the code.
 ///
 /// Stop and kill of a sandbox whose pod is gone block too, before any pod is
-/// recreated, on `SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE`
-/// (`row_locks::lock_id`, which `lock_sandbox_for_execution_mutation_in`
-/// calls). That statement has many callers; reading the code, the one
-/// waiting is the pod-tracking cleanup that resolving the missing pod runs
-/// (`resolve_pod_instance` → `forget_pod_tracking_if_generation`). Only
-/// after it does their recovering runtime client recreate the pod.
+/// recreated, on the same `row_locks::lock_lifecycle_with_active_node_drain`
+/// statement, which `lock_sandbox_for_pod_teardown_in` also calls. Reading
+/// the code, the one waiting is the pod-tracking cleanup that resolving the
+/// missing pod runs (`resolve_pod_instance` →
+/// `forget_absent_pod_tracking_if_generation`), which reads the lifecycle and
+/// the node's drain under its lock. The test tells that wait from a claim's
+/// by the cleanup's own effect: the claim runs only after the cleanup has
+/// retired generation 1, so while the action waits generation 1 is still
+/// active, and once the lock ends it is retired as `forgotten`. Only then
+/// does their recovering runtime client recreate the pod.
 ///
-/// Suspend blocks too, on the same `row_locks::lock_id` statement, which
+/// Suspend blocks too, on `SELECT id FROM sandboxes WHERE id = $1 FOR
+/// UPDATE` (`row_locks::lock_id`, which
+/// `lock_sandbox_for_execution_mutation_in` calls), which
 /// `persist_or_accept_suspend_commit` takes to persist its commit: the
-/// counterpart of direct suspend's artifact lock. Its locator is the one
-/// stop and kill wait on, so it does not tell the suspend commit apart from
-/// the statement's other callers; that the commit is the one waiting is an
-/// inference from the code. Kubernetes suspend then ends `unplaced`, where
+/// counterpart of direct suspend's artifact lock. That statement has many
+/// callers, and its locator does not tell the suspend commit apart from
+/// them; that the commit is the one waiting is an inference from the code. Kubernetes suspend then ends `unplaced`, where
 /// direct suspend leaves the row `on_node`.
 ///
 /// In this interleaving the blocking transaction ends promptly, and each
@@ -1004,7 +1009,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
     let db = pg_test_db_with_max_connections(5).await?;
     let pool = &db.pool;
     let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
-    let materialization_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT s\.lifecycle, n\.drain_engine, n\.drain_phase, n\.drain_mode\s+FROM sandboxes s\s+LEFT JOIN nodes n ON n\.id = s\.active_node_id\s+WHERE s\.id = \$1\s+FOR UPDATE OF s$";
+    let materialization_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT s\.lifecycle, n\.drain_engine, n\.drain_phase, n\.drain_mode, n\.id\s+FROM sandboxes s\s+LEFT JOIN nodes n ON n\.id = s\.active_node_id\s+WHERE s\.id = \$1\s+FOR UPDATE OF s$";
     let id_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT id FROM sandboxes WHERE id = \$1 FOR UPDATE$";
 
     for (action, prior, resident, completed, pod_seed, waits_on) in [
@@ -1062,7 +1067,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             "running",
             "stopped",
             SandboxPod::Missing,
-            Some(id_lock),
+            Some(materialization_lock),
         ),
         (
             SandboxAction::Kill,
@@ -1070,7 +1075,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             "running",
             "stopped",
             SandboxPod::Missing,
-            Some(id_lock),
+            Some(materialization_lock),
         ),
         (
             SandboxAction::Suspend,
@@ -1172,6 +1177,15 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
                 })
                 .await
                 .map_err(|_| format!("{case} never waited on {statement}"))??;
+                if pod_seed == SandboxPod::Missing {
+                    // The missing pod's cleanup waits, not a claim, which
+                    // would run only after it retired generation 1.
+                    assert_eq!(
+                        generation_one(pool, sandbox_id).await?,
+                        ("running".to_owned(), true),
+                        "{case}"
+                    );
+                }
                 child_insert.rollback().await?;
                 bounded(&case, run)
                     .await
@@ -1190,8 +1204,26 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             Some(Row::new(completed, completed_placement)),
             "{case}"
         );
+        if pod_seed == SandboxPod::Missing {
+            assert_eq!(
+                generation_one(pool, sandbox_id).await?,
+                ("forgotten".to_owned(), false),
+                "{case}: the cleanup retired the lost pod's execution"
+            );
+        }
     }
     Ok(())
+}
+
+/// `(state, active)` of the sandbox's generation-1 execution.
+async fn generation_one(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<(String, bool)> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT state, active FROM sandbox_k8s_executions
+          WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Same outcome as on direct: stop and kill are not drain-gated, and on a
@@ -1201,7 +1233,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
 /// finds no runtime and the action is a 503, instead of recovering a pod onto
 /// the cordoned node. The lifecycle is kept, but resolving the pod the
 /// apiserver no longer has forgets its tracking
-/// (`forget_pod_tracking_if_generation`), which unplaces the row.
+/// (`forget_absent_pod_tracking_if_generation`), which unplaces the row.
 #[tokio::test(flavor = "current_thread")]
 async fn stop_and_kill_on_a_draining_node_still_reach_the_worker() -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {

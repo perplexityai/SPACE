@@ -65,6 +65,27 @@ impl K8sStore {
             PlacementClock::Bump,
         )
         .await
+        .map(PodTrackingCleanup::retired)
+    }
+
+    /// [`Self::forget_pod_tracking_if_generation`] after the pod was observed
+    /// absent, saying what the cleanup did, so the caller knows whether it
+    /// cleared the tracking or a suspend kept it.
+    pub(in crate::controllers::substrate::kubernetes) async fn forget_absent_pod_tracking_if_generation(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+    ) -> Result<PodTrackingCleanup, SubstrateError> {
+        self.finish_execution_and_clear_pod_tracking_if_generation(
+            sandbox_id,
+            generation,
+            None,
+            "forgotten",
+            StartedSuspendRecoveryOperation::TerminalPodCleanup,
+            PodTrackingCleanupCause::MissingPodObservation,
+            PlacementClock::Bump,
+        )
+        .await
     }
 
     /// Retire the execution a `stopped` sandbox's stop left active, refusing if
@@ -418,6 +439,7 @@ impl K8sStore {
             PlacementClock::Bump,
         )
         .await
+        .map(PodTrackingCleanup::retired)
     }
 
     /// Whether the execution that names `pod_name` at `generation` is already
@@ -456,6 +478,7 @@ impl K8sStore {
             PlacementClock::Bump,
         )
         .await
+        .map(PodTrackingCleanup::retired)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -468,28 +491,49 @@ impl K8sStore {
         recovery_operation: StartedSuspendRecoveryOperation,
         cause: PodTrackingCleanupCause,
         placement_clock: PlacementClock,
-    ) -> Result<bool, SubstrateError> {
+    ) -> Result<PodTrackingCleanup, SubstrateError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .db_context("failed to start pod tracking cleanup transaction")?;
 
-        if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
-            return Ok(false);
-        }
+        let Some((lifecycle, active_node_id, drain)) =
+            Self::lock_sandbox_for_pod_teardown_in(&mut tx, sandbox_id).await?
+        else {
+            return Ok(PodTrackingCleanup::Unmatched);
+        };
 
-        if cause == PodTrackingCleanupCause::MissingPodObservation
-            && state == "forgotten"
-            && Self::suspend_owns_pod_teardown_in(&mut tx, sandbox_id).await?
-        {
-            tracing::info!(
-                sandbox_id = %sandbox_id,
-                generation,
-                "deferring generation-scoped pod tracking cleanup: suspend finalization owns \
-                 this pod teardown"
-            );
-            return Ok(false);
+        let owner =
+            if cause == PodTrackingCleanupCause::MissingPodObservation && state == "forgotten" {
+                Self::suspend_or_v2_drain_owns_pod_teardown(&lifecycle, active_node_id.zip(drain))
+            } else {
+                None
+            };
+        match owner {
+            None => {}
+            Some(PodTeardownOwner::Suspend) => {
+                tracing::info!(
+                    sandbox_id = %sandbox_id,
+                    generation,
+                    "deferring generation-scoped pod tracking cleanup: suspend finalization owns \
+                     this pod teardown"
+                );
+                return Ok(PodTrackingCleanup::Deferred(PodTeardownOwner::Suspend));
+            }
+            Some(owner @ PodTeardownOwner::NodeDrain(node_id)) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    node_id = %node_id,
+                    generation,
+                    lifecycle = %lifecycle,
+                    drain = ?drain,
+                    "sandbox pod is gone or terminal while its node's drain may be suspending \
+                     it; keeping its execution active and the sandbox placed on the node until \
+                     the drain's backup finalizes it or the node is undrained"
+                );
+                return Ok(PodTrackingCleanup::Deferred(owner));
+            }
         }
 
         let finished = if let Some(activation_attempt_id) = activation_attempt_id {
@@ -509,7 +553,7 @@ impl K8sStore {
             tx.commit()
                 .await
                 .db_context("failed to commit pod tracking cleanup transaction")?;
-            return Ok(false);
+            return Ok(PodTrackingCleanup::Unmatched);
         }
 
         // Create-cleanup abandonment is delete-shaped (a never-succeeded pod)
@@ -535,7 +579,7 @@ impl K8sStore {
             );
             emit_started_suspend_recovery_event(sandbox_id, recovery_operation);
         }
-        Ok(true)
+        Ok(PodTrackingCleanup::Retired)
     }
 
     pub(super) async fn clear_pod_tracking_in(
