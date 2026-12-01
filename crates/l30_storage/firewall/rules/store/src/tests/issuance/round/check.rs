@@ -2,6 +2,8 @@
 //! the real report store, with the round tests' fixtures. Time passes by
 //! moving stored times back on the database clock.
 
+use pplx_space_cluster_trigger_queue::wakeup_held_tx;
+
 use super::*;
 use crate::test_support::make_checks_due;
 
@@ -18,22 +20,11 @@ const POLICY: CheckPolicy = CheckPolicy {
 const CROSSES_DEADLINE: Queue = Queue::CrossesDeadline(POLICY.attempt_deadline);
 
 impl RecheckWakeup for Queue {
-    /// The predicate the trait documents, inline until the trigger queue
-    /// owns it.
     async fn held<C>(&mut self, tx: &mut C, node: NodeId) -> Result<bool, DbError>
     where
         for<'a> &'a mut C: Executor<'a>,
     {
-        let held = sqlx::query_scalar::<_, bool>(sql!(
-            "SELECT dead_at IS NOT NULL OR attempts > 0
-             FROM node_reconcile_triggers
-             WHERE node_id = $1
-             FOR UPDATE"
-        ))
-        .bind(node)
-        .fetch_optional((&mut *tx).into_sqlx())
-        .await?;
-        let held = held == Some(true);
+        let held = wakeup_held_tx(&mut *tx, node).await?;
         match *self {
             // Unheld, the wakeup lapses it after queueing.
             Self::ThenLapses if held => {

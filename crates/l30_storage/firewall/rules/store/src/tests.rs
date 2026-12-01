@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::*;
 pub(crate) use crate::test_support::{
-    hold_header, rollout, save_targets, set_phase, wait_for_lock_waiters,
+    hold_header, lapse, rollout, save_targets, set_phase, wait_for_lock_waiters,
 };
 
 mod issuance;
@@ -112,20 +112,6 @@ async fn item(
     .bind(node)
     .fetch_one(pool)
     .await?)
-}
-
-/// Lapse `node`'s lease on the database clock, as if its controller died.
-async fn lapse(pool: &PgPool, rollout: RolloutId, node: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE firewall_rules_rollout_items
-         SET lease_expires_at = now() - interval '1 second'
-         WHERE rollout_id = $1 AND node_id = $2 AND phase = 'in_flight'"
-    ))
-    .bind(rollout)
-    .bind(node)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// `node`'s whole item row, to show a claim left it alone.
