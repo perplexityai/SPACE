@@ -46,6 +46,7 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
 
     shape = smoke.KindWarmPoolConfig(vcpu=2, memory_mib=1024)
     with drain.readiness_warm_slot(shape) as (selection, candidate):
+        full_before = drain.ready_snapshots(running.sandbox_id)
         with test.phase("a real unclaimed warm-pool VM is clean and not evicted by the check"):
             report = drain.preview()
             test.verify(
@@ -74,8 +75,6 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
                     "a bound pool claim did not become normal running evacuation work",
                     report=report,
                 )
-
-    full_before = drain.ready_snapshots(running.sandbox_id)
 
     with test.phase("the worker quarantines a cache directory no sandbox owns"):
         orphan, removal = drain.plant_quarantined_sandbox()
