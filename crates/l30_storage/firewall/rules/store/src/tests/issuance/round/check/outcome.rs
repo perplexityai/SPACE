@@ -50,10 +50,10 @@ async fn failed_items(pool: &PgPool, rollout: RolloutId) -> TestResult<i64> {
 }
 
 /// Catches a match that isn't written done in the commit that judges it, or
-/// is judged ahead of a newer round, live or expired; a done that leaves the
-/// last error or a schedule behind, gives the attempt back or rewrites the
-/// stamp; a canary's done that touches its header; and a second call on the
-/// same lease that writes again.
+/// is judged ahead of a newer round, live or expired; a done that leaves a
+/// schedule behind, gives the attempt back or rewrites the stamp; a canary's
+/// done that touches its header; and a second call on the same lease that
+/// writes again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_fresh_match_is_done_once() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -397,7 +397,8 @@ async fn a_held_wakeup_never_charges() -> TestResult {
 /// longer ago; an early verdict asked again, or charged, while its round is
 /// current; a stale answer asked again with a charge before the attempt
 /// deadline, or free after it; a complete census with no slots refused as
-/// proof; and a policy whose proof could go stale before it's first checked.
+/// proof, or done keeping the last error; and a policy whose proof could go
+/// stale before it's first checked.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -515,6 +516,11 @@ async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
             round: last.round,
             attempts: 3
         }
+    );
+    // The retries left an error.
+    assert_eq!(
+        outcome_of(&db.pool, rollout, node).await?,
+        ("done".to_owned(), 3, None, false)
     );
     Ok(())
 }
