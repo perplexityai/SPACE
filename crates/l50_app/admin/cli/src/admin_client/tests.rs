@@ -68,6 +68,7 @@ fn row(id: &str) -> AdminNodeResponse {
         deleted_at: None,
         sandboxes_active: Some(0),
         sandboxes_local_snapshots: Some(0),
+        occupancy_unavailable: false,
         drainability: None,
         residency_evidence: None,
         network_slots: AdminNodeNetworkSlots::default(),
@@ -420,6 +421,35 @@ fn render_node_detail_uses_dash_for_nulls() {
             "expected `{label}` line to end with `-`, got:\n{out}"
         );
     }
+}
+
+/// A count the database cancelled is unknown. `-` would read as "not asked
+/// for", so the counts say why they are missing and drainability says it could
+/// not be computed.
+#[test]
+fn render_node_detail_marks_a_cancelled_count_unavailable() {
+    let mut node = row("11111111-1111-1111-1111-111111111111");
+    node.sandboxes_active = None;
+    node.sandboxes_local_snapshots = None;
+    node.occupancy_unavailable = true;
+    let out = render_node_detail(&node);
+    for label in ["Active Sandboxes", "Local Snapshots"] {
+        assert!(
+            out.lines().any(|line| line.starts_with(label)
+                && line.ends_with(" unavailable (the database cancelled the count)")),
+            "expected `{label}` to be unavailable, got:\n{out}"
+        );
+    }
+    assert!(
+        out.lines().any(|line| line.starts_with("Drainability")
+            && line.ends_with(" not computed: the database cancelled the count")),
+        "{out}"
+    );
+
+    // Counts that were computed, or never asked for, render as before.
+    let counted = render_node_detail(&row("22222222-2222-2222-2222-222222222222"));
+    assert!(!counted.contains("unavailable"), "{counted}");
+    assert!(!counted.contains("Drainability"), "{counted}");
 }
 
 #[test]

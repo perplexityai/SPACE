@@ -764,6 +764,15 @@ pub(crate) fn render_nodes_table(nodes: &[AdminNodeResponse], verbose: bool) -> 
 /// `metadata` blob, and the drainability block's `local_snapshots` mirror are all omitted. Use `--json`
 /// for those.
 pub(crate) fn render_node_detail(node: &AdminNodeResponse) -> String {
+    // A cancelled count is unknown, not absent: "-" would read as "not asked
+    // for", and the operator asked.
+    let count = |value: Option<i64>| {
+        if node.occupancy_unavailable {
+            "unavailable (the database cancelled the count)".to_string()
+        } else {
+            opt_num(value)
+        }
+    };
     let mut fields: Vec<(&str, String)> = vec![
         ("ID", node.id.to_string()),
         ("Name", opt(node.name.as_deref())),
@@ -783,11 +792,17 @@ pub(crate) fn render_node_detail(node: &AdminNodeResponse) -> String {
             "Terminate Decrement Capacity",
             node.terminate_decrement_capacity.to_string(),
         ),
-        ("Active Sandboxes", opt_num(node.sandboxes_active)),
-        ("Local Snapshots", opt_num(node.sandboxes_local_snapshots)),
+        ("Active Sandboxes", count(node.sandboxes_active)),
+        ("Local Snapshots", count(node.sandboxes_local_snapshots)),
         ("Last Heartbeat", opt(node.last_heartbeat.as_deref())),
         ("Created At", node.created_at.clone()),
     ];
+    if node.occupancy_unavailable {
+        fields.push((
+            "Drainability",
+            "not computed: the database cancelled the count".to_string(),
+        ));
+    }
     if let Some(status) = &node.status {
         let observation = status.execution_inventory.as_ref();
         fields.push((
