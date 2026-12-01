@@ -2,18 +2,26 @@
 //! takes a fresh observation; callers of one round share it, and once it is
 //! final it is replayed as is. The last few rounds live in this process's
 //! memory only; an older or out-of-order one is refused as stale, never
-//! answered from current state.
+//! answered from current state. A round counts only while it is swept or once
+//! it is observed, so one that ended without an observation leaves no later
+//! issued round stale.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Shared};
-use pplx_space_accounts::NodeId;
 use tokio::sync::oneshot;
 
 use super::{BoundSlots, FirewallSync};
-use crate::slot_pool::firewall_rules::observe::{Refusal, SWEEP_BUDGET};
+use crate::proto::{
+    FirewallRulesCensus, FirewallRulesCensusGap, FirewallRulesCensusGapKind,
+    FirewallRulesObservation, FirewallRulesSlotEvidence, FirewallRulesSlotOutcome,
+    FirewallRulesSlotReason,
+};
+use crate::slot_pool::firewall_rules::observe::{
+    CensusGap, Failure, Refusal, SWEEP_BUDGET, SlotEvidence, SlotOutcome, Unknown,
+};
 use crate::slot_pool::{FirewallObservation, NetworkPool, SlotTarget};
 
 /// Rounds kept for replay.
@@ -26,10 +34,87 @@ pub(crate) struct Observed {
     pub answer: Result<FirewallObservation, Refusal>,
 }
 
+impl Observed {
+    /// The answer in the Report's terms under `manager_epoch`, or why there is
+    /// none. Host paths and sandbox IDs stay local.
+    pub(crate) fn evidence(&self, manager_epoch: u64) -> Result<FirewallRulesObservation, String> {
+        let observation = self.answer.as_ref().map_err(ToString::to_string)?;
+        let census = match observation.census.complete() {
+            true => FirewallRulesCensus::Complete,
+            false => FirewallRulesCensus::Incomplete,
+        };
+        let (census_gaps, extra_namespaces) = gaps(&observation.census.gaps);
+        Ok(FirewallRulesObservation {
+            node_id: observation.node_id.to_string(),
+            round: Some(self.round),
+            assignment_generation: Some(observation.generation),
+            revision_id: observation.revision_id.to_string(),
+            manager_epoch: Some(manager_epoch),
+            census: census.into(),
+            census_gaps,
+            slots: observation.slots.iter().map(slot).collect(),
+            extra_namespaces: Some(extra_namespaces),
+        })
+    }
+}
+
+/// The Report's gaps, and its count of extra namespaces: each listed extra,
+/// plus each one a truncation left out.
+fn gaps(gaps: &[CensusGap]) -> (Vec<FirewallRulesCensusGap>, u64) {
+    use FirewallRulesCensusGapKind as Kind;
+    let (mut listed, mut extra) = (Vec::new(), 0);
+    for gap in gaps {
+        let (kind, slot_id) = match *gap {
+            CensusGap::InventoryFailed => (Kind::InventoryFailed, None),
+            CensusGap::Unowned => (Kind::Unowned, None),
+            CensusGap::ListingFailed => (Kind::ListingFailed, None),
+            CensusGap::Missing { slot_id } => (Kind::Missing, Some(slot_id)),
+            CensusGap::Unread { slot_id } => (Kind::Unread, Some(slot_id)),
+            CensusGap::Extra { .. } => {
+                extra += 1;
+                continue;
+            }
+            CensusGap::Truncated { omitted } => {
+                extra += omitted;
+                continue;
+            }
+        };
+        listed.push(FirewallRulesCensusGap {
+            kind: kind.into(),
+            slot_id,
+        });
+    }
+    (listed, extra)
+}
+
+fn slot(slot: &SlotEvidence) -> FirewallRulesSlotEvidence {
+    use FirewallRulesSlotOutcome as Outcome;
+    use FirewallRulesSlotReason as Reason;
+    let (outcome, reason) = match slot.outcome {
+        SlotOutcome::Verified => (Outcome::Verified, Reason::Unspecified),
+        SlotOutcome::Applying => (Outcome::Applying, Reason::Unspecified),
+        SlotOutcome::Failed(Failure::RulesMismatch) => (Outcome::Failed, Reason::RulesMismatch),
+        SlotOutcome::Unknown(unknown) => (
+            Outcome::Unknown,
+            match unknown {
+                Unknown::Ineligible => Reason::Ineligible,
+                Unknown::NamespaceMissing => Reason::NamespaceMissing,
+                Unknown::NamespaceUnreadable => Reason::NamespaceUnreadable,
+                Unknown::TableUnreadable => Reason::TableUnreadable,
+                Unknown::Unconfirmed => Reason::Unconfirmed,
+            },
+        ),
+    };
+    FirewallRulesSlotEvidence {
+        slot_id: Some(slot.slot_id),
+        slot_generation: Some(slot.target.slot_generation),
+        outcome: outcome.into(),
+        reason: reason.into(),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RoundRefused {
-    #[error("the verification names another node")]
-    WrongNode,
     #[error("the round is no longer retained, or older than the newest")]
     Stale,
     #[error("the round was asked for generation {generation}")]
@@ -38,8 +123,35 @@ pub(crate) enum RoundRefused {
 
 #[derive(Default)]
 pub(super) struct Rounds {
-    newest: Option<u64>,
+    /// The newest round whose observation was taken.
+    observed: Option<u64>,
+    /// Admitted rounds whose sweeps haven't ended, evicted ones included.
+    sweeping: BTreeSet<u64>,
     retained: VecDeque<Round>,
+}
+
+impl Rounds {
+    /// A round up to this one is stale unless retained.
+    fn newest(&self) -> Option<u64> {
+        self.observed.max(self.sweeping.last().copied())
+    }
+}
+
+/// A sweep's hold on its round, released however the sweep ends.
+struct Sweeping<'a> {
+    rounds: &'a Mutex<Rounds>,
+    round: u64,
+    observed: bool,
+}
+
+impl Drop for Sweeping<'_> {
+    fn drop(&mut self) {
+        let mut rounds = lock(self.rounds);
+        if self.observed {
+            rounds.observed = rounds.observed.max(Some(self.round));
+        }
+        rounds.sweeping.remove(&self.round);
+    }
 }
 
 struct Round {
@@ -57,13 +169,9 @@ impl FirewallSync {
     pub(crate) fn observe(
         self: &Arc<Self>,
         pool: &Arc<NetworkPool>,
-        node_id: NodeId,
         generation: u64,
         round: u64,
     ) -> Result<Answer, RoundRefused> {
-        if node_id != self.fixture.node_id {
-            return Err(RoundRefused::WrongNode);
-        }
         let (send, observed) = {
             let mut rounds = lock(&self.rounds);
             match rounds.retained.iter().find(|kept| kept.round == round) {
@@ -73,14 +181,14 @@ impl FirewallSync {
                     });
                 }
                 Some(kept) => return Ok(kept.observed.clone()),
-                None if rounds.newest.is_some_and(|newest| round <= newest) => {
+                None if rounds.newest().is_some_and(|newest| round <= newest) => {
                     return Err(RoundRefused::Stale);
                 }
                 None => {}
             }
             let (send, receive) = oneshot::channel();
             let observed = answer(round, receive);
-            rounds.newest = Some(round);
+            rounds.sweeping.insert(round);
             rounds.retained.push_back(Round {
                 round,
                 generation,
@@ -97,7 +205,7 @@ impl FirewallSync {
 
     /// A tracked task, so a cancelled caller can't strand the round; sweeps
     /// run one at a time, and one whose round was evicted while it waited
-    /// never runs, since nobody can ask for that round again.
+    /// never runs, since nobody can join it once its entry is gone.
     fn sweep(
         self: &Arc<Self>,
         pool: &Arc<NetworkPool>,
@@ -107,6 +215,11 @@ impl FirewallSync {
     ) {
         let (sync, reader) = (self.clone(), pool.clone());
         pool.task_tracker.spawn(async move {
+            let mut sweeping = Sweeping {
+                rounds: &sync.rounds,
+                round,
+                observed: false,
+            };
             let _serial = sync.sweeps.lock().await;
             if !lock(&sync.rounds)
                 .retained
@@ -131,6 +244,9 @@ impl FirewallSync {
                     SWEEP_BUDGET,
                 )
                 .await;
+            // Released before the answer, so its callers see the watermark it leaves.
+            sweeping.observed = answer.is_ok();
+            drop(sweeping);
             if send.send(Arc::new(Observed { round, answer })).is_err() {
                 tracing::debug!(round, "firewall observation round was evicted while it ran");
             }
@@ -147,10 +263,6 @@ impl FirewallSync {
         let Some(wanted) = wanted.as_ref().filter(|w| w.generation == generation) else {
             return false;
         };
-        let same = |listed: &SlotTarget| {
-            (listed.slot_generation, &listed.sandbox_id)
-                == (target.slot_generation, &target.sandbox_id)
-        };
         match &wanted.pass {
             // Not listed yet: an `All` pass takes every eligible slot.
             None => match self.fixture.slots {
@@ -160,7 +272,10 @@ impl FirewallSync {
             Some(Ok(items)) => items.iter().any(|item| {
                 item.slot_id == slot_id
                     && item.dispatch.is_none()
-                    && item.expected.as_ref().is_none_or(same)
+                    && item
+                        .expected
+                        .as_ref()
+                        .is_none_or(|listed| listed.same_occupant(target))
             }),
             Some(Err(_)) => false,
         }

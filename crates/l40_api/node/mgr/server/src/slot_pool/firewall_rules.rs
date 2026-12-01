@@ -50,6 +50,11 @@ impl SlotTarget {
             namespace: None,
         }
     }
+
+    /// The same occupant, whatever namespace either pinned.
+    pub(crate) fn same_occupant(&self, other: &SlotTarget) -> bool {
+        (self.slot_generation, &self.sandbox_id) == (other.slot_generation, &other.sandbox_id)
+    }
 }
 
 #[derive(Debug)]
@@ -257,7 +262,7 @@ fn eligible(state: SlotState, health: SlotHealth, sandbox_id: &str) -> bool {
 }
 
 /// The accepted assignment, if it is the one `node` asked for at `generation`.
-fn runnable(
+pub(crate) fn runnable(
     current: Result<Option<Arc<DesiredAssignment>>, Unavailable>,
     node: NodeId,
     generation: u64,
@@ -312,17 +317,10 @@ fn apply_blocking(
         Err(not_runnable) => return SlotFirewallReport::NotRun(not_runnable.into()),
     };
     let info = &owned.record.info;
-    let SlotTarget {
-        slot_generation,
-        sandbox_id,
-        ..
-    } = SlotTarget::of(info);
+    let owner = SlotTarget::of(info);
     // Both checked under ownership, before nft runs.
     let expected = request.expected.as_ref();
-    let changed = |target: &SlotTarget| {
-        (target.slot_generation, &target.sandbox_id) != (slot_generation, &sandbox_id)
-    };
-    if expected.is_some_and(changed) {
+    if expected.is_some_and(|target| !target.same_occupant(&owner)) {
         return SlotFirewallReport::NotRun(NotRun::Changed);
     }
     let path = host.namespace_path(info);
@@ -341,8 +339,8 @@ fn apply_blocking(
         assignment_generation: desired.generation,
         revision_id: desired.revision_id,
         slot_id: info.slot,
-        slot_generation,
-        sandbox_id,
+        slot_generation: owner.slot_generation,
+        sandbox_id: owner.sandbox_id,
         namespace,
         submitted,
         readback,
