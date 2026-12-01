@@ -17,6 +17,8 @@
 //! identity owns the observation row and its epoch; it should then refuse a
 //! missing row or a different epoch rather than create one.
 
+use std::time::Duration;
+
 use pplx_space_postgres_pool::DbError;
 use pplx_space_sql_locator::sql;
 use sqlx::{Connection, PgConnection};
@@ -113,22 +115,62 @@ async fn open(
     manager_epoch: i64,
     wakeup: &mut impl Wakeup,
 ) -> Result<Opening, sqlx::Error> {
+    let locked = match lock_question(tx, target, manager_epoch).await? {
+        Ok(locked) => locked,
+        Err(refusal) => return Ok(Opening::Refused(refusal)),
+    };
+    if let Pending::Live(question) = locked.pending {
+        return Ok(Opening::AlreadyOpen(question));
+    }
+    // With no deadline, only a lapsed lease asks nothing.
+    let asked = ask(tx, target, locked.assignment_generation, None, wakeup).await?;
+    Ok(asked.map_or(Opening::Refused(OpenRefusal::Lapsed), Opening::Opened))
+}
+
+/// What [`lock_question`] read under the opener's locks.
+pub(crate) struct Locked {
+    pub(crate) assignment_generation: u64,
+    pub(crate) revision: uuid::Uuid,
+    pub(crate) pending: Pending,
+    /// Whether this call created the observation row.
+    pub(crate) created: bool,
+}
+
+/// The pending round, as it stands for the generation the item issued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Pending {
+    /// None asks about it: there's no round, or one naming an earlier
+    /// generation.
+    None,
+    /// One asks about it and can still be answered.
+    Live(PendingRound),
+    /// One asks about it and can no longer be answered.
+    Expired,
+}
+
+/// Take the opener's locks up to the observation row, creating that row,
+/// and judge authority under them.
+pub(crate) async fn lock_question(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    target: &LeasedTarget,
+    manager_epoch: i64,
+) -> Result<Result<Locked, OpenRefusal>, sqlx::Error> {
     // The header shared: a pause or abort waits, other openings don't.
     let Some(item) = lock_leased_item(tx, target, HeaderLock::Share).await? else {
-        return Ok(Opening::Refused(OpenRefusal::NotATarget));
+        return Ok(Err(OpenRefusal::NotATarget));
     };
     if !item.working {
-        return Ok(Opening::Refused(OpenRefusal::NotChecking));
+        return Ok(Err(OpenRefusal::NotChecking));
     }
     if !item.leased {
-        return Ok(Opening::Refused(OpenRefusal::LeaseLost));
+        return Ok(Err(OpenRefusal::LeaseLost));
     }
     let Work::Check {
         assignment_generation,
         ..
     } = item.work(target)?
     else {
-        return Ok(Opening::Refused(OpenRefusal::NotIssued));
+        return Ok(Err(OpenRefusal::NotIssued));
     };
     let current = sqlx::query_scalar::<_, bool>(sql!(
         "SELECT assignment_generation = $2 AND revision_id = $3
@@ -143,12 +185,12 @@ async fn open(
     .fetch_optional(&mut **tx)
     .await?;
     if current != Some(true) {
-        return Ok(Opening::Refused(OpenRefusal::Superseded));
+        return Ok(Err(OpenRefusal::Superseded));
     }
     // Created on first use; a refusal rolls the row back with the rest. The
     // caller supplies the epoch and the first opener's sticks: nothing moves a
     // node to another epoch yet, so `EpochMismatch` has no recovery.
-    sqlx::query(sql!(
+    let created = sqlx::query(sql!(
         "INSERT INTO firewall_rules_node_observations (node_id, manager_epoch)
          VALUES ($1, $2)
          ON CONFLICT (node_id) DO NOTHING"
@@ -156,7 +198,9 @@ async fn open(
     .bind(target.node_id)
     .bind(manager_epoch)
     .execute(&mut **tx)
-    .await?;
+    .await?
+    .rows_affected()
+        == 1;
     // Expired as acceptance judges it: on the clock, from the original issue.
     let (epoch, round, issued_at, bound, expired) =
         sqlx::query_as::<_, (i64, Option<i64>, Option<OffsetDateTime>, Option<i64>, bool)>(sql!(
@@ -173,49 +217,85 @@ async fn open(
         .fetch_one(&mut **tx)
         .await?;
     if epoch != manager_epoch {
-        return Ok(Opening::Refused(OpenRefusal::EpochMismatch));
+        return Ok(Err(OpenRefusal::EpochMismatch));
     }
-    let pending = pending_round(round, issued_at, bound)?;
-    match pending {
-        Some(open) if open.assignment_generation == assignment_generation && !expired => {
-            return Ok(Opening::AlreadyOpen(open));
+    let pending = match pending_round(round, issued_at, bound)? {
+        Some(open) if open.assignment_generation == assignment_generation && expired => {
+            Pending::Expired
         }
+        Some(open) if open.assignment_generation == assignment_generation => Pending::Live(open),
         Some(open) if open.assignment_generation > assignment_generation => {
-            return Ok(Opening::Refused(OpenRefusal::LaterGeneration));
+            return Ok(Err(OpenRefusal::LaterGeneration));
         }
-        // Replaced: no round, an expired one for this generation, or one for
-        // an earlier generation.
-        _ => {}
-    }
+        // Replaced when asked: no round, or one for an earlier generation.
+        _ => Pending::None,
+    };
+    Ok(Ok(Locked {
+        assignment_generation,
+        revision: item.revision,
+        pending,
+        created,
+    }))
+}
+
+/// Why [`ask`] opened no round.
+pub(crate) enum Unasked {
+    /// The lease lapsed meanwhile.
+    Lapsed,
+    /// The deadline passed meanwhile. The wakeup stays queued in `tx`, for
+    /// the caller to roll back.
+    Overdue,
+}
+
+/// Queue the wakeup and open the round, under [`lock_question`]'s locks,
+/// unless the lease lapsed or `deadline` from issuance passed meanwhile.
+pub(crate) async fn ask(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    target: &LeasedTarget,
+    assignment_generation: u64,
+    deadline: Option<Duration>,
+    wakeup: &mut impl Wakeup,
+) -> Result<Result<PendingRound, Unasked>, sqlx::Error> {
     wake_one(tx, wakeup, target.node_id).await?;
     // After the wakeup, which may have waited, on one clock reading. The item
-    // lock, held since the item was read, keeps its token as checked.
-    let opened = sqlx::query_as::<_, (Option<i64>, Option<OffsetDateTime>, Option<i64>)>(sql!(
-        "WITH clock AS (SELECT clock_timestamp() AS reading)
-         UPDATE firewall_rules_node_observations o
-         SET pending_round = coalesce(greatest(o.pending_round, o.accepted_round) + 1, 1),
-             pending_round_issued_at = clock.reading,
-             pending_assignment_generation = $2
-         FROM clock
-         WHERE o.node_id = $1
-           AND EXISTS (
-               SELECT 1
-               FROM firewall_rules_rollout_items i
-               WHERE i.rollout_id = $3
-                 AND i.node_id = $1
-                 AND i.lease_expires_at > clock.reading)
-         RETURNING o.pending_round, o.pending_round_issued_at,
-                   o.pending_assignment_generation"
-    ))
-    .bind(target.node_id)
-    .bind(assignment_generation.cast_signed())
-    .bind(target.rollout_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some((round, issued_at, bound)) = opened else {
-        return Ok(Opening::Refused(OpenRefusal::Lapsed));
-    };
-    let opened = pending_round(round, issued_at, bound)?
-        .ok_or_else(|| sqlx::Error::Decode("opened round is not pending".into()))?;
-    Ok(Opening::Opened(opened))
+    // lock, held since the item was read, keeps its token and stamp as
+    // checked.
+    let (overdue, round, issued_at, bound) =
+        sqlx::query_as::<_, (bool, Option<i64>, Option<OffsetDateTime>, Option<i64>)>(sql!(
+            "WITH clock AS (SELECT clock_timestamp() AS reading),
+                  item AS (
+                      SELECT i.lease_expires_at > clock.reading AS live,
+                             coalesce(clock.reading
+                                      >= i.issued_at + make_interval(secs => $4), false)
+                                 AS overdue
+                      FROM clock, firewall_rules_rollout_items i
+                      WHERE i.rollout_id = $3
+                        AND i.node_id = $1),
+                  opened AS (
+                      UPDATE firewall_rules_node_observations o
+                      SET pending_round =
+                              coalesce(greatest(o.pending_round, o.accepted_round) + 1, 1),
+                          pending_round_issued_at = clock.reading,
+                          pending_assignment_generation = $2
+                      FROM clock, item
+                      WHERE o.node_id = $1
+                        AND item.live
+                        AND NOT item.overdue
+                      RETURNING o.pending_round, o.pending_round_issued_at,
+                                o.pending_assignment_generation)
+             SELECT item.overdue, opened.pending_round, opened.pending_round_issued_at,
+                    opened.pending_assignment_generation
+             FROM item LEFT JOIN opened ON true"
+        ))
+        .bind(target.node_id)
+        .bind(assignment_generation.cast_signed())
+        .bind(target.rollout_id)
+        .bind(deadline.map(|deadline| deadline.as_secs_f64()))
+        .fetch_one(&mut **tx)
+        .await?;
+    if overdue {
+        return Ok(Err(Unasked::Overdue));
+    }
+    // The update sets all three, so none means it didn't run.
+    Ok(pending_round(round, issued_at, bound)?.ok_or(Unasked::Lapsed))
 }

@@ -112,6 +112,6 @@ pub(crate) fn pending_round(
 
 /// The schema keeps every counter non-negative; report a violation rather
 /// than guess.
-fn non_negative(value: i64) -> Result<u64, sqlx::Error> {
+pub(crate) fn non_negative(value: i64) -> Result<u64, sqlx::Error> {
     u64::try_from(value).map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }

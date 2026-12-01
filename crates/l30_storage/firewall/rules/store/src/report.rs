@@ -168,6 +168,25 @@ pub(crate) struct ReportV1 {
     pub(crate) slots: Vec<SlotV1>,
 }
 
+impl ReportV1 {
+    /// A stored document. Unknown fields are refused, but another version
+    /// could reuse these names with other meanings.
+    pub(crate) fn read(document: &str) -> Result<Self, sqlx::Error> {
+        let report = serde_json::from_str::<Self>(document)
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        if report.schema_version != DOCUMENT_VERSION {
+            return Err(sqlx::Error::Decode(
+                format!(
+                    "report schema version {} isn't {DOCUMENT_VERSION}",
+                    report.schema_version
+                )
+                .into(),
+            ));
+        }
+        Ok(report)
+    }
+}
+
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CensusV1 {
