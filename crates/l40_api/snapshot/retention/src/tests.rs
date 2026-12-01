@@ -2798,6 +2798,8 @@ mod postgres {
             .await?
             .expect("inserted claims establish a high-water mark");
         let through = epoch.through;
+        // The snapshot store's `claims_page_in_id_order_with_their_location_and_age`
+        // pins how `claimed::list` projects a claim with no location.
         let recovered = store.list_claimed(100, None, through).await?;
         let ids: Vec<SnapshotId> = recovered.iter().map(|c| c.snapshot_id).collect();
         assert!(
@@ -2978,6 +2980,41 @@ mod postgres {
             .await?,
             ClaimOutcome::Refused(ClaimRefusalReason::StorageLocationChanged),
             "a location replaced after validation must never be claimed"
+        );
+
+        // A candidate that names the snapshot's current location but carries
+        // another route: the claim compares the route too, not only the id.
+        let rerouted_sandbox = insert_sandbox(pool).await?;
+        let rerouted_snapshot =
+            insert_snapshot(pool, rerouted_sandbox, "full", "ready", 500).await?;
+        insert_snapshot(pool, rerouted_sandbox, "full", "ready", 100).await?;
+        let mut rerouted_candidate = store
+            .list_candidates(1, 100, None, None)
+            .await?
+            .candidates
+            .into_iter()
+            .find(|candidate| candidate.snapshot_id == rerouted_snapshot)
+            .expect("the old snapshot is initially eligible");
+        let location_id = rerouted_candidate
+            .storage_location
+            .as_ref()
+            .expect("the candidate has its location")
+            .id;
+        rerouted_candidate.storage_location = Some(super::super::SnapshotStorageLocation::new(
+            location_id,
+            format!("s3://test-bucket/replaced/{rerouted_snapshot}?region=us-east-1"),
+            false,
+        ));
+        assert_eq!(
+            <SnapshotRetentionDbStore as RetentionSink>::claim_prune(
+                &store,
+                rerouted_candidate,
+                1,
+                None,
+            )
+            .await?,
+            ClaimOutcome::Refused(ClaimRefusalReason::StorageLocationChanged),
+            "a route other than the location's must never be claimed"
         );
 
         Ok(())
