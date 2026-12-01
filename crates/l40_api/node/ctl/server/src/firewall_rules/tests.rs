@@ -153,23 +153,22 @@ impl Node {
         node_manager::SyncFirewallRulesRequest,
         Reply<node_manager::SyncFirewallRulesResponse>,
     ) {
-        self.sync_within().await.0
+        let (request, reply, _) = self.sync_within().await;
+        (request, reply)
     }
 
     /// The next Sync, and the budget it gave node-manager.
     async fn sync_within(
         &mut self,
     ) -> (
-        (
-            node_manager::SyncFirewallRulesRequest,
-            Reply<node_manager::SyncFirewallRulesResponse>,
-        ),
+        node_manager::SyncFirewallRulesRequest,
+        Reply<node_manager::SyncFirewallRulesResponse>,
         Duration,
     ) {
         let Call::Sync(request, budget, reply) = self.next().await else {
             panic!("expected a sync")
         };
-        ((request, reply), budget)
+        (request, reply, budget)
     }
 
     /// Started, its startup Fetch answered with nothing to do.
@@ -479,8 +478,9 @@ async fn only_an_answer_to_the_fetched_question_is_reported() {
 }
 
 // Catches a lost acknowledgement taken as delivery or answered with a Sync, a
-// resend that changes the evidence, unbounded resends, a refusal resent, or a
-// delayed answer relabeled as the newer round.
+// resend that changes the evidence, unbounded resends, a refusal or an older
+// control plane's UNIMPLEMENTED resent, or a delayed answer relabeled as the
+// newer round.
 #[tokio::test(start_paused = true)]
 async fn only_the_same_report_is_resent_and_only_for_a_lost_answer() {
     use FirewallRulesReportOutcome::{Duplicate, NotPending};
@@ -509,6 +509,13 @@ async fn only_the_same_report_is_resent_and_only_for_a_lost_answer() {
         reply.send(Err(Status::internal("commit"))).unwrap();
     }
     node.quiet().await;
+    // Nor is an older control plane's UNIMPLEMENTED.
+    node.fetched(asked(round(8, 12, age))).await;
+    let (_, reply) = node.sync().await;
+    reply.send(Ok(answered(8, 12))).unwrap();
+    let (_, reply) = node.report().await;
+    reply.send(Err(Status::unimplemented("older"))).unwrap();
+    node.quiet().await;
 
     // Round 10 opens while round 9's answer is on its way.
     node.fetched(asked(round(9, 12, age))).await;
@@ -527,17 +534,19 @@ async fn only_the_same_report_is_resent_and_only_for_a_lost_answer() {
 }
 
 // Catches an observation cut at the assignment's budget or waiting past
-// node-manager's limit, a question asked without time left to report it, a
-// timed-out Sync taken as an answer, a round not asked again, or delivery
-// that outlives its handle.
+// node-manager's limit, a budget the round's age at Fetch doesn't shorten, a
+// question asked without time left to report it, a timed-out Sync taken as an
+// answer, a round not asked again, or delivery that outlives its handle. Age
+// is read from the wall clock, which paused time doesn't move, so each Fetch
+// states its round's age.
 #[tokio::test(start_paused = true)]
-async fn the_round_bounds_its_observation_and_report() {
+async fn a_rounds_age_at_fetch_bounds_its_observation_and_report() {
     use FirewallRulesReportOutcome::Accepted;
     let mut node = Node::started().await;
     let fresh = Duration::from_secs(100);
 
     node.fetched(asked(round(7, 12, fresh))).await;
-    let ((_, reply), budget) = node.sync_within().await;
+    let (_, reply, budget) = node.sync_within().await;
     assert_eq!(budget, OBSERVE_BUDGET);
     tokio::time::sleep(Duration::from_secs(30)).await;
     reply.send(Ok(answered(7, 12))).unwrap();
@@ -552,15 +561,15 @@ async fn the_round_bounds_its_observation_and_report() {
         ..assignment
     })
     .await;
-    let ((request, reply), budget) = node.sync_within().await;
+    let (request, reply, budget) = node.sync_within().await;
     assert_eq!((request, budget), (sync_assignment, SYNC_BUDGET));
     reply.send(Ok(Default::default())).unwrap();
 
     // An older round leaves its Report time; a Sync that never answers ends
-    // the pass, and the next one asks again.
+    // the pass, and the next one asks a round still that old again.
     let older = Duration::from_secs(200);
     node.fetched(asked(round(9, 12, older))).await;
-    let (_never_answered, budget) = node.sync_within().await;
+    let (_, _never_answered, budget) = node.sync_within().await;
     assert!(
         (SYNC_BUDGET..OBSERVE_BUDGET).contains(&budget),
         "{budget:?}"
@@ -577,6 +586,8 @@ async fn the_round_bounds_its_observation_and_report() {
     // Dropping the handle during a resend's backoff stops every hop.
     let (_, reply) = node.report().await;
     reply.send(Err(Status::internal("commit"))).unwrap();
+    // Paused time moves only once delivery idles, here inside the backoff.
+    tokio::time::sleep(REPORT_RETRY.initial_delay / 2).await;
     let Node {
         mut calls,
         _delivery,

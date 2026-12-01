@@ -111,6 +111,11 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
     use SlotState::{Leased, Ready};
     let states = [Leased, Leased, Ready];
     let bound = bind_slots(BoundSlots::One(SLOT), None, None, WAIT, &states).await;
+    // Each slot its own lifecycle, so evidence given another slot's shows.
+    let lifecycle = |slot: u32| 10 + i64::from(slot);
+    for (slot, state) in (0..).zip(states) {
+        set_slot(&bound.service.pool, slot, state, lifecycle(slot));
+    }
     for slot in [0, 2] {
         let mut tables = bound.host.tables.lock().unwrap();
         tables.insert(bound.namespaces[slot], installed(11));
@@ -166,8 +171,11 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
     let (observation, item_after) = rows(pool).await;
     assert_eq!(observation["accepted_round"], round.round);
     let slot = |slot_id, outcome: &str, reason: Option<&str>| {
-        let mut slot =
-            serde_json::json!({"slot_id": slot_id, "slot_generation": 1, "outcome": outcome});
+        let mut slot = serde_json::json!({
+            "slot_id": slot_id,
+            "slot_generation": lifecycle(slot_id),
+            "outcome": outcome,
+        });
         if let Some(reason) = reason {
             slot["reason"] = reason.into();
         }

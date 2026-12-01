@@ -2,9 +2,9 @@
 //! once at start and again on each typed `FirewallRulesChanged` wake, sends
 //! them unchanged to node-manager, and reports node-manager's answer to a
 //! pending round. A wake means "fetch again", never "install this revision".
-//! Only a Report whose acknowledgement may be lost is resent, unchanged;
-//! node-manager's replay protection and the control plane's acceptance decide
-//! the rest. Only a test enables it.
+//! A Report is only ever resent unchanged, after an error that may hide a
+//! stored report or a transient one; node-manager's replay protection and the
+//! control plane's acceptance decide the rest. Only a test enables it.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -36,12 +36,14 @@ const CONNECT_MARGIN: Duration = Duration::from_secs(2);
 /// (the firewall rules store's `REPORT_MAX_AGE`). It only bounds how long
 /// node-ctl tries.
 const REPORT_WINDOW: Duration = Duration::from_secs(300);
-/// Two resends of a Report whose answer was lost, within the round's window.
+/// At most two resends of a Report, within the round's window.
 const REPORT_RETRY: GrpcRetryPolicy = GrpcRetryPolicy {
     max_retries: 2,
     initial_delay: Duration::from_secs(1),
     backoff_multiplier: 2.0,
     max_delay: Duration::from_secs(2),
+    // Only so the helper's default doesn't cut it short: the round's deadline,
+    // as the retry context, is the real limit.
     max_elapsed: REPORT_WINDOW,
     jitter_factor: 0.2,
     max_server_retry_after: Duration::from_secs(2),
@@ -246,17 +248,17 @@ async fn deliver(hops: &impl Hops) {
             return;
         }
     };
-    // Asked only while the round leaves its answer at least an assignment's budget.
-    let question = pending_round
-        .and_then(Question::of)
-        .filter(|question| question.observe_budget() >= SYNC_BUDGET);
+    // Asked only while the round leaves its answer at least an assignment's
+    // budget, read once so the Sync gets the budget that admitted it.
+    let question = pending_round.and_then(Question::of).and_then(|question| {
+        let budget = question.observe_budget();
+        (budget >= SYNC_BUDGET).then_some((question, budget))
+    });
     // No assignment leaves local state alone; one to an empty revision doesn't.
     if assignment.is_none() && question.is_none() {
         return;
     }
-    let budget = question
-        .as_ref()
-        .map_or(SYNC_BUDGET, Question::observe_budget);
+    let budget = question.as_ref().map_or(SYNC_BUDGET, |&(_, budget)| budget);
     let request = node_manager::SyncFirewallRulesRequest {
         node_id: node_id.clone(),
         assignment: assignment.map(
@@ -270,7 +272,7 @@ async fn deliver(hops: &impl Hops) {
                 revision,
             },
         ),
-        question: question.as_ref().map(Question::local),
+        question: question.as_ref().map(|(question, _)| question.local()),
     };
     // A lost reply proves neither outcome, so this claims neither.
     let reply =
@@ -286,7 +288,7 @@ async fn deliver(hops: &impl Hops) {
             }
         };
     tracing::debug!(?reply.acceptance, ?reply.dispatch, "node-manager answered firewall sync");
-    let Some(question) = question else {
+    let Some((question, _)) = question else {
         return;
     };
     let Some(observation) = reply.observation else {
@@ -308,7 +310,8 @@ async fn deliver(hops: &impl Hops) {
 }
 
 /// Sends `report` until the control plane answers it, resending it unchanged
-/// after a lost answer, at most until `deadline`.
+/// after an error that may hide a stored report or a transient one, at most
+/// until `deadline`.
 async fn send(hops: &impl Hops, report: ReportFirewallRulesRequest, deadline: Instant) {
     let round = report.round;
     let context =
@@ -318,7 +321,10 @@ async fn send(hops: &impl Hops, report: ReportFirewallRulesRequest, deadline: In
         "ReportFirewallRules",
         REPORT_RETRY,
         context,
-        // Errors a stored report can also come back as.
+        // Errors a stored report can also come back as. The helper also resends
+        // after UNAVAILABLE, UNKNOWN, a transport error, or RESOURCE_EXHAUSTED
+        // with a short retry hint. Safe for the same bytes: once one is
+        // stored, a repeat changes nothing and is answered DUPLICATE.
         |status| {
             matches!(
                 status.code(),
