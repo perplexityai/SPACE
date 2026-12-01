@@ -943,6 +943,67 @@ async fn a_failing_node_refuses_pool_clones_before_durable_allocation() {
     }
 }
 
+/// A missing donor is refused before node-manager is reached, and allocates
+/// nothing.
+#[tokio::test]
+async fn a_missing_donor_is_refused_before_reaching_node_manager() {
+    let service = SandboxManagerService::for_test(crate::db::test_conn());
+    let episodes = || {
+        crate::db::test_fixtures::database_rows(&service.db.lock().unwrap())
+            ["sandbox_cleanup_episodes"]
+            .len()
+    };
+    let initial_episodes = episodes();
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let shutdown = stop.clone();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(CleanupPeer {
+                code: tonic::Code::Unavailable,
+                methods: methods.clone(),
+            })
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                shutdown.cancelled_owned(),
+            ),
+    );
+    let connect = async {
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        Ok(pplx_space_node_mgr_client::NodeManagerGrpcClient::new(
+            pplx_space_common_grpc::trace_grpc_client_transport(channel),
+        ))
+    };
+    let error = service
+        .clone_from_donor_with_node(
+            internal_request(CloneFromDonorRequest {
+                donor_sandbox_id: SandboxId::new().to_string(),
+                template: "seed".into(),
+                owner: "deploy@local".into(),
+                pool_template: Some("seed".into()),
+            }),
+            connect,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::NotFound, "{error}");
+    assert!(
+        crate::db::list_sandboxes(&service.db.lock().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(episodes(), initial_episodes);
+    assert!(methods.lock().unwrap().is_empty());
+    stop.cancel();
+    server.await.unwrap().unwrap();
+}
+
 /// A node-manager that accepts connections but never answers is refused with
 /// `Unavailable` at the 5 second liveness bound, without ever holding the
 /// donor's wake lock or cleanup fence.
