@@ -1370,8 +1370,13 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
             .unwrap()
             .pop_front()
             .expect("missing test admitted lookup");
-        // Admission claimed the slot it hands over.
-        if let AdmittedPoolClaimLookup::Adoptable { claim, .. } = &mut lookup {
+        // Admission claimed the slot it hands over, unless the test seeded it
+        // before building the admission.
+        if let AdmittedPoolClaimLookup::Adoptable { claim, .. } = &mut lookup
+            && !claim
+                .pool_slot_id
+                .is_some_and(|slot_id| self.seeded_slot_ids().contains(&slot_id))
+        {
             self.seed_claimed_slot(request.template, claim).await?;
         }
         Ok(lookup)
@@ -3200,13 +3205,22 @@ impl AdmittedCreateFixture {
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_admitted_pool_claim_adopts_the_claimed_slot_under_its_id() -> TestResult {
     let fixture = AdmittedCreateFixture::new().await?;
-    let admitted = fixture.admitted();
-    let substrate = fixture
-        .substrate()
-        .with_admitted_lookup(AdmittedPoolClaimLookup::Adoptable {
-            claim: Box::new(fixture.claim(admitted)),
-            pool_shape: PooledExecutionPoolShape::new(4, 2048, Default::default()),
-        });
+    // Admission claims a real slot first; the admission and the claim it
+    // hands over both name that slot.
+    let substrate = fixture.substrate();
+    let mut claim = pooled_claim(fixture.sandbox_id, fixture.node_id);
+    substrate
+        .seed_claimed_slot("seed", &mut claim)
+        .await
+        .map_err(|err| err.to_string())?;
+    let admitted = AdmittedPoolClaim {
+        claim_id: claim.claim_id,
+        pool_slot_id: claim.pool_slot_id.ok_or("the seeded slot has an id")?,
+    };
+    let substrate = substrate.with_admitted_lookup(AdmittedPoolClaimLookup::Adoptable {
+        claim: Box::new(claim),
+        pool_shape: PooledExecutionPoolShape::new(4, 2048, Default::default()),
+    });
 
     let result = fixture.run(&substrate, admitted, false).await?;
 
@@ -3235,6 +3249,20 @@ async fn postgres_admitted_pool_claim_adopts_the_claimed_slot_under_its_id() -> 
             .map(|execution| (execution.generation, execution.active))
             .collect();
     assert_eq!(executions, vec![(1, true)]);
+    let route_activation_id = pplx_space_sandbox_store::k8s_executions::active_execution(
+        &fixture.db.pool,
+        fixture.sandbox_id,
+        0,
+    )
+    .await?
+    .ok_or("the adopted sandbox has an active execution")?
+    .route_activation_id
+    .map(|id| id.as_uuid());
+    assert_eq!(
+        route_activation_id,
+        Some(admitted.pool_slot_id),
+        "the adopted execution records the admission's slot"
+    );
 
     Ok(())
 }
