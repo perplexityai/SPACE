@@ -297,9 +297,16 @@ pub(super) fn warm_slot_probe_outcome(err: &WarmSlotProbeAttemptError) -> ProbeO
     }
 }
 
+/// Returns whether a failed readiness probe should be retried within the same
+/// reconcile tick.
+///
+/// Timeouts and `DeadlineExceeded` are not retried because `spaced_wait_ready`
+/// already waits up to `probe_timeout` (300ms) for the guest to start; the next
+/// reconcile tick probes still-booting slots again without tripling per-slot
+/// wait time inside a single pass.
 pub(super) fn is_retryable_warm_slot_probe_error(err: &WarmSlotProbeAttemptError) -> bool {
     match err {
-        WarmSlotProbeAttemptError::Timeout(_) => true,
+        WarmSlotProbeAttemptError::Timeout(_) => false,
         WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::RuntimeNotReachable(_)) => true,
         WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::WaitReadyStatus(status)) => {
             is_retryable_warm_slot_wait_ready_status(status)
@@ -333,11 +340,7 @@ pub(super) fn warm_slot_probe_failure_reason(err: &WarmSlotProbeAttemptError) ->
 fn is_retryable_warm_slot_wait_ready_status(status: &tonic::Status) -> bool {
     matches!(
         status.code(),
-        Code::Unavailable
-            | Code::DeadlineExceeded
-            | Code::Unknown
-            | Code::Cancelled
-            | Code::FailedPrecondition
+        Code::Unavailable | Code::Unknown | Code::Cancelled | Code::FailedPrecondition
     )
 }
 

@@ -87,10 +87,20 @@ struct TestWorkerApi {
 
 impl TestWorkerApi {
     async fn spawn(faults: Vec<Fault>) -> Self {
+        Self::spawn_with_barrier(faults, None).await
+    }
+
+    async fn spawn_with_barrier(
+        faults: Vec<Fault>,
+        overlap_barrier: Option<Arc<tokio::sync::Barrier>>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(FaultState {
             calls: 0,
+            in_flight: 0,
+            peak_in_flight: 0,
+            overlap_barrier,
             faults: VecDeque::from(faults),
         }));
         let service = FaultyGrpcService {
@@ -125,6 +135,10 @@ impl TestWorkerApi {
     fn calls(&self, path: &str) -> usize {
         assert_eq!(path, SPACED_WAIT_READY);
         self.state.lock().unwrap().calls
+    }
+
+    fn peak_in_flight(&self) -> usize {
+        self.state.lock().unwrap().peak_in_flight
     }
 }
 
@@ -183,6 +197,7 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
         io_timeouts: ReconcileIoTimeouts {
             postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
             k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
@@ -238,6 +253,7 @@ pub(super) fn reconcile_test_reconciler(
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
         io_timeouts: ReconcileIoTimeouts {
             postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
             k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
@@ -268,6 +284,9 @@ pub(super) async fn seeded_pool_config(store: &WarmPoolStore, config_id: Uuid) -
 
 struct FaultState {
     calls: usize,
+    in_flight: usize,
+    peak_in_flight: usize,
+    overlap_barrier: Option<Arc<tokio::sync::Barrier>>,
     faults: VecDeque<Fault>,
 }
 
@@ -299,16 +318,26 @@ impl Service<Request<GrpcBody>> for FaultyGrpcService {
 
     fn call(&mut self, request: Request<GrpcBody>) -> Self::Future {
         let path = request.uri().path().to_string();
-        let response = {
-            let mut state = self.state.lock().unwrap();
+        let state_arc = Arc::clone(&self.state);
+        let (response, overlap_barrier) = {
+            let mut state = state_arc.lock().unwrap();
             assert_eq!(path, SPACED_WAIT_READY);
             state.calls += 1;
-            match state.faults.pop_front() {
+            state.in_flight += 1;
+            state.peak_in_flight = state.peak_in_flight.max(state.in_flight);
+            let response = match state.faults.pop_front() {
                 Some(fault) => grpc_status_response(fault.code, fault.message),
                 None => grpc_ok_response(),
-            }
+            };
+            (response, state.overlap_barrier.clone())
         };
-        Box::pin(async move { Ok(response) })
+        Box::pin(async move {
+            if let Some(barrier) = overlap_barrier {
+                let _ = tokio::time::timeout(Duration::from_secs(1), barrier.wait()).await;
+            }
+            state_arc.lock().unwrap().in_flight -= 1;
+            Ok(response)
+        })
     }
 }
 
@@ -992,6 +1021,7 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
         io_timeouts: ReconcileIoTimeouts {
             postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
             k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
@@ -1034,6 +1064,137 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
     assert_eq!(open_slots[0].pod_uid.as_deref(), Some("pod-uid"));
     assert_eq!(open_slots[0].pod_ip.as_deref(), Some("127.0.0.1"));
     assert_eq!(open_slots[0].k8s_node_name.as_deref(), Some("worker-1"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_INTERNAL_TOKEN",
+            Some(std::ffi::OsStr::new("warm-pool-probe-test-token")),
+        ),
+        (
+            "SPACE_INTERNAL_RPC_INSECURE_DEV",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+    ]) {
+        return Ok(());
+    }
+
+    const SLOT_COUNT: usize = 4;
+    const PERMIT_BOUND: usize = 2;
+
+    let db = pg_test_db().await?;
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
+    let template_name = TemplateName::parse("app-runtime")?;
+    let template_release_id = Uuid::now_v7();
+    let config_id = Uuid::now_v7();
+    let content_hash = ContentHash::new(Digest::sha256([0x44; 32]));
+    seed_pool_config(
+        &db.pool,
+        &template_name,
+        template_release_id,
+        config_id,
+        content_hash,
+    )
+    .await?;
+
+    let worker = TestWorkerApi::spawn_with_barrier(
+        vec![],
+        Some(Arc::new(tokio::sync::Barrier::new(PERMIT_BOUND))),
+    )
+    .await;
+    let (pod_store, mut pod_writer) = reflector::store();
+    pod_writer.apply_watcher_event(&Event::Init);
+    for idx in 0..SLOT_COUNT {
+        let pod_name = format!("space-sbx-{}-g1", Uuid::now_v7().simple());
+        store
+            .insert_warming_slot(NewPoolSlot {
+                config_id,
+                template_release_id,
+                reserved_sandbox_id: SandboxId::new(),
+                template_name: &template_name,
+                content_hash,
+                vcpu: VcpuCount::try_from_u32(2)?,
+                memory: MemorySize::mib(1024)?,
+                pod_name: &pod_name,
+                pod_namespace: "space",
+            })
+            .await?;
+        let mut pod = running_ready_pod(&format!("pod-uid-{idx}"), "127.0.0.1", "worker-1");
+        pod.metadata.name = Some(pod_name);
+        pod.metadata.namespace = Some("space".to_string());
+        pod.metadata.labels = Some(BTreeMap::from([
+            (
+                SANDBOX_POOL_ROLE_KEY.to_string(),
+                SANDBOX_POOL_ROLE_WARM.to_string(),
+            ),
+            (
+                SANDBOX_POOL_CONFIG_ID_KEY.to_string(),
+                config_id.to_string(),
+            ),
+        ]));
+        pod_writer.apply_watcher_event(&Event::InitApply(SandboxPodView::from(pod)));
+    }
+    pod_writer.apply_watcher_event(&Event::InitDone);
+
+    let (node_store, _) = reflector::store();
+    let reconciler = Reconciler {
+        kube: kubernetes_client_rejecting_requests(
+            "cache-based warming observation made a Kubernetes request",
+        ),
+        pod_cache: PodCache {
+            store: pod_store,
+            ready: ReflectorReady::always_ready(),
+        },
+        node_store,
+        store: store.clone(),
+        pool: db.pool.clone(),
+        substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(
+            db.pool.clone(),
+        ))),
+        namespace: "space".to_string(),
+        pod_config: pool_pod_config(),
+        warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
+        max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
+        create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(PERMIT_BOUND)),
+        io_timeouts: ReconcileIoTimeouts {
+            postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
+            k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
+            grpc_substrate: DEFAULT_RECONCILE_GRPC_SUBSTRATE_IO_TIMEOUT,
+        },
+        ready_probe: SbxManagerWarmSlotReadyProbe {
+            sandbox_proxy_port: worker.port(),
+            probe_timeout: WARM_SLOT_STARTED_PROBE_TIMEOUT,
+        },
+        inventory_publications: Mutex::new(HashMap::new()),
+        orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
+        orphan_sweep_cursor: AtomicUsize::new(0),
+        receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        node_group_placement: disabled_node_group_placement(),
+        pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
+    };
+    let config = store
+        .reconcilable_configs()
+        .await?
+        .configs
+        .into_iter()
+        .find(|config| config.id == config_id)
+        .expect("seeded pool config is reconcilable");
+
+    let summary = reconciler.observe_warming_slots(&config).await?;
+
+    assert_eq!(summary.marked_ready_slots, SLOT_COUNT);
+    assert_eq!(worker.calls(SPACED_WAIT_READY), SLOT_COUNT);
+    assert_eq!(worker.peak_in_flight(), PERMIT_BOUND);
+    let counts = store.slot_counts(config_id).await?;
+    assert_eq!(counts.warming, 0);
+    assert_eq!(counts.ready, SLOT_COUNT as i64);
     Ok(())
 }
 
@@ -1090,6 +1251,7 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
         io_timeouts: ReconcileIoTimeouts {
             postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
             k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
@@ -1467,6 +1629,7 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
         io_timeouts: ReconcileIoTimeouts {
             postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
             k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
@@ -1588,7 +1751,7 @@ fn warm_slot_probe_retry_classification_treats_not_started_as_transient() {
         timeout_ms: 300,
     });
     assert_eq!(warm_slot_probe_outcome(&timeout), ProbeOutcome::Timeout);
-    assert!(is_retryable_warm_slot_probe_error(&timeout));
+    assert!(!is_retryable_warm_slot_probe_error(&timeout));
     assert_eq!(warm_slot_probe_failure_reason(&timeout), "probe_timeout");
 
     let unavailable = WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::WaitReadyStatus(
@@ -1604,7 +1767,7 @@ fn warm_slot_probe_retry_classification_treats_not_started_as_transient() {
     let deadline_exceeded = WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::WaitReadyStatus(
         tonic::Status::deadline_exceeded("deadline exceeded"),
     ));
-    assert!(is_retryable_warm_slot_probe_error(&deadline_exceeded));
+    assert!(!is_retryable_warm_slot_probe_error(&deadline_exceeded));
     assert_eq!(
         warm_slot_probe_failure_reason(&deadline_exceeded),
         "wait_ready_deadline_exceeded"
