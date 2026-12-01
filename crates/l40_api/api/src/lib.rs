@@ -52,6 +52,7 @@ mod run;
 pub mod template_build_jobs_store;
 mod template_inventory_store;
 mod template_releases_store;
+// api's own callers still use this path; it goes once they import from net-common.
 pub use pplx_space_net_common::tls_interception_exemptions;
 pub mod user_role;
 mod wake_trace;

@@ -922,7 +922,9 @@ impl SandboxController {
         let policy = crate::federated_identity::FederatedIdentityPolicy::from_env()?;
         let egress_profiles = crate::egress_profiles::EgressProfiles::from_env()?;
         let tls_interception_exemptions =
-            crate::tls_interception_exemptions::TlsInterceptionExemptions::from_env()?;
+            crate::tls_interception_exemptions::TlsInterceptionExemptions::from_environment(
+                std::env::var(crate::tls_interception_exemptions::ENV_VAR),
+            )?;
         Ok(Self::new(Substrate::from_env(pool).await?)
             .with_federated_grant_audience(policy.grant_audience)
             .with_egress_profiles(egress_profiles)
