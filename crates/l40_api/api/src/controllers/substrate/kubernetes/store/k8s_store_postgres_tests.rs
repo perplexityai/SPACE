@@ -824,6 +824,32 @@ async fn started_recovery_rejects_suspend_snapshot_older_than_recorded_activity(
     Ok(())
 }
 
+/// Create `sandbox_id` and start it on a ready node `active_node_id`, as a
+/// pooled wake's stamp places it (active node only, no target), then age its
+/// last command an hour into the past.
+async fn seed_started_on_active_node_idle_an_hour(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    active_node_id: NodeId,
+) -> TestResult {
+    seed_ready_k8s_node(pool, active_node_id, "active-node", "10.0.0.14").await?;
+    seed_sandbox(pool, sandbox_id, SandboxLifecycle::Creating).await?;
+    if !action_stamp::stamp_pooled_post_wake(pool, sandbox_id, Some(active_node_id)).await? {
+        return Err("the sandbox was not started on its node".into());
+    }
+    let aged = sqlx::query(sql!(
+        "UPDATE sandboxes SET last_command_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err("the sandboxes row is missing".into());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn started_recovery_source_publishing_counts_only_uploads_that_can_become_the_source()
 -> TestResult {
@@ -834,31 +860,8 @@ async fn started_recovery_source_publishing_counts_only_uploads_that_can_become_
     let sandbox_id = SandboxId::new();
     let active = NodeId::new();
     let other = NodeId::new();
-    insert_sandbox(
-        &fixture.pool,
-        sandbox_id,
-        SandboxLifecycle::Started.as_str(),
-    )
-    .await?;
-    for (node_id, address) in [(active, "10.0.0.14"), (other, "10.0.0.15")] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, $2::INET, 'worker', 'k8s', 'ready')"
-        ))
-        .bind(node_id)
-        .bind(address)
-        .execute(&fixture.pool)
-        .await?;
-    }
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET active_node_id = $2, last_command_at = NOW() - INTERVAL '1 hour'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(active)
-    .execute(&fixture.pool)
-    .await?;
+    seed_ready_k8s_node(&fixture.pool, other, "other-node", "10.0.0.15").await?;
+    seed_started_on_active_node_idle_an_hour(&fixture.pool, sandbox_id, active).await?;
     let publishing = || fixture.store.started_recovery_source_publishing(sandbox_id);
     assert!(!publishing().await?, "nothing uploading");
 
@@ -901,10 +904,13 @@ async fn started_recovery_source_publishing_counts_only_uploads_that_can_become_
             "origin {origin}, from active node {}, age {age}, attempt age {attempt_age}",
             source_node_id == active,
         );
-        sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
-            .bind(upload_id)
-            .execute(&fixture.pool)
-            .await?;
+        let mut tx = fixture.pool.begin().await?;
+        let deleted =
+            pplx_space_snapshot_store::delete_snapshot_catalog(&mut *tx, upload_id).await?;
+        tx.commit().await?;
+        if !deleted {
+            return Err("the upload's snapshot row was not deleted".into());
+        }
     }
     Ok(())
 }
@@ -913,66 +919,56 @@ async fn started_recovery_source_publishing_counts_only_uploads_that_can_become_
 async fn started_recovery_source_publishing_ignores_upload_superseded_by_newer_full_snapshot()
 -> TestResult {
     // Arrange: a started sandbox on `active` with an otherwise qualifying
-    // `creating` suspend upload from a minute ago.
+    // `creating` suspend upload whose attempt just started.
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
     let active = NodeId::new();
-    insert_sandbox(
+    seed_started_on_active_node_idle_an_hour(&fixture.pool, sandbox_id, active).await?;
+    let upload = register_snapshot(
         &fixture.pool,
         sandbox_id,
-        SandboxLifecycle::Started.as_str(),
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Creating,
+        "s3://space-test/settling-suspend?region=us-east-1",
+        Some(active),
+        Some((
+            LocalArtifactId::new(),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+        )),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.16'::INET, 'worker', 'k8s', 'ready')"
-    ))
-    .bind(active)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET active_node_id = $2, last_command_at = NOW() - INTERVAL '1 hour'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(active)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, last_attempt_at, source_node_id,
-              org_id, local_artifact_id, artifact_kind, artifact_origin)
-         VALUES ($1, $2, 'full', 'creating', NOW() - INTERVAL '1 minute',
-                 NOW() - INTERVAL '1 minute', $3,
-                 '00000000-0000-0000-0000-000000000001',
-                 $4, 'full', 'suspend')"
-    ))
-    .bind(SnapshotId::new())
-    .bind(sandbox_id)
-    .bind(active)
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
-    .await?;
+    if !pplx_space_snapshot_store::upload::touch_attempt(&fixture.pool, upload).await? {
+        return Err("the upload attempt was not stamped".into());
+    }
     let publishing = || fixture.store.started_recovery_source_publishing(sandbox_id);
     assert!(publishing().await?, "a qualifying upload is settling");
 
     // Act: a newer full snapshot lands, so `no_newer_full_snapshot` would
     // reject the upload even once it is ready.
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, source_node_id, org_id,
-              local_artifact_id, artifact_kind, artifact_origin, artifact_snapshot_name)
-         VALUES ($1, $2, 'full', 'ready', NOW(), $3,
-                 '00000000-0000-0000-0000-000000000001',
-                 $4, 'full', 'snapshot', 'checkpoint')"
-    ))
-    .bind(SnapshotId::new())
-    .bind(sandbox_id)
-    .bind(active)
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
-    .await?;
+    let checkpoint = pplx_space_snapshot_store::NewSnapshot::new(
+        SnapshotId::new(),
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
+        pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+        ExactStorageUri::parse("s3://space-test/checkpoint?region=us-east-1")?,
+    )
+    .with_source_node_id(Some(active))
+    .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+        Some(LocalArtifactId::new()),
+        ArtifactKind::Full,
+        ArtifactOrigin::Snapshot,
+        Some(pplx_space_snapshot_model::SnapshotName::parse(
+            "checkpoint",
+        )?),
+    )?);
+    let mut tx = fixture.pool.begin().await?;
+    let (_, outcome) = pplx_space_snapshot_store::insert(&mut *tx, &checkpoint).await?;
+    tx.commit().await?;
+    if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the checkpoint was already registered".into());
+    }
 
     // Assert: the superseded upload no longer holds the wake at 503.
     assert!(
