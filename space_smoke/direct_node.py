@@ -196,7 +196,8 @@ class DirectNodeRecoveryFixture:
                         continue
                     arguments = (process / 'cmdline').read_bytes().split(b'\\0')
                     environment = (process / 'environ').read_bytes().split(b'\\0')
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
+                    # The process ended before or during these reads.
                     continue
                 values = dict(part.split(b'=', 1) for part in environment if b'=' in part)
                 if any(values.get(key) for key in keys):
