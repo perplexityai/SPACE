@@ -1489,13 +1489,10 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
 }
 
 async fn heartbeat(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots
-             (node_id, observed_at, stale_after, reachable, services, updated_at)
-         VALUES ($1, NOW(), NOW() + INTERVAL '1 hour', TRUE, '[]'::JSONB, NOW())"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    pplx_space_node_status_store::upsert_from_publish(
+        pool,
+        &super::super::tests::fresh_publication(node_id),
+    )
     .await?;
     Ok(())
 }
@@ -1589,13 +1586,25 @@ impl V2DrainProbe for IdentityChangesDuringPreview {
         _target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
         Box::pin(async move {
-            sqlx::query(sql!(
-                "UPDATE node_k8s SET k8s_node_uid = 'replacement' WHERE node_id = $1"
-            ))
-            .bind(self.0)
-            .execute(&state.pool)
+            // A replacement Node registers under a new UID.
+            let mut conn = state.pool.acquire().await.expect("acquire");
+            let registered = pplx_space_node_registration_store::register_k8s_node(
+                &mut *conn,
+                pplx_space_node_registration_store::K8sNodeRegistration {
+                    node_id: self.0,
+                    name: "replaced",
+                    uid: "replacement",
+                    role: NodeRole::Worker,
+                    address: None,
+                    state: "registered",
+                    manage_state: false,
+                    instance_id: None,
+                },
+                |_| {},
+            )
             .await
             .expect("replace the node identity after the first read");
+            assert!(registered, "the replacement Node wasn't registered");
             Ok(full_empty())
         })
     }
