@@ -26,7 +26,12 @@ bash infra/space/kind/grafana/local.sh ui
 
 This independent chart installs visualization only; ingestion releases do not roll.
 Keep one UI tunnel running; restart it after the Grafana rollout terminates its
-connection. Prometheus stays intact. The synthetic metrics dashboard is provisioned separately
+connection. Prometheus stays intact. The histogram panels need the metrics
+chart's recording rules: upgrade the metrics release first and confirm that
+`space:` series exist before upgrading Grafana, and roll back in the reverse
+order. Recorded series start when the rules first run, so these panels show no
+data for earlier times; with the default 6-hour retention, that gap closes
+within 6 hours. The synthetic metrics dashboard is provisioned separately
 by `scripts/tests/observability/grafana/metrics-dashboard.sh`. The optional
 logs dashboard is mounted only when `datasources.loki.enabled=true`; the default
 metrics-only installation does not query or require Loki. Both dashboards are
