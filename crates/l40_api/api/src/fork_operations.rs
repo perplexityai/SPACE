@@ -226,21 +226,23 @@ impl From<ForkSandboxLifetimeSeconds> for u32 {
     }
 }
 
-/// Storage class an explicitly classed fork's copied disk must land in. The
-/// persisted names are part of the stored payload and request fingerprint.
+/// Provider-neutral storage tier an explicitly classed fork's copied disk
+/// must land in. Both tiers are readable without a restore step; `Cold` is
+/// cheaper to store and costlier to read. The persisted names are part of
+/// the stored payload and request fingerprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ForkDiskStorageClass {
-    #[serde(rename = "STANDARD")]
-    Standard,
-    #[serde(rename = "GLACIER_IR")]
-    GlacierInstantRetrieval,
+    #[serde(rename = "HOT")]
+    Hot,
+    #[serde(rename = "COLD")]
+    Cold,
 }
 
 impl From<ForkDiskStorageClass> for pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass {
     fn from(class: ForkDiskStorageClass) -> Self {
         match class {
-            ForkDiskStorageClass::Standard => Self::Standard,
-            ForkDiskStorageClass::GlacierInstantRetrieval => Self::GlacierInstantRetrieval,
+            ForkDiskStorageClass::Hot => Self::Hot,
+            ForkDiskStorageClass::Cold => Self::Cold,
         }
     }
 }

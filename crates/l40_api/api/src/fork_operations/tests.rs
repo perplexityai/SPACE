@@ -94,20 +94,20 @@ fn classed_fork_payload_fences_old_readers_and_keeps_legacy_fingerprint() -> Tes
     assert_ne!(
         fork_request_fingerprint(
             source,
-            plain.with_disk_storage_class(ForkDiskStorageClass::Standard),
+            plain.with_disk_storage_class(ForkDiskStorageClass::Hot),
             None,
             &Default::default()
         )?,
         fork_request_fingerprint(
             source,
-            plain.with_disk_storage_class(ForkDiskStorageClass::GlacierInstantRetrieval),
+            plain.with_disk_storage_class(ForkDiskStorageClass::Cold),
             None,
             &Default::default()
         )?,
     );
     for (class, wire) in [
-        (ForkDiskStorageClass::Standard, "STANDARD"),
-        (ForkDiskStorageClass::GlacierInstantRetrieval, "GLACIER_IR"),
+        (ForkDiskStorageClass::Hot, "HOT"),
+        (ForkDiskStorageClass::Cold, "COLD"),
     ] {
         let classed = plain.with_disk_storage_class(class);
         let payload = ForkSandboxPayloadV1::new(source, classed, "e2b.example.test".into());

@@ -109,8 +109,8 @@ async fn classed_durable_copy_requires_a_matching_class_receipt() -> TestResult 
         COPY,
         ScriptedReply::Sequence(std::sync::Arc::from([
             receipt(None),
-            receipt(Some(sbx::ForkDiskStorageClass::Standard)),
-            receipt(Some(sbx::ForkDiskStorageClass::GlacierInstantRetrieval)),
+            receipt(Some(sbx::ForkDiskStorageClass::Hot)),
+            receipt(Some(sbx::ForkDiskStorageClass::Cold)),
         ])),
     )]))
     .await?;
@@ -138,7 +138,7 @@ async fn classed_durable_copy_requires_a_matching_class_receipt() -> TestResult 
                 target_sandbox_id: SandboxId::new(),
                 source_storage_uri: "s3://snapshots/source".to_string(),
                 destination_storage_uri: destination.to_string(),
-                disk_storage_class: Some(sbx::ForkDiskStorageClass::GlacierInstantRetrieval),
+                disk_storage_class: Some(sbx::ForkDiskStorageClass::Cold),
             },
         )
     };
