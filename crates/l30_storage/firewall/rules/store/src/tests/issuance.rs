@@ -29,7 +29,9 @@ enum Queue {
     /// Queues, then reports this count.
     Reports(u64),
     /// Queues, then expires the item's lease at the current clock reading, so
-    /// the check must read the clock at the stamp to refuse.
+    /// the check must read the clock at the stamp to refuse; after judging a
+    /// held trigger, expires it instead of queueing, so the held wait must
+    /// read the clock to refuse.
     ThenLapses,
     /// Queues, then gives the item another token, so a release matches
     /// nothing.

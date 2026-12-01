@@ -388,7 +388,8 @@ async fn a_held_wakeup_never_charges() -> TestResult {
 
 /// Catches a match taken as proof, or a mismatch or unowned census charged or
 /// failed, though its round was asked before issuance or `proof_max_age` or
-/// longer ago; a stale answer asked again with a charge before the attempt
+/// longer ago; an early verdict asked again, or charged, while its round is
+/// current; a stale answer asked again with a charge before the attempt
 /// deadline, or free after it; a complete census with no slots refused as
 /// proof; and a policy whose proof could go stale before it's first checked.
 #[tokio::test(flavor = "current_thread")]
@@ -411,19 +412,43 @@ async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
     assert_eq!(state(&db.pool, rollout, node).await?, before);
     assert!(requeue(&db.pool, &target, &RELEASE).await?);
 
-    let target = due(&db.pool, rollout).await?;
-    let early = opened(&db.pool, &target).await?;
-    answer(&db.pool, rollout, node, early, Census::Complete, &PROOF).await?;
-    sqlx::query(sql!(
-        "UPDATE firewall_rules_rollout_items SET issued_at = clock_timestamp() WHERE node_id = $1"
-    ))
-    .bind(node)
-    .execute(&db.pool)
-    .await?;
-    assert_eq!(
-        checked(&db.pool, &target).await?,
-        Check::Waiting(Wait::Settling { round: early.round })
-    );
+    let unowned = Census::Incomplete {
+        gaps: vec![CensusGap::Unowned],
+        extra_namespaces: 0,
+    };
+    // Each verdict asked before issuance settles while its round is current,
+    // then is asked again.
+    let mut target = due(&db.pool, rollout).await?;
+    let mut early = opened(&db.pool, &target).await?;
+    let verdicts = [
+        (Census::Complete, &MISMATCH[..]),
+        (unowned.clone(), &PROOF[..]),
+        (Census::Complete, &PROOF[..]),
+    ];
+    for (i, (census, slots)) in verdicts.into_iter().enumerate() {
+        if i > 0 {
+            age(&db.pool, AGE_ANSWER, node, REPORT_MAX_AGE).await?;
+            let asking = due(&db.pool, rollout).await?;
+            let Check::Asked(again) = checked(&db.pool, &asking).await? else {
+                panic!("early round {} wasn't asked again", early.round);
+            };
+            early = again;
+            target = due(&db.pool, rollout).await?;
+        }
+        answer(&db.pool, rollout, node, early, census.clone(), slots).await?;
+        sqlx::query(sql!(
+            "UPDATE firewall_rules_rollout_items SET issued_at = clock_timestamp() WHERE node_id = $1"
+        ))
+        .bind(node)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            checked(&db.pool, &target).await?,
+            Check::Waiting(Wait::Settling { round: early.round }),
+            "{census:?} {slots:?}"
+        );
+        assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
+    }
 
     // Asked after issuance, but too long ago.
     age(&db.pool, AGE_ISSUE, node, Duration::from_secs(800)).await?;
@@ -459,10 +484,6 @@ async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
         (Unproven::NoProof { round: stale.round }, 1)
     );
 
-    let unowned = Census::Incomplete {
-        gaps: vec![CensusGap::Unowned],
-        extra_namespaces: 0,
-    };
     answer(&db.pool, rollout, node, asked, unowned, &PROOF).await?;
     age(&db.pool, AGE_ANSWER, node, Duration::from_secs(700)).await?;
     let target = due(&db.pool, rollout).await?;

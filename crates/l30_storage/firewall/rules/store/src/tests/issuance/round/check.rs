@@ -545,7 +545,8 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
         assert_eq!(trigger().await?, woken);
     }
 
-    // Held past the deadline, a re-ask is charged, and the charge waits.
+    // Held as the deadline passes, a re-ask below `max_attempts` waits
+    // uncharged.
     age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline / 2).await?;
     age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
     sqlx::query(held[0]).bind(node).execute(&db.pool).await?;

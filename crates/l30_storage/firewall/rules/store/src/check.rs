@@ -117,8 +117,8 @@ pub enum Check {
 pub enum Wait {
     /// The pending round can still be answered.
     Answer(PendingRound),
-    /// The node answered this round still settling, too recently to ask
-    /// again.
+    /// The node answered this round still settling, or with a verdict asked
+    /// before issuance or too old to count, too recently to ask again.
     Settling { round: u64 },
     /// Asking would revive or reset the node's held wakeup.
     WakeHeld,
@@ -308,7 +308,7 @@ async fn check(
                     }
                     // A verdict too old to count, or asked before issuance,
                     // settles like any other answer, so stale evidence never
-                    // charges or fails the item.
+                    // charges or fails the item on its own verdict.
                     Some(_) if current => {
                         return wait(tx, target, policy, Wait::Settling { round }).await;
                     }
