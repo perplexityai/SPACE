@@ -1419,17 +1419,6 @@ mod slot_pool_tests {
         query_record_by_slot(&conn, slot_id).unwrap().unwrap()
     }
 
-    fn cleanup_reset_attempts(pool: &NetworkPool, slot_id: u32) -> u32 {
-        let conn = pool.db.lock().unwrap();
-        conn.raw()
-            .query_row(
-                "SELECT cleanup_reset_attempts FROM network_slots WHERE slot_id = ?1",
-                params![slot_id],
-                |row| row.get::<_, u32>(0),
-            )
-            .unwrap()
-    }
-
     fn memory_admission() -> Option<NewLeaseMemoryReservation> {
         Some(NewLeaseMemoryReservation {
             memory_reservation_mib: 8320,
@@ -2733,7 +2722,18 @@ mod slot_pool_tests {
             assert_eq!(record_cleanup_reset_failure(&conn, &reset_key).unwrap(), 2);
         }
 
-        assert_eq!(cleanup_reset_attempts(&pool, 0), 2);
+        // No read verb returns the counter; only the write above returns it.
+        let conn = pool.db.lock().unwrap();
+        assert_eq!(
+            conn.raw()
+                .query_row(
+                    "SELECT cleanup_reset_attempts FROM network_slots WHERE slot_id = 0",
+                    [],
+                    |row| row.get::<_, u32>(0),
+                )
+                .unwrap(),
+            2
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

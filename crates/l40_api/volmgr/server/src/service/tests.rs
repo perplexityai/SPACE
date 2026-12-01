@@ -1112,33 +1112,23 @@ fn transfer_scope_lookup_is_not_hidden_by_newer_terminal_jobs() {
         [],
     )
     .unwrap();
-    let tx = conn.raw().unchecked_transaction().unwrap();
-    for _ in 0..1_000 {
-        let job_id = pplx_space_common_jobs::JobId::new();
-        pplx_space_common_jobs::db::insert_job(
-            &tx,
-            pplx_space_common_jobs::db::InsertJob {
-                job_id: &job_id,
-                kind: PULL_KIND,
-                payload: "{}",
-                subject_id: None,
-                dedup_key: None,
-                max_attempts: 3,
-                traceparent: None,
-                priority: JobPriority::default(),
-            },
+    // 10,000 newer terminal jobs put the scoped job beyond a scan of the
+    // newest 10,000 rows.
+    // Writing them one by one through the job queue overruns the test time
+    // budget, so one statement writes them.
+    conn.raw()
+        .execute_batch(
+            "WITH RECURSIVE seq(value) AS (
+             VALUES(1)
+             UNION ALL
+             SELECT value + 1 FROM seq WHERE value < 10000
+         )
+         INSERT INTO jobs (job_id, kind, status, payload, created_at)
+         SELECT printf('terminal-%05d', value), 'pull', 'completed', '{}',
+                printf('2026-01-01 00:00:%05d', value)
+           FROM seq;",
         )
         .unwrap();
-        pplx_space_common_jobs::db::mark_job_running(&tx, &job_id)
-            .unwrap()
-            .then_some(())
-            .expect("start the newer job");
-        pplx_space_common_jobs::db::complete_job(&tx, &job_id, 0)
-            .unwrap()
-            .then_some(())
-            .expect("complete the newer job");
-    }
-    tx.commit().unwrap();
 
     assert_eq!(
         transfer_scope_job_ids(&conn, scope).unwrap(),
