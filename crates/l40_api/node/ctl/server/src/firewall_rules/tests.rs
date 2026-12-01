@@ -403,7 +403,10 @@ async fn each_wake_syncs_only_a_fetched_assignment_at_most_once() {
     node.fetch().await.send(Ok(empty)).unwrap();
     let _never_answered = node.sync().await;
     node.wake().await;
-    node.fetch().await;
+    // Its own deadline: `QUIET` would also pass an observation's watchdog.
+    tokio::time::timeout(SYNC_BUDGET + 2 * CONNECT_MARGIN, node.fetch())
+        .await
+        .expect("an assignment-only Sync times out on its own budget");
 }
 
 // Catches a pending round left for a later wake, a question inferred for an
