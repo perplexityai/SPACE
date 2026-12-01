@@ -2155,6 +2155,26 @@ class KindWorkerControl(NodeDrainControl, Protocol):
         answers it: its states, comma-separated, or `no instance`."""
         ...
 
+    def set_fake_asg_groups(self, model: Mapping[str, Any]) -> dict[str, Any]:
+        """Replace Kind's fake EC2's group model (`groups set`), through its
+        loopback test control; its `boot_id`, `last_seq` and `groups`."""
+        ...
+
+    def reset_fake_asg_groups(self) -> dict[str, Any]:
+        """Empty Kind's fake EC2's group model, which puts its stock answers
+        back (`groups reset`); its `boot_id`, `last_seq` and `groups`."""
+        ...
+
+    def fake_asg_groups(self) -> dict[str, Any]:
+        """Kind's fake EC2's group model as it holds it now (`groups show`):
+        its `boot_id`, `last_seq` and `groups`."""
+        ...
+
+    def fake_ec2_requests(self, after: int) -> dict[str, Any]:
+        """Kind's fake EC2's request log after sequence number `after`
+        (`requests`): its `boot_id` and `requests`."""
+        ...
+
     def node_recorded_instance(self, node_id: str) -> str | None:
         """`node_k8s.instance_id` of the node, None when it records none or has no row."""
         ...

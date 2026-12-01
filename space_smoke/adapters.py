@@ -7964,6 +7964,41 @@ ON CONFLICT (key_hash) DO NOTHING;
         _require_ok(result, f"read {instance_id} in the fake EC2")
         return result.stdout.strip()
 
+    def _fake_ec2_json(
+        self, args: Sequence[str], what: str, *, input_text: str | None = None
+    ) -> dict[str, Any]:
+        self._require_isolated_kind(what)
+        stdin = ("-i",) if input_text is not None else ()
+        result = self.kubectl(
+            "exec", *stdin, "deployment/space-kind-fake-ec2", "--",
+            "space-kind-fake-ec2", *args,
+            input_text=input_text,
+            timeout=30,
+        )
+        _require_ok(result, what)
+        answer = json.loads(result.stdout)
+        if not isinstance(answer, dict):
+            raise RuntimeError(f"{what}: the fake EC2 answered {result.stdout[:200]!r}")
+        return answer
+
+    def set_fake_asg_groups(self, model: Mapping[str, Any]) -> dict[str, Any]:
+        return self._fake_ec2_json(
+            ("groups", "set"), "set the fake EC2's group model", input_text=json.dumps(model)
+        )
+
+    def reset_fake_asg_groups(self) -> dict[str, Any]:
+        return self._fake_ec2_json(("groups", "reset"), "reset the fake EC2's group model")
+
+    def fake_asg_groups(self) -> dict[str, Any]:
+        return self._fake_ec2_json(("groups", "show"), "read the fake EC2's group model")
+
+    def fake_ec2_requests(self, after: int) -> dict[str, Any]:
+        if after < 0:
+            raise ValueError(f"refusing a request sequence of {after}")
+        return self._fake_ec2_json(
+            ("requests", "-after", str(after)), "read the fake EC2's request log"
+        )
+
     def set_node_recorded_instance(self, node_id: str, instance_id: str | None) -> None:
         self._require_isolated_kind("writing a node's recorded instance")
         if instance_id is not None:
