@@ -2064,10 +2064,14 @@ async fn postgres_cold_create_on_a_full_cluster_is_refused_before_its_row() -> T
         backlog_error.retry_after_header().is_some(),
         "{backlog_error}"
     );
-    let (backlog_rows,): (i64,) = sqlx::query_as(sql!(
-        "SELECT COUNT(*) FROM sandboxes WHERE name = 'backlog-cluster-cold'"
-    ))
-    .fetch_one(&db.pool)
+    // Every row named `backlog-cluster-cold` starts with that name.
+    let backlog_rows = admin_listed(
+        &db.pool,
+        AdminListFilter {
+            prefix: Some("backlog-cluster-cold"),
+            ..AdminListFilter::default()
+        },
+    )
     .await?;
     assert_eq!(backlog_rows, 0);
     Ok(())
