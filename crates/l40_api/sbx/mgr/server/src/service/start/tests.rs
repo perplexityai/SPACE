@@ -1974,3 +1974,23 @@ async fn cold_boot_is_admitted_as_a_cold_activation() {
 }
 
 mod encrypted_cold_start;
+
+// An in-place restore reports the requested class only when it staged the
+// remote snapshot; one that reads its local files reports `default`.
+#[test]
+fn in_place_restore_reports_the_class_only_after_staging_remotely() {
+    use crate::metrics::snapshot::StorageClassTag;
+    let local = RestoredSnapshotProvenance::default();
+    let staged = RestoredSnapshotProvenance {
+        storage_uri: Some("s3://test/selected-snapshot?region=us-east-1".to_owned()),
+        local_artifact_id: None,
+    };
+    assert_eq!(
+        in_place_restore_storage_class(&local, StorageClassTag::Cold),
+        StorageClassTag::Default
+    );
+    assert_eq!(
+        in_place_restore_storage_class(&staged, StorageClassTag::Cold),
+        StorageClassTag::Cold
+    );
+}

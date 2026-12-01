@@ -716,6 +716,20 @@ async fn prepare_suspend_restore_dir(
     Ok(prepared)
 }
 
+/// The `storage_class` an in-place restore reports: the requested class only
+/// when this request staged the remote snapshot, else `default`, because a
+/// restore from local files read nothing from the selected location.
+fn in_place_restore_storage_class(
+    restored_snapshot: &RestoredSnapshotProvenance,
+    requested: crate::metrics::snapshot::StorageClassTag,
+) -> crate::metrics::snapshot::StorageClassTag {
+    if restored_snapshot.storage_uri.is_some() {
+        requested
+    } else {
+        crate::metrics::snapshot::StorageClassTag::Default
+    }
+}
+
 async fn stage_remote_suspend_restore_if_needed<F, Fut>(
     sandbox_id: &str,
     cache_dir: &std::path::Path,
@@ -1748,11 +1762,13 @@ impl SandboxManagerService {
         };
         let restore_started_at = std::time::Instant::now();
         let codec = codec_from_local_sidecar(&sandbox);
+        let storage_class =
+            in_place_restore_storage_class(&restored_snapshot, ctx.suspend_restore_storage_class);
         crate::metrics::snapshot::restore_started(
             "in_place",
             codec,
             sandbox.volume_encryption,
-            ctx.suspend_restore_storage_class,
+            storage_class,
         );
         // Placement alone cannot distinguish a local checkpoint from a remote
         // snapshot staged on the same node. Record provenance after staging;
@@ -1800,14 +1816,14 @@ impl SandboxManagerService {
                 "in_place",
                 codec,
                 sandbox.volume_encryption,
-                ctx.suspend_restore_storage_class,
+                storage_class,
                 restore_started_at,
             ),
             Err(status) => crate::metrics::snapshot::restore_failed(
                 "in_place",
                 codec,
                 sandbox.volume_encryption,
-                ctx.suspend_restore_storage_class,
+                storage_class,
                 "start_from_checkpoint",
                 short_grpc_code(status.code()),
                 restore_started_at,
