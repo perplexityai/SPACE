@@ -10,10 +10,18 @@ const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(18
 
 #[derive(Debug)]
 pub(in crate::controllers::substrate::kubernetes) enum ReadinessFallback {
-    Ip((PodIp, PodIpSource)),
+    Ip((PodIp, PodIpSource), Option<u64>),
     PendingAlive,
     TerminalOrAbsent,
-    TimedOut,
+    TimedOut { dispatched: bool },
+}
+
+#[derive(Default)]
+struct ReadinessResolveObs {
+    timed_out: bool,
+    alive_observed: bool,
+    dispatched_get: bool,
+    resource_version: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -28,18 +36,26 @@ enum ReadinessLookupMode<'a> {
     ImmediateGetFallback {
         deadline: Instant,
         bypass_settled_cache: bool,
+        permit: &'a ReadinessFallbackPermit,
         target: &'a PodProxyWaitTarget<'a>,
         observed: &'a tokio::sync::watch::Sender<Option<SandboxPodView>>,
     },
 }
 
-impl ReadinessLookupMode<'_> {
+impl<'a> ReadinessLookupMode<'a> {
     fn deadline(self) -> Option<Instant> {
         match self {
             Self::SettledOrGet { deadline } => deadline,
             Self::CachedPrecheck { deadline, .. } | Self::ImmediateGetFallback { deadline, .. } => {
                 Some(deadline)
             }
+        }
+    }
+
+    fn held_permit(self) -> Option<&'a ReadinessFallbackPermit> {
+        match self {
+            Self::ImmediateGetFallback { permit, .. } => Some(permit),
+            Self::SettledOrGet { .. } | Self::CachedPrecheck { .. } => None,
         }
     }
 }
@@ -580,14 +596,28 @@ impl KubernetesSubstrate {
     /// (coalesced via [`Self::fetch_sandbox_pod_bounded`] on cache-miss reads,
     /// or fresh via [`Self::fetch_sandbox_pod_fresh_bounded`] on lifecycle
     /// confirmation checks).
+    #[cfg(test)]
     async fn get_pod_for_resolution(
         &self,
         pod_name: &str,
-        readiness_deadline: Option<Instant>,
+        deadline: Option<Instant>,
         kind: ResolutionGetKind<'_>,
         error_context: &str,
     ) -> Result<PodGet, SubstrateError> {
-        let Some(deadline) = readiness_deadline else {
+        let mode = ReadinessLookupMode::SettledOrGet { deadline };
+        self.get_pod_for_mode(pod_name, mode, kind, error_context, &mut None)
+            .await
+    }
+
+    async fn get_pod_for_mode(
+        &self,
+        pod_name: &str,
+        mode: ReadinessLookupMode<'_>,
+        kind: ResolutionGetKind<'_>,
+        error_context: &str,
+        obs: &mut Option<&mut ReadinessResolveObs>,
+    ) -> Result<PodGet, SubstrateError> {
+        let Some(deadline) = mode.deadline() else {
             let observed = match kind {
                 ResolutionGetKind::CoalescedFallback {
                     expected_uid,
@@ -603,9 +633,22 @@ impl KubernetesSubstrate {
             };
             return Ok(PodGet::Observed(observed));
         };
+        if Instant::now() >= deadline {
+            return Ok(PodGet::TimedOut);
+        }
+        let _owned_permit;
+        if mode.held_permit().is_none() {
+            let Some(permit) = self.readiness_fallback_gate.acquire_until(deadline).await else {
+                return Ok(PodGet::TimedOut);
+            };
+            _owned_permit = permit;
+        }
         let now = Instant::now();
         if now >= deadline {
             return Ok(PodGet::TimedOut);
+        }
+        if let Some(o) = obs.as_deref_mut() {
+            o.dispatched_get = true;
         }
         match tokio::time::timeout_at(
             deadline.min(now + self.budgets.readiness_pod_get),
@@ -814,7 +857,6 @@ impl KubernetesSubstrate {
                 deadline: Some(deadline),
             },
             None,
-            None,
         )
         .await
     }
@@ -830,7 +872,6 @@ impl KubernetesSubstrate {
             target,
             ReadinessLookupMode::CachedPrecheck { deadline, target },
             None,
-            None,
         )
         .await
     }
@@ -840,11 +881,10 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
         (deadline, bypass_settled_cache): (Instant, bool),
-        _permit: &ReadinessFallbackPermit,
+        permit: &ReadinessFallbackPermit,
         observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
     ) -> Result<ReadinessFallback, SubstrateError> {
-        let mut timed_out = false;
-        let mut alive_observed = false;
+        let mut obs = ReadinessResolveObs::default();
         let resolved = self
             .resolve_pod_ip_with_mode(
                 sandbox_id,
@@ -852,18 +892,20 @@ impl KubernetesSubstrate {
                 ReadinessLookupMode::ImmediateGetFallback {
                     deadline,
                     bypass_settled_cache,
+                    permit,
                     target,
                     observed,
                 },
-                Some(&mut timed_out),
-                Some(&mut alive_observed),
+                Some(&mut obs),
             )
             .await?;
-        Ok(if timed_out {
-            ReadinessFallback::TimedOut
+        Ok(if obs.timed_out {
+            ReadinessFallback::TimedOut {
+                dispatched: obs.dispatched_get,
+            }
         } else if let Some(ip) = resolved {
-            ReadinessFallback::Ip(ip)
-        } else if alive_observed {
+            ReadinessFallback::Ip(ip, obs.resource_version)
+        } else if obs.alive_observed {
             ReadinessFallback::PendingAlive
         } else {
             ReadinessFallback::TerminalOrAbsent
@@ -875,17 +917,10 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'a>,
         mode: ReadinessLookupMode<'a>,
-        timed_out: Option<&mut bool>,
-        alive_observed: Option<&mut bool>,
+        obs: Option<&mut ReadinessResolveObs>,
     ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
         Ok(self
-            .resolve_pod_instance_inner(
-                sandbox_id,
-                mode,
-                timed_out,
-                alive_observed,
-                CacheTrustPolicy::SettledOnly,
-            )
+            .resolve_pod_instance_inner(sandbox_id, mode, obs, CacheTrustPolicy::SettledOnly)
             .await?
             .filter(|pod| {
                 pod.generation == target.generation
@@ -906,7 +941,6 @@ impl KubernetesSubstrate {
             sandbox_id,
             ReadinessLookupMode::SettledOrGet { deadline: None },
             None,
-            None,
             CacheTrustPolicy::SettledOrHealthyWatch,
         )
         .await
@@ -923,7 +957,6 @@ impl KubernetesSubstrate {
             sandbox_id,
             ReadinessLookupMode::SettledOrGet { deadline: None },
             None,
-            None,
             CacheTrustPolicy::SettledOnly,
         )
         .await
@@ -933,11 +966,9 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         mode: ReadinessLookupMode<'_>,
-        timed_out: Option<&mut bool>,
-        mut alive_observed: Option<&mut bool>,
+        mut obs: Option<&mut ReadinessResolveObs>,
         policy: CacheTrustPolicy,
     ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
-        let readiness_deadline = mode.deadline();
         let Some(row) = self.store.active_execution_status(sandbox_id).await? else {
             return Ok(None);
         };
@@ -968,11 +999,12 @@ impl KubernetesSubstrate {
             if !stale_restore_execution_create(&row.lifecycle, row.state, row.create_age_expired) {
                 return Ok(None);
             }
-            self.get_pod_for_resolution(
+            self.get_pod_for_mode(
                 &row.pod_name,
-                readiness_deadline,
+                mode,
                 ResolutionGetKind::FreshConfirmation,
                 "failed to verify stale creating restore pod",
+                &mut obs,
             )
             .await?
         } else {
@@ -995,19 +1027,21 @@ impl KubernetesSubstrate {
                     {
                         PodGet::Observed(Some(pod))
                     } else {
-                        self.get_pod_for_resolution(
+                        let kind = ResolutionGetKind::CoalescedFallback {
+                            expected_uid,
+                            policy,
+                        };
+                        self.get_pod_for_mode(
                             &row.pod_name,
-                            readiness_deadline,
-                            ResolutionGetKind::CoalescedFallback {
-                                expected_uid,
-                                policy,
-                            },
+                            mode,
+                            kind,
                             "failed to query K8s pod",
+                            &mut obs,
                         )
                         .await?
                     }
                 }
-                ReadinessLookupMode::CachedPrecheck { deadline, target } => {
+                ReadinessLookupMode::CachedPrecheck { target, .. } => {
                     if let Some(pod) = self.lookup_sandbox_pod(&row.pod_name) {
                         if !target.names(&pod) {
                             return Ok(None);
@@ -1028,14 +1062,16 @@ impl KubernetesSubstrate {
                         }
                     } else if row.pod_ip.is_some() {
                         let expected_uid = row.pod_uid.as_ref().map(PodUid::as_str);
-                        self.get_pod_for_resolution(
+                        let kind = ResolutionGetKind::CoalescedFallback {
+                            expected_uid,
+                            policy,
+                        };
+                        self.get_pod_for_mode(
                             &row.pod_name,
-                            Some(deadline),
-                            ResolutionGetKind::CoalescedFallback {
-                                expected_uid,
-                                policy,
-                            },
+                            mode,
+                            kind,
                             "failed to query K8s pod",
+                            &mut obs,
                         )
                         .await?
                     } else {
@@ -1043,7 +1079,6 @@ impl KubernetesSubstrate {
                     }
                 }
                 ReadinessLookupMode::ImmediateGetFallback {
-                    deadline,
                     bypass_settled_cache,
                     target,
                     ..
@@ -1058,14 +1093,16 @@ impl KubernetesSubstrate {
                         PodGet::Observed(Some(pod))
                     } else {
                         let expected_uid = row.pod_uid.as_ref().map(PodUid::as_str);
-                        self.get_pod_for_resolution(
+                        let kind = ResolutionGetKind::CoalescedFallback {
+                            expected_uid,
+                            policy,
+                        };
+                        self.get_pod_for_mode(
                             &row.pod_name,
-                            Some(deadline),
-                            ResolutionGetKind::CoalescedFallback {
-                                expected_uid,
-                                policy,
-                            },
+                            mode,
+                            kind,
                             "failed to query K8s pod",
+                            &mut obs,
                         )
                         .await?
                     }
@@ -1074,8 +1111,8 @@ impl KubernetesSubstrate {
         };
 
         let PodGet::Observed(pod) = pod else {
-            if let Some(flag) = timed_out {
-                *flag = true;
+            if let Some(o) = obs {
+                o.timed_out = true;
             }
             return Ok(None);
         };
@@ -1083,8 +1120,8 @@ impl KubernetesSubstrate {
             Some(pod) => pod,
             None => {
                 if observe_in_flight_readiness_only {
-                    if let Some(flag) = alive_observed.as_deref_mut() {
-                        *flag = true;
+                    if let Some(o) = obs.as_deref_mut() {
+                        o.alive_observed = true;
                     }
                     return Ok(None);
                 }
@@ -1093,16 +1130,17 @@ impl KubernetesSubstrate {
                 // Kubernetes object is actually absent, so a cache miss alone
                 // must never authorize execution retirement.
                 let PodGet::Observed(pod) = self
-                    .get_pod_for_resolution(
+                    .get_pod_for_mode(
                         &row.pod_name,
-                        readiness_deadline,
+                        mode,
                         ResolutionGetKind::FreshConfirmation,
                         "failed to verify missing Kubernetes sandbox pod",
+                        &mut obs,
                     )
                     .await?
                 else {
-                    if let Some(flag) = timed_out {
-                        *flag = true;
+                    if let Some(o) = obs {
+                        o.timed_out = true;
                     }
                     return Ok(None);
                 };
@@ -1202,30 +1240,31 @@ impl KubernetesSubstrate {
             && let Some(row_uid) = row.pod_uid.as_ref()
             && pod.uid() != Some(row_uid.as_str())
         {
-            if let Some(flag) = alive_observed.as_deref_mut() {
-                *flag = true;
+            if let Some(o) = obs.as_deref_mut() {
+                o.alive_observed = true;
             }
             return Ok(None);
         }
 
         let pod = if let Some(cached_phase) = terminal_pod_phase(&pod) {
             if observe_in_flight_readiness_only {
-                if let Some(flag) = alive_observed.as_deref_mut() {
-                    *flag = true;
+                if let Some(o) = obs.as_deref_mut() {
+                    o.alive_observed = true;
                 }
                 return Ok(None);
             }
             let PodGet::Observed(authoritative_pod) = self
-                .get_pod_for_resolution(
+                .get_pod_for_mode(
                     &row.pod_name,
-                    readiness_deadline,
+                    mode,
                     ResolutionGetKind::FreshConfirmation,
                     "failed to verify terminal Kubernetes sandbox pod",
+                    &mut obs,
                 )
                 .await?
             else {
-                if let Some(flag) = timed_out {
-                    *flag = true;
+                if let Some(o) = obs {
+                    o.timed_out = true;
                 }
                 return Ok(None);
             };
@@ -1313,8 +1352,9 @@ impl KubernetesSubstrate {
             observed.send_replace(Some((*pod).clone()));
         }
 
-        if let Some(flag) = alive_observed {
-            *flag = true;
+        if let Some(o) = obs {
+            o.alive_observed = true;
+            o.resource_version = pod.resource_version().and_then(|rv| rv.parse().ok());
         }
         let pod_uid = pod.uid().map(str::to_owned);
         let resolved =

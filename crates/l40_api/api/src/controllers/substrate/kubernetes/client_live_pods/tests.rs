@@ -329,6 +329,7 @@ fn a_cold_or_failing_reflector_answers_unknown() {
     );
     index.apply(&Event::Init);
     assert!(index.is_watch_failing());
+    assert_eq!(index.unhealthy_since(), Some(relist_since));
     assert_eq!(index.healthy_watch_generation(true), None);
     index.apply(&Event::InitApply(pod(
         "c-1",

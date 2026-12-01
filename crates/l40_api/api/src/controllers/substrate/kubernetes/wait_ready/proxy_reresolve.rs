@@ -9,12 +9,18 @@ use super::{BoxedReadinessFuture, PodProxyWaitTarget, *};
 const POST_IP_MAX_WAIT: Duration = Duration::from_millis(250);
 const POST_IP_MAX_GET: Duration = Duration::from_secs(1);
 
+fn pod_rv(pod: &SandboxPodView) -> Option<u64> {
+    pod.resource_version()?.parse().ok()
+}
+
 #[derive(Default)]
 pub(super) struct PostIpProxyState {
     pub(super) candidate: Option<(PodIp, PodIpSource)>,
     last_store_published_ip: Option<PodIp>,
+    live_published: Option<(PodIp, Option<u64>)>,
     placed_node: Option<String>,
     seen_in_store: bool,
+    execution_retired: bool,
     verified_terminal_or_absent: bool,
     missing_checked_alive: bool,
     terminal_retry_at: Option<Instant>,
@@ -29,6 +35,7 @@ impl PostIpProxyState {
         sub: &KubernetesSubstrate,
         target: &PodProxyWaitTarget<'_>,
         (ip, source): (PodIp, PodIpSource),
+        unseen_get_done: bool,
     ) -> Self {
         let cached = sub
             .lookup_sandbox_pod(target.pod_name)
@@ -36,16 +43,28 @@ impl PostIpProxyState {
         let cached_ip = cached
             .as_deref()
             .and_then(|p| assigned_pod_ip(p).ok().flatten());
+        let stale_cached = source == PodIpSource::Published && cached_ip.is_some_and(|c| c != ip);
+        let healthy = sub.pod_reflector_watch_healthy();
         Self {
             candidate: Some((ip, source)),
             last_store_published_ip: cached_ip
-                .filter(|&p| source == PodIpSource::Published && p == ip),
+                .filter(|&p| healthy && source == PodIpSource::Published && p == ip),
+            live_published: stale_cached.then(|| {
+                (
+                    ip,
+                    cached
+                        .as_deref()
+                        .and_then(pod_rv)
+                        .map(|r| r.saturating_add(1)),
+                )
+            }),
             placed_node: cached
                 .as_deref()
                 .and_then(assigned_pod_node_name)
                 .map(str::to_owned),
             seen_in_store: cached.is_some(),
-            had_unhealthy_watch: !sub.pod_reflector_watch_healthy(),
+            healthy_unseen_get_done: unseen_get_done,
+            had_unhealthy_watch: !healthy,
             ..Default::default()
         }
     }
@@ -72,7 +91,7 @@ impl KubernetesSubstrate {
         state.verified_terminal_or_absent = false;
         state.missing_checked_alive = false;
         state.terminal_retry_at = None;
-        let settled = self.pod_reflector_watch_healthy() && !self.pod_events.is_closed();
+        let settled = self.pod_reflector_watch_healthy();
         let node = assigned_pod_node_name(pod);
         if (settled || state.placed_node.is_none()) && state.placed_node.as_deref() != node {
             let disp = PlacementRetryDisposition::RetryDuplicatesExecution;
@@ -87,13 +106,20 @@ impl KubernetesSubstrate {
         let Some(pub_ip) = assigned_pod_ip(pod)? else {
             return Ok(());
         };
-        let same_upgrade = state.candidate == Some((pub_ip, PodIpSource::NodeReported));
+        if let Some((live_ip, live_rv)) = state.live_published {
+            let caught_up = match (live_rv, pod_rv(pod)) {
+                (Some(lrv), Some(crv)) => crv >= lrv,
+                _ => pub_ip == live_ip,
+            };
+            if !caught_up {
+                return Ok(());
+            }
+            state.live_published = None;
+        }
         let from_node = state
             .candidate
             .is_none_or(|(_, s)| s == PodIpSource::NodeReported);
-        if !(same_upgrade
-            || (settled && (state.last_store_published_ip != Some(pub_ip) || from_node)))
-        {
+        if !settled || (state.last_store_published_ip == Some(pub_ip) && !from_node) {
             return Ok(());
         }
         let next = (pub_ip, PodIpSource::Published);
@@ -106,13 +132,21 @@ impl KubernetesSubstrate {
                 Some(ip_str.as_str()),
                 cid.as_ref(),
             );
-            let Ok(res) = timeout_at(deadline, fut).await else {
-                return Ok(());
-            };
-            if let Err(err) = res {
-                tracing::warn!(%sandbox_id, generation = target.generation, %err, "failed to persist post-IP pod metadata");
+            match timeout_at(deadline, fut).await {
+                Ok(Ok(Some(_))) => state.candidate = Some(next),
+                Ok(Ok(None)) => {
+                    state.execution_retired = true;
+                    state.verified_terminal_or_absent = true;
+                    state.candidate = None;
+                    return Ok(());
+                }
+                Ok(Err(err)) if is_transient_reresolve_error(&err) => {
+                    tracing::warn!(%sandbox_id, generation = target.generation, %err, "failed to persist post-IP pod metadata");
+                    return Ok(());
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Ok(()),
             }
-            state.candidate = Some(next);
         }
         state.last_store_published_ip = Some(pub_ip);
         Ok(())
@@ -128,7 +162,7 @@ impl KubernetesSubstrate {
     ) -> BoxedReadinessFuture<'a, ()> {
         Box::pin(async move {
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || state.execution_retired {
                 return Ok(());
             }
             let was_unhealthy = state.had_unhealthy_watch;
@@ -197,14 +231,20 @@ impl KubernetesSubstrate {
                 )
                 .await;
             match res {
-                Ok(out @ (ReadinessFallback::Ip(_) | ReadinessFallback::PendingAlive)) => {
+                Ok(ReadinessFallback::Ip(resolved, rv)) => {
                     state.healthy_unseen_get_done |= healthy_unseen;
                     state.missing_checked_alive |= unverified_term;
                     state.verified_terminal_or_absent = false;
                     state.terminal_retry_at = None;
-                    if let ReadinessFallback::Ip(resolved) = out {
-                        state.candidate = Some(resolved);
-                    }
+                    state.candidate = Some(resolved);
+                    state.live_published =
+                        (resolved.1 == PodIpSource::Published).then_some((resolved.0, rv));
+                }
+                Ok(ReadinessFallback::PendingAlive) => {
+                    state.healthy_unseen_get_done |= healthy_unseen;
+                    state.missing_checked_alive |= unverified_term;
+                    state.verified_terminal_or_absent = false;
+                    state.terminal_retry_at = None;
                 }
                 Ok(ReadinessFallback::TerminalOrAbsent) => {
                     state.healthy_unseen_get_done |= healthy_unseen;
@@ -213,7 +253,8 @@ impl KubernetesSubstrate {
                     state.terminal_retry_at = None;
                     state.candidate = None;
                 }
-                Ok(ReadinessFallback::TimedOut) => {
+                Ok(ReadinessFallback::TimedOut { dispatched }) => {
+                    state.healthy_unseen_get_done |= healthy_unseen && dispatched;
                     state.terminal_retry_at = unverified_term.then(retry_at);
                 }
                 Err(err) if is_transient_reresolve_error(&err) => {

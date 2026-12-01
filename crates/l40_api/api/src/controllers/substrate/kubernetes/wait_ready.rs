@@ -134,7 +134,7 @@ impl KubernetesSubstrate {
             }
         };
         let Some(permit) = permit else {
-            return Ok(Some(ReadinessFallback::TimedOut));
+            return Ok(Some(ReadinessFallback::TimedOut { dispatched: false }));
         };
         self.fallback_resolve_pod_ip_for_readiness(
             sandbox_id,
@@ -161,6 +161,7 @@ impl KubernetesSubstrate {
         target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
         observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
+        unseen_get_done: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Option<((PodIp, PodIpSource), &'static str)>, SubstrateError> {
         let PodProxyWaitTarget {
             pod_name,
@@ -340,11 +341,16 @@ impl KubernetesSubstrate {
             };
             fallback_polled = true;
             let healthy_unseen = healthy_now && !seen_in_store && cached.is_none();
-            if healthy_unseen && !matches!(outcome, ReadinessFallback::TimedOut) {
+            if healthy_unseen
+                && !matches!(outcome, ReadinessFallback::TimedOut { dispatched: false })
+            {
                 unseen_done = true;
+                if let Some(done) = unseen_get_done {
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             match outcome {
-                ReadinessFallback::Ip(resolved) => {
+                ReadinessFallback::Ip(resolved, _) => {
                     return Ok(Some((resolved, "fallback_get")));
                 }
                 ReadinessFallback::PendingAlive => {
@@ -358,7 +364,7 @@ impl KubernetesSubstrate {
                     verified_terminal_or_absent = true;
                     terminal_retry_at = None;
                 }
-                ReadinessFallback::TimedOut => {
+                ReadinessFallback::TimedOut { .. } => {
                     if is_term {
                         terminal_retry_at = Some(
                             deadline.min(Instant::now() + start_wait_poll_interval(started_at)),
@@ -449,6 +455,7 @@ impl KubernetesSubstrate {
         target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
         refusal: Option<&(super::pod_sandbox_rejections::RejectionWait, bool)>,
+        unseen_get_done: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
         let PodProxyWaitTarget {
             pod_name,
@@ -538,13 +545,19 @@ impl KubernetesSubstrate {
             let (observed, observed_by_node) = tokio::sync::watch::channel(None);
             // Both waits are large futures; keep them off the caller's stack.
             let kubernetes = Box::pin(
-                self.reflect_until_pod_ip_assigned(sandbox_id, target, deadline, &observed)
-                    .instrument(tracing::info_span!(
-                        "substrate.k8s.reflect_pod_ip",
-                        sandbox_id = %sandbox_id,
-                        pod_name = %pod_name,
-                        namespace = %self.k8s.sandbox_namespace,
-                    )),
+                self.reflect_until_pod_ip_assigned(
+                    sandbox_id,
+                    target,
+                    deadline,
+                    &observed,
+                    unseen_get_done,
+                )
+                .instrument(tracing::info_span!(
+                    "substrate.k8s.reflect_pod_ip",
+                    sandbox_id = %sandbox_id,
+                    pod_name = %pod_name,
+                    namespace = %self.k8s.sandbox_namespace,
+                )),
             );
             let node_reported = Box::pin(
                 self.node_reported_pod_ip(sandbox_id, generation, pod_uid, observed_by_node)
@@ -631,6 +644,7 @@ impl KubernetesSubstrate {
             );
             (self.pod_sandbox_rejections.register(pod_uid), fail_fast)
         });
+        let unseen_get_done = std::sync::atomic::AtomicBool::new(false);
         let pod_ip = self
             .wait_for_pod_ip_assignment(
                 metric_identity,
@@ -638,6 +652,7 @@ impl KubernetesSubstrate {
                 &target,
                 deadline,
                 refusal.as_ref(),
+                Some(&unseen_get_done),
             )
             .instrument(tracing::info_span!(
                 "substrate.k8s.wait_pod_ip",
@@ -663,7 +678,12 @@ impl KubernetesSubstrate {
                 phase: Some(phase),
             });
         };
-        let mut state = PostIpProxyState::new(self, &target, (pod_ip, source));
+        let mut state = PostIpProxyState::new(
+            self,
+            &target,
+            (pod_ip, source),
+            unseen_get_done.load(std::sync::atomic::Ordering::Relaxed),
+        );
 
         loop {
             connect_attempts += 1;

@@ -789,6 +789,7 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
             &target,
             deadline,
             Some(&refusal),
+            None,
         );
         tokio::pin!(wait_fut);
         async fn assert_stalled_lookup_settles_at_deadline<F>(

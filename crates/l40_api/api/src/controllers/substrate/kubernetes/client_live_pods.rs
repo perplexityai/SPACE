@@ -181,7 +181,8 @@ impl ClientLivePods {
                 true
             }
             watcher::Event::Init => {
-                state.rebuilding = Some((ClientLivePodIndex::default(), Instant::now()));
+                let since = state.rebuilding.as_ref().map_or_else(Instant::now, |p| p.1);
+                state.rebuilding = Some((ClientLivePodIndex::default(), since));
                 state.watch_generation = state.watch_generation.wrapping_add(1);
                 false
             }
