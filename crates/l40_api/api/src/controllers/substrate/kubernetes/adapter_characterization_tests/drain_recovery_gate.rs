@@ -344,8 +344,9 @@ async fn insert_ready_suspend_backup(
 ) -> Result<(pplx_space_snapshot_model::SnapshotId, Uuid), BoxError> {
     let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
     let local_artifact_id = pplx_space_snapshot_model::LocalArtifactId::new();
+    let mut tx = pool.begin().await?;
     let (_, outcome) = pplx_space_snapshot_store::insert(
-        &mut *pool.acquire().await?,
+        &mut *tx,
         &pplx_space_snapshot_store::NewSnapshot::new(
             snapshot_id,
             sandbox_id,
@@ -365,6 +366,7 @@ async fn insert_ready_suspend_backup(
         )?),
     )
     .await?;
+    tx.commit().await?;
     if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
         return Err("the suspend backup was already registered".into());
     }

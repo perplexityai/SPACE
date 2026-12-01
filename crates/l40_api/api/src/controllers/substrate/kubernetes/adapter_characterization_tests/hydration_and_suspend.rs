@@ -676,8 +676,9 @@ async fn insert_durable_suspend_snapshot(
     node_id: pplx_space_accounts::NodeId,
     artifact: LocalArtifactId,
 ) -> TestResult {
+    let mut tx = pool.begin().await?;
     let (_, outcome) = pplx_space_snapshot_store::insert(
-        &mut *pool.acquire().await?,
+        &mut *tx,
         &pplx_space_snapshot_store::NewSnapshot::new(
             pplx_space_snapshot_model::SnapshotId::new(),
             sandbox_id,
@@ -697,6 +698,7 @@ async fn insert_durable_suspend_snapshot(
         )?),
     )
     .await?;
+    tx.commit().await?;
     if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
         return Err("the suspend snapshot was already registered".into());
     }

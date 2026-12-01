@@ -290,8 +290,9 @@ async fn a_fork_requires_its_source_snapshot_environment_not_the_templates() -> 
     insert_test_sandbox_row(&db.pool, source, "suspended").await?;
     let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
     let source_uri = "s3://synthetic-bucket/fork-source?region=us-east-1";
-    pplx_space_snapshot_store::insert(
-        &mut *db.pool.acquire().await?,
+    let mut tx = db.pool.begin().await?;
+    let (_, outcome) = pplx_space_snapshot_store::insert(
+        &mut *tx,
         &pplx_space_snapshot_store::NewSnapshot::new(
             snapshot_id,
             source,
@@ -307,6 +308,10 @@ async fn a_fork_requires_its_source_snapshot_environment_not_the_templates() -> 
         ),
     )
     .await?;
+    tx.commit().await?;
+    if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the snapshot was already registered".into());
+    }
     let sandbox_id = SandboxId::new();
     insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
     let (substrate, log) = gated_create_fixture(&db.pool).await?;
@@ -930,8 +935,9 @@ async fn sweeper_revert_cleanup_deletes_a_restore_pod_that_bound_after_its_check
     let pod_name = "space-sbx-late-bind-g1";
     let source_uri = "s3://space-test/pre-restore?region=us-east-1";
     insert_test_sandbox_row(&db.pool, sandbox_id, "suspended").await?;
-    pplx_space_snapshot_store::insert(
-        &mut *db.pool.acquire().await?,
+    let mut tx = db.pool.begin().await?;
+    let (_, outcome) = pplx_space_snapshot_store::insert(
+        &mut *tx,
         &pplx_space_snapshot_store::NewSnapshot::new(
             pplx_space_snapshot_model::SnapshotId::new(),
             sandbox_id,
@@ -942,6 +948,10 @@ async fn sweeper_revert_cleanup_deletes_a_restore_pod_that_bound_after_its_check
         ),
     )
     .await?;
+    tx.commit().await?;
+    if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the snapshot was already registered".into());
+    }
     claim_user_restore(&db.pool, sandbox_id).await?;
     insert_execution(
         &db.pool,

@@ -107,8 +107,9 @@ async fn record_work(
                 ))?)?,
             );
         }
-        let (_, outcome) =
-            pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+        let mut tx = pool.begin().await?;
+        let (_, outcome) = pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
+        tx.commit().await?;
         if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
             return Err("the checkpoint was already registered".into());
         }
@@ -935,8 +936,9 @@ async fn register_disk_artifact(
     .with_execution_metadata(pplx_space_execution_spec::SnapshotExecutionMetadata::new(
         execution(Some(environment))?,
     )?);
-    let (_, outcome) =
-        pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+    let mut tx = pool.begin().await?;
+    let (_, outcome) = pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
+    tx.commit().await?;
     if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
         return Err("the disk snapshot was already registered".into());
     }
