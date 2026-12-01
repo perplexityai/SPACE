@@ -14,9 +14,14 @@ use pplx_space_accounts::NodeId;
 use pplx_space_node_model::{NodeAddress, NodeDrainMode, NodeManagedBy, NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::admin_node;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::drain_v2::StoredV2Report;
+use pplx_space_node_registration_store::drain_write::{
+    DrainColumnsUpdate, set_drain_last_error, update_drain_columns,
+};
 use pplx_space_node_status_store::{
     EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
 };
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::node_holds;
 
 use super::holds::{NODE_HOLDS_LIMIT, holds_response};
@@ -1665,17 +1670,14 @@ async fn fleet_http_inventory_preserves_legacy_counts_and_explicit_opt_out() -> 
     for node in nodes {
         register_worker(&db.pool, NodeId::from_uuid(node), "127.0.0.1").await?;
     }
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
-                               active_node_id, target_node_id, network_policy_generation)
-         SELECT space_uuid_v7(), '00000000-0000-0000-0000-000000000010',
-                '00000000-0000-0000-0000-000000000001', lifecycle, 'placed', 'k8s',
-                CASE WHEN lifecycle = 'started' THEN $1::UUID END, $1, 1
-           FROM UNNEST(ARRAY['started', 'started', 'suspended']) lifecycle"
-    ))
-    .bind(nodes[0])
-    .execute(&db.pool)
-    .await?;
+    // Two running on the first node, and one suspended off it.
+    for lifecycle in [
+        SandboxLifecycle::Started,
+        SandboxLifecycle::Started,
+        SandboxLifecycle::Suspended,
+    ] {
+        sandbox_on_node(&db.pool, NodeId::from_uuid(nodes[0]), lifecycle).await?;
+    }
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
@@ -2007,19 +2009,21 @@ async fn node_sandbox_pages_are_scoped_deduplicated_and_complete() -> TestResult
     let other_node = Uuid::now_v7();
     register_worker(&db.pool, node_id, "127.0.0.1").await?;
     register_worker(&db.pool, NodeId::from_uuid(other_node), "127.0.0.2").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
-            active_node_id, target_node_id, network_policy_generation)
-         SELECT space_uuid_v7(), '00000000-0000-0000-0000-000000000010',
-            '00000000-0000-0000-0000-000000000001', 'started', 'placed', 'k8s',
-            CASE WHEN n <= 150 THEN $1 ELSE $2 END,
-            CASE WHEN n <= 205 THEN $1 ELSE $2 END, 1
-         FROM generate_series(1, 210) n"
-    ))
-    .bind(node_id)
-    .bind(other_node)
-    .execute(&db.pool)
-    .await?;
+    // 150 on the node, 55 suspended off it (listed by their target node
+    // alone) and 5 on the other node.
+    let mut tx = db.pool.begin().await?;
+    for n in 1..=210 {
+        let on = if n <= 205 {
+            node_id
+        } else {
+            NodeId::from_uuid(other_node)
+        };
+        let id = adopt_pooled(&mut tx, on).await?;
+        if (151..=205).contains(&n) {
+            suspend_off_node(&mut tx, id).await?;
+        }
+    }
+    tx.commit().await?;
     let mut after: Option<SandboxId> = None;
     let mut ids = Vec::new();
     for expected_len in [100, 100, 5] {
@@ -2087,7 +2091,7 @@ async fn node_sandboxes_body(
     Ok((status, body.to_vec()))
 }
 
-/// `count` rows on `node`, all changed at `changed_at`.
+/// `count` rows on `node`, all changed at `changed_at`, returning their ids.
 async fn insert_history_rows(
     pool: &sqlx::PgPool,
     node_id: NodeId,
@@ -2095,24 +2099,24 @@ async fn insert_history_rows(
     active: bool,
     changed_at: &str,
     count: i32,
-) -> TestResult {
-    sqlx::query(sql!(
+) -> TestResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
             active_node_id, target_node_id, lifecycle_changed_at, network_policy_generation)
          SELECT space_uuid_v7(), '00000000-0000-0000-0000-000000000010',
             '00000000-0000-0000-0000-000000000001', $2, 'placed', 'k8s',
             CASE WHEN $3 THEN $1::UUID END, CASE WHEN $3 THEN NULL ELSE $1::UUID END,
             $4::TIMESTAMPTZ, 1
-         FROM generate_series(1, $5) n"
+         FROM generate_series(1, $5) n
+         RETURNING id"
     ))
     .bind(node_id)
     .bind(lifecycle)
     .bind(active)
     .bind(changed_at)
     .bind(count)
-    .execute(pool)
-    .await?;
-    Ok(())
+    .fetch_all(pool)
+    .await?)
 }
 
 /// The history parameters filter, order newest change first and page across
@@ -2272,11 +2276,10 @@ async fn node_sandbox_history_filters_orders_and_pages_by_change() -> TestResult
     // serialization rather than a literal.
     let small = NodeId::new();
     register_worker(&db.pool, small, "127.0.0.5").await?;
-    insert_history_rows(&db.pool, small, "failed", true, drain_started, 1).await?;
-    let id: Uuid = sqlx::query_scalar(sql!("SELECT id FROM sandboxes WHERE active_node_id = $1"))
-        .bind(small)
-        .fetch_one(&db.pool)
-        .await?;
+    let [id] = insert_history_rows(&db.pool, small, "failed", true, drain_started, 1).await?[..]
+    else {
+        return Err("one row inserted".into());
+    };
     let (status, body) = node_sandboxes_body(&state, &actor, small, "").await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -2458,6 +2461,295 @@ async fn register_worker(pool: &sqlx::PgPool, node_id: NodeId, address: &str) ->
     Ok(())
 }
 
+/// Register Kubernetes node `node_id` in `role` as the node controller does:
+/// its `nodes` row and its `node_k8s` row named `name`, under the Node UID
+/// [`k8s_node_uid`] gives it, with EC2 instance `instance` recorded, or none.
+pub(super) async fn register_k8s(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    role: NodeRole,
+    name: &str,
+    address: &str,
+    instance: Option<&str>,
+) -> TestResult {
+    let instance = instance
+        .map(|id| pplx_space_k8s_node_id::Ec2InstanceId::parse(id).ok_or("not an instance ID"))
+        .transpose()?;
+    let uid = k8s_node_uid(node_id);
+    let mut conn = pool.acquire().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name,
+            uid: &uid,
+            role,
+            address: Some(address),
+            state: "registered",
+            manage_state: true,
+            instance_id: instance.as_ref(),
+        },
+        |_| {},
+    )
+    .await?;
+    if !registered {
+        return Err(format!("node {node_id} was not registered").into());
+    }
+    Ok(())
+}
+
+/// The Node UID [`register_k8s`] registers `node_id` under.
+pub(super) fn k8s_node_uid(node_id: NodeId) -> String {
+    format!("uid-{node_id}")
+}
+
+/// A v2 drain to leave a node in, as the admin API and the cluster
+/// controller's loop write one.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct V2Drain<'a> {
+    /// `draining`, `drained` or `terminating`, or `None` for an undrained
+    /// node whose cancel is still pending.
+    pub(super) phase: Option<&'static str>,
+    /// The `:drain`'s hold, which puts the deadline that long after its start.
+    pub(super) hold_seconds: i64,
+    /// The last report the loop stored, if any. A `drained` or
+    /// `terminating` drain has stored a finished one first, which got it
+    /// there.
+    pub(super) report: Option<&'a StoredV2Report>,
+    /// The instance a `terminating` drain fenced, if it did.
+    pub(super) fence: Option<&'a str>,
+}
+
+/// Leave Kubernetes node `node_id` in `drain`: start it as a v2 `:drain`
+/// does, then move it through the loop's report and phase writes and the
+/// admin `:terminate` or `:undrain` that reaches its phase.
+pub(super) async fn seed_v2_drain(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    drain: V2Drain<'_>,
+) -> TestResult {
+    use pplx_space_node_registration_store::drain_v2;
+
+    let move_phase = |phase: Option<&'static str>, set_started_at, clear_started_at| {
+        update_drain_columns(
+            pool,
+            node_id,
+            DrainColumnsUpdate {
+                phase,
+                set_started_at,
+                clear_started_at,
+                terminate_decrement_capacity: None,
+                drain_mode: None,
+            },
+        )
+    };
+    let mut written = move_phase(Some(PHASE_DRAINING), true, false).await?;
+    let mut conn = pool.acquire().await?;
+    drain_v2::start_v2_drain(&mut *conn, node_id, drain.hold_seconds).await?;
+    drop(conn);
+    let generation = drain_v2::drain_v2_columns(pool, node_id)
+        .await?
+        .and_then(|columns| columns.status)
+        .ok_or("the v2 drain didn't start")?
+        .generation;
+    let generation = i64::try_from(generation)?;
+    if matches!(drain.phase, Some(PHASE_DRAINED | PHASE_TERMINATING)) {
+        record_v2_report(pool, node_id, generation, &StoredV2Report::default()).await?;
+        written &= drain_v2::advance_v2_drained(pool, node_id, generation).await?;
+    }
+    if let Some(report) = drain.report {
+        record_v2_report(pool, node_id, generation, report).await?;
+    }
+    match drain.phase {
+        Some(PHASE_TERMINATING) => {
+            written &= move_phase(Some(PHASE_TERMINATING), false, false).await?;
+            if let Some(instance) = drain.fence {
+                let mut conn = pool.acquire().await?;
+                drain_v2::write_fence(&mut *conn, node_id, instance).await?;
+            }
+        }
+        None => written &= move_phase(None, false, true).await?,
+        Some(_) => {}
+    }
+    if !written {
+        return Err(format!("node {node_id} wasn't moved to {drain:?}").into());
+    }
+    Ok(())
+}
+
+/// Store `report` as `node_id`'s v2 drain's last, under `generation`, with
+/// the sandboxes it lists running added to the drain's observed set.
+async fn record_v2_report(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    generation: i64,
+    report: &StoredV2Report,
+) -> TestResult {
+    let running: Vec<String> = report
+        .pending
+        .iter()
+        .filter(|pending| pending.running)
+        .map(|pending| pending.sandbox_id.clone())
+        .collect();
+    let stored = pplx_space_node_registration_store::drain_v2::record_v2_report(
+        pool,
+        node_id,
+        generation,
+        report,
+        &running,
+        &[],
+    )
+    .await?;
+    if !stored {
+        return Err(format!("node {node_id}'s report wasn't stored").into());
+    }
+    Ok(())
+}
+
+/// Move `node_id`'s `draining` v2 drain to `drained` as the loop does once
+/// the node reports nothing left: a finished report, then the phase.
+#[cfg(feature = "kubernetes")]
+pub(super) async fn advance_v2_to_drained(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
+    let generation = pplx_space_node_registration_store::drain_v2::drain_v2_columns(pool, node_id)
+        .await?
+        .and_then(|columns| columns.status)
+        .ok_or("no v2 drain to advance")?
+        .generation;
+    let generation = i64::try_from(generation)?;
+    record_v2_report(pool, node_id, generation, &StoredV2Report::default()).await?;
+    if pplx_space_node_registration_store::drain_v2::advance_v2_drained(pool, node_id, generation)
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(format!("node {node_id} wasn't advanced to drained").into())
+    }
+}
+
+/// Finish `node_id`'s pending v2 cancel as the controller does once the node
+/// lifts the drain's cordon.
+#[cfg(feature = "kubernetes")]
+pub(super) async fn finish_v2_cancel(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
+    use pplx_space_node_registration_store::drain_v2;
+
+    let generation = drain_v2::drain_v2_columns(pool, node_id)
+        .await?
+        .and_then(|columns| columns.status)
+        .ok_or("no v2 drain to cancel")?
+        .generation;
+    let uid = k8s_node_uid(node_id);
+    if drain_v2::finish_v2_cancel(pool, node_id, i64::try_from(generation)?, Some(&uid)).await? {
+        Ok(())
+    } else {
+        Err(format!("node {node_id}'s cancel wasn't pending").into())
+    }
+}
+
+/// Adopt a new sandbox from a warm pool onto `node_id`, as a pooled create
+/// does: `paused` and `on_node`, with `node_id` its active and target node.
+pub(super) async fn adopt_pooled(
+    tx: &mut sqlx::PgConnection,
+    node_id: NodeId,
+) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    let env = std::collections::BTreeMap::new();
+    let metadata = std::collections::BTreeMap::new();
+    let auto_lifecycle = pplx_space_auto_lifecycle::AutoLifecyclePolicy::default();
+    pplx_space_sandbox_store::insert_pooled(
+        tx,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id,
+            name: None,
+            user_id: UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+            org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &env,
+            metadata: &metadata,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        Some(node_id),
+    )
+    .await?;
+    Ok(id)
+}
+
+/// Finish `sandbox_id`'s suspend after its pod went missing, keeping its
+/// target node: `suspended` and unplaced, with no active node and no local
+/// artifact recorded.
+pub(super) async fn suspend_off_node(
+    tx: &mut sqlx::PgConnection,
+    sandbox_id: SandboxId,
+) -> TestResult {
+    pplx_space_sandbox_store::suspend::finalize_missing_pod_from_current_snapshot(
+        &mut *tx, sandbox_id, false,
+    )
+    .await?;
+    let row = pplx_space_sandbox_store::get(&mut *tx, sandbox_id)
+        .await?
+        .ok_or("the suspended sandbox's row is gone")?;
+    if (row.lifecycle.as_str(), row.active_node_id) != ("suspended", None) {
+        return Err(format!("{sandbox_id} wasn't suspended off its node").into());
+    }
+    Ok(())
+}
+
+/// A sandbox in `lifecycle` on `node_id`, through the writes that leave it
+/// there: adopted onto the node from a warm pool, then `started` by a wake,
+/// `stopped` as the node reports it, or `suspended` off the node with the
+/// node its target.
+pub(super) async fn sandbox_on_node(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    lifecycle: SandboxLifecycle,
+) -> TestResult<SandboxId> {
+    let mut tx = pool.begin().await?;
+    let id = adopt_pooled(&mut tx, node_id).await?;
+    tx.commit().await?;
+    if matches!(
+        lifecycle,
+        SandboxLifecycle::Started | SandboxLifecycle::Stopped
+    ) && !pplx_space_sandbox_store::wake::complete_wake(pool, id, false).await?
+    {
+        return Err(format!("{id} wasn't woken").into());
+    }
+    match lifecycle {
+        SandboxLifecycle::Paused | SandboxLifecycle::Started => {}
+        SandboxLifecycle::Stopped => {
+            let stopped = pplx_space_sandbox_store::ingest::converge_published_stopped(
+                pool,
+                node_id,
+                serde_json::json!([{"sandbox_id": id, "published_lifecycle": "stopped"}]),
+            )
+            .await?;
+            if stopped != [id] {
+                return Err(format!("{id} wasn't stopped").into());
+            }
+        }
+        SandboxLifecycle::Suspended => {
+            let mut tx = pool.begin().await?;
+            suspend_off_node(&mut tx, id).await?;
+            tx.commit().await?;
+        }
+        other => return Err(format!("no seed reaches {other:?}").into()),
+    }
+    let row = pplx_space_sandbox_store::get(pool, id)
+        .await?
+        .ok_or("the seeded sandbox's row is gone")?;
+    if row.lifecycle != lifecycle.as_str() {
+        return Err(format!("{id} is {}, not {lifecycle:?}", row.lifecycle).into());
+    }
+    Ok(id)
+}
+
 /// A node-state publication that leaves the node reachable, fresh for an
 /// hour and just past an inventory census, and reports nothing else.
 pub(super) fn fresh_publication(node_id: NodeId) -> NodeStatusPublication<'static> {
@@ -2502,26 +2794,39 @@ type DrainColumns = (
     bool,
 );
 
+/// A worker node, Direct-managed or, given `k8s_node_name`, a Kubernetes one
+/// registered under that name, with a forced drain in `drain_phase` whose
+/// cordon patch failed, or no drain.
 async fn insert_drain_test_node(
     pool: &sqlx::PgPool,
-    managed_by: NodeManagedBy,
-    drain_phase: Option<&str>,
+    k8s_node_name: Option<&str>,
+    drain_phase: Option<&'static str>,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, drain_phase, drain_mode,
-                            drain_started_at, drain_last_error)
-         VALUES ($1, '127.0.0.1', 'worker', $2, $3,
-                 CASE WHEN $3::TEXT IS NULL THEN NULL ELSE 'forced' END,
-                 CASE WHEN $3::TEXT IS NULL THEN NULL ELSE NOW() END,
-                 CASE WHEN $3::TEXT IS NULL THEN NULL
-                      ELSE 'substrate cordon patch failed' END)"
-    ))
-    .bind(node_id)
-    .bind(managed_by.as_str())
-    .bind(drain_phase)
-    .execute(pool)
-    .await?;
+    match k8s_node_name {
+        Some(name) => {
+            register_k8s(pool, node_id, NodeRole::Worker, name, "127.0.0.1", None).await?;
+        }
+        None => register_worker(pool, node_id, "127.0.0.1").await?,
+    }
+    if let Some(phase) = drain_phase {
+        let drained = update_drain_columns(
+            pool,
+            node_id,
+            DrainColumnsUpdate {
+                phase: Some(phase),
+                set_started_at: true,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode: Some(NodeDrainMode::Forced),
+            },
+        )
+        .await?;
+        let failed = set_drain_last_error(pool, node_id, "substrate cordon patch failed").await?;
+        if !(drained && failed) {
+            return Err(format!("node {node_id}'s drain wasn't written").into());
+        }
+    }
     Ok(node_id)
 }
 
@@ -2600,13 +2905,14 @@ async fn direct_refuses_node_drain_and_cordon_before_writing() -> TestResult {
             "{label}"
         );
 
-        let node_id = insert_drain_test_node(&db.pool, NodeManagedBy::Space, phase).await?;
+        let node_id = insert_drain_test_node(&db.pool, None, phase).await?;
         let before = drain_columns(&db.pool, node_id).await?;
         let mut lock = db.pool.begin().await?;
-        sqlx::query(sql!("SELECT 1 FROM nodes WHERE id = $1 FOR UPDATE"))
-            .bind(node_id)
-            .execute(&mut *lock)
-            .await?;
+        if !pplx_space_node_registration_store::locks::lock_node_for_update(&mut *lock, node_id)
+            .await?
+        {
+            return Err(format!("{label}: no node row to lock").into());
+        }
 
         let locked = tokio::time::timeout(
             Duration::from_secs(5),
@@ -2642,8 +2948,7 @@ async fn direct_undrain_clears_a_phase_an_earlier_drain_left() -> TestResult {
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
-    let node_id =
-        insert_drain_test_node(&db.pool, NodeManagedBy::Space, Some(PHASE_DRAINING)).await?;
+    let node_id = insert_drain_test_node(&db.pool, None, Some(PHASE_DRAINING)).await?;
 
     let (status, body) =
         post_node_action(&state, &actor, node_id, DrainAction::Undrain, "").await?;
@@ -2742,15 +3047,8 @@ async fn kubernetes_node_drain_and_cordon_converge_the_node() -> TestResult {
         ),
     ] {
         let label = action.label();
-        let node_id = insert_drain_test_node(&db.pool, NodeManagedBy::Kubernetes, phase).await?;
         let node_name = format!("kind-worker-{label}");
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-        ))
-        .bind(node_id)
-        .bind(&node_name)
-        .execute(&db.pool)
-        .await?;
+        let node_id = insert_drain_test_node(&db.pool, Some(&node_name), phase).await?;
 
         let (status, body) = post_node_action(&state, &actor, node_id, action, "").await?;
 
@@ -2809,22 +3107,35 @@ async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() 
     );
     let node_id = NodeId::new();
     pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
+    let publish =
+        async |execution_inventory_status: Option<&str>,
+               execution_policy: Option<&pplx_space_execution_spec::ExecutionPolicyObservation>|
+               -> TestResult {
+            upsert_from_publish(
+                &db.pool,
+                &NodeStatusPublication {
+                    reported_window_secs: Some(30.0),
+                    execution_inventory_status,
+                    execution_policy,
+                    ..fresh_publication(node_id)
+                },
+            )
+            .await?;
+            Ok(())
+        };
     for collection in [None, Some("complete"), Some("unavailable"), Some("legacy")] {
-        sqlx::query(sql!(
-            "INSERT INTO node_status_snapshots (
-                node_id, observed_at, stale_after, reachable, services, updated_at,
-                execution_inventory_status, execution_inventory_received_at
-             ) VALUES ($1, NOW(), NOW() + INTERVAL '30 seconds', TRUE, '[]', NOW(),
-                       $2, CASE WHEN $2::TEXT IS NOT NULL THEN to_timestamp(0) ELSE NULL END)
-             ON CONFLICT (node_id) DO UPDATE SET
-                observed_at = EXCLUDED.observed_at,
-                execution_inventory_status = EXCLUDED.execution_inventory_status,
-                execution_inventory_received_at = EXCLUDED.execution_inventory_received_at"
-        ))
-        .bind(node_id)
-        .bind(collection)
-        .execute(&db.pool)
-        .await?;
+        publish(collection, None).await?;
+        // The collection's stored receipt and its own observation, read
+        // before the heartbeat. The receipt is stamped in the same statement,
+        // no earlier than the observation.
+        let collected = admin_node::<serde_json::Value, serde_json::Value>(&db.pool, node_id)
+            .await?
+            .ok_or("no nodes row")?;
+        let stored_receipt = collected.execution_inventory_received_at;
+        let collected_at = collected.status_observed_at.ok_or("no status snapshot")?;
+        // A heartbeat after the collection keeps its receipt time and moves
+        // the observation past it.
+        publish(None, None).await?;
         let response = get_admin_node(
             Query(GetAdminNodeFilters {
                 include_occupancy: Some(false),
@@ -2843,12 +3154,14 @@ async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() 
             (None, None) => {}
             (Some(expected), Some(observation)) => {
                 assert_eq!(observation.status, expected);
-                assert_eq!(
-                    OffsetDateTime::parse(
-                        &observation.received_at,
-                        &time::format_description::well_known::Rfc3339
-                    )?,
-                    OffsetDateTime::UNIX_EPOCH,
+                let parse = |at: &str| {
+                    OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+                };
+                let received = parse(&observation.received_at)?;
+                assert_eq!(Some(received), stored_receipt, "the stored receipt");
+                assert!(
+                    collected_at <= received && received < parse(&status.observed_at)?,
+                    "the collection's receipt, not the later heartbeat or an earlier stamp: {observation:?}"
                 );
                 assert_ne!(observation.received_at, status.observed_at);
             }
@@ -2878,14 +3191,24 @@ async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() 
     ] {
         let mut document = valid.clone();
         document[field] = value;
-        sqlx::query(sql!(
-            "UPDATE node_status_snapshots SET execution_policy = $2,
-                execution_policy_received_at = clock_timestamp() WHERE node_id = $1"
-        ))
-        .bind(node_id)
-        .bind(sqlx::types::Json(document))
-        .execute(&db.pool)
-        .await?;
+        if expected {
+            let policy: pplx_space_execution_spec::ExecutionPolicyObservation =
+                serde_json::from_value(document)?;
+            publish(Some("complete"), Some(&policy)).await?;
+        } else {
+            // A policy this build's decoder refuses: schema 2 without an applied
+            // generation, a repeated environment, or a default outside the
+            // allowlist. No writer of this build stores one, since the
+            // publication binds a decoded `ExecutionPolicyObservation`.
+            sqlx::query(sql!(
+                "UPDATE node_status_snapshots SET execution_policy = $2,
+                    execution_policy_received_at = clock_timestamp() WHERE node_id = $1"
+            ))
+            .bind(node_id)
+            .bind(sqlx::types::Json(document))
+            .execute(&db.pool)
+            .await?;
+        }
         // Use the real row decoder and administrative lock, not a constructed
         // Rust row: JSON decoding must not abort either database operation.
         let row = node_store::AdminNodeStore::new(db.pool.clone())
@@ -2970,16 +3293,8 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
         },
     )
     .await?;
-    let busy = insert_drain_test_node(&db.pool, NodeManagedBy::Kubernetes, None).await?;
-    let idle = insert_drain_test_node(&db.pool, NodeManagedBy::Kubernetes, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name)
-         VALUES ($1, 'synthetic-busy'), ($2, 'synthetic-idle')"
-    ))
-    .bind(busy)
-    .bind(idle)
-    .execute(&db.pool)
-    .await?;
+    let busy = insert_drain_test_node(&db.pool, Some("synthetic-busy"), None).await?;
+    let idle = insert_drain_test_node(&db.pool, Some("synthetic-idle"), None).await?;
     let mirrored = mirror_worker_node_groups(
         &db.pool,
         &["synthetic-busy".to_owned()],
@@ -3153,7 +3468,7 @@ async fn node_reads_survive_a_failed_read_state_read() -> TestResult {
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
-    let node_id = insert_drain_test_node(&db.pool, NodeManagedBy::Space, None).await?;
+    let node_id = insert_drain_test_node(&db.pool, None, None).await?;
     pplx_space_cluster_trigger_queue::enqueue_triggers(
         &db.pool,
         [node_id],

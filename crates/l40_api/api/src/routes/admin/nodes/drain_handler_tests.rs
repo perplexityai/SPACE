@@ -35,11 +35,12 @@ use pplx_space_accounts_store::clusters::cluster_managing_org_id;
 use pplx_space_admin_protocol::DrainRequest;
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_node_model::{NodeDrainMode, NodeRole, SubstrateKind};
-use pplx_space_node_registration_store::direct::registry::{
-    RegistryNodeUpdate, update_registered_node,
-};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_registration_store::direct::{AdminNodeRow, admin_node};
+use pplx_space_node_registration_store::drain_v2::{StoredV2Pending, StoredV2Report, StoredV2Wait};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_node_status_store::upsert_from_publish;
+use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -47,7 +48,10 @@ use serde_json::Value;
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
-use super::tests::{enter_direct_test_process, fresh_publication};
+use super::tests::{
+    V2Drain, advance_v2_to_drained, enter_direct_test_process, finish_v2_cancel, fresh_publication,
+    register_k8s, sandbox_on_node, seed_v2_drain,
+};
 use super::{DrainAction, DrainPreviewError, V2DrainPreview, V2DrainProbe, apply_drain_action};
 use crate::controllers::sandbox::SandboxController;
 use crate::controllers::substrate::Substrate;
@@ -132,68 +136,47 @@ async fn managing_org_admin(pool: &PgPool) -> TestResult<User> {
     })
 }
 
-/// A node with the drain columns set as a prior `:drain` would have left them.
+/// A node with the drain columns set as a prior `:drain` would have left them:
+/// registered, then drained in `drain_phase` with `drain_mode` by the drain
+/// write the handler makes.
 ///
 /// `managed_by = 'space'` so the substrate patch fails deterministically after
-/// the commit — see the module docs. `drain_started_at` is backdated so a
-/// re-stamp is detectable.
+/// the commit — see the module docs. `drain_started_at` is the seed's
+/// transaction time, so a re-stamp by the handler's later one is detectable.
 async fn insert_node(
     pool: &PgPool,
-    drain_phase: Option<&str>,
+    drain_phase: Option<&'static str>,
     drain_mode: Option<&str>,
     replace_after_terminate: bool,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (
-             id, address, role, managed_by, state,
-             drain_phase, drain_mode, drain_started_at, terminate_decrement_capacity
-         )
-         VALUES (
-             $1, '10.0.0.44'::INET, 'worker', 'space', 'registered',
-             $2, $3,
-             CASE WHEN $2::TEXT IS NULL THEN NULL ELSE NOW() - INTERVAL '4 hours' END,
-             $4
-         )"
-    ))
-    .bind(node_id)
-    .bind(drain_phase)
-    .bind(drain_mode)
-    .bind(!replace_after_terminate)
-    .execute(pool)
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.44"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
-    Ok(node_id)
-}
-
-/// A `managed_by = 'k8s'` node with a `node_k8s` row, so `substrate_node_id`
-/// resolves and `converge_substrate_schedulability` gets as far as the substrate
-/// call (which then fails, with no kube apiserver in a unit test).
-///
-/// Needed for the retry hint: on a `managed_by = 'space'` row
-/// `reconciler_reasserts_cordon` is `false` whatever the phase, so such a row
-/// cannot distinguish a correct hint from one computed off the wrong phase.
-async fn insert_k8s_draining_node(pool: &PgPool) -> TestResult<NodeId> {
-    let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (
-             id, address, role, managed_by, state,
-             drain_phase, drain_mode, drain_started_at, terminate_decrement_capacity
-         )
-         VALUES (
-             $1, '10.0.0.45'::INET, 'worker', 'k8s', 'registered',
-             'draining', 'gentle', NOW() - INTERVAL '4 hours', false
-         )"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    let written = update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: drain_phase,
+            set_started_at: drain_phase.is_some(),
+            clear_started_at: false,
+            terminate_decrement_capacity: Some(!replace_after_terminate),
+            drain_mode: drain_mode.map(NodeDrainMode::parse).transpose()?,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(format!("ip-10-0-0-45-{node_id}"))
-    .execute(pool)
-    .await?;
+    if !written {
+        return Err(format!("node {node_id}'s drain columns weren't written").into());
+    }
     Ok(node_id)
 }
 
@@ -260,6 +243,48 @@ async fn post_drain(
     .status()
 }
 
+/// Overwrite `node_id`'s `drain_mode` with `token`, a mode a newer release
+/// writes and this build can't parse, as a rollback leaves it behind. No
+/// writer of this build can: every one binds a parsed `NodeDrainMode`.
+async fn newer_drain_mode(pool: &PgPool, node_id: NodeId, token: &str) -> TestResult {
+    let written = sqlx::query(sql!("UPDATE nodes SET drain_mode = $2 WHERE id = $1"))
+        .bind(node_id)
+        .bind(token)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if written != 1 {
+        return Err(format!("node {node_id}'s mode wasn't written").into());
+    }
+    Ok(())
+}
+
+/// Overwrite `node_id`'s drain engine and status with `engine` and `status`,
+/// a drain a newer release wrote under an engine this build doesn't know or
+/// in a status shape it doesn't read, as a rollback leaves it behind. No
+/// writer of this build can: each binds a `NodeDrainEngine` and builds the
+/// status from `StoredV2Status`'s keys.
+async fn newer_drain_engine(
+    pool: &PgPool,
+    node_id: NodeId,
+    engine: &str,
+    status: &serde_json::Value,
+) -> TestResult {
+    let written = sqlx::query(sql!(
+        "UPDATE nodes SET drain_engine = $2, drain_status = $3 WHERE id = $1"
+    ))
+    .bind(node_id)
+    .bind(engine)
+    .bind(status)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if written != 1 {
+        return Err(format!("node {node_id}'s engine wasn't written").into());
+    }
+    Ok(())
+}
+
 /// A same-mode repeat must forward the transition's `None`, not the request's
 /// mode, so an unparseable `drain_mode` survives untouched.
 ///
@@ -290,7 +315,8 @@ async fn a_same_mode_repeat_leaves_an_unparseable_mode_alone() -> TestResult {
     };
     let state = kubernetes_state(&db.pool).await?;
     let actor = managing_org_admin(&db.pool).await?;
-    let node_id = insert_node(&db.pool, Some("draining"), Some("forced_fast"), false).await?;
+    let node_id = insert_node(&db.pool, Some("draining"), Some("gentle"), false).await?;
+    newer_drain_mode(&db.pool, node_id, "forced_fast").await?;
 
     let before = drain_columns(&db.pool, node_id).await?;
     assert_eq!(
@@ -754,7 +780,14 @@ async fn a_cordon_on_a_draining_node_promises_the_retry_the_reconciler_performs(
     };
     let state = kubernetes_state(&db.pool).await?;
     let actor = managing_org_admin(&db.pool).await?;
-    let node_id = insert_k8s_draining_node(&db.pool).await?;
+    let node_id = insert_k8s_node(
+        &db.pool,
+        Drain::V1 {
+            phase: "draining",
+            mode: NodeDrainMode::Gentle,
+        },
+    )
+    .await?;
 
     let (status, body) = post_drain_response(
         &state,
@@ -784,43 +817,90 @@ async fn a_cordon_on_a_draining_node_promises_the_retry_the_reconciler_performs(
     Ok(())
 }
 
-/// An undrained Kubernetes node in `drain_phase` (NULL for none), with its
-/// `node_k8s` row, under drain `engine` with `status`.
-async fn insert_k8s_node(
+/// A drain a Kubernetes node is seeded in.
+#[derive(Clone, Copy, Debug)]
+enum Drain<'a> {
+    None,
+    /// A v1 drain in `phase` with `mode`.
+    V1 {
+        phase: &'static str,
+        mode: NodeDrainMode,
+    },
+    V2(V2Drain<'a>),
+}
+
+/// A v2 drain in `phase` (`None`: undrained, its cancel pending) with no
+/// report beyond the one that moved it there and a deadline already past.
+fn v2(phase: Option<&'static str>) -> Drain<'static> {
+    Drain::V2(V2Drain {
+        phase,
+        hold_seconds: 0,
+        report: None,
+        fence: None,
+    })
+}
+
+/// A Kubernetes node with its `node_k8s` row and its EC2 instance recorded,
+/// in `drain`.
+async fn insert_k8s_node(pool: &PgPool, drain: Drain<'_>) -> TestResult<NodeId> {
+    insert_k8s_node_with(pool, drain, Some("i-0a1b2c3d")).await
+}
+
+/// [`insert_k8s_node`] with EC2 instance `instance` recorded, or none.
+async fn insert_k8s_node_with(
     pool: &PgPool,
-    drain_phase: Option<&str>,
-    engine: Option<&str>,
-    status: Option<serde_json::Value>,
+    drain: Drain<'_>,
+    instance: Option<&str>,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (
-             id, address, role, managed_by, state, drain_phase, drain_mode,
-             drain_started_at, terminate_decrement_capacity, drain_engine, drain_status
-         )
-         VALUES (
-             $1, '10.0.0.46'::INET, 'worker', 'k8s', 'registered', $2,
-             CASE WHEN $2::TEXT IS NULL OR $3::TEXT IS NOT NULL THEN NULL ELSE 'forced' END,
-             CASE WHEN $2::TEXT IS NULL THEN NULL ELSE NOW() - INTERVAL '1 hour' END,
-             false, $3, $4
-         )"
-    ))
-    .bind(node_id)
-    .bind(drain_phase)
-    .bind(engine)
-    .bind(status)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, instance_id) VALUES ($1, $2, 'i-0a1b2c3d')"
-    ))
-    .bind(node_id)
-    .bind(format!("ip-10-0-0-46-{node_id}"))
-    .execute(pool)
+    let name = format!("ip-10-0-0-46-{node_id}");
+    register_k8s(
+        pool,
+        node_id,
+        NodeRole::Worker,
+        &name,
+        "10.0.0.46",
+        instance,
+    )
     .await?;
     // A fresh heartbeat: a v2 drain starts only on a node that answers.
     upsert_from_publish(pool, &fresh_publication(node_id)).await?;
+    match drain {
+        Drain::None => {}
+        Drain::V1 { phase, mode } => {
+            let written = update_drain_columns(
+                pool,
+                node_id,
+                DrainColumnsUpdate {
+                    phase: Some(phase),
+                    set_started_at: true,
+                    clear_started_at: false,
+                    terminate_decrement_capacity: Some(false),
+                    drain_mode: Some(mode),
+                },
+            )
+            .await?;
+            if !written {
+                return Err(format!("node {node_id}'s drain wasn't written").into());
+            }
+        }
+        Drain::V2(drain) => seed_v2_drain(pool, node_id, drain).await?,
+    }
     Ok(node_id)
+}
+
+/// The node's heartbeat, gone stale a minute ago.
+async fn stale_heartbeat(pool: &PgPool, node_id: NodeId) -> TestResult {
+    pplx_space_node_status_store::test_support::upsert_snapshot(
+        pool,
+        node_id,
+        pplx_space_node_status_store::test_support::SnapshotSeed {
+            stale_in_secs: -60.0,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 /// The phase, engine, status and the drain's start in microseconds.
@@ -886,7 +966,7 @@ async fn a_v2_drain_records_its_generation_and_deadline_with_the_phase() -> Test
     let mut state = kubernetes_state(&db.pool).await?;
     state.drain_v2_enabled = true;
     let actor = managing_org_admin(&db.pool).await?;
-    let node_id = insert_k8s_node(&db.pool, None, None, None).await?;
+    let node_id = insert_k8s_node(&db.pool, Drain::None).await?;
 
     post_drain(
         &state,
@@ -1004,14 +1084,8 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
     let disabled = kubernetes_state(&db.pool).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let stale = {
-        let node_id = insert_k8s_node(&db.pool, None, None, None).await?;
-        sqlx::query(sql!(
-            "UPDATE node_status_snapshots SET stale_after = NOW() - INTERVAL '1 minute'
-              WHERE node_id = $1"
-        ))
-        .bind(node_id)
-        .execute(&db.pool)
-        .await?;
+        let node_id = insert_k8s_node(&db.pool, Drain::None).await?;
+        stale_heartbeat(&db.pool, node_id).await?;
         node_id
     };
 
@@ -1019,7 +1093,7 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
         (
             "flag off",
             &disabled,
-            insert_k8s_node(&db.pool, None, None, None).await?,
+            insert_k8s_node(&db.pool, Drain::None).await?,
             v2_request(Some(0)),
             StatusCode::BAD_REQUEST,
             Some("drain_v2_disabled"),
@@ -1035,7 +1109,7 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
         (
             "no hold",
             &enabled,
-            insert_k8s_node(&db.pool, None, None, None).await?,
+            insert_k8s_node(&db.pool, Drain::None).await?,
             v2_request(None),
             StatusCode::BAD_REQUEST,
             None,
@@ -1043,7 +1117,7 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
         (
             "a hold over a year",
             &enabled,
-            insert_k8s_node(&db.pool, None, None, None).await?,
+            insert_k8s_node(&db.pool, Drain::None).await?,
             v2_request(Some(366 * 24 * 60 * 60)),
             StatusCode::BAD_REQUEST,
             None,
@@ -1051,7 +1125,7 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
         (
             "mode forced",
             &enabled,
-            insert_k8s_node(&db.pool, None, None, None).await?,
+            insert_k8s_node(&db.pool, Drain::None).await?,
             DrainRequest {
                 mode: NodeDrainMode::Forced,
                 ..v2_request(Some(0))
@@ -1062,7 +1136,14 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
         (
             "v1 in flight",
             &enabled,
-            insert_k8s_node(&db.pool, Some("draining"), None, None).await?,
+            insert_k8s_node(
+                &db.pool,
+                Drain::V1 {
+                    phase: "draining",
+                    mode: NodeDrainMode::Forced,
+                },
+            )
+            .await?,
             v2_request(Some(0)),
             StatusCode::CONFLICT,
             None,
@@ -1070,16 +1151,7 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
         (
             "no recorded instance",
             &enabled,
-            {
-                let node_id = insert_k8s_node(&db.pool, None, None, None).await?;
-                sqlx::query(sql!(
-                    "UPDATE node_k8s SET instance_id = NULL WHERE node_id = $1"
-                ))
-                .bind(node_id)
-                .execute(&db.pool)
-                .await?;
-                node_id
-            },
+            insert_k8s_node_with(&db.pool, Drain::None, None).await?,
             v2_request(Some(0)),
             StatusCode::CONFLICT,
             Some("drain_v2_node_ineligible"),
@@ -1095,7 +1167,7 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
         (
             "a hold on a v1 drain",
             &disabled,
-            insert_k8s_node(&db.pool, None, None, None).await?,
+            insert_k8s_node(&db.pool, Drain::None).await?,
             DrainRequest {
                 engine: None,
                 ..v2_request(Some(0))
@@ -1126,7 +1198,7 @@ async fn a_v2_drain_it_cant_run_is_refused_and_writes_nothing() -> TestResult {
         );
     }
 
-    let control = insert_k8s_node(&db.pool, None, None, None).await?;
+    let control = insert_k8s_node(&db.pool, Drain::None).await?;
     post_drain(
         &disabled,
         &actor,
@@ -1168,23 +1240,34 @@ async fn a_v2_drain_at_the_evacuation_cap_is_refused_with_a_retry() -> TestResul
     // refused.
     state.drain_v2_max_evacuating = 1;
     let actor = managing_org_admin(&db.pool).await?;
-    let holding = serde_json::json!({
-        "generation": 7, "deadline_at": 4_102_444_800_i64,
-        "report": {"reported_at": 1, "evacuated_grew_at": 1,
-                   "pending": [{"sandbox_id": "a", "wait": "hold", "running": true}]},
-    });
-    let draining = insert_k8s_node(
-        &db.pool,
-        Some("draining"),
-        Some("v2"),
-        Some(holding.clone()),
-    )
-    .await?;
-    let cancelling = insert_k8s_node(&db.pool, None, Some("v2"), Some(holding.clone())).await?;
+    // Holding a running sandbox, its deadline most of a year away.
+    let report = StoredV2Report {
+        reported_at: 1,
+        evacuated_grew_at: 1,
+        pending: vec![StoredV2Pending {
+            sandbox_id: "a".into(),
+            wait: StoredV2Wait::Hold,
+            running: true,
+            reason: String::new(),
+            since: None,
+            pool_member: false,
+        }],
+        ..StoredV2Report::default()
+    };
+    let holding = |phase| {
+        Drain::V2(V2Drain {
+            phase,
+            hold_seconds: 364 * 24 * 60 * 60,
+            report: Some(&report),
+            fence: None,
+        })
+    };
+    let draining = insert_k8s_node(&db.pool, holding(Some("draining"))).await?;
+    let cancelling = insert_k8s_node(&db.pool, holding(None)).await?;
     for phase in [Some("drained"), Some("terminating")] {
-        insert_k8s_node(&db.pool, phase, Some("v2"), Some(holding.clone())).await?;
+        insert_k8s_node(&db.pool, holding(phase)).await?;
     }
-    let next = insert_k8s_node(&db.pool, None, None, None).await?;
+    let next = insert_k8s_node(&db.pool, Drain::None).await?;
 
     let before = v2_columns(&db.pool, next).await?;
     let response = apply_drain_action(
@@ -1245,18 +1328,8 @@ async fn a_v2_drain_at_the_evacuation_cap_is_refused_with_a_retry() -> TestResul
 
     // The cancel finishes on the node, and the shortened drain reaches
     // drained: their slots free.
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_engine = NULL, drain_status = NULL WHERE id = $1"
-    ))
-    .bind(cancelling)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_phase = 'drained' WHERE id = $1"
-    ))
-    .bind(draining)
-    .execute(&db.pool)
-    .await?;
+    finish_v2_cancel(&db.pool, cancelling).await?;
+    advance_v2_to_drained(&db.pool, draining).await?;
     post_drain(
         &state,
         &actor,
@@ -1286,14 +1359,16 @@ async fn undrain_of_a_v2_node_leaves_its_cancel_pending() -> TestResult {
     };
     let state = kubernetes_state(&db.pool).await?;
     let actor = managing_org_admin(&db.pool).await?;
-    let v2 = insert_k8s_node(
+    let v2 = insert_k8s_node(&db.pool, v2(Some("draining"))).await?;
+    let v1 = insert_k8s_node(
         &db.pool,
-        Some("draining"),
-        Some("v2"),
-        Some(serde_json::json!({"generation": 42, "deadline_at": 0})),
+        Drain::V1 {
+            phase: "draining",
+            mode: NodeDrainMode::Forced,
+        },
     )
     .await?;
-    let v1 = insert_k8s_node(&db.pool, Some("draining"), None, None).await?;
+    let seeded = v2_columns(&db.pool, v2).await?.2;
 
     for node_id in [v2, v1] {
         post_drain(
@@ -1308,11 +1383,7 @@ async fn undrain_of_a_v2_node_leaves_its_cancel_pending() -> TestResult {
     let (phase, engine, status, _) = v2_columns(&db.pool, v2).await?;
     assert_eq!(phase, None);
     assert_eq!(engine.as_deref(), Some("v2"));
-    assert_eq!(
-        status,
-        Some(serde_json::json!({"generation": 42, "deadline_at": 0})),
-        "no cancel key"
-    );
+    assert_eq!(status, seeded, "no cancel key");
     let (phase, engine, status, _) = v2_columns(&db.pool, v1).await?;
     assert_eq!((phase, engine, status), (None, None, None));
     Ok(())
@@ -1332,14 +1403,15 @@ async fn undrain_of_a_v2_node_leaves_its_cordon_to_the_controller() -> TestResul
     };
     let state = kubernetes_state(&db.pool).await?;
     let actor = managing_org_admin(&db.pool).await?;
-    let v2 = insert_k8s_node(
+    let v2 = insert_k8s_node(&db.pool, v2(Some("draining"))).await?;
+    let v1 = insert_k8s_node(
         &db.pool,
-        Some("draining"),
-        Some("v2"),
-        Some(serde_json::json!({"generation": 42, "deadline_at": 0})),
+        Drain::V1 {
+            phase: "draining",
+            mode: NodeDrainMode::Forced,
+        },
     )
     .await?;
-    let v1 = insert_k8s_node(&db.pool, Some("draining"), None, None).await?;
     for (node_id, expected) in [(v2, StatusCode::OK), (v1, StatusCode::BAD_GATEWAY)] {
         let (status, body) = post_drain_response(
             &state,
@@ -1357,18 +1429,7 @@ async fn undrain_of_a_v2_node_leaves_its_cordon_to_the_controller() -> TestResul
 
 /// A started sandbox row active on `node_id`.
 async fn insert_resident_sandbox(pool: &PgPool, node_id: NodeId) -> TestResult {
-    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
-    crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row(
-        pool, sandbox_id, "started",
-    )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    sandbox_on_node(pool, node_id, SandboxLifecycle::Started).await?;
     Ok(())
 }
 
@@ -1386,43 +1447,54 @@ async fn terminate_of_a_v2_node_refuses_only_on_its_phase() -> TestResult {
     };
     let actor = managing_org_admin(&db.pool).await?;
     let state = kubernetes_state(&db.pool).await?;
-    let pending = serde_json::json!({
-        "generation": 42, "deadline_at": 0,
-        "report": {"reported_at": 1, "evacuated_grew_at": 1,
-                   "pending": [{"sandbox_id": "a", "wait": "moving", "running": false}]},
-    });
-    for (case, phase, status, held, moves) in [
+    let pending = StoredV2Report {
+        reported_at: 1,
+        evacuated_grew_at: 1,
+        pending: vec![StoredV2Pending {
+            sandbox_id: "a".into(),
+            wait: StoredV2Wait::Moving,
+            running: false,
+            reason: String::new(),
+            since: None,
+            pool_member: false,
+        }],
+        ..StoredV2Report::default()
+    };
+    for (case, phase, report, held, moves) in [
         (
-            "drained, no report",
+            "drained, its report finished",
             Some("drained"),
-            serde_json::json!({"generation": 42, "deadline_at": 0}),
+            None,
             false,
             true,
         ),
         (
             "drained, a stale pending report",
             Some("drained"),
-            pending.clone(),
+            Some(&pending),
             false,
             true,
         ),
         (
             "drained, a row still naming it",
             Some("drained"),
-            serde_json::json!({"generation": 42, "deadline_at": 0}),
-            true,
-            true,
-        ),
-        ("draining", Some("draining"), pending.clone(), false, false),
-        (
-            "a cancel pending",
             None,
-            serde_json::json!({"generation": 42, "deadline_at": 0}),
-            false,
-            false,
+            true,
+            true,
         ),
+        ("draining", Some("draining"), Some(&pending), false, false),
+        ("a cancel pending", None, None, false, false),
     ] {
-        let node_id = insert_k8s_node(&db.pool, phase, Some("v2"), Some(status)).await?;
+        let node_id = insert_k8s_node(
+            &db.pool,
+            Drain::V2(V2Drain {
+                phase,
+                hold_seconds: 0,
+                report,
+                fence: None,
+            }),
+        )
+        .await?;
         if held {
             insert_resident_sandbox(&db.pool, node_id).await?;
         }
@@ -1463,13 +1535,7 @@ async fn a_drain_over_a_pending_v2_cancel_is_refused() -> TestResult {
     state.drain_v2_enabled = true;
     let disabled = kubernetes_state(&db.pool).await?;
     let actor = managing_org_admin(&db.pool).await?;
-    let node_id = insert_k8s_node(
-        &db.pool,
-        None,
-        Some("v2"),
-        Some(serde_json::json!({"generation": 42, "deadline_at": 0})),
-    )
-    .await?;
+    let node_id = insert_k8s_node(&db.pool, v2(None)).await?;
     let before = v2_columns(&db.pool, node_id).await?;
     let v1_requests = || {
         [
@@ -1511,12 +1577,7 @@ async fn a_drain_over_a_pending_v2_cancel_is_refused() -> TestResult {
         }
         assert_eq!(v2_columns(&db.pool, node_id).await?, before, "wrote");
     }
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_engine = NULL, drain_status = NULL WHERE id = $1"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    finish_v2_cancel(&db.pool, node_id).await?;
     post_drain(
         &state,
         &actor,
@@ -1567,12 +1628,16 @@ async fn a_v1_drain_is_refused_only_while_v2_is_on() -> TestResult {
             Some(pplx_space_node_drain::NodeDrainEngine::V1),
         ),
     ];
-    let in_flight = insert_k8s_node(&db.pool, Some("draining"), None, None).await?;
+    let in_flight = insert_k8s_node(
+        &db.pool,
+        Drain::V1 {
+            phase: "draining",
+            mode: NodeDrainMode::Forced,
+        },
+    )
+    .await?;
     for (case, node_id) in [
-        (
-            "undrained",
-            insert_k8s_node(&db.pool, None, None, None).await?,
-        ),
+        ("undrained", insert_k8s_node(&db.pool, Drain::None).await?),
         ("a v1 drain in flight", in_flight),
     ] {
         for request in requests.clone() {
@@ -1621,7 +1686,7 @@ async fn a_v1_drain_is_refused_only_while_v2_is_on() -> TestResult {
     );
 
     for request in requests {
-        let node_id = insert_k8s_node(&db.pool, None, None, None).await?;
+        let node_id = insert_k8s_node(&db.pool, Drain::None).await?;
         post_drain(&disabled, &actor, node_id, DrainAction::Drain, request).await;
         let (phase, engine, status, _) = v2_columns(&db.pool, node_id).await?;
         assert_eq!(
@@ -1804,14 +1869,8 @@ async fn a_stale_heartbeat_refusal_says_retry_after_a_minute() -> TestResult {
     let mut state = kubernetes_state(&db.pool).await?;
     state.drain_v2_enabled = true;
     let actor = managing_org_admin(&db.pool).await?;
-    let node_id = insert_k8s_node(&db.pool, None, None, None).await?;
-    sqlx::query(sql!(
-        "UPDATE node_status_snapshots SET stale_after = NOW() - INTERVAL '1 minute'
-          WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    let node_id = insert_k8s_node(&db.pool, Drain::None).await?;
+    stale_heartbeat(&db.pool, node_id).await?;
     let response = apply_drain_action(
         State(state),
         Extension(AuthUser(actor)),
@@ -1840,25 +1899,30 @@ async fn a_node_reads_back_its_drain_even_when_the_status_is_malformed() -> Test
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    for (status, readable) in [
-        (
-            serde_json::json!({"generation": 42, "deadline_at": 0,
-                "report": {"reported_at": 1, "evacuated_grew_at": 1}}),
-            true,
-        ),
-        (serde_json::json!({"generation": "forty-two"}), false),
+    // A status this build reads, and one a newer release wrote that it
+    // doesn't.
+    for (newer, readable) in [
+        (None, true),
+        (Some(serde_json::json!({"generation": "forty-two"})), false),
     ] {
-        let node_id =
-            insert_k8s_node(&db.pool, Some("drained"), Some("v2"), Some(status.clone())).await?;
+        let node_id = insert_k8s_node(&db.pool, v2(Some("drained"))).await?;
+        let generation = v2_columns(&db.pool, node_id)
+            .await?
+            .2
+            .and_then(|status| status["generation"].as_u64())
+            .ok_or("the seeded drain has a generation")?;
+        if let Some(status) = &newer {
+            newer_drain_engine(&db.pool, node_id, "v2", status).await?;
+        }
         let row = super::AdminNodeStore::new(db.pool.clone())
             .fetch(node_id)
             .await?
             .ok_or("the node reads back")?;
         let response = super::admin_node_response(row, None, None);
         assert_eq!(response.drain_engine.as_deref(), Some("v2"));
-        assert_eq!(response.drain.is_some(), readable, "{status}");
+        assert_eq!(response.drain.is_some(), readable, "{newer:?}");
         if let Some(drain) = response.drain {
-            assert_eq!(drain.generation, 42);
+            assert_eq!(drain.generation, generation);
             assert!(drain.pending.is_empty() && drain.blocked.is_empty());
         }
     }
@@ -1903,16 +1967,28 @@ async fn undrain_of_a_terminating_v2_node_runs_only_before_the_fence() -> TestRe
     };
     let state = kubernetes_state(&db.pool).await?;
     let actor = managing_org_admin(&db.pool).await?;
-    let unfenced = serde_json::json!({"generation": 42, "deadline_at": 0});
-    let mut fenced = unfenced.clone();
-    fenced["terminate_instance"] = serde_json::json!("i-0a1b2c3d");
-    for (case, engine, status, undrains) in [
-        ("unfenced v2", Some("v2"), Some(unfenced.clone()), true),
-        ("fenced v2", Some("v2"), Some(fenced.clone()), false),
-        ("v1", None, None, false),
+    let terminating = |fence| {
+        Drain::V2(V2Drain {
+            phase: Some("terminating"),
+            hold_seconds: 0,
+            report: None,
+            fence,
+        })
+    };
+    for (case, drain, undrains) in [
+        ("unfenced v2", terminating(None), true),
+        ("fenced v2", terminating(Some("i-0a1b2c3d")), false),
+        (
+            "v1",
+            Drain::V1 {
+                phase: "terminating",
+                mode: NodeDrainMode::Forced,
+            },
+            false,
+        ),
     ] {
-        let node_id =
-            insert_k8s_node(&db.pool, Some("terminating"), engine, status.clone()).await?;
+        let node_id = insert_k8s_node(&db.pool, drain).await?;
+        let status = v2_columns(&db.pool, node_id).await?.2;
         let answer = post_drain(
             &state,
             &actor,
@@ -2046,20 +2122,19 @@ async fn a_v2_drain_of_a_builder_is_refused() -> TestResult {
     let probe = CountedPreview::listing(&[]);
     state.v2_drain_probe = probe.clone();
     let actor = managing_org_admin(&db.pool).await?;
-    let builder = insert_k8s_node(&db.pool, None, None, None).await?;
-    update_registered_node(
+    let builder = NodeId::new();
+    // A builder Node, registered as the node controller registers one,
+    // with a fresh heartbeat.
+    register_k8s(
         &db.pool,
         builder,
-        SubstrateKind::Kubernetes,
-        &RegistryNodeUpdate {
-            address: None,
-            role: Some(NodeRole::Builder),
-            state: None,
-            stamp_heartbeat: false,
-        },
+        NodeRole::Builder,
+        &format!("ip-10-0-0-46-{builder}"),
+        "10.0.0.46",
+        Some("i-0a1b2c3d"),
     )
-    .await?
-    .ok_or("no Kubernetes node to make a builder")?;
+    .await?;
+    upsert_from_publish(&db.pool, &fresh_publication(builder)).await?;
 
     let before = v2_columns(&db.pool, builder).await?;
     let (status, body) = post_drain_response(
@@ -2115,14 +2190,8 @@ async fn uncordon_is_refused_while_a_v2_cancel_is_pending() -> TestResult {
     };
     let state = kubernetes_state(&db.pool).await?;
     let actor = managing_org_admin(&db.pool).await?;
-    let cancelling = insert_k8s_node(
-        &db.pool,
-        None,
-        Some("v2"),
-        Some(serde_json::json!({"generation": 42, "deadline_at": 0})),
-    )
-    .await?;
-    let undrained = insert_k8s_node(&db.pool, None, None, None).await?;
+    let cancelling = insert_k8s_node(&db.pool, v2(None)).await?;
+    let undrained = insert_k8s_node(&db.pool, Drain::None).await?;
 
     let (status, body) = post_drain_response(
         &state,
@@ -2159,13 +2228,7 @@ async fn uncordon_is_refused_while_a_v2_cancel_is_pending() -> TestResult {
     // A v2 drain in a phase isn't a cancel pending: its uncordon gets the
     // transition's own conflict, which names `:undrain`, and reaches no
     // substrate.
-    let draining = insert_k8s_node(
-        &db.pool,
-        Some("draining"),
-        Some("v2"),
-        Some(serde_json::json!({"generation": 43, "deadline_at": 0})),
-    )
-    .await?;
+    let draining = insert_k8s_node(&db.pool, v2(Some("draining"))).await?;
     let (status, body) = post_drain_response(
         &state,
         &actor,
@@ -2210,7 +2273,8 @@ async fn every_engine_decision_refuses_a_drain_engine_this_build_doesnt_know() -
                 .map(|status| (phase, status))
             })
         {
-            let node_id = insert_k8s_node(&db.pool, phase, Some("v9"), Some(status)).await?;
+            let node_id = insert_k8s_node(&db.pool, v2(phase)).await?;
+            newer_drain_engine(&db.pool, node_id, "v9", &status).await?;
             let before = v2_columns(&db.pool, node_id).await?;
             for (action, request) in [
                 (DrainAction::Drain, DrainRequest::default()),
@@ -2296,7 +2360,7 @@ async fn a_failed_stopped_read_is_not_a_stopped_refusal() -> TestResult {
         pending: pplx_space_sandbox_model::SandboxId::new().to_string(),
     });
     let actor = managing_org_admin(&db.pool).await?;
-    let node_id = insert_k8s_node(&db.pool, None, None, None).await?;
+    let node_id = insert_k8s_node(&db.pool, Drain::None).await?;
 
     let before = v2_columns(&db.pool, node_id).await?;
     let (status, body) = post_drain_response(
@@ -2317,27 +2381,6 @@ async fn a_failed_stopped_read_is_not_a_stopped_refusal() -> TestResult {
     Ok(())
 }
 
-/// A sandbox in `lifecycle` whose active node is `node_id`.
-async fn insert_homed_sandbox(
-    pool: &PgPool,
-    node_id: NodeId,
-    lifecycle: &str,
-) -> TestResult<pplx_space_sandbox_model::SandboxId> {
-    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
-    crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row(
-        pool, sandbox_id, lifecycle,
-    )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    Ok(sandbox_id)
-}
-
 /// The start of a v2 drain asks the node's preview what it holds, and is a
 /// 409 that writes nothing when the preview lists a sandbox Postgres holds
 /// stopped, naming the count and how to clear it. Once that sandbox is
@@ -2353,9 +2396,9 @@ async fn a_v2_drain_of_a_node_holding_a_stopped_sandbox_is_refused() -> TestResu
     let mut state = kubernetes_state(&db.pool).await?;
     state.drain_v2_enabled = true;
     let actor = managing_org_admin(&db.pool).await?;
-    let node_id = insert_k8s_node(&db.pool, None, None, None).await?;
-    let stopped = insert_homed_sandbox(&db.pool, node_id, "stopped").await?;
-    let running = insert_homed_sandbox(&db.pool, node_id, "started").await?;
+    let node_id = insert_k8s_node(&db.pool, Drain::None).await?;
+    let stopped = sandbox_on_node(&db.pool, node_id, SandboxLifecycle::Stopped).await?;
+    let running = sandbox_on_node(&db.pool, node_id, SandboxLifecycle::Started).await?;
     let probe = CountedPreview::listing(&[running, stopped]);
     state.v2_drain_probe = probe.clone();
 
@@ -2425,8 +2468,8 @@ async fn a_v2_drain_follows_the_nodes_preview_not_a_stale_stopped_row() -> TestR
     for (case, fails) in [("a stale stopped row", false), ("a failed preview", true)] {
         let mut state = kubernetes_state(&db.pool).await?;
         state.drain_v2_enabled = true;
-        let node_id = insert_k8s_node(&db.pool, None, None, None).await?;
-        let stale = insert_homed_sandbox(&db.pool, node_id, "stopped").await?;
+        let node_id = insert_k8s_node(&db.pool, Drain::None).await?;
+        let stale = sandbox_on_node(&db.pool, node_id, SandboxLifecycle::Stopped).await?;
         let probe = std::sync::Arc::new(CountedPreview {
             pending: if fails {
                 vec![stale.to_string()]
@@ -2481,34 +2524,7 @@ async fn insert_pinned_local_only(
     pool: &PgPool,
     node_id: NodeId,
 ) -> TestResult<pplx_space_sandbox_model::SandboxId> {
-    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
-    crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row(
-        pool,
-        sandbox_id,
-        "suspended",
-    )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    Ok(sandbox_id)
-}
-
-/// Gives `node_id` a `node_k8s` row, so its admin row names its Kubernetes
-/// node.
-async fn name_k8s_node(pool: &PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(format!("ip-10-0-0-44-{node_id}"))
-    .execute(pool)
-    .await?;
-    Ok(())
+    sandbox_on_node(pool, node_id, SandboxLifecycle::Suspended).await
 }
 
 /// Swaps `state`'s substrate for one whose pod cache holds a ready node-api
@@ -2587,7 +2603,6 @@ async fn force_upload_is_refused_under_a_v2_drain_and_runs_under_v1() -> TestRes
     let mut state = kubernetes_state(&db.pool).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
-    let v2_status = || Some(serde_json::json!({"generation": 42, "deadline_at": 0}));
 
     for (case, phase) in [
         ("v2 draining", Some("draining")),
@@ -2595,7 +2610,7 @@ async fn force_upload_is_refused_under_a_v2_drain_and_runs_under_v1() -> TestRes
         ("v2 terminating", Some("terminating")),
         ("v2 cancel pending", None),
     ] {
-        let node_id = insert_k8s_node(&db.pool, phase, Some("v2"), v2_status()).await?;
+        let node_id = insert_k8s_node(&db.pool, v2(phase)).await?;
         let sandbox_id = insert_pinned_local_only(&db.pool, node_id).await?;
         reach_worker(&mut state, &db.pool, node_id, &worker).await?;
         let (status, body) = post_force_upload(&state, &actor, node_id).await?;
@@ -2610,19 +2625,22 @@ async fn force_upload_is_refused_under_a_v2_drain_and_runs_under_v1() -> TestRes
         );
     }
 
-    for (case, phase, mode, runs) in [
-        ("v1 drained", Some("drained"), Some("gentle"), true),
-        ("v1 forced draining", Some("draining"), Some("forced"), true),
+    let v1 = |phase, mode| Drain::V1 { phase, mode };
+    for (case, drain, runs) in [
+        ("v1 drained", v1("drained", NodeDrainMode::Gentle), true),
+        (
+            "v1 forced draining",
+            v1("draining", NodeDrainMode::Forced),
+            true,
+        ),
         (
             "v1 gentle draining",
-            Some("draining"),
-            Some("gentle"),
+            v1("draining", NodeDrainMode::Gentle),
             false,
         ),
-        ("no drain", None, None, false),
+        ("no drain", Drain::None, false),
     ] {
-        let node_id = insert_node(&db.pool, phase, mode, false).await?;
-        name_k8s_node(&db.pool, node_id).await?;
+        let node_id = insert_k8s_node(&db.pool, drain).await?;
         let sandbox_id = insert_pinned_local_only(&db.pool, node_id).await?;
         reach_worker(&mut state, &db.pool, node_id, &worker).await?;
         let (status, body) = post_force_upload(&state, &actor, node_id).await?;

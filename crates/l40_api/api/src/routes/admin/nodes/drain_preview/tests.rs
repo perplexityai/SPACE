@@ -260,28 +260,32 @@ async fn insert_node_with(
     instance: bool,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    register_node(
-        pool,
-        node_id,
-        &RegistryNodeWrite {
-            address: Some("10.0.0.47"),
-            role: NodeRole::parse(role)?,
-            managed_by: SubstrateKind::parse(managed_by)?,
-            state: Some("registered"),
-            stamp_heartbeat: false,
-        },
-    )
-    .await?;
-    if managed_by == "k8s" {
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name, instance_id) VALUES ($1, $2, $3)"
-        ))
-        .bind(node_id)
-        .bind(name)
-        .bind(instance.then(|| format!("i-{node_id}")))
-        .execute(pool)
+    let role = NodeRole::parse(role)?;
+    if SubstrateKind::parse(managed_by)? == SubstrateKind::Kubernetes {
+        // An instance ID of the node's own, so no two nodes share one.
+        let instance_id = format!("i-{:017x}", node_id.as_uuid().as_u128() & ((1 << 68) - 1));
+        super::super::tests::register_k8s(
+            pool,
+            node_id,
+            role,
+            name,
+            "10.0.0.47",
+            instance.then_some(instance_id.as_str()),
+        )
         .await?;
     } else {
+        register_node(
+            pool,
+            node_id,
+            &RegistryNodeWrite {
+                address: Some("10.0.0.47"),
+                role,
+                managed_by: SubstrateKind::Space,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?;
         pplx_space_direct_store::nodes::register(
             pool,
             node_id,
@@ -1043,14 +1047,16 @@ async fn a_node_with_a_v2_drain_recorded_is_not_previewed() -> TestResult {
     ] {
         let node = insert_node(pool, "worker", "k8s", name).await?;
         if name != "idle" {
-            sqlx::query(sql!(
-                "UPDATE nodes SET drain_phase = $2, drain_engine = 'v2',
-                                  drain_status = '{\"generation\": 1, \"deadline_at\": 0}'::JSONB
-                  WHERE id = $1"
-            ))
-            .bind(node)
-            .bind(phase)
-            .execute(pool)
+            super::super::tests::seed_v2_drain(
+                pool,
+                node,
+                super::super::tests::V2Drain {
+                    phase,
+                    hold_seconds: 0,
+                    report: None,
+                    fence: None,
+                },
+            )
             .await?;
         }
         let (status, body) = answer_of(
@@ -1147,18 +1153,29 @@ impl V2DrainProbe for SealedOnceDeleted {
                 .substrate_node_id
                 .as_deref()
                 .expect("a Kubernetes node");
-            let node_id: NodeId = sqlx::query_scalar(sql!(
-                "DELETE FROM node_k8s WHERE k8s_node_name = $1 RETURNING node_id"
-            ))
-            .bind(name)
-            .fetch_one(&state.pool)
+            // As node drain's delete of a gone node's row: the node has no
+            // heartbeat and nothing names it.
+            let node_id = pplx_space_node_registration_store::lookup::worker_for_k8s_node_name(
+                &state.pool,
+                name,
+            )
             .await
-            .expect("delete the node's node_k8s row");
-            sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
-                .bind(node_id)
-                .execute(&state.pool)
+            .expect("look the node up")
+            .expect("the node is registered");
+            let mut tx = state.pool.begin().await.expect("begin");
+            let deleted =
+                pplx_space_node_registration_store::guarded_delete::delete_unreferenced_stale_node(
+                    &mut *tx,
+                    node_id,
+                    SubstrateKind::Kubernetes,
+                    Some(name),
+                )
                 .await
                 .expect("delete the node's row");
+            tx.commit().await.expect("commit");
+            deleted
+                .then_some(())
+                .expect("the node's row wasn't deleted");
             Err(DrainPreviewError::Sealed(
                 "node activations are sealed (generation 7)".to_owned(),
             ))

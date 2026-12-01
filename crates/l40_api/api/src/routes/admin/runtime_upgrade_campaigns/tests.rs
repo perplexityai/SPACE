@@ -6,8 +6,7 @@ use pplx_space_content_digest::Digest;
 use pplx_space_runtime_upgrade_campaign_store::test_support::{
     CampaignSeed, insert_campaign, insert_campaign_with_kind,
 };
-use pplx_space_runtime_upgrade_campaign_store::{CampaignPhase, ItemPhase, SubjectKind};
-use pplx_space_sql_locator::sql;
+use pplx_space_runtime_upgrade_campaign_store::{CampaignPhase, ItemError, ItemPhase, SubjectKind};
 use serde_json::{Value, json};
 
 use super::*;
@@ -64,7 +63,10 @@ async fn action(
     .await
 }
 
-/// Seed `count` items of `campaign` in `phase`.
+/// Bring `count` new items of `campaign` to `phase` as its driver does:
+/// recorded pending, leased for ten minutes, and finished with that outcome.
+/// A lease takes any of the campaign's pending items, which is the same
+/// count.
 async fn items(
     h: &AdminRouterHarness,
     campaign: CampaignId,
@@ -72,17 +74,86 @@ async fn items(
     phase: ItemPhase,
     count: usize,
 ) -> TestResult {
-    for _ in 0..count {
-        sqlx::query(sql!(
-            "INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase)
-             VALUES ($1, $2, $3, $4)"
-        ))
-        .bind(campaign)
-        .bind(kind.as_str())
-        .bind(uuid::Uuid::now_v7())
-        .bind(phase.as_str())
-        .execute(&h.db.pool)
-        .await?;
+    let db = Db::from(h.db.pool.clone());
+    let subjects: Vec<_> = (0..count).map(|_| uuid::Uuid::now_v7()).collect();
+    if store::insert_pending(&db, campaign, kind, &subjects, 3).await? != u64::try_from(count)? {
+        return Err(format!("{campaign} didn't take {count} pending items").into());
+    }
+    let outcome = match phase {
+        ItemPhase::Pending => return Ok(()),
+        ItemPhase::InFlight => None,
+        ItemPhase::Done => Some(store::ItemOutcome::Done),
+        ItemPhase::Failed => Some(store::ItemOutcome::Failed(ItemError::new("seeded"))),
+        ItemPhase::Skipped => Some(store::ItemOutcome::Skipped(ItemError::new("seeded"))),
+    };
+    let leased = store::lease_items(
+        &db,
+        campaign,
+        std::time::Duration::from_secs(600),
+        u32::try_from(count)?,
+    )
+    .await?;
+    if leased.len() != count {
+        return Err(format!("{campaign} leased {} of {count} items", leased.len()).into());
+    }
+    for item in leased.iter().filter(|_| outcome.is_some()) {
+        if !store::finish_item(&h.db.pool, item, outcome.as_ref().unwrap()).await? {
+            return Err(format!("{campaign} lost an item's lease").into());
+        }
+    }
+    Ok(())
+}
+
+/// Have a registered worker's build certify the upgrade edge `from → to`, as
+/// its node-state publication does, so the catalog lists the edge on
+/// `from`'s row.
+async fn certify_edge(
+    h: &AdminRouterHarness,
+    from: EnvironmentReference,
+    to: EnvironmentReference,
+) -> TestResult {
+    use pplx_space_runtime_environment_catalog_store::{
+        CatalogIdentity, CertificationOutcome, CertifiedEnvironment, record_node_certifications,
+    };
+
+    let node = pplx_space_accounts::NodeId::new();
+    crate::routes::admin::test_fixtures::seed_node(
+        &h.db.pool,
+        node,
+        "10.0.0.90",
+        pplx_space_node_model::NodeRole::Worker,
+        pplx_space_node_model::SubstrateKind::Space,
+        "ready",
+    )
+    .await?;
+    let source = CertifiedEnvironment {
+        reference: from,
+        identity: Some(CatalogIdentity {
+            runtime: "firecracker".to_owned(),
+            runtime_version: "1.17.0".to_owned(),
+            kernel_version: "6.1.155".to_owned(),
+            state_format_name: "firecracker-snapshot".to_owned(),
+            state_format_version: "12.0.0".to_owned(),
+        }),
+        version_sort_key: Some(pplx_space_execution_spec::VersionSortKey::new(vec![
+            1, 17, 0,
+        ])?),
+        upgrade_edges: [to].into(),
+        memory_edges: Default::default(),
+    };
+    // The build knows the target too, or it would abstain on the edge.
+    let target = CertifiedEnvironment {
+        reference: to,
+        identity: None,
+        version_sort_key: None,
+        upgrade_edges: Default::default(),
+        memory_edges: Default::default(),
+    };
+    let mut tx = h.db.pool.begin().await?;
+    let outcome = record_node_certifications(&mut *tx, node, &[source, target]).await?;
+    tx.commit().await?;
+    if outcome != CertificationOutcome::Recorded {
+        return Err(format!("the certification was {outcome:?}").into());
     }
     Ok(())
 }
@@ -301,17 +372,20 @@ async fn a_resume_at_the_failure_budget_needs_retry_failed() -> TestResult {
     let Some(h) = driven().await? else {
         return Ok(());
     };
+    // Rolling until its second failure, when the reconciler pauses it.
     let campaign = insert_campaign(
         &h.db.pool,
         CampaignSeed {
-            phase: CampaignPhase::Paused,
             failure_budget: 2,
             ..CampaignSeed::default()
         },
     )
     .await?;
-    items(&h, campaign, SubjectKind::Sandbox, ItemPhase::Failed, 2).await?;
     items(&h, campaign, SubjectKind::Sandbox, ItemPhase::Done, 1).await?;
+    items(&h, campaign, SubjectKind::Sandbox, ItemPhase::Failed, 2).await?;
+    if !store::pause_if_over_budget(&Db::from(h.db.pool.clone()), campaign).await? {
+        return Err("the campaign at its failure budget didn't pause".into());
+    }
 
     let (status, body) = action(&h, campaign, "resume", None, json!({"reason": "fixed"})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -423,18 +497,7 @@ async fn a_sandbox_campaign_without_an_edge_reports_its_pending_items_stranded()
     assert_eq!(read().await, json!(3), "no catalog row, so no edge");
 
     let seed = CampaignSeed::default();
-    sqlx::query(sql!(
-        "INSERT INTO runtime_environments (
-             environment_ref, runtime, runtime_version, version_sort_key,
-             kernel_version, state_format_name, state_format_version, upgrade_edges
-         )
-         VALUES ($1, 'firecracker', '1.17.0', '{1,17,0}', '6.1.155',
-                 'firecracker-snapshot', '12.0.0', ARRAY[$2])"
-    ))
-    .bind(seed.from.to_string())
-    .bind(seed.to.to_string())
-    .execute(&h.db.pool)
-    .await?;
+    certify_edge(&h, seed.from, seed.to).await?;
     assert_eq!(read().await, json!(0));
 
     // A list page answers each campaign for its own edge: a finished sandbox
@@ -449,12 +512,17 @@ async fn a_sandbox_campaign_without_an_edge_reports_its_pending_items_stranded()
         &h.db.pool,
         CampaignSeed {
             from: environment(7),
-            phase: CampaignPhase::Aborted,
             ..CampaignSeed::default()
         },
     )
     .await?;
     items(&h, finished, SubjectKind::Sandbox, ItemPhase::Pending, 1).await?;
+    store::abort_campaign(
+        &Db::from(h.db.pool.clone()),
+        finished,
+        &store::PhaseChange::default(),
+    )
+    .await?;
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let uncertified = insert_campaign(
         &h.db.pool,
@@ -697,26 +765,24 @@ async fn an_abort_ends_a_running_campaign_and_frees_its_source() -> TestResult {
     let (status, body) = start(&h, start_body("sandboxes", 1)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let campaign = CampaignId(body["id"].as_str().unwrap().parse()?);
-    // One item in flight under a live lease, one done.
-    sqlx::query(sql!(
-        "INSERT INTO runtime_upgrade_items (
-             campaign_id, subject_kind, subject_id, phase, attempts, lease_token,
-             lease_expires_at
-         )
-         VALUES ($1, 'sandbox', $2, 'in_flight', 1, $3, now() + interval '10 minutes')"
-    ))
-    .bind(campaign)
-    .bind(uuid::Uuid::now_v7())
-    .bind(uuid::Uuid::now_v7())
-    .execute(&h.db.pool)
-    .await?;
+    // One item done, then one in flight under a live lease. The canary
+    // leases nothing once an item is done, so the operator resumes it to
+    // rolling first, at generation 1.
     items(&h, campaign, SubjectKind::Sandbox, ItemPhase::Done, 1).await?;
+    store::resume_campaign(
+        &Db::from(h.db.pool.clone()),
+        campaign,
+        &store::PhaseChange::default(),
+        false,
+    )
+    .await?;
+    items(&h, campaign, SubjectKind::Sandbox, ItemPhase::InFlight, 1).await?;
 
-    let (status, body) = action(&h, campaign, "abort", Some("0"), json!({"reason": "0-day"})).await;
+    let (status, body) = action(&h, campaign, "abort", Some("1"), json!({"reason": "0-day"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body,
-        json!({"id": campaign.to_string(), "phase": "aborted", "generation": 1, "retried": 0, "draining": 1})
+        json!({"id": campaign.to_string(), "phase": "aborted", "generation": 2, "retried": 0, "draining": 1})
     );
     let (_, read) = h
         .as_operator(
@@ -737,10 +803,21 @@ async fn an_abort_ends_a_running_campaign_and_frees_its_source() -> TestResult {
     // A new start for the same source succeeds at once.
     let (status, body) = start(&h, start_body("sandboxes", 1)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["phase"], "canary", "{body}");
+    let canary = CampaignId(body["id"].as_str().unwrap().parse()?);
     // And the aborted one stays aborted.
     let (status, body) = action(&h, campaign, "abort", None, json!({"reason": "again"})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_error_contains(&body, "final");
+
+    // A canary aborts the same way, its one leased item left to drain.
+    items(&h, canary, SubjectKind::Sandbox, ItemPhase::InFlight, 1).await?;
+    let (status, body) = action(&h, canary, "abort", Some("0"), json!({"reason": "0-day"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"id": canary.to_string(), "phase": "aborted", "generation": 1, "retried": 0, "draining": 1})
+    );
     Ok(())
 }
 

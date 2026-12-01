@@ -12,7 +12,6 @@ use pplx_space_db_test_fixtures::{
     TestDb, TestDbResult, insert_pool_slot_receipt, insert_ready_worker_node, pg_test_db,
 };
 use pplx_space_public_api::PublicSandboxId;
-use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -594,12 +593,20 @@ async fn the_sandbox_read_names_a_kubernetes_pool_slot() -> TestDbResult<()> {
         .await?;
     }
     insert_pool_slot_receipt(&harness.pool, slot, "ready").await?;
-    let pool_id: Uuid = sqlx::query_scalar(sql!(
-        "SELECT config_id FROM kubernetes_pool_slots WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(slot)
-    .fetch_one(&harness.pool)
-    .await?;
+    // The receipt's pool is the one config the fixture names after the slot.
+    let fixture_template = format!("pool-receipt-{}", slot.as_uuid().simple());
+    let configs: Vec<Uuid> = pplx_space_cluster_pool::WarmPoolStore::new(
+        pplx_space_postgres_pool::Db::from(harness.pool.clone()),
+    )
+    .list_configs_with_counts()
+    .await?
+    .into_iter()
+    .filter(|config| config.template_name == fixture_template)
+    .map(|config| config.id)
+    .collect();
+    let [pool_id] = configs[..] else {
+        return Err(format!("{} pools serve the receipt's template", configs.len()).into());
+    };
 
     let (status, body) = harness
         .get(&format!("/sandboxes/{}", PublicSandboxId::from(slot)))

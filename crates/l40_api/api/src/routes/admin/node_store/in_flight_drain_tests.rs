@@ -11,8 +11,10 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::try_pg_test_db;
-use pplx_space_node_model::NodeDrainMode;
+use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::drain_write;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -30,41 +32,102 @@ struct DrainColumns {
     decrement_capacity: bool,
 }
 
-/// A node already draining, with `drain_started_at` deliberately backdated and
-/// a `drain_last_error` left over from a failed cordon.
+/// A node already draining, as a `:drain` leaves it, with a
+/// `drain_last_error` left over from a failed cordon.
 ///
-/// `mode` is `Option` so one fixture covers the NULL column too — the state of
-/// every node drained before drain modes existed, and the case most likely to
-/// meet an escalation in a live cluster.
-///
-/// `replace_after_terminate` mirrors the `:drain` request flag: `false` is what
+/// `mode` is the mode the `:drain` asked for. `replace_after_terminate`
+/// mirrors the request flag: `false` is what
 /// `space-admin-cli drain-node --no-replace-after-terminate` persists as
 /// `terminate_decrement_capacity = true`, the value a blue-green shrink depends
 /// on.
 async fn insert_draining_node(
     pool: &PgPool,
-    mode: Option<&str>,
+    mode: NodeDrainMode,
     replace_after_terminate: bool,
 ) -> TestResult<NodeId> {
-    let node_id = NodeId::new();
+    let node_id = register_draining_candidate(pool).await?;
+    let drained = drain_write::update_drain_columns(
+        pool,
+        node_id,
+        drain_write::DrainColumnsUpdate {
+            phase: Some(NodeDrainPhase::Draining.as_str()),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: Some(!replace_after_terminate),
+            drain_mode: Some(mode),
+        },
+    )
+    .await?;
+    if !drained {
+        return Err(format!("{node_id}'s drain wasn't recorded").into());
+    }
+    record_cordon_failure(pool, node_id).await?;
+    Ok(node_id)
+}
+
+/// A node draining with no `drain_mode`, as a node drained before drain
+/// modes existed would be (no writer in this history makes one): no writer
+/// in this build starts a legacy drain without a mode.
+async fn insert_modeless_draining_node(pool: &PgPool) -> TestResult<NodeId> {
+    let node_id = register_draining_candidate(pool).await?;
     sqlx::query(sql!(
-        "INSERT INTO nodes (
-             id, address, role, managed_by, state,
-             drain_phase, drain_mode, drain_started_at, drain_last_error,
-             terminate_decrement_capacity
-         )
-         VALUES (
-             $1, '10.0.0.21'::INET, 'worker', 'space', 'registered',
-             'draining', $2, NOW() - INTERVAL '6 hours', 'cordon patch failed',
-             $3
-         )"
+        "UPDATE nodes
+         SET drain_phase = 'draining', drain_mode = NULL, drain_started_at = NOW(),
+             terminate_decrement_capacity = FALSE
+         WHERE id = $1"
     ))
     .bind(node_id)
-    .bind(mode)
-    .bind(!replace_after_terminate)
     .execute(pool)
     .await?;
+    record_cordon_failure(pool, node_id).await?;
     Ok(node_id)
+}
+
+/// A node draining under a `drain_mode` this build can't parse, as a newer
+/// build's mode is left when a rollback brings this build back mid-drain.
+async fn insert_unparseable_draining_node(pool: &PgPool) -> TestResult<NodeId> {
+    let node_id = register_draining_candidate(pool).await?;
+    sqlx::query(sql!(
+        "UPDATE nodes
+         SET drain_phase = 'draining', drain_mode = 'forced_fast', drain_started_at = NOW(),
+             terminate_decrement_capacity = FALSE
+         WHERE id = $1"
+    ))
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    record_cordon_failure(pool, node_id).await?;
+    Ok(node_id)
+}
+
+async fn register_draining_candidate(pool: &PgPool) -> TestResult<NodeId> {
+    let node_id = NodeId::new();
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("10.0.0.21"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(node_id)
+}
+
+/// Record a failed cordon, as the drain reconciler does, and check the drain
+/// was stamped: an unstamped `drain_started_at` would let the age checks
+/// below compare `None` with `None`.
+async fn record_cordon_failure(pool: &PgPool, node_id: NodeId) -> TestResult {
+    if !drain_write::set_drain_last_error(pool, node_id, "cordon patch failed").await? {
+        return Err(format!("{node_id} has no row to record the error on").into());
+    }
+    if drain_columns(pool, node_id).await?.started_at.is_none() {
+        return Err(format!("{node_id}'s drain has no start time").into());
+    }
+    Ok(())
 }
 
 async fn drain_columns(pool: &PgPool, node_id: NodeId) -> TestResult<DrainColumns> {
@@ -92,7 +155,7 @@ async fn escalation_rewrites_the_mode_and_keeps_the_drains_age() -> TestResult {
         return Ok(());
     };
     let pool = &db.pool;
-    let node_id = insert_draining_node(pool, Some("gentle"), true).await?;
+    let node_id = insert_draining_node(pool, NodeDrainMode::Gentle, true).await?;
     let before = drain_columns(pool, node_id).await?;
     // The `last_error` assertion below is an assertion of absence, so the
     // fixture has to make a presence possible first — otherwise it would hold
@@ -151,7 +214,11 @@ async fn escalation_overwrites_any_prior_mode_and_keeps_the_age() -> TestResult 
     };
     let pool = &db.pool;
     for prior in [Some("gentle"), Some("forced"), None] {
-        let node_id = insert_draining_node(pool, prior, true).await?;
+        let node_id = match prior {
+            Some("gentle") => insert_draining_node(pool, NodeDrainMode::Gentle, true).await?,
+            Some("forced") => insert_draining_node(pool, NodeDrainMode::Forced, true).await?,
+            _ => insert_modeless_draining_node(pool).await?,
+        };
         let before = drain_columns(pool, node_id).await?;
         assert_eq!(before.mode.as_deref(), prior, "fixture must seed {prior:?}");
 
@@ -190,7 +257,8 @@ async fn the_in_flight_write_never_moves_the_replacement_intent() -> TestResult 
     };
     let pool = &db.pool;
     for replace_after_terminate in [true, false] {
-        let node_id = insert_draining_node(pool, Some("gentle"), replace_after_terminate).await?;
+        let node_id =
+            insert_draining_node(pool, NodeDrainMode::Gentle, replace_after_terminate).await?;
         let before = drain_columns(pool, node_id).await?;
         assert_eq!(before.decrement_capacity, !replace_after_terminate);
 
@@ -230,7 +298,7 @@ async fn a_same_mode_drain_preserves_an_unparseable_mode_column() -> TestResult 
     };
     let pool = &db.pool;
 
-    let preserved = insert_draining_node(pool, Some("forced_fast"), true).await?;
+    let preserved = insert_unparseable_draining_node(pool).await?;
     let mut tx = pool.begin().await?;
     update_in_flight_drain(&mut tx, preserved, None).await?;
     tx.commit().await?;
@@ -240,7 +308,7 @@ async fn a_same_mode_drain_preserves_an_unparseable_mode_column() -> TestResult 
         "a same-mode repeat must not normalize a mode this build cannot parse"
     );
 
-    let escalated = insert_draining_node(pool, Some("forced_fast"), true).await?;
+    let escalated = insert_unparseable_draining_node(pool).await?;
     let mut tx = pool.begin().await?;
     update_in_flight_drain(&mut tx, escalated, Some(NodeDrainMode::Forced)).await?;
     tx.commit().await?;

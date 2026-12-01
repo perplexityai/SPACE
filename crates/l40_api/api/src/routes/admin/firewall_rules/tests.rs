@@ -178,12 +178,15 @@ async fn a_valid_push_reaches_the_store_and_keeps_its_refusals() -> TestResult {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body, stale(AdoptedRevision::Revision(RevisionId(adopted))));
 
-    let rollout = Uuid::now_v7();
+    // An unfinished canary of the adopted revision itself, as a planned
+    // release's rollout leaves one: the start refuses beside it whatever its
+    // target.
+    let adopted_rollout = Uuid::now_v7();
     sqlx::query(sql!(
         "INSERT INTO firewall_rules_rollouts (id, to_revision_id, phase, unfinished_slot, reason)
          VALUES ($1, $2, 'canary', 1, 'seeded')"
     ))
-    .bind(rollout)
+    .bind(adopted_rollout)
     .bind(adopted)
     .execute(&h.db.pool)
     .await?;
@@ -192,8 +195,28 @@ async fn a_valid_push_reaches_the_store_and_keeps_its_refusals() -> TestResult {
     assert_eq!(
         body,
         json!({
-            "error": StartError::RolloutInProgress(RolloutId(rollout)).to_string(),
-            "rollout_id": rollout,
+            "error": StartError::RolloutInProgress(RolloutId(adopted_rollout)).to_string(),
+            "rollout_id": adopted_rollout,
+        })
+    );
+
+    // Once it finishes, a canary of another revision, as the firewall store
+    // seeds one, refuses the start the same way.
+    pplx_space_firewall_rules_store::test_support::set_phase(
+        &h.db.pool,
+        RolloutId(adopted_rollout),
+        "completed",
+    )
+    .await?;
+    let rollout =
+        pplx_space_firewall_rules_store::test_support::rollout(&h.db.pool, "canary").await?;
+    let (status, body) = post(&h, push(&format!(r#""{adopted}""#), EMPTY)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "error": StartError::RolloutInProgress(rollout).to_string(),
+            "rollout_id": rollout.0,
         })
     );
     Ok(())
@@ -285,5 +308,26 @@ async fn unreachable_refusals_stay_distinct() -> TestResult {
             (StatusCode::CONFLICT, json!({"error": message}))
         );
     }
+    let adopted = Uuid::now_v7();
+    assert_eq!(
+        answer(StartError::Stale {
+            adopted: AdoptedRevision::Revision(RevisionId(adopted)),
+        })
+        .await?,
+        (
+            StatusCode::CONFLICT,
+            stale(AdoptedRevision::Revision(RevisionId(adopted)))
+        ),
+    );
+    let rollout = Uuid::now_v7();
+    let error = StartError::RolloutInProgress(RolloutId(rollout));
+    let message = error.to_string();
+    assert_eq!(
+        answer(error).await?,
+        (
+            StatusCode::CONFLICT,
+            json!({"error": message, "rollout_id": rollout})
+        ),
+    );
     Ok(())
 }
