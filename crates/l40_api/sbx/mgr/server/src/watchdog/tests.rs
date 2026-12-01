@@ -1465,6 +1465,9 @@ fn spaced_host_restart_args_preserve_control_socket_and_only_notify_qualified_gu
     }
 }
 
+/// A `failed` row, which releases before the public baseline stored and
+/// nothing converts, stays failed with its reason however healthy its
+/// probes look.
 #[tokio::test]
 async fn successful_health_probes_leave_failed_lifecycle_unchanged() {
     let sandbox_id = SandboxId::new().to_string();

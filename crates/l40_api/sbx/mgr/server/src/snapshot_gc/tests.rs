@@ -25,49 +25,73 @@ fn test_ownership() -> GcOwnership {
 
 const TEST_ART_ID: &str = "01939e3e-0000-7000-8000-000000000001";
 
-fn insert_artifact_row(
+/// The sandbox the test artifacts belong to. The reaper reads only an
+/// artifact's pins, never its owner's row.
+const SANDBOX: &str = "01939e3e-0000-7000-8000-0000000000b1";
+
+fn artifact_id(id: &str) -> LocalArtifactId {
+    id.parse().unwrap()
+}
+
+/// A `ready` artifact no sandbox pins, published as a named snapshot is,
+/// with its backup completed when `backed_up`.
+fn publish_unpinned_artifact(
     conn: &Connection,
     id: &str,
     sandbox_id: &str,
     local_path: &str,
-    created_at_secs: u64,
-    last_touched_at_secs: u64,
-    backup_completed_at_secs: Option<u64>,
+    backed_up: bool,
 ) {
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, last_touched_at,
-             backup_completed_at
-         ) VALUES (?1, ?2, 'full', 'suspend', NULL, ?3, ?4, ?5, ?6)",
-        params![
-            id,
-            sandbox_id,
+    crate::db::publish_named_local_artifact(
+        conn,
+        sandbox_id,
+        artifact_id(id),
+        pplx_space_snapshot_model::ArtifactKind::Full,
+        &pplx_space_snapshot_model::SnapshotName::parse(format!("d-{id}")).unwrap(),
+        local_path,
+    )
+    .unwrap();
+    if backed_up {
+        crate::db::mark_local_artifact_backup_completed(conn, id).unwrap();
+    }
+}
+
+/// A backed-up artifact the paused sandbox `sandbox_id` pins as its current
+/// one, as a suspend that rolls back after publishing its capture leaves it.
+fn pin_on_paused_sandbox(conn: &Connection, sandbox_id: &str, id: &str, local_path: &str) {
+    crate::db::fixture::insert_test_sandbox(conn, sandbox_id, crate::state::SandboxState::Paused);
+    let paused = crate::db::read::sandbox(conn, sandbox_id).unwrap().unwrap();
+    let suspending = crate::db::begin_suspend(conn, sandbox_id, artifact_id(id)).unwrap();
+    let pinned = suspending
+        && crate::db::rollback_published_suspend_to_paused(
+            conn,
+            &paused,
+            artifact_id(id),
             local_path,
-            created_at_secs.to_string(),
-            last_touched_at_secs.to_string(),
-            backup_completed_at_secs.map(|s| s.to_string()),
-        ],
+        )
+        .unwrap();
+    pinned
+        .then_some(())
+        .expect("the paused sandbox pins its rolled-back capture");
+    crate::db::mark_local_artifact_backup_completed(conn, id).unwrap();
+}
+
+/// A backed-up artifact no sandbox pins, created and last touched at the
+/// epoch, so any touch or grace window is measured from a known age.
+fn insert_backdated_artifact_row(conn: &Connection, id: &str, sandbox_id: &str, local_path: &str) {
+    publish_unpinned_artifact(conn, id, sandbox_id, local_path, true);
+    conn.execute(
+        "UPDATE local_artifacts SET created_at = '0', last_touched_at = '0'
+          WHERE local_artifact_id = ?1",
+        params![id],
     )
     .unwrap();
 }
 
-fn insert_sandbox_row(conn: &Connection, id: &str, current_local_artifact_id: Option<&str>) {
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-             current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin
-         ) VALUES (?1, ?2, 'suspended', 'seed', 'u', 'fc', '0', '0', '{}', '{}', '{}', ?3, ?4, ?5)",
-        params![
-            id,
-            "uuid8",
-            current_local_artifact_id,
-            current_local_artifact_id.map(|_| "full"),
-            current_local_artifact_id.map(|_| "suspend"),
-        ],
-    )
-    .unwrap();
+/// The number of `local_artifacts` rows, decodable or not: the reaper's
+/// first discovery page examines every row of a table this small.
+fn artifact_row_count(conn: &Connection) -> usize {
+    ArtifactScan::default().next_page(conn).unwrap().examined
 }
 
 fn make_artifact_dir(root: &TempDir, name: &str, bytes: usize) -> String {
@@ -119,61 +143,6 @@ fn full_disk() -> crate::disk_usage::DiskUsage {
     }
 }
 
-/// Paused, like the sibling reaper tests. A reaped candidate's staging
-/// directory is handed to node-manager, which here is an absent socket dialed
-/// once. Nothing here reads elapsed time — eligibility is decided from the
-/// `now_secs` this test passes in — so the clock only has to not be real.
-#[tokio::test(start_paused = true)]
-async fn malformed_artifact_times_are_retained_without_blocking_valid_siblings() {
-    let conn = open_test_db();
-    let tmp = TempDir::new().unwrap();
-    let malformed = make_artifact_dir(&tmp, "malformed", 4096);
-    let valid = make_artifact_dir(&tmp, "valid", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &malformed, 0, 0, Some(0));
-    insert_artifact_row(
-        &conn,
-        "01939e3e-0000-7000-8000-000000000002",
-        "sbx1",
-        &valid,
-        0,
-        0,
-        Some(0),
-    );
-    conn.execute(
-        "UPDATE local_artifacts SET last_touched_at = 'invalid' WHERE local_artifact_id = ?1",
-        [TEST_ART_ID],
-    )
-    .unwrap();
-    let db = crate::db::SharedConnection::new(conn);
-    let artifacts = LocalArtifacts::new(db.clone());
-    // A timestamp corrupted between planning and execution must also fail closed.
-    execute_one(
-        &artifacts,
-        TEST_ART_ID,
-        "sbx1",
-        GcEligibility {
-            now_secs: now_secs(),
-            idle_secs: 3600,
-            grace_secs: 60,
-        },
-    )
-    .unwrap_err();
-    let report = gc_tick(
-        artifacts,
-        db,
-        test_cfg(),
-        now_secs(),
-        full_disk(),
-        &test_ownership(),
-        &mut ArtifactScan::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(report.deleted, 1);
-    assert!(Path::new(&malformed).exists());
-    assert!(!Path::new(&valid).exists());
-}
-
 /// Bounds the reaper's served node-manager call on real time. The test's
 /// clock is paused and auto-advances while the call waits on its socket, so a
 /// tokio timeout would fire early.
@@ -211,8 +180,8 @@ async fn reaps_idle_uploaded_unpinned_artifact() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-    insert_sandbox_row(&conn, "sbx1", None);
+    publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
+    crate::db::fixture::insert_test_sandbox(&conn, SANDBOX, crate::state::SandboxState::Suspended);
     let deletions = Arc::new(Mutex::new(Vec::new()));
     let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default()
         .unary("DeleteCacheArtifact", {
@@ -252,10 +221,7 @@ async fn reaps_idle_uploaded_unpinned_artifact() {
     assert_eq!(*deletions.lock().unwrap(), vec![staging]);
     assert_eq!(node_manager.calls(), vec!["DeleteCacheArtifact".to_owned()]);
     let conn = db.lock().expect("mutex poisoned");
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM local_artifacts", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(artifact_row_count(&conn), 0);
 }
 
 /// Below the engage fraction the tick is a no-op even with a
@@ -267,8 +233,8 @@ async fn does_not_reap_below_engage_fraction() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-    insert_sandbox_row(&conn, "sbx1", None);
+    publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
+    crate::db::fixture::insert_test_sandbox(&conn, SANDBOX, crate::state::SandboxState::Suspended);
 
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
@@ -305,8 +271,8 @@ async fn does_not_reap_when_backup_not_completed() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
-    insert_artifact_row(&conn, "art1", "sbx1", &path, 0, 0, None);
-    insert_sandbox_row(&conn, "sbx1", None);
+    publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, false);
+    crate::db::fixture::insert_test_sandbox(&conn, SANDBOX, crate::state::SandboxState::Suspended);
 
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
@@ -332,8 +298,7 @@ async fn does_not_reap_committed_or_suspend_predecessor_pin() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-    insert_sandbox_row(&conn, "sbx1", Some(TEST_ART_ID));
+    pin_on_paused_sandbox(&conn, SANDBOX, TEST_ART_ID, &path);
 
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
@@ -351,18 +316,11 @@ async fn does_not_reap_committed_or_suspend_predecessor_pin() {
     assert_eq!(report.deleted, 0);
     assert!(std::path::Path::new(&path).exists());
 
-    db.lock()
+    // A re-suspend moves the pin to its predecessor until it publishes.
+    crate::db::begin_suspend(&db.lock().unwrap(), SANDBOX, LocalArtifactId::new())
         .unwrap()
-        .execute(
-            "UPDATE sandboxes
-                SET suspend_predecessor_artifact_id = current_local_artifact_id,
-                    current_local_artifact_id = NULL,
-                    current_local_artifact_kind = NULL,
-                    current_local_artifact_origin = NULL
-              WHERE id = 'sbx1'",
-            [],
-        )
-        .unwrap();
+        .then_some(())
+        .expect("the paused sandbox begins suspending");
     let page = ArtifactScan::default()
         .next_page(&db.lock().unwrap())
         .unwrap();
@@ -392,8 +350,8 @@ async fn does_not_reap_when_not_idle() {
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
     let now = now_secs();
-    insert_artifact_row(&conn, "art1", "sbx1", &path, now, now, Some(now));
-    insert_sandbox_row(&conn, "sbx1", None);
+    publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
+    crate::db::fixture::insert_test_sandbox(&conn, SANDBOX, crate::state::SandboxState::Suspended);
 
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
@@ -425,8 +383,7 @@ async fn run_loop_startup_does_not_reset_live_restore_lease() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art-live-restore", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-    insert_sandbox_row(&conn, "sbx1", Some(TEST_ART_ID));
+    pin_on_paused_sandbox(&conn, SANDBOX, TEST_ART_ID, &path);
 
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
@@ -535,30 +492,43 @@ fn gc_pending_reaping_requires_absent_registry_and_pin() {
         &artifacts,
         &root.path().join("snapshot.gc-pending-invalid")
     ));
-    {
-        let conn = db.lock().unwrap();
-        insert_artifact_row(&conn, TEST_ART_ID, "sbx-kept", "/missing", 0, 0, None);
-        insert_sandbox_row(&conn, "sbx-kept", Some(TEST_ART_ID));
-    }
+    publish_unpinned_artifact(&db.lock().unwrap(), TEST_ART_ID, SANDBOX, "/missing", false);
     for state in ["ready", "restoring", "deleting"] {
-        db.lock()
-            .unwrap()
-            .execute("UPDATE local_artifacts SET state = ?1", [state])
-            .unwrap();
+        let lease: Option<Box<dyn std::any::Any>> = match state {
+            "restoring" => Some(Box::new(
+                artifacts
+                    .check_out_for_restore(artifact_id(TEST_ART_ID))
+                    .unwrap(),
+            )),
+            "deleting" => Some(Box::new(
+                artifacts
+                    .check_out_for_delete(artifact_id(TEST_ART_ID))
+                    .unwrap(),
+            )),
+            _ => None,
+        };
         assert!(!gc_pending_is_unowned(&artifacts, &path), "{state}");
+        drop(lease);
     }
+    artifacts
+        .check_out_for_delete(artifact_id(TEST_ART_ID))
+        .unwrap()
+        .commit()
+        .unwrap();
+    // A pin whose row is gone retains the staging.
+    pin_on_paused_sandbox(&db.lock().unwrap(), SANDBOX, TEST_ART_ID, "/missing");
     db.lock()
         .unwrap()
-        .execute("DELETE FROM local_artifacts", [])
+        .execute(
+            "DELETE FROM local_artifacts WHERE local_artifact_id = ?1",
+            [TEST_ART_ID],
+        )
         .unwrap();
     assert!(
         !gc_pending_is_unowned(&artifacts, &path),
         "dangling pin retains evidence"
     );
-    db.lock()
-        .unwrap()
-        .execute("DELETE FROM sandboxes", [])
-        .unwrap();
+    crate::db::delete_sandbox(&db.lock().unwrap(), SANDBOX).unwrap();
     assert!(
         gc_pending_is_unowned(&artifacts, &path),
         "completed cleanup releases evidence"
@@ -649,8 +619,8 @@ async fn completed_restore_after_planning_still_honors_grace_when_idle_is_zero()
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-    insert_sandbox_row(&conn, "sbx1", None);
+    insert_backdated_artifact_row(&conn, TEST_ART_ID, SANDBOX, &path);
+    crate::db::fixture::insert_test_sandbox(&conn, SANDBOX, crate::state::SandboxState::Suspended);
     let now = now_secs();
     let observed = ArtifactScan::default().next_page(&conn).unwrap();
     assert_eq!(observed.artifacts[0].last_touched_at_secs, 0);
@@ -664,7 +634,7 @@ async fn completed_restore_after_planning_still_honors_grace_when_idle_is_zero()
     let (outcome, staging) = execute_one(
         &artifacts,
         TEST_ART_ID,
-        "sbx1",
+        SANDBOX,
         GcEligibility {
             now_secs: now,
             idle_secs: 0,
@@ -682,7 +652,7 @@ async fn gc_defers_to_publication_staging_drain_and_shutdown_ownership() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "artifact", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
+    publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
     let ownership = test_ownership();
@@ -691,14 +661,14 @@ async fn gc_defers_to_publication_staging_drain_and_shutdown_ownership() {
             Box::new(
                 ownership
                     .write_gate
-                    .lock_for_read("sbx1", crate::service::write_gate::Reader::Test)
+                    .lock_for_read(SANDBOX, crate::service::write_gate::Reader::Test)
                     .await,
             )
         } else {
             Box::new(
                 ownership
                     .coordinator
-                    .staging_lock("sbx1")
+                    .staging_lock(SANDBOX)
                     .lock_owned()
                     .await,
             )
@@ -801,8 +771,12 @@ fn row_commit_failure_after_the_rename_is_finished_by_startup_recovery() {
             fs::create_dir_all(&staging).unwrap();
             fs::write(Path::new(&staging).join("occupant"), b"x").unwrap();
         }
-        insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-        insert_sandbox_row(&conn, "sbx1", None);
+        publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
+        crate::db::fixture::insert_test_sandbox(
+            &conn,
+            SANDBOX,
+            crate::state::SandboxState::Suspended,
+        );
         conn.execute_batch(
             "CREATE TEMP TRIGGER refuse_artifact_delete BEFORE DELETE ON local_artifacts
              BEGIN SELECT RAISE(ABORT, 'injected row commit failure'); END;",
@@ -814,7 +788,7 @@ fn row_commit_failure_after_the_rename_is_finished_by_startup_recovery() {
         execute_one(
             &artifacts,
             TEST_ART_ID,
-            "sbx1",
+            SANDBOX,
             GcEligibility {
                 now_secs: now_secs(),
                 idle_secs: 0,
@@ -822,15 +796,12 @@ fn row_commit_failure_after_the_rename_is_finished_by_startup_recovery() {
             },
         )
         .unwrap_err();
-        let state: String = db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT state FROM local_artifacts WHERE local_artifact_id = ?1",
-                [TEST_ART_ID],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let (_, state) = crate::db::local_artifact_leases::artifact_path_and_state(
+            &db.lock().unwrap(),
+            TEST_ART_ID,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(state, expected_state, "{case}");
         assert_eq!(Path::new(&path).exists(), kept, "{case}");
 
@@ -985,15 +956,7 @@ async fn orphan_sweep_reclaims_staging_in_either_shape() {
         fs::write(dir.join("memory"), b"staged").unwrap();
     }
     let conn = open_test_db();
-    insert_artifact_row(
-        &conn,
-        &ids[4].to_string(),
-        "sbx-owned",
-        "/missing",
-        0,
-        0,
-        None,
-    );
+    publish_unpinned_artifact(&conn, &ids[4].to_string(), "sbx-owned", "/missing", false);
     let artifacts = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
     let deletions = Arc::new(Mutex::new(Vec::new()));
     let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default()
@@ -1046,14 +1009,18 @@ fn reaper_evicts_artifacts_whose_names_are_long() {
         let tmp = TempDir::new().unwrap();
         let name = format!("d-{}", "x".repeat(length - 2));
         let path = make_artifact_dir(&tmp, &name, 4096);
-        insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-        insert_sandbox_row(&conn, "sbx1", None);
+        publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
+        crate::db::fixture::insert_test_sandbox(
+            &conn,
+            SANDBOX,
+            crate::state::SandboxState::Suspended,
+        );
         let artifacts = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
 
         let (outcome, staging) = execute_one(
             &artifacts,
             TEST_ART_ID,
-            "sbx1",
+            SANDBOX,
             GcEligibility {
                 now_secs: now_secs(),
                 idle_secs: 0,

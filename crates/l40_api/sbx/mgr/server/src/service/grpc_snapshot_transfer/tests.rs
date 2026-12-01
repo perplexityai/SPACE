@@ -485,23 +485,33 @@ impl ImportFixture {
         self.destination.to_str().unwrap().to_owned()
     }
 
+    /// The sandbox's artifact rows. The fixture's database holds no other
+    /// sandbox, so every `local_artifacts` row is the sandbox's: one that is
+    /// not a named publication is listed with no path.
     fn named_rows(&self) -> Vec<(String, ArtifactKind, String)> {
-        self.db
-            .prepare(
-                "SELECT local_path, artifact_kind, state FROM local_artifacts
-                  WHERE sandbox_id = ?1",
-            )
+        let mut rows: Vec<_> = crate::db::read::sandbox_view(&self.db, &self.id)
+            .artifacts()
+            .named()
             .unwrap()
-            .query_map([&self.id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?.parse().unwrap(),
-                    row.get::<_, String>(2)?,
-                ))
+            .into_iter()
+            .map(|row| {
+                (
+                    row.local_path,
+                    row.artifact_kind,
+                    row.state.as_str().to_owned(),
+                )
             })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
+            .collect();
+        let stored = crate::db::test_fixtures::database_rows(&self.db)
+            .remove("local_artifacts")
+            .unwrap_or_default();
+        rows.extend(
+            stored
+                .into_iter()
+                .skip(rows.len())
+                .map(|row| (String::new(), ArtifactKind::Disk, row)),
+        );
+        rows
     }
 
     fn assert_staging_retained(&self, case: &str) {
@@ -831,16 +841,12 @@ async fn a_sealed_node_refuses_a_snapshot_import_into_a_sandbox_without_a_vm() {
                 .starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
             "{refused:?}"
         );
-        let artifacts: i64 = service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM local_artifacts WHERE sandbox_id = ?1",
-                [&id],
-                |row| row.get(0),
-            )
-            .unwrap();
+        // The database holds no other sandbox, so every artifact row would be
+        // the sandbox's.
+        let artifacts = crate::db::test_fixtures::database_rows(&service.db.lock().unwrap())
+            .remove("local_artifacts")
+            .unwrap_or_default()
+            .len();
         assert_eq!(artifacts, 0, "{state}");
         service.activation_seal.assert_quiesced();
     }

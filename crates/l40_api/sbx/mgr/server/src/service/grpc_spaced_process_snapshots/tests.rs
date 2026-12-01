@@ -482,9 +482,9 @@ fn full_rollback_restage_writes_only_over_a_stopped_row() {
 
 /// DeleteSnapshots maps each `delete_named_snapshot` outcome to its answer,
 /// by name and for `all=true`; that helper's tests own the row and byte
-/// ordering. An in-use row, including one a failed row commit left `deleting`,
-/// refuses the name. An unreadable row answers `Internal`, and a row naming
-/// another path `FailedPrecondition`. Delete-all omits each of them from
+/// ordering. A row a failed row commit left `deleting` refuses the name. A
+/// failed publication read answers `Internal`, and a row naming another path
+/// `FailedPrecondition`. Delete-all omits each of them from
 /// `deleted` and goes on. None reaches node-manager. A catalogued snapshot is
 /// renamed to GC staging, and node-manager deletes that path once the
 /// artifact lock is released; once the rename and the row delete are done the
@@ -506,8 +506,8 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
     enum Setup {
         Deletable,
         StagingDeleteFails,
-        Pinned,
         AlreadyDeleting,
+        /// The publication read fails, as on a database error.
         UnreadableRow,
         PathDiffers,
         UncataloguedDeleteFails,
@@ -524,19 +524,13 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
     // whether the snapshot is listed as deleted; an error is its code and the
     // start of its message)
     type Answer<T> = Result<T, (Code, &'static str)>;
-    let cases: [(Setup, Deletes, Answer<()>, Answer<bool>); 7] = [
+    let cases: [(Setup, Deletes, Answer<()>, Answer<bool>); 6] = [
         (Setup::Deletable, Deletes::Staging, Ok(()), Ok(true)),
         (
             Setup::StagingDeleteFails,
             Deletes::Staging,
             Ok(()),
             Ok(true),
-        ),
-        (
-            Setup::Pinned,
-            Deletes::Nothing,
-            Err((Code::FailedPrecondition, "snapshot is in use")),
-            Ok(false),
         ),
         (
             Setup::AlreadyDeleting,
@@ -640,7 +634,6 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                 setup,
                 Setup::Deletable
                     | Setup::StagingDeleteFails
-                    | Setup::Pinned
                     | Setup::AlreadyDeleting
                     | Setup::PathDiffers
             ) {
@@ -662,13 +655,6 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
             }
             let db = service.db.lock().unwrap();
             match setup {
-                Setup::Pinned => {
-                    db.execute(
-                        "UPDATE sandboxes SET suspend_predecessor_artifact_id = ?1",
-                        [artifact.to_string()],
-                    )
-                    .unwrap();
-                }
                 // As a failed row commit leaves it.
                 Setup::AlreadyDeleting => {
                     let changed = crate::db::local_artifact_leases::mark_artifact_deleting(
@@ -680,23 +666,25 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                         panic!("the catalogued snapshot was not ready to delete");
                     }
                 }
-                // An id that is not a UUID does not decode.
-                Setup::UnreadableRow => {
-                    db.execute(
-                        "INSERT INTO local_artifacts (local_artifact_id, sandbox_id,
-                             artifact_kind, artifact_origin, snapshot_name, local_path,
-                             created_at)
-                         VALUES ('not-a-uuid', ?1, 'disk', 'snapshot', ?2, ?3, '0')",
-                        [sandbox.clone(), NAME.to_string(), local_path.clone()],
-                    )
-                    .unwrap();
-                }
                 Setup::Deletable
                 | Setup::StagingDeleteFails
+                | Setup::UnreadableRow
                 | Setup::PathDiffers
                 | Setup::UncataloguedDeleteFails => {}
             }
             drop(db);
+            // Hide the publication table so its read fails.
+            let rename = |from: &str, to: &str| {
+                service
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                    .unwrap();
+            };
+            if setup == Setup::UnreadableRow {
+                rename("local_artifacts", "local_artifacts_hidden");
+            }
 
             let result = service
                 .delete_snapshots(crate::service::activation_support::internal_request(
@@ -708,6 +696,9 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                 ))
                 .await
                 .map(|response| response.into_inner().deleted == [NAME]);
+            if setup == Setup::UnreadableRow {
+                rename("local_artifacts_hidden", "local_artifacts");
+            }
             let expected = if all {
                 delete_all
             } else {

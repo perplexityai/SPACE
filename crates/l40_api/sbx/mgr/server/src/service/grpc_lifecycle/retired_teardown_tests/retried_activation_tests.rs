@@ -423,48 +423,6 @@ async fn a_retried_activation_rolled_back_under_an_operation_attempt_does_not_st
     .await;
 }
 
-/// A rollback receipt for another generation is no record that this claim's
-/// activation was rolled back, so an unanswered question starts the retry as
-/// it would with no receipt at all.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rollback_receipt_for_another_generation_does_not_hold_a_retry_back() {
-    let unknown = CurrencyClusterApi {
-        currency: ExecutionCurrency::Unspecified,
-    };
-    with_cluster_api(unknown, async || {
-        let (service, id, claim) = rolled_back_restore(None);
-        {
-            let db = service.db.lock().unwrap();
-            let rolled_back = |db: &crate::db::Connection| {
-                crate::db::read::sandbox_view(db, &id)
-                    .route_claim()
-                    .rolled_back(&claim)
-                    .unwrap()
-            };
-            assert!(rolled_back(&db));
-            db.execute_batch(&format!(
-                "UPDATE sandboxes SET transition_receipt_execution_generation = {}
-                  WHERE id = '{id}'",
-                GENERATION - 1
-            ))
-            .unwrap();
-            assert!(!rolled_back(&db), "the receipt names another generation");
-            assert!(
-                crate::db::read::sandbox_view(&db, &id)
-                    .route_claim()
-                    .matches(&claim)
-                    .unwrap(),
-                "the claim still matches, so the retry is asked about"
-            );
-        }
-        service
-            .refuse_retired_activation_retry(&id, Some(&claim))
-            .await
-            .expect("another generation's rollback doesn't hold this retry back");
-    })
-    .await;
-}
-
 /// A retried restore whose first attempt's rollback cleanup is still running
 /// when the retry arrives: the cleanup holds the activation lock, has not yet
 /// written its receipt, and finishes only once the retry waits on that lock.

@@ -227,8 +227,8 @@ async fn the_resumer_starts_the_driver_of_a_teardown_owned_suspending_row() {
 /// The resumer's scan takes only the job a poll would resume. It skips a row
 /// it can't attribute to one teardown (a second active teardown job, even
 /// when the first doesn't decode, or one whose payload doesn't decode), a
-/// job still `pending`, and a job for a generation the row's runtime no
-/// longer belongs to.
+/// job still `pending`, and a job for a generation the row's runtime doesn't
+/// belong to.
 #[test]
 fn the_resumer_skips_a_suspending_row_without_one_readable_teardown() {
     let conn = crate::db::test_conn();
@@ -284,21 +284,12 @@ fn the_resumer_skips_a_suspending_row_without_one_readable_teardown() {
     .unwrap();
 
     // Not the job a poll would resume: still pending, or for a generation the
-    // row's runtime no longer belongs to.
+    // row's runtime doesn't belong to.
     let pending = SandboxId::new();
     insert_stranded_teardown_suspend_sandbox(&conn, pending, generation(GENERATION));
-    conn.execute(
-        "UPDATE jobs SET status = 'pending' WHERE kind = ?1 AND subject_id = ?2",
-        crate::db::fixture::params![crate::db::TEARDOWN_SUSPEND_JOB_KIND, pending.to_string()],
-    )
-    .unwrap();
+    requeue_teardown_job(&conn, &pending.to_string());
     let stale = SandboxId::new();
-    insert_stranded_teardown_suspend_sandbox(&conn, stale, generation(GENERATION));
-    conn.execute(
-        "UPDATE sandboxes SET space_api_route_execution_generation = ?1 WHERE id = ?2",
-        crate::db::fixture::params![GENERATION + 1, stale.to_string()],
-    )
-    .unwrap();
+    insert_stale_teardown(&conn, stale);
 
     let rows = crate::db::scan::teardown_owned_suspending(&conn).unwrap();
     assert_eq!(
@@ -312,7 +303,7 @@ fn the_resumer_skips_a_suspending_row_without_one_readable_teardown() {
 
 /// Startup leaves a row only to a teardown that will drive it: its one active
 /// job `running`, for the generation the row's runtime belongs to, as the
-/// resumer requires. A job still `pending`, or one for an older generation,
+/// resumer requires. A job still `pending`, or one for another generation,
 /// isn't one a poll or the resumer would drive, so startup finishes the row as
 /// it would without a teardown rather than leave it with no owner.
 #[test]
@@ -321,19 +312,11 @@ fn startup_recovery_leaves_a_row_only_to_a_teardown_that_will_drive_it() {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new();
         let id = sandbox_id.to_string();
-        insert_stranded_teardown_suspend_sandbox(&conn, sandbox_id, generation(GENERATION));
         if stale_job == "pending" {
-            conn.execute(
-                "UPDATE jobs SET status = 'pending' WHERE kind = ?1 AND subject_id = ?2",
-                crate::db::fixture::params![crate::db::TEARDOWN_SUSPEND_JOB_KIND, id],
-            )
-            .unwrap();
+            insert_stranded_teardown_suspend_sandbox(&conn, sandbox_id, generation(GENERATION));
+            requeue_teardown_job(&conn, &id);
         } else {
-            conn.execute(
-                "UPDATE sandboxes SET space_api_route_execution_generation = ?1 WHERE id = ?2",
-                crate::db::fixture::params![GENERATION + 1, id],
-            )
-            .unwrap();
+            insert_stale_teardown(&conn, sandbox_id);
         }
 
         let records = crate::db::recover_interrupted_startup_states(&conn).unwrap();
@@ -347,4 +330,28 @@ fn startup_recovery_leaves_a_row_only_to_a_teardown_that_will_drive_it() {
             "{stale_job}"
         );
     }
+}
+
+/// Put the row's running teardown job back to `pending`, as a restart's job
+/// recovery does with a running job it interrupted.
+fn requeue_teardown_job(conn: &crate::db::Connection, sandbox_id: &str) {
+    let job = crate::db::latest_teardown_suspend_operation(conn, sandbox_id)
+        .unwrap()
+        .expect("the row's teardown job")
+        .job_id;
+    pplx_space_common_jobs::db::yield_running_job(conn.raw(), &job)
+        .unwrap()
+        .then_some(())
+        .expect("the teardown job was running");
+}
+
+/// A `suspending` row whose teardown of [`GENERATION`] staged its capture
+/// while the row's runtime belongs to an earlier execution.
+fn insert_stale_teardown(conn: &crate::db::Connection, sandbox_id: SandboxId) {
+    super::registration_tests::insert_teardown_staged_under_route(
+        conn,
+        sandbox_id,
+        generation(GENERATION - 1),
+        &format!("/var/lib/space/sandboxes/{sandbox_id}/suspend"),
+    );
 }

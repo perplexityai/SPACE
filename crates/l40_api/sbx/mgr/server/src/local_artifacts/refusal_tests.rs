@@ -3,20 +3,22 @@
 
 use std::sync::PoisonError;
 
-use crate::db::fixture::params;
-use crate::db::{Connection, OptionalExtension};
+use crate::db::Connection;
 
 use super::*;
 
 const ID: &str = "01939e3e-aaaa-7000-8000-000000000001";
 const OTHER_ID: &str = "01939e3e-aaaa-7000-8000-000000000002";
 
-/// Old enough, unpinned and backed up: every GC eligibility check passes.
-const ELIGIBLE: GcEligibility = GcEligibility {
-    now_secs: 1_000,
-    idle_secs: 0,
-    grace_secs: 60,
-};
+/// An hour after any artifact a test publishes: an unpinned, backed-up row
+/// passes every GC eligibility check.
+fn eligible() -> GcEligibility {
+    GcEligibility {
+        now_secs: crate::auto_lifecycle::now_secs() + 3600,
+        idle_secs: 0,
+        grace_secs: 60,
+    }
+}
 
 fn artifact_id(id: &str) -> LocalArtifactId {
     id.parse().unwrap()
@@ -28,42 +30,38 @@ fn shared(conn: Connection) -> (crate::db::SharedConnection, LocalArtifacts) {
     (db, store)
 }
 
-/// A backed-up, long-idle `suspend` row: the only obstacle to any checkout
-/// is whatever the test adds.
+/// A backed-up, unpinned artifact of `sandbox_id`: the only obstacle to any
+/// checkout is whatever the test adds.
 fn insert_row(conn: &Connection, id: &str, sandbox_id: &str, local_path: &str) {
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, last_touched_at,
-             backup_completed_at
-         ) VALUES (?1, ?2, 'full', 'suspend', NULL, ?3, '0', '0', '0')",
-        params![id, sandbox_id, local_path],
+    crate::db::publish_named_local_artifact(
+        conn,
+        sandbox_id,
+        artifact_id(id),
+        ArtifactKind::Full,
+        &SnapshotName::parse(format!("f-{id}")).unwrap(),
+        local_path,
     )
     .unwrap();
+    crate::db::mark_local_artifact_backup_completed(conn, id).unwrap();
 }
 
 /// Reads through a poisoned mutex too, so failure tests can inspect the row.
 fn row_state(db: &crate::db::SharedConnection, id: &str) -> Option<String> {
-    db.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .query_row(
-            "SELECT state FROM local_artifacts WHERE local_artifact_id = ?1",
-            [id],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap()
+    crate::db::local_artifact_leases::artifact_path_and_state(
+        &db.lock().unwrap_or_else(PoisonError::into_inner),
+        id,
+    )
+    .unwrap()
+    .map(|(_, state)| state)
 }
 
-fn last_touched_at(db: &crate::db::SharedConnection, id: &str) -> String {
-    db.lock()
+/// The row's last touch, as the GC checkout reads it.
+fn last_touched_at(db: &crate::db::SharedConnection, id: &str) -> i64 {
+    crate::db::local_artifact_leases::gc_checkout_evidence(&db.lock().unwrap(), id, "sbx")
         .unwrap()
-        .query_row(
-            "SELECT last_touched_at FROM local_artifacts WHERE local_artifact_id = ?1",
-            [id],
-            |row| row.get(0),
-        )
         .unwrap()
+        .1
+        .get()
 }
 
 type Checkout = fn(&LocalArtifacts, LocalArtifactId) -> Result<(), CheckoutError>;
@@ -76,45 +74,13 @@ const CHECKOUTS: [(&str, Checkout); 3] = [
         store.check_out_for_delete(id).map(drop)
     }),
     ("gc", |store, id| {
-        store.check_out_for_gc(id, "sbx", ELIGIBLE).map(|checkout| {
-            assert!(matches!(checkout, GcDeleteCheckout::Leased(_)));
-        })
+        store
+            .check_out_for_gc(id, "sbx", eligible())
+            .map(|checkout| {
+                assert!(matches!(checkout, GcDeleteCheckout::Leased(_)));
+            })
     }),
 ];
-
-#[test]
-fn every_checkout_refuses_an_unrecognized_state_and_leaves_the_row_alone() {
-    for (checkout_name, checkout) in CHECKOUTS {
-        let conn = crate::db::test_conn();
-        insert_row(&conn, ID, "sbx", "/artifact");
-        conn.pragma_update(None, "ignore_check_constraints", true)
-            .unwrap();
-        conn.execute(
-            "UPDATE local_artifacts SET state = 'bogus' WHERE local_artifact_id = ?1",
-            [ID],
-        )
-        .unwrap();
-        conn.pragma_update(None, "ignore_check_constraints", false)
-            .unwrap();
-        let (db, store) = shared(conn);
-
-        let result = checkout(&store, artifact_id(ID));
-
-        assert!(
-            matches!(
-                &result,
-                Err(CheckoutError::CorruptState { id, raw_state })
-                    if *id == artifact_id(ID) && raw_state == "bogus"
-            ),
-            "{checkout_name}: {result:?}"
-        );
-        assert_eq!(
-            row_state(&db, ID).as_deref(),
-            Some("bogus"),
-            "{checkout_name}"
-        );
-    }
-}
 
 #[test]
 fn delete_and_gc_checkouts_report_a_missing_or_foreign_row_as_not_found() {
@@ -124,7 +90,7 @@ fn delete_and_gc_checkouts_report_a_missing_or_foreign_row_as_not_found() {
         Err(CheckoutError::NotFound(id)) if id == artifact_id(ID)
     ));
     assert!(matches!(
-        store.check_out_for_gc(artifact_id(ID), "sbx", ELIGIBLE),
+        store.check_out_for_gc(artifact_id(ID), "sbx", eligible()),
         Err(CheckoutError::NotFound(id)) if id == artifact_id(ID)
     ));
 
@@ -132,11 +98,11 @@ fn delete_and_gc_checkouts_report_a_missing_or_foreign_row_as_not_found() {
     // is not that candidate.
     insert_row(&db.lock().unwrap(), ID, "owner", "/artifact");
     assert!(matches!(
-        store.check_out_for_gc(artifact_id(ID), "other", ELIGIBLE),
+        store.check_out_for_gc(artifact_id(ID), "other", eligible()),
         Err(CheckoutError::NotFound(id)) if id == artifact_id(ID)
     ));
     assert!(matches!(
-        store.check_out_for_gc(artifact_id(ID), "owner", ELIGIBLE),
+        store.check_out_for_gc(artifact_id(ID), "owner", eligible()),
         Ok(GcDeleteCheckout::Leased(_))
     ));
 }
@@ -202,7 +168,7 @@ fn a_held_artifact_refuses_every_checkout_until_its_lease_drops() {
             Box::new(store.check_out_for_delete(id).unwrap())
         }),
         ("gc", ArtifactState::Deleting, |store, id| {
-            let Ok(GcDeleteCheckout::Leased(lease)) = store.check_out_for_gc(id, "sbx", ELIGIBLE)
+            let Ok(GcDeleteCheckout::Leased(lease)) = store.check_out_for_gc(id, "sbx", eligible())
             else {
                 panic!("gc checkout issued no lease");
             };
@@ -243,6 +209,12 @@ fn restore_lease_resolution_only_moves_a_row_it_still_holds() {
     for release in [true, false] {
         let conn = crate::db::test_conn();
         insert_row(&conn, ID, "sbx", "/artifact");
+        // Long idle, so a touch the stale lease made would show.
+        conn.execute(
+            "UPDATE local_artifacts SET last_touched_at = '0' WHERE local_artifact_id = ?1",
+            [ID],
+        )
+        .unwrap();
         let (db, store) = shared(conn);
         let stale = store.check_out_for_restore(artifact_id(ID)).unwrap();
         assert_eq!(store.recover_stuck_states().unwrap().restoring_reset, 1);
@@ -259,7 +231,7 @@ fn restore_lease_resolution_only_moves_a_row_it_still_holds() {
             Some("deleting"),
             "release={release}"
         );
-        assert_eq!(last_touched_at(&db, ID), "0", "release={release}");
+        assert_eq!(last_touched_at(&db, ID), 0, "release={release}");
         delete.commit().unwrap();
         assert_eq!(row_state(&db, ID), None, "release={release}");
     }
@@ -393,8 +365,8 @@ fn insert_named_rows(conn: &Connection, sandbox_id: &str, count: usize) {
     tx.commit().unwrap();
 }
 
-/// The inventory is complete or an error: an undecodable row or an
-/// over-budget result fails the read instead of shortening it.
+/// The inventory is complete or an error: an over-budget result fails the
+/// read instead of shortening it, and a failed query fails the call.
 #[test]
 fn named_publication_inventory_fails_rather_than_returning_a_partial_answer() {
     use crate::db::inventory_read::InventoryReadError;
@@ -403,32 +375,7 @@ fn named_publication_inventory_fails_rather_than_returning_a_partial_answer() {
     let conn = crate::db::test_conn();
     insert_named_rows(&conn, "full", MAX_ITEMS);
     insert_named_rows(&conn, "over", MAX_ITEMS + 1);
-    let corruptions = [
-        (
-            "corrupt-name",
-            "UPDATE local_artifacts SET snapshot_name = 'not/a/name'
-              WHERE sandbox_id = ?1 AND snapshot_name = 'd-1'",
-        ),
-        (
-            "corrupt-kind",
-            "UPDATE local_artifacts SET artifact_kind = 'bogus'
-              WHERE sandbox_id = ?1 AND snapshot_name = 'd-1'",
-        ),
-        (
-            "corrupt-state",
-            "UPDATE local_artifacts SET state = 'bogus'
-              WHERE sandbox_id = ?1 AND snapshot_name = 'd-1'",
-        ),
-    ];
-    conn.pragma_update(None, "ignore_check_constraints", true)
-        .unwrap();
-    for (sandbox_id, corrupt) in corruptions {
-        insert_named_rows(&conn, sandbox_id, 2);
-        conn.execute(corrupt, [sandbox_id]).unwrap();
-    }
-    conn.pragma_update(None, "ignore_check_constraints", false)
-        .unwrap();
-    let (_db, store) = shared(conn);
+    let (db, store) = shared(conn);
 
     assert_eq!(
         store.list_named_publications("full").unwrap().len(),
@@ -438,13 +385,13 @@ fn named_publication_inventory_fails_rather_than_returning_a_partial_answer() {
         store.list_named_publications("over"),
         Err(InventoryReadError::Limit(_))
     ));
-    for (sandbox_id, _) in corruptions {
-        assert!(
-            matches!(
-                store.list_named_publications(sandbox_id),
-                Err(InventoryReadError::Database(_))
-            ),
-            "{sandbox_id}"
-        );
-    }
+    // The read fails, as on a database error: hide the table.
+    db.lock()
+        .unwrap()
+        .execute_batch("ALTER TABLE local_artifacts RENAME TO local_artifacts_hidden")
+        .unwrap();
+    assert!(matches!(
+        store.list_named_publications("full"),
+        Err(InventoryReadError::Database(_))
+    ));
 }

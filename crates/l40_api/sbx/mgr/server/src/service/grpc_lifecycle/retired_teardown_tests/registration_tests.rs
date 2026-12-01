@@ -127,21 +127,13 @@ async fn node_local_suspend_of_a_superseded_execution_retains_the_published_capt
                 .contains_key(super::super::AUTO_LIFECYCLE_SUSPEND_BACKUP_FENCE_FAILED_METADATA),
             "a refusal must disarm auto-lifecycle: {refused:?}"
         );
-        let payload: String = service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT payload FROM jobs WHERE kind = ?1 AND subject_id = ?2",
-                crate::db::fixture::params![
-                    crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
-                    sandbox_id
-                ],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let payload: crate::snapshot_upload::SnapshotUploadJobs =
-            serde_json::from_str(&payload).unwrap();
+        let payload =
+            crate::db::read::local_artifact_upload(&service.db.lock().unwrap(), local_artifact_id)
+                .unwrap()
+                .filter(|upload| upload.subject_id.as_deref() == Some(sandbox_id.as_str()))
+                .expect("the suspend persists the sandbox's upload of its capture")
+                .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+                .unwrap();
         assert_eq!(payload.execution_generation, Some(generation(GENERATION)));
         // The running execution took this capture, with no record beside it.
         assert!(payload.execution_generation_names_capture);
@@ -572,15 +564,7 @@ async fn eviction_reupload_of_a_refused_capture_keeps_its_execution_generation()
                 );
                 // Startup recovery marked the row suspended with the capture
                 // still pinned.
-                service
-                    .db
-                    .lock()
-                    .unwrap()
-                    .execute(
-                        "UPDATE sandboxes SET state = 'suspended' WHERE id = ?1",
-                        [&sandbox_id],
-                    )
-                    .unwrap();
+                mark_suspended_by_startup_recovery(&service.db.lock().unwrap(), &sandbox_id);
 
                 let job_id = service
                     .reupload_legacy_sandbox_for_eviction(&sandbox_id)
@@ -654,17 +638,18 @@ async fn a_restart_suspended_teardown_capture_never_registers_unfenced() {
                 let db = service.db.lock().unwrap();
                 // Startup recovery marked the row suspended with the capture
                 // still pinned, and its teardown still running.
-                db.execute(
-                    "UPDATE sandboxes SET state = 'suspended', failure_reason = NULL WHERE id = ?1",
-                    [&sandbox_id],
-                )
-                .unwrap();
+                mark_suspended_by_startup_recovery(&db, &sandbox_id);
                 // A retained upload that failed retriably gets a new attempt.
-                db.execute(
-                    "UPDATE jobs SET error_kind = 'retriable' WHERE dedup_key = ?1",
-                    [refused.staged.to_string()],
-                )
-                .unwrap();
+                if let Some(upload) =
+                    crate::db::read::local_artifact_upload(&db, refused.staged).unwrap()
+                {
+                    pplx_space_common_jobs::db::fail_job_retriable_exhausted(
+                        db.raw(),
+                        &upload.job_id,
+                        upload.error.as_deref().unwrap_or_default(),
+                    )
+                    .unwrap();
+                }
             }
             let row = crate::db::get_sandbox(&service.db.lock().unwrap(), &sandbox_id)
                 .unwrap()
@@ -906,21 +891,22 @@ async fn an_unreadable_capture_record_registers_nothing_but_an_upload_still_join
             stage_refused_capture(&refused, &snapshot_dir, false, joins_completed_upload);
             {
                 let db = service.db.lock().unwrap();
-                db.execute(
-                    "UPDATE sandboxes SET state = 'suspended', failure_reason = NULL WHERE id = ?1",
-                    [&sandbox_id],
-                )
-                .unwrap();
+                mark_suspended_by_startup_recovery(&db, &sandbox_id);
                 if joins_completed_upload {
-                    // An upload that completed, whose payload no longer
-                    // decodes.
-                    db.execute(
-                        "UPDATE jobs SET status = 'completed', error_kind = NULL, error = NULL,
-                                payload = 'not a payload'
-                          WHERE dedup_key = ?1",
-                        [refused.staged.to_string()],
-                    )
-                    .unwrap();
+                    // A later upload of the capture that completed, whose
+                    // payload this build can't decode, as a newer release's
+                    // can be after an image-only rollback: it can't vouch for
+                    // the generation, but the drive still joins it.
+                    let upload =
+                        insert_upload_job(&db, &sandbox_id, refused.staged, "not a payload");
+                    pplx_space_common_jobs::db::mark_job_running(db.raw(), &upload)
+                        .unwrap()
+                        .then_some(())
+                        .expect("the worker claims the upload");
+                    pplx_space_common_jobs::db::complete_job(db.raw(), &upload, 0)
+                        .unwrap()
+                        .then_some(())
+                        .expect("the worker completes the upload");
                 }
             }
             if !joins_completed_upload {
@@ -1003,18 +989,14 @@ async fn rerequested_admitted_backup_keeps_its_execution_generation() {
                 refused.staged,
                 b"admitted-capture",
             );
-            service
-                .db
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-                    crate::db::fixture::params![
-                        snapshot_dir.to_str().unwrap(),
-                        refused.staged.to_string()
-                    ],
-                )
-                .unwrap();
+            crate::db::stage_teardown_suspend_artifact(
+                &service.db.lock().unwrap(),
+                &sandbox_id,
+                generation(GENERATION),
+                refused.staged,
+                snapshot_dir.to_str().unwrap(),
+            )
+            .unwrap();
 
             let error = service
                 .enqueue_artifact_backup(internal_request(
@@ -1084,47 +1066,41 @@ async fn first_request_of_a_staged_capture_carries_the_teardown_generation() {
                 let conn = crate::db::test_conn();
                 let sandbox_id = SandboxId::new();
                 let sandbox_id_string = sandbox_id.to_string();
-                let staged = insert_stranded_teardown_suspend_sandbox(
-                    &conn,
-                    sandbox_id,
-                    generation(GENERATION),
-                );
                 let snapshot_root = tempfile::tempdir().unwrap();
                 let snapshot_dir = snapshot_root.path().join("suspend");
+                // The route names another generation, so only the teardown's
+                // own can be what the request carries.
+                let staged = insert_teardown_staged_under_route(
+                    &conn,
+                    sandbox_id,
+                    generation(GENERATION - 2),
+                    snapshot_dir.to_str().unwrap(),
+                );
                 crate::service::suspend_snapshot_publication::write_full_suspend_artifact(
                     &snapshot_dir,
                     &sandbox_id_string,
                     staged,
                     b"staged-capture",
                 );
-                conn.execute(
-                    "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-                    crate::db::fixture::params![snapshot_dir.to_str().unwrap(), staged.to_string()],
-                )
-                .unwrap();
                 if recorded {
                     record_capture_generation(&snapshot_dir, staged);
                 }
-                // The route names another generation, so only the teardown's
-                // own can be what the request carries.
-                // A cleanup-owned row is stored as its lifecycle plus the
-                // cleanup over it.
-                let (lifecycle, cleanup_state) = match state {
-                    "cleanup_required" => ("stopping", Some("required")),
-                    other => (other, None),
-                };
-                conn.execute(
-                    "UPDATE sandboxes
-                        SET state = ?1, cleanup_state = ?4, space_api_route_execution_generation = ?2
-                      WHERE id = ?3",
-                    crate::db::fixture::params![
-                        lifecycle,
-                        GENERATION + 92,
-                        sandbox_id_string,
-                        cleanup_state
-                    ],
-                )
-                .unwrap();
+                match state {
+                    "suspending" => {}
+                    // Startup recovery hands a row no teardown owns to cleanup.
+                    "cleanup_required" => {
+                        crate::db::recover_interrupted_startup_states(&conn).unwrap();
+                    }
+                    "suspended" => mark_suspended_by_startup_recovery(&conn, &sandbox_id_string),
+                    other => panic!("no case moves the row to {other}"),
+                }
+                let status = crate::db::get_sandbox(&conn, &sandbox_id_string)
+                    .unwrap()
+                    .unwrap()
+                    .state;
+                if status.legacy_label() != state {
+                    panic!("the {state} case left the row {status:?}");
+                }
                 let (service, _dispatched) = service_recording_cleanup(conn);
 
                 let drive = answered_or_admitted(
@@ -1228,9 +1204,12 @@ fn stage_refused_capture(
         record_capture_generation(snapshot_dir, refused.staged);
     }
     let db = refused.service.db.lock().unwrap();
-    db.execute(
-        "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-        crate::db::fixture::params![snapshot_dir.to_str().unwrap(), refused.staged.to_string()],
+    crate::db::stage_teardown_suspend_artifact(
+        &db,
+        &refused.sandbox_id.to_string(),
+        generation(GENERATION),
+        refused.staged,
+        snapshot_dir.to_str().unwrap(),
     )
     .unwrap();
     if !upload_retained {
@@ -1252,4 +1231,74 @@ fn record_capture_generation(snapshot_dir: &std::path::Path, artifact: LocalArti
         crate::capture_record::RecordWriter::CapturingTeardown,
     )
     .unwrap();
+}
+
+/// The MarkSuspended completion startup cleanup recovery runs for a
+/// `suspending` row whose runtime is gone: `suspended`, pinning the staged
+/// capture, while its teardown job keeps running.
+pub(super) fn mark_suspended_by_startup_recovery(conn: &crate::db::Connection, sandbox_id: &str) {
+    crate::db::complete_row_intent_cleanup(
+        conn,
+        sandbox_id,
+        crate::db::CleanupCompletion::MarkSuspended,
+        None,
+    )
+    .unwrap();
+    let status = crate::db::get_sandbox(conn, sandbox_id)
+        .unwrap()
+        .unwrap()
+        .state;
+    if status != crate::state::SandboxStatus::from(SandboxState::Suspended) {
+        panic!("the completion must mark {sandbox_id} suspended, found {status:?}");
+    }
+}
+
+/// [`insert_stranded_teardown_suspend_sandbox`]'s row, except that the
+/// teardown of [`GENERATION`] began on a paused row whose route still names
+/// `route_generation`, an earlier execution, and staged its capture at
+/// `local_path`.
+pub(super) fn insert_teardown_staged_under_route(
+    conn: &crate::db::Connection,
+    sandbox_id: SandboxId,
+    route_generation: ExecutionGeneration,
+    local_path: &str,
+) -> LocalArtifactId {
+    let id = sandbox_id.to_string();
+    crate::service::tests::service_tests::insert_platform_owned_sandbox(
+        conn,
+        &id,
+        SandboxState::Paused,
+        None,
+    );
+    crate::db::update_space_api_route_identity(
+        conn,
+        sandbox_id,
+        &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+            route_generation: Some(
+                pplx_space_sandbox_model::RouteGeneration::new(
+                    route_generation.get().unsigned_abs(),
+                )
+                .unwrap(),
+            ),
+            current_node_id: Some(pplx_space_accounts::NodeId::new()),
+            execution_generation: Some(route_generation),
+            activation_attempt_id: Some(pplx_space_sandbox_model::SandboxActivationAttemptId::new()),
+            substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+            pod_uid: Some(pplx_space_k8s_ids::PodUid::parse("pod-uid-stranded").unwrap()),
+            ..Default::default()
+        },
+        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+    )
+    .unwrap();
+    let staged = LocalArtifactId::new();
+    crate::db::begin_teardown_suspend(conn, &id, generation(GENERATION), staged).unwrap();
+    crate::db::stage_teardown_suspend_artifact(
+        conn,
+        &id,
+        generation(GENERATION),
+        staged,
+        local_path,
+    )
+    .unwrap();
+    staged
 }

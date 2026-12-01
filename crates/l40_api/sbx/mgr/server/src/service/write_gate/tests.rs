@@ -309,15 +309,34 @@ async fn a_writer_waiting_for_the_lock_is_decided_by_the_row_it_finds_under_it()
     })
     .await
     .expect("the publication waits for the lock");
-    gate.admission
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'suspended' WHERE id = ?1",
-            [&id],
+    {
+        // The sandbox pauses and suspends while the publication waits.
+        let db = gate.admission.db.lock().unwrap();
+        for edge in [
+            &crate::db::edges::PAUSE_BEGIN,
+            &crate::db::edges::PAUSE_COMPLETE,
+        ] {
+            crate::db::test_fixtures::state_write_fixtures::apply_edge(&db, &id, edge);
+        }
+        let artifact = pplx_space_snapshot_model::LocalArtifactId::new();
+        if !crate::db::begin_suspend(&db, &id, artifact).unwrap() {
+            panic!("the paused sandbox did not begin its suspend");
+        }
+        crate::db::complete_row_intent_cleanup_for_job(
+            &db,
+            &id,
+            crate::db::CleanupCompletion::MarkSuspended,
+            Some((artifact, &format!("/space/sandboxes/{id}/suspend"))),
+            None,
+            None,
         )
         .unwrap();
+        if crate::db::get_sandbox(&db, &id).unwrap().unwrap().state
+            != crate::state::SandboxStatus::from(crate::state::SandboxState::Suspended)
+        {
+            panic!("{id}: the suspend completion wrote nothing");
+        }
+    }
     drop(held);
 
     let decided = tokio::time::timeout(std::time::Duration::from_secs(2), publication)

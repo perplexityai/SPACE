@@ -387,9 +387,7 @@ async fn unpersisted_stop_of_a_sandbox_deleted_during_cleanup_reports_not_found(
                         // Durable deletion completes during the dispatch, and
                         // the dispatch reads the fence as node cleanup does.
                         let db = service.db_conn().unwrap();
-                        db.raw()
-                            .execute("DELETE FROM sandboxes WHERE id = ?1", [&id])
-                            .unwrap();
+                        crate::db::delete_sandbox(&db, &id).unwrap();
                         drop(db);
                         crate::service::cleanup_support::read_node_execution_fence(&service.db, &id)
                             .map(|_| ())
