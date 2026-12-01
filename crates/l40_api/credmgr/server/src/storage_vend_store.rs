@@ -11,6 +11,7 @@ use pplx_space_content_digest::ContentHash;
 use pplx_space_k8s_ids::{K8sNodeName, K8sNodeUid};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_template_model::TemplateName;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxStorageContext {
@@ -33,6 +34,8 @@ pub struct SandboxStorageContext {
     /// URI may therefore be written by an authenticated volume manager even
     /// though that worker is not the source sandbox's placement.
     pub portable_snapshot_write: Option<StorageUri>,
+    /// An active archive operation's frozen destination, if still permitted.
+    pub archive_snapshot_write: Option<StorageUri>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +84,7 @@ pub trait StorageVendStore: Send + Sync + 'static {
         &self,
         sandbox_id: SandboxId,
         snapshot_id: SnapshotId,
+        archive_operation: Option<Uuid>,
     ) -> Result<Option<SandboxStorageContext>, StorageVendStoreError>;
 
     /// `Some(None)` is a system template; `Some(Some(org))` is tenant-owned.
@@ -119,6 +123,7 @@ impl StorageVendStore for PgStorageVendStore {
         &self,
         sandbox_id: SandboxId,
         snapshot_id: SnapshotId,
+        archive_operation: Option<Uuid>,
     ) -> Result<Option<SandboxStorageContext>, StorageVendStoreError> {
         let Some(pplx_space_sandbox_store::org_storage::SandboxOrgStorage {
             organization_id,
@@ -161,11 +166,11 @@ impl StorageVendStore for PgStorageVendStore {
         let mut snapshot_storage_configuration_invalid = false;
         let mut parsed_recorded_snapshot_storage = None;
         for (source, raw) in [
-            ("organization", current_snapshot_storage),
-            ("snapshot", recorded_snapshot_storage),
+            ("organization", current_snapshot_storage.as_deref()),
+            ("snapshot", recorded_snapshot_storage.as_deref()),
         ] {
             let Some(raw) = raw else { continue };
-            match StorageUri::parse(&raw) {
+            match StorageUri::parse(raw) {
                 Ok(uri) => {
                     if source == "snapshot" {
                         parsed_recorded_snapshot_storage = Some(uri.clone());
@@ -187,6 +192,31 @@ impl StorageVendStore for PgStorageVendStore {
             }
         }
 
+        let archive_snapshot_write = if let Some(operation_id) = archive_operation
+            && let Some(base) = current_snapshot_storage
+                .as_deref()
+                .and_then(|uri| StorageUri::parse(uri).ok())
+        {
+            let expected = base.cold_snapshot_destination(
+                &operation_id.to_string(),
+                &sandbox_id.to_string(),
+                &snapshot_id.to_string(),
+            );
+            // A configuration change can revoke this request, not redirect the
+            // operation to a destination different from the one it froze.
+            pplx_space_public_operation_store::operations::active_archive_snapshot_destination(
+                &self.pool,
+                organization_id,
+                operation_id,
+                sandbox_id,
+                snapshot_id.as_uuid(),
+            )
+            .await?
+            .and_then(|uri| StorageUri::parse(&uri).ok())
+            .filter(|frozen| *frozen == expected)
+        } else {
+            None
+        };
         Ok(Some(SandboxStorageContext {
             organization_id,
             nodes,
@@ -195,6 +225,7 @@ impl StorageVendStore for PgStorageVendStore {
             portable_snapshot_write: portable_snapshot_write
                 .then_some(parsed_recorded_snapshot_storage)
                 .flatten(),
+            archive_snapshot_write,
         }))
     }
 

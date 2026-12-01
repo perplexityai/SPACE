@@ -522,6 +522,35 @@ pub async fn public_exists_in_org(
     .await?)
 }
 
+/// The destination frozen at admission for this active archive operation.
+/// Compare the source ID as text to fail closed on an invalid payload.
+pub async fn active_archive_snapshot_destination(
+    executor: impl Executor<'_>,
+    org_id: OrgId,
+    operation_id: Uuid,
+    sandbox_id: SandboxId,
+    snapshot_id: Uuid,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar::<_, Option<String>>(sql!(
+        "SELECT payload_json ->> 'destination_uri' FROM public_operations
+             WHERE operation_id = $1
+               AND org_id = $2
+               AND kind = $3
+               AND target_type = 'sandbox'
+               AND target_id IN ($4, 'sbx_' || $4)
+               AND state IN ('queued', 'running')
+               AND payload_json ->> 'source_snapshot_id' = $5"
+    ))
+    .bind(operation_id)
+    .bind(org_id)
+    .bind(OperationKind::ArchiveSandbox.as_str())
+    .bind(sandbox_id.to_string())
+    .bind(snapshot_id.to_string())
+    .fetch_optional(executor.into_sqlx())
+    .await?
+    .flatten())
+}
+
 /// Whether `operation_id` can still run: it exists and is queued or running.
 pub async fn is_active(
     executor: impl Executor<'_>,

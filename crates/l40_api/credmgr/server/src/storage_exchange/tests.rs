@@ -27,6 +27,7 @@ impl StorageVendStore for TestStore {
         &self,
         sandbox_id: SandboxId,
         _snapshot_id: SnapshotId,
+        _archive_operation: Option<uuid::Uuid>,
     ) -> Result<Option<SandboxStorageContext>, StorageVendStoreError> {
         Ok(self.sandboxes.get(&sandbox_id).cloned())
     }
@@ -119,6 +120,7 @@ fn sandbox_context(org: OrgId) -> SandboxStorageContext {
         ],
         snapshot_storage_configuration_invalid: false,
         portable_snapshot_write: None,
+        archive_snapshot_write: None,
     }
 }
 
@@ -205,9 +207,13 @@ async fn copy_exchange_rejects_broader_or_unattributed_resources() {
 }
 
 #[tokio::test]
-async fn portable_copy_vends_read_only_source_and_exact_destination_permissions() {
+async fn portable_fork_of_a_cold_source_vends_exact_copy_permissions() {
     let sandbox = SandboxId::new();
     let mut request = sandbox_request(sandbox);
+    request.resource = request.resource.replace(
+        "/tenant/suspend_snapshots/",
+        &format!("/tenant/cold/{}/suspend_snapshots/", uuid::Uuid::now_v7()),
+    );
     let source_prefix = request.resource.trim_end_matches("/*").to_string();
     let source = format!("{source_prefix}/rootfs.btrfs-send");
     let destination_prefix = format!("{source_prefix}/fork/{sandbox}/{}", uuid::Uuid::now_v7());

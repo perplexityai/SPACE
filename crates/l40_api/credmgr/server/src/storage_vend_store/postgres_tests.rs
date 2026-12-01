@@ -147,7 +147,7 @@ async fn reads_sandbox_template_and_per_org_vend_authority() -> TestDbResult<()>
 
     let store = PgStorageVendStore::new(Db::from(db.pool.clone()));
     let sandbox = store
-        .sandbox_context(sandbox_id, snapshot_id)
+        .sandbox_context(sandbox_id, snapshot_id, None)
         .await?
         .expect("sandbox context");
     assert_eq!(sandbox.organization_id, OrgId::from_uuid(SEED_ORG_ID));
@@ -224,7 +224,7 @@ async fn reads_unplaced_node_history_and_the_recorded_snapshot_uri() -> TestDbRe
     drop(conn);
 
     let context = PgStorageVendStore::new(Db::from(db.pool.clone()))
-        .sandbox_context(sandbox_id, snapshot_id)
+        .sandbox_context(sandbox_id, snapshot_id, None)
         .await?
         .expect("sandbox context");
     let node_uids: Vec<_> = context.nodes.iter().map(|node| node.uid.as_str()).collect();
@@ -237,5 +237,234 @@ async fn reads_unplaced_node_history_and_the_recorded_snapshot_uri() -> TestDbRe
     assert_eq!(context.snapshot_storage.len(), 1);
     assert_eq!(context.snapshot_storage[0].bucket, "historical-snapshots");
     assert!(context.snapshot_storage_configuration_invalid);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_snapshot_write_requires_the_matching_active_archive_operation() -> TestDbResult<()> {
+    use crate::{
+        auth::{ClientService, K8sIdentity, ResolvedCaller},
+        proto::ExchangeTokenRequest,
+        storage_exchange::authorize_exchange,
+    };
+    use pplx_space_accounts_store::{NewOrganization, organizations::create_organization};
+    use pplx_space_artifact_model::snapshot_shard;
+    use pplx_space_credmgr_client::{
+        AWS_CREDENTIALS_TOKEN_TYPE, STORAGE_READ_SCOPE, STORAGE_SESSION_TTL_SECONDS,
+        STORAGE_TOKEN_AUDIENCE, STORAGE_WRITE_SCOPE, SUBJECT_ID_TOKEN_TYPE,
+        TOKEN_EXCHANGE_GRANT_TYPE,
+    };
+
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let other_org = OrgId::new();
+    create_organization(
+        &db.pool,
+        NewOrganization {
+            id: other_org,
+            name: "Other organization".into(),
+            slug: "other-organization".into(),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
+    .await?;
+    let (sandbox, other_sandbox) = (SandboxId::new(), SandboxId::new());
+    let snapshot = SnapshotId::new();
+    let operation = uuid::Uuid::now_v7();
+    let store = PgStorageVendStore::new(Db::from(db.pool.clone()));
+    let base = format!("tenant/cold/{operation}");
+    let shard = snapshot_shard(&sandbox.to_string());
+    let frozen = format!(
+        "s3://example-snapshots/{base}/suspend_snapshots/{shard:02x}/{sandbox}/{snapshot}?region=us-east-1"
+    );
+    let wrong_frozen = frozen.replace("/tenant/", "/elsewhere/");
+    set_snapshot_base_uri(&db, "s3://example-snapshots/tenant?region=us-east-1").await?;
+    let node_id = NodeId::new();
+    register_node_k8s(&db, node_id, "attributed-worker", "attributed-worker-uid").await?;
+    seed_sandbox(&db, sandbox, Some(node_id)).await?;
+    seed_sandbox(&db, other_sandbox, None).await?;
+    sqlx::query(sql!(
+        "INSERT INTO public_operations
+        (operation_id, org_id, kind, target_type, target_id, state, payload_json)
+        VALUES ($1, $2, 'archive_sandbox', 'sandbox', $3, 'queued', $4)"
+    ))
+    .bind(operation)
+    .bind(org)
+    .bind(format!("sbx_{sandbox}"))
+    .bind(serde_json::json!({}))
+    .execute(&db.pool)
+    .await?;
+    let caller = ResolvedCaller::K8sJwt(K8sIdentity::from_token_review(
+        ClientService::VolumeManager,
+        "credential-client",
+        "credential-client-uid",
+        "unplaced-worker",
+        "unplaced-worker-uid",
+    )?);
+    let attributed = ResolvedCaller::K8sJwt(K8sIdentity::from_token_review(
+        ClientService::VolumeManager,
+        "credential-client",
+        "credential-client-uid",
+        "attributed-worker",
+        "attributed-worker-uid",
+    )?);
+    let request = |base: &str, sandbox: SandboxId, snapshot: SnapshotId| {
+        let shard = snapshot_shard(&sandbox.to_string());
+        ExchangeTokenRequest {
+            grant_type: TOKEN_EXCHANGE_GRANT_TYPE.into(),
+            resource: format!(
+                "arn:aws:s3:::example-snapshots/{base}/suspend_snapshots/{shard:02x}/{sandbox}/{snapshot}/metadata.json"
+            ),
+            audience: Some(STORAGE_TOKEN_AUDIENCE.into()),
+            scope: Some(STORAGE_WRITE_SCOPE.into()),
+            requested_token_type: AWS_CREDENTIALS_TOKEN_TYPE.into(),
+            subject_token: Some(format!("sandbox:{sandbox}")),
+            subject_token_type: Some(SUBJECT_ID_TOKEN_TYPE.into()),
+            actor_token: None,
+            actor_token_type: None,
+            requested_expires_in: Some(STORAGE_SESSION_TTL_SECONDS),
+            copy_source_resource: None,
+        }
+    };
+    let exact = request(&base, sandbox, snapshot);
+    let ordinary = request("tenant", sandbox, snapshot);
+    let mut copy = exact.clone();
+    copy.copy_source_resource = Some(ordinary.resource.clone());
+    copy.scope = Some(format!("{STORAGE_READ_SCOPE} {STORAGE_WRITE_SCOPE}"));
+    authorize_exchange(&store, &attributed, ordinary).await?;
+    let destination = Some(frozen.as_str());
+    for (state, kind, public_id, operation_org, uri, allowed) in [
+        ("queued", "archive_sandbox", true, org, destination, true),
+        ("running", "archive_sandbox", false, org, destination, true),
+        ("failed", "archive_sandbox", false, org, destination, false),
+        (
+            "succeeded",
+            "archive_sandbox",
+            false,
+            org,
+            destination,
+            false,
+        ),
+        ("queued", "fork_sandbox", false, org, destination, false),
+        (
+            "queued",
+            "archive_sandbox",
+            false,
+            other_org,
+            destination,
+            false,
+        ),
+        ("queued", "archive_sandbox", false, org, None, false),
+        (
+            "queued",
+            "archive_sandbox",
+            false,
+            org,
+            Some(wrong_frozen.as_str()),
+            false,
+        ),
+        ("queued", "archive_sandbox", false, org, destination, true),
+    ] {
+        let target = if public_id {
+            format!("sbx_{sandbox}")
+        } else {
+            sandbox.to_string()
+        };
+        sqlx::query(sql!(
+            "UPDATE public_operations
+                SET state = $2, kind = $3, target_id = $4, org_id = $5, payload_json = $6
+              WHERE operation_id = $1"
+        ))
+        .bind(operation)
+        .bind(state)
+        .bind(kind)
+        .bind(&target)
+        .bind(operation_org)
+        .bind(serde_json::json!({
+            "source_snapshot_id": snapshot.to_string(),
+            "destination_uri": uri,
+        }))
+        .execute(&db.pool)
+        .await?;
+        for (case, node, request) in [
+            ("unattributed put", &caller, &exact),
+            ("unattributed copy", &caller, &copy),
+            ("attributed put", &attributed, &exact),
+            ("attributed copy", &attributed, &copy),
+        ] {
+            let result = authorize_exchange(&store, node, request.clone()).await;
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "{case}: {state} {kind} {operation_org} {uri:?}: {result:?}"
+            );
+        }
+    }
+
+    let mut wildcard = exact.clone();
+    wildcard.resource = wildcard.resource.replace("metadata.json", "*");
+    authorize_exchange(&store, &attributed, wildcard.clone())
+        .await
+        .expect_err("node attribution does not authorize prefix writes to Cold");
+    wildcard.scope = Some(STORAGE_READ_SCOPE.into());
+    authorize_exchange(&store, &attributed, wildcard).await?;
+    let mut glob = exact.clone();
+    glob.resource = glob.resource.replace("/cold/", "/c?ld/");
+    authorize_exchange(&store, &attributed, glob)
+        .await
+        .expect_err("an exact IAM resource cannot contain a wildcard");
+    let mut nested_fork = exact.clone();
+    nested_fork.resource = nested_fork.resource.replace(
+        "metadata.json",
+        &format!("fork/{sandbox}/{}/metadata.json", SnapshotId::new()),
+    );
+    authorize_exchange(&store, &attributed, nested_fork).await?;
+    let mut wrong_bucket = exact.clone();
+    wrong_bucket.resource = wrong_bucket
+        .resource
+        .replace("example-snapshots", "other-snapshots");
+    let nested_base =
+        format!("{base}/suspend_snapshots/{shard:02x}/{sandbox}/{snapshot}/cold/{operation}");
+    for (case, wrong) in [
+        (
+            "operation",
+            request(
+                &format!("tenant/cold/{}", uuid::Uuid::now_v7()),
+                sandbox,
+                snapshot,
+            ),
+        ),
+        ("sandbox", request(&base, other_sandbox, snapshot)),
+        ("snapshot", request(&base, sandbox, SnapshotId::new())),
+        ("ordinary path", request("tenant", sandbox, snapshot)),
+        ("wrong bucket", wrong_bucket),
+        ("nested path", request(&nested_base, sandbox, snapshot)),
+        (
+            "wrong base",
+            request(
+                &format!("tenant/elsewhere/cold/{operation}"),
+                sandbox,
+                snapshot,
+            ),
+        ),
+    ] {
+        assert!(
+            authorize_exchange(&store, &caller, wrong).await.is_err(),
+            "{case}"
+        );
+    }
+
+    set_snapshot_base_uri(&db, "s3://example-snapshots/elsewhere?region=us-east-1").await?;
+    for denied in [
+        exact,
+        request(&format!("elsewhere/cold/{operation}"), sandbox, snapshot),
+    ] {
+        authorize_exchange(&store, &caller, denied)
+            .await
+            .expect_err("a changed organization base must not grant either destination");
+    }
     Ok(())
 }

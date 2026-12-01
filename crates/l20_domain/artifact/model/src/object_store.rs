@@ -576,6 +576,26 @@ pub enum StorageUriParseError {
 }
 
 impl StorageUri {
+    /// The operation-owned destination of a Cold copy of a suspend snapshot.
+    /// The three identifiers are canonical UUID strings from validated IDs.
+    pub fn cold_snapshot_destination(
+        &self,
+        operation_id: &str,
+        sandbox_id: &str,
+        snapshot_id: &str,
+    ) -> Self {
+        let parent = self.key_prefix.trim_matches('/');
+        let prefix = if parent.is_empty() {
+            format!("cold/{operation_id}")
+        } else {
+            format!("{parent}/cold/{operation_id}")
+        };
+        Self {
+            key_prefix: snapshot_attempt_key_prefix(&prefix, sandbox_id, snapshot_id),
+            ..self.clone()
+        }
+    }
+
     /// Parses an `s3://` connection string. See the type-level docs for
     /// the format.
     pub fn parse(uri: &str) -> Result<Self, StorageUriParseError> {
