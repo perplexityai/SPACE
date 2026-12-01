@@ -280,7 +280,7 @@ pub async fn run(
                 crate::protection::audit(
                     &audited,
                     crate::protection::PathRole::StateDirectory,
-                    &crate::protection::AuditIdentity::of_this_process(),
+                    &crate::service::audit_identity(),
                 )
             })
             .await
@@ -309,7 +309,7 @@ pub async fn run(
                 ])
                 .collect();
             let unsafe_roots = tokio::task::spawn_blocking(move || {
-                let identity = crate::protection::AuditIdentity::of_this_process();
+                let identity = crate::service::audit_identity();
                 execution_roots
                     .into_iter()
                     .map(|path| {

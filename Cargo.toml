@@ -210,6 +210,7 @@ members = [
     "crates/l10_foundation/btrfs",
     "crates/l20_domain/db/identity",
     "crates/l10_foundation/http/server",
+    "crates/l10_foundation/path/protection",
     "crates/l40_api/cluster/controller/server",
     "crates/l30_storage/cluster/pool",
     "crates/l40_api/cluster/reconciler",
@@ -551,6 +552,7 @@ pplx-space-rpc-contracts = { path = "crates/l20_domain/rpc/contracts" }
 pplx-space-btrfs = { path = "crates/l10_foundation/btrfs" }
 pplx-space-db-identity = { path = "crates/l20_domain/db/identity" }
 pplx-space-http-server = { path = "crates/l10_foundation/http/server" }
+pplx-space-path-protection = { path = "crates/l10_foundation/path/protection" }
 pplx-space-cluster-controller-server = { path = "crates/l40_api/cluster/controller/server" }
 pplx-space-cluster-pool = { path = "crates/l30_storage/cluster/pool" }
 pplx-space-cluster-reconciler = { path = "crates/l40_api/cluster/reconciler" }
