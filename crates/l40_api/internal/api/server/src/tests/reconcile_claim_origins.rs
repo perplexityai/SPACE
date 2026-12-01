@@ -106,6 +106,30 @@ async fn claim_returns_saved_origins_in_claim_order() -> TestResult {
         None,
     )
     .await?;
+    // A traceparent of a version this build doesn't store: a newer writer
+    // could save one and a rollback leave it, and the claim skips it.
+    let newer = element();
+    queue_refs(
+        pool,
+        node_id,
+        &[&newer],
+        QueuedRefConflict::KeepProgress,
+        None,
+    )
+    .await?;
+    let saved = sqlx::query(sql!(
+        "UPDATE node_reconcile_queue SET traceparent = $3
+         WHERE node_id = $1 AND facet = 'network-policy' AND element = $2"
+    ))
+    .bind(node_id)
+    .bind(&newer)
+    .bind("01-33333333333333333333333333333333-3333333333333333-01")
+    .execute(pool)
+    .await?
+    .rows_affected();
+    (saved == 1)
+        .then_some(())
+        .ok_or("no queued ref to save the traceparent on")?;
 
     let claim = fixture
         .service
@@ -120,9 +144,9 @@ async fn claim_returns_saved_origins_in_claim_order() -> TestResult {
         .await?
         .into_inner();
 
-    assert_eq!(claim.refs.len(), 6);
+    assert_eq!(claim.refs.len(), 7);
     // A traceparent shared by two refs keeps its first ref's place; a ref
-    // saved without one adds nothing.
+    // saved without one, or with one this build doesn't store, adds nothing.
     assert_eq!(
         claim.origin_traceparents,
         [first, second, tie_low, tie_high]
