@@ -105,7 +105,9 @@ impl S3Resource {
         };
         if key.is_empty()
             || key.len() > 1_900
-            || key.contains('*')
+            // These have IAM policy syntax even inside an otherwise exact ARN.
+            || key.contains(['*', '?'])
+            || key.contains("${")
             || key.contains('\\')
             || key.chars().any(char::is_control)
             || key
@@ -417,10 +419,34 @@ async fn authorize_single_exchange(
             let SubjectResource::Snapshot(snapshot) = subject_resource else {
                 unreachable!("sandbox validation returns a snapshot identity")
             };
+            let archive_write = snapshot
+                .archive_operation
+                .filter(|_| parsed.actions.includes_write() && !parsed.resource.prefix);
             let context = store
-                .sandbox_context(*sandbox_id, snapshot.snapshot_id)
+                .sandbox_context(*sandbox_id, snapshot.snapshot_id, archive_write)
                 .await?
                 .ok_or(StorageExchangeError::UnknownSubject)?;
+            // The archive grant is mandatory for direct Cold writes, not just
+            // an alternative to node attribution. Prefix write credentials
+            // would also authorize PutObject on these exact object keys.
+            let direct_cold_write =
+                snapshot.archive_operation.is_some() && parsed.actions.includes_write();
+            if direct_cold_write
+                && !context
+                    .archive_snapshot_write
+                    .as_ref()
+                    .is_some_and(|storage| {
+                        !parsed.resource.prefix
+                            && parsed.resource.bucket == storage.bucket
+                            && parsed
+                                .resource
+                                .key
+                                .rsplit_once('/')
+                                .is_some_and(|(directory, _)| directory == storage.key_prefix)
+                    })
+            {
+                return Err(StorageExchangeError::UnauthorizedResource);
+            }
             if let ResolvedCaller::K8sJwt(identity) = caller {
                 let node_matches = context.nodes.iter().any(|node| {
                     node.name == *identity.node().node_name()
@@ -440,7 +466,11 @@ async fn authorize_single_exchange(
                 // already-published artifact away from its source. Mutations
                 // remain fenced to durable active/target/execution/snapshot
                 // attribution, including Retire salvage after placement clears.
-                if !node_matches && parsed.actions.includes_write() && !portable_write_matches {
+                if !node_matches
+                    && parsed.actions.includes_write()
+                    && !portable_write_matches
+                    && !direct_cold_write
+                {
                     return Err(StorageExchangeError::WrongNode);
                 }
             }
@@ -643,6 +673,7 @@ enum SubjectResource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SnapshotResource {
     snapshot_id: SnapshotId,
+    archive_operation: Option<uuid::Uuid>,
 }
 
 fn validate_snapshot_resource(
@@ -656,6 +687,12 @@ fn validate_snapshot_resource(
         .ok_or(StorageExchangeError::UnauthorizedResource)?;
     let Some(tail) = segments.get(marker + 1..) else {
         return Err(StorageExchangeError::UnauthorizedResource);
+    };
+    // Forks of a Cold source have their own nested destination and keep the
+    // existing fork authorization; only the direct snapshot path is Cold.
+    let archive_operation = match (segments.get(..marker), tail) {
+        (Some([.., "cold", operation]), [_, _, _] | [_, _, _, _]) => operation.parse().ok(),
+        _ => None,
     };
     let expected_id = sandbox_id.to_string();
     let expected_shard = format!("{:02x}", snapshot_shard(&expected_id));
@@ -707,6 +744,7 @@ fn validate_snapshot_resource(
     snapshot_id
         .map(|snapshot_id| SnapshotResource {
             snapshot_id: SnapshotId::from_uuid(snapshot_id),
+            archive_operation,
         })
         .ok_or(StorageExchangeError::UnauthorizedResource)
 }
