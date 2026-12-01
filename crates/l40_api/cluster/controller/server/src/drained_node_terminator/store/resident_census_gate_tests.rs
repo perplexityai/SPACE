@@ -9,23 +9,35 @@
 //! fail-closed direction is unchanged: a node the control plane cannot see
 //! keeps every row blocking.
 
-use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
-use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, status_summaries,
+    upsert_from_publish,
+};
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::create::{
+    SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
+};
 use pplx_space_sandbox_teardown::direct::observed_publication::{
     DegradedObservedState, write_degraded_observed_states,
 };
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 use pplx_space_sandbox_residency::{CENSUS_INVENTORY_MAX_AGE, CENSUS_PLACEMENT_SETTLE};
 use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
+use uuid::Uuid;
 
-use pplx_space_node_registration_store::{drained_node, orphan_reap_refusal};
+use pplx_space_node_registration_store::{
+    K8sNodeRegistration, drained_node, orphan_reap_refusal, register_k8s_node,
+};
 
 use super::ResidencyEvidence;
 
@@ -68,18 +80,23 @@ async fn insert_drained_node_with_census(
     census: Census,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    register_node(
-        pool,
-        node_id,
-        &RegistryNodeWrite {
-            address: Some("10.0.0.7"),
+    let mut tx = pool.begin().await?;
+    register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id,
+            name: &format!("ip-test-{node_id}"),
+            uid: &format!("uid-{node_id}"),
             role: NodeRole::Worker,
-            managed_by: SubstrateKind::Kubernetes,
-            state: Some("registered"),
-            stamp_heartbeat: false,
+            address: Some("10.0.0.7"),
+            state: "registered",
+            manage_state: false,
+            instance_id: None,
         },
+        |_| {},
     )
     .await?;
+    tx.commit().await?;
     if !update_drain_columns(
         pool,
         node_id,
@@ -95,33 +112,88 @@ async fn insert_drained_node_with_census(
     {
         return Err("the node row is gone".into());
     }
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, role,
-             scheduling_status, services, sandbox_inventory_pruned_at, updated_at
-         )
-         VALUES (
-             $1, NOW(), NOW() + make_interval(secs => $3), $2,
-             'worker', 'ready', '[]'::jsonb,
-             CASE WHEN $4::FLOAT8 IS NULL
-                  THEN NULL
-                  ELSE NOW() - make_interval(secs => $4)
-             END,
-             NOW()
-         )"
-    ))
-    .bind(node_id)
-    .bind(reachable_and_fresh)
-    .bind(if reachable_and_fresh { 30.0_f64 } else { -30.0 })
-    .bind(census.secs_ago())
-    .execute(pool)
+    // The node publishes a status fresh for 30 s, and with it the census
+    // unless no complete inventory was ever accepted from it.
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(30.0),
+            scheduling_status: Some("ready"),
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: census.secs_ago().is_some(),
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 30.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
     .await?;
+    // The publication writes nothing for a node that isn't registered.
+    let published =
+        status_summaries::<serde_json::Value, serde_json::Value>(pool, &[node_id]).await?;
+    if !published.iter().any(|status| status.reachable) {
+        return Err(format!("node {node_id} has no published status").into());
+    }
+    if let Some(secs_ago) = census.secs_ago().filter(|secs| *secs > 0.0) {
+        age_census(pool, node_id, secs_ago).await?;
+    }
+    if !reachable_and_fresh {
+        expire_heartbeat(pool, node_id).await?;
+    }
     Ok(node_id)
 }
 
+/// Time passes with no further publication: `node_id`'s heartbeat expired
+/// 30 s ago.
+async fn expire_heartbeat(pool: &PgPool, node_id: NodeId) -> TestResult {
+    let aged = sqlx::query(sql!(
+        "UPDATE node_status_snapshots
+            SET stale_after = NOW() - make_interval(secs => 30)
+          WHERE node_id = $1"
+    ))
+    .bind(node_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err(format!("node {node_id} has no status row").into());
+    }
+    Ok(())
+}
+
+/// Time passes with no further complete inventory: `node_id`'s census was
+/// last accepted `secs_ago`.
+async fn age_census(pool: &PgPool, node_id: NodeId, secs_ago: f64) -> TestResult {
+    let aged = sqlx::query(sql!(
+        "UPDATE node_status_snapshots
+            SET sandbox_inventory_pruned_at = NOW() - make_interval(secs => $2)
+          WHERE node_id = $1"
+    ))
+    .bind(node_id)
+    .bind(secs_ago)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err(format!("node {node_id} has no status row").into());
+    }
+    Ok(())
+}
+
 /// Placed outside `CENSUS_PLACEMENT_SETTLE` so the census term is what most of
-/// these tests exercise. `None` writes a NULL `placement_changed_at` — the
-/// legacy-row shape whose blocking behavior this gate has to preserve.
+/// these tests exercise. `None` leaves `placement_changed_at` NULL — the
+/// legacy-row shape whose blocking behavior this gate has to preserve, which
+/// a create that restores a snapshot still leaves.
 async fn insert_started_sandbox(pool: &PgPool, node_id: NodeId) -> TestResult<SandboxId> {
     insert_started_sandbox_placed(pool, node_id, Some(CENSUS_PLACEMENT_SETTLE * 2)).await
 }
@@ -132,26 +204,68 @@ async fn insert_started_sandbox_placed(
     placed_ago: Option<Duration>,
 ) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, network_policy_generation, placement_changed_at
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'started', 'on_node', 'k8s', $2, 1,
-             CASE WHEN $3::FLOAT8 IS NULL
-                  THEN NULL
-                  ELSE NOW() - make_interval(secs => $3)
-             END
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(placed_ago.map(|ago| ago.as_secs() as f64))
-    .execute(pool)
+    // A create that restores a snapshot finalizes `started` on its node
+    // without stamping `placement_changed_at`; a plain create records its
+    // node, and with it the placement clock, first.
+    let restore_lease_token = placed_ago.is_none().then(Uuid::now_v7);
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        restore_lease_token,
+        300,
+    )
     .await?;
+    if restore_lease_token.is_none() {
+        record_created_placement(pool, sandbox_id, node_id).await?;
+    }
+    if !finalize_created(
+        pool,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        true,
+        restore_lease_token,
+    )
+    .await?
+    {
+        return Err(format!("the create of {sandbox_id} did not finalize").into());
+    }
+    if let Some(ago) = placed_ago {
+        // Time passes after the placement.
+        let aged = sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET placement_changed_at = NOW() - make_interval(secs => $2)
+              WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(ago.as_secs() as f64)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if aged != 1 {
+            return Err(format!("the sandbox {sandbox_id} row is gone").into());
+        }
+    }
     Ok(sandbox_id)
 }
 

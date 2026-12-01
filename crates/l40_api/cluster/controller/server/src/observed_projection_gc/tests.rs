@@ -1,8 +1,26 @@
-use pplx_space_accounts::NodeId;
+use std::collections::BTreeMap;
+
+use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_template_inventory_store::upsert_published_templates;
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_sandbox_store::create::{finalize_created, record_created_placement};
+use pplx_space_sandbox_store::{SandboxCreate, SandboxMetadata, insert_unplaced};
+use pplx_space_sandbox_teardown::conditions::record_apply_failed;
+use pplx_space_sandbox_teardown::direct::observed_publication::{
+    DegradedObservedState, write_degraded_observed_states,
+};
 use pplx_space_sandbox_teardown::observed_states::get_with_node;
+use pplx_space_sandbox_teardown::observed_status::{
+    keys_in_window, touch, upsert_quarantine_recovery,
+};
+use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
+use pplx_space_template_store::templates::{NewTemplate, insert_if_absent};
 
 use super::*;
 use std::sync::{Arc, Mutex};
@@ -114,167 +132,259 @@ async fn insert_node(pool: &PgPool, node_id: NodeId) -> TestResult {
     Ok(())
 }
 
-async fn insert_suspended_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    insert_sandbox_with_state(pool, sandbox_id, "suspended", 120).await
+async fn insert_suspended_sandbox(
+    pool: &PgPool,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+) -> TestResult {
+    insert_sandbox_with_state(pool, node_id, sandbox_id, "suspended", 120).await
 }
 
+/// A Direct sandbox created on `node_id` (the create's insert, placement and
+/// finalize), then suspended through the api's post-suspend stamp when
+/// `lifecycle` is `suspended`. Its row is left last changed `age_minutes` ago.
 async fn insert_sandbox_with_state(
     pool: &PgPool,
+    node_id: NodeId,
     sandbox_id: SandboxId,
     lifecycle: &str,
     age_minutes: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle,
-             network_policy_generation, created_at, updated_at
-         )
-         VALUES (
-             $1, $2::uuid, $3::uuid, 'space', $4,
-             1, NOW() - make_interval(mins => $5::INTEGER),
-             NOW() - make_interval(mins => $5::INTEGER)
-         )"
+    let env = BTreeMap::new();
+    let metadata = SandboxMetadata::new();
+    let auto_lifecycle = AutoLifecyclePolicy::default();
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "space",
+            template: "gc-template",
+            content_hash: "gc-content",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &env,
+            metadata: &metadata,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    record_created_placement(pool, sandbox_id, node_id).await?;
+    if !finalize_created(
+        pool,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err("the create's finalize matched no row".into());
+    }
+    match lifecycle {
+        "started" => {}
+        "suspended" => {
+            if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await? {
+                return Err("the suspend stamp matched no row".into());
+            }
+        }
+        other => return Err(format!("no seed reaches lifecycle {other}").into()),
+    }
+    // The sweep compares the row's last change against its age, and no writer
+    // stamps one in the past.
+    let backdated = sqlx::query(sql!(
+        "UPDATE sandboxes
+         SET updated_at = NOW() - make_interval(mins => $2::INTEGER)
+         WHERE id = $1"
     ))
     .bind(sandbox_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(lifecycle)
     .bind(i32::try_from(age_minutes)?)
     .execute(pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if backdated != 1 {
+        return Err("the sandbox row is gone".into());
+    }
     Ok(())
 }
 
+/// `node_id` reports `sandbox_id` `suspended`, last two hours ago. The
+/// sandbox must have no row or be placed on `node_id`: the publication
+/// skips one placed elsewhere.
 async fn insert_observed_sandbox(
     pool: &PgPool,
     node_id: NodeId,
     sandbox_id: SandboxId,
 ) -> TestResult {
-    sqlx::query(
-        sql!("INSERT INTO sandbox_observed_states (
-             sandbox_id, node_id, status, runtime, observed_at, updated_at
-         )
-         VALUES ($1, $2, 'suspended', 'firecracker', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours')"),
+    let written = write_degraded_observed_states(
+        pool,
+        node_id,
+        &[DegradedObservedState {
+            sandbox_id,
+            status: Some("suspended".to_owned()),
+        }],
     )
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
     .await?;
+    if written != [sandbox_id] {
+        return Err(format!("the publication wrote {written:?}, not {sandbox_id}").into());
+    }
+    // The orphan sweep compares the observation's last update against its
+    // age.
+    let backdated = sqlx::query(sql!(
+        "UPDATE sandbox_observed_states
+         SET updated_at = NOW() - INTERVAL '2 hours'
+         WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if backdated != 1 {
+        return Err("the observed row is gone".into());
+    }
     Ok(())
 }
 
+/// `node_id` publishes a build of template `template_name`.
 async fn insert_template_inventory(
     pool: &PgPool,
     node_id: NodeId,
     template_name: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id)
-         VALUES (space_uuid_v7(), $1, $2::uuid)
-         ON CONFLICT (name) DO NOTHING"
-    ))
-    .bind(template_name)
-    .bind(SEED_ORG_ID)
-    .execute(pool)
+    insert_if_absent(
+        pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name: template_name,
+            description: None,
+            org_id: Some(OrgId::from_uuid(SEED_ORG_ID)),
+            visibility: TemplateVisibility::OrgSpecific,
+            network_policy: &NetworkPolicyV1::deny_all(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("a template row with that name already exists")?;
+    let accepted = upsert_published_templates(
+        pool,
+        node_id,
+        &serde_json::json!([{ "template_name": template_name, "content_hash": "" }]),
+    )
     .await?;
-
-    sqlx::query(sql!(
-        "INSERT INTO node_template_inventory (
-             node_id, template_name, content_hash, observed_at, updated_at
-         )
-         VALUES ($1, $2, '', NOW(), NOW())"
-    ))
-    .bind(node_id)
-    .bind(template_name)
-    .execute(pool)
-    .await?;
+    if accepted.len() != 1 {
+        return Err(format!("the inventory accepted {} builds, not one", accepted.len()).into());
+    }
     Ok(())
 }
 
+/// `node_id`'s observed status for `(facet, element)`, last updated two hours
+/// ago, with a failed-apply condition.
 async fn insert_facet_status_and_condition(
     pool: &PgPool,
     node_id: NodeId,
     facet: &str,
     element: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_facet_observed_status (
-             node_id, facet, element, observed_at, updated_at
-         )
-         VALUES ($1, $2, $3, NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours')"
+    touch(pool, node_id, facet, Some(element)).await?;
+    record_apply_failed(pool, node_id, facet, Some(element), "test failure").await?;
+    // The facet sweep compares the status row's last update against its age.
+    let backdated = sqlx::query(sql!(
+        "UPDATE node_facet_observed_status
+         SET updated_at = NOW() - INTERVAL '2 hours'
+         WHERE node_id = $1
+           AND facet = $2
+           AND element = $3"
     ))
     .bind(node_id)
     .bind(facet)
     .bind(element)
     .execute(pool)
-    .await?;
-
-    sqlx::query(
-        sql!("INSERT INTO node_facet_conditions (
-             node_id, facet, element, condition_type, condition_status,
-             reason, message, last_transition_at, updated_at
-         )
-         VALUES (
-             $1, $2, $3, 'ApplyFailed', 'True',
-             'ReconcileFailed', 'test failure', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours'
-         )"),
-    )
-    .bind(node_id)
-    .bind(facet)
-    .bind(element)
-    .execute(pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if backdated != 1 {
+        return Err("the observed-status row is gone".into());
+    }
     Ok(())
 }
 
+/// `node_id` publishes a quarantine recovery for `sandbox_id`, observed
+/// `age_minutes` ago.
 async fn insert_quarantine_recovery_facet(
     pool: &PgPool,
     node_id: NodeId,
     sandbox_id: SandboxId,
     age_minutes: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_facet_observed_status (
-             node_id, facet, element, observed_payload, observed_at, updated_at
-         )
-         VALUES (
-             $1,
-             'sandbox-desired-state',
-             $2,
-             '{\"quarantine_recovery\": {\"schema_version\": 1}}'::JSONB,
-             NOW() - make_interval(mins => $3::INTEGER),
-             NOW() - make_interval(mins => $3::INTEGER)
-         )"
+    upsert_quarantine_recovery(
+        pool,
+        node_id,
+        &serde_json::json!([{
+            "sandbox_id": sandbox_id,
+            "quarantine_recovery_payload": { "schema_version": 1 },
+            "quarantine_recovery_observation_degraded": false,
+        }]),
+        "sandbox-desired-state",
+        60,
+    )
+    .await?;
+    if age_minutes == 0 {
+        return Ok(());
+    }
+    // The sweeps compare the observation's age, and the facet sweep the row's
+    // last update.
+    let backdated = sqlx::query(sql!(
+        "UPDATE node_facet_observed_status
+         SET observed_at = NOW() - make_interval(mins => $3::INTEGER),
+             updated_at = NOW() - make_interval(mins => $3::INTEGER)
+         WHERE node_id = $1
+           AND facet = 'sandbox-desired-state'
+           AND element = $2"
     ))
     .bind(node_id)
     .bind(sandbox_id.to_string())
     .bind(i32::try_from(age_minutes)?)
     .execute(pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if backdated != 1 {
+        return Err("the observed-status row is gone".into());
+    }
     Ok(())
 }
 
+/// Whether `node_id` has an observed-status row for `(facet, element)`, a
+/// non-empty element: the window just above `(node_id, facet, "")` through
+/// the key holds it exactly when it exists.
 async fn facet_status_exists(
     pool: &PgPool,
     node_id: NodeId,
     facet: &str,
     element: &str,
 ) -> TestResult<bool> {
-    let exists = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1
-             FROM node_facet_observed_status
-             WHERE node_id = $1
-               AND facet = $2
-               AND element = $3
-         )"
-    ))
-    .bind(node_id)
-    .bind(facet)
-    .bind(element)
-    .fetch_one(pool)
-    .await?;
-    Ok(exists)
+    let key = ObservedStatusKey {
+        node_id,
+        facet: facet.to_owned(),
+        element: element.to_owned(),
+    };
+    let after = ObservedStatusKey {
+        element: String::new(),
+        ..key.clone()
+    };
+    Ok(keys_in_window(pool, &after, &key, i64::MAX)
+        .await?
+        .contains(&key))
 }
 
 async fn facet_condition_exists(
@@ -326,7 +436,7 @@ async fn stale_suspended_gc_bounds_each_tick_and_reaches_all_eligible() -> TestR
         (too_new_id, "suspended", 30),
         (active_id, "started", 300),
     ] {
-        insert_sandbox_with_state(&db.pool, sandbox_id, lifecycle, age_minutes).await?;
+        insert_sandbox_with_state(&db.pool, node_id, sandbox_id, lifecycle, age_minutes).await?;
         insert_observed_sandbox(&db.pool, node_id, sandbox_id).await?;
     }
 
@@ -383,7 +493,7 @@ async fn stale_suspended_gc_removes_bare_and_prefixed_sandbox_facets() -> TestRe
     let network_policy_element = format!("sandbox:{sandbox_id}");
 
     insert_node(&db.pool, node_id).await?;
-    insert_suspended_sandbox(&db.pool, sandbox_id).await?;
+    insert_suspended_sandbox(&db.pool, node_id, sandbox_id).await?;
     insert_observed_sandbox(&db.pool, node_id, sandbox_id).await?;
     insert_facet_status_and_condition(&db.pool, node_id, "sandbox-desired-state", &bare_element)
         .await?;
@@ -421,7 +531,7 @@ async fn stale_suspended_gc_preserves_fresh_quarantine_recovery_evidence() -> Te
     let sandbox_id = SandboxId::new();
 
     insert_node(&db.pool, node_id).await?;
-    insert_suspended_sandbox(&db.pool, sandbox_id).await?;
+    insert_suspended_sandbox(&db.pool, node_id, sandbox_id).await?;
     insert_observed_sandbox(&db.pool, node_id, sandbox_id).await?;
     insert_quarantine_recovery_facet(&db.pool, node_id, sandbox_id, 0).await?;
 
@@ -452,7 +562,7 @@ async fn stale_suspended_gc_removes_expired_quarantine_recovery_evidence() -> Te
     let sandbox_id = SandboxId::new();
 
     insert_node(&db.pool, node_id).await?;
-    insert_suspended_sandbox(&db.pool, sandbox_id).await?;
+    insert_suspended_sandbox(&db.pool, node_id, sandbox_id).await?;
     insert_observed_sandbox(&db.pool, node_id, sandbox_id).await?;
     insert_quarantine_recovery_facet(&db.pool, node_id, sandbox_id, 120).await?;
 
@@ -652,7 +762,7 @@ async fn windowed_prune_reaches_all_rows_across_calls() -> TestResult {
         (eligible_ids[2], "suspended"),
         (active_id, "started"),
     ] {
-        insert_sandbox_with_state(&db.pool, sandbox_id, lifecycle, 300).await?;
+        insert_sandbox_with_state(&db.pool, node_id, sandbox_id, lifecycle, 300).await?;
         insert_observed_sandbox(&db.pool, node_id, sandbox_id).await?;
     }
 
@@ -701,7 +811,7 @@ async fn windowed_prune_respects_max_per_tick_across_windows() -> TestResult {
 
     insert_node(&db.pool, node_id).await?;
     for sandbox_id in eligible_ids {
-        insert_sandbox_with_state(&db.pool, sandbox_id, "suspended", 300).await?;
+        insert_sandbox_with_state(&db.pool, node_id, sandbox_id, "suspended", 300).await?;
         insert_observed_sandbox(&db.pool, node_id, sandbox_id).await?;
     }
 
@@ -746,7 +856,7 @@ async fn facet_sweep_budget_survives_observed_churn() -> TestResult {
     // Two stale observed rows whose facet side-deletes alone consume
     // max_per_tick (2) worth of status rows.
     for sandbox_id in churn_ids {
-        insert_suspended_sandbox(&db.pool, SandboxId::from_uuid(sandbox_id)).await?;
+        insert_suspended_sandbox(&db.pool, node_id, SandboxId::from_uuid(sandbox_id)).await?;
         insert_observed_sandbox(&db.pool, node_id, SandboxId::from_uuid(sandbox_id)).await?;
         insert_facet_status_and_condition(
             &db.pool,

@@ -775,11 +775,19 @@ async fn disabled_loop_never_touches_the_sink() {
 
 mod postgres {
 
-    use pplx_space_accounts::NodeId;
-    use pplx_space_cluster_trigger_queue::queued_triggers;
+    use std::collections::BTreeMap;
+
+    use pplx_space_accounts::{NodeId, OrgId, UserId};
+    use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+    use pplx_space_cluster_trigger_queue::ref_claims::{claim_node_refs, dead_letter_claimed_ref};
+    use pplx_space_cluster_trigger_queue::{
+        QueuedRefConflict, claim_triggers, dead_letter_claim, enqueue_triggers,
+        queue_node_reconcile_refs, queued_triggers,
+    };
     use pplx_space_db_test_fixtures::{
         SEED_ORG_ID as SEEDED_ORG_ID, SEED_USER_ID as SEEDED_USER_ID, try_pg_test_db,
     };
+    use pplx_space_execution_spec::DiskIoLimits;
     use pplx_space_node_model::{NodeRole, SubstrateKind};
     use pplx_space_node_registration_store::direct::admin_node;
     use pplx_space_node_registration_store::direct::registry::{
@@ -789,7 +797,11 @@ mod postgres {
         DrainColumnsUpdate, update_drain_columns,
     };
     use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+    use pplx_space_postgres_pool::Db;
+    use pplx_space_sandbox_store::create::{finalize_created, record_created_placement};
     use pplx_space_sandbox_store::debug_reads::record;
+    use pplx_space_sandbox_store::{SandboxCreate, SandboxMetadata, insert_unplaced};
+    use pplx_space_state_reconciliation::{NODE_RECONCILE_CLAIM_STALE_SECS, ReconcileReason};
     use sqlx::PgPool;
 
     use super::*;
@@ -798,19 +810,23 @@ mod postgres {
 
     async fn insert_node(pool: &PgPool, state: &str, uid: &str) -> TestResult<NodeId> {
         let node_id = NodeId::new();
-        register_node(
-            pool,
-            node_id,
-            &RegistryNodeWrite {
-                address: Some("127.0.0.1"),
+        let mut tx = pool.begin().await?;
+        register_k8s_node(
+            &mut *tx,
+            K8sNodeRegistration {
+                node_id,
+                name: &format!("ip-{node_id}.ec2.internal"),
+                uid,
                 role: NodeRole::Worker,
-                managed_by: SubstrateKind::Kubernetes,
-                state: Some(state),
-                stamp_heartbeat: false,
+                address: Some("127.0.0.1"),
+                state,
+                manage_state: false,
+                instance_id: None,
             },
+            |_| {},
         )
         .await?;
-        register_k8s_uid(pool, node_id, uid).await?;
+        tx.commit().await?;
         Ok(node_id)
     }
 
@@ -856,6 +872,9 @@ mod postgres {
         Ok(())
     }
 
+    /// Queue `node_id`'s `sandbox-desired-state` ref for `element`, requested
+    /// `age` ago. A `dead` ref is claimed and dead-lettered first, which needs
+    /// it to be the node's only claimable ref.
     async fn insert_queue(
         pool: &PgPool,
         node_id: NodeId,
@@ -863,67 +882,213 @@ mod postgres {
         age: Duration,
         dead: bool,
     ) -> TestResult {
-        sqlx::query(
-            "INSERT INTO node_reconcile_queue (
-                 node_id, facet, element, requested_at, updated_at, dead_at
-             ) VALUES (
-                 $1, 'sandbox-desired-state', $2,
-                 NOW() - ($3 * INTERVAL '1 second'),
-                 NOW() - ($3 * INTERVAL '1 second'),
-                 CASE WHEN $4 THEN NOW() - ($3 * INTERVAL '1 second') ELSE NULL END
-             )",
+        let queued = queue_node_reconcile_refs(
+            pool,
+            &[node_id],
+            &[("sandbox-desired-state".to_owned(), element.to_owned())],
+            QueuedRefConflict::RetryNow,
+        )
+        .await?;
+        if queued.iter().map(|refs| refs.queued).sum::<u64>() != 1 {
+            return Err(format!("queued {queued:?}, not the one ref").into());
+        }
+        if dead {
+            claim_ref(pool, node_id, element, "dead-letter").await?;
+            if dead_letter_claimed_ref(
+                pool,
+                node_id,
+                "sandbox-desired-state",
+                Some(element),
+                "dead-letter",
+                "test",
+            )
+            .await?
+                != 1
+            {
+                return Err("the dead-letter matched no ref".into());
+            }
+        }
+        // The GC compares the request and the dead-letter against their ages.
+        let backdated = sqlx::query(
+            "UPDATE node_reconcile_queue
+                SET requested_at = NOW() - ($3 * INTERVAL '1 second'),
+                    dead_at = CASE
+                        WHEN dead_at IS NULL THEN NULL
+                        ELSE NOW() - ($3 * INTERVAL '1 second')
+                    END
+              WHERE node_id = $1 AND facet = 'sandbox-desired-state' AND element = $2",
         )
         .bind(node_id)
         .bind(element)
         .bind(i64::try_from(age.as_secs()).unwrap_or(i64::MAX))
-        .bind(dead)
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if backdated != 1 {
+            return Err("the queued ref is gone".into());
+        }
         Ok(())
     }
 
+    /// Queue `node_id`'s trigger, requested `age` ago. A `dead` trigger is
+    /// claimed and dead-lettered first, which needs it to be the only
+    /// claimable trigger.
     async fn insert_trigger(
         pool: &PgPool,
         node_id: NodeId,
         age: Duration,
         dead: bool,
     ) -> TestResult {
-        sqlx::query(
-            "INSERT INTO node_reconcile_triggers (
-                 node_id, reason, requested_at, updated_at, dead_at
-             ) VALUES (
-                 $1, 'test',
-                 NOW() - ($2 * INTERVAL '1 second'),
-                 NOW() - ($2 * INTERVAL '1 second'),
-                 CASE WHEN $3 THEN NOW() - ($2 * INTERVAL '1 second') ELSE NULL END
-             )",
+        if enqueue_triggers(pool, [node_id], ReconcileReason::NodeUpdated).await? != 1 {
+            return Err("the trigger was not queued".into());
+        }
+        if dead {
+            let claim = claim_triggers(pool, 1).await?;
+            let claimed: Vec<NodeId> = claim
+                .triggers
+                .iter()
+                .map(|trigger| trigger.node_id)
+                .collect();
+            if claimed != [node_id] {
+                return Err(format!("claimed {claimed:?}, not {node_id}").into());
+            }
+            dead_letter_claim(
+                &Db::from(pool.clone()),
+                &claim.claim_token,
+                &[(node_id, "test".to_owned())],
+            )
+            .await?;
+            let dead_lettered = queued_triggers(pool, &[node_id])
+                .await?
+                .iter()
+                .any(|trigger| trigger.dead_at.is_some());
+            if !dead_lettered {
+                return Err("the dead-letter matched no trigger".into());
+            }
+        }
+        // The GC compares the request, the last touch and the dead-letter
+        // against their ages.
+        let backdated = sqlx::query(
+            "UPDATE node_reconcile_triggers
+                SET requested_at = NOW() - ($2 * INTERVAL '1 second'),
+                    updated_at = NOW() - ($2 * INTERVAL '1 second'),
+                    dead_at = CASE
+                        WHEN dead_at IS NULL THEN NULL
+                        ELSE NOW() - ($2 * INTERVAL '1 second')
+                    END
+              WHERE node_id = $1",
         )
         .bind(node_id)
         .bind(i64::try_from(age.as_secs()).unwrap_or(i64::MAX))
-        .bind(dead)
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if backdated != 1 {
+            return Err("the trigger is gone".into());
+        }
         Ok(())
     }
 
+    /// Claim `node_id`'s ref for `element` for `claim_token`, which needs it
+    /// to be the node's oldest claimable ref.
+    async fn claim_ref(
+        pool: &PgPool,
+        node_id: NodeId,
+        element: &str,
+        claim_token: &str,
+    ) -> TestResult {
+        let claimed = claim_node_refs(
+            pool,
+            node_id,
+            1,
+            NODE_RECONCILE_CLAIM_STALE_SECS,
+            claim_token,
+        )
+        .await?;
+        let elements: Vec<Option<&str>> = claimed
+            .iter()
+            .map(|claim| claim.element.as_deref())
+            .collect();
+        if elements != [Some(element)] {
+            return Err(format!("claimed {elements:?}, not {element}").into());
+        }
+        Ok(())
+    }
+
+    /// node-ctl claims `node_id`'s ref for `element`, `claimed_ago`.
     async fn claim_queue_ref(
         pool: &PgPool,
         node_id: NodeId,
         element: &str,
         claimed_ago: Duration,
     ) -> TestResult {
-        sqlx::query(
+        claim_ref(pool, node_id, element, "node-ctl").await?;
+        // The GC compares the claim against its grace.
+        let backdated = sqlx::query(
             "UPDATE node_reconcile_queue
-                SET claim_token = 'node-ctl',
-                    claimed_at = NOW() - ($3 * INTERVAL '1 second')
+                SET claimed_at = NOW() - ($3 * INTERVAL '1 second')
               WHERE node_id = $1 AND element = $2",
         )
         .bind(node_id)
         .bind(element)
         .bind(i64::try_from(claimed_ago.as_secs()).unwrap_or(i64::MAX))
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if backdated != 1 {
+            return Err("the claimed ref is gone".into());
+        }
         Ok(())
+    }
+
+    /// A sandbox created on `node_id` and `started` there: the create's
+    /// insert, placement and finalize.
+    async fn start_sandbox_on(pool: &PgPool, node_id: NodeId) -> TestResult<SandboxId> {
+        let sandbox_id = SandboxId::new();
+        let env = BTreeMap::new();
+        let metadata = SandboxMetadata::new();
+        let auto_lifecycle = AutoLifecyclePolicy::default();
+        insert_unplaced(
+            pool,
+            &SandboxCreate {
+                id: sandbox_id,
+                name: None,
+                user_id: UserId::from_uuid(SEEDED_USER_ID),
+                org_id: OrgId::from_uuid(SEEDED_ORG_ID),
+                managed_by: "k8s",
+                template: "queue-gc-template",
+                content_hash: "queue-gc-content",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: DiskIoLimits::default(),
+                env: &env,
+                metadata: &metadata,
+                auto_lifecycle: &auto_lifecycle,
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            None,
+            0,
+        )
+        .await?;
+        record_created_placement(pool, sandbox_id, node_id).await?;
+        if !finalize_created(
+            pool,
+            sandbox_id,
+            "started",
+            "on_node",
+            Some(node_id),
+            true,
+            None,
+        )
+        .await?
+        {
+            return Err("the create's finalize matched no row".into());
+        }
+        Ok(sandbox_id)
     }
 
     async fn live_queue_count(pool: &PgPool, node_id: NodeId) -> TestResult<i64> {
@@ -1017,19 +1182,7 @@ mod postgres {
         insert_queue(&db.pool, node, "old", Duration::from_secs(120), false).await?;
         insert_trigger(&db.pool, node, Duration::from_secs(120), false).await?;
         insert_queue(&db.pool, node, "recent", Duration::from_secs(10), false).await?;
-        let sandbox_id = SandboxId::new();
-        sqlx::query(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, active_node_id,
-                 network_policy_generation
-             ) VALUES ($1, $2::UUID, $3::UUID, 'started', $4, 1)",
-        )
-        .bind(sandbox_id)
-        .bind(SEEDED_USER_ID)
-        .bind(SEEDED_ORG_ID)
-        .bind(node)
-        .execute(&db.pool)
-        .await?;
+        let sandbox_id = start_sandbox_on(&db.pool, node).await?;
         let store = QueueDbStore::new(db.pool.clone());
         let grace = Duration::from_secs(60);
 
@@ -1224,11 +1377,21 @@ mod postgres {
             return Ok(());
         };
         let k8s = insert_node(&db.pool, "offline", "uid-k8s").await?;
-        let direct = insert_node(&db.pool, "offline", "uid-direct").await?;
-        sqlx::query("UPDATE nodes SET managed_by = 'space' WHERE id = $1")
-            .bind(direct)
-            .execute(&db.pool)
-            .await?;
+        // No registration writes a `node_k8s` row for a direct node, so both
+        // statements' `node_k8s` join leaves this one out too.
+        let direct = NodeId::new();
+        register_node(
+            &db.pool,
+            direct,
+            &RegistryNodeWrite {
+                address: Some("127.0.0.1"),
+                role: NodeRole::Worker,
+                managed_by: SubstrateKind::Space,
+                state: Some("offline"),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?;
         for node in [k8s, direct] {
             insert_queue(&db.pool, node, "old", Duration::from_secs(120), false).await?;
         }

@@ -14,6 +14,10 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_quarantine_store::{active_quarantine, quarantine_history};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::debug_reads::{executions, record};
+use pplx_space_sandbox_store::k8s_executions::materialize::record_node_name;
+use pplx_space_sandbox_teardown::direct::observed_publication::{
+    PublishedObservedState, write_published_observed_states,
+};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -246,7 +250,7 @@ async fn classification_acts_only_on_the_execution_its_guard_names() -> TestResu
         NewerRunning,
         /// A newer generation, inactive but not forgotten.
         NewerRetired,
-        /// The active execution runs a pod of another name.
+        /// The observed pod's name is not the active execution's.
         OtherPodName,
         /// The active execution was updated within the create grace window.
         Young,
@@ -286,28 +290,24 @@ async fn classification_acts_only_on_the_execution_its_guard_names() -> TestResu
                 insert_execution(pool, sandbox_id, newer).await?;
             }
             Shape::Young => {
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions SET updated_at = NOW() WHERE sandbox_id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(pool)
-                .await?;
+                // Recording the pod's node is a write to the execution now.
+                if !record_node_name(pool, sandbox_id, "worker-young").await? {
+                    return Err(format!("{sandbox_id}: no active execution").into());
+                }
             }
-            Shape::OtherPodName => {
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions SET pod_name = $2 WHERE sandbox_id = $1"
-                ))
-                .bind(sandbox_id)
-                .bind(format!("{}-other", pod_name(sandbox_id, 1)))
-                .execute(pool)
-                .await?;
-            }
+            Shape::OtherPodName => {}
         }
         let before = row(pool, sandbox_id).await?;
 
-        let outcome = sink
-            .classify_orphan(sandbox_id, classify_guard(guard, sandbox_id)?)
-            .await?;
+        let classify = match shape {
+            // The observed pod's name is not the active execution's.
+            Shape::OtherPodName => ClassifyGuard::PodName {
+                name: format!("{}-other", pod_name(sandbox_id, 1)),
+                uid: Some(PodUid::parse(pod_uid(sandbox_id, 1))?),
+            },
+            _ => classify_guard(guard, sandbox_id)?,
+        };
+        let outcome = sink.classify_orphan(sandbox_id, classify).await?;
 
         let case = format!("{guard:?}, {lifecycle}, {shape:?}");
         let after = row(pool, sandbox_id).await?;
@@ -350,20 +350,45 @@ async fn classify_orphan_waits_for_uncommitted_publish_and_defers() -> TestResul
         .fetch_one(&mut *publish_holder)
         .await?;
     orphan::lock_published_sandbox_observations(&mut *publish_holder, &[sandbox_id]).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (
-             sandbox_id, node_id, status, runtime, sandbox_owner,
-             image_hash, snapshots_enabled, template, observed_at, updated_at
-         )
-         VALUES (
-             $1, $2, 'paused', 'fc', 'user:test',
-             'sha256:synthetic', FALSE, 'app-runtime', NOW(), NOW()
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&mut *publish_holder)
+    let published = write_published_observed_states(
+        &mut *publish_holder,
+        node_id,
+        &[PublishedObservedState {
+            sandbox_id,
+            status: Some("paused"),
+            state_changed_at: None,
+            template: Some("app-runtime"),
+            runtime: Some("fc"),
+            spaced_version: None,
+            runtime_version: None,
+            guest_os: None,
+            guest_arch: None,
+            state_format_name: None,
+            state_format_version: None,
+            execution_metadata: None,
+            pid: None,
+            namespace: None,
+            uptime: None,
+            sandbox_owner: Some("user:test"),
+            sandbox_user: None,
+            image_hash: Some("sha256:synthetic"),
+            snapshots_enabled: false,
+            pool_template: None,
+            failure_reason: None,
+            observed_created_at: None,
+            network_tx_bytes: None,
+            network_rx_bytes: None,
+            disk_usage_bytes: None,
+            auto_lifecycle_authority: None,
+        }],
+    )
     .await?;
+    if !published
+        .iter()
+        .any(|row| row.sandbox_id == sandbox_id && row.inserted)
+    {
+        return Err(format!("the publication did not record {sandbox_id}").into());
+    }
 
     // Dry-run (`lock = false`) stays read-only and never blocks on an in-flight publish.
     let dry_run_sink = SubstrateActionSink::new_without_substrate(pool.clone());
