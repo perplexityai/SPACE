@@ -5364,89 +5364,41 @@ mod kubernetes_tests {
         Ok(())
     }
 
-    /// The shape a stopped evacuation's teardown leaves, through the drain's
-    /// verbs: a `stopped` resident of a force-drained node is claimed (the
-    /// `stopped` marker), its disk artifact is published and backed up, the
-    /// teardown releases the node (unplaced, no active node), and
-    /// `failed_attempts` cohort restores failed. The node is undrained after.
-    async fn seed_released_stopped_evacuation(
+    /// A `started` resident of a force-drained node, evacuated: the drain's
+    /// suspend claim marks it `started` and commits `suspended`, which the
+    /// evacuation restore claim takes. The node is undrained after.
+    async fn seed_suspended_evacuation(
         pool: &PgPool,
         sandbox_id: SandboxId,
-        failed_attempts: usize,
     ) -> Result<(), BoxError> {
-        insert_test_sandbox_row(pool, sandbox_id, "stopped").await?;
+        insert_test_sandbox_row(pool, sandbox_id, "started").await?;
         let node_id = test_worker_node_id();
         register_test_worker_node(pool, node_id, "127.0.0.1", "ready").await?;
         place_test_sandbox(pool, sandbox_id, node_id).await?;
         set_test_node_drain(pool, node_id, true).await?;
-        if !pplx_space_sandbox_store::drain::claim_stopped_evacuation(
-            pool, sandbox_id, node_id, true, None,
-        )
-        .await?
-        .holds()
-        {
-            return Err(format!("sandbox {sandbox_id} refused the stopped evacuation").into());
-        }
-        let artifact_id = LocalArtifactId::new();
-        if !pplx_space_sandbox_store::drain::record_stopped_evacuation_artifact(
+        if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
             pool,
             sandbox_id,
             node_id,
-            artifact_id,
+            SandboxLifecycle::Started,
         )
         .await?
         {
-            return Err(format!("sandbox {sandbox_id} refused its disk artifact").into());
+            return Err(format!("sandbox {sandbox_id} refused the evacuation claim").into());
         }
-        let backup_id = SnapshotId::new();
-        let backup = pplx_space_snapshot_store::NewSnapshot::new(
-            backup_id,
-            sandbox_id,
-            pplx_space_snapshot_model::SnapshotKind::Disk,
-            pplx_space_snapshot_model::SnapshotState::Ready,
-            OrgId::from_uuid(Uuid::from_u128(1)),
-            pplx_space_artifact_model::ExactStorageUri::parse(
-                "s3://space-test/disk-backups/stopped?region=us-east-1",
-            )?,
-        )
-        .with_source_node_id(Some(node_id))
-        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
-            Some(artifact_id),
-            ArtifactKind::Disk,
-            ArtifactOrigin::Stop,
-            None,
-        )?);
-        let mut tx = pool.begin().await?;
-        let (_, outcome) = pplx_space_snapshot_store::insert(&mut *tx, &backup).await?;
-        let released =
-            pplx_space_sandbox_store::pod_tracking::release_published_stopped_evacuation(
-                &mut *tx, sandbox_id, node_id,
-            )
-            .await?;
-        tx.commit().await?;
-        if outcome != pplx_space_snapshot_store::InsertOutcome::Created || !released {
-            return Err(format!("sandbox {sandbox_id} did not release its node").into());
-        }
-        let backoff = pplx_space_durations::PositiveDuration::new(Duration::from_secs(60))
-            .ok_or("a positive backoff")?;
-        for _ in 0..failed_attempts {
-            pplx_space_sandbox_store::drain::schedule_restore_retry(
-                pool, sandbox_id, backoff, backoff,
-            )
-            .await?
-            .ok_or_else(|| format!("sandbox {sandbox_id} lost its evacuation marker"))?;
-        }
-        set_test_node_drain(pool, node_id, false).await
+        pplx_space_sandbox_store::drain::commit_evacuation_suspend(pool, sandbox_id).await?;
+        set_test_node_drain(pool, node_id, false).await?;
+        expect_lifecycle(pool, sandbox_id, SandboxLifecycle::Suspended).await
     }
 
     /// A restore target the wake can't serve is refused before the claim: an
     /// evacuation restore toward a lifecycle no wake reaches (`Suspended`), and
     /// a user restore toward `Stopped`, which only the drain's re-placement may
     /// ask for. Each runs against a row its claim would otherwise take: the
-    /// evacuation against the shape a stopped evacuation's teardown leaves
-    /// (it keeps its marker, retry bookkeeping and `stopped` lifecycle), the
-    /// user restore against an unowned `suspended` row (no lease, no
-    /// execution). No pod is created, and the refusal is a `Conflict`.
+    /// evacuation against a `suspended` evacuation of a `started` resident
+    /// (its marker set), the user restore against an unowned `suspended` row
+    /// (no lease, no execution). The row stays as it was, no pod is created,
+    /// and the refusal is a `Conflict`.
     #[tokio::test(flavor = "current_thread")]
     async fn unservable_restore_targets_are_refused_before_the_claim() -> Result<(), BoxError> {
         // Each refusal names its own guard: past it, the user claim would take
@@ -5469,8 +5421,8 @@ mod kubernetes_tests {
             let pool = db.pool.clone();
             let sandbox_id = SandboxId::new();
             let untouched = if evacuation {
-                seed_released_stopped_evacuation(&pool, sandbox_id, 3).await?;
-                ("stopped".to_string(), Some("stopped".to_string()), 3)
+                seed_suspended_evacuation(&pool, sandbox_id).await?;
+                ("suspended".to_string(), Some("started".to_string()), 0)
             } else {
                 insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
                 ("suspended".to_string(), None, 0)
