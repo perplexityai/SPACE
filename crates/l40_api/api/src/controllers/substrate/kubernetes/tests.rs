@@ -136,6 +136,29 @@ mod kubernetes_tests {
         }
     }
 
+    /// A tracing layer that signals `entered` when a span named `span_name`
+    /// opens, so a test can wait until the code under test reaches it.
+    struct SpanOpened {
+        span_name: &'static str,
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl<S> tracing_subscriber::Layer<S> for SpanOpened
+    where
+        S: tracing::Subscriber,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _id: &tracing::span::Id,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if attrs.metadata().name() == self.span_name {
+                self.entered.notify_one();
+            }
+        }
+    }
+
     fn inventory_entry(id: Uuid, state: &str, created_at: OffsetDateTime) -> NodeInventoryEntry {
         NodeInventoryEntry {
             id: NodeId::from_uuid(id),
@@ -5990,7 +6013,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn wake_follower_defers_if_suspend_claims_during_restore_join() -> Result<(), BoxError> {
         // Arrange: wake starts as a follower of a restore another request
-        // owns. Before the follower's next observation the owner commits
+        // owns. Once the follower waits on that restore, the owner commits
         // `started` and a suspend claims the row, so the follower's refreshed
         // sandbox is `suspending`. Both commits can land between two of the
         // follower's observations; one transaction here keeps the follower
@@ -6004,9 +6027,21 @@ mod kubernetes_tests {
             .await?
             .expect("inserted sandbox must be visible");
         let (substrate, request_count) = substrate_with_failed_pod_creates(pool.clone());
+        // The follower opens its restore wait only after it saw the owner's
+        // live lease; the owner commits once it has.
+        let follower_waiting = Arc::new(tokio::sync::Notify::new());
+        let _tracing = {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanOpened {
+                span_name: "substrate.restore_waiter.wait",
+                entered: Arc::clone(&follower_waiting),
+            }))
+        };
         let suspend_pool = pool.clone();
         let suspend_claim = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::timeout(Duration::from_secs(5), follower_waiting.notified())
+                .await
+                .map_err(|_| "the follower never waited on the owner's restore")?;
             let pod_uid = "space-sbx-owner-g2-uid";
             let mut tx = suspend_pool.begin().await?;
             pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
@@ -16695,14 +16730,11 @@ mod kubernetes_tests {
         Ok((node_id, seeded))
     }
 
-    /// `(active_node_id, placement_changed_at moved past `seeded`)`:
-    /// `seeded` is the hour-old clock [`place_on_fresh_node`] wrote, so the
-    /// check compares two database-stamped values.
+    /// `(active_node_id, placement_changed_at)` as stored.
     async fn placement_of(
         pool: &PgPool,
         sandbox_id: SandboxId,
-        seeded: OffsetDateTime,
-    ) -> (Option<NodeId>, bool) {
+    ) -> (Option<NodeId>, OffsetDateTime) {
         let record = sandbox_record(pool, sandbox_id)
             .await
             .expect("placement must be queryable");
@@ -16710,9 +16742,16 @@ mod kubernetes_tests {
             record.active_node_id,
             record
                 .placement_changed_at
-                .expect("placement clock must be set")
-                > seeded,
+                .expect("placement clock must be set"),
         )
+    }
+
+    /// The database clock now, to bound a placement clock a release stamps
+    /// with the database's `NOW()`.
+    async fn database_now(pool: &PgPool) -> Result<OffsetDateTime, BoxError> {
+        Ok(sqlx::query_scalar(sql!("SELECT NOW()"))
+            .fetch_one(pool)
+            .await?)
     }
 
     /// The row's `placement_changed_at`, exactly.
@@ -16765,8 +16804,8 @@ mod kubernetes_tests {
             "and so must its execution"
         );
         assert_eq!(
-            placement_of(&pool, sandbox_id, seeded).await,
-            (Some(node_id), false),
+            placement_of(&pool, sandbox_id).await,
+            (Some(node_id), seeded),
             "and its placement, clock included"
         );
         Ok(())
@@ -16791,8 +16830,8 @@ mod kubernetes_tests {
         publish_durable_disk(&pool, sandbox_id).await?;
         insert_k8s_execution(&pool, sandbox_id, 1, &pod_name, "uid-retired", None, false).await?;
         assert_eq!(
-            placement_of(&pool, sandbox_id, seeded).await,
-            (Some(node_id), false),
+            placement_of(&pool, sandbox_id).await,
+            (Some(node_id), seeded),
             "fixture precondition: placed, with an old clock"
         );
         let captured_deletes = Arc::new(Mutex::new(Vec::new()));
@@ -16803,15 +16842,17 @@ mod kubernetes_tests {
             None,
         );
 
+        let before_release = database_now(&pool).await?;
         let torn_down = substrate
             .delete_execution_with_no_active_execution(sandbox_id, node_id)
             .await?;
 
         assert!(torn_down, "with nothing running the teardown must proceed");
-        assert_eq!(
-            placement_of(&pool, sandbox_id, seeded).await,
-            (None, true),
-            "the node must be released and the placement clock bumped"
+        let (released_node, released_clock) = placement_of(&pool, sandbox_id).await;
+        assert_eq!(released_node, None, "the node must be released");
+        assert!(
+            released_clock >= before_release,
+            "the placement clock must be bumped to the release: {released_clock} < {before_release}"
         );
         assert!(
             captured_deletes
@@ -16828,7 +16869,7 @@ mod kubernetes_tests {
                 .await?,
             "a retry after the release must converge, not defer the drain"
         );
-        assert_eq!(placement_of(&pool, sandbox_id, seeded).await.0, None);
+        assert_eq!(placement_of(&pool, sandbox_id).await.0, None);
         assert_eq!(
             placement_changed_at(&pool, sandbox_id).await,
             released_at,
@@ -16855,7 +16896,7 @@ mod kubernetes_tests {
         let stopped = SandboxId::new();
         let stopped_pod = format!("space-sbx-{}-g1", stopped.as_uuid().simple());
         insert_test_sandbox_row(&pool, stopped, "started").await?;
-        let (stopped_node, stopped_seeded) = place_on_fresh_node(&pool, stopped).await?;
+        let (stopped_node, _stopped_seeded) = place_on_fresh_node(&pool, stopped).await?;
         insert_k8s_execution(&pool, stopped, 1, &stopped_pod, "uid-pre-stop", None, true).await?;
         stamp_test_lifecycle(
             &pool,
@@ -16918,6 +16959,7 @@ mod kubernetes_tests {
                 .await?,
             "precondition: the plain no-execution teardown refuses the shape a stop leaves"
         );
+        let before_release = database_now(&pool).await?;
         assert!(
             substrate
                 .delete_execution_retired_by_current_stop(stopped, stopped_node)
@@ -16929,9 +16971,11 @@ mod kubernetes_tests {
                 .await
                 .is_empty()
         );
-        assert_eq!(
-            placement_of(&pool, stopped, stopped_seeded).await,
-            (None, true)
+        let (released_node, released_clock) = placement_of(&pool, stopped).await;
+        assert_eq!(released_node, None);
+        assert!(
+            released_clock >= before_release,
+            "the placement clock must be bumped to the release: {released_clock} < {before_release}"
         );
         assert!(
             captured_deletes
@@ -16950,8 +16994,8 @@ mod kubernetes_tests {
         );
         assert_eq!(active_execution_generations(&pool, starting).await, vec![2]);
         assert_eq!(
-            placement_of(&pool, starting, starting_seeded).await,
-            (Some(starting_node), false)
+            placement_of(&pool, starting).await,
+            (Some(starting_node), starting_seeded)
         );
         assert!(
             !captured_deletes
@@ -16970,8 +17014,8 @@ mod kubernetes_tests {
         );
         assert_eq!(active_execution_generations(&pool, cycled).await, vec![2]);
         assert_eq!(
-            placement_of(&pool, cycled, cycled_seeded).await,
-            (Some(cycled_node), false)
+            placement_of(&pool, cycled).await,
+            (Some(cycled_node), cycled_seeded)
         );
         Ok(())
     }
@@ -17052,8 +17096,8 @@ mod kubernetes_tests {
         );
         assert_eq!(active_execution_generations(&pool, starting).await, vec![1]);
         assert_eq!(
-            placement_of(&pool, starting, starting_seeded).await,
-            (Some(starting_node), false)
+            placement_of(&pool, starting).await,
+            (Some(starting_node), starting_seeded)
         );
 
         assert!(
