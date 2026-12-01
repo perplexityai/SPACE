@@ -591,12 +591,12 @@ async fn delayed_answers_leave_a_newer_round_pending() -> TestResult {
 }
 
 /// Only a report-authorized node-ctl reporting for its own resolved, enrolled
-/// worker writes: the fetch authority alone, another workload, a stale UID,
-/// an ambiguous name, missing claims naming the worker at the peer address,
-/// the static token and a report naming worker B all write nothing, and the
-/// report authority doesn't permit fetching. Catches report authorized by the
-/// fetch authority, a row chosen by the request's node ID or the address, and
-/// acceptance without enrollment.
+/// worker writes: the fetch authority alone, missing claims naming the worker
+/// at the peer address and a report naming worker B all write nothing, and
+/// the report authority doesn't permit fetching. Catches report authorized by
+/// the fetch authority, a row chosen by the request's node ID or the address,
+/// and acceptance without enrollment. Fetch's tests cover the caller
+/// resolution both RPCs share.
 #[tokio::test(flavor = "current_thread")]
 async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
@@ -608,39 +608,26 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
     let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
     // B at the peer address, so a fallback to it would be caught.
     let b = register(pool, "worker", "ready", "127.0.0.1", "worker-b", "uid-b").await?;
-    let twin = register(pool, "worker", "ready", "192.0.2.14", "worker-t", "uid-t").await?;
-    register(pool, "worker", "ready", "192.0.2.15", "worker-t", "uid-t2").await?;
-    for node in [a, b, twin] {
+    for node in [a, b] {
         ask(pool, node, (12, revision), 7, 1, Duration::ZERO).await?;
     }
-    let rows = async || -> TestResult<_> {
-        Ok((
-            row(pool, a).await?,
-            row(pool, b).await?,
-            row(pool, twin).await?,
-        ))
-    };
+    let rows = async || -> TestResult<_> { Ok((row(pool, a).await?, row(pool, b).await?)) };
     let before = rows().await?;
 
     let enrolled = || {
         let mut service = fixture.service.clone();
-        service.firewall_enrollment = Enrollment::Fixture(vec![a, b, twin]);
+        service.firewall_enrollment = Enrollment::Fixture(vec![a, b]);
         service
     };
-    let other_workload = "system:serviceaccount:space:space-template-manager";
-    let reviewed = [
-        ("node-ctl-a", node_ctl_on("worker-a", "uid-a")),
+    let node_ctl_a = projected_token("node-ctl-a");
+    let no_claims = projected_token("no-claims");
+    let reviews = vec![
+        (node_ctl_a.clone(), node_ctl_on("worker-a", "uid-a")),
         (
-            "other-workload-a",
-            pod_bound_service_account_status(AUDIENCE, other_workload, "worker-a", "uid-a"),
+            no_claims.clone(),
+            service_account_status(AUDIENCE, NODE_CTL),
         ),
-        ("stale-uid", node_ctl_on("worker-a", "stale-uid")),
-        ("ambiguous", node_ctl_on("worker-t", "uid-t")),
-        ("no-claims", service_account_status(AUDIENCE, NODE_CTL)),
-    ]
-    .map(|(label, status)| (projected_token(label), status));
-    let token = |label: usize| reviewed[label].0.clone();
-    let reviews = reviewed.to_vec();
+    ];
     let own = answer(a, 7, (12, revision), 1);
     let report_denied = Err((
         Code::PermissionDenied,
@@ -649,26 +636,19 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
 
     // The fetch authority alone fetches but doesn't report.
     let mut fetch_only = serve_granting(enrolled(), reviews.clone(), true, false).await?;
-    let fetched = fetch(&mut fetch_only.client, Some(&token(0))).await?;
+    let fetched = fetch(&mut fetch_only.client, Some(&node_ctl_a)).await?;
     assert_eq!(fetched.map(|fetched| fetched.node_id), Ok(a.to_string()));
     assert_eq!(
-        report(&mut fetch_only.client, &token(0), own.clone()).await?,
+        report(&mut fetch_only.client, &node_ctl_a, own.clone()).await?,
         report_denied
     );
 
     let mut report_only = serve_granting(enrolled(), reviews.clone(), false, true).await?;
     let client = &mut report_only.client;
-    assert_eq!(fetch(client, Some(&token(0))).await?, denied());
+    assert_eq!(fetch(client, Some(&node_ctl_a)).await?, denied());
     let for_b = answer(b, 7, (12, revision), 1);
-    for (bearer, request) in [
-        (token(1), own.clone()),
-        (token(2), own.clone()),
-        (token(3), answer(twin, 7, (12, revision), 1)),
-        (token(4), for_b.clone()),
-        (REVIEWED_STATIC_TOKEN.to_owned(), own.clone()),
-        (token(0), for_b.clone()),
-    ] {
-        assert_eq!(report(client, &bearer, request).await?, report_denied);
+    for bearer in [&no_claims, &node_ctl_a] {
+        assert_eq!(report(client, bearer, for_b.clone()).await?, report_denied);
     }
     assert_eq!(rows().await?, before);
 
@@ -676,14 +656,11 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
     // before enrollment is consulted.
     let mut unenrolled = enrolled();
     unenrolled.firewall_enrollment = Enrollment::Unapproved;
-    let mut harness = serve_granting(unenrolled, reviews.clone(), false, true).await?;
+    let mut harness = serve_granting(unenrolled, reviews, false, true).await?;
     let refused = &mut harness.client;
+    assert_eq!(report(refused, &node_ctl_a, for_b).await?, report_denied);
     assert_eq!(
-        report(refused, &token(0), for_b.clone()).await?,
-        report_denied
-    );
-    assert_eq!(
-        report(refused, &token(0), own.clone()).await?,
+        report(refused, &node_ctl_a, own.clone()).await?,
         Err((
             Code::FailedPrecondition,
             format!(
@@ -695,15 +672,14 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
 
     // A's acceptance and its replay are A's alone.
     assert_eq!(
-        report(client, &token(0), own.clone()).await?,
+        report(client, &node_ctl_a, own.clone()).await?,
         Ok(Outcome::Accepted)
     );
     assert_eq!(
-        report(client, &token(0), own).await?,
+        report(client, &node_ctl_a, own).await?,
         Ok(Outcome::Duplicate)
     );
-    let (_, b_after, twin_after) = rows().await?;
-    assert_eq!((b_after, twin_after), (before.1, before.2));
+    assert_eq!(rows().await?.1, before.1);
     Ok(())
 }
 
