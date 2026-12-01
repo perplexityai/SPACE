@@ -24,6 +24,10 @@
 //! Using the part size as the cutover keeps every server-side request, whether
 //! a `CopyObject` or an `UploadPartCopy`, to at most one part of data, so the
 //! per-attempt server-side timeout does not depend on the object's size.
+//!
+//! A multipart copy reads the source once per part and nothing pins its
+//! revision, so a source replaced mid-copy would yield a destination mixed
+//! from two revisions. Copy only from keys that are written once.
 
 use aws_sdk_s3::types::{CompletedMultipartUpload, StorageClass};
 use aws_smithy_types::error::display::DisplayErrorContext;
