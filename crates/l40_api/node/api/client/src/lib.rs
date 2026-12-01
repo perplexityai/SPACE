@@ -56,12 +56,7 @@ pub const NODE_API_DRAINING_MESSAGE: &str = "node-api draining";
 /// Most environments one `RuntimeProvisioningRecipe` may list. node-ctl
 /// refuses a larger recipe whole, installing none of it.
 pub const MAX_RECIPE_ENVIRONMENTS: usize = 32;
-/// HTTP/2 connection window for a node-api connection that carries many
-/// callers' streams at once: 16 default-sized (2 MiB) stream windows, so
-/// concurrent calls share a larger buffer. It bounds the response data one
-/// connection can buffer; each stream's share stays within its stream window.
-/// Callers opt in per connection; others keep the transport default.
-pub const MULTIPLEXED_CONNECTION_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+pub use pplx_space_common_grpc::MULTIPLEXED_CONNECTION_WINDOW_BYTES;
 
 const LOCAL_ENDPOINT_URI: &str = "http://[::]:50051";
 

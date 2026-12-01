@@ -34,6 +34,13 @@
 /// one DATA frame instead of five.
 pub const BULK_HTTP2_MAX_FRAME_SIZE: u32 = 256 * 1024;
 
+/// HTTP/2 connection window for a shared client connection that carries many
+/// callers' streams at once: 16 default-sized (2 MiB) stream windows, so
+/// concurrent calls share a larger buffer than hyper's 5 MiB default. It bounds
+/// the response data one connection can buffer; each stream's share stays within
+/// its stream window.
+pub const MULTIPLEXED_CONNECTION_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+
 mod active_requests;
 mod client;
 mod connect;

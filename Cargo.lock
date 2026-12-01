@@ -8408,6 +8408,7 @@ dependencies = [
  "pplx-space-rpc-contracts",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-protocol",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tonic",
