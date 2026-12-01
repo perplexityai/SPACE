@@ -59,6 +59,7 @@ impl K8sStore {
             sandbox_id,
             generation,
             None,
+            None,
             "forgotten",
             StartedSuspendRecoveryOperation::TerminalPodCleanup,
             cause,
@@ -68,18 +69,17 @@ impl K8sStore {
         .map(PodTrackingCleanup::retired)
     }
 
-    /// [`Self::forget_pod_tracking_if_generation`] after the pod was observed
-    /// absent, saying what the cleanup did, so the caller knows whether it
-    /// cleared the tracking or a suspend kept it.
-    pub(in crate::controllers::substrate::kubernetes) async fn forget_absent_pod_tracking_if_generation(
+    pub(in crate::controllers::substrate::kubernetes) async fn forget_missing_pod_tracking_if_unchanged(
         &self,
         sandbox_id: SandboxId,
-        generation: i64,
+        observed_row: &ActiveExecutionStatusRow,
+        expected_pod_uid: Option<&str>,
     ) -> Result<PodTrackingCleanup, SubstrateError> {
         self.finish_execution_and_clear_pod_tracking_if_generation(
             sandbox_id,
-            generation,
+            observed_row.generation,
             None,
+            Some((observed_row, expected_pod_uid)),
             "forgotten",
             StartedSuspendRecoveryOperation::TerminalPodCleanup,
             PodTrackingCleanupCause::MissingPodObservation,
@@ -433,6 +433,7 @@ impl K8sStore {
             sandbox_id,
             generation,
             Some(activation_attempt_id),
+            None,
             "forgotten",
             StartedSuspendRecoveryOperation::TerminalPodCleanup,
             PodTrackingCleanupCause::ExplicitTeardown,
@@ -472,6 +473,7 @@ impl K8sStore {
             sandbox_id,
             generation,
             None,
+            None,
             "replaced",
             StartedSuspendRecoveryOperation::StalePodReplacementCleanup,
             PodTrackingCleanupCause::ExplicitTeardown,
@@ -487,6 +489,7 @@ impl K8sStore {
         sandbox_id: SandboxId,
         generation: i64,
         activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+        missing_pod_guard: Option<(&ActiveExecutionStatusRow, Option<&str>)>,
         state: &str,
         recovery_operation: StartedSuspendRecoveryOperation,
         cause: PodTrackingCleanupCause,
@@ -533,6 +536,57 @@ impl K8sStore {
                      the drain's backup finalizes it or the node is undrained"
                 );
                 return Ok(PodTrackingCleanup::Deferred(owner));
+            }
+        }
+
+        if let Some((observed_row, expected_pod_uid)) = missing_pod_guard {
+            // Lock the active execution row after `sandboxes` so missing-pod
+            // retirement serializes behind any concurrent pod-tracking write
+            // (`persist_pod_metadata`, `backfill_missing_pod_uid`) that holds
+            // only the execution-row `FOR UPDATE` lock.
+            let locked_pod = self
+                .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+                .await?;
+            let what = "failed to query pod metadata for missing-pod cleanup";
+            let current_row = pplx_space_sandbox_store::k8s_executions::active_execution_status(
+                &mut *tx,
+                sandbox_id,
+                super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+            )
+            .await
+            .db_context(what)?
+            .map(ActiveExecutionStatusRow::try_from)
+            .transpose()
+            .map_err(|error| error.failed(what))?;
+            let Some(current_row) = current_row else {
+                return Ok(PodTrackingCleanup::Unmatched);
+            };
+            if super::super::is_suspended_lifecycle(&current_row.lifecycle) {
+                return Ok(PodTrackingCleanup::Unmatched);
+            }
+            let Some(locked_pod) = locked_pod else {
+                return Ok(PodTrackingCleanup::ExecutionChanged);
+            };
+            let in_flight_create =
+                super::super::support::execution_pod_lookup_in_flight(current_row.state)
+                    && !super::super::support::stale_restore_execution_create(
+                        &current_row.lifecycle,
+                        current_row.state,
+                        current_row.create_age_expired,
+                    );
+            let uid_matches = match locked_pod.pod_uid.as_deref() {
+                Some(cur_uid) => Some(cur_uid) == expected_pod_uid,
+                None => observed_row.pod_uid.is_none() && locked_pod.pod_ip == observed_row.pod_ip,
+            };
+            if current_row.generation != observed_row.generation
+                || current_row.pod_name != observed_row.pod_name
+                || current_row.activation_attempt_id != observed_row.activation_attempt_id
+                || current_row.route_activation_id != observed_row.route_activation_id
+                || current_row.state != observed_row.state
+                || in_flight_create
+                || !uid_matches
+            {
+                return Ok(PodTrackingCleanup::ExecutionChanged);
             }
         }
 

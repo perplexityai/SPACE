@@ -31,16 +31,22 @@ pub(in crate::controllers::substrate::kubernetes) enum PodGet<T = std::sync::Arc
 
 impl KubernetesSubstrate {
     async fn recv_relevant_pod_event(
-        rx: &mut tokio::sync::broadcast::Receiver<String>,
+        rx: &mut tokio::sync::broadcast::Receiver<pod_reflector::PodEventSignal>,
         pod_name: &str,
         wait_until: Instant,
     ) -> PodEventWake {
         loop {
             match timeout_at(wait_until, rx.recv()).await {
-                Ok(Ok(name)) if name.is_empty() || name == pod_name => {
+                Ok(Ok(
+                    pod_reflector::PodEventSignal::Relisted
+                    | pod_reflector::PodEventSignal::CacheDegraded,
+                )) => {
                     return PodEventWake::Signal;
                 }
-                Ok(Ok(_)) => continue,
+                Ok(Ok(pod_reflector::PodEventSignal::Pod(name))) if name == pod_name => {
+                    return PodEventWake::Signal;
+                }
+                Ok(Ok(pod_reflector::PodEventSignal::Pod(_))) => continue,
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
                     tracing::debug!(
                         pod_name,

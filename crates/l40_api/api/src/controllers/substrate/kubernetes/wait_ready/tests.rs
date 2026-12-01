@@ -9,7 +9,7 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 
 use super::super::adapter_characterization_tests::sandbox_pod;
-use super::super::pod_reflector::PodEvents;
+use super::super::pod_reflector::{PodEventSignal, PodEvents};
 use super::super::sandbox_pod_view::{SandboxPodView, SandboxPodWriter, sandbox_pod_cache};
 use super::super::scripted_test_doubles::{
     BoxError, KubeLog, KubeReply, ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE, kube_status,
@@ -53,7 +53,7 @@ fn build_reflector_substrate(
 ) -> (
     KubernetesSubstrate,
     Arc<Mutex<SandboxPodWriter>>,
-    tokio::sync::broadcast::Sender<String>,
+    tokio::sync::broadcast::Sender<PodEventSignal>,
 ) {
     let node_api_pods = if worker.is_some() {
         let mut pod = node_api_pod_on_node("node-api-a", WORKER_NODE);
@@ -82,7 +82,7 @@ fn build_reflector_substrate(
 
 fn apply_pod(
     writer: &Mutex<SandboxPodWriter>,
-    events_tx: &tokio::sync::broadcast::Sender<String>,
+    events_tx: &tokio::sync::broadcast::Sender<PodEventSignal>,
     pod_name: &str,
     pod: Pod,
 ) {
@@ -90,7 +90,7 @@ fn apply_pod(
         .lock()
         .unwrap()
         .apply_watcher_event(&Event::Apply(SandboxPodView::from(pod)));
-    let _ = events_tx.send(pod_name.to_string());
+    let _ = events_tx.send(PodEventSignal::Pod(pod_name.to_string()));
 }
 
 async fn insert_execution_state(
@@ -283,19 +283,19 @@ async fn reflector_recovers_relist_and_lag_without_kube_gets(
             match edge {
                 ReflectorWakeEdge::InitDoneRelist => {
                     writer.lock().unwrap().apply_watcher_event(&Event::Init);
-                    let _ = events_tx.send(String::new());
+                    let _ = events_tx.send(PodEventSignal::CacheDegraded);
                     tokio::task::yield_now().await;
                     {
                         let mut guard = writer.lock().unwrap();
                         guard.apply_watcher_event(&Event::InitApply(SandboxPodView::from(ready)));
                         guard.apply_watcher_event(&Event::InitDone);
                     }
-                    let _ = events_tx.send(String::new());
+                    let _ = events_tx.send(PodEventSignal::Relisted);
                 }
                 ReflectorWakeEdge::BroadcastLag => {
                     apply_pod(&writer, &events_tx, pod_name, ready);
                     for idx in 0..1_100 {
-                        let _ = events_tx.send(format!("other-pod-{idx}"));
+                        let _ = events_tx.send(PodEventSignal::Pod(format!("other-pod-{idx}")));
                     }
                 }
             }
@@ -412,12 +412,12 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
             tokio::task::yield_now().await;
             assert_eq!(get_count.load(Ordering::SeqCst), 0);
             writer.lock().unwrap().mark_watch_error();
-            let _ = events_tx.send(String::new());
+            let _ = events_tx.send(PodEventSignal::CacheDegraded);
             if case == DegradedWatchCase::SignalStormDuringRelist {
                 let (storm_tx, storm_gets) = (events_tx.clone(), Arc::clone(&get_count));
                 tokio::spawn(async move {
                     while storm_gets.load(Ordering::SeqCst) == 0 {
-                        let _ = storm_tx.send(pod_name.to_string());
+                        let _ = storm_tx.send(PodEventSignal::Pod(pod_name.to_string()));
                         tokio::time::sleep(Duration::from_millis(4)).await;
                     }
                 });
@@ -437,7 +437,7 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
                 }
                 guard.apply_watcher_event(&Event::InitDone);
             }
-            let _ = events_tx.send(String::new());
+            let _ = events_tx.send(PodEventSignal::Relisted);
             tokio::task::yield_now().await;
             apply_pod(
                 &writer,
@@ -547,7 +547,7 @@ async fn stale_waiter_fallback_preserves_replacement_execution(
                 .lock()
                 .unwrap()
                 .apply_watcher_event(&Event::Delete(SandboxPodView::from(old_pod)));
-            let _ = events_tx.send(pod_name.to_string());
+            let _ = events_tx.send(PodEventSignal::Pod(pod_name.to_string()));
         });
     } else {
         writer.lock().unwrap().mark_watch_error();
@@ -671,5 +671,43 @@ async fn reflector_fails_fast_when_cached_pod_turns_unschedulable() -> Result<()
     driver.await?;
     assert!(matches!(err, SubstrateError::Unschedulable { .. }));
     assert_no_kube_gets_or_watches(&log);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn read_sandbox_pod_keeps_waiting_past_unsettled_relist() -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-relist-read-g1", "relist-read-uid");
+    let gets = Arc::new(AtomicUsize::new(0));
+    let reply_gets = Arc::clone(&gets);
+    let (client, _) = scripted_kube_client(move |_| {
+        reply_gets.fetch_add(1, Ordering::SeqCst);
+        kube_status(StatusCode::INTERNAL_SERVER_ERROR, "UnexpectedGet")
+    });
+    let (mut substrate, writer, events_tx) = build_reflector_substrate(db.pool, client, None);
+    substrate.budgets.reflector_wait = Duration::from_secs(2);
+    let read_fut = substrate.read_sandbox_pod(pod_name);
+    let drive_fut = async {
+        tokio::task::yield_now().await;
+        let _ = events_tx.send(PodEventSignal::Relisted);
+        tokio::task::yield_now().await;
+        apply_pod(
+            &writer,
+            &events_tx,
+            pod_name,
+            sandbox_pod(
+                pod_name,
+                pod_uid,
+                sandbox_id,
+                1,
+                "Running",
+                Some("10.0.9.9"),
+            ),
+        );
+    };
+    let (pod, ()) = tokio::join!(read_fut, drive_fut);
+    assert_eq!(pod?.expect("settled pod").pod_ip(), Some("10.0.9.9"));
+    assert_eq!(gets.load(Ordering::SeqCst), 0);
     Ok(())
 }

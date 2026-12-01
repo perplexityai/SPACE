@@ -489,8 +489,8 @@ async fn fetch_sandbox_pod_bounded_maps_transient_and_timeout_to_kube_marked_una
 
     if expect_unavailable {
         assert!(
-            matches!(&err, SubstrateError::Unavailable { message } if message.contains("Kubernetes API")),
-            "expected Kubernetes-API-marked Unavailable, got {err:?}"
+            matches!(&err, SubstrateError::KubeApiUnavailable { message } if message.contains("Kubernetes API")),
+            "expected KubeApiUnavailable, got {err:?}"
         );
         assert!(
             !is_nodemgr_unreachable(&err),
@@ -505,21 +505,21 @@ async fn fetch_sandbox_pod_bounded_maps_transient_and_timeout_to_kube_marked_una
                 Some(&err),
                 crate::controllers::substrate::kubernetes::pod_ops::WakeDispatchStatus::NotDispatched,
             ),
-            "kube-API Unavailable must keep restoring state rather than reverting to suspended: {err:?}"
+            "KubeApiUnavailable must keep restoring state rather than reverting to suspended: {err:?}"
         );
         assert!(
             crate::controllers::substrate::kubernetes::execution::wake_failure_should_release_restore_lease(
                 Some(&err),
                 crate::controllers::substrate::kubernetes::pod_ops::WakeDispatchStatus::NotDispatched,
             ),
-            "pre-Wake kube-API Unavailable must expire the owned restore lease: {err:?}"
+            "pre-Wake KubeApiUnavailable must expire the owned restore lease: {err:?}"
         );
         assert!(
             !crate::controllers::substrate::kubernetes::execution::wake_failure_should_release_restore_lease(
                 Some(&err),
                 crate::controllers::substrate::kubernetes::pod_ops::WakeDispatchStatus::MayHaveLanded,
             ),
-            "dispatched Wake must retain restore lease ownership on kube-API Unavailable: {err:?}"
+            "dispatched Wake must retain restore lease ownership on KubeApiUnavailable: {err:?}"
         );
     } else {
         assert!(
@@ -538,7 +538,7 @@ async fn fetch_sandbox_pod_bounded_maps_transient_and_timeout_to_kube_marked_una
         .await
         .expect_err("faulted fresh confirmation GET fails");
     assert_eq!(
-        matches!(&fresh_err, SubstrateError::Unavailable { message } if message.contains("Kubernetes API")),
+        matches!(&fresh_err, SubstrateError::KubeApiUnavailable { message } if message.contains("Kubernetes API")),
         expect_unavailable,
         "fresh confirmation GET error classification mismatch: {fresh_err:?}"
     );
@@ -637,5 +637,70 @@ async fn unfenced_teardown_settled_resolver_rechecks_lagging_pending_cache() -> 
         .expect("settled resolver observes live Running pod");
     assert_eq!(resolved.ip, PodIp::parse("10.244.0.99")?);
     assert_eq!(pod_get_count(&log, &pod_name), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_pod_cleanup_refusal_surfaces_retryable_contention_instead_of_absent() -> TestResult
+{
+    const CONCURRENT_UID: &str = "concurrent-uid-b";
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row(
+        &db.pool, sandbox_id, "started",
+    )
+    .await?;
+    let store = K8sStore::new(
+        db.pool.clone(),
+        TEST_SANDBOX_NAMESPACE.to_string(),
+        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+    );
+    let exec = store.ensure_active_execution_row(sandbox_id).await?;
+    store
+        .persist_pod_metadata(sandbox_id, exec.generation, None, Some("10.244.0.10"), None)
+        .await?;
+
+    let (store_for_api, gets, generation) = (
+        store.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        exec.generation,
+    );
+    let (client, _log) = scripted_kube_client_async(move |req| {
+        let (store_for_api, gets) = (store_for_api.clone(), Arc::clone(&gets));
+        async move {
+            if req.method == Method::GET && gets.fetch_add(1, Ordering::SeqCst) == 1 {
+                store_for_api
+                    .persist_pod_metadata(
+                        sandbox_id,
+                        generation,
+                        Some(CONCURRENT_UID),
+                        Some("10.244.0.99"),
+                        None,
+                    )
+                    .await
+                    .expect("concurrent pod UID write succeeds before cleanup commits");
+            }
+            kube_status(StatusCode::NOT_FOUND, "NotFound")
+        }
+    });
+
+    let (mut substrate, _feed) =
+        substrate_with_pod_cache_feed(db.pool.clone(), client, 9090, Vec::new(), true);
+    substrate.budgets.reflector_wait = Duration::from_millis(10);
+
+    let err = substrate
+        .resolve_pod_instance_settled(sandbox_id)
+        .await
+        .expect_err("refused missing-pod cleanup must not report absence");
+    assert!(
+        matches!(err, SubstrateError::LockContention { .. }),
+        "got {err:?}"
+    );
+    assert!(!delete_can_skip_runtime_cleanup(&err));
+    let active = store.active_execution_status(sandbox_id).await?.unwrap();
+    assert_eq!(
+        active.pod_uid.as_ref().map(PodUid::as_str),
+        Some(CONCURRENT_UID)
+    );
     Ok(())
 }

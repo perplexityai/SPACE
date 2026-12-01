@@ -43,6 +43,7 @@ use kube::runtime::watcher;
 use pplx_space_accounts::ClientId;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::STOPPED_MATERIALIZATION_CHECKPOINT;
+use tokio::time::Instant;
 
 use super::sandbox_pod_view::{SandboxPodKey, SandboxPodView};
 use crate::controllers::substrate::{
@@ -60,9 +61,10 @@ pub(super) struct ClientLivePods {
 struct ClientLivePodsState {
     live: ClientLivePodIndex,
     rebuilding: Option<ClientLivePodIndex>,
-    /// Set by a watch error or a re-list's start; cleared by the next live
-    /// event or the re-list's swap.
-    watch_failing: bool,
+    /// Onset of the current watch error or stream end; cleared by the next live
+    /// event or the re-list's swap, and preserved across repeated errors until
+    /// recovery so callers can measure continuous outage duration.
+    watch_failing_since: Option<Instant>,
     /// Monotonic generation bumped on every watch fault, re-list start,
     /// re-list swap, and recovery from a faulted watch, so readers bracketing
     /// `pod_store` detect a fault or re-list that started and finished between
@@ -180,7 +182,6 @@ impl ClientLivePods {
             }
             watcher::Event::Init => {
                 state.rebuilding = Some(ClientLivePodIndex::default());
-                state.watch_failing = true;
                 state.watch_generation = state.watch_generation.wrapping_add(1);
                 false
             }
@@ -194,11 +195,11 @@ impl ClientLivePods {
                 true
             }
         };
-        if delivering && state.watch_failing {
-            state.watch_failing = false;
-            if !matches!(event, watcher::Event::InitDone) {
-                state.watch_generation = state.watch_generation.wrapping_add(1);
-            }
+        if delivering
+            && state.watch_failing_since.take().is_some()
+            && !matches!(event, watcher::Event::InitDone)
+        {
+            state.watch_generation = state.watch_generation.wrapping_add(1);
         }
     }
 
@@ -206,7 +207,7 @@ impl ClientLivePods {
     /// index until the next live event or completed re-list.
     pub(super) fn mark_watch_error(&self) {
         let mut state = self.index.write().unwrap_or_else(PoisonError::into_inner);
-        state.watch_failing = true;
+        state.watch_failing_since.get_or_insert_with(Instant::now);
         state.watch_generation = state.watch_generation.wrapping_add(1);
     }
 
@@ -217,7 +218,27 @@ impl ClientLivePods {
             return None;
         }
         let state = self.index.read().unwrap_or_else(PoisonError::into_inner);
-        (!state.watch_failing).then_some(state.watch_generation)
+        (state.watch_failing_since.is_none() && state.rebuilding.is_none())
+            .then_some(state.watch_generation)
+    }
+
+    /// True from a watch error or stream end until the next live event or
+    /// completed re-list. A healthy re-list (`Init` through `InitDone` without
+    /// a preceding error) leaves this `false` while [`Self::count`] reports
+    /// [`LiveSandboxCountUnknown::PodCacheStale`] until the swap completes.
+    #[cfg(test)]
+    pub(super) fn is_watch_failing(&self) -> bool {
+        self.watch_failing_since().is_some()
+    }
+
+    /// Timestamp when the current unbroken watch-error streak started, or
+    /// `None` when the watch has delivered since its last error.
+    #[cfg(test)]
+    pub(super) fn watch_failing_since(&self) -> Option<Instant> {
+        self.index
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watch_failing_since
     }
 
     /// Count the distinct sandboxes, other than `activating` and those in
@@ -233,7 +254,7 @@ impl ClientLivePods {
             return LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheCold);
         }
         let state = self.index.read().unwrap_or_else(PoisonError::into_inner);
-        if state.watch_failing {
+        if state.watch_failing_since.is_some() || state.rebuilding.is_some() {
             return LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheStale);
         }
         LiveSandboxCount::Known(state.live.count(ids, exclusions))

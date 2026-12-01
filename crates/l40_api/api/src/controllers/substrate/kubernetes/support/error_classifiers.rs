@@ -56,7 +56,7 @@ pub(in crate::controllers::substrate::kubernetes) fn kube_api_unavailable(
     operation: &str,
     detail: impl std::fmt::Display,
 ) -> SubstrateError {
-    SubstrateError::Unavailable {
+    SubstrateError::KubeApiUnavailable {
         message: format!("{operation}: {KUBE_API_ERROR_MARKER} {detail}"),
     }
 }
@@ -77,11 +77,10 @@ pub(in crate::controllers::substrate::kubernetes) fn kube_api_unavailable(
 pub(in crate::controllers::substrate::kubernetes) fn delete_can_skip_runtime_cleanup(
     err: &SubstrateError,
 ) -> bool {
-    match err {
-        SubstrateError::Unschedulable { .. } => true,
-        SubstrateError::Unavailable { message } => !has_kube_api_error_marker(message),
-        _ => false,
-    }
+    matches!(
+        err,
+        SubstrateError::Unschedulable { .. } | SubstrateError::Unavailable { .. }
+    )
 }
 
 /// Split a requested readiness timeout into the outer backstop budget and
@@ -171,14 +170,10 @@ pub(in crate::controllers::substrate::kubernetes) fn is_nodemgr_unreachable(
     // match here — the create path's defer decision treats every `Timeout`
     // as defer-eligible on its own (see `create_execution`'s cleanup arm).
     let message = match err {
-        SubstrateError::Unavailable { message } | SubstrateError::Timeout { message, .. } => {
-            message
-        }
+        SubstrateError::Unavailable { message } => message,
+        SubstrateError::Timeout { message, .. } if !has_kube_api_error_marker(message) => message,
         _ => return false,
     };
-    if has_kube_api_error_marker(message) {
-        return false;
-    }
     let m = message.to_ascii_lowercase();
     // Specific tonic transport phrases — avoids spurious matches on
     // unrelated words containing the "connect" substring ("reconnect",

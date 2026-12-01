@@ -352,9 +352,9 @@ impl KubernetesSubstrate {
         None
     }
 
-    /// Re-evaluates `probe` when the reflector signals `pod_name`, a nameless
-    /// watch-state change, or `Lagged` until it yields, the watch turns
-    /// unhealthy, or `wait` elapses; probes once more before giving up.
+    /// Re-evaluates `probe` when the reflector signals `pod_name`, a whole-store
+    /// relist or watch-error transition, or `Lagged` until it yields, the watch
+    /// turns unhealthy, or `wait` elapses; probes once more before giving up.
     async fn await_cached<T>(
         &self,
         pod_name: &str,
@@ -372,14 +372,19 @@ impl KubernetesSubstrate {
             }
             loop {
                 match timeout_at(deadline, rx.recv()).await {
-                    Ok(Ok(event_pod_name))
-                        if !event_pod_name.is_empty() && event_pod_name != pod_name =>
+                    Ok(Ok(super::pod_reflector::PodEventSignal::Pod(event_pod_name)))
+                        if event_pod_name != pod_name =>
                     {
                         if !self.pod_reflector_watch_healthy() || Instant::now() >= deadline {
                             return probe();
                         }
                     }
-                    Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    Ok(Ok(
+                        super::pod_reflector::PodEventSignal::Pod(_)
+                        | super::pod_reflector::PodEventSignal::Relisted
+                        | super::pod_reflector::PodEventSignal::CacheDegraded,
+                    ))
+                    | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                         break;
                     }
                     Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {
@@ -520,7 +525,7 @@ impl KubernetesSubstrate {
 
     /// Bounded (`budgets.readiness_pod_get`), per-pod-coalesced single-pod
     /// `GET` that maps `429`/`408`/`5xx`/transport errors and `GET` timeouts to
-    /// [`SubstrateError::Unavailable`] via [`kube_api_unavailable`], reconfirming
+    /// [`SubstrateError::KubeApiUnavailable`] via [`kube_api_unavailable`], reconfirming
     /// via a fresh bounded `GET` on UID mismatch or when a `SettledOnly` caller
     /// joins a pre-caller non-terminal pod without an assigned IP (including an
     /// unbound `Pending + Unschedulable` pod that could bind before the caller
@@ -1114,21 +1119,32 @@ impl KubernetesSubstrate {
                             return Ok(None);
                         }
                         // A drain-held cleanup clears nothing and logs that itself.
-                        if !matches!(
-                            self.store
-                                .forget_absent_pod_tracking_if_generation(
-                                    sandbox_id,
-                                    row.generation
-                                )
-                                .await?,
-                            PodTrackingCleanup::Deferred(PodTeardownOwner::NodeDrain(_))
-                        ) {
-                            tracing::warn!(
-                                sandbox_id = %sandbox_id,
-                                pod_name = %row.pod_name,
-                                cached_pod_ip = ?row.pod_ip,
-                                "tracked Kubernetes sandbox pod is authoritatively absent; clearing cached pod IP"
-                            );
+                        match self
+                            .store
+                            .forget_missing_pod_tracking_if_unchanged(
+                                sandbox_id,
+                                &row,
+                                row.pod_uid.as_ref().map(PodUid::as_str),
+                            )
+                            .await?
+                        {
+                            PodTrackingCleanup::ExecutionChanged => {
+                                return Err(SubstrateError::LockContention {
+                                    message: "sandbox execution changed concurrently during missing-pod cleanup"
+                                        .to_string(),
+                                });
+                            }
+                            PodTrackingCleanup::Deferred(PodTeardownOwner::NodeDrain(_)) => {}
+                            PodTrackingCleanup::Retired
+                            | PodTrackingCleanup::Unmatched
+                            | PodTrackingCleanup::Deferred(PodTeardownOwner::Suspend) => {
+                                tracing::warn!(
+                                    sandbox_id = %sandbox_id,
+                                    pod_name = %row.pod_name,
+                                    cached_pod_ip = ?row.pod_ip,
+                                    "tracked Kubernetes sandbox pod is authoritatively absent; clearing cached pod IP"
+                                );
+                            }
                         }
                         return Ok(None);
                     }

@@ -442,6 +442,7 @@ impl InlineOperations {
         let operation_id = claim.operation().id;
         let inner = Arc::clone(&self.inner);
         let span = execution_span(claim.operation());
+        let execution = Box::pin(execution);
         let finished = self.inner.tasks.spawn(
             async move {
                 let InlineClaimed {

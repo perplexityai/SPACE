@@ -658,6 +658,13 @@ fn is_wake_recovery_lifecycle(lifecycle: &str) -> bool {
 
 async fn create_sandbox_pod(
     k8s: &KubernetesState,
+    request: SandboxPodRequest<'_>,
+) -> Result<SandboxPodView, KubeError> {
+    Box::pin(create_sandbox_pod_inner(k8s, request)).await
+}
+
+async fn create_sandbox_pod_inner(
+    k8s: &KubernetesState,
     mut request: SandboxPodRequest<'_>,
 ) -> Result<SandboxPodView, KubeError> {
     let common = match &mut request {

@@ -1712,6 +1712,96 @@ struct GoneNodeRecovery {
     expected_uid: Option<String>,
 }
 
+#[derive(Default)]
+struct DeferredRestoreOrder {
+    next_seq: u64,
+    seq_by_sandbox: HashMap<SandboxId, u64>,
+    non_deferred_streak: usize,
+}
+
+impl DeferredRestoreOrder {
+    fn defer_to_tail(&mut self, sandbox_id: SandboxId) {
+        self.next_seq += 1;
+        self.seq_by_sandbox.insert(sandbox_id, self.next_seq);
+    }
+
+    fn clear(&mut self, sandbox_id: SandboxId) {
+        self.seq_by_sandbox.remove(&sandbox_id);
+        if self.seq_by_sandbox.is_empty() {
+            self.non_deferred_streak = 0;
+        }
+    }
+
+    fn retain_pending(&mut self, pending: &[(SandboxId, SandboxLifecycle)]) {
+        if pending.is_empty() {
+            self.seq_by_sandbox.clear();
+            self.non_deferred_streak = 0;
+            return;
+        }
+        let live: HashSet<SandboxId> = pending.iter().map(|(id, _)| *id).collect();
+        self.seq_by_sandbox.retain(|id, _| live.contains(id));
+        if self.seq_by_sandbox.is_empty() {
+            self.non_deferred_streak = 0;
+        }
+    }
+
+    fn select_batch(
+        &mut self,
+        sandboxes: &[(SandboxId, SandboxLifecycle)],
+        in_flight: &mut HashSet<SandboxId>,
+        slots: usize,
+    ) -> Vec<(SandboxId, SandboxLifecycle)> {
+        if self.seq_by_sandbox.is_empty() {
+            self.non_deferred_streak = 0;
+            return sandboxes
+                .iter()
+                .copied()
+                .filter(|(id, _)| in_flight.insert(*id))
+                .take(slots)
+                .collect();
+        }
+
+        let mut seen = in_flight.clone();
+        let mut non_deferred = Vec::new();
+        let mut deferred = Vec::new();
+        for entry in sandboxes {
+            if !seen.insert(entry.0) {
+                continue;
+            }
+            if let Some(seq) = self.seq_by_sandbox.get(&entry.0).copied() {
+                deferred.push((seq, *entry));
+            } else {
+                non_deferred.push(*entry);
+            }
+        }
+        deferred.sort_by_key(|(seq, _)| *seq);
+
+        let mut non_deferred = non_deferred.into_iter().peekable();
+        let mut deferred = deferred.into_iter().map(|(_, entry)| entry).peekable();
+        let mut selected = Vec::with_capacity(slots);
+        while selected.len() < slots {
+            let take_deferred = match (non_deferred.peek().is_some(), deferred.peek().is_some()) {
+                (false, false) => break,
+                (true, false) => false,
+                (false, true) => true,
+                (true, true) => self.non_deferred_streak > 0,
+            };
+            let entry = if take_deferred {
+                self.non_deferred_streak = 0;
+                deferred.next()
+            } else {
+                self.non_deferred_streak = usize::from(deferred.peek().is_some());
+                non_deferred.next()
+            };
+            if let Some(entry) = entry {
+                in_flight.insert(entry.0);
+                selected.push(entry);
+            }
+        }
+        selected
+    }
+}
+
 pub struct Reconciler<S: NodeDrainSink, T: InstanceTerminator> {
     config: ReconcilerConfig,
     sink: Arc<S>,
@@ -1733,6 +1823,14 @@ pub struct Reconciler<S: NodeDrainSink, T: InstanceTerminator> {
     /// avoid double-driving the same sandbox and to bound restore
     /// parallelism by `max_per_cluster`.
     restore_in_flight: Arc<Mutex<HashSet<SandboxId>>>,
+    /// Monotonic tail sequence assigned whenever `restore_evacuated_sandbox`
+    /// returns [`RestoreOutcome::Deferred`] (for example, database lock
+    /// contention or transient `kube-apiserver` overload during readiness
+    /// fallback). Deferred sandboxes keep zero failure-backoff penalty when
+    /// budget is free, while yielding scarce `max_per_cluster` slots to
+    /// non-deferred evacuations and rotating FIFO behind earlier deferrals
+    /// even for `stopped` evacuations whose DB recency key never advances.
+    deferred_restore_order: Arc<std::sync::Mutex<DeferredRestoreOrder>>,
     /// EC2 cross-check for the KubeNodeGone recovery on `draining` rows.
     /// `None` on substrates without a real EC2 to query (`kube-delete` /
     /// `noop`); when absent, a draining node whose kube Node is gone keeps
@@ -1812,6 +1910,9 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             evacuations: Arc::new(Mutex::new(tokio::task::JoinSet::new())),
             restore_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            deferred_restore_order: Arc::new(
+                std::sync::Mutex::new(DeferredRestoreOrder::default()),
+            ),
             instance_lookup: None,
             warn_pacer: Arc::new(PerNodeWarnPacer::new(HELD_WARN_INTERVAL)),
         }
@@ -2131,6 +2232,10 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         if shutdown_token.is_cancelled() {
             return 0;
         }
+        self.deferred_restore_order
+            .lock()
+            .expect("deferred_restore_order mutex poisoned")
+            .retain_pending(&pending);
         self.spawn_restores(&pending).await
     }
 
@@ -2144,11 +2249,12 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
     /// with the suspend phase (see the count read below) so total drain-driven
     /// pressure on the substrate can't exceed the operator's single knob.
     ///
-    /// Slots are filled **in list order**: when `sandboxes` outnumbers the
-    /// free budget, the front of the list wins and the tail waits for a later
-    /// sweep — with the sink's restore-pending list ordered by attempt tiers
-    /// and then recency, never-failed hot sandboxes restore first and serial
-    /// failers queue behind every fresher tier.
+    /// Slots are filled **in list order**, interleaving deferred retries with
+    /// non-deferred entries (1:1 when both queues are non-empty, FIFO within
+    /// deferred entries): when `sandboxes` outnumbers the free budget,
+    /// non-deferred sandboxes take the first slot after a deferral while
+    /// deferred sandboxes cannot starve behind `Converging` or newly arriving
+    /// evacuations.
     async fn spawn_restores(&self, sandboxes: &[(SandboxId, SandboxLifecycle)]) -> usize {
         if sandboxes.is_empty() {
             return 0;
@@ -2172,7 +2278,16 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
             return 0;
         }
 
-        let mut spawned = 0;
+        let selected = self
+            .deferred_restore_order
+            .lock()
+            .expect("deferred_restore_order mutex poisoned")
+            .select_batch(sandboxes, &mut guard, slots);
+        if selected.is_empty() {
+            return 0;
+        }
+
+        let spawned = selected.len();
         let mut evacuations = self.evacuations.lock().await;
         // Failed restores back off exponentially (base doubling up to cap) so
         // a deterministic failer is re-armed on a schedule instead of on every
@@ -2183,23 +2298,12 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
             .config
             .restore_backoff_base
             .map(|base| (base, self.config.restore_backoff_cap));
-        for (sandbox_id, target_lifecycle) in sandboxes {
-            if spawned == slots {
-                break;
-            }
-            if !guard.insert(*sandbox_id) {
-                // Already being restored (prior tick still running, or a
-                // snapshot-register trigger beat the sweep to it).
-                continue;
-            }
-            spawned += 1;
-
+        for (sandbox, target_lifecycle) in selected {
             let sink = self.sink.clone();
             let restore_in_flight = self.restore_in_flight.clone();
+            let deferred_restore_order = self.deferred_restore_order.clone();
             let evacuate_timeout = self.config.evacuate_timeout;
             let placement = self.config.drain_evacuation_placement.clone();
-            let sandbox = *sandbox_id;
-            let target_lifecycle = *target_lifecycle;
             evacuations.spawn(async move {
                 let started = Instant::now();
                 let result = sink
@@ -2213,14 +2317,24 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                 let target_lifecycle_tag = target_lifecycle.as_str();
                 match &result {
                     // Only an actual restore counts toward the restore-latency
-                    // histogram. A `Deferred` outcome (a user takeover cleared
-                    // the marker mid-flight) restored nothing, and a
+                    // histogram. A `Deferred` outcome (user takeover, lock
+                    // contention, unschedulable capacity, or transient
+                    // Kubernetes API unavailability) restored nothing, and a
                     // `Converging` one hasn't finished restoring, so recording
                     // either would pollute the metric with non-restore samples.
                     Ok(RestoreOutcome::Restored) => {
+                        deferred_restore_order
+                            .lock()
+                            .expect("deferred_restore_order mutex poisoned")
+                            .clear(sandbox);
                         node_drain_metrics::sandbox_restore_duration(started, target_lifecycle_tag);
                     }
-                    Ok(RestoreOutcome::Deferred) => {}
+                    Ok(RestoreOutcome::Deferred) => {
+                        deferred_restore_order
+                            .lock()
+                            .expect("deferred_restore_order mutex poisoned")
+                            .defer_to_tail(sandbox);
+                    }
                     // Converge-by-retry (see [`RestoreOutcome::Converging`]):
                     // expected for restores slower than one wait budget —
                     // info, not warn, and its own counter rather than
@@ -2229,6 +2343,10 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                     // step the wait stalled in so a converging storm stays
                     // step-attributable.
                     Ok(RestoreOutcome::Converging { detail, wait_phase }) => {
+                        deferred_restore_order
+                            .lock()
+                            .expect("deferred_restore_order mutex poisoned")
+                            .clear(sandbox);
                         let phase_tag = RestoreOutcome::converging_phase_tag(*wait_phase);
                         node_drain_metrics::restore_converging(phase_tag, target_lifecycle_tag);
                         tracing::info!(
@@ -2241,6 +2359,10 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                         );
                     }
                     Err(err) => {
+                        deferred_restore_order
+                            .lock()
+                            .expect("deferred_restore_order mutex poisoned")
+                            .clear(sandbox);
                         node_drain_metrics::failure("cluster", err.phase(), target_lifecycle_tag);
                         tracing::warn!(
                             sandbox_id = %sandbox,
@@ -2249,13 +2371,14 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                             error = %err,
                             "node_drain: cohort restore failed"
                         );
-                        // A failure (and only a failure — a `Deferred` user
-                        // takeover restored nothing, a `Converging` wake is
-                        // still making progress and must be re-driven by the
-                        // very next sweep rather than delayed, and a success
-                        // resets via the marker-clear trigger) schedules the
-                        // next attempt on the exponential backoff, keeping the
-                        // sandbox out of the sweep until the window passes.
+                        // A failure (and only a failure — a `Deferred` outcome
+                        // restored nothing and rotates to the tail of the next
+                        // sweep, a `Converging` wake is still making progress
+                        // and must be re-driven by the very next sweep rather
+                        // than delayed, and a success resets via the
+                        // marker-clear trigger) schedules the next attempt on
+                        // the exponential backoff, keeping the sandbox out of
+                        // the sweep until the window passes.
                         if let Some((base, cap)) = restore_backoff {
                             match sink.schedule_restore_retry(sandbox, base, cap).await {
                                 Ok(Some(attempts)) => {

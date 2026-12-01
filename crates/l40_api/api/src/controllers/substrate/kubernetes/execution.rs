@@ -1,7 +1,6 @@
 use super::pod_ops::{ActivationWakeFailure, WakeDispatchStatus};
 use super::support::{
-    activation_wake_action, has_kube_api_error_marker, ready_wait_bounds, remaining_ready_window,
-    wake_request_route_identity,
+    activation_wake_action, ready_wait_bounds, remaining_ready_window, wake_request_route_identity,
 };
 use super::wait_ready::CommandReadyPod;
 use super::*;
@@ -437,21 +436,7 @@ impl KubernetesSubstrate {
         activation_attempt_id: Option<SandboxActivationAttemptId>,
         result: &Result<T, SubstrateError>,
     ) {
-        let completion = match result {
-            Ok(_) => Some(StartedRecoveryCompletion::Succeeded),
-            Err(
-                SubstrateError::Timeout { .. }
-                | SubstrateError::RestoreInFlight { .. }
-                | SubstrateError::RestoreSourcePending { .. }
-                | SubstrateError::SuspendInFlight { .. }
-                | SubstrateError::ActivationInFlight { .. },
-            ) => None,
-            Err(SubstrateError::Unavailable { message }) if has_kube_api_error_marker(message) => {
-                None
-            }
-            Err(_) => Some(StartedRecoveryCompletion::Failed),
-        };
-        if let Some(completion) = completion {
+        if let Some(completion) = started_recovery_completion_for_result(result) {
             self.publish_started_recovery_completion(
                 sandbox_id,
                 generation,
@@ -2609,6 +2594,23 @@ impl KubernetesSubstrate {
     }
 }
 
+pub(super) fn started_recovery_completion_for_result<T>(
+    result: &Result<T, SubstrateError>,
+) -> Option<StartedRecoveryCompletion> {
+    match result {
+        Ok(_) => Some(StartedRecoveryCompletion::Succeeded),
+        Err(
+            SubstrateError::Timeout { .. }
+            | SubstrateError::KubeApiUnavailable { .. }
+            | SubstrateError::RestoreInFlight { .. }
+            | SubstrateError::RestoreSourcePending { .. }
+            | SubstrateError::SuspendInFlight { .. }
+            | SubstrateError::ActivationInFlight { .. },
+        ) => None,
+        Err(_) => Some(StartedRecoveryCompletion::Failed),
+    }
+}
+
 /// Whether a failed wake/restore is clean enough to be eligible for reverting
 /// the optimistically-set `restoring` row back to `suspended`.
 ///
@@ -2627,6 +2629,12 @@ impl KubernetesSubstrate {
 ///   transient-lifecycle sweeper (non-evacuation) or node-drain's restore
 ///   re-drive (evacuation), both of which tear the pod down. Mirrors the
 ///   create path's preserve-don't-roll-back behavior.
+/// - `KubeApiUnavailable` -> `false`: transient Kubernetes API brownout or
+///   bounded pod `GET` timeout before `Wake` is dispatched (such as the
+///   restore-annotation pod `GET` or a redrive over an already-created restore
+///   pod). Reverting to `suspended` could orphan an existing restore pod while
+///   returning a retryable 503; keeping `restoring` while expiring the owned
+///   restore lease lets the next retry immediately re-claim and converge.
 /// - `LockContention` -> `false`, for the same reason as `Timeout` and this is
 ///   the subtle one. The statements that can raise it on this path run *after*
 ///   `wake_sandbox` returned success — `active_execution_status` and the
@@ -2646,19 +2654,15 @@ pub(super) fn wake_failure_should_revert_to_suspended(
     dispatch: WakeDispatchStatus,
 ) -> bool {
     wake_failure_should_release_restore_lease(err, dispatch)
-        && !matches!(
-            err,
-            Some(SubstrateError::Unavailable { message })
-                if has_kube_api_error_marker(message)
-        )
+        && !matches!(err, Some(SubstrateError::KubeApiUnavailable { .. }))
 }
 
 /// Whether a failed wake/restore that stays `restoring` should expire its owned
 /// `restore_lease_token` so the next retry can re-claim immediately.
 ///
-/// Separates lease release from `restoring -> suspended` rollback: a
-/// `Kubernetes API`-marked `Unavailable` before `Wake` is dispatched (`NotDispatched`,
-/// such as the restore-annotation pod `GET`) keeps the row `restoring` without
+/// Separates lease release from `restoring -> suspended` rollback:
+/// `KubeApiUnavailable` before `Wake` is dispatched (`NotDispatched`, such as
+/// the restore-annotation pod `GET`) keeps the row `restoring` without
 /// stranding subsequent retries behind an exited attempt's lease TTL after
 /// Kubernetes recovers. When `Wake` may have been dispatched (`MayHaveLanded`),
 /// ownership stays held.

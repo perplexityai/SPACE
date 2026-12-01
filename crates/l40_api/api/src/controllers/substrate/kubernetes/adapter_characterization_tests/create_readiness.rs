@@ -189,7 +189,9 @@ async fn create_bounds_stalled_readiness_pod_gets(
                         writer.lock().unwrap().apply_watcher_event(
                             &kube::runtime::watcher::Event::Apply(ready.into()),
                         );
-                        let _ = events_tx.send(created_name);
+                        let _ = events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                            created_name,
+                        ));
                     });
                 }
                 pod_reply(&pending)

@@ -201,6 +201,9 @@ pub(super) enum PodTrackingCleanup {
     /// The row is absent, or no active execution at the generation was left
     /// to retire.
     Unmatched,
+    /// The active execution changed after the caller's missing-pod observation,
+    /// so retirement was refused.
+    ExecutionChanged,
     /// It left the execution active and the row placed for the pod's
     /// teardown owner.
     Deferred(PodTeardownOwner),

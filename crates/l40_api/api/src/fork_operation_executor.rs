@@ -197,6 +197,14 @@ impl ForkSandboxOperationExecutor {
         claim_token: &str,
         operation: &ClaimedPublicOperation,
     ) -> PublicOperationExecutionResult {
+        Box::pin(self.execute_inner(claim_token, operation)).await
+    }
+
+    async fn execute_inner(
+        &self,
+        claim_token: &str,
+        operation: &ClaimedPublicOperation,
+    ) -> PublicOperationExecutionResult {
         let mut operation = operation.clone();
         // Only completed, durably persisted phases continue under this claim.
         // Pending work still releases it with the normal retry/backpressure policy.
@@ -414,15 +422,14 @@ impl ForkSandboxOperationExecutor {
                 .map(ControlFlow::Break);
         }
         if payload.target_config().is_none() {
-            self.freeze_source(claim_token, operation, &mut payload)
-                .await?;
+            Box::pin(self.freeze_source(claim_token, operation, &mut payload)).await?;
             return serde_json::to_value(ForkSandboxPayload::v1(payload))
                 .map(ControlFlow::Continue)
                 .map_err(ForkExecutionError::retry_error);
         }
 
         if payload.fork_snapshot_id().is_none() {
-            self.materialize_artifact(claim_token, operation, &mut payload, remaining)
+            Box::pin(self.materialize_artifact(claim_token, operation, &mut payload, remaining))
                 .await?;
             if payload.fork_snapshot_id().is_none() {
                 return Err(ForkExecutionError::Wait(
@@ -434,7 +441,7 @@ impl ForkSandboxOperationExecutor {
                 .map_err(ForkExecutionError::retry_error);
         }
 
-        self.restore_targets(claim_token, operation, &mut payload, remaining)
+        Box::pin(self.restore_targets(claim_token, operation, &mut payload, remaining))
             .await
             .map(ControlFlow::Break)
     }
