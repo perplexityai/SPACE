@@ -7,6 +7,8 @@
 
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::SandboxRecord;
+use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
 
 use super::*;
 
@@ -25,7 +27,7 @@ enum Shape {
     AnotherOwner,
     /// A rollback moved the row back to `suspended`.
     RolledBack,
-    /// The execution has no pod IP yet.
+    /// The execution's pod has no IP yet.
     Unroutable,
 }
 
@@ -50,20 +52,22 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
                 .begin_restore_lifecycle(sandbox_id, false)
                 .await?,
         );
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                 (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active,
-                  pod_ip)
-             VALUES ($1, 1, $2, 'space', 'uid-owned-g1', 'running', TRUE,
-                     CASE WHEN $3 THEN NULL ELSE '10.80.0.7'::inet END)"
-        ))
-        .bind(sandbox_id)
-        .bind(format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple()))
-        .bind(shape == Shape::Unroutable)
-        .execute(&fixture.pool)
-        .await?;
+        // The restore's execution: claimed, then its pod reports a UID and,
+        // once routable, an IP, which makes it `running`. A pod with no IP yet
+        // leaves it `created`.
+        let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
+        insert_creating_claim(&fixture.pool, sandbox_id, 1, &pod_name, "space")
+            .await?
+            .ok_or("the generation-1 claim inserts")?;
+        let pod_ip = (shape != Shape::Unroutable).then_some("10.80.0.7");
+        if !record_pod_metadata(&fixture.pool, sandbox_id, 1, Some("uid-owned-g1"), pod_ip).await? {
+            return Err(format!("{shape:?}: the pod metadata wrote no execution").into());
+        }
         match shape {
             Shape::AnotherOwner => {
+                // Stands for a takeover once the owner's lease and execution
+                // ownership window have expired, which a claim can't do
+                // sooner.
                 sqlx::query(sql!(
                     "UPDATE sandboxes SET restore_lease_token = $2 WHERE id = $1"
                 ))

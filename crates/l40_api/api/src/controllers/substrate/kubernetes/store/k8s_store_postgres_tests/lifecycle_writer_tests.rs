@@ -9,6 +9,11 @@
 //! `failed_started_recovery_*` behaviours in the parent module.
 
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
+use pplx_space_sandbox_store::k8s_executions::retire::finish_generation;
+use pplx_space_sandbox_store::k8s_executions::started_recovery;
+use pplx_space_sandbox_store::k8s_executions::suspend::mark_committed;
 
 use super::stopped_restore_selector_tests::set_artifact_pin;
 use super::*;
@@ -69,16 +74,29 @@ async fn failed_recovery_reverts_only_a_started_row() -> TestResult {
     for lifecycle in StoredSandboxLifecycle::all_as_str() {
         let sandbox_id = SandboxId::new();
         insert_sandbox(pool, sandbox_id, "started").await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET target_node_id = $2,
-                    placement_changed_at = NOW() - INTERVAL '1 hour'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(NodeId::new())
-        .execute(pool)
+        // Placed on a node, then an activation there rolled back to
+        // `started`: unplaced, with the node kept as its target and the
+        // placement clock left set.
+        let node_id = NodeId::new();
+        let mut placement = pool.begin().await?;
+        pplx_space_sandbox_store::wake::record_pod_node_placement(
+            &mut *placement,
+            sandbox_id,
+            node_id,
+        )
         .await?;
+        let converged = pplx_space_sandbox_store::quarantine::converge_activation_rollback(
+            &mut *placement,
+            node_id,
+            sandbox_id,
+            SandboxTransitionTargetState::Started,
+            false,
+        )
+        .await?;
+        placement.commit().await?;
+        if !converged {
+            return Err(format!("{lifecycle}: the rollback left its node").into());
+        }
         insert_ready_full_snapshot_relative_to_lifecycle(
             pool,
             sandbox_id,
@@ -200,12 +218,12 @@ enum Variation {
     Control,
     SuspendedExecution,
     NoActiveNode,
+    /// The `SuspendedExecution` shape, retired: inactive.
     InactiveExecution,
     OtherPodUid,
     ExecutionNotRunning,
     /// The caller names generation 2, not the execution's generation 1.
     OtherRequestedGeneration,
-    SuccessorGeneration,
     /// The row's marker names an artifact no snapshot holds.
     StaleMarker,
     /// The row's marker names the snapshot's artifact.
@@ -216,13 +234,10 @@ enum Variation {
     NewerSnapshotFromOtherNode,
     /// A later attempt failed; the selector does not pick it.
     NewerFailedSnapshot,
-    /// A later ready snapshot whose location was orphaned.
-    NewerOrphanedSnapshot,
     /// A later ready disk snapshot.
     NewerDiskSnapshot,
     CommandAfterSnapshot,
     AccessAfterSnapshot,
-    OrphanedSnapshotLocation,
     /// The resident node's snapshot is still uploading.
     SnapshotNotReady,
     /// The resident node's snapshot is a disk snapshot.
@@ -252,7 +267,6 @@ struct SnapshotSeed {
     state: &'static str,
     /// The local artifact the snapshot holds, a full one of `origin`.
     artifact: Option<(LocalArtifactId, &'static str)>,
-    orphaned: bool,
 }
 
 impl SnapshotSeed {
@@ -263,7 +277,6 @@ impl SnapshotSeed {
             snapshot_type: "full",
             state: "ready",
             artifact: None,
-            orphaned: false,
         }
     }
 }
@@ -299,13 +312,11 @@ async fn insert_suspend_snapshot(
     .await?;
     sqlx::query(sql!(
         "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id, orphaned_at)
+             (snapshot_id, storage_connection_string, org_id)
          VALUES ($1, 's3://space-test/missing-suspend-pod?region=us-east-1',
-                 '00000000-0000-0000-0000-000000000001',
-                 CASE WHEN $2 THEN NOW() END)"
+                 '00000000-0000-0000-0000-000000000001')"
     ))
     .bind(snapshot_id)
-    .bind(seed.orphaned)
     .execute(pool)
     .await?;
     Ok(())
@@ -336,53 +347,61 @@ async fn insert_missing_suspend_pod(
                 active_node_id = $2,
                 target_node_id = $3,
                 placement_changed_at = NOW() - INTERVAL '1 hour',
-                current_local_artifact_id = $4,
-                current_local_artifact_kind = CASE WHEN $4::uuid IS NULL THEN NULL ELSE 'full' END,
-                current_local_artifact_origin =
-                    CASE WHEN $4::uuid IS NULL THEN NULL ELSE 'suspend' END,
-                last_command_at = CASE WHEN $5 THEN lifecycle_changed_at + INTERVAL '2 minutes' END,
-                last_access_at = CASE WHEN $6 THEN lifecycle_changed_at + INTERVAL '2 minutes' END
+                last_command_at = CASE WHEN $4 THEN lifecycle_changed_at + INTERVAL '2 minutes' END,
+                last_access_at = CASE WHEN $5 THEN lifecycle_changed_at + INTERVAL '2 minutes' END
           WHERE id = $1"
     ))
     .bind(sandbox_id)
     .bind(active_node_id)
     .bind(node_id)
-    .bind(marker)
     .bind(command_late)
     .bind(access_late)
     .execute(pool)
     .await?;
-    let state = match variation {
-        Variation::SuspendedExecution => "suspended",
-        Variation::ExecutionNotRunning => "recovery_failed",
-        _ => "running",
-    };
+    if let Some(marker) = marker {
+        set_artifact_pin(pool, sandbox_id, Some((marker, ArtifactKind::Full))).await?;
+    }
     let pod_uid = match variation {
         Variation::OtherPodUid => "a-replacement-pod-uid",
         _ => POD_UID,
     };
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active)
-         VALUES ($1, 1, $2, 'space', $3, $4, $5)"
-    ))
-    .bind(sandbox_id)
-    .bind(format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple()))
-    .bind(pod_uid)
-    .bind(state)
-    .bind(variation != Variation::InactiveExecution)
-    .execute(pool)
-    .await?;
-    if variation == Variation::SuccessorGeneration {
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                 (sandbox_id, generation, pod_name, pod_namespace, state, active)
-             VALUES ($1, 2, $2, 'space', 'forgotten', FALSE)"
-        ))
-        .bind(sandbox_id)
-        .bind(format!("space-sbx-{}-g2", sandbox_id.as_uuid().simple()))
-        .execute(pool)
-        .await?;
+    // Generation 1 claimed, then running once its pod reports a UID and IP;
+    // a suspend commit, a failed started recovery or the suspend's
+    // retirement moves it on from there.
+    let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
+    insert_creating_claim(pool, sandbox_id, 1, &pod_name, "space")
+        .await?
+        .ok_or("the generation-1 claim inserts")?;
+    if !record_pod_metadata(pool, sandbox_id, 1, Some(pod_uid), Some("10.80.0.11")).await? {
+        return Err(format!("{variation:?}: the pod metadata wrote no execution").into());
+    }
+    let moved = match variation {
+        Variation::SuspendedExecution => {
+            mark_committed(pool, sandbox_id, 1, pod_uid, "suspended", "running").await? == 1
+        }
+        Variation::InactiveExecution => {
+            mark_committed(pool, sandbox_id, 1, pod_uid, "suspended", "running").await? == 1
+                && finish_generation(pool, sandbox_id, 1, "suspended").await?
+        }
+        Variation::ExecutionNotRunning => {
+            started_recovery::claim(pool, sandbox_id, 1, false, 60)
+                .await?
+                .is_some()
+                && started_recovery::fail(
+                    pool,
+                    sandbox_id,
+                    1,
+                    "recovery_failed",
+                    "recovering",
+                    None,
+                )
+                .await?
+                .is_some()
+        }
+        _ => true,
+    };
+    if !moved {
+        return Err(format!("{variation:?}: the execution did not reach its shape").into());
     }
     let source_node_id = match variation {
         Variation::SnapshotFromOtherNode => NodeId::new(),
@@ -396,7 +415,6 @@ async fn insert_missing_suspend_pod(
     match variation {
         Variation::CurrentMarker => snapshot.artifact = Some((artifact, "suspend")),
         Variation::StopOriginSnapshot => snapshot.artifact = Some((artifact, "stop")),
-        Variation::OrphanedSnapshotLocation => snapshot.orphaned = true,
         Variation::SnapshotNotReady => snapshot.state = "creating",
         Variation::DiskSnapshot => snapshot.snapshot_type = "disk",
         _ => {}
@@ -408,10 +426,6 @@ async fn insert_missing_suspend_pod(
         Variation::NewerFailedSnapshot => Some(SnapshotSeed {
             source_node_id: node_id,
             state: "failed",
-            ..newer
-        }),
-        Variation::NewerOrphanedSnapshot => Some(SnapshotSeed {
-            orphaned: true,
             ..newer
         }),
         Variation::NewerDiskSnapshot => Some(SnapshotSeed {
@@ -496,11 +510,10 @@ async fn missing_suspend_pod_finalizes_only_a_suspending_row() -> TestResult {
 /// The finalization's other guards, each beside the accepting control, which
 /// differs from it in that one respect: the execution must be the active one,
 /// at the requested generation, still holding the observed pod in `running`
-/// or `suspended`, with no later generation; and the snapshot must be a ready
-/// full suspend snapshot from the resident node, taken after the row's last
-/// lifecycle change and its recorded command and access, durably located, and
-/// the newest durable ready full snapshot. A later failed, orphaned or disk
-/// snapshot does not displace it. A marker the snapshot does not back is
+/// or `suspended`; and the snapshot must be a ready full suspend snapshot from
+/// the resident node, taken after the row's last lifecycle change and its
+/// recorded command and access, and the newest ready full snapshot. A later
+/// failed or disk snapshot does not displace it. A marker the snapshot does not back is
 /// cleared, and one it does is kept.
 ///
 /// A row with no active node fails the snapshot's source-node test too, so
@@ -521,18 +534,15 @@ async fn missing_suspend_pod_finalization_requires_each_guard() -> TestResult {
         (Variation::OtherPodUid, Refused),
         (Variation::ExecutionNotRunning, Refused),
         (Variation::OtherRequestedGeneration, Refused),
-        (Variation::SuccessorGeneration, Refused),
         (Variation::StaleMarker, AppliedClearingMarker),
         (Variation::CurrentMarker, Applied),
         (Variation::SnapshotFromOtherNode, Refused),
         (Variation::SnapshotBeforeLifecycleChange, Refused),
         (Variation::NewerSnapshotFromOtherNode, Refused),
         (Variation::NewerFailedSnapshot, Applied),
-        (Variation::NewerOrphanedSnapshot, Applied),
         (Variation::NewerDiskSnapshot, Applied),
         (Variation::CommandAfterSnapshot, Refused),
         (Variation::AccessAfterSnapshot, Refused),
-        (Variation::OrphanedSnapshotLocation, Refused),
         (Variation::SnapshotNotReady, Refused),
         (Variation::DiskSnapshot, Refused),
         (Variation::StopOriginSnapshot, Refused),

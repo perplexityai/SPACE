@@ -5,9 +5,20 @@
 //! instead of claiming, and their drain read rides the row lock they
 //! already took, so no other row's claim runs another statement.
 
+use pplx_space_node_drain::NodeDrainEngine;
+use pplx_space_node_model::{NodeDrainMode, SubstrateKind};
+use pplx_space_node_registration_store::drain_v2::{drain_v2_columns, start_v2_drain};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+
+use super::node_registration_tests::insert_node_row;
 use super::*;
 
-/// A node row in `engine` and `phase`, the sandbox's active node.
+/// A node row in `engine` and `phase`, the sandbox's active node. A drain
+/// starts as production starts it, `draining` with its start stamped, then
+/// moves to `phase`; a v2 drain records its engine and status in between, and
+/// a cancel pending is a v2 drain whose phase was cleared. An engine this build
+/// doesn't know is a v2 drain a newer release rewrote to its own engine, read
+/// here after a rollback.
 async fn insert_active_node(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -15,28 +26,97 @@ async fn insert_active_node(
     phase: Option<&str>,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_mode,
-                            drain_started_at, drain_engine, drain_status)
-         VALUES ($1, '10.0.0.81', 'worker', 'k8s', 'ready', $3,
-                 CASE WHEN $2::TEXT IS NULL AND $3::TEXT IS NOT NULL THEN 'forced' END,
-                 CASE WHEN $3::TEXT IS NOT NULL THEN NOW() END, $2,
-                 CASE WHEN $2::TEXT IS NOT NULL
-                      THEN '{\"generation\": 1, \"deadline_at\": 0}'::JSONB END)"
-    ))
-    .bind(node_id)
-    .bind(engine)
-    .bind(phase)
-    .execute(pool)
+    insert_node_row(
+        pool,
+        node_id,
+        "10.0.0.81",
+        SubstrateKind::Kubernetes,
+        "ready",
+    )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2, target_node_id = $2, placement = 'on_node'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    let (v2, newer_engine) = match engine {
+        None => (false, None),
+        Some("v2") => (true, None),
+        Some(other) => (true, Some(other)),
+    };
+    if v2 || phase.is_some() {
+        let mut tx = pool.begin().await?;
+        let started = update_drain_columns(
+            &mut *tx,
+            node_id,
+            DrainColumnsUpdate {
+                phase: Some("draining"),
+                set_started_at: true,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode: (!v2).then_some(NodeDrainMode::Forced),
+            },
+        )
+        .await?;
+        if !started {
+            return Err("the drain start wrote no node row".into());
+        }
+        if v2 {
+            start_v2_drain(&mut *tx, node_id, 0).await?;
+        }
+        tx.commit().await?;
+        if phase != Some("draining") {
+            let moved = update_drain_columns(
+                pool,
+                node_id,
+                DrainColumnsUpdate {
+                    phase: match phase {
+                        Some("drained") => Some("drained"),
+                        Some("terminating") => Some("terminating"),
+                        None => None,
+                        Some(other) => return Err(format!("unexpected drain phase {other}").into()),
+                    },
+                    set_started_at: false,
+                    clear_started_at: phase.is_none(),
+                    terminate_decrement_capacity: None,
+                    drain_mode: None,
+                },
+            )
+            .await?;
+            if !moved {
+                return Err("the drain phase move wrote no node row".into());
+            }
+        }
+        if let Some(newer_engine) = newer_engine {
+            // No writer of this build spells another engine: the column holds
+            // what a newer release wrote, which `NodeDrain::from_columns`
+            // reads as `Unknown`.
+            let rewritten = sqlx::query(sql!("UPDATE nodes SET drain_engine = $2 WHERE id = $1"))
+                .bind(node_id)
+                .bind(newer_engine)
+                .execute(pool)
+                .await?
+                .rows_affected();
+            if rewritten != 1 {
+                return Err(
+                    format!("the {newer_engine} engine write matched {rewritten} rows").into(),
+                );
+            }
+        } else {
+            let engine_written = drain_v2_columns(pool, node_id)
+                .await?
+                .ok_or("the drained node row exists")?
+                .engine;
+            if engine_written
+                != if v2 {
+                    NodeDrainEngine::V2
+                } else {
+                    NodeDrainEngine::V1
+                }
+            {
+                return Err(format!("the drain recorded engine {engine_written:?}").into());
+            }
+        }
+    }
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(&mut *tx, sandbox_id, node_id)
+        .await?;
+    tx.commit().await?;
     Ok(node_id)
 }
 

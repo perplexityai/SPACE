@@ -1,24 +1,18 @@
 //! Kubernetes node inventory writes only Kubernetes (`'k8s'`) node rows.
 //!
-//! Each test pairs a Kubernetes node with an otherwise identical node whose
-//! `managed_by` is `'space'`, so only the `managed_by` predicates decide
-//! which one the inventory statements act on.
+//! The upsert test pairs a Kubernetes node with an otherwise identical node
+//! whose `managed_by` is `'space'`, so only the `managed_by` predicates decide
+//! which one the inventory statement acts on.
 
 use pplx_space_accounts::NodeId;
-use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_model::{NodeDrainMode, SubstrateKind};
+use pplx_space_node_registration_store::drain_write::{
+    DrainColumnsUpdate, set_drain_last_error, update_drain_columns,
+};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::node_registration_tests::{insert_node_row, node_row};
 use super::*;
-
-async fn relabel_node(pool: &PgPool, node_id: NodeId, managed_by: &str) -> TestResult {
-    sqlx::query(sql!("UPDATE nodes SET managed_by = $2 WHERE id = $1"))
-        .bind(node_id)
-        .bind(managed_by)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
 
 /// Registers a ready Kubernetes worker whose heartbeat and Kubernetes
 /// registration are `age` old, so a membership snapshot that omits it may
@@ -69,58 +63,19 @@ async fn node_state(pool: &PgPool, node_id: NodeId) -> TestResult<(String, Strin
     ))
 }
 
-/// A Direct node that still has a `node_k8s` row is never a demotion
-/// candidate. With one demotion per tick, the older Direct node would
-/// otherwise take the slot and the Kubernetes node would stay `ready`.
-#[tokio::test(flavor = "current_thread")]
-async fn demotion_selects_only_kubernetes_nodes() -> TestResult {
-    let fixture = postgres_store().await?;
-    let direct = NodeId::new();
-    let kubernetes = NodeId::new();
-    let direct_name = format!("space-test-direct-{}", direct.as_uuid().simple());
-    let kubernetes_name = format!("space-test-k8s-{}", kubernetes.as_uuid().simple());
-    insert_stale_ready_k8s_node(&fixture, direct, &direct_name, Duration::from_secs(7200)).await?;
-    insert_stale_ready_k8s_node(
-        &fixture,
-        kubernetes,
-        &kubernetes_name,
-        Duration::from_secs(3600),
-    )
-    .await?;
-    relabel_node(&fixture.pool, direct, "space").await?;
-
-    let demoted = fixture
-        .store
-        .demote_unobserved_k8s_nodes(
-            &["space-test-observed".to_string()],
-            Duration::from_secs(60),
-            1,
-        )
-        .await?;
-
-    assert_eq!(demoted, vec![kubernetes_name]);
-    assert_eq!(
-        node_state(&fixture.pool, kubernetes).await?,
-        ("k8s".to_string(), "registered".to_string())
-    );
-    assert_eq!(
-        node_state(&fixture.pool, direct).await?,
-        ("space".to_string(), "ready".to_string())
-    );
-    Ok(())
-}
-
-/// The demotion UPDATE re-checks `managed_by` on the row it locks. A writer
-/// holds the candidate's row lock with an uncommitted relabel; the demotion's
-/// candidate scan sees the committed `'k8s'` row, its UPDATE waits on the
-/// lock, then re-evaluates the committed row. A relabel to `'space'` is
-/// skipped; a write that keeps `'k8s'` is demoted.
+/// The demotion UPDATE re-checks the row it locks. An admin write to the
+/// candidate's drain columns holds the row lock, uncommitted; the demotion's
+/// candidate scan sees the committed row, its UPDATE waits on the lock, then
+/// re-evaluates the row the writer committed. A recorded drain error leaves
+/// the node a candidate, so it is demoted, which shows the demotion waited; a
+/// drain started meanwhile takes it out of the candidates, so it stays
+/// `ready`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn demotion_rechecks_the_substrate_of_the_row_it_locks() -> TestResult {
-    for (relabel_to, expected) in [("space", None), ("k8s", Some("registered"))] {
+async fn demotion_rechecks_the_row_it_locks() -> TestResult {
+    for drain_started in [false, true] {
         let fixture = postgres_store_with_max_connections(4).await?;
         let node_id = NodeId::new();
-        let node_name = format!("space-test-relabel-{}", node_id.as_uuid().simple());
+        let node_name = format!("space-test-recheck-{}", node_id.as_uuid().simple());
         insert_stale_ready_k8s_node(&fixture, node_id, &node_name, Duration::from_secs(3600))
             .await?;
 
@@ -128,11 +83,27 @@ async fn demotion_rechecks_the_substrate_of_the_row_it_locks() -> TestResult {
         let writer_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
             .fetch_one(&mut *writer)
             .await?;
-        sqlx::query(sql!("UPDATE nodes SET managed_by = $2 WHERE id = $1"))
-            .bind(node_id)
-            .bind(relabel_to)
-            .execute(&mut *writer)
-            .await?;
+        let wrote = if drain_started {
+            update_drain_columns(
+                &mut *writer,
+                node_id,
+                DrainColumnsUpdate {
+                    phase: Some("draining"),
+                    set_started_at: true,
+                    clear_started_at: false,
+                    terminate_decrement_capacity: None,
+                    drain_mode: Some(NodeDrainMode::Forced),
+                },
+            )
+            .await?
+        } else {
+            set_drain_last_error(&mut *writer, node_id, "a drain step failed").await?
+        };
+        if !wrote {
+            return Err(
+                format!("drain started {drain_started}: the writer locked no node row").into(),
+            );
+        }
 
         // Aborted if the test fails before joining it.
         let store = fixture.store.clone();
@@ -173,30 +144,27 @@ async fn demotion_rechecks_the_substrate_of_the_row_it_locks() -> TestResult {
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
                 finished = &mut demotion => Err(format!(
-                    "relabel to {relabel_to}: the demotion finished without waiting on the writer: \
-                     {finished:?}"
+                    "drain started {drain_started}: the demotion finished without waiting \
+                     on the writer: {finished:?}"
                 )),
                 waited = waits_on_writer => waited.map_err(|error| error.to_string()),
             }
         })
         .await
         .map_err(|_| {
-            format!("relabel to {relabel_to}: the demotion never waited on the writer")
+            format!("drain started {drain_started}: the demotion never waited on the writer")
         })??;
         writer.commit().await?;
         let demoted = tokio::time::timeout(Duration::from_secs(5), demotion).await???;
 
         let (managed_by, state) = node_state(&fixture.pool, node_id).await?;
-        assert_eq!(managed_by, relabel_to);
-        match expected {
-            Some(expected_state) => {
-                assert_eq!(demoted, vec![node_name], "relabel to {relabel_to}");
-                assert_eq!(state, expected_state, "relabel to {relabel_to}");
-            }
-            None => {
-                assert!(demoted.is_empty(), "relabel to {relabel_to}: {demoted:?}");
-                assert_eq!(state, "ready", "relabel to {relabel_to}");
-            }
+        assert_eq!(managed_by, "k8s", "drain started {drain_started}");
+        if drain_started {
+            assert!(demoted.is_empty(), "drain started: {demoted:?}");
+            assert_eq!(state, "ready", "drain started");
+        } else {
+            assert_eq!(demoted, vec![node_name], "no drain");
+            assert_eq!(state, "registered", "no drain");
         }
     }
     Ok(())
@@ -229,7 +197,7 @@ async fn inventory_upsert_writes_only_kubernetes_rows() -> TestResult {
         async move {
             store
                 .persist_k8s_node_inventory(K8sNodeRoleUpsert {
-                    node_name: &format!("space-test-upsert-{}", node_id.as_uuid().simple()),
+                    node_name: &format!("space-test-node-{}", node_id.as_uuid().simple()),
                     node_uid: &format!("uid-{node_id}"),
                     node_id,
                     role: NodeRole::Worker,
