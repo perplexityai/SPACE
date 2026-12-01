@@ -654,6 +654,9 @@ fn prune_missing_orphan_rows_obeys_batch_limit() {
     assert_eq!(store.prune_missing_orphan_rows(1).unwrap(), 0);
 }
 
+/// One corrupt row can't wedge the sweep: a `local_path` stored as a BLOB, which
+/// no release writes, is skipped as undecodable and the cursor still moves past
+/// it.
 #[test]
 fn prune_missing_orphan_rows_advances_past_preserved_rows_and_wraps() {
     let conn = crate::db::test_conn();
@@ -661,10 +664,18 @@ fn prune_missing_orphan_rows_advances_past_preserved_rows_and_wraps() {
     let present = tmp.path().join("present");
     std::fs::create_dir(&present).unwrap();
     let first = "01939e3e-8892-7000-8000-000000000001";
+    let malformed = "01939e3e-8892-7000-8000-000000000002";
     let owned = "01939e3e-8892-7000-8000-000000000003";
     let missing = "01939e3e-8892-7000-8000-000000000004";
     let fresh = "01939e3e-8892-7000-8000-000000000005";
     insert_row(&conn, first, "preserved", present.to_str().unwrap());
+    insert_row(&conn, malformed, "malformed", "/unused");
+    // No release writes a non-text path; the corrupt row is seeded raw.
+    conn.execute(
+        "UPDATE local_artifacts SET local_path = X'00' WHERE local_artifact_id = ?1",
+        [malformed],
+    )
+    .unwrap();
     let owner = SandboxId::new().to_string();
     crate::service::tests::service_tests::insert_test_sandbox(
         &conn,
@@ -693,7 +704,8 @@ fn prune_missing_orphan_rows_advances_past_preserved_rows_and_wraps() {
         "fresh",
         tmp.path().join("fresh").to_str().unwrap(),
     );
-    // An owned entry consumes the same raw discovery budget.
+    // Malformed and owned entries consume the same raw discovery budget.
+    assert_eq!(store.prune_missing_orphan_rows(1).unwrap(), 0);
     assert_eq!(store.prune_missing_orphan_rows(1).unwrap(), 0);
     // A cloned worker handle must retain the progress of the previous tick.
     assert_eq!(store.clone().prune_missing_orphan_rows(1).unwrap(), 1);

@@ -604,6 +604,40 @@ fn suspend_age_proof_display_matches_as_str() {
     }
 }
 
+/// One corrupt row can't wedge the scan: a lifecycle-state document that isn't
+/// JSON, which no release writes, falls back to `updated_at`.
+#[test]
+fn malformed_lifecycle_state_json_falls_back_instead_of_poisoning_the_scan() {
+    // json_extract aborts the whole statement on malformed JSON, so
+    // without a json_valid guard one corrupt row would fail every
+    // eviction tick and shield the valid cold rows around it. The
+    // corrupt row must fall back to updated_at semantics and the scan
+    // must keep working.
+    let conn = open_test_db();
+    insert_sandbox(&conn, "sbx-corrupt", "suspended", 1_000);
+    insert_pinned_artifact(&conn, "sbx-corrupt", &v7(1_000).to_string(), false);
+    // No release writes a non-JSON document; the corrupt row is seeded raw.
+    conn.execute(
+        "UPDATE sandboxes SET auto_lifecycle_state_json = 'not json' \
+         WHERE id = 'sbx-corrupt'",
+        [],
+    )
+    .unwrap();
+    insert_sandbox(&conn, "sbx-valid", "suspended", 2_000);
+    insert_pinned_artifact(&conn, "sbx-valid", &v7(2_000).to_string(), false);
+
+    let got = candidate_ids(
+        list_candidates(&conn, 5_000, None, 10)
+            .expect("a corrupt lifecycle-state blob must not abort the candidate scan"),
+    );
+    assert_eq!(
+        got,
+        vec!["sbx-corrupt".to_string(), "sbx-valid".to_string()],
+        "the corrupt row falls back to its (old) updated_at and the \
+         valid row stays visible"
+    );
+}
+
 #[test]
 fn legacy_repair_scan_uses_the_activity_witness() {
     // The churned no-proof shape: no pin, no upload job, updated_at

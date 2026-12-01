@@ -143,6 +143,62 @@ fn full_disk() -> crate::disk_usage::DiskUsage {
     }
 }
 
+/// One corrupt row can't wedge the discovery page: a `last_touched_at` that
+/// isn't a timestamp, which no release writes, is retained while its valid
+/// sibling is still reaped. Paused, like the sibling reaper tests. A reaped
+/// candidate's staging directory is handed to node-manager, which here is an
+/// absent socket dialed once. Nothing here reads elapsed time — eligibility is
+/// decided from the `now_secs` this test passes in — so the clock only has to
+/// not be real.
+#[tokio::test(start_paused = true)]
+async fn malformed_artifact_times_are_retained_without_blocking_valid_siblings() {
+    let conn = open_test_db();
+    let tmp = TempDir::new().unwrap();
+    let malformed = make_artifact_dir(&tmp, "malformed", 4096);
+    let valid = make_artifact_dir(&tmp, "valid", 4096);
+    insert_backdated_artifact_row(&conn, TEST_ART_ID, "sbx1", &malformed);
+    insert_backdated_artifact_row(
+        &conn,
+        "01939e3e-0000-7000-8000-000000000002",
+        "sbx1",
+        &valid,
+    );
+    // No release writes a non-timestamp; the corrupt row is seeded raw.
+    conn.execute(
+        "UPDATE local_artifacts SET last_touched_at = 'invalid' WHERE local_artifact_id = ?1",
+        [TEST_ART_ID],
+    )
+    .unwrap();
+    let db = crate::db::SharedConnection::new(conn);
+    let artifacts = LocalArtifacts::new(db.clone());
+    // A timestamp corrupted between planning and execution must also fail closed.
+    execute_one(
+        &artifacts,
+        TEST_ART_ID,
+        "sbx1",
+        GcEligibility {
+            now_secs: now_secs(),
+            idle_secs: 3600,
+            grace_secs: 60,
+        },
+    )
+    .unwrap_err();
+    let report = gc_tick(
+        artifacts,
+        db,
+        test_cfg(),
+        now_secs(),
+        full_disk(),
+        &test_ownership(),
+        &mut ArtifactScan::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.deleted, 1);
+    assert!(Path::new(&malformed).exists());
+    assert!(!Path::new(&valid).exists());
+}
+
 /// Bounds the reaper's served node-manager call on real time. The test's
 /// clock is paused and auto-advances while the call waits on its socket, so a
 /// tokio timeout would fire early.
