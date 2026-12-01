@@ -5195,9 +5195,13 @@ dependencies = [
 name = "pplx-space-btrfs"
 version = "0.8.2"
 dependencies = [
+ "crc",
+ "libc",
  "nix 0.31.3",
+ "rstest",
  "tempfile",
  "thiserror 2.0.20",
+ "tracing",
  "uuid",
 ]
 
@@ -7253,7 +7257,6 @@ name = "pplx-space-node-mgr"
 version = "0.8.2"
 dependencies = [
  "arc-swap",
- "crc",
  "dashmap",
  "futures-util",
  "h2",

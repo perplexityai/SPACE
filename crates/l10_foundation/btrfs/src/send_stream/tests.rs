@@ -279,7 +279,7 @@ fn an_incremental_stream_names_its_parent_s_received_uuid() {
     let incremental = stream_starting_with(
         SNAPSHOT_COMMAND,
         &[
-            (15, b"instance"),
+            (15, b"subvol"),
             (1, &[1; 16]),
             (2, &5u64.to_le_bytes()),
             (CLONE_UUID_ATTR, parent.as_bytes()),
@@ -291,7 +291,7 @@ fn an_incremental_stream_names_its_parent_s_received_uuid() {
         Some(parent)
     );
 
-    let unnamed = stream_starting_with(SNAPSHOT_COMMAND, &[(15, b"instance"), (1, &[1; 16])]);
+    let unnamed = stream_starting_with(SNAPSHOT_COMMAND, &[(15, b"subvol"), (1, &[1; 16])]);
     incremental_parent_uuid(&std::fs::File::open(unnamed.path()).unwrap()).unwrap_err();
     let other = stream_starting_with(3, &[(15, b"file")]);
     incremental_parent_uuid(&std::fs::File::open(other.path()).unwrap()).unwrap_err();

@@ -1,4 +1,4 @@
-mod btrfs;
+use pplx_space_btrfs::fd as btrfs;
 mod cache_ownership;
 mod clone_cleanup;
 mod clone_tree;

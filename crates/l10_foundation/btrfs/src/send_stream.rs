@@ -1,21 +1,21 @@
-//! Protocol v1 framing shared by snapshot upload and restore.
+//! Protocol v1 framing of btrfs send streams, for senders and receivers.
 //!
-//! `BTRFS_IOC_SEND` writes into a pipe that volume-manager drains. When the
+//! `BTRFS_IOC_SEND` writes into a pipe that a reader drains. When the
 //! pipe is full, a signal, stop or cgroup freeze on the sending thread makes
 //! `pipe_write` return `-ERESTARTSYS`; the ioctl passes it up and the kernel
 //! restarts the whole send. The restarted send appends a new stream after the
-//! partial output and still reports success, so the upload would store a
+//! partial output and still reports success, so the reader would store a
 //! stream that `btrfs receive` rejects with "crc32 mismatch in command".
 //!
 //! Each command carries the kernel's CRC-32C (seed 0, no final xor) over its
 //! header, with the CRC field zeroed, and its payload. Verifying it here, and
 //! requiring exactly one stream that ends with `END`, turns a restarted send
-//! into a failed transfer that volume-manager retries from the start.
+//! into a failed transfer that can be retried from the start.
 //!
-//! SPACE sends with flags=0 and version=0 (v1). Restore must check command
+//! A sender must use flags=0 and version=0 (v1). A receiver must check command
 //! numbers as well as the version: btrfs receive dispatches ENCODED_WRITE even
 //! in a v1-labelled stream. This gate excludes userspace decompression; it
-//! does not authenticate artifacts or validate command paths and clone sources.
+//! does not authenticate streams or validate command paths and clone sources.
 
 const MAGIC: &[u8; 13] = b"btrfs-stream\0";
 /// `BTRFS_SEND_C_END`.
@@ -38,7 +38,7 @@ static CRC32C: crc::Crc<u32, crc::Table<16>> = crc::Crc::<u32, crc::Table<16>>::
 type Digest = crc::Digest<'static, u32, crc::Table<16>>;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub(super) enum FramingError {
+pub enum FramingError {
     #[error("send stream does not start with the btrfs-stream header")]
     BadMagic,
     #[error("send stream version {0} is not supported")]
@@ -68,7 +68,7 @@ enum State {
 }
 
 /// Incremental checker over the bytes of one send stream, in order.
-pub(super) struct SendStreamFraming {
+pub struct SendStreamFraming {
     state: State,
     /// Stream offset where the item being read began.
     item_offset: u64,
@@ -90,7 +90,11 @@ fn fill(header: &mut [u8], filled: &mut usize, data: &mut &[u8], offset: &mut u6
 }
 
 impl SendStreamFraming {
-    pub(super) fn new() -> Self {
+    #[expect(
+        clippy::new_without_default,
+        reason = "a checker belongs to one stream and is made where that stream starts"
+    )]
+    pub fn new() -> Self {
         Self {
             state: State::StreamHeader([0; 17], 0),
             item_offset: 0,
@@ -98,7 +102,7 @@ impl SendStreamFraming {
         }
     }
 
-    pub(super) fn feed(&mut self, mut data: &[u8]) -> Result<(), FramingError> {
+    pub fn feed(&mut self, mut data: &[u8]) -> Result<(), FramingError> {
         while !data.is_empty() {
             match &mut self.state {
                 State::StreamHeader(header, filled) => {
@@ -173,7 +177,7 @@ impl SendStreamFraming {
     }
 
     /// The stream ended: accept it only after its END command.
-    pub(super) fn finish(&self) -> Result<(), FramingError> {
+    pub fn finish(&self) -> Result<(), FramingError> {
         match self.state {
             State::Ended => Ok(()),
             _ => Err(FramingError::Truncated {
@@ -220,33 +224,32 @@ impl SendStreamFraming {
 /// Most partial streams [`last_complete_stream`] passes over: a restarted send
 /// leaves one per restart, and restarts are rare. A partial stream is a
 /// header whose first command passes its CRC, so a send stream stored in the
-/// guest's own files can count as one too.
+/// sent subvolume's own files can count as one too.
 const MAX_PARTIAL_STREAMS: usize = 64;
 /// Most header-shaped runs of bytes whose first command fails that
 /// [`last_complete_stream`] passes over. Each costs one read of at most
-/// [`SALVAGE_CHUNK`]; the cap bounds the search when guest file data holds
-/// many.
+/// [`SALVAGE_CHUNK`]; the cap bounds the search when file data holds many.
 const MAX_HEADER_LOOKALIKES: usize = 4096;
 const SALVAGE_CHUNK: usize = 1 << 20;
 const STREAM_HEADER: usize = 17;
 
 /// Where the complete stream of a restarted send begins.
 ///
-/// Before the framing check above existed, a send the kernel restarted mid-pipe
-/// was stored as its partial output followed by a complete stream of the same
-/// read-only snapshot. Returns the offset of the earliest stream header from
-/// which every command passes its CRC and the stream ends with END exactly at
-/// the end of `file`. `Some(0)` means `file` is already one valid stream;
+/// A send the kernel restarted mid-pipe leaves its partial output followed by a
+/// complete stream of the same read-only snapshot. Returns the offset of the
+/// earliest stream header from which every command passes its CRC and the
+/// stream ends with END exactly at the end of `file`. `Some(0)` means `file` is
+/// already one valid stream;
 /// `None` means no header starts a valid stream, so nothing can be salvaged.
 /// The earliest valid header is the complete stream's own: a header-shaped run
 /// of bytes inside its payload cannot validate past the next real command.
 ///
 /// Each header is validated as the scan reaches it, so the search reads the
 /// file once plus each candidate's stream. It gives up after
-/// [`MAX_PARTIAL_STREAMS`] partial streams or [`MAX_HEADER_LOOKALIKES`]
+/// `MAX_PARTIAL_STREAMS` partial streams or `MAX_HEADER_LOOKALIKES`
 /// header-shaped runs, and returns `None` once `stopped` returns true; it is
 /// checked before every read.
-pub(in crate::service) fn last_complete_stream(
+pub fn last_complete_stream(
     file: &std::fs::File,
     stopped: &dyn Fn() -> bool,
 ) -> std::io::Result<Option<u64>> {
@@ -377,13 +380,10 @@ const COMMAND_HEADER: usize = 10;
 /// carry as its received UUID: the `CLONE_UUID` of its first command,
 /// `SNAPSHOT`. `None` for a full stream, whose first command is `SUBVOL`.
 ///
-/// Only the first stream is read. Every stream in a restore's snapshot file
-/// comes from an encode of the same instance, which names the build the
-/// instance descends from as its parent, so a restarted send's later streams
-/// name the same one.
-pub(in crate::service) fn incremental_parent_uuid(
-    file: &std::fs::File,
-) -> std::io::Result<Option<uuid::Uuid>> {
+/// Only the first stream is read. Every stream a restarted send leaves in a
+/// file comes from a send of the same subvolume against the same parent, so
+/// its later streams name the same one.
+pub fn incremental_parent_uuid(file: &std::fs::File) -> std::io::Result<Option<uuid::Uuid>> {
     use std::os::unix::fs::FileExt;
     let invalid =
         |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string());
