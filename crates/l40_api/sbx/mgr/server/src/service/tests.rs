@@ -3640,6 +3640,20 @@ pub(crate) mod service_tests {
         }
     }
 
+    /// The retained route evidence's provenance. Production reads it only
+    /// inside the adoption metadata, which keeps the retained evidence private.
+    fn retained_route_identity_provenance(
+        db: &crate::db::Connection,
+        sandbox_id: SandboxId,
+    ) -> Option<String> {
+        db.query_row(
+            "SELECT last_observed_route_identity_provenance FROM sandboxes WHERE id = ?1",
+            [sandbox_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn identity_equal_authoritative_adoption_promotes_unfenced_evidence() {
         let conn = crate::db::test_conn();
@@ -3671,8 +3685,21 @@ pub(crate) mod service_tests {
             .unwrap();
 
         let db = service.db.lock().unwrap();
-        // Current provenance, and the retained evidence of this identity with
-        // its provenance, are both cluster-fenced.
+        // Both provenance columns are read directly, not through `is_current`,
+        // the predicate adoption itself uses to skip its write.
+        assert_eq!(
+            (
+                crate::db::read::route_identity_adoption(&db, sandbox_id)
+                    .unwrap()
+                    .current_provenance,
+                retained_route_identity_provenance(&db, sandbox_id).as_deref(),
+            ),
+            (
+                Some(crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced),
+                Some("cluster_fenced"),
+            )
+        );
+        // The retained evidence is this identity's, with that provenance.
         assert!(
             crate::db::read::route_identity_adoption(&db, sandbox_id)
                 .unwrap()
@@ -3717,8 +3744,21 @@ pub(crate) mod service_tests {
             .unwrap();
 
         let db = service.db.lock().unwrap();
-        // Current provenance, and the retained evidence of this identity with
-        // its provenance, are both cluster-fenced.
+        // Both provenance columns are read directly, not through `is_current`,
+        // the predicate adoption itself uses to skip its write.
+        assert_eq!(
+            (
+                crate::db::read::route_identity_adoption(&db, sandbox_id)
+                    .unwrap()
+                    .current_provenance,
+                retained_route_identity_provenance(&db, sandbox_id).as_deref(),
+            ),
+            (
+                Some(crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced),
+                Some("cluster_fenced"),
+            )
+        );
+        // The retained evidence is this identity's, with that provenance.
         assert!(
             crate::db::read::route_identity_adoption(&db, sandbox_id)
                 .unwrap()
@@ -9170,6 +9210,60 @@ pub(crate) mod service_tests {
                 );
             }),
             "a suspend that published must not be claimed"
+        );
+
+        // An eviction that reads the row after another one claimed it finds
+        // the marker, the staged artifact and a witness it just read: only the
+        // lifecycle term tells it the row is no longer suspending. The witness
+        // is whole seconds, so a claim in the same second leaves it unchanged
+        // as well.
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let sandbox_id_string = sandbox_id.to_string();
+        let staged =
+            insert_stranded_teardown_suspend_sandbox(&conn, sandbox_id, execution_generation);
+        crate::db::mark_teardown_suspend_backup_permanently_failed(
+            &conn,
+            &sandbox_id_string,
+            staged,
+        )
+        .unwrap()
+        .then_some(())
+        .expect("the staged artifact is marked");
+        crate::db::claim_teardown_suspend_failed_sandbox_for_eviction(
+            &conn,
+            &sandbox_id_string,
+            staged,
+            &state_changed_at(&conn, &sandbox_id_string),
+        )
+        .unwrap()
+        .then_some(())
+        .expect("the first eviction claims the row");
+        let claimed = crate::db::get_sandbox(&conn, &sandbox_id_string)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                claimed.state,
+                claimed.failure_reason.as_deref(),
+                claimed.current_local_artifact_id,
+            ),
+            (
+                SandboxStatus::from(SandboxState::Deleting),
+                Some(pplx_space_sbx_mgr_client::TEARDOWN_SUSPEND_BACKUP_PERMANENTLY_FAILED_REASON),
+                Some(staged),
+            ),
+            "the claim keeps the marker and the staged artifact"
+        );
+        assert!(
+            !crate::db::claim_teardown_suspend_failed_sandbox_for_eviction(
+                &conn,
+                &sandbox_id_string,
+                staged,
+                &state_changed_at(&conn, &sandbox_id_string),
+            )
+            .unwrap(),
+            "a row another eviction already claimed must not be claimed again"
         );
     }
 
