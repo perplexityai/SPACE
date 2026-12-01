@@ -28,8 +28,9 @@
 //! shutdown; that lease lapses within `lease`, and a later redrive charges
 //! it if it was issued and takes it back uncharged if not.
 //!
-//! Promotion, pause and resume are an operator's: the controller never
-//! writes the rollout's phase.
+//! Promotion, pause and resume are an operator's. The controller writes the
+//! rollout's phase only to complete it: every rolling tick, once every saved
+//! target is done, [`complete_rollout`] finishes it and adopts its revision.
 //!
 //! It runs only where [`settings::ENABLED_ENV`] turns it on, which only Kind
 //! allows: no production pacing, lease or check policy is approved. Before
@@ -42,15 +43,16 @@ use std::time::Duration;
 use pplx_space_accounts::NodeId;
 use pplx_space_cluster_trigger_queue::{enqueue_unless_held_tx, wakeup_held_tx};
 use pplx_space_firewall_rules_store::{
-    Check, CheckPolicy, HeaderPhase, Issuance, LeasedTarget, OpenRefusal, RecheckWakeup, Refusal,
-    Requeue, RolloutId, Unproven, Wait, Wakeup, Work, check_target, fail_target, issue_and_release,
-    issue_canary_and_release, lease_checks, lease_first_canary, lease_targets, redrive_expired,
-    requeue, rollout_has_failed, unfinished_rollout,
+    Check, CheckPolicy, Completion, HeaderPhase, Issuance, LeasedTarget, OpenRefusal,
+    RecheckWakeup, Refusal, Requeue, RolloutId, Unproven, Wait, Wakeup, Work, all_targets_done,
+    check_target, complete_rollout, fail_target, issue_and_release, issue_canary_and_release,
+    lease_checks, lease_first_canary, lease_targets, redrive_expired, requeue, rollout_has_failed,
+    unfinished_rollout,
 };
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_state_reconciliation::ReconcileReason;
-use sqlx::PgPool;
 use sqlx::pool::PoolConnection;
+use sqlx::{PgConnection, PgPool};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod settings;
@@ -179,7 +181,8 @@ const fn ending(step: Step) -> Ending {
 }
 
 /// Lease what the unfinished rollout has due, handle it and end every lease
-/// taken, as the module docs say. Empty when nothing was leased.
+/// taken, as the module docs say; a rolling tick then tries to complete it.
+/// Empty when nothing was leased.
 pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>, DbError> {
     let mut conn = pool.acquire().await.map_err(DbError::from)?;
     let Some((rollout, phase)) = unfinished_rollout(&mut *conn).await? else {
@@ -274,7 +277,31 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
             step,
         });
     }
+    if !canary {
+        complete(&mut conn, rollout).await;
+    }
     Ok(handled)
+}
+
+/// Complete `rollout` if every saved target is done. Every rolling tick
+/// tries, leased or not, so a rollout proven before a controller stopped
+/// completes on any leader's next tick. The unlocked read spares the control
+/// lock, which starts wait on, while completion can't happen.
+async fn complete(conn: &mut PgConnection, rollout: RolloutId) {
+    let completion = match all_targets_done(&mut *conn, rollout).await {
+        Ok(true) => complete_rollout(conn, rollout).await,
+        Ok(false) => return,
+        Err(error) => Err(error.into()),
+    };
+    match completion {
+        Ok(Completion::Completed { revision, previous }) => {
+            tracing::info!(%rollout, %revision, %previous, "firewall rules rollout completed");
+        }
+        Ok(Completion::NotComplete) => {}
+        Err(error) => {
+            tracing::warn!(%rollout, %error, "completing the firewall rules rollout failed; retrying next tick");
+        }
+    }
 }
 
 /// End `target`'s lease as [`ending`] says for `step`. `true` when the item

@@ -451,12 +451,24 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
     Ok(())
 }
 
+/// Lock the control row in an open transaction, so a tick that tries to
+/// complete waits on it.
+async fn hold_control(pool: &PgPool) -> TestResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!("SELECT 1 FROM firewall_rules_control FOR UPDATE"))
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 /// Catches a canary issued without its first-check delay, with its lease
 /// kept or charged, or beside a second one; one never checked, checked
-/// before it's due, or judged on another epoch than the config's; and a
-/// proved canary that isn't done.
+/// before it's due, or judged on another epoch than the config's; a proved
+/// canary that isn't done; once promoted, a tick that takes the control lock
+/// while a target is unproven; and a rollout not completed by the tick that
+/// proves its last target.
 #[tokio::test(flavor = "current_thread")]
-async fn the_canary_is_issued_then_asked_and_proved() -> TestResult {
+async fn the_canary_is_proved_then_the_promoted_rollout_completes() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -494,6 +506,103 @@ async fn the_canary_is_issued_then_asked_and_proved() -> TestResult {
                 attempts: 1
             })
         )]
+    );
+
+    set_phase(&db.pool, rollout, "rolling").await?;
+    let control = hold_control(&db.pool).await?;
+    let second = nodes[1];
+    match steps(&tick_once(&db.pool).await?).as_slice() {
+        [(issued, Step::Issue(Issuance::Issued(_)))] if *issued == second => {}
+        other => panic!("the promoted rollout didn't issue its second target: {other:?}"),
+    }
+    control.rollback().await?;
+    make_checks_due(&db.pool, rollout).await?;
+    let question = asked(&tick_once(&db.pool).await?, second);
+    answer(&db.pool, second, question, SlotOutcome::Verified).await?;
+    make_checks_due(&db.pool, rollout).await?;
+    let proved = tick_once(&db.pool).await?;
+    assert!(
+        matches!(
+            steps(&proved).as_slice(),
+            [(_, Step::Check(Check::Done { .. }))]
+        ),
+        "{proved:?}"
+    );
+    let completed = snapshot(&db.pool).await?;
+    assert_eq!(completed.rollouts[0].0, "completed");
+    assert_eq!(completed.adopted, Some(completed.rollouts[0].1));
+    Ok(())
+}
+
+/// Catches a proved canary completed, or whose tick takes the control lock;
+/// and, once promoted, a completion error that fails or aborts the tick
+/// rather than leaving it for the next, a tick that leases nothing and doesn't
+/// complete it, as after a restart, or a completion that writes a wakeup or
+/// delivery state.
+#[tokio::test(flavor = "current_thread")]
+async fn a_proved_rollout_completes_on_the_next_tick_even_if_it_leases_nothing() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (rollout, nodes) = targets(&db.pool, "canary", 1).await?;
+    let node = nodes[0];
+    tick_once(&db.pool).await?;
+    make_checks_due(&db.pool, rollout).await?;
+    let question = asked(&tick_once(&db.pool).await?, node);
+    answer(&db.pool, node, question, SlotOutcome::Verified).await?;
+    make_checks_due(&db.pool, rollout).await?;
+    let proved = tick_once(&db.pool).await?;
+    assert!(
+        matches!(
+            steps(&proved).as_slice(),
+            [(_, Step::Check(Check::Done { .. }))]
+        ),
+        "{proved:?}"
+    );
+    let control = hold_control(&db.pool).await?;
+    for _ in 0..2 {
+        assert_eq!(tick_once(&db.pool).await?, []);
+    }
+    control.rollback().await?;
+    let done = snapshot(&db.pool).await?;
+    assert_eq!(done.rollouts[0].0, "canary");
+
+    set_phase(&db.pool, rollout, "rolling").await?;
+    // Completion fails without the control row; the tick goes on.
+    sqlx::query(sql!("DELETE FROM firewall_rules_control"))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(tick_once(&db.pool).await?, []);
+    let phase = sqlx::query_scalar::<_, String>(sql!(
+        "SELECT phase FROM firewall_rules_rollouts WHERE id = $1"
+    ))
+    .bind(rollout)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(phase, "rolling");
+    sqlx::query(sql!(
+        "INSERT INTO firewall_rules_control (singleton) VALUES (true)"
+    ))
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(tick_once(&db.pool).await?, []);
+    let completed = snapshot(&db.pool).await?;
+    let revision = done.rollouts[0].1;
+    assert_eq!(completed.rollouts, [("completed".to_owned(), revision)]);
+    assert_eq!(completed.adopted, Some(revision));
+    assert_eq!(
+        (
+            &completed.assignments,
+            &completed.items,
+            &completed.triggers,
+            completed.observations
+        ),
+        (
+            &done.assignments,
+            &done.items,
+            &done.triggers,
+            done.observations
+        )
     );
     Ok(())
 }
