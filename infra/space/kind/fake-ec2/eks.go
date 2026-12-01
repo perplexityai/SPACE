@@ -129,7 +129,7 @@ func (f *fakeEC2) serveEKS(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusNotFound, "ResourceNotFoundException", "No cluster found for name: "+cluster+".")
 		return
 	}
-	grp, ok := f.groups.byName(name)
+	grp, ok := f.groups.byName(cluster, name)
 	if !ok {
 		fail(http.StatusNotFound, "ResourceNotFoundException", "No node group found for name: "+name+".")
 		return
@@ -362,9 +362,12 @@ func (g *groups) cluster() string {
 	return g.model.Cluster
 }
 
-// byName is a copy of the group of that name, its status defaulted.
-func (g *groups) byName(name string) (group, bool) {
-	return g.lookup(func(grp *group) bool { return grp.Name == name })
+// byName is a copy of cluster's group of that name, its status defaulted.
+// The cluster is checked under the same lock as the copy, so a model
+// replaced by one for another cluster since the request was checked has no
+// such group.
+func (g *groups) byName(cluster, name string) (group, bool) {
+	return g.lookup(func(grp *group) bool { return g.model.Cluster == cluster && grp.Name == name })
 }
 
 // byASG is a copy of the group whose Auto Scaling group is asg.
