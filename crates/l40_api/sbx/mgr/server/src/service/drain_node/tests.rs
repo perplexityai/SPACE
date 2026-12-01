@@ -3505,6 +3505,93 @@ async fn a_pending_upload_becomes_an_evacuation() {
     assert!(finished(&report), "{report:?}");
 }
 
+/// A suspended sandbox whose pin names no artifact row has nothing to
+/// upload: while the node provably holds no bytes of the artifact, the drain
+/// doesn't wait for an upload of it, and reports the sandbox evacuated with
+/// its pin, for the control plane to check against its catalog. While
+/// anything under the sandbox's cache directory may be that artifact (its GC
+/// staging, the canonical snapshot or a retired hold whose sidecar names it
+/// or can't be read), or the cache can't be listed, it is pending as an
+/// upload, as before.
+#[tokio::test]
+async fn a_pin_with_no_artifact_row_or_bytes_holds_no_drain() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cache = scratch.path().join("cache");
+    let sandbox_dir = cache.join("sbx-a");
+    std::fs::create_dir_all(&sandbox_dir).unwrap();
+    let conn = crate::db::test_conn();
+    insert_suspended_row(&conn, "sbx-a", FULL_ARTIFACT, false);
+    conn.execute(
+        "DELETE FROM local_artifacts WHERE local_artifact_id = ?1",
+        crate::db::fixture::params![FULL_ARTIFACT],
+    )
+    .unwrap();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions::for_test_in(scratch.path()),
+    );
+    let first = service.begin_drain(7, EVACUATE).unwrap();
+    let report = || {
+        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        (kinds(&report.pending), report)
+    };
+    let uploading = vec![kind("sbx-a", WireWait::Moving, false)];
+    let snapshot_naming = |dir: &std::path::Path, artifact: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(crate::snapshot_upload::SNAPSHOT_METADATA_FILENAME),
+            format!(r#"{{"local_artifact_id":"{artifact}"}}"#),
+        )
+        .unwrap();
+    };
+
+    let (pending, done) = report();
+    assert_eq!(pending, Vec::new(), "{done:?}");
+    assert_eq!(
+        done.evacuated,
+        [DrainEvacuated {
+            sandbox_id: "sbx-a".into(),
+            artifact_kind: crate::proto::ArtifactKind::Full as i32,
+            artifact_id: FULL_ARTIFACT.into(),
+        }]
+    );
+    assert!(finished(&done), "{done:?}");
+
+    let staging = sandbox_dir.join(format!(".gc-pending-{FULL_ARTIFACT}"));
+    std::fs::create_dir(&staging).unwrap();
+    assert_eq!(report().0, uploading, "GC staging of the pin");
+    service.drain_actions.wait_idle().await;
+    std::fs::remove_dir(&staging).unwrap();
+
+    let canonical = sandbox_dir.join("snapshot");
+    std::fs::create_dir(&canonical).unwrap();
+    assert_eq!(
+        report().0,
+        uploading,
+        "a canonical snapshot with no sidecar"
+    );
+    service.drain_actions.wait_idle().await;
+    snapshot_naming(&canonical, FULL_ARTIFACT);
+    assert_eq!(report().0, uploading, "a canonical snapshot naming the pin");
+    service.drain_actions.wait_idle().await;
+    snapshot_naming(&canonical, UNPINNED_ARTIFACT);
+    assert_eq!(
+        report().0,
+        Vec::new(),
+        "a canonical snapshot of another artifact"
+    );
+
+    let hold = sandbox_dir.join(format!("snapshots/.suspend-retired-{UNPINNED_ARTIFACT}"));
+    snapshot_naming(&hold, FULL_ARTIFACT);
+    assert_eq!(report().0, uploading, "a retired hold of the pin");
+    service.drain_actions.wait_idle().await;
+    std::fs::remove_dir_all(sandbox_dir.join("snapshots")).unwrap();
+
+    std::fs::remove_dir_all(&cache).unwrap();
+    assert_eq!(report().0, uploading, "cache unlisted");
+    service.drain_actions.wait_idle().await;
+}
+
 /// On a node with a suspended sandbox whose row pins no artifact, the drain
 /// is not done: it publishes the sandbox's current instance as a full
 /// artifact, which the backup adopts, and here, with no snapshot on disk,

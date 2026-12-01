@@ -34,6 +34,56 @@ pub(super) fn suspend_snapshot_staging_dir(
         .join(format!("{SUSPEND_STAGING_PREFIX}{local_artifact_id}"))
 }
 
+/// Whether the node may hold bytes of `artifact` under `sandbox_dir`, the
+/// sandbox's cache directory, where no artifact row records them. It holds
+/// none only where that is provable: the directory is gone, or nothing in it
+/// or in its snapshots directory is named for the artifact (its GC staging
+/// `.gc-pending-<id>` in either shape, a stop disk `d-stop-<id>`, a
+/// publication's staging), and no directory there that may hold a snapshot
+/// of another name, the canonical suspend snapshot or a hidden one (a retired
+/// hold, sweep garbage, another artifact's GC staging), has a sidecar that
+/// names the artifact or can't be read. A read that fails says it may.
+pub(super) fn sandbox_dir_may_hold_artifact(sandbox_dir: &Path, artifact: LocalArtifactId) -> bool {
+    let entries = |dir: &Path| -> Option<Vec<(String, PathBuf)>> {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .map(|entry| {
+                    entry.ok().map(|entry| {
+                        (
+                            entry.file_name().to_string_lossy().into_owned(),
+                            entry.path(),
+                        )
+                    })
+                })
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+            Err(_) => None,
+        }
+    };
+    let (Some(top), Some(staged)) = (
+        entries(sandbox_dir),
+        entries(&suspend_snapshot_staging_parent_dir(sandbox_dir)),
+    ) else {
+        return true;
+    };
+    let named = artifact.to_string();
+    top.iter().chain(&staged).any(|(name, path)| {
+        if name.contains(&named) {
+            return true;
+        }
+        if name != LOCAL_SNAPSHOT_DIR && !name.starts_with('.') {
+            return false;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.is_dir() => false,
+            Ok(_) => {
+                crate::snapshot_upload::sidecar_artifact_id(path).is_none_or(|id| id == artifact)
+            }
+            Err(_) => true,
+        }
+    })
+}
+
 /// Written into an encrypted suspend's staging directory once the capture
 /// completed, before its volume is sealed. It carries the sidecar metadata of
 /// that capture, so a later seal publishes exactly it after the runtime is

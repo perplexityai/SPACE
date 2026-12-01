@@ -208,3 +208,57 @@ fn an_abandoned_remote_restore_is_removed_only_while_it_still_is_one() {
     );
     assert!(crate::db::get_sandbox(&conn, &retried).unwrap().is_some());
 }
+
+/// A pin is listed only when no artifact row has its id: not while its own
+/// row exists, backed up or not, nor while the row it names is another
+/// sandbox's.
+#[test]
+fn pins_without_artifact_rows_lists_only_pins_no_row_has() {
+    use rusqlite::params;
+    let conn = test_conn();
+    let pinned = |artifact: &str| {
+        let id = pplx_space_sandbox_model::SandboxId::new().to_string();
+        crate::db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Suspended);
+        assert!(
+            crate::db::adopt_suspended_local_artifact_preserving_updated_at(
+                &conn,
+                &id,
+                artifact.parse().unwrap(),
+                "/synthetic/snapshot",
+            )
+            .unwrap()
+        );
+        id
+    };
+    let own = pinned("01939e3e-9201-7000-8000-000000000001");
+    let rowless = pinned("01939e3e-9201-7000-8000-000000000002");
+    conn.execute(
+        "DELETE FROM local_artifacts WHERE local_artifact_id = ?1",
+        params!["01939e3e-9201-7000-8000-000000000002"],
+    )
+    .unwrap();
+    let foreign = pinned("01939e3e-9201-7000-8000-000000000003");
+    conn.execute(
+        "UPDATE local_artifacts SET sandbox_id = ?2 WHERE local_artifact_id = ?1",
+        params!["01939e3e-9201-7000-8000-000000000003", own],
+    )
+    .unwrap();
+
+    let listed: Vec<String> = pins_without_artifact_rows(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|pin| pin.sandbox_id)
+        .collect();
+    assert_eq!(listed, vec![rowless.clone()]);
+    let pending: Vec<String> = pending_backups(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|pin| pin.sandbox_id)
+        .collect();
+    for id in [&own, &rowless, &foreign] {
+        assert!(
+            pending.contains(id),
+            "every unbacked pin stays a pending backup"
+        );
+    }
+}

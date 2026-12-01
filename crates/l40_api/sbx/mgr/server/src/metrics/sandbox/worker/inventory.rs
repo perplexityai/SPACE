@@ -228,3 +228,11 @@ pub fn inventory_reconcile(
         ],
     );
 }
+
+/// Pins a v2 drain pass found naming no artifact row, of which the node
+/// holds no bytes, so the drain doesn't wait for their upload. Sampled on
+/// every pass of a sealed node; a nonzero value names sandboxes whose local
+/// copy of their pinned artifact is gone, which the pass's warn log lists.
+pub fn drain_unheld_pins(count: usize) {
+    gauge("sandbox.worker.drain.unheld_pins", count as f64, &[]);
+}

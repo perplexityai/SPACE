@@ -104,28 +104,52 @@ db_private_outside_tests! {
             AND (a.local_artifact_id IS NULL OR a.backup_completed_at IS NULL)
           ORDER BY s.id",
         )?
-        .query_map([], |row| {
-            Ok(PendingBackup {
-                sandbox_id: row.get(0)?,
-                local_artifact_id: row.get::<_, String>(1)?.parse().map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?,
-                artifact_kind: row.get::<_, String>(2)?.parse().map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?,
-            })
-        })?
+        .query_map([], pending_backup_row)?
         .collect::<rusqlite::Result<_>>()
         .map_err(crate::db::Error::from)
     }
+}
+
+/// Every sandbox, in id order, whose pin names an artifact id that no
+/// `local_artifacts` row has, whatever sandbox would own it: a subset of
+/// [`list_pending_backups`]. The registry records nowhere what the node may
+/// still hold of such an artifact.
+pub(crate) fn list_pins_without_artifact_rows(conn: &Connection) -> Result<Vec<PendingBackup>> {
+    conn.prepare(sql!(
+        "SELECT s.id, s.current_local_artifact_id, s.current_local_artifact_kind
+           FROM sandboxes AS s
+          WHERE s.current_local_artifact_id IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM local_artifacts AS a
+                 WHERE a.local_artifact_id = s.current_local_artifact_id
+            )
+          ORDER BY s.id"
+    ))?
+    .query_map([], pending_backup_row)?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(crate::db::Error::from)
+}
+
+/// A `(sandbox id, pinned artifact id, pinned kind)` row as a
+/// [`PendingBackup`].
+fn pending_backup_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingBackup> {
+    Ok(PendingBackup {
+        sandbox_id: row.get(0)?,
+        local_artifact_id: row.get::<_, String>(1)?.parse().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        artifact_kind: row.get::<_, String>(2)?.parse().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+    })
 }
 
 db_private_outside_tests! {

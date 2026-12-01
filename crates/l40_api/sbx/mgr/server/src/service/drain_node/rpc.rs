@@ -78,6 +78,10 @@ pub(super) struct PlanReads {
     /// When each row entered its status, by id, in Unix seconds.
     pub(super) entered: BTreeMap<String, Option<u64>>,
     pub(super) inputs: PlanInputs,
+    /// The pins that name no artifact row and that the node holds no bytes
+    /// of, left out of `inputs`' pending backups: there is nothing to
+    /// upload, and a pass logs and counts them.
+    pub(super) unheld_pins: Vec<crate::db::local_artifact_leases::PendingBackup>,
 }
 
 impl PlanReads {
@@ -489,6 +493,7 @@ impl SandboxManagerService {
             rows,
             entered,
             inputs,
+            ..
         } = self.read_plan_reads()?.with_work(work);
         Ok(DrainPass {
             plan: plan(&rows, &inputs),
@@ -517,7 +522,11 @@ impl SandboxManagerService {
             rows,
             entered,
             mut inputs,
+            unheld_pins,
         } = self.read_plan_reads()?.with_work(work);
+        if sealed {
+            report_unheld_pins(&unheld_pins);
+        }
         inputs.hold_running = !(sealed && self.drain_actions.evacuating(generation));
         if sealed {
             // Read after the work's running actions: `DrainActions::finish`
@@ -736,7 +745,7 @@ impl SandboxManagerService {
     /// ([`PlanReads::with_work`]). Only reads. An error is the scan that
     /// failed.
     pub(super) fn read_plan_reads(&self) -> Result<PlanReads, String> {
-        let (sandboxes, entered, local_only_rows, pending_rows, abandoned) = {
+        let (sandboxes, entered, local_only_rows, pending_rows, rowless_pins, abandoned) = {
             let conn = self
                 .db_conn()
                 .map_err(|status| status.message().to_owned())?;
@@ -749,9 +758,18 @@ impl SandboxManagerService {
                 .map_err(|error| format!("local artifact scan failed: {error}"))?;
             let pending = crate::db::scan::pending_backups(&conn)
                 .map_err(|error| format!("pending backup scan failed: {error}"))?;
+            let rowless_pins = crate::db::scan::pins_without_artifact_rows(&conn)
+                .map_err(|error| format!("rowless pin scan failed: {error}"))?;
             let abandoned = crate::db::scan::abandoned_remote_restores(&conn)
                 .map_err(|error| format!("abandoned restore scan failed: {error}"))?;
-            (sandboxes, entered, local_only, pending, abandoned)
+            (
+                sandboxes,
+                entered,
+                local_only,
+                pending,
+                rowless_pins,
+                abandoned,
+            )
         };
         let abandoned = self.abandoned_restores(abandoned);
         let mut local_only = LocalOnlyArtifacts::new();
@@ -767,6 +785,15 @@ impl SandboxManagerService {
                 .entry(pending.sandbox_id)
                 .or_default()
                 .insert(pending.local_artifact_id.to_string());
+        }
+        let unheld_pins = self.unheld_pins(rowless_pins);
+        for pin in &unheld_pins {
+            if let Some(pending) = pending_backups.get_mut(&pin.sandbox_id) {
+                pending.remove(&pin.local_artifact_id.to_string());
+                if pending.is_empty() {
+                    pending_backups.remove(&pin.sandbox_id);
+                }
+            }
         }
         let active_uploads = pending_backups
             .values()
@@ -819,7 +846,31 @@ impl SandboxManagerService {
             rows,
             entered,
             inputs,
+            unheld_pins,
         })
+    }
+
+    /// The pins among `rowless`, which name no artifact row, that the node
+    /// provably holds no bytes of: the cache directory lists, and nothing
+    /// under the sandbox's directory may be the artifact
+    /// ([`crate::service::suspend_snapshot_publication::sandbox_dir_may_hold_artifact`]).
+    /// An unmounted or unreadable cache proves nothing, and then none is.
+    fn unheld_pins(
+        &self,
+        rowless: Vec<crate::db::local_artifact_leases::PendingBackup>,
+    ) -> Vec<crate::db::local_artifact_leases::PendingBackup> {
+        if rowless.is_empty() || std::fs::read_dir(self.cache_root()).is_err() {
+            return Vec::new();
+        }
+        rowless
+            .into_iter()
+            .filter(|pin| {
+                !crate::service::suspend_snapshot_publication::sandbox_dir_may_hold_artifact(
+                    &self.cache_root().join(&pin.sandbox_id),
+                    pin.local_artifact_id,
+                )
+            })
+            .collect()
     }
 
     /// The rows among `candidates`, which the database finds abandoned by a
@@ -908,6 +959,24 @@ pub(super) async fn read_disk_headroom(
         tracing::warn!(%error, "node drain: cache disk read failed; no suspend starts");
     }
     measured
+}
+
+/// Log each of `pins`, which name no artifact row and which the node holds
+/// no bytes of, and count them: a drain doesn't wait for their upload, since
+/// there is nothing to upload, and a sandbox whose pin is one has no local
+/// copy of that artifact. Whether a remote copy holds it is the control
+/// plane's to verify.
+fn report_unheld_pins(pins: &[crate::db::local_artifact_leases::PendingBackup]) {
+    crate::metrics::sandbox::worker::drain_unheld_pins(pins.len());
+    for pin in pins {
+        tracing::warn!(
+            sandbox_id = %pin.sandbox_id,
+            local_artifact_id = %pin.local_artifact_id,
+            artifact_kind = %pin.artifact_kind,
+            "node drain: the sandbox's pin names no artifact row and the node holds no bytes \
+             of it; the drain doesn't wait for its upload"
+        );
+    }
 }
 
 /// The pass of a call whose read of the rows failed with `reason`.
