@@ -2,9 +2,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pplx_space_accounts_store::organizations::{NewOrganization, create_organization};
 use pplx_space_byok_model::MasterKeyIdentifier;
-use pplx_space_byok_store::active_master_key;
+use pplx_space_byok_store::{active_master_key, branching_key};
 use pplx_space_db_test_fixtures::{try_pg_test_db, try_pg_test_db_with_max_connections};
-use pplx_space_sql_locator::sql;
 use zeroize::Zeroizing;
 
 use super::*;
@@ -187,13 +186,16 @@ async fn concurrent_provisioners_converge_on_one_active_kek() -> TestResult {
     // The partial unique index on active keys allows at most one, so the
     // active-key read finding one is the count of one.
     assert!(active_master_key(&db.pool, org).await?.is_some());
-    // Losers' issued keys are orphaned at the broker, never persisted.
-    let blobs: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM org_branching_keys WHERE org_id = $1"
-    ))
-    .bind(org.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    // Losers' issued keys are orphaned at the broker, never persisted. Every
+    // branching key of `org` belongs to one of its KEKs, and each KEK here
+    // carries one of the identifiers the racers were issued, one per call.
+    let mut blobs = 0;
+    for n in 0..RACERS {
+        let key_id = MasterKeyIdentifier::parse(format!("bk/{}/v{n}", org.as_uuid()))?;
+        if branching_key(&db.pool, org, &key_id).await?.is_some() {
+            blobs += 1;
+        }
+    }
     assert_eq!(blobs, 1);
     Ok(())
 }
@@ -218,13 +220,11 @@ async fn issue_denial_provisions_nothing() -> TestResult {
         ),
         "got {err:?}"
     );
-    let rows: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM org_master_keys WHERE org_id = $1"
-    ))
-    .bind(org.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(rows, 0, "denied issue must persist nothing");
+    // No writer retires a KEK, so the active-key read sees every KEK of `org`.
+    assert!(
+        active_master_key(&db.pool, org).await?.is_none(),
+        "denied issue must persist nothing"
+    );
     Ok(())
 }
 

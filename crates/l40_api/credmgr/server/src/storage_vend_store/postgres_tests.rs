@@ -7,9 +7,7 @@ use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_accounts_store::organizations::{OrganizationPatch, update_organization};
 use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
-use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, insert_ready_worker_node, pg_test_db,
-};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, pg_test_db};
 use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::{NODE_MANAGED_BY_SPACE, NodeRole};
@@ -26,8 +24,7 @@ use pplx_space_template_store::templates::{NewTemplate, insert_if_absent};
 
 use super::*;
 
-/// Register the Kubernetes identity of `node_id`, a ready worker
-/// `insert_ready_worker_node` already inserted.
+/// Register `node_id` as a ready Kubernetes worker named `name` with `uid`.
 async fn register_node_k8s(
     db: &TestDb,
     node_id: NodeId,
@@ -42,7 +39,7 @@ async fn register_node_k8s(
             name,
             uid,
             role: NodeRole::Worker,
-            address: None,
+            address: Some("127.0.0.1"),
             state: "ready",
             manage_state: false,
             instance_id: None,
@@ -119,7 +116,6 @@ async fn reads_sandbox_template_and_per_org_vend_authority() -> TestDbResult<()>
     let sandbox_id = SandboxId::new();
     let snapshot_id = SnapshotId::new();
     let template = TemplateName::parse("storage-vend-template")?;
-    insert_ready_worker_node(&db.pool, node_id).await?;
     register_node_k8s(&db, node_id, "worker-a", "worker-a-uid").await?;
     set_snapshot_base_uri(&db, "s3://tenant-snapshots/acme?region=us-east-1").await?;
     seed_sandbox(&db, sandbox_id, Some(node_id)).await?;
@@ -138,6 +134,8 @@ async fn reads_sandbox_template_and_per_org_vend_authority() -> TestDbResult<()>
     .await?
     .expect("the template is new");
     let role = "arn:aws:iam::123456789012:role/acme-snapshots";
+    // No SPACE code writes this table: the vend authority reads a row "when
+    // one is registered" (docs/space/design/credential-token-exchange.md).
     sqlx::query(sql!(
         "INSERT INTO org_storage_vend_identities (org_id, provider, identity)
          VALUES ($1, 'aws-sts', $2)"
@@ -175,13 +173,13 @@ async fn reads_sandbox_template_and_per_org_vend_authority() -> TestDbResult<()>
 #[tokio::test]
 async fn reads_unplaced_node_history_and_the_recorded_snapshot_uri() -> TestDbResult<()> {
     let db = pg_test_db().await?;
+    let earlier_node_id = NodeId::new();
     let execution_node_id = NodeId::new();
     let snapshot_node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let snapshot_id = SnapshotId::new();
-    insert_ready_worker_node(&db.pool, execution_node_id).await?;
-    insert_ready_worker_node(&db.pool, snapshot_node_id).await?;
     for (node_id, name, uid) in [
+        (earlier_node_id, "worker-earlier", "earlier-uid"),
         (execution_node_id, "worker-execution", "execution-uid"),
         (snapshot_node_id, "worker-snapshot", "snapshot-uid"),
     ] {
@@ -189,14 +187,26 @@ async fn reads_unplaced_node_history_and_the_recorded_snapshot_uri() -> TestDbRe
     }
     set_snapshot_base_uri(&db, "not a storage uri").await?;
     seed_sandbox(&db, sandbox_id, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active
-         ) VALUES ($1, 7, 'retired-sandbox', 'space', 'worker-execution', 'terminated', false)"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    // The sandbox ran on `worker-earlier`, then, at generation 2, on
+    // `worker-execution`; both executions have ended. Only the latest
+    // execution's node is attributed.
+    for (pod_name, node_name) in [
+        ("earlier-sandbox", "worker-earlier"),
+        ("retired-sandbox", "worker-execution"),
+    ] {
+        use pplx_space_sandbox_store::k8s_executions::{claim, materialize, retire};
+        let mut tx = db.pool.begin().await?;
+        let generation = claim::mint_generation(&mut *tx, sandbox_id).await?;
+        claim::insert_creating_claim(&mut *tx, sandbox_id, generation, pod_name, "space")
+            .await?
+            .expect("the sandbox has no active execution");
+        tx.commit().await?;
+        let recorded = materialize::record_node_name(&db.pool, sandbox_id, node_name).await?
+            && retire::finish_active(&db.pool, sandbox_id, "terminated").await?;
+        recorded
+            .then_some(())
+            .expect("the execution ran on its node and ended");
+    }
     let mut conn = db.pool.acquire().await?;
     pplx_space_snapshot_store::insert(
         &mut *conn,
@@ -219,6 +229,10 @@ async fn reads_unplaced_node_history_and_the_recorded_snapshot_uri() -> TestDbRe
         .expect("sandbox context");
     let node_uids: Vec<_> = context.nodes.iter().map(|node| node.uid.as_str()).collect();
     assert!(node_uids.contains(&"execution-uid"));
+    assert!(
+        !node_uids.contains(&"earlier-uid"),
+        "an earlier execution's node is not attributed"
+    );
     assert!(node_uids.contains(&"snapshot-uid"));
     assert_eq!(context.snapshot_storage.len(), 1);
     assert_eq!(context.snapshot_storage[0].bucket, "historical-snapshots");

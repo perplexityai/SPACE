@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use k8s_openapi::api::authentication::v1::UserInfo;
 use kube::client::{Body, ClientBuilder};
 use pplx_space_accounts::NodeId;
-use pplx_space_db_test_fixtures::{TestDb, TestDbResult, insert_ready_worker_node, pg_test_db};
+use pplx_space_db_test_fixtures::{TestDb, TestDbResult, pg_test_db};
 use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan;
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sql_locator::sql;
 
@@ -18,7 +19,6 @@ const TEST_NODE_UID: &str = "kind-worker-uid";
 pub(crate) async fn registered_node_db() -> TestDbResult<(TestDb, NodeId)> {
     let db = pg_test_db().await?;
     let id = NodeId::new();
-    insert_ready_worker_node(&db.pool, id).await?;
     let mut conn = db.pool.acquire().await?;
     register_k8s_node(
         &mut *conn,
@@ -27,7 +27,7 @@ pub(crate) async fn registered_node_db() -> TestDbResult<(TestDb, NodeId)> {
             name: TEST_NODE_NAME,
             uid: TEST_NODE_UID,
             role: NodeRole::Worker,
-            address: None,
+            address: Some("127.0.0.1"),
             state: "ready",
             manage_state: false,
             instance_id: None,
@@ -762,6 +762,7 @@ async fn cached_identity_tracks_postgres_registration() {
     let token = projected_token();
     // The same authenticated token must follow current name/UID registration,
     // including deletion and a row that has not acquired its UID yet.
+    let mut stored_uid = Some(TEST_NODE_UID);
     for (name, uid, registered) in [
         (Some(TEST_NODE_NAME), Some(TEST_NODE_UID), true),
         (Some("replacement-node"), Some(TEST_NODE_UID), false),
@@ -769,22 +770,50 @@ async fn cached_identity_tracks_postgres_registration() {
         (Some(TEST_NODE_NAME), None, false),
         (None, None, false),
     ] {
-        sqlx::query(sql!("DELETE FROM node_k8s WHERE node_id = $1"))
-            .bind(node_id)
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        if let Some(name) = name {
-            sqlx::query(sql!(
-                "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-            ))
-            .bind(node_id)
-            .bind(name)
-            .bind(uid)
-            .execute(&db.pool)
-            .await
-            .unwrap();
+        match (name, uid) {
+            (Some(name), Some(uid)) => {
+                let mut conn = db.pool.acquire().await.unwrap();
+                register_k8s_node(
+                    &mut *conn,
+                    K8sNodeRegistration {
+                        node_id,
+                        name,
+                        uid,
+                        role: NodeRole::Worker,
+                        address: None,
+                        state: "ready",
+                        manage_state: false,
+                        instance_id: None,
+                    },
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            }
+            (Some(name), None) => {
+                // An older release's bootstrap registered a node's name with
+                // no UID; registration writes one now.
+                let updated = sqlx::query(sql!(
+                    "UPDATE node_k8s SET k8s_node_uid = NULL
+                     WHERE node_id = $1 AND k8s_node_name = $2"
+                ))
+                .bind(node_id)
+                .bind(name)
+                .execute(&db.pool)
+                .await
+                .unwrap()
+                .rows_affected();
+                (updated == 1)
+                    .then_some(())
+                    .expect("the node's registration loses its UID");
+            }
+            (None, _) => delete_if_orphan(&db.pool, node_id, stored_uid)
+                .await
+                .unwrap()
+                .then_some(())
+                .expect("the orphaned-nodes sweep deletes the node"),
         }
+        stored_uid = uid;
         let result = reviewer
             .resolve_token_identity(&token, Some("10.0.0.2".parse().unwrap()))
             .await;

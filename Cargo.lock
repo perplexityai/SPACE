@@ -8581,6 +8581,7 @@ name = "pplx-space-snapshot-retention"
 version = "0.8.2"
 dependencies = [
  "futures-util",
+ "jiff",
  "pplx-space-accounts",
  "pplx-space-artifact-model",
  "pplx-space-auto-lifecycle",
@@ -8588,6 +8589,8 @@ dependencies = [
  "pplx-space-events",
  "pplx-space-execution-spec",
  "pplx-space-metrics-emit",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
  "pplx-space-observability",
  "pplx-space-postgres-pool",
  "pplx-space-public-api",
@@ -8599,6 +8602,7 @@ dependencies = [
  "pplx-space-snapshot-store",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.20",
  "tokio",

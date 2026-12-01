@@ -94,49 +94,37 @@ impl SnapshotRetentionDbStore {
         Self { db, raw_page_size }
     }
 
+    /// [`RetentionSink::claim_prune`] for `snapshot_id`, with the candidate
+    /// discovery would carry read from the catalog. The location is passed
+    /// as unencrypted: the claim refuses a location with encrypted fields as
+    /// `StorageLocationUnusable` before it compares the candidate's, so the
+    /// flag passed here changes no outcome. The age, which only telemetry
+    /// reads, is taken at the test's clock.
     #[cfg(test)]
     pub async fn claim_prune(
         &self,
         snapshot_id: SnapshotId,
         keep_n: i64,
-    ) -> Result<ClaimOutcome, RetentionStoreError> {
-        use pplx_space_postgres_pool::{DbError, Executor as _};
-        use pplx_space_sql_locator::sql;
-
-        let (sandbox_id, age_secs): (SandboxId, i64) = sqlx::query_as(sql!(
-            "SELECT sandbox_id,
-                    EXTRACT(EPOCH FROM (NOW() - timestamp))::BIGINT AS age_secs
-               FROM snapshots
-              WHERE id = $1"
-        ))
-        .bind(snapshot_id)
-        .fetch_one((&self.db).into_sqlx())
-        .await
-        .map_err(DbError::from)?;
-        let storage_location: Option<(Uuid, String, bool)> = sqlx::query_as(sql!(
-            "SELECT ssl.id,
-                    ssl.storage_connection_string,
-                    EXISTS (
-                        SELECT 1
-                          FROM snapshot_storage_location_encrypted_fields ef
-                         WHERE ef.snapshot_storage_location_id = ssl.id
-                    ) AS has_encrypted_fields
-               FROM snapshot_storage_locations ssl
-              WHERE ssl.snapshot_id = $1"
-        ))
-        .bind(snapshot_id)
-        .fetch_optional((&self.db).into_sqlx())
-        .await
-        .map_err(DbError::from)?;
-        let storage_location = storage_location
-            .map(|(id, route, encrypted)| SnapshotStorageLocation::new(id, route, encrypted));
+    ) -> pplx_space_test_env::TestResult<ClaimOutcome> {
+        let snapshot = pplx_space_snapshot_store::get(&self.db, snapshot_id)
+            .await?
+            .ok_or_else(|| format!("snapshot {snapshot_id} is not in the catalog"))?;
+        let storage_location = snapshot.storage_location().map(|location| {
+            SnapshotStorageLocation::new(
+                location.id(),
+                location.storage_connection_string().to_owned(),
+                false,
+            )
+        });
         let candidate = PruneCandidate {
             snapshot_id,
-            sandbox_id,
+            sandbox_id: snapshot.sandbox_id(),
             storage_location,
-            age_secs,
+            age_secs: jiff::Timestamp::now()
+                .duration_since(snapshot.timestamp())
+                .as_secs(),
         };
-        <Self as RetentionSink>::claim_prune(self, candidate, keep_n, None).await
+        Ok(<Self as RetentionSink>::claim_prune(self, candidate, keep_n, None).await?)
     }
 }
 
@@ -191,9 +179,9 @@ impl RetentionSink for SnapshotRetentionDbStore {
         // scan is purely fresh `ready` work and its keyset cursor can
         // never be dragged backward by a low-id parked claim.
         // Both location probes use the same `orphaned_at IS NULL` definition as
-        // the claim's location lock and safety re-check. The PostgreSQL
-        // unusable-location tests pin discovery/claim agreement for missing,
-        // orphaned, and newly usable candidate/sibling locations.
+        // the claim's location lock and safety re-check.
+        // The PostgreSQL unusable-location tests pin discovery/claim agreement for a
+        // candidate or sibling whose location was detached.
         // The range narrows the bulk access plan; membership still requires an
         // exact supplied ID, including when rows are inserted between the reads.
         // OFFSET 0 keeps eligibility outside the bounded snapshot lookup and
