@@ -9463,8 +9463,6 @@ version = "0.8.2"
 dependencies = [
  "libc",
  "nix 0.31.3",
- "socket2",
- "tokio",
 ]
 
 [[package]]
