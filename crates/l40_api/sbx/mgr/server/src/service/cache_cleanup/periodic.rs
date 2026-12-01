@@ -244,7 +244,8 @@ impl SandboxManagerService {
                     &observe_execution,
                 )
                 .with_retirement(|id: &str| self.try_registration_retirement(id))
-                .with_retained_sources(retained_sources),
+                .with_retained_sources(retained_sources)
+                .with_abandoned_restore_cleanup(self.abandoned_restore_cleanup_enabled()),
             )
             .map_err(|error| {
                 if matches!(error, InventoryError::DatabaseMutexPoisoned) {

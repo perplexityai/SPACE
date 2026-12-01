@@ -26,6 +26,7 @@ fn row(id: &str, lifecycle: impl Into<SandboxStatus>) -> DrainRow {
         pin: None,
         suspend_refusal: None,
         snapshot_bytes: 0,
+        abandoned_restore: false,
     }
 }
 
@@ -1833,6 +1834,49 @@ async fn a_pending_entry_says_whether_it_is_a_warm_pool_member() {
     let mut expected = vec![(member, true, true), (user, true, false)];
     expected.sort();
     assert_eq!(entries, expected, "{report:?}");
+}
+
+/// A `restoring` row a failed restore from a remote copy left, which nothing
+/// owns and the node holds no file of, holds no drain: the node has nothing
+/// of it to keep. While a file of it is in the cache, while an operation
+/// holds its staging lock, or while the cache can't be listed, it is pending
+/// as before.
+#[tokio::test]
+async fn an_abandoned_remote_restore_holds_no_drain() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cache = scratch.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let conn = crate::db::test_conn();
+    let abandoned = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions::for_test_in(scratch.path()),
+    );
+    let first = service.begin_drain(7, EVACUATE).unwrap();
+    let report = || service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let restoring = [kind(&abandoned, WireWait::External, false)];
+
+    let done = report();
+    assert!(finished(&done), "{done:?}");
+
+    let staging = service
+        .auto_lifecycle
+        .try_staging_guard(&abandoned)
+        .unwrap();
+    assert_eq!(kinds(&report().pending), restoring, "staging lock held");
+    drop(staging);
+
+    for held in [
+        cache.join(&abandoned),
+        cache.join(format!(".{abandoned}.restore-metadata")),
+    ] {
+        std::fs::create_dir(&held).unwrap();
+        assert_eq!(kinds(&report().pending), restoring, "{}", held.display());
+        std::fs::remove_dir(&held).unwrap();
+    }
+
+    std::fs::remove_dir(&cache).unwrap();
+    assert_eq!(kinds(&report().pending), restoring, "cache unlisted");
 }
 
 /// An empty node sealed under the call's generation is finished; a scan's

@@ -736,7 +736,7 @@ impl SandboxManagerService {
     /// ([`PlanReads::with_work`]). Only reads. An error is the scan that
     /// failed.
     pub(super) fn read_plan_reads(&self) -> Result<PlanReads, String> {
-        let (sandboxes, entered, local_only_rows, pending_rows) = {
+        let (sandboxes, entered, local_only_rows, pending_rows, abandoned) = {
             let conn = self
                 .db_conn()
                 .map_err(|status| status.message().to_owned())?;
@@ -749,8 +749,11 @@ impl SandboxManagerService {
                 .map_err(|error| format!("local artifact scan failed: {error}"))?;
             let pending = crate::db::scan::pending_backups(&conn)
                 .map_err(|error| format!("pending backup scan failed: {error}"))?;
-            (sandboxes, entered, local_only, pending)
+            let abandoned = crate::db::scan::abandoned_remote_restores(&conn)
+                .map_err(|error| format!("abandoned restore scan failed: {error}"))?;
+            (sandboxes, entered, local_only, pending, abandoned)
         };
+        let abandoned = self.abandoned_restores(abandoned);
         let mut local_only = LocalOnlyArtifacts::new();
         for artifact in local_only_rows {
             local_only.entry(artifact.sandbox_id).or_default().push((
@@ -802,6 +805,7 @@ impl SandboxManagerService {
                 } else {
                     0
                 },
+                abandoned_restore: abandoned.contains(&row.id),
             })
             .collect();
         let inputs = PlanInputs {
@@ -816,6 +820,27 @@ impl SandboxManagerService {
             entered,
             inputs,
         })
+    }
+
+    /// The rows among `candidates`, which the database finds abandoned by a
+    /// failed restore from a remote copy, that the node holds no file of and
+    /// that no operation holds the staging lock of. Files first, then the
+    /// lock: a restore takes the lock before it writes, so one that starts
+    /// between the two reads is seen holding it.
+    fn abandoned_restores(&self, candidates: Vec<String>) -> BTreeSet<String> {
+        if candidates.is_empty() {
+            return BTreeSet::new();
+        }
+        crate::service::cache_cleanup::sandboxes_without_files(
+            crate::service::cache_cleanup::SandboxInventoryPaths::new(
+                self.cache_root(),
+                self.run_root(),
+            ),
+            candidates,
+        )
+        .into_iter()
+        .filter(|id| self.auto_lifecycle.try_staging_guard(id).is_some())
+        .collect()
     }
 
     /// Why the Suspend RPC would refuse to suspend `row`, as the drain

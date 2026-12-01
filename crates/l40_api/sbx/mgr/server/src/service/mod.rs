@@ -97,6 +97,10 @@ const NETWORK_CREDENTIALS_ENABLED_ENV: &str = "SPACE_SBXMGR_NETWORK_CREDENTIALS_
 /// checkpoint's COW, and a runtime upgrade finish the disk of a checkpoint
 /// staged without a launch. Off by default; see `docs/configuration.md`.
 pub(crate) const STAGED_CHECKPOINT_DISK_ENV: &str = "SPACE_SBXMGR_STAGED_CHECKPOINT_DISK";
+/// Lets inventory remove the `restoring` rows a failed restore from a remote
+/// copy left, which the node holds nothing of, on a Kubernetes-managed node.
+/// Off by default; see `docs/configuration.md`.
+pub(crate) const ABANDONED_RESTORE_CLEANUP_ENV: &str = "SPACE_SBXMGR_ABANDONED_RESTORE_CLEANUP";
 
 use self::drain::DrainState;
 pub use self::drain::{
@@ -469,6 +473,8 @@ pub struct SandboxManagerService {
     network_credentials_enabled: bool,
     /// [`STAGED_CHECKPOINT_DISK_ENV`], read once at startup.
     staged_checkpoint_disk: bool,
+    /// [`ABANDONED_RESTORE_CLEANUP_ENV`], read once at startup.
+    abandoned_restore_cleanup: bool,
     /// Whether runtime upgrade attempts are final
     /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
     runtime_upgrade_attempt_finality: bool,
@@ -1201,6 +1207,15 @@ impl SandboxManagerService {
             return root;
         }
         Path::new(CACHE_DIR)
+    }
+
+    /// The sandbox run root: [`RUN_DIR`], or a test's own root.
+    pub(super) fn run_root(&self) -> &Path {
+        #[cfg(test)]
+        if let Some(root) = self.cleanup_run_dir.as_deref() {
+            return root;
+        }
+        Path::new(RUN_DIR)
     }
 
     pub(crate) fn db_conn(&self) -> Result<crate::db::ConnectionGuard<'_>, Status> {
@@ -1963,6 +1978,10 @@ impl SandboxManagerService {
             ),
             staged_checkpoint_disk: pplx_space_env_vars::env_flag_var(
                 STAGED_CHECKPOINT_DISK_ENV,
+                false,
+            ),
+            abandoned_restore_cleanup: pplx_space_env_vars::env_flag_var(
+                ABANDONED_RESTORE_CLEANUP_ENV,
                 false,
             ),
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(

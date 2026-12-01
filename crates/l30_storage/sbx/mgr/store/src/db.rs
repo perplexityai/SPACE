@@ -170,6 +170,7 @@ pub mod read {
 pub mod scan {
     mod guest_updates;
     pub use guest_updates::*;
+    mod abandoned_remote_restores;
     mod all_sandboxes;
     mod by_peer;
     mod due_auto_lifecycle;
@@ -188,6 +189,7 @@ pub mod scan {
     mod teardown_owned_suspending;
     mod unbound_executions;
     mod unsettled_runtime_upgrades;
+    pub use abandoned_remote_restores::*;
     pub use all_sandboxes::*;
     pub use by_peer::*;
     pub use due_auto_lifecycle::*;
@@ -876,6 +878,55 @@ pub mod fixture {
     pub use rusqlite::trace::{TraceEvent, TraceEventCodes};
     pub use rusqlite::types::{Type, Value};
     pub use rusqlite::{StatementStatus, params};
+
+    /// A `restoring` row as a cross-node restore leaves it once its artifact
+    /// staging failed: inserted for a remote source, moved to artifact
+    /// staging, and its failure recorded while it stays `restoring`. Its id.
+    pub fn insert_abandoned_remote_restore(conn: &crate::db::Connection) -> String {
+        let id = SandboxId::new().to_string();
+        let uuid8 = SandboxRuntimeLabel::parse("sandbox1").unwrap();
+        let user = SandboxOwner::parse("user").unwrap();
+        let source: pplx_space_artifact_model::ExactStorageUri =
+            "s3://test-bucket/suspend_snapshots/source?region=us-east-1"
+                .parse()
+                .unwrap();
+        crate::db::restore_adopt_orphan_or_insert_sandbox_in_transaction(
+            conn,
+            crate::db::InsertSandboxParams {
+                guest_image: Default::default(),
+                id: &id,
+                uuid8: &uuid8,
+                state: crate::state::SandboxState::Restoring.into(),
+                template: "seed",
+                template_hash: None,
+                user: &user,
+                runtime: "fc",
+                snapshots_enabled: false,
+                rootfs_size_mb: None,
+                disk_io_limits: Default::default(),
+                pool_template: None,
+                volume_encryption: false,
+                process_env: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+                network_policy_override: None,
+                network_policy_generation: 0,
+                network_policy_authority: crate::db::PolicyAuthority::Cluster,
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+            },
+            &crate::restore_operation::RemoteRestoreOperation::metadata_staging(source),
+        )
+        .unwrap();
+        assert!(crate::db::record_remote_restore_artifact_staging(conn, &id).unwrap());
+        assert!(
+            crate::db::mark_cross_node_restore_staging_failed(
+                conn,
+                &id,
+                "cross-node restore artifact staging failed: synthetic"
+            )
+            .unwrap()
+        );
+        id
+    }
 
     /// Insert a row with `state`.
     pub fn insert_test_sandbox(

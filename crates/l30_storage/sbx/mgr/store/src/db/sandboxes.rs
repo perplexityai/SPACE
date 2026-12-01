@@ -1747,15 +1747,47 @@ pub fn delete_sandbox_if_inventory_witness_matches(
             InventoryOwnershipReason::RestoreTransferScope,
         ));
     }
+    delete_inventory_row(tx, &current)
+}
+
+/// Delete a `restoring` row a failed restore from a remote copy left, which
+/// inventory selected, only if its lifecycle ownership witness is unchanged
+/// and it is still one [`scan::abandoned_remote_restores`] lists, both read
+/// in the immediate transaction that deletes it. A row that is no longer
+/// abandoned reads as a changed witness and is left unchanged. The caller
+/// rules out what the database can't see: the row's directories, and an
+/// operation holding the sandbox's staging lock.
+pub fn delete_abandoned_remote_restore_if_witness_matches(
+    conn: &Connection,
+    observed: &SandboxRow,
+) -> Result<InventoryStaleRowMutation> {
+    let tx = immediate_transaction(conn)?;
+    let Some(current) = get_sandbox(&tx, &observed.id)? else {
+        return Ok(InventoryStaleRowMutation::Missing);
+    };
+    if !inventory_deletion_witness_matches(&current, observed)
+        || !scan::is_abandoned_remote_restore(&tx, &observed.id)?
+    {
+        return Ok(InventoryStaleRowMutation::WitnessChanged);
+    }
+    delete_inventory_row(tx, &current)
+}
+
+/// Delete `current`'s row and its child rows in `tx`, record the delete
+/// receipt of its execution, and commit.
+fn delete_inventory_row(
+    tx: Transaction<'_>,
+    current: &SandboxRow,
+) -> Result<InventoryStaleRowMutation> {
     let execution_generation = current.space_api_route_identity.execution_generation;
-    delete_sandbox_child_rows(&tx, &observed.id)?;
+    delete_sandbox_child_rows(&tx, &current.id)?;
     let deleted = tx
-        .execute("DELETE FROM sandboxes WHERE id = ?1", params![&observed.id])
+        .execute("DELETE FROM sandboxes WHERE id = ?1", params![&current.id])
         .map_err(auto_lifecycle_delete_receipts::map_pending_receipt_delete_error)?;
     if deleted != 1 {
         return Ok(InventoryStaleRowMutation::WitnessChanged);
     }
-    record_execution_delete_receipt(&tx, &observed.id, execution_generation)?;
+    record_execution_delete_receipt(&tx, &current.id, execution_generation)?;
     tx.commit()?;
     Ok(InventoryStaleRowMutation::Removed)
 }

@@ -1005,3 +1005,99 @@ fn an_exited_unreaped_runtime_reads_as_gone() {
         "reaped"
     );
 }
+
+/// With its switch on, inventory removes a `restoring` row a failed restore
+/// from a remote copy left once the node holds no file of it. Off, while its
+/// staging lock is held, while a file of it is in the cache, while its route
+/// names a Direct-managed node, or while the cache can't be listed, it keeps
+/// the row.
+#[test]
+fn inventory_removes_an_abandoned_remote_restore_only_when_enabled_and_holding_nothing() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Off,
+        StagingLockHeld,
+        StagingBesideTheCache,
+        DirectRoute,
+        CacheUnlisted,
+        Removed,
+    }
+    for case in [
+        Case::Off,
+        Case::StagingLockHeld,
+        Case::StagingBesideTheCache,
+        Case::DirectRoute,
+        Case::CacheUnlisted,
+        Case::Removed,
+    ] {
+        let conn = crate::db::test_conn();
+        let scratch = tempfile::tempdir().expect("create scratch directory");
+        let cache_dir = scratch.path().join("cache");
+        let run_dir = scratch.path().join("run");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let id = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+        match case {
+            Case::StagingBesideTheCache => {
+                std::fs::create_dir(cache_dir.join(format!(".{id}.restore-metadata"))).unwrap();
+            }
+            Case::DirectRoute => {
+                conn.execute(
+                    "UPDATE sandboxes SET space_api_route_substrate_kind = ?2 WHERE id = ?1",
+                    crate::db::fixture::params![id, NodeManagedBy::Space.as_str()],
+                )
+                .unwrap();
+            }
+            Case::CacheUnlisted => std::fs::remove_dir(&cache_dir).unwrap(),
+            Case::Off | Case::StagingLockHeld | Case::Removed => {}
+        }
+        let staging_free = !matches!(case, Case::StagingLockHeld);
+
+        let report = reconcile_sandbox_inventory_ids(
+            &conn,
+            SandboxInventoryPaths::new(&cache_dir, &run_dir),
+            list_sandbox_dirs_in(&cache_dir),
+            list_live_sandbox_run_dirs_in(&run_dir),
+            list_sandbox_run_dirs_in(&run_dir),
+            ReconcileSource::Test,
+            InventoryOwnershipGuards::new(
+                inventory_cleanup_guard_for_test,
+                |_: SandboxId| staging_free.then_some(()),
+                &inventory_execution_for_test,
+            )
+            .with_abandoned_restore_cleanup(!matches!(case, Case::Off)),
+        )
+        .expect("inventory reconcile");
+
+        let kept = crate::db::get_sandbox(&conn, &id).unwrap().is_some();
+        assert_eq!(kept, !matches!(case, Case::Removed), "{case:?}");
+        assert_eq!(report.changed_ids().is_empty(), kept, "{case:?}");
+    }
+}
+
+/// The removal runs only where the deployment says the node is
+/// Kubernetes-managed and its switch is on: a Direct-managed node, or one
+/// whose substrate is unknown, keeps its abandoned restores.
+#[tokio::test]
+async fn abandoned_restore_cleanup_runs_only_on_a_kubernetes_managed_node() {
+    for (switch, managed_by, enabled) in [
+        (false, Some(NodeManagedBy::Kubernetes), false),
+        (true, Some(NodeManagedBy::Kubernetes), true),
+        (true, Some(NodeManagedBy::Space), false),
+        (true, None, false),
+    ] {
+        let mut service = SandboxManagerService::new_with_options(
+            crate::db::test_conn(),
+            SandboxManagerServiceOptions {
+                node_managed_by: managed_by,
+                ..SandboxManagerServiceOptions::for_test()
+            },
+        );
+        service.abandoned_restore_cleanup = switch;
+        assert_eq!(
+            service.abandoned_restore_cleanup_enabled(),
+            enabled,
+            "{switch} {managed_by:?}"
+        );
+    }
+}

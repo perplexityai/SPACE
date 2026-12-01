@@ -28,3 +28,183 @@ fn cleanup_obligations_page_through_one_pass_and_start_over() {
     let restarted = sandbox_pages(&conn, &mut cursor).unwrap();
     assert_eq!(restarted.ids, ids[..128]);
 }
+
+/// A failed restore from a remote copy is listed only while nothing on the
+/// node owns it or holds bytes for it: each row below differs from a listed
+/// one by one such thing, and none is listed.
+#[test]
+fn abandoned_remote_restores_lists_only_unowned_failed_remote_restores() {
+    use rusqlite::params;
+    let conn = test_conn();
+    let listed = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+    let artifact = "01939e3e-9101-7000-8000-000000000001";
+    let disqualified: Vec<(&str, String)> = vec![
+        ("an interrupted restore with no recorded failure", {
+            let id = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+            conn.execute(
+                "UPDATE sandboxes SET failure_reason = NULL WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+            id
+        }),
+        ("a local restore", {
+            let id = pplx_space_sandbox_model::SandboxId::new().to_string();
+            crate::db::fixture::insert_test_sandbox(
+                &conn,
+                &id,
+                crate::state::SandboxState::Restoring,
+            );
+            conn.execute(
+                "UPDATE sandboxes SET failure_reason = 'synthetic' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+            id
+        }),
+        ("an artifact row of its", {
+            let id = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+            conn.execute(
+                "INSERT INTO local_artifacts
+                     (local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
+                      local_path, created_at)
+                 VALUES (?1, ?2, 'full', 'suspend', '/synthetic/path', '0')",
+                params![artifact, id],
+            )
+            .unwrap();
+            id
+        }),
+        ("a suspend predecessor", {
+            let id = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+            conn.execute(
+                "UPDATE sandboxes SET suspend_predecessor_artifact_id = ?2 WHERE id = ?1",
+                params![id, artifact],
+            )
+            .unwrap();
+            id
+        }),
+        ("a runtime slot", {
+            let id = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+            conn.execute("UPDATE sandboxes SET slot = 7 WHERE id = ?1", [&id])
+                .unwrap();
+            id
+        }),
+        ("a warm-pool template", {
+            let id = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+            conn.execute(
+                "UPDATE sandboxes SET pool_template = 'seed' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+            id
+        }),
+        ("a cleanup episode", {
+            let id = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+            conn.execute(
+                "INSERT INTO sandbox_cleanup_episodes (
+                     sandbox_id, cleanup_id, completion, keep_filesystem, phase,
+                     activation_state, created_at
+                 ) VALUES (?1, ?2, 'delete_row', FALSE, 'armed', 'restoring', 0)",
+                params![
+                    id,
+                    pplx_space_sandbox_model::SandboxCleanupEpisodeId::new().to_string()
+                ],
+            )
+            .unwrap();
+            id
+        }),
+        ("a quarantine recovery's state", {
+            let id = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+            conn.execute(
+                "INSERT INTO sandbox_quarantine_state
+                     (sandbox_id, quarantine_id, entered_at, updated_at, source,
+                      reason_code, next_action)
+                 VALUES (?1, ?2, '0', '0', 'sbx_manager', 'orphaned_sandbox_row_missing',
+                         'automatic_recovery')",
+                params![id, pplx_space_sandbox_model::SandboxId::new().to_string()],
+            )
+            .unwrap();
+            id
+        }),
+        ("a restore transfer scope", {
+            let id = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+            conn.execute(
+                "INSERT INTO sandbox_restore_transfer_scopes
+                     (sandbox_id, transfer_scope_id, staging_dir)
+                 VALUES (?1, ?2, '/synthetic/staging')",
+                params![id, pplx_space_sandbox_model::SandboxId::new().to_string()],
+            )
+            .unwrap();
+            id
+        }),
+    ];
+
+    let abandoned = abandoned_remote_restores(&conn).unwrap();
+    assert_eq!(abandoned, vec![listed.clone()]);
+    assert!(is_abandoned_remote_restore(&conn, &listed).unwrap());
+    for (case, id) in &disqualified {
+        assert!(
+            !is_abandoned_remote_restore(&conn, id).unwrap(),
+            "{case} is not abandoned"
+        );
+    }
+}
+
+/// Inventory's removal deletes an abandoned remote restore, and leaves one
+/// unchanged once anything owns it between inventory's read and the delete,
+/// or once its row changed.
+#[test]
+fn an_abandoned_remote_restore_is_removed_only_while_it_still_is_one() {
+    use crate::db::{
+        InventoryStaleRowMutation, delete_abandoned_remote_restore_if_witness_matches,
+    };
+    use rusqlite::params;
+    let conn = test_conn();
+
+    let removed = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+    let observed = crate::db::get_sandbox(&conn, &removed).unwrap().unwrap();
+    assert_eq!(
+        delete_abandoned_remote_restore_if_witness_matches(&conn, &observed).unwrap(),
+        InventoryStaleRowMutation::Removed
+    );
+    assert!(crate::db::get_sandbox(&conn, &removed).unwrap().is_none());
+    assert_eq!(
+        delete_abandoned_remote_restore_if_witness_matches(&conn, &observed).unwrap(),
+        InventoryStaleRowMutation::Missing
+    );
+
+    let claimed = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+    let observed = crate::db::get_sandbox(&conn, &claimed).unwrap().unwrap();
+    conn.execute(
+        "INSERT INTO sandbox_restore_transfer_scopes (sandbox_id, transfer_scope_id, staging_dir)
+         VALUES (?1, ?2, '/synthetic/staging')",
+        params![
+            claimed,
+            pplx_space_sandbox_model::SandboxId::new().to_string()
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        delete_abandoned_remote_restore_if_witness_matches(&conn, &observed).unwrap(),
+        InventoryStaleRowMutation::WitnessChanged
+    );
+    let kept = crate::db::get_sandbox(&conn, &claimed).unwrap().unwrap();
+    assert_eq!(
+        (kept.state, kept.updated_at, kept.failure_reason),
+        (observed.state, observed.updated_at, observed.failure_reason),
+        "a refused removal leaves the row unchanged"
+    );
+
+    let retried = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+    let observed = crate::db::get_sandbox(&conn, &retried).unwrap().unwrap();
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = 'a later attempt failed' WHERE id = ?1",
+        [&retried],
+    )
+    .unwrap();
+    assert_eq!(
+        delete_abandoned_remote_restore_if_witness_matches(&conn, &observed).unwrap(),
+        InventoryStaleRowMutation::WitnessChanged
+    );
+    assert!(crate::db::get_sandbox(&conn, &retried).unwrap().is_some());
+}

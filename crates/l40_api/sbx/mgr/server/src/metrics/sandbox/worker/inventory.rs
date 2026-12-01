@@ -112,6 +112,9 @@ pub fn orphan_row_materialized(source: &str, disposition: OrphanRowDisposition) 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InventoryReconcileOperation {
     StaleRowRemoval,
+    /// The removal of a `restoring` row a failed restore from a remote copy
+    /// left, which the node holds nothing of.
+    AbandonedRestoreRemoval,
     OrphanMaterialization,
 }
 
@@ -119,6 +122,7 @@ impl InventoryReconcileOperation {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StaleRowRemoval => "stale_row_removal",
+            Self::AbandonedRestoreRemoval => "abandoned_restore_removal",
             Self::OrphanMaterialization => "orphan_materialization",
         }
     }

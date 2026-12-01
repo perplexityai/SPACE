@@ -14,7 +14,10 @@
 //! copy, named snapshots included, is finished the same way. A v2 drain
 //! doesn't move a stopped sandbox: it is pending, waiting on what the drain
 //! doesn't drive ([`planner::STOPPED_REASON`]), and nothing is started for
-//! it, so a node that holds one is never finished. Each runs as a detached state writer and checks the seal
+//! it, so a node that holds one is never finished. A `restoring` row a
+//! failed restore from a remote copy left, which nothing on the node owns
+//! and the node holds no file of, is finished: its copy is the remote one
+//! ([`planner::DrainRow::abandoned_restore`]). Each runs as a detached state writer and checks the seal
 //! again first. The control plane learns of each artifact as it always
 //! does, through the backup it registers.
 //!

@@ -132,6 +132,12 @@ pub(super) struct DrainRow {
     /// What a suspend's snapshot would take of the cache disk: the guest's
     /// memory, for a started or paused row.
     pub(super) snapshot_bytes: u64,
+    /// A `restoring` row a failed restore from a remote copy left, which
+    /// nothing on the node owns or holds bytes for: no row the database
+    /// links to it, no directory of its, and no operation holding its
+    /// staging lock ([`crate::db::scan::abandoned_remote_restores`]). Nothing
+    /// drives it on, and the node has nothing of it to keep.
+    pub(super) abandoned_restore: bool,
 }
 
 impl DrainRow {
@@ -635,6 +641,9 @@ impl Stage {
                     Some("nothing on the node moves it on".to_owned()),
                 );
             }
+            // Its copy is the remote one the restore failed to stage, which
+            // the control plane restores from elsewhere.
+            Unowned(S::Restoring) if row.abandoned_restore => return Step::Finished,
             Owned {
                 cleanup: CleanupState::Failed,
                 ..
