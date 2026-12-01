@@ -350,6 +350,15 @@ def register_fake_instance(
 
 
 @dataclass(frozen=True)
+class FakeAsgWatch:
+    """Where Kind's fake EC2 stood when a scenario set its group model: the
+    boot it set it on, and the request log's last sequence number then."""
+
+    boot_id: str
+    after: int
+
+
+@dataclass(frozen=True)
 class DrainV2Gate:
     """What a batch of drain v2 runs found standing: the switch on both the
     API that answers `:drain` and the controller, and the controller's v2
@@ -480,6 +489,9 @@ def validate_drain_v2_api_overrides(overrides: Mapping[str, str]) -> None:
 # `:drain`'s body for a v2 drain: `{"engine": "v2", "hold_seconds": N}`, N
 # whole seconds counted from `drain_started_at`, 0 for due now.
 DRAIN_HOLD_FIELD = "hold_seconds"
+# `false` asks the node's termination to lower its group's desired capacity
+# rather than have the group replace the instance.
+REPLACE_AFTER_TERMINATE_FIELD = "replace_after_terminate"
 # A repeat `:drain` that would make the deadline later.
 LENGTHENED_DEADLINE_STATUS = 409
 # `mode: forced` beside `engine: v2`.
@@ -1575,14 +1587,26 @@ class DrainV2Assertions:
 
     # --- the drain ------------------------------------------------------------
 
-    def drain(self, *, hold: int = 0) -> int:
+    def drain(self, *, hold: int = 0, replace_after_terminate: bool = True) -> int:
         """Drain the worker with `engine: v2` and a hold of `hold` seconds (0:
-        due now). The row records the engine, the generation and the
-        deadline, `drain_started_at` plus the hold; returns the generation."""
+        due now); without `replace_after_terminate`, its termination lowers
+        the group's desired capacity. The row records the engine, the
+        generation and the deadline, `drain_started_at` plus the hold;
+        returns the generation."""
 
         node_id = self.node_id
         self._arm_undrain()
-        self._control.drain_node_v2(node_id, hold_seconds=hold)
+        if replace_after_terminate:
+            self._control.drain_node_v2(node_id, hold_seconds=hold)
+        else:
+            body = {"engine": "v2", DRAIN_HOLD_FIELD: hold, REPLACE_AFTER_TERMINATE_FIELD: False}
+            answer = self._control.drain_node_answer(node_id, body)
+            self._fixture.verify(
+                answer.status in (200, 202),
+                "a v2 :drain without replacement was refused",
+                status=answer.status,
+                body=answer.body,
+            )
         status = self._control.drain_v2_status(node_id)
         recorded = {} if status is None or status.status is None else status.status
         generation = recorded.get(STATUS_GENERATION_FIELD)
@@ -3017,6 +3041,64 @@ class DrainV2Assertions:
         finally:
             reset.release()
 
+    @contextmanager
+    def fake_asg_groups(self, groups: Sequence[Mapping[str, Any]]) -> Iterator[FakeAsgWatch]:
+        """Run the body with Kind's fake EC2 modelling `groups`, its Auto
+        Scaling answering their members from the model; emptying the model
+        after is attempted, and a failure is a critical cleanup failure. It
+        is not guaranteed: a killed run, or a reset that fails, leaves the
+        model held. Every later run that models groups is then refused,
+        inconclusive, until `space-kind-fake-ec2 groups reset`, and a leftover
+        member keeps answering from the model for any later run whose worker
+        `give_fake_instance` gives the same fake instance."""
+
+        held = self._control.fake_asg_groups()
+        if held.get("groups"):
+            raise InconclusiveSmoke(
+                "Kind's fake EC2 already holds a group model, which this run did not set: an "
+                "earlier run whose cleanup failed (`space-kind-fake-ec2 groups reset` empties it)"
+            )
+        reset = self._scope.defer(
+            "empty the fake EC2's group model",
+            self._control.reset_fake_asg_groups,
+            critical=True,
+        )
+        state = self._control.set_fake_asg_groups({"groups": list(groups)})
+        watch = FakeAsgWatch(boot_id=str(state["boot_id"]), after=int(state["last_seq"]))
+        self._fixture.record("fake_asg_groups", {"groups": list(groups), "watch": watch.__dict__})
+        try:
+            yield watch
+        finally:
+            reset.release()
+
+    def fake_asg_evidence(self, watch: FakeAsgWatch, instance_id: str) -> dict[str, Any]:
+        """What Kind's fake EC2 saw and holds for `instance_id` since `watch`:
+        the requests naming it, in order, its group in the model and what
+        DescribeInstances lists for it. Inconclusive if the fake restarted,
+        forgetting both."""
+
+        log = self._control.fake_ec2_requests(watch.after)
+        model = self._control.fake_asg_groups()
+        if log.get("boot_id") != watch.boot_id or model.get("boot_id") != watch.boot_id:
+            raise InconclusiveSmoke(
+                "Kind's fake EC2 restarted during the run and forgot its group model and "
+                "request log"
+            )
+        group = next(
+            (
+                g
+                for g in model.get("groups") or []
+                if any(m.get("instance_id") == instance_id for m in g.get("members") or [])
+            ),
+            None,
+        )
+        requests = log.get("requests") or []
+        return {
+            "requests": [r for r in requests if r.get("instance_id") == instance_id],
+            "group": group,
+            "ec2_state": self._control.fake_ec2_instance_state(instance_id),
+        }
+
     def wait_for_dispatch(self, *, timeout: float = 180) -> dict[str, Any]:
         """Wait until the controller records that Auto Scaling accepted the
         termination of the fenced instance (`dispatched_at`), under the
@@ -3179,7 +3261,9 @@ class DrainV2Assertions:
         steps["preview_answered"] = round(time.monotonic() - started, 1)
         self._fixture.record("come_back_seconds", steps)
 
-    def terminate(self, *, timeout: float = 600) -> None:
+    def terminate(
+        self, *, timeout: float = 600, after_dispatch: Callable[[], None] | None = None
+    ) -> None:
         """`:terminate` reaches the worker's instance through the `aws`
         terminator and Kind's fake EC2. Once the controller records the
         dispatch, the harness plays the cloud's part, stopping the worker and
@@ -3187,13 +3271,23 @@ class DrainV2Assertions:
         finds the Node gone, the drain deletes the row, with no tombstone.
         The worker comes back as a same-name replacement, unsealed.
 
+        `after_dispatch` runs once the dispatch is recorded, before the
+        worker stops: where the fake's group model keeps the instance
+        running, it reads what the fake saw and marks the instance
+        terminated, judging nothing. The worker stops, and its start is
+        armed, even when `after_dispatch` raises.
+
         Runs inside `v2_controller` after `give_fake_instance`.
         """
 
         started = time.monotonic()
         labels, provider_id, replacement = self._terminate_and_dispatch()
         steps = {"dispatched": round(time.monotonic() - started, 1)}
-        restart = self._stop_then_arm_replacement(labels, provider_id)
+        try:
+            if after_dispatch is not None:
+                after_dispatch()
+        finally:
+            restart = self._stop_then_arm_replacement(labels, provider_id)
         steps["worker_stopped"] = round(time.monotonic() - started, 1)
         self._expect_row_deleted_without_tombstone(timeout=timeout)
         steps["row_deleted"] = round(time.monotonic() - started, 1)
