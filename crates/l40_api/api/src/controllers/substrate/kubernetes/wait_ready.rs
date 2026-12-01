@@ -98,18 +98,33 @@ impl KubernetesSubstrate {
         None
     }
 
-    async fn gated_fallback_resolve_pod_ip_for_readiness(
+    fn pre_ip_fallback_settled_or_in_grace(
         &self,
-        sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
-        deadline: Instant,
         for_terminal_or_absent: bool,
-        observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
-        (rx, closed): (
-            &mut tokio::sync::broadcast::Receiver<pod_reflector::PodEventSignal>,
-            &mut bool,
-        ),
-    ) -> Result<Option<ReadinessFallback>, SubstrateError> {
+        closed: bool,
+        fallback_since: &mut Option<Instant>,
+    ) -> bool {
+        let now = Instant::now();
+        let deg_at = self.pod_reflector_degrade_at(now, closed, fallback_since);
+        let cached = self
+            .lookup_sandbox_pod(target.pod_name)
+            .filter(|pod| target.names(pod));
+        let alive_ok = for_terminal_or_absent || deg_at.is_none();
+        cached
+            .as_deref()
+            .is_some_and(|pod| cached_settles_pre_ip(pod, alive_ok))
+            || (!for_terminal_or_absent && deg_at.is_some_and(|due| now < due))
+    }
+
+    pub(super) async fn acquire_readiness_fallback_permit(
+        &self,
+        pod_name: &str,
+        deadline: Instant,
+        rx: &mut tokio::sync::broadcast::Receiver<pod_reflector::PodEventSignal>,
+        closed: &mut bool,
+        mut should_cancel: impl FnMut(bool) -> bool,
+    ) -> Result<Option<ReadinessFallbackPermit>, ()> {
         let acquire = self.readiness_fallback_gate.acquire_until(deadline);
         tokio::pin!(acquire);
         let permit = loop {
@@ -118,24 +133,48 @@ impl KubernetesSubstrate {
             }
             tokio::select! {
                 biased;
-                wake = Self::recv_relevant_pod_event(rx, target.pod_name, deadline) => match wake {
-                    PodEventWake::Signal => {
-                        let cached = self
-                            .lookup_sandbox_pod(target.pod_name)
-                            .filter(|pod| target.names(pod));
-                        let alive_ok = for_terminal_or_absent || self.pod_reflector_watch_healthy();
-                        if cached.as_deref().is_some_and(|pod| cached_settles_pre_ip(pod, alive_ok)) {
-                            return Ok(None);
-                        }
-                    }
+                wake = Self::recv_relevant_pod_event(rx, pod_name, deadline) => match wake {
+                    PodEventWake::Signal if should_cancel(*closed) => return Err(()),
+                    PodEventWake::Signal => {}
                     PodEventWake::TimedOut => break None,
                     PodEventWake::Closed => *closed = true,
                 },
                 permit = &mut acquire => break permit,
             }
         };
-        let Some(permit) = permit else {
-            return Ok(Some(ReadinessFallback::TimedOut { dispatched: false }));
+        if permit.is_some() && should_cancel(*closed) {
+            return Err(());
+        }
+        Ok(permit)
+    }
+
+    async fn gated_fallback_resolve_pod_ip_for_readiness(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'_>,
+        deadline: Instant,
+        for_terminal_or_absent: bool,
+        observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
+        (rx, closed, fallback_since): (
+            &mut tokio::sync::broadcast::Receiver<pod_reflector::PodEventSignal>,
+            &mut bool,
+            &mut Option<Instant>,
+        ),
+    ) -> Result<Option<ReadinessFallback>, SubstrateError> {
+        let permit = match self
+            .acquire_readiness_fallback_permit(target.pod_name, deadline, rx, closed, |is_closed| {
+                self.pre_ip_fallback_settled_or_in_grace(
+                    target,
+                    for_terminal_or_absent,
+                    is_closed,
+                    fallback_since,
+                )
+            })
+            .await
+        {
+            Ok(Some(permit)) => permit,
+            Ok(None) => return Ok(Some(ReadinessFallback::TimedOut { dispatched: false })),
+            Err(()) => return Ok(None),
         };
         let mut dispatched = false;
         self.fallback_resolve_pod_ip_for_readiness(
@@ -335,7 +374,7 @@ impl KubernetesSubstrate {
                     deadline,
                     is_term,
                     observed,
-                    (&mut rx, &mut channel_closed),
+                    (&mut rx, &mut channel_closed, &mut fallback_since),
                 )
                 .await?
             else {
@@ -343,7 +382,10 @@ impl KubernetesSubstrate {
                 continue;
             };
             fallback_polled = true;
-            let healthy_unseen = healthy_now && !seen_in_store && cached.is_none();
+            let healthy_unseen = healthy_now
+                && self.pod_reflector_watch_healthy()
+                && !seen_in_store
+                && cached.is_none();
             if healthy_unseen
                 && !matches!(outcome, ReadinessFallback::TimedOut { dispatched: false })
             {

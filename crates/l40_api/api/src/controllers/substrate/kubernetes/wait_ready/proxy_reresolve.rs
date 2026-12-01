@@ -194,6 +194,78 @@ impl KubernetesSubstrate {
         Ok(())
     }
 
+    async fn eval_post_ip_reflector<'a>(
+        &'a self,
+        sandbox_id: SandboxId,
+        target: &'a PodProxyWaitTarget<'a>,
+        deadline: Instant,
+        started_at: Instant,
+        state: &'a mut PostIpProxyState,
+        mut held_permit: Option<ReadinessFallbackPermit>,
+    ) -> Result<Option<(bool, bool, Option<ReadinessFallbackPermit>)>, SubstrateError> {
+        let now = Instant::now();
+        if now >= deadline || state.execution_retired {
+            return Ok(None);
+        }
+        let was_unhealthy = state.had_unhealthy_watch;
+        let deg_at = self.pod_reflector_degrade_at(now, false, &mut state.fallback_since);
+        state.had_unhealthy_watch = deg_at.is_some();
+        if was_unhealthy && !state.had_unhealthy_watch {
+            state.missing_checked_alive = false;
+            state.terminal_retry_at = None;
+        }
+        let degraded = deg_at.is_some_and(|due| now >= due);
+        let mut unverified_term = false;
+
+        match self.lookup_sandbox_pod(target.pod_name) {
+            Some(pod) if target.names(&pod) => {
+                state.seen_in_store = true;
+                let fresh = state
+                    .live_published
+                    .is_none_or(|(_, lrv)| lrv.zip(pod_rv(&pod)).is_some_and(|(l, c)| c >= l));
+                if self.pod_reflector_watch_healthy()
+                    && fresh
+                    && let Some(msg) = unbound_unschedulable_message(&pod)
+                {
+                    drop(held_permit);
+                    return Err(SubstrateError::Unschedulable {
+                        message: format!("sandbox pod is unschedulable: {msg}"),
+                    });
+                }
+                if terminal_pod_phase(&pod).is_some() {
+                    unverified_term = !state.missing_checked_alive;
+                } else {
+                    if !degraded {
+                        drop(held_permit.take());
+                    }
+                    self.observe_alive_cached_pod_post_ip(
+                        sandbox_id, target, deadline, &pod, state,
+                    )
+                    .await?;
+                    if !degraded || state.execution_retired {
+                        state.next_degraded_check_at = None;
+                        return Ok(None);
+                    }
+                }
+            }
+            _ if state.seen_in_store => unverified_term = !state.missing_checked_alive,
+            _ => {}
+        }
+
+        let term_due = unverified_term && state.terminal_retry_at.is_none_or(|due| now >= due);
+        let unseen_due = deg_at.is_none()
+            && !state.seen_in_store
+            && !state.healthy_unseen_get_done
+            && now >= started_at + self.budgets.readiness_unseen_pod_fallback;
+        let deg_due = degraded && state.next_degraded_check_at.is_none_or(|due| now >= due);
+        if !term_due
+            && (state.verified_terminal_or_absent || !if degraded { deg_due } else { unseen_due })
+        {
+            return Ok(None);
+        }
+        Ok(Some((degraded, unverified_term, held_permit)))
+    }
+
     pub(super) fn reresolve_post_ip_proxy_candidate<'a>(
         &'a self,
         sandbox_id: SandboxId,
@@ -203,66 +275,55 @@ impl KubernetesSubstrate {
         state: &'a mut PostIpProxyState,
     ) -> BoxedReadinessFuture<'a, ()> {
         Box::pin(async move {
-            let now = Instant::now();
-            if now >= deadline || state.execution_retired {
+            let Some((_, pre_term, _)) = self
+                .eval_post_ip_reflector(sandbox_id, target, deadline, started_at, state, None)
+                .await?
+            else {
                 return Ok(());
-            }
-            let was_unhealthy = state.had_unhealthy_watch;
-            let deg_at = self.pod_reflector_degrade_at(now, false, &mut state.fallback_since);
-            state.had_unhealthy_watch = deg_at.is_some();
-            if was_unhealthy && !state.had_unhealthy_watch {
-                state.missing_checked_alive = false;
-                state.terminal_retry_at = None;
-            }
-            let degraded = deg_at.is_some_and(|due| now >= due);
-            let mut unverified_term = false;
+            };
 
-            match self.lookup_sandbox_pod(target.pod_name) {
-                Some(pod) if target.names(&pod) => {
-                    state.seen_in_store = true;
-                    let fresh = state
-                        .live_published
-                        .is_none_or(|(_, lrv)| lrv.zip(pod_rv(&pod)).is_some_and(|(l, c)| c >= l));
-                    if self.pod_reflector_watch_healthy()
-                        && fresh
-                        && let Some(msg) = unbound_unschedulable_message(&pod)
-                    {
-                        return Err(SubstrateError::Unschedulable {
-                            message: format!("sandbox pod is unschedulable: {msg}"),
-                        });
-                    }
-                    if terminal_pod_phase(&pod).is_some() {
-                        unverified_term = !state.missing_checked_alive;
-                    } else {
-                        self.observe_alive_cached_pod_post_ip(
-                            sandbox_id, target, deadline, &pod, state,
-                        )
-                        .await?;
-                        if !degraded {
-                            state.next_degraded_check_at = None;
-                            return Ok(());
-                        }
-                    }
-                }
-                _ if state.seen_in_store => unverified_term = !state.missing_checked_alive,
-                _ => {}
-            }
-
-            let term_due = unverified_term && state.terminal_retry_at.is_none_or(|due| now >= due);
-            let unseen_due = deg_at.is_none()
-                && !state.seen_in_store
-                && !state.healthy_unseen_get_done
-                && now >= started_at + self.budgets.readiness_unseen_pod_fallback;
-            let deg_due = degraded && state.next_degraded_check_at.is_none_or(|due| now >= due);
-            if !term_due
-                && (state.verified_terminal_or_absent
-                    || !if degraded { deg_due } else { unseen_due })
-            {
+            let gate_dl = deadline.min(Instant::now() + POST_IP_MAX_WAIT);
+            let mut rx = self.pod_events.subscribe();
+            let mut closed = self.pod_events.is_closed();
+            let permit = self
+                .acquire_readiness_fallback_permit(
+                    target.pod_name,
+                    gate_dl,
+                    &mut rx,
+                    &mut closed,
+                    |_| {
+                        let now = Instant::now();
+                        let deg_at =
+                            self.pod_reflector_degrade_at(now, false, &mut state.fallback_since);
+                        let alive_cached = deg_at.is_none()
+                            && self.lookup_sandbox_pod(target.pod_name).is_some_and(|p| {
+                                target.names(&p)
+                                    && (terminal_pod_phase(&p).is_none()
+                                        || unbound_unschedulable_message(&p).is_some())
+                            });
+                        alive_cached || (!pre_term && deg_at.is_some_and(|due| now < due))
+                    },
+                )
+                .await
+                .ok()
+                .flatten();
+            let Some(permit) = permit else {
+                let _ = self
+                    .eval_post_ip_reflector(sandbox_id, target, deadline, started_at, state, None)
+                    .await?;
                 return Ok(());
-            }
-
-            let gate_dl = deadline.min(now + POST_IP_MAX_WAIT);
-            let Some(permit) = self.readiness_fallback_gate.acquire_until(gate_dl).await else {
+            };
+            let Some((degraded, unverified_term, Some(permit))) = self
+                .eval_post_ip_reflector(
+                    sandbox_id,
+                    target,
+                    deadline,
+                    started_at,
+                    state,
+                    Some(permit),
+                )
+                .await?
+            else {
                 return Ok(());
             };
             let healthy_unseen = !degraded && !state.seen_in_store && !unverified_term;

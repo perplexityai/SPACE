@@ -82,6 +82,7 @@ async fn fallback_gate_caps_in_flight_concurrency_spaces_admissions_and_times_ou
 #[case::degrades_after_grace(1u8)]
 #[case::unseen_polls_once(2u8)]
 #[case::unseen_dispatched_timeout_polls_once(3u8)]
+#[case::queued_unseen_respects_grace_after_watch_fault(4u8)]
 #[tokio::test(flavor = "current_thread")]
 async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     #[case] mode: u8,
@@ -114,15 +115,18 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     });
 
     let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
-    sub.budgets.readiness_quiet_reflector = Duration::from_millis(120);
-    sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(60);
+    sub.budgets.readiness_quiet_reflector =
+        Duration::from_millis(if mode == 4 { 240 } else { 120 });
+    sub.budgets.readiness_unseen_pod_fallback =
+        Duration::from_millis(if mode == 4 { 30 } else { 60 });
     if mode == 3 {
         sub.budgets.readiness_pod_get = Duration::from_millis(35);
     }
+    let sub = Arc::new(sub);
 
     let ready = sandbox_pod(name, uid, id, 1, "Running", Some("10.0.4.9"));
     let driver = tokio::spawn({
-        let (writer, hits) = (Arc::clone(&writer), Arc::clone(&hits));
+        let (dsub, writer, hits) = (Arc::clone(&sub), Arc::clone(&writer), Arc::clone(&hits));
         async move {
             tokio::task::yield_now().await;
             if mode < 2 {
@@ -133,6 +137,19 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
                 if mode == 0 {
                     apply_pod(&writer, &tx, name, ready);
                 }
+            } else if mode == 4 {
+                let far = Instant::now() + Duration::from_secs(2);
+                let held = dsub
+                    .readiness_fallback_gate
+                    .acquire_until(far)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(55)).await;
+                writer.lock().unwrap().mark_watch_error();
+                drop(held);
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                assert_eq!(hits.load(Ordering::SeqCst), 0);
+                apply_pod(&writer, &tx, name, ready);
             } else {
                 tokio::time::timeout(Duration::from_secs(1), notify.notified())
                     .await
@@ -145,7 +162,7 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     });
 
     let res = wait_create_ip(&sub, id, &tgt(name, uid), Duration::from_secs(2)).await;
-    if res.is_err() || (mode >= 2 && hits.load(Ordering::SeqCst) == 0) {
+    if res.is_err() || (matches!(mode, 2 | 3) && hits.load(Ordering::SeqCst) == 0) {
         driver.abort();
     } else {
         driver.await?;
@@ -154,7 +171,7 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     let expected = Some((PodIp::parse("10.0.4.9")?, PodIpSource::Published));
     assert_eq!(
         (res, requests_matching(&log, &Method::GET).len()),
-        (expected, usize::from(mode != 0))
+        (expected, usize::from(!matches!(mode, 0 | 4)))
     );
     Ok(())
 }
@@ -372,14 +389,31 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     step!(far, started, unseen_503);
     step!(far, started, unseen_503);
     assert_eq!(requests_matching(&log, &Method::GET).len(), 3);
+    let held_q = gate.acquire_until(far).await.unwrap();
+    let mut queued = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
+    let (qres, ()) = tokio::join!(
+        sub.reresolve_post_ip_proxy_candidate(id, &target, far, started, &mut queued),
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            apply_pod(
+                &writer,
+                &tx,
+                name,
+                pod_with_rv(Some("10.0.4.1"), "100", false),
+            );
+            drop(held_q);
+        },
+    );
+    qres?;
+    assert_eq!(
+        (
+            queued.candidate,
+            requests_matching(&log, &Method::GET).len()
+        ),
+        (Some((ip1, PodIpSource::Published)), 3)
+    );
 
     // Carried pre-IP live GET rev 200 rejects reflector rev 110 (> initial 100) & stale/faulted Unschedulable.
-    apply_pod(
-        &writer,
-        &tx,
-        name,
-        pod_with_rv(Some("10.0.4.1"), "100", false),
-    );
     let mut carried = PostIpProxyState::new(&sub, &target, (ip3, PodIpSource::Published), &handoff);
     apply_pod(
         &writer,
