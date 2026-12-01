@@ -17,7 +17,7 @@ impl From<pplx_space_postgres_pool::DbError> for ResponseAdmissionError {
 }
 
 pub(crate) struct PublicResponseAdmission {
-    tx: Transaction<'static, Postgres>,
+    tx: Tx<'static>,
     org_id: OrgId,
     response: Option<serde_json::Value>,
 }
@@ -28,10 +28,10 @@ impl PublicOperationStore {
         org_id: OrgId,
         idempotency: &CreatePublicOperationIdempotency<'_>,
     ) -> Result<PublicResponseAdmission, ResponseAdmissionError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
         lock_idempotency_key(&mut tx, org_id, ApiProduct::Native, idempotency).await?;
         let row = operation_store::idempotency::find_live_native_reply(
-            &mut *tx,
+            &mut tx,
             idempotency.store_key(org_id),
         )
         .await?
@@ -73,7 +73,7 @@ impl PublicResponseAdmission {
         )
         .await?;
         operation_store::idempotency::insert_reply(
-            &mut *self.tx,
+            &mut self.tx,
             Uuid::now_v7(),
             ApiProduct::Native.as_str(),
             idempotency.store_key(self.org_id),

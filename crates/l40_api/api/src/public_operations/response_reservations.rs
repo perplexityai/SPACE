@@ -79,10 +79,10 @@ impl PublicOperationStore {
         idempotency: &CreatePublicOperationIdempotency<'_>,
         lifetime: Duration,
     ) -> Result<ResponseReservation, ResponseAdmissionError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
         lock_idempotency_key(&mut tx, org_id, api_product, idempotency).await?;
         let row = operation_store::idempotency::find_live_reservation(
-            &mut *tx,
+            &mut tx,
             api_product.as_str(),
             idempotency.store_key(org_id),
             lifetime.as_secs_f64(),
@@ -128,7 +128,7 @@ impl PublicOperationStore {
         .await?;
         let id = Uuid::now_v7();
         operation_store::idempotency::insert_reply(
-            &mut *tx,
+            &mut tx,
             id,
             api_product.as_str(),
             idempotency.store_key(org_id),
@@ -148,7 +148,7 @@ impl PublicOperationStore {
         response: serde_json::Value,
     ) -> Result<bool, sqlx::Error> {
         operation_store::idempotency::replace_recorded_reply(
-            &self.pool,
+            &self.db,
             reservation.0,
             &StoredReservation::RESERVED,
             &StoredReservation::Completed { response },
@@ -168,7 +168,7 @@ impl PublicOperationStore {
         known: serde_json::Value,
     ) -> Result<bool, sqlx::Error> {
         operation_store::idempotency::replace_recorded_reply(
-            &self.pool,
+            &self.db,
             reservation.0,
             &StoredReservation::RESERVED,
             &StoredReservation::Pending { known: Some(known) },
@@ -184,7 +184,7 @@ impl PublicOperationStore {
         reservation: ReservationId,
     ) -> Result<bool, sqlx::Error> {
         operation_store::idempotency::delete_recorded_reply(
-            &self.pool,
+            &self.db,
             reservation.0,
             &StoredReservation::RESERVED,
         )

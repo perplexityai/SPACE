@@ -3,11 +3,11 @@ use pplx_space_snapshot_model::SnapshotId;
 
 use std::time::Duration;
 
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{OperationId, OperationState};
 use pplx_space_public_operation_store as operation_store;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::LocalArtifactId;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
@@ -88,14 +88,14 @@ impl From<pplx_space_postgres_pool::DbError> for ForkOperationStoreError {
 }
 
 impl ForkOperationStore {
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(db: impl Into<Db>) -> Self {
         Self {
-            public_operations: PublicOperationStore::new(pool),
+            public_operations: PublicOperationStore::new(db),
         }
     }
 
-    pub(crate) fn pool(&self) -> &PgPool {
-        self.public_operations.pool()
+    pub(crate) fn db(&self) -> &Db {
+        self.public_operations.db()
     }
 
     pub async fn persist_payload(
@@ -148,7 +148,7 @@ impl ForkOperationStore {
         source_sandbox_id: SandboxId,
     ) -> Result<Option<(SnapshotId, Uuid)>, ForkOperationStoreError> {
         let artifact = pplx_space_snapshot_store::fork_source::suspended_artifact(
-            self.pool(),
+            self.db(),
             source_sandbox_id,
         )
         .await?;
@@ -167,9 +167,9 @@ impl ForkOperationStore {
         let lifecycle = payload
             .source_lifecycle()
             .ok_or(ForkOperationStoreError::InvalidCaptureWorkflow)?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.db().begin().await?;
         operation_store::operations::lock_fork_capture_leader(
-            &mut *tx,
+            &mut tx,
             &payload.source_sandbox_id().to_string(),
             generation,
         )
@@ -177,7 +177,7 @@ impl ForkOperationStore {
         // Forks of one source name it by either id form; see
         // `fork_operations::fork_operation_target_id`.
         let rows = operation_store::operations::active_forks_of_source(
-            &mut *tx,
+            &mut tx,
             operation.org_id,
             payload.source_sandbox_id(),
         )
@@ -212,7 +212,7 @@ impl ForkOperationStore {
             let leader_payload_json =
                 serde_json::to_value(ForkSandboxPayload::from_payload(leader_payload.clone()))?;
             let updated = operation_store::operations::set_active_fork_payload(
-                &mut *tx,
+                &mut tx,
                 operation.org_id,
                 leader,
                 leader_payload_json,
@@ -250,7 +250,7 @@ impl ForkOperationStore {
         expected_generation: i64,
         expected_lifecycle: ForkSourceLifecycle,
     ) -> Result<CaptureLeaderObservation, ForkOperationStoreError> {
-        let row = operation_store::operations::fork_state(self.pool(), org_id, leader_id).await?;
+        let row = operation_store::operations::fork_state(self.db(), org_id, leader_id).await?;
         let Some(operation_store::operations::ForkStateRow {
             state,
             payload_json: leader_json,
@@ -280,7 +280,7 @@ impl ForkOperationStore {
         storage_location_id: Uuid,
     ) -> Result<Option<String>, ForkOperationStoreError> {
         pplx_space_snapshot_store::storage_location::live_connection_string(
-            self.pool(),
+            self.db(),
             snapshot_id,
             storage_location_id,
         )
@@ -292,16 +292,16 @@ impl ForkOperationStore {
         &self,
         input: PrepareCopiedArtifact<'_>,
     ) -> Result<(), ForkOperationStoreError> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.db().begin().await?;
         pplx_space_snapshot_store::disk_artifact::insert_creating_fork_copy(
-            &mut *tx,
+            &mut tx,
             input.snapshot_id,
             input.owner_sandbox_id,
             input.org_id,
         )
         .await?;
         pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location(
-            &mut *tx,
+            &mut tx,
             input.storage_location_id,
             input.snapshot_id,
             input.destination_storage_uri,
@@ -319,7 +319,7 @@ impl ForkOperationStore {
         size_bytes: u64,
     ) -> Result<bool, ForkOperationStoreError> {
         pplx_space_snapshot_store::disk_artifact::mark_fork_copy_ready(
-            self.pool(),
+            self.db(),
             snapshot_id,
             owner_sandbox_id,
             i64::try_from(size_bytes).unwrap_or(i64::MAX),
@@ -335,7 +335,7 @@ impl ForkOperationStore {
         target_sandbox_id: SandboxId,
     ) -> Result<bool, ForkOperationStoreError> {
         pplx_space_snapshot_store::disk_artifact::rebind_fork_copy_owner(
-            self.pool(),
+            self.db(),
             snapshot_id,
             source_sandbox_id,
             target_sandbox_id,
@@ -349,21 +349,21 @@ impl ForkOperationStore {
         snapshot_id: SnapshotId,
         storage_location_id: Uuid,
     ) -> Result<(), ForkOperationStoreError> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.db().begin().await?;
         pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location(
-            &mut *tx,
+            &mut tx,
             snapshot_id,
             storage_location_id,
         )
         .await?;
-        pplx_space_snapshot_store::disk_artifact::delete_unlocated_fork_copy(&mut *tx, snapshot_id)
+        pplx_space_snapshot_store::disk_artifact::delete_unlocated_fork_copy(&mut tx, snapshot_id)
             .await?;
         tx.commit().await?;
         Ok(())
     }
 
     pub async fn user(&self, user_id: UserId) -> Result<Option<User>, ForkOperationStoreError> {
-        pplx_space_accounts_store::users::get_user(self.pool(), user_id)
+        pplx_space_accounts_store::users::get_user(self.db(), user_id)
             .await
             .map_err(Into::into)
     }
@@ -385,7 +385,7 @@ impl ForkOperationStore {
         local_artifact_id: LocalArtifactId,
     ) -> Result<Option<DurableForkArtifact>, ForkOperationStoreError> {
         let artifact = pplx_space_snapshot_store::disk_artifact::ready_for_local_id(
-            self.pool(),
+            self.db(),
             sandbox_id,
             local_artifact_id,
         )
@@ -399,7 +399,7 @@ impl ForkOperationStore {
         storage_location_id: Uuid,
     ) -> Result<Option<DurableForkArtifact>, ForkOperationStoreError> {
         let artifact = pplx_space_snapshot_store::disk_artifact::ready_at_location(
-            self.pool(),
+            self.db(),
             snapshot_id,
             storage_location_id,
         )

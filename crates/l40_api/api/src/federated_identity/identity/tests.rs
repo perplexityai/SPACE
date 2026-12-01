@@ -16,12 +16,14 @@ fn owner(issuer: &str, org: &str, subject: &str) -> TestResult<FederatedOwner> {
 async fn concurrent_materialization_converges_without_crossing_owner_namespaces() -> TestResult {
     let db = pg_test_db().await?;
     let owner = owner("example-issuer", "tenant", "subject")?;
+    let pool = pplx_space_postgres_pool::Db::from(db.pool.clone());
     let results =
-        futures_util::future::try_join_all((0..8).map(|_| materialize_owner(&db.pool, &owner)))
+        futures_util::future::try_join_all((0..8).map(|_| materialize_owner(&pool, &owner)))
             .await?;
     let first = results.first().ok_or("no materialization results")?;
     assert!(results.iter().all(|result| result == first));
-    let (user, org) = resolve_principal(&db.pool, &owner).await?;
+    let (user, org) =
+        resolve_principal(&pplx_space_postgres_pool::Db::from(db.pool.clone()), &owner).await?;
     assert_eq!(
         (user.id, org.id, user.email),
         (first.user_id, first.org_id, first.email.clone())
@@ -44,7 +46,11 @@ async fn concurrent_materialization_converges_without_crossing_owner_namespaces(
         (other_tenant, false),
         (other_issuer, false),
     ] {
-        let mapped = materialize_owner(&db.pool, &different).await?;
+        let mapped = materialize_owner(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            &different,
+        )
+        .await?;
         assert_eq!(mapped.org_id == first.org_id, same_org);
         assert_ne!(mapped.user_id, first.user_id);
     }
@@ -55,16 +61,19 @@ async fn concurrent_materialization_converges_without_crossing_owner_namespaces(
 async fn resolution_materializes_a_missing_subject_in_an_existing_organization() -> TestResult {
     let db = pg_test_db().await?;
     let owner = owner("example-issuer", "tenant", "subject")?;
-    let first = materialize_owner(&db.pool, &owner).await?;
+    let first =
+        materialize_owner(&pplx_space_postgres_pool::Db::from(db.pool.clone()), &owner).await?;
     sqlx::query(sql!("DELETE FROM users WHERE id = $1"))
         .bind(first.user_id)
         .execute(&db.pool)
         .await?;
-    let (user, org) = resolve_principal(&db.pool, &owner).await?;
+    let (user, org) =
+        resolve_principal(&pplx_space_postgres_pool::Db::from(db.pool.clone()), &owner).await?;
     assert_eq!(org.id, first.org_id);
     assert_eq!(user.org_id, first.org_id);
     assert_ne!(user.id, first.user_id);
-    let repeated = materialize_owner(&db.pool, &owner).await?;
+    let repeated =
+        materialize_owner(&pplx_space_postgres_pool::Db::from(db.pool.clone()), &owner).await?;
     assert_eq!(repeated.user_id, user.id);
     assert_eq!(repeated.email, user.email);
     Ok(())
@@ -87,7 +96,7 @@ async fn failed_subject_insert_rolls_back_the_new_organization() -> TestResult {
     .execute(&db.pool)
     .await?;
     let owner = owner("example-issuer", "rollback-tenant", "subject")?;
-    let error = materialize_owner(&db.pool, &owner)
+    let error = materialize_owner(&pplx_space_postgres_pool::Db::from(db.pool.clone()), &owner)
         .await
         .expect_err("the injected subject failure must abort materialization");
     assert!(matches!(error, MaterializeOwnerError::User(_)));

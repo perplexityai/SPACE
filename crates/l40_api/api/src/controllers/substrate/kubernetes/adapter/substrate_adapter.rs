@@ -928,7 +928,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
 
     async fn claim_admission_pool_slot(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut pplx_space_postgres_pool::Tx<'_>,
         template_release_id: Uuid,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
         self.execute_claim_admission_pool_slot(tx, template_release_id)

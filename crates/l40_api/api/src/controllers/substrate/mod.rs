@@ -1711,7 +1711,7 @@ pub trait SubstrateAdapter: Send + Sync {
     /// always miss.
     async fn claim_admission_pool_slot(
         &self,
-        _tx: &mut Transaction<'_, Postgres>,
+        _tx: &mut pplx_space_postgres_pool::Tx<'_>,
         _template_release_id: Uuid,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
         Ok(None)
@@ -3217,7 +3217,7 @@ impl SubstrateAdapter for Substrate {
 
     async fn claim_admission_pool_slot(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut pplx_space_postgres_pool::Tx<'_>,
         template_release_id: Uuid,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
         match &self.inner {

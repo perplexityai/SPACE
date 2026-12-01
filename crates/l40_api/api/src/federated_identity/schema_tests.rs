@@ -456,7 +456,7 @@ async fn federated_service_grant_upsert_skips_stale_renewals() -> TestResult {
 
     let stored_expiry = expiry_in_days(6)?;
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &FederatedServiceGrant::new(b"fresh-grant".to_vec(), stored_expiry)?,
@@ -471,7 +471,7 @@ async fn federated_service_grant_upsert_skips_stale_renewals() -> TestResult {
         (b"equal-expiry-grant".to_vec(), stored_expiry),
     ] {
         upsert_sandbox_federated_service_grant(
-            &db.pool,
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
             sandbox_id,
             &owner,
             &FederatedServiceGrant::new(blob, expiry)?,
@@ -515,7 +515,7 @@ async fn federated_service_grant_upsert_orders_by_issued_at_when_present() -> Te
 
     for grant in [&long_lived, &newer_shorter] {
         upsert_sandbox_federated_service_grant(
-            &db.pool,
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
             sandbox_id,
             &owner,
             grant,
@@ -533,7 +533,7 @@ async fn federated_service_grant_upsert_orders_by_issued_at_when_present() -> Te
     // And the reverse: an older mint arriving late is skipped even though it
     // outlives the stored grant.
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &long_lived,
@@ -560,7 +560,7 @@ async fn federated_service_grant_stamped_offer_replaces_an_unstamped_row() -> Te
     insert_federated_sandbox(&db.pool, sandbox_id).await?;
 
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &FederatedServiceGrant::new(b"legacy-unstamped".to_vec(), expiry_in_days(8)?)?,
@@ -574,7 +574,7 @@ async fn federated_service_grant_stamped_offer_replaces_an_unstamped_row() -> Te
         FederatedServiceGrant::new(b"stamped-offer".to_vec(), stamped_shorter_expiry)?
             .with_issued_at_unix(OffsetDateTime::now_utc().unix_timestamp())?;
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &stamped_shorter,
@@ -605,7 +605,7 @@ async fn federated_service_grant_unstamped_offer_never_displaces_a_stamped_row()
     let stamped = FederatedServiceGrant::new(b"stamped-stored".to_vec(), stamped_expiry)?
         .with_issued_at_unix(OffsetDateTime::now_utc().unix_timestamp())?;
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &stamped,
@@ -616,7 +616,7 @@ async fn federated_service_grant_unstamped_offer_never_displaces_a_stamped_row()
     let (_, _, stamped_updated_at, _) = stored_grant(&db.pool, sandbox_id).await?;
 
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &FederatedServiceGrant::new(b"unstamped-longer".to_vec(), expiry_in_days(8)?)?,
@@ -650,7 +650,7 @@ async fn federated_service_grant_skip_onto_expired_stored_grant_is_an_error() ->
     insert_federated_sandbox(&db.pool, sandbox_id).await?;
 
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &FederatedServiceGrant::new(b"stored-grant".to_vec(), expiry_in_days(8)?)?,
@@ -688,7 +688,7 @@ async fn federated_service_grant_skip_onto_expired_stored_grant_is_an_error() ->
         OffsetDateTime::now_utc() - time::Duration::hours(2),
     )?;
     let err = upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &older_offer,
@@ -716,7 +716,7 @@ async fn federated_service_grant_expired_offer_skips_over_a_valid_grant() -> Tes
     let sandbox_id = SandboxId::new();
     insert_federated_sandbox(&db.pool, sandbox_id).await?;
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &FederatedServiceGrant::new(b"valid-stored".to_vec(), expiry_in_days(8)?)?,
@@ -725,7 +725,7 @@ async fn federated_service_grant_expired_offer_skips_over_a_valid_grant() -> Tes
     )
     .await?;
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &FederatedServiceGrant::new(
@@ -753,7 +753,7 @@ async fn federated_service_grant_expired_offer_with_nothing_stored_fails() -> Te
     let sandbox_id = SandboxId::new();
     insert_federated_sandbox(&db.pool, sandbox_id).await?;
     let err = upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &FederatedServiceGrant::new(
@@ -784,7 +784,9 @@ async fn federated_service_grant_tx_survives_an_expired_offer() -> TestResult {
     let sandbox_id = SandboxId::new();
     insert_federated_sandbox(&db.pool, sandbox_id).await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = pplx_space_postgres_pool::Db::from(db.pool.clone())
+        .begin()
+        .await?;
     let err = upsert_sandbox_federated_service_grant_tx(
         &mut tx,
         sandbox_id,
@@ -834,7 +836,7 @@ async fn federated_service_grant_upsert_stores_the_provider_expiry() -> TestResu
 
     let expires_at = expiry_in_days(8)?;
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &FederatedServiceGrant::new(b"grant".to_vec(), expires_at)?,
@@ -860,7 +862,7 @@ async fn federated_service_grant_upsert_matches_request_owner_and_renews_grant()
     let second = FederatedServiceGrant::new(b"second-grant".to_vec(), renewed_expires_at)?;
 
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &first,
@@ -870,7 +872,7 @@ async fn federated_service_grant_upsert_matches_request_owner_and_renews_grant()
     .await?;
     let (_, _, first_updated_at, _) = stored_grant(&db.pool, sandbox_id).await?;
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &owner,
         &second,
@@ -900,7 +902,7 @@ async fn federated_service_grant_upsert_rejects_wrong_request_owner() -> TestRes
     insert_federated_sandbox(&db.pool, sandbox_id).await?;
 
     let err = upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         sandbox_id,
         &wrong_owner,
         &grant,

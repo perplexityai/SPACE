@@ -1817,7 +1817,11 @@ async fn egress_profile_header_applies_only_to_federated_creates(
         org_id: UpstreamOrgId::parse("example-org")?,
         subject_id: UpstreamSubjectId::parse("example-user")?,
     };
-    let materialized = crate::federated_identity::materialize_owner(&fixture.pool, &owner).await?;
+    let materialized = crate::federated_identity::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(fixture.pool.clone()),
+        &owner,
+    )
+    .await?;
     for federated in [false, true] {
         let user_id = if federated {
             materialized.user_id
@@ -1866,9 +1870,12 @@ async fn egress_profile_header_applies_only_to_federated_creates(
         assert_eq!(policy.allows_domain("sensor.example.test"), federated);
         assert!(!policy.allows_domain("unlisted.example.test"));
         assert_eq!(
-            crate::egress_profiles::load(&fixture.pool, sandbox_id)
-                .await?
-                .is_empty(),
+            crate::egress_profiles::load(
+                &pplx_space_postgres_pool::Db::from(fixture.pool.clone()),
+                sandbox_id
+            )
+            .await?
+            .is_empty(),
             !federated
         );
     }
@@ -6353,7 +6360,7 @@ async fn connect_renews_the_persisted_federated_grant() -> TestResult {
     let initial_expiry = now_unix + 3 * 24 * 3600;
     let fresher_expiry = now_unix + 7 * 24 * 3600;
     upsert_sandbox_federated_service_grant(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         fixture.sandbox_id,
         &fixture.owner,
         &FederatedServiceGrant::from_unix_expiry(b"initial-grant".to_vec(), initial_expiry)?,
@@ -6581,7 +6588,7 @@ async fn store_expired_federated_grant(
     .execute(pool)
     .await?;
     upsert_sandbox_federated_service_grant(
-        pool,
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
         fixture.sandbox_id,
         &fixture.owner,
         &FederatedServiceGrant::from_unix_expiry(b"stored-grant".to_vec(), now_unix + 24 * 3600)?
@@ -7665,7 +7672,11 @@ async fn ecw_fork_replay_survives_a_removed_egress_profile() -> TestResult {
         org_id: UpstreamOrgId::parse("fork-profile-org")?,
         subject_id: UpstreamSubjectId::parse("fork-profile-user")?,
     };
-    let materialized = crate::federated_identity::materialize_owner(&db.pool, &owner).await?;
+    let materialized = crate::federated_identity::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &owner,
+    )
+    .await?;
     let actor = user(&db.pool, materialized.user_id).await?;
     let source = SandboxId::new();
     SandboxSeed {

@@ -16,6 +16,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::routes::{self as routes, NativeOperation};
 
 /// Authenticated user, inserted into request extensions by the auth middleware.
@@ -91,12 +92,12 @@ async fn run_as_console_user(
 /// request without the console header authenticates with a session of a
 /// listed account as in password mode, and any other session is invalid.
 pub async fn require_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    let pool = &state.pool;
+    let db = &Db::from(state.pool.clone());
 
     if let Some(external_console) = &state.external_console {
         let method = request.method().clone();
         match external_console
-            .resolve(pool, &method, request.headers())
+            .resolve(db, &method, request.headers())
             .await
         {
             ExternalConsoleAuth::Principal(principal) => {
@@ -302,12 +303,12 @@ pub async fn require_native_auth(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let pool = &state.pool;
+    let db = &Db::from(state.pool.clone());
 
     if let Some(external_console) = &state.external_console {
         let method = request.method().clone();
         match external_console
-            .resolve(pool, &method, request.headers())
+            .resolve(db, &method, request.headers())
             .await
         {
             ExternalConsoleAuth::Principal(principal) => {
@@ -358,7 +359,7 @@ pub async fn require_native_auth(
     // A backend service has no session, so the same bearer slot also carries a
     // service credential. Sessions are tried first because they are the common
     // case; only a miss costs the second lookup.
-    match crate::auth::get_api_key_org(pool, token, ApiSurface::Native).await {
+    match crate::auth::get_api_key_org(db, token, ApiSurface::Native).await {
         Ok(Some(mut context)) => {
             let federated_owner = match native_federated_owner(&state, &context, request.headers())
             {
@@ -370,7 +371,7 @@ pub async fn require_native_auth(
             // integration key's tenant. The public router additionally enforces
             // subject scope before any sandbox/session/operation handler runs.
             if let Some(owner) = &federated_owner {
-                match crate::federated_identity::resolve_principal(pool, owner)
+                match crate::federated_identity::resolve_principal(db, owner)
                     .await
                     .map_err(federated_identity_error)
                 {
@@ -417,14 +418,14 @@ pub async fn require_e2b_api_key(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let pool = &state.pool;
+    let db = &Db::from(state.pool.clone());
     let key = api_key(request.headers());
 
     let Some(key) = key else {
         return E2bApiError::unauthorized().into_response();
     };
 
-    match crate::auth::get_api_key_org(pool, key, ApiSurface::Ecw).await {
+    match crate::auth::get_api_key_org(db, key, ApiSurface::Ecw).await {
         Ok(Some(context)) => {
             let identity = EcwCallerIdentity {
                 api_key_id: context.api_key.id,

@@ -162,7 +162,7 @@ pub(super) async fn note_node_template_deleted(
     }
 
     if let Err(error) = enqueue_node_reconcile_refs_and_trigger(
-        pool,
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
         node.id,
         &[ReconcileRef::full(ReconcileFacet::TemplateInventory)],
         ReconcileReason::ManualNodeReconcile,
@@ -289,7 +289,7 @@ pub async fn pull_node_template(
     match response {
         Ok(response) => {
             if let Err(err) = enqueue_node_reconcile_refs_and_trigger(
-                &state.pool,
+                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
                 target.id,
                 &[ReconcileRef::template_inventory(template_name)],
                 ReconcileReason::NodeTemplatePulled,

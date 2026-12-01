@@ -549,13 +549,13 @@ fn admitted_slot_matches_request(
     fields(result = tracing::field::Empty)
 )]
 pub(super) async fn claim_admission_pool_slot(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut pplx_space_postgres_pool::Tx<'_>,
     template_release_id: Uuid,
     namespace: &str,
 ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
     let claim_id = Uuid::now_v7();
     let slot = WarmPoolStore::claim_ready_slot_for_release(
-        &mut **tx,
+        &mut *tx,
         template_release_id,
         namespace,
         claim_id,

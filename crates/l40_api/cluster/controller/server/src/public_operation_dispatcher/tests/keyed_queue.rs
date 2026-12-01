@@ -1356,7 +1356,7 @@ async fn a_create_released_while_its_delete_commits_ends_canceled() -> TestResul
     // The delete is requested, but not yet committed, when the attempt ends.
     let mut requesting = db.pool.begin().await?;
     let (requested, _superseded) = pplx_space_api::public_operations::create_operation_tx(
-        &mut requesting,
+        &mut *requesting,
         pplx_space_api::public_operations::CreatePublicOperation {
             org_id,
             actor_user_id: None,

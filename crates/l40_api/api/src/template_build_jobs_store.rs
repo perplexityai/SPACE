@@ -1,14 +1,14 @@
 use std::str::FromStr;
 
 use pplx_space_accounts::{NodeId, OrgId, SystemPublicationGrantId, TenantPublicationGrantId};
+use pplx_space_postgres_pool::Db;
 use pplx_space_template_model::{BuildRunId, BuildRunIdParseError, TemplateName};
 use pplx_space_template_store::{build_base_grants, build_jobs, publication_grants, templates};
-use sqlx::PgPool;
 use time::OffsetDateTime;
 
 #[derive(Clone)]
 pub struct TemplateBuildJobsStore {
-    pool: PgPool,
+    db: Db,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -98,8 +98,8 @@ impl TemplateBuildJobsStoreError {
 }
 
 impl TemplateBuildJobsStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 
     pub(crate) async fn template_owner_matches(
@@ -107,7 +107,7 @@ impl TemplateBuildJobsStore {
         template_name: &TemplateName,
         org_id: OrgId,
     ) -> Result<bool, sqlx::Error> {
-        templates::not_owned_by_another_org(&self.pool, template_name, org_id)
+        templates::not_owned_by_another_org(&self.db, template_name, org_id)
             .await
             .map_err(sqlx::Error::from)
     }
@@ -124,15 +124,15 @@ impl TemplateBuildJobsStore {
         if grants.tenant_publication.is_some() && builder_node_id.is_none() {
             return Err(TemplateBuildJobsStoreError::BuilderIdentityRequired);
         }
-        if !templates::not_owned_by_another_org(&self.pool, template_name, org_id).await? {
+        if !templates::not_owned_by_another_org(&self.db, template_name, org_id).await? {
             return Err(TemplateBuildJobsStoreError::OwnershipConflict);
         }
         let daemon_job_id_text = daemon_job_id.to_string();
         let build_id = client_build_id.unwrap_or(&daemon_job_id_text);
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
         let recorded = build_jobs::record_accepted(
-            &mut *tx,
+            &mut tx,
             build_jobs::AcceptedBuild {
                 template: template_name,
                 build_id,
@@ -148,13 +148,13 @@ impl TemplateBuildJobsStore {
         }
         if let Some(builder_node_id) = builder_node_id {
             if let Some(base_grant) = grants.base {
-                Self::pin_base_grant(&mut *tx, base_grant, builder_node_id).await?;
+                Self::pin_base_grant(&mut tx, base_grant, builder_node_id).await?;
             }
             if let Some(publication_grant) = grants.tenant_publication {
                 // The pin has the same lifetime as the base grant's pin; other
                 // submissions' grants are untouched.
                 publication_grants::pin_tenant_to_builder(
-                    &mut *tx,
+                    &mut tx,
                     publication_grant,
                     builder_node_id,
                 )
@@ -182,9 +182,9 @@ impl TemplateBuildJobsStore {
         template_name: &TemplateName,
         base: &TemplateName,
     ) -> Result<BuildBaseGrantId, sqlx::Error> {
-        build_base_grants::delete_expired(&self.pool).await?;
+        build_base_grants::delete_expired(&self.db).await?;
         let grant = BuildBaseGrantId(uuid::Uuid::now_v7());
-        build_base_grants::insert(&self.pool, grant.as_uuid(), template_name, base, org_id).await?;
+        build_base_grants::insert(&self.db, grant.as_uuid(), template_name, base, org_id).await?;
         Ok(grant)
     }
 
@@ -201,9 +201,9 @@ impl TemplateBuildJobsStore {
         &self,
         template_name: &TemplateName,
     ) -> Result<SystemPublicationGrantId, TemplateBuildJobsStoreError> {
-        publication_grants::delete_expired_system(&self.pool).await?;
+        publication_grants::delete_expired_system(&self.db).await?;
         let grant = SystemPublicationGrantId::new();
-        publication_grants::insert_system(&self.pool, grant, template_name).await?;
+        publication_grants::insert_system(&self.db, grant, template_name).await?;
         Ok(grant)
     }
 
@@ -213,7 +213,7 @@ impl TemplateBuildJobsStore {
         &self,
         grant: SystemPublicationGrantId,
     ) -> Result<(), TemplateBuildJobsStoreError> {
-        publication_grants::delete_system(&self.pool, grant).await?;
+        publication_grants::delete_system(&self.db, grant).await?;
         Ok(())
     }
 
@@ -233,9 +233,9 @@ impl TemplateBuildJobsStore {
         org_id: OrgId,
         template_name: &TemplateName,
     ) -> Result<TenantPublicationGrantId, TemplateBuildJobsStoreError> {
-        publication_grants::delete_expired_tenant(&self.pool).await?;
+        publication_grants::delete_expired_tenant(&self.db).await?;
         let grant = TenantPublicationGrantId::new();
-        publication_grants::insert_tenant(&self.pool, grant, template_name, org_id).await?;
+        publication_grants::insert_tenant(&self.db, grant, template_name, org_id).await?;
         Ok(grant)
     }
 
@@ -245,7 +245,7 @@ impl TemplateBuildJobsStore {
         &self,
         grant: TenantPublicationGrantId,
     ) -> Result<(), TemplateBuildJobsStoreError> {
-        publication_grants::delete_tenant(&self.pool, grant).await?;
+        publication_grants::delete_tenant(&self.db, grant).await?;
         Ok(())
     }
 
@@ -269,11 +269,11 @@ impl TemplateBuildJobsStore {
         template_name: &TemplateName,
         build_id: &str,
     ) -> Result<Option<BuildJob>, TemplateBuildJobsStoreError> {
-        if !templates::not_owned_by_another_org(&self.pool, template_name, org_id).await? {
+        if !templates::not_owned_by_another_org(&self.db, template_name, org_id).await? {
             return Ok(None);
         }
         let daemon_job_id =
-            build_jobs::daemon_job_id(&self.pool, template_name, build_id, org_id).await?;
+            build_jobs::daemon_job_id(&self.db, template_name, build_id, org_id).await?;
 
         daemon_job_id
             .map(|job_id| {
@@ -287,7 +287,7 @@ impl TemplateBuildJobsStore {
         &self,
         daemon_job_id: BuildRunId,
     ) -> Result<Option<NodeId>, TemplateBuildJobsStoreError> {
-        build_jobs::builder_node(&self.pool, daemon_job_id)
+        build_jobs::builder_node(&self.db, daemon_job_id)
             .await
             .map_err(Into::into)
     }
@@ -300,7 +300,7 @@ impl TemplateBuildJobsStore {
         template_name: &TemplateName,
         limit: u32,
     ) -> Result<Vec<RecordedBuild>, TemplateBuildJobsStoreError> {
-        let rows = build_jobs::recent_accepted(&self.pool, template_name, limit).await?;
+        let rows = build_jobs::recent_accepted(&self.db, template_name, limit).await?;
         rows.into_iter()
             .map(|row| {
                 Ok(RecordedBuild {
@@ -319,11 +319,11 @@ impl TemplateBuildJobsStore {
         build_id: &str,
         spec: BuildSpec,
     ) -> Result<(), TemplateBuildJobsStoreError> {
-        if !templates::not_owned_by_another_org(&self.pool, template_name, org_id).await? {
+        if !templates::not_owned_by_another_org(&self.db, template_name, org_id).await? {
             return Err(TemplateBuildJobsStoreError::OwnershipConflict);
         }
         let recorded = build_jobs::record_spec(
-            &self.pool,
+            &self.db,
             template_name,
             build_id,
             org_id,
@@ -347,10 +347,10 @@ impl TemplateBuildJobsStore {
         template_name: &TemplateName,
         build_id: &str,
     ) -> Result<Option<BuildSpec>, TemplateBuildJobsStoreError> {
-        if !templates::not_owned_by_another_org(&self.pool, template_name, org_id).await? {
+        if !templates::not_owned_by_another_org(&self.db, template_name, org_id).await? {
             return Ok(None);
         }
-        let row = build_jobs::spec(&self.pool, template_name, build_id, org_id).await?;
+        let row = build_jobs::spec(&self.db, template_name, build_id, org_id).await?;
 
         row.map(|row| {
             Ok(BuildSpec {

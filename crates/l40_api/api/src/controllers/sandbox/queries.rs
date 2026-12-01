@@ -948,7 +948,7 @@ impl SandboxController {
         grant: &crate::federated_identity::FederatedServiceGrant,
     ) -> Result<(), ControllerError> {
         crate::federated_identity::upsert_sandbox_federated_service_grant(
-            pool,
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
             sandbox_id,
             owner,
             grant,
@@ -1144,7 +1144,7 @@ impl SandboxController {
     /// [`SubstrateAdapter::claim_admission_pool_slot`].
     pub async fn claim_admission_pool_slot(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut pplx_space_postgres_pool::Tx<'_>,
         template_release_id: Uuid,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
         self.substrate
@@ -1260,9 +1260,12 @@ impl SandboxController {
         let template = template_name.as_str();
         let sandbox_uuid = sandbox_id;
         let create_owner = match federated_owner {
-            Some(owner) => crate::federated_identity::materialize_owner(pool, owner)
-                .await?
-                .into(),
+            Some(owner) => crate::federated_identity::materialize_owner(
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
+                owner,
+            )
+            .await?
+            .into(),
             None => SandboxCreateOwner::local(actor),
         };
         let resolved_template = self
@@ -1547,7 +1550,7 @@ impl SandboxController {
                 .await
                 .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
                 crate::federated_identity::upsert_sandbox_federated_service_grant_tx(
-                    &mut tx,
+                    &mut *tx,
                     sandbox_uuid,
                     owner,
                     grant,
@@ -3276,7 +3279,7 @@ async fn upsert_pooled_federated_service_grant(
     match (input.federated_owner, input.federated_service_grant) {
         (Some(owner), Some(grant)) => {
             crate::federated_identity::upsert_sandbox_federated_service_grant_tx(
-                tx,
+                &mut **tx,
                 sandbox_uuid,
                 owner,
                 grant,
@@ -3311,7 +3314,7 @@ async fn enqueue_pooled_network_policy_reconcile_if_needed(
         sandbox_id,
     ))];
     enqueue_node_reconcile_refs_and_trigger_tx(
-        tx,
+        &mut **tx,
         active_node_id,
         &refs,
         ReconcileReason::SandboxNetworkPolicyUpdated,

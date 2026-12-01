@@ -2568,7 +2568,7 @@ impl SubstrateSink {
         // HTTP wake path's `reconcile_open_sandbox_port_exposures_best_effort`.
         // Best-effort: log on failure but don't fail the restore.
         if let Err(err) = enqueue_sandbox_reconcile(
-            &self.pool,
+            &pplx_space_postgres_pool::Db::from(self.pool.clone()),
             sandbox_id,
             &[ReconcileRef::sandbox_desired_state(sandbox_id_typed)],
         )

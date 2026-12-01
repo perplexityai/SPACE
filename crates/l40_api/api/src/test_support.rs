@@ -287,17 +287,21 @@ pub(crate) async fn insert_tag(
 /// start `request`, returning once the request's first read of that table
 /// waits on the lock. Its earlier reads have run; it finishes after `lock`'s
 /// transaction ends, so what that transaction commits is what it reads next.
-pub(crate) async fn start_a_request_blocked_on_operations<T: Send + 'static>(
+pub(crate) async fn start_a_request_blocked_on_operations<C, T: Send + 'static>(
     pool: &PgPool,
-    lock: &mut sqlx::PgConnection,
+    lock: &mut C,
     request: impl std::future::Future<Output = T> + Send + 'static,
-) -> pplx_space_db_test_fixtures::TestDbResult<tokio::task::JoinHandle<T>> {
+) -> pplx_space_db_test_fixtures::TestDbResult<tokio::task::JoinHandle<T>>
+where
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+{
+    use pplx_space_postgres_pool::Executor as _;
     use pplx_space_sql_locator::sql;
 
     sqlx::query(sql!(
         "LOCK TABLE public_operations IN ACCESS EXCLUSIVE MODE"
     ))
-    .execute(&mut *lock)
+    .execute((&mut *lock).into_sqlx())
     .await?;
     let request = tokio::spawn(request);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -326,15 +330,19 @@ pub(crate) async fn start_a_request_blocked_on_operations<T: Send + 'static>(
 /// the request under test queued behind it. `holder` is usually inside a
 /// transaction, where `pg_stat_activity` keeps the snapshot of its first
 /// read, so each poll clears it to see backends that connected since.
-pub(crate) async fn wait_until_blocked_by(
-    holder: &mut sqlx::PgConnection,
-) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+pub(crate) async fn wait_until_blocked_by<C>(
+    holder: &mut C,
+) -> pplx_space_db_test_fixtures::TestDbResult<()>
+where
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+{
+    use pplx_space_postgres_pool::Executor as _;
     use pplx_space_sql_locator::sql;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         sqlx::query(sql!("SELECT pg_stat_clear_snapshot()"))
-            .execute(&mut *holder)
+            .execute((&mut *holder).into_sqlx())
             .await?;
         let blocked: bool = sqlx::query_scalar(sql!(
             "SELECT EXISTS (
@@ -343,7 +351,7 @@ pub(crate) async fn wait_until_blocked_by(
                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
              )"
         ))
-        .fetch_one(&mut *holder)
+        .fetch_one((&mut *holder).into_sqlx())
         .await?;
         if blocked {
             return Ok(());
@@ -463,7 +471,7 @@ pub(crate) async fn finish_create_while_a_request_reads_operations<T: Send + 'st
     // Outside the pool, which the request and the wait draw on.
     let mut connection = PgConnection::connect_with(&pool.connect_options()).await?;
     let mut lock = connection.begin().await?;
-    let request = start_a_request_blocked_on_operations(pool, &mut lock, request).await?;
+    let request = start_a_request_blocked_on_operations(pool, &mut *lock, request).await?;
     record_the_row_and_succeed(&mut lock, create, sandbox_id).await?;
     lock.commit().await?;
     connection.close().await?;
@@ -537,7 +545,7 @@ pub(crate) async fn seed_sandbox(
     seed: SandboxSeed<'_>,
 ) -> pplx_space_db_test_fixtures::TestDbResult<()> {
     let mut tx = pool.begin().await?;
-    seed_sandbox_in(&mut tx, seed).await?;
+    seed_sandbox_in(&mut *tx, seed).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -563,10 +571,13 @@ pub(crate) async fn seed_sandbox(
 /// leave the row unplaced. A row the create finishes on a node has no
 /// `target_node_id`, and a `created` row keeps the node it rolled back from as
 /// its `target_node_id`.
-pub(crate) async fn seed_sandbox_in(
-    connection: &mut sqlx::PgConnection,
+pub(crate) async fn seed_sandbox_in<C>(
+    connection: &mut C,
     seed: SandboxSeed<'_>,
-) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+) -> pplx_space_db_test_fixtures::TestDbResult<()>
+where
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+{
     use pplx_space_sandbox_model::SandboxLifecycle as L;
     use pplx_space_sandbox_store::{StoredSandboxLifecycle as Stored, action_stamp, create};
 
@@ -727,10 +738,13 @@ pub(crate) async fn seed_sandbox_in(
 
 /// Record a running execution of `sandbox_id`, generation 1, and claim its
 /// suspend from `started`, as a Kubernetes suspend does.
-async fn claim_suspend_of_running_execution(
-    connection: &mut sqlx::PgConnection,
+async fn claim_suspend_of_running_execution<C>(
+    connection: &mut C,
     sandbox_id: pplx_space_sandbox_model::SandboxId,
-) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+) -> pplx_space_db_test_fixtures::TestDbResult<()>
+where
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+{
     let (_, pod_uid) = record_running_execution(connection, sandbox_id).await?;
     if !pplx_space_sandbox_store::suspend::claim(
         &mut *connection,
@@ -748,10 +762,13 @@ async fn claim_suspend_of_running_execution(
 
 /// Record a running execution of `sandbox_id`, generation 1, with its pod's
 /// UID and IP, and return the pod's name and UID.
-async fn record_running_execution(
-    connection: &mut sqlx::PgConnection,
+async fn record_running_execution<C>(
+    connection: &mut C,
     sandbox_id: pplx_space_sandbox_model::SandboxId,
-) -> pplx_space_db_test_fixtures::TestDbResult<(String, pplx_space_k8s_ids::PodUid)> {
+) -> pplx_space_db_test_fixtures::TestDbResult<(String, pplx_space_k8s_ids::PodUid)>
+where
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+{
     use pplx_space_sandbox_store::k8s_executions::{claim, materialize};
 
     let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
@@ -777,10 +794,13 @@ async fn record_running_execution(
 /// quarantine the row as the Kubernetes orphan reconciler does when that
 /// execution's pod is gone and nothing proves the sandbox recoverable: it
 /// leaves the row `quarantined` and unplaced, with no active or target node.
-async fn quarantine_orphaned_running_execution(
-    connection: &mut sqlx::PgConnection,
+async fn quarantine_orphaned_running_execution<C>(
+    connection: &mut C,
     sandbox_id: pplx_space_sandbox_model::SandboxId,
-) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+) -> pplx_space_db_test_fixtures::TestDbResult<()>
+where
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+{
     let (pod_name, pod_uid) = record_running_execution(connection, sandbox_id).await?;
     pplx_space_sandbox_store::orphan::quarantine_orphan(
         &mut *connection,
@@ -803,10 +823,13 @@ async fn quarantine_orphaned_running_execution(
 
 /// Fail unless `seed`'s row holds its lifecycle, for the writers that report
 /// no match of their own.
-async fn check_seeded(
-    connection: &mut sqlx::PgConnection,
+async fn check_seeded<C>(
+    connection: &mut C,
     seed: SandboxSeed<'_>,
-) -> pplx_space_db_test_fixtures::TestDbResult<()> {
+) -> pplx_space_db_test_fixtures::TestDbResult<()>
+where
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+{
     let lifecycle = pplx_space_sandbox_store::get(&mut *connection, seed.id)
         .await?
         .map(|record| record.lifecycle);

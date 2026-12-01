@@ -130,9 +130,12 @@ async fn disabled_password_markers_reject_login_and_existing_sessions() -> TestR
             Err(super::AuthRouteError::InvalidCredentials)
         ));
         assert!(
-            crate::auth::get_session_user(&db.pool, &login.token)
-                .await?
-                .is_none()
+            crate::auth::get_session_user(
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                &login.token
+            )
+            .await?
+            .is_none()
         );
     }
     Ok(())
@@ -196,9 +199,12 @@ async fn federated_user_rejects_password_login_and_existing_sessions() -> TestRe
     .execute(&db.pool)
     .await?;
     assert!(
-        crate::auth::get_session_user(&db.pool, &raw_token)
-            .await?
-            .is_none()
+        crate::auth::get_session_user(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            &raw_token
+        )
+        .await?
+        .is_none()
     );
     Ok(())
 }

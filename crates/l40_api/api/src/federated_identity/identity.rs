@@ -3,8 +3,7 @@
 use super::{FederatedOwner, store};
 use crate::models::{Organization, User};
 use pplx_space_accounts::{OrgId, UserId};
-use pplx_space_postgres_pool::DbError;
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FederatedOwnerRecord {
@@ -62,17 +61,17 @@ pub(crate) enum ResolvePrincipalError {
 /// Resolve the effective principal. Existing mappings take a read-only path:
 /// repeated authentication must not rewrite or lock the tenant's identity rows.
 pub(crate) async fn resolve_principal(
-    pool: &PgPool,
+    db: &Db,
     owner: &FederatedOwner,
 ) -> Result<(User, Organization), ResolvePrincipalError> {
-    if let Some(found) = store::find_federated_user_org(pool, owner)
+    if let Some(found) = store::find_federated_user_org(db, owner)
         .await
         .map_err(ResolvePrincipalError::Lookup)?
     {
         return Ok(found);
     }
-    let effective = materialize_owner(pool, owner).await?;
-    store::get_user_org(pool, effective.user_id)
+    let effective = materialize_owner(db, owner).await?;
+    store::get_user_org(db, effective.user_id)
         .await
         .map_err(ResolvePrincipalError::Reload)
 }
@@ -80,17 +79,12 @@ pub(crate) async fn resolve_principal(
 /// Atomically materialize the organization and subject. This transaction commits
 /// independently of any later sandbox creation; it never persists grant material.
 pub(crate) async fn materialize_owner(
-    pool: &PgPool,
+    db: &Db,
     owner: &FederatedOwner,
 ) -> Result<FederatedOwnerRecord, MaterializeOwnerError> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|error| MaterializeOwnerError::Begin(DbError::from(error)))?;
+    let mut tx = db.begin().await.map_err(MaterializeOwnerError::Begin)?;
     let result = store::materialize_owner_in_tx(&mut tx, owner).await?;
-    tx.commit()
-        .await
-        .map_err(|error| MaterializeOwnerError::Commit(DbError::from(error)))?;
+    tx.commit().await.map_err(MaterializeOwnerError::Commit)?;
     Ok(result)
 }
 

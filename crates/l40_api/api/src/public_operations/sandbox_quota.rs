@@ -64,9 +64,8 @@ use std::time::Duration;
 
 use crate::metrics::operations as metrics;
 use pplx_space_accounts::{OrgId, UserId};
-use pplx_space_postgres_pool::{DbError, DbErrorKind, TxSettings as _};
+use pplx_space_postgres_pool::{DbError, DbErrorKind, Tx};
 use pplx_space_public_operation_store::quota::{self, SandboxesHeld};
-use sqlx::{Postgres, Transaction};
 
 use super::{
     ApiProduct, ObservePublicOperationIdempotency, PublicOperationAdmission,
@@ -320,26 +319,26 @@ impl PublicOperationAdmission {
 }
 
 async fn lock_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     id: uuid::Uuid,
     seed: i64,
     mode: LockMode,
 ) -> Result<(), DbError> {
     match mode {
-        LockMode::Shared => quota::lock_quota_shared(&mut **tx, id, seed).await,
-        LockMode::Exclusive => quota::lock_quota_exclusive(&mut **tx, id, seed).await,
+        LockMode::Shared => quota::lock_quota_shared(&mut *tx, id, seed).await,
+        LockMode::Exclusive => quota::lock_quota_exclusive(&mut *tx, id, seed).await,
     }
 }
 
 /// Count with `pplx_space_public_operation_store::quota::SANDBOXES_HELD`;
 /// see there for what is counted.
 async fn sandboxes_held_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     org_id: OrgId,
     subject_id: Option<UserId>,
 ) -> Result<SandboxesHeld, sqlx::Error> {
     pplx_space_public_operation_store::quota::sandboxes_held(
-        &mut **tx,
+        &mut *tx,
         org_id,
         subject_id,
         ApiProduct::Native.as_str(),

@@ -317,7 +317,7 @@ async fn enqueue_open_port_exposure_reconcile(pool: &PgPool, sandbox_id: Sandbox
         return;
     }
     match crate::reconcile_queue::enqueue_sandbox_reconcile_and_trigger(
-        pool,
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
         sandbox_id,
         &[crate::reconcile_queue::ReconcileRef::sandbox_desired_state(
             sandbox_id,

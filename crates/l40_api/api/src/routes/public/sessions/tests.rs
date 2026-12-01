@@ -2027,7 +2027,7 @@ mod not_running {
             .await?;
         let mut holder = observer.begin().await?;
         crate::public_operations::lock_active_sandbox_operation(
-            &mut holder,
+            &mut *holder,
             org_id,
             OperationKind::WakeSandbox,
             &target_id,

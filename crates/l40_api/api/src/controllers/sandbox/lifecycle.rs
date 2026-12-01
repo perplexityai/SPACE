@@ -302,7 +302,12 @@ async fn finalize_sandbox_db_delete_user_initiated_resilient(
     let mut delay_ms = FINALIZE_SANDBOX_DB_DELETE_BASE_DELAY_MS;
 
     for attempt in 1..=FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS {
-        match finalize_sandbox_db_delete_user_initiated(pool, sandbox_id).await {
+        match finalize_sandbox_db_delete_user_initiated(
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            sandbox_id,
+        )
+        .await
+        {
             Ok(()) => return Ok(()),
             Err(FinalizeSandboxDbDeleteError::Db(err))
                 if attempt < FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS =>

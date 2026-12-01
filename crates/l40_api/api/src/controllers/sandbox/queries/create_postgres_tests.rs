@@ -828,9 +828,12 @@ async fn mapped_federated_owner(
     pool: &PgPool,
     owner: &FederatedOwner,
 ) -> TestResult<SandboxCreateOwner> {
-    Ok(crate::federated_identity::materialize_owner(pool, owner)
-        .await?
-        .into())
+    Ok(crate::federated_identity::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        owner,
+    )
+    .await?
+    .into())
 }
 
 /// Grant expiries are set by the credential provider and stored verbatim, and the table
