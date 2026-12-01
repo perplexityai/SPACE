@@ -52,6 +52,14 @@ pub(super) struct SubstrateBudgets {
     /// Maximum duration of a direct pod GET during IP readiness, further
     /// clamped to the time left in that phase.
     pub(super) readiness_pod_get: Duration,
+    /// [`super::READINESS_QUIET_REFLECTOR`]: how long a faulted or re-listing
+    /// pod reflector watch stays quiet before readiness opens gated fallback
+    /// `GET /pods/{name}` reads.
+    pub(super) readiness_quiet_reflector: Duration,
+    /// [`super::READINESS_UNSEEN_POD_FALLBACK`]: grace window for a newly
+    /// created pod to enter the reflector store on a healthy watch before
+    /// readiness issues a single fallback `GET /pods/{name}`.
+    pub(super) readiness_unseen_pod_fallback: Duration,
     /// [`super::execution::RETRY_DEFERRAL_GRACE`]: how long a caller under
     /// the dispatcher's retry deferral keeps retrying a fenced restore claim
     /// in place before it hands the wait back.
@@ -73,6 +81,8 @@ impl SubstrateBudgets {
         // Leave headroom for a slow single-object read without letting it
         // displace the watch that can observe readiness independently.
         readiness_pod_get: Duration::from_secs(5),
+        readiness_quiet_reflector: super::READINESS_QUIET_REFLECTOR,
+        readiness_unseen_pod_fallback: super::READINESS_UNSEEN_POD_FALLBACK,
         retry_deferral_grace: super::execution::RETRY_DEFERRAL_GRACE,
     };
 

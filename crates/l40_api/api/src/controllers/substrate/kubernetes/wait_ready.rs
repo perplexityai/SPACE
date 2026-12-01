@@ -1,21 +1,32 @@
 mod connected_command_ready;
+mod fallback_gate;
+mod proxy_reresolve;
 #[cfg(test)]
 mod tests;
 
 pub(super) use connected_command_ready::CommandReadyPod;
 #[cfg(test)]
 pub(super) use connected_command_ready::ConnectedCommandReadiness;
+pub(in crate::controllers::substrate::kubernetes) use fallback_gate::{
+    ReadinessFallbackGate, ReadinessFallbackPermit,
+};
 
+use super::pod_ops::ReadinessFallback;
 use super::store::PlacementRetryDisposition;
 use super::support::*;
 use super::*;
+use proxy_reresolve::PostIpProxyState;
 
 const LOG_TARGET: &str = module_path!();
-/// Grace window for a newly created pod to enter the shared reflector store
-/// while the reflector watch reports healthy before falling back to a bounded
-/// direct `GET /pods/{name}`. Once the pod is observed in the reflector store,
-/// healthy readiness waits strictly on `PodEvents` without polling `GET`.
-const UNSEEN_POD_FALLBACK_DELAY: Duration = Duration::from_secs(5);
+
+type BoxedReadinessFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, SubstrateError>> + Send + 'a>>;
+
+fn cached_settles_pre_ip(pod: &SandboxPodView, alive_ok: bool) -> bool {
+    let alive = terminal_pod_phase(pod).is_none();
+    (alive && (assigned_pod_ip(pod).ok().flatten().is_some() || alive_ok))
+        || unbound_unschedulable_message(pod).is_some()
+}
 
 enum PodEventWake {
     Signal,
@@ -63,14 +74,87 @@ impl KubernetesSubstrate {
         }
     }
 
+    pub(super) fn pod_reflector_degrade_at(
+        &self,
+        now: Instant,
+        channel_closed: bool,
+        fallback_since: &mut Option<Instant>,
+    ) -> Option<Instant> {
+        if let Some(since) = self.pod_client_index.unhealthy_since() {
+            *fallback_since = None;
+            return Some(since + self.budgets.readiness_quiet_reflector);
+        }
+        if !self.pod_reflector_ready.is_ready() {
+            let since = *fallback_since.get_or_insert(now);
+            return Some(since + self.budgets.readiness_quiet_reflector);
+        }
+        if channel_closed || self.pod_events.is_closed() {
+            // Static test substrates (`PodEvents::for_test()`) start closed with no watch fault.
+            let since = *fallback_since.get_or_insert(now);
+            return Some(since + self.budgets.reflector_wait);
+        }
+        *fallback_since = None;
+        None
+    }
+
+    async fn gated_fallback_resolve_pod_ip_for_readiness(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'_>,
+        deadline: Instant,
+        for_terminal_or_absent: bool,
+        observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
+        (rx, closed): (
+            &mut tokio::sync::broadcast::Receiver<pod_reflector::PodEventSignal>,
+            &mut bool,
+        ),
+    ) -> Result<Option<ReadinessFallback>, SubstrateError> {
+        let acquire = self.readiness_fallback_gate.acquire_until(deadline);
+        tokio::pin!(acquire);
+        let permit = loop {
+            if *closed {
+                break acquire.await;
+            }
+            tokio::select! {
+                biased;
+                wake = Self::recv_relevant_pod_event(rx, target.pod_name, deadline) => match wake {
+                    PodEventWake::Signal => {
+                        let cached = self
+                            .lookup_sandbox_pod(target.pod_name)
+                            .filter(|pod| target.names(pod));
+                        let alive_ok = for_terminal_or_absent || self.pod_reflector_watch_healthy();
+                        if cached.as_deref().is_some_and(|pod| cached_settles_pre_ip(pod, alive_ok)) {
+                            return Ok(None);
+                        }
+                    }
+                    PodEventWake::TimedOut => break None,
+                    PodEventWake::Closed => *closed = true,
+                },
+                permit = &mut acquire => break permit,
+            }
+        };
+        let Some(permit) = permit else {
+            return Ok(Some(ReadinessFallback::TimedOut));
+        };
+        self.fallback_resolve_pod_ip_for_readiness(
+            sandbox_id,
+            target,
+            (deadline, false),
+            &permit,
+            observed,
+        )
+        .await
+        .map(Some)
+    }
+
     /// Wait on the shared pod reflector until Kubernetes publishes `target`'s
     /// IP, sending scheduled views of `target` to `observed` once placement is
     /// recorded so [`Self::node_reported_pod_ip`] can race ahead of kubelet.
     /// Bounded `GET /pods/{name}` fallback resolution (including terminal or
-    /// absence reconciliation) runs only when the reflector watch is unhealthy,
-    /// when a previously cached pod disappears or turns terminal, or when a
-    /// newly created pod never enters the store within
-    /// [`UNSEEN_POD_FALLBACK_DELAY`].
+    /// absence reconciliation) runs only when the reflector watch stays
+    /// unhealthy past `readiness_quiet_reflector`, when a previously cached pod
+    /// disappears or turns terminal, or once when a newly created pod never
+    /// enters the store within `readiness_unseen_pod_fallback`.
     async fn reflect_until_pod_ip_assigned(
         &self,
         sandbox_id: SandboxId,
@@ -86,10 +170,12 @@ impl KubernetesSubstrate {
         let mut channel_closed = self.pod_events.is_closed();
         let mut rx = self.pod_events.subscribe();
         let started_at = Instant::now();
-        let unseen_fallback_at = started_at + UNSEEN_POD_FALLBACK_DELAY;
+        let unseen_fallback_at = started_at + self.budgets.readiness_unseen_pod_fallback;
         let mut seen_in_store = false;
         let mut verified_terminal_or_absent = false;
+        let (mut missing_checked_alive, mut unseen_done) = (false, false);
         let mut terminal_retry_at: Option<Instant> = None;
+        let mut fallback_since: Option<Instant> = None;
         let mut in_degraded_mode = false;
         let mut fallback_polled = false;
         let mut next_fallback_at: Option<Instant> = None;
@@ -100,6 +186,7 @@ impl KubernetesSubstrate {
             match self.lookup_sandbox_pod(pod_name) {
                 Some(pod) if target.names(&pod) => {
                     seen_in_store = true;
+                    missing_checked_alive = false;
                     if let Some(message) = unbound_unschedulable_message(&pod) {
                         return Err(SubstrateError::Unschedulable {
                             message: format!("sandbox pod is unschedulable: {message}"),
@@ -159,80 +246,37 @@ impl KubernetesSubstrate {
                 }
                 Some(_) => {}
                 None if seen_in_store => {
-                    unverified_terminal_or_absent = !verified_terminal_or_absent;
+                    unverified_terminal_or_absent =
+                        !verified_terminal_or_absent && !missing_checked_alive;
                 }
                 None => {}
-            }
-
-            if unverified_terminal_or_absent
-                && terminal_retry_at.is_none_or(|due| Instant::now() >= due)
-            {
-                fallback_polled = true;
-                match self
-                    .fallback_resolve_pod_ip_for_readiness(sandbox_id, target, deadline, observed)
-                    .await?
-                {
-                    PodGet::Observed(Some(resolved)) => {
-                        return Ok(Some((resolved, "fallback_get")));
-                    }
-                    PodGet::Observed(None) => {
-                        verified_terminal_or_absent = true;
-                        unverified_terminal_or_absent = false;
-                        terminal_retry_at = None;
-                        next_fallback_at = None;
-                    }
-                    PodGet::TimedOut => {
-                        let retry_at =
-                            deadline.min(Instant::now() + start_wait_poll_interval(started_at));
-                        terminal_retry_at = Some(retry_at);
-                        next_fallback_at = Some(retry_at);
-                    }
-                }
-                if let Some(pod) = observed.borrow().as_ref() {
-                    placed_node = assigned_pod_node_name(pod).map(str::to_owned);
-                }
             }
 
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let healthy = !channel_closed && self.pod_reflector_watch_healthy();
-            if !healthy {
-                if !in_degraded_mode {
-                    in_degraded_mode = true;
-                    let delay = if fallback_polled {
-                        start_wait_poll_interval(started_at)
-                    } else {
-                        self.budgets.reflector_wait
-                    };
-                    let degraded_due = deadline.min(now + delay);
-                    next_fallback_at =
-                        Some(next_fallback_at.map_or(degraded_due, |due| due.min(degraded_due)));
-                } else if next_fallback_at.is_none() {
-                    next_fallback_at =
-                        Some(deadline.min(now + start_wait_poll_interval(started_at)));
-                }
-            } else if seen_in_store && !unverified_terminal_or_absent {
-                in_degraded_mode = false;
+            let deg_at = self.pod_reflector_degrade_at(now, channel_closed, &mut fallback_since);
+            if unverified_terminal_or_absent {
+                next_fallback_at = Some(deadline.min(terminal_retry_at.unwrap_or(now)));
+            } else if verified_terminal_or_absent {
                 next_fallback_at = None;
-            } else if seen_in_store {
-                in_degraded_mode = false;
-                next_fallback_at = terminal_retry_at;
-            } else {
-                if in_degraded_mode {
-                    in_degraded_mode = false;
-                    if !fallback_polled {
-                        next_fallback_at = None;
-                    }
+            } else if let Some(deg_due) = deg_at {
+                missing_checked_alive = false;
+                let floor = if fallback_polled {
+                    now + start_wait_poll_interval(started_at)
+                } else {
+                    now
+                };
+                if !in_degraded_mode || next_fallback_at.is_none() {
+                    in_degraded_mode = true;
+                    next_fallback_at = Some(deadline.min(deg_due.max(floor)));
                 }
-                next_fallback_at.get_or_insert_with(|| {
-                    if fallback_polled {
-                        deadline.min(now + start_wait_poll_interval(started_at))
-                    } else {
-                        deadline.min(unseen_fallback_at)
-                    }
-                });
+            } else {
+                in_degraded_mode = false;
+                fallback_polled = false;
+                next_fallback_at =
+                    (!seen_in_store && !unseen_done).then(|| deadline.min(unseen_fallback_at));
             }
 
             let wait_until = next_fallback_at.map_or(deadline, |due| deadline.min(due));
@@ -258,48 +302,64 @@ impl KubernetesSubstrate {
             let cached = self
                 .lookup_sandbox_pod(pod_name)
                 .filter(|pod| target.names(pod));
+            let deg_at = self.pod_reflector_degrade_at(now, channel_closed, &mut fallback_since);
+            let healthy_now = deg_at.is_none();
             if cached.as_deref().is_some_and(|pod| {
-                assigned_pod_ip(pod).ok().flatten().is_some()
-                    || unbound_unschedulable_message(pod).is_some()
+                cached_settles_pre_ip(pod, healthy_now)
                     || (terminal_pod_phase(pod).is_some() && verified_terminal_or_absent)
             }) {
                 next_fallback_at = None;
                 continue;
             }
-            if cached
-                .as_deref()
-                .is_some_and(|pod| terminal_pod_phase(pod).is_none())
-                && !channel_closed
-                && self.pod_reflector_watch_healthy()
+            let is_term = unverified_terminal_or_absent
+                || cached
+                    .as_deref()
+                    .is_some_and(|pod| terminal_pod_phase(pod).is_some());
+            if !is_term
+                && let Some(deg_due) = deg_at
+                && now < deg_due
             {
-                next_fallback_at = None;
+                in_degraded_mode = true;
+                next_fallback_at = Some(deadline.min(deg_due));
                 continue;
             }
 
-            fallback_polled = true;
-            match self
-                .fallback_resolve_pod_ip_for_readiness(sandbox_id, target, deadline, observed)
+            let Some(outcome) = self
+                .gated_fallback_resolve_pod_ip_for_readiness(
+                    sandbox_id,
+                    target,
+                    deadline,
+                    is_term,
+                    observed,
+                    (&mut rx, &mut channel_closed),
+                )
                 .await?
-            {
-                PodGet::Observed(Some(resolved)) => {
+            else {
+                next_fallback_at = None;
+                continue;
+            };
+            fallback_polled = true;
+            let healthy_unseen = healthy_now && !seen_in_store && cached.is_none();
+            if healthy_unseen && !matches!(outcome, ReadinessFallback::TimedOut) {
+                unseen_done = true;
+            }
+            match outcome {
+                ReadinessFallback::Ip(resolved) => {
                     return Ok(Some((resolved, "fallback_get")));
                 }
-                PodGet::Observed(None) => {
-                    if unverified_terminal_or_absent
-                        || cached
-                            .as_deref()
-                            .is_some_and(|pod| terminal_pod_phase(pod).is_some())
-                    {
-                        verified_terminal_or_absent = true;
-                        terminal_retry_at = None;
+                ReadinessFallback::PendingAlive => {
+                    if is_term && self.lookup_sandbox_pod(pod_name).is_none() {
+                        missing_checked_alive = true;
                     }
+                    verified_terminal_or_absent = false;
+                    terminal_retry_at = None;
                 }
-                PodGet::TimedOut => {
-                    if unverified_terminal_or_absent
-                        || cached
-                            .as_deref()
-                            .is_some_and(|pod| terminal_pod_phase(pod).is_some())
-                    {
+                ReadinessFallback::TerminalOrAbsent => {
+                    verified_terminal_or_absent = true;
+                    terminal_retry_at = None;
+                }
+                ReadinessFallback::TimedOut => {
+                    if is_term {
                         terminal_retry_at = Some(
                             deadline.min(Instant::now() + start_wait_poll_interval(started_at)),
                         );
@@ -524,16 +584,33 @@ impl KubernetesSubstrate {
         Ok(None)
     }
 
-    pub(super) async fn wait_for_pod_proxy_reachable(
-        &self,
+    pub(super) fn wait_for_pod_proxy_reachable<'a>(
+        &'a self,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
         sandbox_id: SandboxId,
-        target: PodProxyWaitTarget<'_>,
+        target: PodProxyWaitTarget<'a>,
         phase: &'static str,
         // Phase deadline of the enclosing budget-bounded wait (see
         // `ready_phase_deadline`). The configured data-plane timeout is
         // clamped to it so this wait's phase-tagged timeout fires before
         // the outer budget swallows it into a generic phase-less one.
+        phase_deadline: Instant,
+    ) -> BoxedReadinessFuture<'a, (PodIp, ExecutionBinding)> {
+        Box::pin(self.wait_for_pod_proxy_reachable_unboxed(
+            metric_identity,
+            sandbox_id,
+            target,
+            phase,
+            phase_deadline,
+        ))
+    }
+
+    async fn wait_for_pod_proxy_reachable_unboxed(
+        &self,
+        metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        sandbox_id: SandboxId,
+        target: PodProxyWaitTarget<'_>,
+        phase: &'static str,
         phase_deadline: Instant,
     ) -> Result<(PodIp, ExecutionBinding), SubstrateError> {
         let started_at = Instant::now();
@@ -586,6 +663,7 @@ impl KubernetesSubstrate {
                 phase: Some(phase),
             });
         };
+        let mut state = PostIpProxyState::new(self, &target, (pod_ip, source));
 
         loop {
             connect_attempts += 1;
@@ -629,6 +707,26 @@ impl KubernetesSubstrate {
                 ));
             }
 
+            while Instant::now() < deadline {
+                if let Err(err) = self
+                    .reresolve_post_ip_proxy_candidate(
+                        sandbox_id, &target, deadline, started_at, &mut state,
+                    )
+                    .await
+                    && Instant::now() < deadline
+                {
+                    return Err(err);
+                }
+                tokio::time::sleep_until(
+                    deadline.min(Instant::now() + start_wait_poll_interval(started_at)),
+                )
+                .await;
+                if let Some(current) = state.candidate {
+                    (pod_ip, source) = current;
+                    break;
+                }
+            }
+
             if Instant::now() >= deadline {
                 record_pod_proxy_wait_timeout(metric_identity, sandbox_id, started_at);
                 // Pod IP was assigned but no probe through it reached a node
@@ -643,19 +741,6 @@ impl KubernetesSubstrate {
                     phase: Some(phase),
                 });
             }
-
-            // An address that does not serve the target is re-resolved. The
-            // recorded address for the target's UID is kept until kubelet
-            // publishes another, so after a runtime sandbox is recreated under
-            // the same UID the wait binds its new address at kubelet's pace,
-            // as without a node report.
-            if let Some(current) = self
-                .resolve_pod_ip_for_readiness(sandbox_id, &target, deadline)
-                .await?
-            {
-                (pod_ip, source) = current;
-            }
-            sleep(start_wait_poll_interval(started_at)).await;
         }
     }
 

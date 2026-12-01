@@ -317,8 +317,16 @@ fn a_cold_or_failing_reflector_answers_unknown() {
     // keeps `is_watch_failing` true until `InitDone`.
     index.apply(&Event::Init);
     assert!(!index.is_watch_failing());
+    let relist_since = index
+        .unhealthy_since()
+        .expect("re-list records unhealthy onset");
     assert_eq!(index.healthy_watch_generation(true), None);
     index.mark_watch_error();
+    assert_eq!(
+        index.unhealthy_since(),
+        Some(relist_since),
+        "later watch error preserves earlier continuous unhealthy onset"
+    );
     index.apply(&Event::Init);
     assert!(index.is_watch_failing());
     assert_eq!(index.healthy_watch_generation(true), None);
@@ -338,6 +346,7 @@ fn a_cold_or_failing_reflector_answers_unknown() {
     assert_eq!(index.healthy_watch_generation(true), None);
     index.apply(&Event::InitDone);
     assert!(!index.is_watch_failing());
+    assert_eq!(index.unhealthy_since(), None);
     assert_eq!(
         index.count(&alpha, &exclusions, true),
         LiveSandboxCount::Known(1)

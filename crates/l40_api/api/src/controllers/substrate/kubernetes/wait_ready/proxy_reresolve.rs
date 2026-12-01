@@ -1,0 +1,233 @@
+use std::time::Duration;
+
+use tokio::time::{Instant, timeout_at};
+
+use super::pod_ops::ReadinessFallback;
+use super::store::PlacementRetryDisposition;
+use super::{BoxedReadinessFuture, PodProxyWaitTarget, *};
+
+const POST_IP_MAX_WAIT: Duration = Duration::from_millis(250);
+const POST_IP_MAX_GET: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub(super) struct PostIpProxyState {
+    pub(super) candidate: Option<(PodIp, PodIpSource)>,
+    last_store_published_ip: Option<PodIp>,
+    placed_node: Option<String>,
+    seen_in_store: bool,
+    verified_terminal_or_absent: bool,
+    missing_checked_alive: bool,
+    terminal_retry_at: Option<Instant>,
+    healthy_unseen_get_done: bool,
+    had_unhealthy_watch: bool,
+    fallback_since: Option<Instant>,
+    next_degraded_check_at: Option<Instant>,
+}
+
+impl PostIpProxyState {
+    pub(super) fn new(
+        sub: &KubernetesSubstrate,
+        target: &PodProxyWaitTarget<'_>,
+        (ip, source): (PodIp, PodIpSource),
+    ) -> Self {
+        let cached = sub
+            .lookup_sandbox_pod(target.pod_name)
+            .filter(|p| target.names(p));
+        let cached_ip = cached
+            .as_deref()
+            .and_then(|p| assigned_pod_ip(p).ok().flatten());
+        Self {
+            candidate: Some((ip, source)),
+            last_store_published_ip: cached_ip
+                .filter(|&p| source == PodIpSource::Published && p == ip),
+            placed_node: cached
+                .as_deref()
+                .and_then(assigned_pod_node_name)
+                .map(str::to_owned),
+            seen_in_store: cached.is_some(),
+            had_unhealthy_watch: !sub.pod_reflector_watch_healthy(),
+            ..Default::default()
+        }
+    }
+}
+
+fn is_transient_reresolve_error(err: &SubstrateError) -> bool {
+    matches!(
+        err,
+        SubstrateError::Unavailable { .. }
+            | SubstrateError::KubeApiUnavailable { .. }
+            | SubstrateError::Timeout { .. }
+    )
+}
+
+impl KubernetesSubstrate {
+    async fn observe_alive_cached_pod_post_ip(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'_>,
+        deadline: Instant,
+        pod: &SandboxPodView,
+        state: &mut PostIpProxyState,
+    ) -> Result<(), SubstrateError> {
+        state.verified_terminal_or_absent = false;
+        state.missing_checked_alive = false;
+        state.terminal_retry_at = None;
+        let settled = self.pod_reflector_watch_healthy() && !self.pod_events.is_closed();
+        let node = assigned_pod_node_name(pod);
+        if (settled || state.placed_node.is_none()) && state.placed_node.as_deref() != node {
+            let disp = PlacementRetryDisposition::RetryDuplicatesExecution;
+            let fut = self.remember_pod_node_placement(sandbox_id, pod, disp);
+            match timeout_at(deadline, fut).await {
+                Ok(Ok(_)) => state.placed_node = node.map(str::to_owned),
+                Ok(Err(err)) if !is_transient_reresolve_error(&err) => return Err(err),
+                Ok(Err(_)) => {}
+                Err(_) => return Ok(()),
+            }
+        }
+        let Some(pub_ip) = assigned_pod_ip(pod)? else {
+            return Ok(());
+        };
+        let same_upgrade = state.candidate == Some((pub_ip, PodIpSource::NodeReported));
+        let from_node = state
+            .candidate
+            .is_none_or(|(_, s)| s == PodIpSource::NodeReported);
+        if !(same_upgrade
+            || (settled && (state.last_store_published_ip != Some(pub_ip) || from_node)))
+        {
+            return Ok(());
+        }
+        let next = (pub_ip, PodIpSource::Published);
+        if state.candidate != Some(next) {
+            let (ip_str, cid) = (pub_ip.to_string(), pod.client_id());
+            let fut = self.store.persist_pod_metadata(
+                sandbox_id,
+                target.generation,
+                pod.uid(),
+                Some(ip_str.as_str()),
+                cid.as_ref(),
+            );
+            let Ok(res) = timeout_at(deadline, fut).await else {
+                return Ok(());
+            };
+            if let Err(err) = res {
+                tracing::warn!(%sandbox_id, generation = target.generation, %err, "failed to persist post-IP pod metadata");
+            }
+            state.candidate = Some(next);
+        }
+        state.last_store_published_ip = Some(pub_ip);
+        Ok(())
+    }
+
+    pub(super) fn reresolve_post_ip_proxy_candidate<'a>(
+        &'a self,
+        sandbox_id: SandboxId,
+        target: &'a PodProxyWaitTarget<'a>,
+        deadline: Instant,
+        started_at: Instant,
+        state: &'a mut PostIpProxyState,
+    ) -> BoxedReadinessFuture<'a, ()> {
+        Box::pin(async move {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let was_unhealthy = state.had_unhealthy_watch;
+            let deg_at = self.pod_reflector_degrade_at(now, false, &mut state.fallback_since);
+            state.had_unhealthy_watch = deg_at.is_some();
+            if was_unhealthy && !state.had_unhealthy_watch {
+                state.missing_checked_alive = false;
+                state.terminal_retry_at = None;
+            }
+            let degraded = deg_at.is_some_and(|due| now >= due);
+            let mut unverified_term = false;
+
+            match self.lookup_sandbox_pod(target.pod_name) {
+                Some(pod) if target.names(&pod) => {
+                    state.seen_in_store = true;
+                    if let Some(msg) = unbound_unschedulable_message(&pod) {
+                        return Err(SubstrateError::Unschedulable {
+                            message: format!("sandbox pod is unschedulable: {msg}"),
+                        });
+                    }
+                    if terminal_pod_phase(&pod).is_some() {
+                        unverified_term = !state.missing_checked_alive;
+                    } else {
+                        self.observe_alive_cached_pod_post_ip(
+                            sandbox_id, target, deadline, &pod, state,
+                        )
+                        .await?;
+                        if !degraded {
+                            state.next_degraded_check_at = None;
+                            return Ok(());
+                        }
+                    }
+                }
+                _ if state.seen_in_store => unverified_term = !state.missing_checked_alive,
+                _ => {}
+            }
+
+            let term_due = unverified_term && state.terminal_retry_at.is_none_or(|due| now >= due);
+            let unseen_due = deg_at.is_none()
+                && !state.seen_in_store
+                && !state.healthy_unseen_get_done
+                && now >= started_at + self.budgets.readiness_unseen_pod_fallback;
+            let deg_due = degraded && state.next_degraded_check_at.is_none_or(|due| now >= due);
+            if !term_due
+                && (state.verified_terminal_or_absent
+                    || !if degraded { deg_due } else { unseen_due })
+            {
+                return Ok(());
+            }
+
+            let gate_dl = deadline.min(now + POST_IP_MAX_WAIT);
+            let Some(permit) = self.readiness_fallback_gate.acquire_until(gate_dl).await else {
+                return Ok(());
+            };
+            let healthy_unseen = !degraded && !state.seen_in_store && !unverified_term;
+            let (observed, _) = tokio::sync::watch::channel(None);
+            let get_dl = deadline.min(Instant::now() + POST_IP_MAX_GET);
+            let retry_at = || deadline.min(Instant::now() + start_wait_poll_interval(started_at));
+            let res = self
+                .fallback_resolve_pod_ip_for_readiness(
+                    sandbox_id,
+                    target,
+                    (get_dl, true),
+                    &permit,
+                    &observed,
+                )
+                .await;
+            match res {
+                Ok(out @ (ReadinessFallback::Ip(_) | ReadinessFallback::PendingAlive)) => {
+                    state.healthy_unseen_get_done |= healthy_unseen;
+                    state.missing_checked_alive |= unverified_term;
+                    state.verified_terminal_or_absent = false;
+                    state.terminal_retry_at = None;
+                    if let ReadinessFallback::Ip(resolved) = out {
+                        state.candidate = Some(resolved);
+                    }
+                }
+                Ok(ReadinessFallback::TerminalOrAbsent) => {
+                    state.healthy_unseen_get_done |= healthy_unseen;
+                    state.missing_checked_alive = true;
+                    state.verified_terminal_or_absent = true;
+                    state.terminal_retry_at = None;
+                    state.candidate = None;
+                }
+                Ok(ReadinessFallback::TimedOut) => {
+                    state.terminal_retry_at = unverified_term.then(retry_at);
+                }
+                Err(err) if is_transient_reresolve_error(&err) => {
+                    state.terminal_retry_at = unverified_term.then(retry_at);
+                }
+                Err(err) => return Err(err),
+            }
+            if let Some(pod) = observed.borrow().as_ref() {
+                state.placed_node = assigned_pod_node_name(pod).map(str::to_owned);
+            }
+            if degraded {
+                state.next_degraded_check_at = Some(retry_at());
+            }
+            Ok(())
+        })
+    }
+}
