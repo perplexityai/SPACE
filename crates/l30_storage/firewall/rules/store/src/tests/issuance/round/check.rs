@@ -11,6 +11,8 @@ const POLICY: CheckPolicy = CheckPolicy {
     attempt_deadline: Duration::from_secs(900),
 };
 
+const CROSSES_DEADLINE: Queue = Queue::CrossesDeadline(POLICY.attempt_deadline);
+
 impl RecheckWakeup for Queue {
     /// The predicate the trait documents, inline until the trigger queue
     /// owns it.
@@ -27,7 +29,17 @@ impl RecheckWakeup for Queue {
         .bind(node)
         .fetch_optional((&mut *tx).into_sqlx())
         .await?;
-        Ok(held == Some(true))
+        let held = held == Some(true);
+        if let Self::CrossesDeadline(by) = *self
+            && held
+        {
+            sqlx::query(AGE_ISSUE)
+                .bind(node)
+                .bind(by.as_secs_f64())
+                .execute((&mut *tx).into_sqlx())
+                .await?;
+        }
+        Ok(held)
     }
 }
 
@@ -35,15 +47,24 @@ async fn check_with(
     pool: &PgPool,
     target: &LeasedTarget,
     epoch: u64,
+    mut queue: Queue,
 ) -> Result<Check, sqlx::Error> {
     let mut conn = pool.acquire().await?;
-    check_target(&mut conn, target, epoch, &POLICY, &mut Queue::Wake)
+    check_target(&mut conn, target, epoch, &POLICY, &mut queue)
         .await
         .map_err(sqlx::Error::from)
 }
 
 async fn checked(pool: &PgPool, target: &LeasedTarget) -> Result<Check, sqlx::Error> {
-    check_with(pool, target, EPOCH).await
+    check_queued(pool, target, Queue::Wake).await
+}
+
+async fn check_queued(
+    pool: &PgPool,
+    target: &LeasedTarget,
+    queue: Queue,
+) -> Result<Check, sqlx::Error> {
+    check_with(pool, target, EPOCH, queue).await
 }
 
 fn spawn_check(
@@ -81,11 +102,6 @@ const AGE_ROUND: &str = sql!(
 const AGE_ANSWER: &str = sql!(
     "UPDATE firewall_rules_node_observations
      SET accepted_round_issued_at = clock_timestamp() - make_interval(secs => $2)
-     WHERE node_id = $1"
-);
-const AGE_ISSUE: &str = sql!(
-    "UPDATE firewall_rules_rollout_items
-     SET issued_at = clock_timestamp() - make_interval(secs => $2)
      WHERE node_id = $1"
 );
 
@@ -339,7 +355,10 @@ async fn settled_answers_are_left_for_the_outcome_path_at_any_age() -> TestResul
         (unowned, vec![SlotOutcome::Applying], Verdict::Unowned),
         (
             Census::Complete,
-            vec![SlotOutcome::Verified],
+            vec![
+                SlotOutcome::Verified,
+                SlotOutcome::Unknown(UnknownReason::Ineligible),
+            ],
             Verdict::Match,
         ),
     ];
@@ -386,10 +405,11 @@ async fn settled_answers_are_left_for_the_outcome_path_at_any_age() -> TestResul
 
 /// Catches a check run before it's due, which would skip the first check's
 /// delay; a first question refused past the deadline, which would time out a
-/// node never asked; an unanswered round asked again past the deadline, or
-/// with the deadline taken from a round rather than the issuance, so that
-/// reopening rolls it forward; a timeout that writes anything or ends the
-/// lease; and an expired round that isn't replaced before the deadline.
+/// node never asked; an unanswered round asked again past the deadline,
+/// judged only before a wakeup that can wait past it, or taken from a round
+/// rather than the issuance, so that reopening rolls it forward; a timeout
+/// that writes anything or ends the lease; and an expired round that isn't
+/// replaced before the deadline.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unanswered_round_is_asked_again_until_the_attempt_deadline() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -415,8 +435,15 @@ async fn an_unanswered_round_is_asked_again_until_the_attempt_deadline() -> Test
     assert_eq!(checked(&db.pool, &target).await?, Check::TimedOut);
     assert_eq!(state(&db.pool, rollout, node).await?, silent);
 
-    // Before the deadline, under the same lease.
+    // Before the deadline, under the same lease, then past it while the
+    // wakeup would wait: rolled back, wakeup included.
     age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline / 2).await?;
+    let silent = state(&db.pool, rollout, node).await?;
+    assert_eq!(
+        check_queued(&db.pool, &target, CROSSES_DEADLINE).await?,
+        Check::TimedOut
+    );
+    assert_eq!(state(&db.pool, rollout, node).await?, silent);
     let Check::Asked(second) = checked(&db.pool, &target).await? else {
         panic!("the expired round wasn't asked again");
     };
@@ -428,9 +455,11 @@ async fn an_unanswered_round_is_asked_again_until_the_attempt_deadline() -> Test
 /// Catches a check that queues the wakeup of a trigger backing off, past its
 /// backoff but still counting attempts, claimed after a failure, or
 /// dead-lettered, reviving or resetting another reason's delivery; one that
-/// opens an unwakeable round instead; a held check that charges the attempt
-/// or comes straight back; and repeated checks of a live round that touch
-/// the trigger.
+/// opens an unwakeable round instead; a held check that charges the attempt,
+/// comes straight back or keeps the observation row it created, which would
+/// refuse a later caller's epoch; a held first question timed out, or a held
+/// re-ask waited on, past the deadline; and repeated checks of a live round
+/// that touch the trigger.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -474,16 +503,17 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     for hold in held {
         sqlx::query(hold).bind(node).execute(&db.pool).await?;
         let before = trigger().await?;
-        for _ in 0..2 {
+        // Held past the deadline, a first question still waits.
+        for epoch in [EPOCH, EPOCH + 1] {
             let target = due(&db.pool, rollout).await?;
             assert_eq!(
-                checked(&db.pool, &target).await?,
+                check_with(&db.pool, &target, epoch, CROSSES_DEADLINE).await?,
                 Check::Waiting(Wait::WakeHeld),
                 "{hold}"
             );
             assert_eq!(trigger().await?, before, "{hold}");
             let observation = effects(&db.pool, rollout, node).await?.observation;
-            assert_eq!(observation.and_then(|o| o.pending_round), None, "{hold}");
+            assert_eq!(observation, None, "{hold}");
             assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
         }
     }
@@ -506,6 +536,18 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
         ));
         assert_eq!(trigger().await?, woken);
     }
+
+    // Held past the deadline, a re-ask times out rather than waits.
+    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline / 2).await?;
+    age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
+    sqlx::query(held[0]).bind(node).execute(&db.pool).await?;
+    let target = due(&db.pool, rollout).await?;
+    let before = state(&db.pool, rollout, node).await?;
+    assert_eq!(
+        check_queued(&db.pool, &target, CROSSES_DEADLINE).await?,
+        Check::TimedOut
+    );
+    assert_eq!(state(&db.pool, rollout, node).await?, before);
     Ok(())
 }
 
@@ -540,7 +582,7 @@ async fn a_check_under_stale_authority_changes_nothing() -> TestResult {
         Check::Refused(OpenRefusal::LeaseLost)
     );
     assert_eq!(
-        check_with(&db.pool, &target, EPOCH + 1).await?,
+        check_with(&db.pool, &target, EPOCH + 1, Queue::Wake).await?,
         Check::Refused(OpenRefusal::EpochMismatch)
     );
     let bump = |by: i64| {

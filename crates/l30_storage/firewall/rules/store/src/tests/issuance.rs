@@ -13,6 +13,12 @@ mod round;
 /// Bound for tests only: there is no production first-check delay yet.
 const FIRST_CHECK_IN: Duration = Duration::from_secs(90);
 const FIREWALL: &str = "firewall_rules_changed";
+/// Sets `$1`'s issuance `$2` seconds ago on the database clock.
+const AGE_ISSUE: &str = sql!(
+    "UPDATE firewall_rules_rollout_items
+     SET issued_at = clock_timestamp() - make_interval(secs => $2)
+     WHERE node_id = $1"
+);
 
 /// The controller's wakeup, and faults injected around it.
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +33,9 @@ enum Queue {
     /// Queues, then gives the item another token, so a release matches
     /// nothing.
     ThenStealsLease,
+    /// Sets the issuance this long ago after queueing, or after judging a
+    /// held trigger, as a long wait on its row could.
+    CrossesDeadline(Duration),
     /// Queues, then adds a check, rolled back with the issuance, that a
     /// release violates.
     ThenBlocksRelease,
@@ -53,6 +62,14 @@ impl Wakeup for Queue {
                 .bind(node)
                 .execute((&mut *tx).into_sqlx())
                 .await?;
+                Ok(queued)
+            }
+            Self::CrossesDeadline(by) => {
+                sqlx::query(AGE_ISSUE)
+                    .bind(node)
+                    .bind(by.as_secs_f64())
+                    .execute((&mut *tx).into_sqlx())
+                    .await?;
                 Ok(queued)
             }
             Self::ThenStealsLease => {

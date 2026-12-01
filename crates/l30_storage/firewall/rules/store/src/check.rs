@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 
 use crate::fetch::{PendingRound, non_negative};
 use crate::report::{CensusV1, ReportV1, SlotV1};
-use crate::round::{Locked, Pending, ask, lock_question};
+use crate::round::{Locked, Pending, Unasked, ask, lock_question};
 use crate::{
     CensusGap, LeasedTarget, OpenRefusal, REPORT_MAX_AGE, Requeue, UnknownReason, Wakeup, requeue,
     roll_back,
@@ -45,8 +45,9 @@ pub trait RecheckWakeup: Wakeup {
     /// or, on a claimed row, void its claim's failure. Locks the row
     /// `FOR UPDATE` until `tx` ends, so the wakeup takes no stronger lock. A
     /// missing row locks nothing; one created before the wakeup is coalesced
-    /// unjudged. Judged after the attempt deadline, so a held first question
-    /// waits until a dead row is reaped.
+    /// unjudged. Judged after the attempt deadline, which a re-ask meets again
+    /// after any wait here, so only a held first question waits until a dead
+    /// row is reaped.
     fn held<C>(
         &mut self,
         tx: &mut C,
@@ -117,7 +118,8 @@ pub enum Verdict {
 /// a mismatch, `Unowned` or a match is returned at any age; any other
 /// answer settles until its round is [`REPORT_MAX_AGE`] old, then is asked
 /// again, as is an expired round. Asking again past `attempt_deadline` from
-/// issuance is [`Check::TimedOut`]; the first question is always asked.
+/// issuance, up to the reading that would time the new round, is
+/// [`Check::TimedOut`], held or not; the first question is always asked.
 pub async fn check_target(
     conn: &mut PgConnection,
     target: &LeasedTarget,
@@ -227,16 +229,28 @@ async fn check(
         return Ok(Check::TimedOut);
     }
     if wakeup.held(&mut **tx, target.node_id).await? {
-        // Also commits any observation row `lock_question` created: with no
-        // round it reads as a missing one, and an ask would stamp its epoch.
+        // `held` may have waited on the trigger row past the deadline.
+        if again && past_deadline(tx, target, policy).await? {
+            return Ok(Check::TimedOut);
+        }
+        // A row with no round would refuse the next caller's epoch.
+        if locked.created {
+            sqlx::query(sql!(
+                "DELETE FROM firewall_rules_node_observations WHERE node_id = $1"
+            ))
+            .bind(target.node_id)
+            .execute(&mut **tx)
+            .await?;
+        }
         return wait(tx, target, policy, Wait::WakeHeld).await;
     }
-    // `held` may have waited on the trigger row past the deadline.
-    if again && past_deadline(tx, target, policy).await? {
-        return Ok(Check::TimedOut);
-    }
-    let Some(question) = ask(tx, target, locked.assignment_generation, wakeup).await? else {
-        return Ok(Check::Refused(OpenRefusal::Lapsed));
+    // The wakeup may wait on a trigger row past the deadline.
+    let deadline = again.then_some(policy.attempt_deadline);
+    let question = match ask(tx, target, locked.assignment_generation, deadline, wakeup).await? {
+        Ok(question) => question,
+        // `check_target` rolls the wakeup back with the rest.
+        Err(Unasked::Overdue) => return Ok(Check::TimedOut),
+        Err(Unasked::Lapsed) => return Ok(Check::Refused(OpenRefusal::Lapsed)),
     };
     end_lease(tx, target, policy).await?;
     Ok(Check::Asked(question))
