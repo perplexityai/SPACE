@@ -1,5 +1,4 @@
-//! Read-only memory accounting of a cgroup v2 directory, such as the node's
-//! sandbox cgroup parent, [`CGROUP_BASE`](crate::cgroup_paths::CGROUP_BASE).
+//! Read-only memory accounting of a cgroup v2 directory.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,8 +19,8 @@ pub struct CgroupMemoryState {
 }
 
 impl CgroupMemoryState {
-    /// Anonymous, kernel and shared memory: memory that sandbox cgroups,
-    /// which have no swap, cannot reclaim. `shmem` (tmpfs, shm segments and
+    /// Anonymous, kernel and shared memory: memory that cgroups without swap
+    /// cannot reclaim. `shmem` (tmpfs, shm segments and
     /// shared anonymous mappings) is counted inside `file`, not `anon`, so
     /// adding it does not double count. All kernel memory is included,
     /// including reclaimable slab. `None` when the kernel reports no `anon`,

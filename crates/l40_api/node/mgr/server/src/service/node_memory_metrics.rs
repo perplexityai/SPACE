@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use pplx_space_node_runtime_core::cgroup_memory::{CgroupMemoryEvents, read_cgroup_memory_state};
+use pplx_space_cgroup_v2::memory::{CgroupMemoryEvents, read_cgroup_memory_state};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
