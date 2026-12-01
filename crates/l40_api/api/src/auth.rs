@@ -1,5 +1,3 @@
-use pplx_space_accounts::OrgId;
-
 use crate::api_surface::ApiSurface;
 use sha2::{Digest, Sha256};
 use sqlx::types::time::OffsetDateTime;
@@ -245,16 +243,6 @@ async fn record_api_key_use(db: &Db, api_key: &ApiKey) {
     if let Err(error) = result {
         tracing::warn!(%error, api_key_id = %api_key.id, "failed to record api key use");
     }
-}
-
-pub async fn api_key_belongs_to_org(
-    db: &Db,
-    raw_api_key: &str,
-    org_id: OrgId,
-) -> Result<bool, sqlx::Error> {
-    Ok(get_api_key_org(db, raw_api_key, ApiSurface::Ecw)
-        .await?
-        .is_some_and(|context| context.org.id == org_id))
 }
 
 #[cfg(test)]

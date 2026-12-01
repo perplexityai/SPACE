@@ -633,7 +633,6 @@ async fn resolve_cold_create_resources(
     let shape =
         crate::template_inventory_store::release_build_shape(pool, template, content_hash, runtime)
             .await
-            .map_err(DbError::from)
             .map_err(|err| db_contention_error("failed to load template build shape", &err))?;
     let Some(shape) = shape else {
         return Ok((

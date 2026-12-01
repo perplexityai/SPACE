@@ -136,7 +136,6 @@ impl SandboxController {
             ReconcileReason::SandboxPortExposureUpdated,
         )
         .await
-        .map_err(DbError::from)
         .map_err(|error| {
             tracing::warn!(
                 sandbox_id = %sandbox.id,
@@ -747,7 +746,6 @@ impl SandboxController {
             ReconcileReason::SandboxPortExposureUpdated,
         )
         .await
-        .map_err(DbError::from)
         .map_err(|error| {
             tracing::warn!(
                 sandbox_id = %sandbox.id,
@@ -812,7 +810,6 @@ impl SandboxController {
             ReconcileReason::SandboxPortExposureUpdated,
         )
         .await
-        .map_err(DbError::from)
         .map_err(|error| {
             tracing::warn!(
                 sandbox_id = %exposure.sandbox_id,

@@ -206,7 +206,7 @@ async fn template_build_store_errors_are_classified_and_never_echoed()
 
         let via_store = super::super::template_build_store_error(
             "record template build spec",
-            TemplateBuildJobsStoreError::Storage(raw),
+            TemplateBuildJobsStoreError::Storage(raw.into()),
         );
         assert_eq!(
             via_store.status,
@@ -221,7 +221,7 @@ async fn template_build_store_errors_are_classified_and_never_echoed()
     let rendered = raw.to_string();
     let failure = super::super::template_build_store_error(
         "record template build spec",
-        TemplateBuildJobsStoreError::Storage(raw),
+        TemplateBuildJobsStoreError::Storage(raw.into()),
     );
     assert_eq!(failure.status_for_test(), StatusCode::INTERNAL_SERVER_ERROR);
     let body = failure.to_string();

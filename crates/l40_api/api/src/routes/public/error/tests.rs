@@ -36,10 +36,10 @@ async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
 
         let direct = database_error(raised().await);
         let via_operation = PublicApiError::from(
-            crate::public_operations::PublicOperationStoreError::Sql(raised().await),
+            crate::public_operations::PublicOperationStoreError::Sql(raised().await.into()),
         );
         let via_session = PublicApiError::from(
-            crate::public_sessions::PublicSessionStoreError::Sql(raised().await),
+            crate::public_sessions::PublicSessionStoreError::Sql(raised().await.into()),
         );
 
         for (label, error) in [
@@ -68,10 +68,14 @@ async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
     for error in [
         database_error(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await),
         PublicApiError::from(crate::public_operations::PublicOperationStoreError::Sql(
-            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505")
+                .await
+                .into(),
         )),
         PublicApiError::from(crate::public_sessions::PublicSessionStoreError::Sql(
-            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505")
+                .await
+                .into(),
         )),
     ] {
         assert_eq!(error.classification().0, StatusCode::INTERNAL_SERVER_ERROR);

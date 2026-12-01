@@ -5,7 +5,7 @@ use pplx_space_credential_injection::validation::{
 };
 use pplx_space_credential_injection_store::references::{self as store, ReferenceState};
 use pplx_space_guest_process::IdempotencyKey;
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::credential_references as wire;
 
 #[derive(Debug, thiserror::Error)]
@@ -17,13 +17,7 @@ pub(crate) enum ReferenceError {
     #[error(transparent)]
     Invalid(#[from] ReferenceValidationError),
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
-}
-
-impl From<pplx_space_postgres_pool::DbError> for ReferenceError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
+    Database(#[from] DbError),
 }
 
 pub(crate) fn definition(

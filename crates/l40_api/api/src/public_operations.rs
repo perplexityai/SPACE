@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::metrics::operations::ClaimAttempt;
 use pplx_space_guest_process::IdempotencyKey;
-use pplx_space_postgres_pool::{Db, Executor, Tx};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_public_api::{
     OperationId, OperationKind, OperationState, OperationTargetType, PublicErrorCode,
     PublicOperationEvent, PublicOperationEventType, PublicOperationRecord, PublicOperationResult,
@@ -134,13 +134,7 @@ pub enum PublicOperationStoreError {
     #[error("database error: attempted to communicate with a crashed background worker")]
     InlineCommitUnanswered,
     #[error("database error: {0}")]
-    Sql(#[from] sqlx::Error),
-}
-
-impl From<pplx_space_postgres_pool::DbError> for PublicOperationStoreError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
+    Sql(#[from] DbError),
 }
 
 impl From<InvalidStoredEnum> for PublicOperationStoreError {
@@ -245,7 +239,7 @@ impl PublicOperationStore {
         &self,
         org_id: OrgId,
         target: pplx_space_public_api::PublicSandboxId,
-    ) -> Result<Vec<OperationId>, sqlx::Error> {
+    ) -> Result<Vec<OperationId>, DbError> {
         sandbox_creates_in_flight(&self.db, org_id, target).await
     }
 
@@ -1290,7 +1284,7 @@ async fn inline_org_at_limit_tx(
     tx: &mut Tx<'_>,
     org_id: OrgId,
     org_limit: InlineOrgLimit,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     operation_store::operations::inline_org_at_limit(
         &mut *tx,
         org_id,
@@ -1300,7 +1294,6 @@ async fn inline_org_at_limit_tx(
         TEARDOWN_KINDS,
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 /// Why admission left an operation it created queued instead of claiming it
@@ -1348,7 +1341,7 @@ impl PublicOperationAdmission {
     ) -> Result<bool, PublicOperationStoreError> {
         Ok(sandbox_store::get(&mut self.tx, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)?
+            .map_err(|sandbox_store::SandboxStoreError::Database(error)| error)?
             .is_some_and(|sandbox| sandbox.org_id == org_id))
     }
 
@@ -1384,7 +1377,7 @@ impl PublicOperationAdmission {
         lock_fork_source_lifecycle(&mut self.tx, target_id).await?;
         let exists = sandbox_store::get(&mut self.tx, target_id)
             .await
-            .map_err(sqlx::Error::from)?
+            .map_err(|sandbox_store::SandboxStoreError::Database(error)| error)?
             .is_some_and(|record| record.lifecycle != SandboxLifecycle::Deleting.as_str());
         Ok(exists)
     }
@@ -2118,7 +2111,7 @@ async fn sandbox_creates_in_flight<'e>(
     executor: impl pplx_space_postgres_pool::Executor<'e>,
     org_id: OrgId,
     target: pplx_space_public_api::PublicSandboxId,
-) -> Result<Vec<OperationId>, sqlx::Error> {
+) -> Result<Vec<OperationId>, DbError> {
     let creates =
         operation_store::operations::sandbox_creates_in_flight(executor, org_id, target).await?;
     Ok(creates.into_iter().map(OperationId::from_uuid).collect())
@@ -2234,7 +2227,7 @@ async fn insert_idempotency_record_tx<C>(
     api_product: ApiProduct,
     idempotency: &CreatePublicOperationIdempotency<'_>,
     operation_id: OperationId,
-) -> Result<(), sqlx::Error>
+) -> Result<(), DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
@@ -2248,7 +2241,6 @@ where
         DEFAULT_IDEMPOTENCY_TTL_HOURS,
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 /// Serialize creating or joining the active `kind` operation for one sandbox.
@@ -2260,7 +2252,7 @@ pub(crate) async fn lock_active_sandbox_operation<C>(
     org_id: OrgId,
     kind: OperationKind,
     target_id: &str,
-) -> Result<(), sqlx::Error>
+) -> Result<(), DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
@@ -2269,9 +2261,7 @@ where
     } else {
         format!("{org_id}:{target_id}:{}", kind.as_str())
     };
-    operation_store::operations::lock_sandbox_key(&mut *tx, &lock_key)
-        .await
-        .map_err(sqlx::Error::from)
+    operation_store::operations::lock_sandbox_key(&mut *tx, &lock_key).await
 }
 
 /// Kinds that name a sandbox as their target but are not in its queue. A
@@ -2329,17 +2319,12 @@ fn sandbox_queue_target<'a>(input: &CreatePublicOperation<'a>) -> Option<&'a str
 /// sandbox's active creates to cancel them. Claims, renewals, releases and
 /// completions take row locks and never this lock, so no transaction waits
 /// for it while holding a row an insert waits for.
-async fn lock_sandbox_queue<C>(
-    tx: &mut C,
-    org_id: OrgId,
-    target_id: &str,
-) -> Result<(), sqlx::Error>
+async fn lock_sandbox_queue<C>(tx: &mut C, org_id: OrgId, target_id: &str) -> Result<(), DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     operation_store::operations::lock_sandbox_key(&mut *tx, &format!("{org_id}:{target_id}:queue"))
         .await
-        .map_err(sqlx::Error::from)
 }
 
 /// The queued or running `kind` operation on a sandbox that a new request
@@ -2360,7 +2345,7 @@ async fn joinable_active_sandbox_operation(
     kind: OperationKind,
     target_id: &str,
     joiner: Option<UserId>,
-) -> Result<Option<JoinableOperation>, sqlx::Error> {
+) -> Result<Option<JoinableOperation>, DbError> {
     operation_store::operations::joinable_on_sandbox(
         &mut *tx,
         org_id,
@@ -2370,7 +2355,6 @@ async fn joinable_active_sandbox_operation(
         OUTSIDE_SANDBOX_QUEUE_KINDS,
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 fn new_claim_token() -> String {
@@ -2813,7 +2797,7 @@ pub(crate) async fn delete_expired_idempotency_record_tx<C>(
     method: HttpOperationMethod,
     path_template: OperationPathTemplate,
     key: &IdempotencyKey,
-) -> Result<(), sqlx::Error>
+) -> Result<(), DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {

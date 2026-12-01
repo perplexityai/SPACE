@@ -23,7 +23,7 @@ pub(crate) async fn bind_idempotency_key(
     executor: impl pplx_space_postgres_pool::Executor<'_>,
     org_id: OrgId,
     idempotency: &CreatePublicOperationIdempotency<'_>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     operation_store::idempotency::bind_native_key(
         executor,
         Uuid::now_v7(),
@@ -32,5 +32,4 @@ pub(crate) async fn bind_idempotency_key(
         KEY_BINDING_TTL_MINUTES,
     )
     .await
-    .map_err(sqlx::Error::from)
 }

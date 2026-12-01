@@ -7,7 +7,7 @@ use super::{
 use crate::models::{Organization, User};
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_accounts_store::{FederatedOrganization, FederatedUser, organizations, users};
-use pplx_space_postgres_pool::{Db, Tx};
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 
 /// Load the durable effective principal after federated owner materialization.
 ///
@@ -16,11 +16,10 @@ use pplx_space_postgres_pool::{Db, Tx};
 pub(super) async fn get_user_org(
     db: &Db,
     user_id: UserId,
-) -> Result<(User, Organization), sqlx::Error> {
+) -> Result<(User, Organization), DbError> {
     users::user_with_organization(db, user_id)
         .await
         .map(|found| (found.user, found.org))
-        .map_err(sqlx::Error::from)
 }
 
 /// Read-only lookup of an already-materialized federated owner. A miss means
@@ -32,7 +31,7 @@ pub(super) async fn get_user_org(
 pub(super) async fn find_federated_user_org(
     db: &Db,
     owner: &FederatedOwner,
-) -> Result<Option<(User, Organization)>, sqlx::Error> {
+) -> Result<Option<(User, Organization)>, DbError> {
     organizations::federated_organization_user(
         db,
         owner.issuer.as_str(),
@@ -41,7 +40,6 @@ pub(super) async fn find_federated_user_org(
     )
     .await
     .map(|found| found.map(|found| (found.user, found.org)))
-    .map_err(sqlx::Error::from)
 }
 
 pub(super) async fn materialize_owner_in_tx(

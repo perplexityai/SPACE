@@ -41,7 +41,7 @@ fn build_jobs_store_error(
     message: &'static str,
     error: TemplateBuildJobsStoreError,
 ) -> ControllerError {
-    match error.as_sql() {
+    match error.as_db_error() {
         Some(sql) => db_contention_error(message, sql),
         None => crate::controllers::internal_error(message, error),
     }

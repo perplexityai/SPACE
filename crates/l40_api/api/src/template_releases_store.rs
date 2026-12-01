@@ -19,7 +19,7 @@ pub(crate) async fn template_release_digests_with_prefix(
     prefix: &TemplateArtifactDigestPrefix,
     runtime: RuntimeKind,
     caller_org: OrgId,
-) -> Result<Vec<TemplateArtifactDigest>, sqlx::Error> {
+) -> Result<Vec<TemplateArtifactDigest>, DbError> {
     let hashes = pplx_space_template_release_store::lookup::visible_release_hashes_with_prefix(
         executor,
         template_name,
@@ -50,15 +50,9 @@ pub(crate) enum ResolveBaseError {
     #[error("base template requires a tag or full digest")]
     DigestPrefix,
     #[error("resolve base template: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
     #[error("invalid stored base digest: {0}")]
     Digest(#[from] pplx_space_content_digest::DigestParseError),
-}
-
-impl From<DbError> for ResolveBaseError {
-    fn from(error: DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
 }
 
 pub(crate) async fn resolve_base(

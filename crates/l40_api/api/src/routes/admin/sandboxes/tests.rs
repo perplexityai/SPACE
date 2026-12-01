@@ -513,7 +513,7 @@ async fn seed_checkpoint(pool: &sqlx::PgPool, org_id: OrgId, sandbox: Uuid) -> T
 async fn the_operation_store_arms_carry_the_disposition_by_scope()
 -> pplx_space_db_test_fixtures::TestDbResult<()> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let wrap = PublicOperationStoreError::Sql;
+    let wrap = |error: sqlx::Error| PublicOperationStoreError::Sql(error.into());
 
     let lock_wait = wrap(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await);
     for scope in [ContentionScope::ReadOnly, ContentionScope::Writing] {

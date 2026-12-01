@@ -6237,7 +6237,9 @@ async fn ecw_contention_keeps_its_own_attribution() -> pplx_space_test_env::Test
 
     // Fork-admission path.
     let contended = crate::public_operations::PublicOperationStoreError::Sql(
-        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03")
+            .await
+            .into(),
     );
     let mapped = super::fork::fork_store_error_for_test("admit fork", contended);
     assert_eq!(
@@ -6247,7 +6249,9 @@ async fn ecw_contention_keeps_its_own_attribution() -> pplx_space_test_env::Test
 
     // A real conflict on the same path stays a 500.
     let conflict = crate::public_operations::PublicOperationStoreError::Sql(
-        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505")
+            .await
+            .into(),
     );
     assert_eq!(
         super::fork::fork_store_error_for_test("admit fork", conflict).status_for_test(),
@@ -6260,7 +6264,9 @@ async fn ecw_contention_keeps_its_own_attribution() -> pplx_space_test_env::Test
     // and get the deduped answer instead of forking twice.
     let contended = crate::fork_operations::AdmitForkOperationError::Store(
         crate::public_operations::PublicOperationStoreError::Sql(
-            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03")
+                .await
+                .into(),
         ),
     );
     assert_eq!(

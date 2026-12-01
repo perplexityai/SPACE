@@ -146,7 +146,7 @@ impl PublicOperationStore {
         &self,
         reservation: ReservationId,
         response: serde_json::Value,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         operation_store::idempotency::replace_recorded_reply(
             &self.db,
             reservation.0,
@@ -154,7 +154,6 @@ impl PublicOperationStore {
             &StoredReservation::Completed { response },
         )
         .await
-        .map_err(sqlx::Error::from)
     }
 
     /// Keep a reservation whose work may have happened pending for good,
@@ -166,7 +165,7 @@ impl PublicOperationStore {
         &self,
         reservation: ReservationId,
         known: serde_json::Value,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         operation_store::idempotency::replace_recorded_reply(
             &self.db,
             reservation.0,
@@ -174,7 +173,6 @@ impl PublicOperationStore {
             &StoredReservation::Pending { known: Some(known) },
         )
         .await
-        .map_err(sqlx::Error::from)
     }
 
     /// Withdraw a reservation whose work did not start, so the key can be
@@ -182,13 +180,12 @@ impl PublicOperationStore {
     pub(crate) async fn release_response_reservation(
         &self,
         reservation: ReservationId,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         operation_store::idempotency::delete_recorded_reply(
             &self.db,
             reservation.0,
             &StoredReservation::RESERVED,
         )
         .await
-        .map_err(sqlx::Error::from)
     }
 }

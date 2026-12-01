@@ -76,8 +76,8 @@ use crate::template_build_jobs_store::TemplateBuildJobsStoreError;
 /// Storage error details never reach the client. `E2bApiError`'s body carries
 /// `message` verbatim at every status (`impl IntoResponse for E2bApiError`),
 /// and `TemplateBuildJobsStoreError::Storage` renders the underlying
-/// `sqlx::Error` — SQLSTATE, constraint name, and the failing statement's
-/// detail line included. The log keeps all of it.
+/// `DbError`, whose text can name a table, a constraint or an input value.
+/// The log keeps it.
 fn template_build_store_error(
     what: &'static str,
     error: TemplateBuildJobsStoreError,
@@ -85,7 +85,7 @@ fn template_build_store_error(
     if matches!(error, TemplateBuildJobsStoreError::OwnershipConflict) {
         return E2bApiError::new(axum::http::StatusCode::CONFLICT, error.to_string());
     }
-    match error.as_sql() {
+    match error.as_db_error() {
         Some(sql) => template_build_sql_error(what, sql),
         // A stored job row whose `daemon_job_id` will not parse. Not
         // contention and not retryable, but still not the client's to read.
@@ -97,10 +97,9 @@ fn template_build_store_error(
 }
 
 /// [`template_build_store_error`] for the statements whose helper returns a
-/// bare database error. It takes the store's `DbError` from those helpers,
-/// and the `sqlx::Error` [`TemplateBuildJobsStoreError::as_sql`] still lends
-/// it ([`crate::controllers::DbErrorLike`]); both classify and log
-/// identically.
+/// bare database error. It takes the store's `DbError`, from those helpers
+/// and from [`TemplateBuildJobsStoreError::as_db_error`]
+/// ([`crate::controllers::DbErrorLike`]); both classify and log identically.
 fn template_build_sql_error(
     what: &'static str,
     error: &impl crate::controllers::DbErrorLike,

@@ -155,9 +155,8 @@ fn api_error(status: StatusCode, message: impl Into<String>) -> ApiErrorResponse
 /// because at that point the request has written nothing for a serialization
 /// abort to have raced.
 ///
-/// `error` is a `DbError`, except in [`response_admission_error`], whose
-/// `public_operations` error still carries the driver's `sqlx::Error`
-/// ([`crate::controllers::DbErrorLike`]); the two classify and log identically.
+/// `error` is either error type ([`crate::controllers::DbErrorLike`]); the two
+/// classify and log identically.
 fn contention_response(
     scope: ContentionScope,
     error: &impl crate::controllers::DbErrorLike,
@@ -917,10 +916,7 @@ pub async fn delete_template(
         admission.observation(),
         ObservePublicOperationIdempotency::Missing
     ) {
-        match TemplateInUse::check(admission.transaction(), &template_name)
-            .await
-            .map_err(DbError::from)
-        {
+        match TemplateInUse::check(admission.transaction(), &template_name).await {
             Ok(None) => {}
             Ok(Some(in_use)) => {
                 return api_error_with_details(

@@ -4,7 +4,7 @@ use pplx_space_sandbox_model::SandboxId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use pplx_space_postgres_pool::{Db, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor};
 
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 use pplx_space_sandbox_store::fork_source_lifecycle::{
@@ -65,13 +65,7 @@ pub enum FinalizeSandboxDbDeleteError {
     #[error("sandbox has a fork operation in progress; retry the DELETE after the fork completes")]
     ForkInProgress,
     #[error("database error: {0}")]
-    Db(#[from] sqlx::Error),
-}
-
-impl From<pplx_space_postgres_pool::DbError> for FinalizeSandboxDbDeleteError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
+    Db(#[from] DbError),
 }
 
 /// Variant of [`finalize_sandbox_db_delete`] safe for user-facing
@@ -140,17 +134,17 @@ pub async fn finalize_sandbox_db_delete_user_initiated(
     Ok(())
 }
 
-pub async fn finalize_sandbox_db_delete(db: &Db, sandbox_id: SandboxId) -> Result<(), sqlx::Error> {
+pub async fn finalize_sandbox_db_delete(db: &Db, sandbox_id: SandboxId) -> Result<(), DbError> {
     let mut tx = db.begin().await?;
     delete_with_dependents(&mut tx, sandbox_id).await?;
-    Ok(tx.commit().await?)
+    tx.commit().await
 }
 
 pub async fn enqueue_node_reconcile_refs(
     db: &Db,
     node_id: NodeId,
     refs: &[ReconcileRef],
-) -> Result<EnqueuedNodeReconcile, sqlx::Error> {
+) -> Result<EnqueuedNodeReconcile, DbError> {
     enqueue_node_reconcile_refs_for_nodes(db, [node_id], refs)
         .await
         .map(|mut enqueued| {
@@ -166,7 +160,7 @@ pub async fn enqueue_node_reconcile_refs_tx<C>(
     tx: &mut C,
     node_id: NodeId,
     refs: &[ReconcileRef],
-) -> Result<EnqueuedNodeReconcile, sqlx::Error>
+) -> Result<EnqueuedNodeReconcile, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
@@ -183,7 +177,7 @@ pub async fn enqueue_node_reconcile_refs_for_nodes(
     db: &Db,
     node_ids: impl IntoIterator<Item = NodeId>,
     refs: &[ReconcileRef],
-) -> Result<Vec<EnqueuedNodeReconcile>, sqlx::Error> {
+) -> Result<Vec<EnqueuedNodeReconcile>, DbError> {
     let node_ids = normalized_node_ids(node_ids);
     let refs = normalized_refs(refs);
     if node_ids.is_empty() || refs.is_empty() {
@@ -199,7 +193,7 @@ pub async fn enqueue_node_reconcile_refs_for_nodes_tx<C>(
     tx: &mut C,
     node_ids: impl IntoIterator<Item = NodeId>,
     refs: &[ReconcileRef],
-) -> Result<Vec<EnqueuedNodeReconcile>, sqlx::Error>
+) -> Result<Vec<EnqueuedNodeReconcile>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
@@ -228,7 +222,7 @@ pub async fn requeue_node_reconcile_refs_for_nodes_tx<C>(
     tx: &mut C,
     node_ids: impl IntoIterator<Item = NodeId>,
     refs: &[ReconcileRef],
-) -> Result<Vec<EnqueuedNodeReconcile>, sqlx::Error>
+) -> Result<Vec<EnqueuedNodeReconcile>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
@@ -272,7 +266,7 @@ async fn enqueue_node_reconcile_refs_for_nodes_on(
     node_ids: &[NodeId],
     refs: &[(String, String)],
     conflict: QueuedRefConflict,
-) -> Result<Vec<EnqueuedNodeReconcile>, sqlx::Error> {
+) -> Result<Vec<EnqueuedNodeReconcile>, DbError> {
     match queue_node_reconcile_refs(executor, node_ids, refs, conflict).await {
         Ok(rows) => {
             let mut by_node = BTreeMap::<NodeId, u64>::new();
@@ -301,7 +295,7 @@ async fn enqueue_node_reconcile_refs_for_nodes_on(
                     crate::metrics::reconcile::queued(facet, "error");
                 }
             }
-            Err(sqlx::Error::from(error))
+            Err(error)
         }
     }
 }
@@ -311,7 +305,7 @@ pub async fn enqueue_node_reconcile_refs_and_trigger(
     node_id: NodeId,
     refs: &[ReconcileRef],
     reason: ReconcileReason,
-) -> Result<EnqueuedNodeReconcile, sqlx::Error> {
+) -> Result<EnqueuedNodeReconcile, DbError> {
     let enqueued = enqueue_node_reconcile_refs(db, node_id, refs).await?;
     enqueue_triggers(db, [enqueued.node_id], reason).await?;
     Ok(enqueued)
@@ -324,7 +318,7 @@ pub async fn enqueue_node_reconcile_refs_and_trigger_tx<C>(
     node_id: NodeId,
     refs: &[ReconcileRef],
     reason: ReconcileReason,
-) -> Result<EnqueuedNodeReconcile, sqlx::Error>
+) -> Result<EnqueuedNodeReconcile, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
@@ -337,7 +331,7 @@ pub async fn enqueue_sandbox_reconcile(
     db: &Db,
     sandbox_id: SandboxId,
     refs: &[ReconcileRef],
-) -> Result<Option<EnqueuedNodeReconcile>, sqlx::Error> {
+) -> Result<Option<EnqueuedNodeReconcile>, DbError> {
     let mut tx = db.begin().await?;
     let enqueued = enqueue_sandbox_reconcile_tx(&mut tx, sandbox_id, refs).await?;
     tx.commit().await?;
@@ -351,7 +345,7 @@ pub async fn enqueue_sandbox_reconcile_tx<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
     refs: &[ReconcileRef],
-) -> Result<Option<EnqueuedNodeReconcile>, sqlx::Error>
+) -> Result<Option<EnqueuedNodeReconcile>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
@@ -376,7 +370,7 @@ pub async fn enqueue_sandbox_reconcile_and_trigger(
     sandbox_id: SandboxId,
     refs: &[ReconcileRef],
     reason: ReconcileReason,
-) -> Result<Option<EnqueuedNodeReconcile>, sqlx::Error> {
+) -> Result<Option<EnqueuedNodeReconcile>, DbError> {
     let mut tx = db.begin().await?;
     let enqueued =
         enqueue_sandbox_reconcile_and_trigger_tx(&mut tx, sandbox_id, refs, reason).await?;
@@ -392,7 +386,7 @@ pub async fn enqueue_sandbox_reconcile_and_trigger_tx<C>(
     sandbox_id: SandboxId,
     refs: &[ReconcileRef],
     reason: ReconcileReason,
-) -> Result<Option<EnqueuedNodeReconcile>, sqlx::Error>
+) -> Result<Option<EnqueuedNodeReconcile>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
