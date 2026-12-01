@@ -75,6 +75,8 @@ fn require_node_drain_authority<T>(request: &Request<T>, rpc: &str) -> Result<()
     })
 }
 
+// Classed copies require explicit control-plane authority, even when node-api
+// authentication is disabled. Other snapshot sources do not require this grant.
 fn check_snapshot_source_authority(
     request: &pplx_space_sbx_mgr_client::proto::CreateSnapshotRequest,
     authority: Option<NetworkPolicyMutationAuthority>,
