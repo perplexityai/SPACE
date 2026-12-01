@@ -4,8 +4,8 @@ use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
 
-use crate::filesystem::map_io_error;
 use pplx_space_guest_process::GuestPath;
+use pplx_space_spaced_guest_rpc_status::map_io_error;
 
 use super::filter::WatchFilter;
 use super::{MAX_LEDGER_ROOTS, MAX_SKIPPED_DIRECTORIES, MAX_WATCHED_DIRECTORIES};

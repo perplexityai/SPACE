@@ -8731,11 +8731,9 @@ version = "0.8.2"
 dependencies = [
  "dashmap",
  "futures-util",
- "globset",
  "hyper-util",
  "libc",
  "nix 0.31.3",
- "notify",
  "pplx-space-cluster-id",
  "pplx-space-common-grpc",
  "pplx-space-env-vars",
@@ -8746,7 +8744,9 @@ dependencies = [
  "pplx-space-pii",
  "pplx-space-rpc-contracts",
  "pplx-space-service-host",
+ "pplx-space-spaced-guest-file-watch",
  "pplx-space-spaced-guest-protocol",
+ "pplx-space-spaced-guest-rpc-status",
  "pplx-space-test-env",
  "pplx-space-upload-writer",
  "prost",
@@ -8759,6 +8759,30 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-spaced-guest-file-watch"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "globset",
+ "nix 0.31.3",
+ "notify",
+ "pplx-space-common-grpc",
+ "pplx-space-guest-process",
+ "pplx-space-pii",
+ "pplx-space-spaced-guest-protocol",
+ "pplx-space-spaced-guest-rpc-status",
+ "pplx-space-test-env",
+ "prost-types",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
  "tracing",
  "uuid",
 ]
@@ -8782,6 +8806,16 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "pplx-space-spaced-guest-rpc-status"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "pplx-space-common-grpc",
+ "pplx-space-guest-process",
+ "tonic",
 ]
 
 [[package]]

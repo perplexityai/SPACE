@@ -86,7 +86,8 @@ impl WatchFilterConfig {
     }
 }
 
-pub(in crate::filesystem) fn parse_watch_globs(
+/// `field` names the request field in the error message.
+pub fn parse_watch_globs(
     globs: Vec<String>,
     field: &'static str,
 ) -> Result<Vec<RelativeGlobPattern>, Status> {

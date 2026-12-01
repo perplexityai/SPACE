@@ -18,12 +18,10 @@ datadog = ["otel", "pplx-space-service-host/datadog"]
 [dependencies]
 dashmap = { workspace = true }
 futures-util = { version = "0.3" }
-globset = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 nix = { workspace = true, features = ["signal", "process", "user", "net", "fs", "term", "time", "poll"] }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "mm", "process", "pty", "termios", "thread"] }
-notify = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time", "io-util", "net", "fs", "process", "sync"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["codec"] }
@@ -40,7 +38,9 @@ pplx-space-grpc-metrics = { workspace = true }
 pplx-space-guest-process = { workspace = true }
 pplx-space-observability = { workspace = true, optional = true }
 pplx-space-pii = { workspace = true }
+pplx-space-spaced-guest-file-watch = { workspace = true }
 pplx-space-spaced-guest-protocol = { workspace = true }
+pplx-space-spaced-guest-rpc-status = { workspace = true }
 pplx-space-upload-writer = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
