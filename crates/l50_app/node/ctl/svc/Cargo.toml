@@ -33,8 +33,9 @@ datadog = [
 # Deprecated for one release; use otel and datadog.
 datadog-otel = ["otel", "datadog"]
 kubernetes = ["pplx-space-node-ctl-server/kubernetes"]
-# Compiles in the test-only flags; never enabled for release builds.
-test-hooks = []
+# Compiles in the test-only flags and node-ctl's shutdown event record; never
+# enabled for release builds.
+test-hooks = ["pplx-space-node-ctl-server/test-hooks"]
 
 [dependencies]
 anyhow = { workspace = true }
