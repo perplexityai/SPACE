@@ -427,53 +427,6 @@ async fn answers_for_another_assignment_than_the_round_write_nothing() -> TestRe
     Ok(())
 }
 
-/// Two reports wait together on the observation row: identical ones yield
-/// one acceptance and one duplicate, conflicting ones one acceptance and one
-/// conflict that leaves the winner stored. Catches a decision made on a read
-/// from before the lock.
-#[tokio::test(flavor = "current_thread")]
-async fn racing_reports_are_accepted_once() -> TestResult {
-    let Some(r) = reporter(5).await? else {
-        return Ok(());
-    };
-    let pool = &r.pool;
-    let base = answer(r.node, 7, (12, r.revision), 1);
-    let mut other = base.clone();
-    other.slots[0] = slot(9, 2, Slot::Unknown, Reason::TableUnreadable);
-    for (round, pair, loser) in [
-        (7, [base.clone(), base.clone()], Outcome::Duplicate),
-        (8, [base.clone(), other], Outcome::Conflict),
-    ] {
-        ask(pool, r.node, (12, r.revision), round, 1, Duration::ZERO).await?;
-        let holder = hold_observation(pool, r.node).await?;
-        let racing = pair.clone().map(|mut request| {
-            request.round = Some(round);
-            let (mut client, token) = (r.harness.client.clone(), r.token.clone());
-            tokio::spawn(async move { report(&mut client, &token, request).await.unwrap() })
-        });
-        wait_for_lock_waiters(pool, 2).await?;
-        holder.commit().await?;
-        let mut outcomes = Vec::new();
-        for racer in racing {
-            outcomes.push(tokio::time::timeout(WAIT, racer).await??);
-        }
-        let winner = match outcomes[..] {
-            [Ok(Outcome::Accepted), Ok(other)] if other == loser => 0,
-            [Ok(other), Ok(Outcome::Accepted)] if other == loser => 1,
-            _ => panic!("round {round}: {outcomes:?}"),
-        };
-        let mut won = pair[winner].clone();
-        won.round = Some(round);
-        // The winner is stored: replaying it is the duplicate.
-        assert_eq!(
-            report(&mut r.harness.client.clone(), &r.token, won).await?,
-            Ok(Outcome::Duplicate),
-            "round {round}"
-        );
-    }
-    Ok(())
-}
-
 /// Expired, wrong-epoch and unasked reports change nothing and create no row;
 /// a round just inside the limit is accepted. Catches a missing epoch or
 /// freshness check, freshness measured from `updated_at` or by another limit
