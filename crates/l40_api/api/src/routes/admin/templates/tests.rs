@@ -607,7 +607,9 @@ async fn a_contention_conflict_is_advertised_as_retryable() -> TestResult {
 
     // The store-backed arm reaches the same envelope as the bare `sqlx` arms.
     let wrapped = PublicOperationStoreError::Sql(
-        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03")
+            .await
+            .into(),
     );
     let (status, Json(contended)) = store_contention_response(ContentionScope::Writing, &wrapped)
         .expect("a lock timeout through the store is contention");

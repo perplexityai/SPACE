@@ -269,8 +269,7 @@ impl PublicOperationAdmission {
         let saved_lock_timeout = self
             .tx
             .lower_local_lock_timeout(self.quota_lock_timeout)
-            .await
-            .map_err(sqlx::Error::from)?;
+            .await?;
         for (id, seed, mode) in locks.into_iter().flatten() {
             match lock_tx(&mut self.tx, id, seed, mode).await {
                 Ok(()) => {}
@@ -289,8 +288,7 @@ impl PublicOperationAdmission {
         }
         self.tx
             .restore_local_lock_timeout(saved_lock_timeout)
-            .await
-            .map_err(sqlx::Error::from)?;
+            .await?;
         let subject_id = plan.subject.map(|(user_id, _, _)| user_id);
         let held = sandboxes_held_tx(&mut self.tx, plan.org_id, subject_id).await?;
         let org = plan.org.map(|(limit, mode)| {
@@ -336,7 +334,7 @@ async fn sandboxes_held_tx(
     tx: &mut Tx<'_>,
     org_id: OrgId,
     subject_id: Option<UserId>,
-) -> Result<SandboxesHeld, sqlx::Error> {
+) -> Result<SandboxesHeld, DbError> {
     pplx_space_public_operation_store::quota::sandboxes_held(
         &mut *tx,
         org_id,
@@ -344,7 +342,6 @@ async fn sandboxes_held_tx(
         ApiProduct::Native.as_str(),
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 #[cfg(test)]

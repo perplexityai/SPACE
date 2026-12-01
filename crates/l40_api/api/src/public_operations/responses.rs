@@ -5,15 +5,9 @@ pub(crate) enum ResponseAdmissionError {
     #[error(transparent)]
     Store(#[from] PublicOperationStoreError),
     #[error(transparent)]
-    Sql(#[from] sqlx::Error),
+    Sql(#[from] DbError),
     #[error("idempotency key was already used with a different request")]
     Conflict,
-}
-
-impl From<pplx_space_postgres_pool::DbError> for ResponseAdmissionError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
 }
 
 pub(crate) struct PublicResponseAdmission {

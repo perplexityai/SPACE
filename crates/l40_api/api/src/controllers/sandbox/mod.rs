@@ -371,7 +371,6 @@ async fn resolve_original_release(
                 caller_org,
             )
             .await
-            .map_err(DbError::from)
             .map_err(|err| {
                 db_contention_error("failed to resolve template release by hash prefix", &err)
             })?;

@@ -51,11 +51,11 @@ impl MaterializeOwnerError {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ResolvePrincipalError {
     #[error("failed to look up federated principal: {0}")]
-    Lookup(#[source] sqlx::Error),
+    Lookup(#[source] DbError),
     #[error(transparent)]
     Materialize(#[from] MaterializeOwnerError),
     #[error("failed to reload federated principal: {0}")]
-    Reload(#[source] sqlx::Error),
+    Reload(#[source] DbError),
 }
 
 /// Resolve the effective principal. Existing mappings take a read-only path:

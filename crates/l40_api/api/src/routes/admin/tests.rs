@@ -351,7 +351,7 @@ async fn a_read_only_statement_is_never_blamed_for_a_write_interleave()
         let bare = raise_sqlstate(&db.pool, sqlstate).await;
         let expected = contention_disposition(ContentionScope::Writing, &bare);
         let wrapped = crate::public_operations::PublicOperationStoreError::Sql(
-            raise_sqlstate(&db.pool, sqlstate).await,
+            raise_sqlstate(&db.pool, sqlstate).await.into(),
         );
         assert_eq!(
             support::store_contention_disposition(ContentionScope::Writing, &wrapped),

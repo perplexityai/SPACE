@@ -5,7 +5,7 @@ use std::time::Duration;
 use pplx_space_cluster_pool::{TemplateWarmPoolUsage, WarmPoolStore};
 use pplx_space_cluster_trigger_queue::enqueue_triggers;
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_postgres_pool::{Db, DbErrorKind, Executor};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Executor};
 use pplx_space_public_api::{
     OperationState, PublicErrorCode, PublicErrorDetail, PublicOperationResult,
     PublicTemplateOperationResult,
@@ -67,7 +67,7 @@ impl DeleteTemplateOperationExecutor {
     async fn execute_inner(
         &self,
         operation: &ClaimedPublicOperation,
-    ) -> Result<PublicOperationExecutionResult, sqlx::Error> {
+    ) -> Result<PublicOperationExecutionResult, DbError> {
         let payload = match serde_json::from_value::<DeleteTemplateOperationPayload>(
             operation.payload.clone(),
         ) {
@@ -210,10 +210,7 @@ pub struct TemplateInUse {
 impl TemplateInUse {
     /// `None` when nothing uses the template. Reads on `conn`, so a caller
     /// that passes its transaction reads inside it and sees its own writes.
-    pub async fn check<C>(
-        conn: &mut C,
-        template: &TemplateName,
-    ) -> Result<Option<Self>, sqlx::Error>
+    pub async fn check<C>(conn: &mut C, template: &TemplateName) -> Result<Option<Self>, DbError>
     where
         for<'a> &'a mut C: Executor<'a>,
     {
@@ -223,7 +220,7 @@ impl TemplateInUse {
 
     /// [`Self::check`] outside a transaction, each read on whichever pooled
     /// connection `db` hands it.
-    pub async fn check_on(db: &Db, template: &TemplateName) -> Result<Option<Self>, sqlx::Error> {
+    pub async fn check_on(db: &Db, template: &TemplateName) -> Result<Option<Self>, DbError> {
         let pools = WarmPoolStore::template_usage_on(db, template).await?;
         Ok((!pools.is_empty()).then_some(Self { pools }))
     }
@@ -371,14 +368,14 @@ fn count_noun(count: i64, noun: &str) -> String {
 pub async fn template_in_use(
     db: &Db,
     template: &TemplateName,
-) -> Result<Option<TemplateInUse>, sqlx::Error> {
+) -> Result<Option<TemplateInUse>, DbError> {
     TemplateInUse::check_on(db, template).await
 }
 
 async fn fetch_template_desired_state(
     db: &Db,
     template: &TemplateName,
-) -> Result<Option<TemplateDesiredState>, sqlx::Error> {
+) -> Result<Option<TemplateDesiredState>, DbError> {
     let state = pplx_space_template_store::templates::desired_state(db, template).await?;
     Ok(state.and_then(|state| state.parse().ok()))
 }
@@ -387,7 +384,7 @@ async fn mark_template_deleting(
     db: &Db,
     template: &TemplateName,
     operation: &ClaimedPublicOperation,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     pplx_space_template_store::templates::mark_deleting(
         db,
         template,
@@ -395,27 +392,25 @@ async fn mark_template_deleting(
         operation.id.as_uuid(),
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 async fn nodes_with_template_inventory(
     db: &Db,
     template: &TemplateName,
-) -> Result<Vec<NodeId>, sqlx::Error> {
+) -> Result<Vec<NodeId>, DbError> {
     pplx_space_node_template_inventory_store::direct::template_holder_ids(
         db,
         template,
         SubstrateKind::Space,
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 async fn enqueue_template_delete_reconcile(
     db: &Db,
     template: &TemplateName,
     node_ids: &[NodeId],
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let refs = [ReconcileRef::template_desired_state(template.clone())];
     enqueue_node_reconcile_refs_for_nodes(db, node_ids.iter().copied(), &refs).await?;
     enqueue_triggers(
@@ -436,7 +431,7 @@ pub(crate) async fn mark_template_deleted(
     db: &Db,
     template: &TemplateName,
     operation_id: Uuid,
-) -> Result<MarkTemplateDeleted, sqlx::Error> {
+) -> Result<MarkTemplateDeleted, DbError> {
     let mut tx = db.begin().await?;
     // The template row first, as an admin release delete and a release
     // registration take it, then the release rows. Taking it only at the
@@ -488,7 +483,7 @@ pub(crate) async fn mark_template_deleted(
                 return Ok(MarkTemplateDeleted::InUse(in_use));
             }
         }
-        return Err(sqlx::Error::from(error));
+        return Err(error);
     }
     pplx_space_template_store::pool_policies::delete(&mut tx, template).await?;
     pplx_space_template_store::default_auto_lifecycle_policies::delete(&mut tx, template).await?;
@@ -524,7 +519,7 @@ fn terminal_failure(
 
 fn internal_failure(
     operation: &ClaimedPublicOperation,
-    error: sqlx::Error,
+    error: DbError,
 ) -> PublicOperationExecutionResult {
     tracing::warn!(
         operation_id = %operation.id,

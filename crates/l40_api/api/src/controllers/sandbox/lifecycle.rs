@@ -312,7 +312,6 @@ async fn finalize_sandbox_db_delete_user_initiated_resilient(
             Err(FinalizeSandboxDbDeleteError::Db(err))
                 if attempt < FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS =>
             {
-                let err = DbError::from(err);
                 if !is_retryable_finalize_sandbox_db_delete_error(&err) {
                     return Err(FinalizeSandboxDbDeleteError::from(err));
                 }
@@ -1832,7 +1831,6 @@ impl SandboxController {
                 }
                 FinalizeSandboxDbDeleteError::ForkInProgress => fork_in_progress_conflict(),
                 FinalizeSandboxDbDeleteError::Db(err) => {
-                    let err = DbError::from(err);
                     SandboxEvent::new(
                         event_sandbox_id,
                         SandboxEventType::DeleteFailed,

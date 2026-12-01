@@ -31,7 +31,7 @@ pub(crate) async fn release_build_shape(
     template: &TemplateName,
     content_hash: &str,
     runtime: RuntimeKind,
-) -> Result<Option<TemplateBuildShape>, sqlx::Error> {
+) -> Result<Option<TemplateBuildShape>, pplx_space_postgres_pool::DbError> {
     let row = pplx_space_node_template_inventory_store::release_build_shape(
         executor,
         template,

@@ -159,8 +159,8 @@ async fn recording_unknown_builder_node_is_atomic(
 
     assert!(matches!(
         error,
-        TemplateBuildJobsStoreError::Storage(sqlx::Error::Database(ref error))
-            if error.is_foreign_key_violation()
+        TemplateBuildJobsStoreError::Storage(ref error)
+            if error.kind() == pplx_space_postgres_pool::DbErrorKind::ForeignKeyViolation
     ));
     assert_eq!(job, None);
     Ok(())

@@ -61,10 +61,8 @@ pub(super) use pplx_space_public_operation_store::idempotency::RecordedReply as 
 pub(super) async fn get<T: DeserializeOwned + Send + Unpin + 'static>(
     executor: impl pplx_space_postgres_pool::Executor<'_>,
     scope: &Scope<'_>,
-) -> Result<Option<Reply<T>>, sqlx::Error> {
-    idempotency_store::find_native_reply(executor, scope.key())
-        .await
-        .map_err(sqlx::Error::from)
+) -> Result<Option<Reply<T>>, pplx_space_postgres_pool::DbError> {
+    idempotency_store::find_native_reply(executor, scope.key()).await
 }
 
 pub(super) async fn insert<T: Serialize + Sync>(
@@ -72,7 +70,7 @@ pub(super) async fn insert<T: Serialize + Sync>(
     scope: &Scope<'_>,
     fingerprint: &RequestFingerprint,
     response: &T,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, pplx_space_postgres_pool::DbError> {
     idempotency_store::insert_permanent_native_reply(
         executor,
         Uuid::now_v7(),
@@ -81,5 +79,4 @@ pub(super) async fn insert<T: Serialize + Sync>(
         response,
     )
     .await
-    .map_err(sqlx::Error::from)
 }

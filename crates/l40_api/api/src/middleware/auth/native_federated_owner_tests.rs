@@ -240,8 +240,8 @@ async fn identity_failures_preserve_retry_responses() -> TestResult {
     let db = pg_test_db().await?;
     type WrapError = fn(sqlx::Error) -> ResolvePrincipalError;
     let stages: [WrapError; 6] = [
-        ResolvePrincipalError::Lookup,
-        ResolvePrincipalError::Reload,
+        |error| ResolvePrincipalError::Lookup(error.into()),
+        |error| ResolvePrincipalError::Reload(error.into()),
         |error| MaterializeOwnerError::Begin(error.into()).into(),
         |error| MaterializeOwnerError::Organization(error.into()).into(),
         |error| MaterializeOwnerError::User(error.into()).into(),

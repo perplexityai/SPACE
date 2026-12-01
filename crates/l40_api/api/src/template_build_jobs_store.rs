@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use pplx_space_accounts::{NodeId, OrgId, SystemPublicationGrantId, TenantPublicationGrantId};
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_template_model::{BuildRunId, BuildRunIdParseError, TemplateName};
 use pplx_space_template_store::{build_base_grants, build_jobs, publication_grants, templates};
 use time::OffsetDateTime;
@@ -57,7 +57,7 @@ pub(crate) struct BuildSpec {
 #[derive(Debug, thiserror::Error)]
 pub enum TemplateBuildJobsStoreError {
     #[error("template build job storage failed: {0}")]
-    Storage(#[from] sqlx::Error),
+    Storage(#[from] DbError),
     #[error("stored template build job has an invalid daemon job ID: {0}")]
     InvalidDaemonJobId(#[from] BuildRunIdParseError),
     #[error("template build inputs belong to another organization")]
@@ -70,23 +70,17 @@ pub enum TemplateBuildJobsStoreError {
     InvalidStoredSpec(#[source] std::num::TryFromIntError),
 }
 
-impl From<pplx_space_postgres_pool::DbError> for TemplateBuildJobsStoreError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
-}
-
 impl TemplateBuildJobsStoreError {
-    /// The wrapped `sqlx::Error`, when this is a storage failure rather than a
+    /// The wrapped [`DbError`], when this is a storage failure rather than a
     /// malformed stored row.
     ///
     /// Lives here rather than in each surface's error mapper so the variant
     /// list is written once. Two surfaces classify this enum for contention
     /// (the controller boundary and the ECW template-build handlers) and a
-    /// third variant that wrapped a `sqlx::Error` would otherwise have to be
+    /// third variant that wrapped a [`DbError`] would otherwise have to be
     /// remembered in both — a miss there fails open, reporting a lost lock
     /// race as permanent.
-    pub(crate) fn as_sql(&self) -> Option<&sqlx::Error> {
+    pub(crate) fn as_db_error(&self) -> Option<&DbError> {
         match self {
             Self::Storage(error) => Some(error),
             Self::InvalidDaemonJobId(_)
@@ -106,10 +100,8 @@ impl TemplateBuildJobsStore {
         &self,
         template_name: &TemplateName,
         org_id: OrgId,
-    ) -> Result<bool, sqlx::Error> {
-        templates::not_owned_by_another_org(&self.db, template_name, org_id)
-            .await
-            .map_err(sqlx::Error::from)
+    ) -> Result<bool, DbError> {
+        templates::not_owned_by_another_org(&self.db, template_name, org_id).await
     }
 
     pub(crate) async fn record_accepted_build(
@@ -181,7 +173,7 @@ impl TemplateBuildJobsStore {
         org_id: OrgId,
         template_name: &TemplateName,
         base: &TemplateName,
-    ) -> Result<BuildBaseGrantId, sqlx::Error> {
+    ) -> Result<BuildBaseGrantId, DbError> {
         build_base_grants::delete_expired(&self.db).await?;
         let grant = BuildBaseGrantId(uuid::Uuid::now_v7());
         build_base_grants::insert(&self.db, grant.as_uuid(), template_name, base, org_id).await?;
@@ -257,10 +249,8 @@ impl TemplateBuildJobsStore {
         executor: impl pplx_space_postgres_pool::Executor<'_>,
         base_grant: BuildBaseGrantId,
         builder_node_id: NodeId,
-    ) -> Result<(), sqlx::Error> {
-        build_base_grants::pin_to_builder(executor, base_grant.as_uuid(), builder_node_id)
-            .await
-            .map_err(sqlx::Error::from)
+    ) -> Result<(), DbError> {
+        build_base_grants::pin_to_builder(executor, base_grant.as_uuid(), builder_node_id).await
     }
 
     pub(crate) async fn lookup_build(

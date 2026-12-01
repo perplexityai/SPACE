@@ -3,7 +3,7 @@ use pplx_space_snapshot_model::SnapshotId;
 
 use std::time::Duration;
 
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::{OperationId, OperationState};
 use pplx_space_public_operation_store as operation_store;
 use pplx_space_sandbox_model::SandboxId;
@@ -66,7 +66,7 @@ pub struct PrepareCopiedArtifact<'a> {
 #[derive(Debug, thiserror::Error)]
 pub enum ForkOperationStoreError {
     #[error("fork operation storage failed: {0}")]
-    Storage(#[from] sqlx::Error),
+    Storage(#[from] DbError),
     #[error("fork workflow serialization failed: {0}")]
     Serialize(#[from] serde_json::Error),
     #[error("public operation storage failed: {0}")]
@@ -79,12 +79,6 @@ pub enum ForkOperationStoreError {
     InvalidLeaderPayload(#[from] ForkPayloadDecodeError),
     #[error("capture leader has an invalid operation state: {0}")]
     InvalidLeaderState(String),
-}
-
-impl From<pplx_space_postgres_pool::DbError> for ForkOperationStoreError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
 }
 
 impl ForkOperationStore {

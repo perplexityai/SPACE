@@ -9,7 +9,7 @@ use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
 use pplx_space_node_model::NodePoolName;
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::{
     OperationKind, OperationState, PublicErrorCode, PublicOperationResult, PublicSandboxId,
     PublicSandboxOperationResult, RollbackSandboxRequest, SandboxLifecycleAction,
@@ -417,10 +417,7 @@ impl UpdateSandboxOperationExecutor {
         }
 
         let sandbox_uuid = payload.sandbox_id;
-        let Some(sandbox) = fetch_sandbox(&self.pool, sandbox_uuid.into())
-            .await
-            .map_err(sqlx::Error::from)?
-        else {
+        let Some(sandbox) = fetch_sandbox(&self.pool, sandbox_uuid.into()).await? else {
             return Err(UpdateSandboxExecutionError::SandboxNotFound);
         };
         if sandbox.org_id != operation.org_id {
@@ -437,9 +434,7 @@ impl UpdateSandboxOperationExecutor {
             )
             .await?;
 
-        let updated = fetch_sandbox(&self.pool, sandbox_uuid.into())
-            .await
-            .map_err(sqlx::Error::from)?;
+        let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
         let state = updated
             .as_ref()
             .map(|sandbox| public_lifecycle_state(&sandbox.lifecycle))
@@ -772,9 +767,7 @@ impl SandboxLifecycleOperationExecutor {
         }
 
         let sandbox_uuid = payload.sandbox_id;
-        let mut sandbox = fetch_sandbox(&self.pool, sandbox_uuid.into())
-            .await
-            .map_err(sqlx::Error::from)?;
+        let mut sandbox = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
         if payload.action == SandboxLifecycleAction::Delete
             && sandbox.is_none()
             && operation.api_product != ApiProduct::Admin
@@ -797,9 +790,7 @@ impl SandboxLifecycleOperationExecutor {
             // A create that succeeds commits its row before it leaves queued
             // or running, so one that finished since the first read has a
             // row by now.
-            sandbox = fetch_sandbox(&self.pool, sandbox_uuid.into())
-                .await
-                .map_err(sqlx::Error::from)?;
+            sandbox = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
         }
         if let Some(sandbox) = sandbox.as_ref()
             && sandbox.org_id != operation.org_id
@@ -893,9 +884,7 @@ impl SandboxLifecycleOperationExecutor {
                     rollback.auto_restart,
                 )
                 .await?;
-            let updated = fetch_sandbox(&self.pool, sandbox_uuid.into())
-                .await
-                .map_err(sqlx::Error::from)?;
+            let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
             let state = updated
                 .as_ref()
                 .map(|sandbox| public_lifecycle_state(&sandbox.lifecycle))
@@ -939,9 +928,7 @@ impl SandboxLifecycleOperationExecutor {
                 activating_client,
             )
             .await?;
-        let updated = fetch_sandbox(&self.pool, sandbox_uuid.into())
-            .await
-            .map_err(sqlx::Error::from)?;
+        let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
         let state = updated
             .as_ref()
             .map(|sandbox| public_lifecycle_state(&sandbox.lifecycle))
@@ -1244,7 +1231,7 @@ enum UpdateSandboxExecutionError {
     #[error("unknown sandbox lifecycle: {0}")]
     UnknownLifecycle(#[from] SandboxLifecycleParseError),
     #[error("database error: {0}")]
-    Sql(#[from] sqlx::Error),
+    Sql(#[from] DbError),
     #[error("sandbox update failed: {0}")]
     Controller(#[from] ControllerError),
 }
@@ -1323,7 +1310,7 @@ enum SandboxLifecycleExecutionError {
     #[error("unknown sandbox lifecycle: {0}")]
     UnknownLifecycle(#[from] SandboxLifecycleParseError),
     #[error("database error: {0}")]
-    Sql(#[from] sqlx::Error),
+    Sql(#[from] DbError),
     #[error("sandbox lifecycle action failed: {0}")]
     Controller(#[from] ControllerError),
 }
@@ -1444,15 +1431,9 @@ enum CreateSandboxExecutionError {
     #[error("unknown sandbox lifecycle: {0}")]
     UnknownLifecycle(#[from] SandboxLifecycleParseError),
     #[error("database error: {0}")]
-    Sql(#[from] sqlx::Error),
+    Sql(#[from] DbError),
     #[error("sandbox create failed: {0}")]
     Controller(#[from] ControllerError),
-}
-
-impl From<pplx_space_postgres_pool::DbError> for CreateSandboxExecutionError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
 }
 
 impl CreateSandboxExecutionError {

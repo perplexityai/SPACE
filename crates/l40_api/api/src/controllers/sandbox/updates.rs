@@ -570,7 +570,6 @@ impl SandboxController {
             ReconcileReason::SandboxNetworkPolicyUpdated,
         )
         .await
-        .map_err(DbError::from)
         .map_err(|error| {
             tracing::warn!(
                 sandbox_id = %sandbox.id,
@@ -643,7 +642,6 @@ impl SandboxController {
             ReconcileReason::SandboxDesiredStateUpdated,
         )
         .await
-        .map_err(DbError::from)
         .map_err(|error| {
             db_contention_error("failed to enqueue sandbox snapshot reconciliation", &error)
         })?
@@ -703,7 +701,6 @@ impl SandboxController {
             ReconcileReason::SandboxDesiredStateUpdated,
         )
         .await
-        .map_err(DbError::from)
         .map_err(|error| {
             tracing::warn!(
                 sandbox_id = %sandbox_id,

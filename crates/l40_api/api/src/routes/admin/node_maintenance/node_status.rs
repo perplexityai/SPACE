@@ -486,6 +486,6 @@ pub async fn reconcile_node_network_policy(
     .await
     {
         Ok(_) => Json(ReconcileNodeNetworkPolicyResponse { queued: true }).into_response(),
-        Err(err) => db_error(DbError::from(err)).into_response(),
+        Err(err) => db_error(err).into_response(),
     }
 }

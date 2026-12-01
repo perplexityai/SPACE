@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use pplx_space_guest_process::IdempotencyKey;
-use pplx_space_postgres_pool::{Db, Tx};
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_public_api::{
     DataPlaneAttachInfo, DataPlaneScope, DataPlaneSessionId, DataPlaneTokenTransport,
     OperationKind, OperationState, OperationTargetType, PublicOperationResult, PublicSandboxId,
@@ -68,13 +68,7 @@ pub enum PublicSessionStoreError {
     #[error("no rows returned by a query that expected to return at least one row")]
     RevokeLostRow,
     #[error("database error: {0}")]
-    Sql(#[from] sqlx::Error),
-}
-
-impl From<pplx_space_postgres_pool::DbError> for PublicSessionStoreError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
+    Sql(#[from] DbError),
 }
 
 impl From<InvalidStoredEnum> for PublicSessionStoreError {
@@ -515,7 +509,7 @@ async fn fetch_operation_target_session(
 async fn refresh_attach_token_tx(
     tx: &mut Tx<'_>,
     session_id: DataPlaneSessionId,
-) -> Result<Option<DataPlaneToken>, sqlx::Error> {
+) -> Result<Option<DataPlaneToken>, DbError> {
     let token = DataPlaneToken::new();
     let now = OffsetDateTime::now_utc();
     let session_id_string = session_id.to_string();
@@ -535,11 +529,10 @@ async fn fetch_session_tx(
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
     session_id: DataPlaneSessionId,
-) -> Result<Option<PublicSessionRow>, sqlx::Error> {
+) -> Result<Option<PublicSessionRow>, DbError> {
     let session_id_string = session_id.to_string();
     data_plane_session_store::live_session(&mut *tx, org_id, sandbox_id.into(), &session_id_string)
         .await
-        .map_err(sqlx::Error::from)
 }
 
 async fn insert_completed_session_operation_tx(
@@ -550,7 +543,7 @@ async fn insert_completed_session_operation_tx(
     session_id: DataPlaneSessionId,
     sandbox_id: PublicSandboxId,
     kind: SessionKind,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let result = PublicOperationResult::Session(PublicSessionOperationResult {
         session_id,
         sandbox_id,
@@ -577,7 +570,6 @@ async fn insert_completed_session_operation_tx(
         },
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 async fn insert_idempotency_record_tx(
@@ -586,7 +578,7 @@ async fn insert_idempotency_record_tx(
     idempotency: CreatePublicSessionIdempotency<'_>,
     request_fingerprint: &RequestFingerprint,
     operation_id: Uuid,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     pplx_space_public_operation_store::idempotency::insert_for_operation(
         &mut *tx,
         Uuid::now_v7(),
@@ -602,7 +594,6 @@ async fn insert_idempotency_record_tx(
         IDEMPOTENCY_TTL_HOURS,
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 fn request_fingerprint(

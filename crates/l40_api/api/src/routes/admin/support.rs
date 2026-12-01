@@ -207,7 +207,7 @@ pub(in crate::routes) fn store_contention_disposition(
     use crate::public_operations::PublicOperationStoreError as StoreError;
 
     // Exhaustive for the same reason `races_a_caller_write` is: a future
-    // variant that wraps a `sqlx::Error` must be a compile error here rather
+    // variant that wraps a database error must be a compile error here rather
     // than joining the unclassified set silently.
     match error {
         StoreError::Sql(error) => contention_disposition(scope, error),
