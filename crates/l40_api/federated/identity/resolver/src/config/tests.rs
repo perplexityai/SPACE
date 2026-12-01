@@ -1,14 +1,16 @@
 use super::*;
 
 #[test]
-fn feature_gate_controls_enabled_mode() {
-    let config = FederatedIdentityConfig::from_env().unwrap();
+fn enabled_input_controls_enabled_mode() {
+    for enabled in [true, false] {
+        let config = FederatedIdentityConfig::from_env(enabled).unwrap();
 
-    assert_eq!(config.enabled, cfg!(feature = "federated-identity"));
-    assert_eq!(
-        config.policy.issuer.as_str(),
-        DEFAULT_FEDERATED_IDENTITY_ISSUER
-    );
+        assert_eq!(config.enabled, enabled);
+        assert_eq!(
+            config.policy.issuer.as_str(),
+            DEFAULT_FEDERATED_IDENTITY_ISSUER
+        );
+    }
 }
 
 #[test]

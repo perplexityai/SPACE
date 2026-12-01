@@ -472,7 +472,6 @@ pplx-space-direct-store = [
   "pplx-space-direct-coordinator",
 ]
 pplx-space-federated-grant-store = [
-  "pplx-space-api",
   "pplx-space-credmgr",
   "pplx-space-federated-identity-resolver",
 ]
