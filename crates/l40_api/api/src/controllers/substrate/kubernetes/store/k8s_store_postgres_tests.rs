@@ -728,6 +728,68 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
         "an unplaced sandbox with no marker is some other path's problem, and flagging it \
          here would refuse starts this feature never touched"
     );
+
+    // Unmarked with a target and nothing active: an ordinary start onto
+    // another node that the node then rolls back to `stopped`. The target
+    // without a marker must not stand in for one, or the restart after the
+    // rollback would be refused.
+    let other_node_id = NodeId::new();
+    let other_node_name = "ip-10-0-0-52.ec2.internal";
+    if !action_stamp::stamp_action_lifecycle(
+        &fixture.pool,
+        sandbox_id,
+        ActionStamp::Start(action_stamp::StartSubstrate::ClaimsRestoring),
+    )
+    .await?
+    {
+        return Err("the start stamp was refused".into());
+    }
+    fixture
+        .store
+        .ensure_active_execution_row(sandbox_id)
+        .await?;
+    place_on_node(
+        &fixture,
+        sandbox_id,
+        other_node_id,
+        other_node_name,
+        "10.0.0.52",
+    )
+    .await?;
+    let mut tx = fixture.pool.begin().await?;
+    let converged = pplx_space_sandbox_store::quarantine::converge_activation_rollback(
+        &mut *tx,
+        other_node_id,
+        sandbox_id,
+        SandboxTransitionTargetState::Stopped,
+        false,
+    )
+    .await?;
+    tx.commit().await?;
+    if !converged {
+        return Err("the activation rollback on the other node matched nothing".into());
+    }
+    let rolled_back = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
+    assert_eq!(
+        (
+            rolled_back.active_node_id,
+            rolled_back.target_node_id,
+            rolled_back.evacuation_restore_target.as_deref(),
+        ),
+        (None, Some(other_node_id), None),
+        "the rollback keeps the other node as the target, with nothing active and no marker"
+    );
+    let plan = fixture.store.restore_source_plan(sandbox_id).await?;
+    assert!(
+        !plan.stopped_evacuation_unplaced,
+        "an unmarked row with a target and nothing active, as an ordinary activation \
+         rollback leaves it, must not read as an unplaced stopped evacuation"
+    );
+    assert_eq!(
+        plan.node_name.as_deref(),
+        Some(other_node_name),
+        "the plan names the rolled-back target through its mapping"
+    );
     Ok(())
 }
 
@@ -6544,6 +6606,22 @@ async fn age_placement_changed_at(
     Ok(())
 }
 
+/// Age the sandbox's `lifecycle_changed_at` an hour on the database clock, as
+/// it reads once a slow restore has been in its lifecycle that long.
+async fn age_lifecycle_changed_at(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    let aged = sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err("the sandboxes row is missing".into());
+    }
+    Ok(())
+}
+
 async fn unchanged_pod_metadata_does_not_touch_execution_row(
     fixture: &PostgresStore,
 ) -> TestResult {
@@ -7878,7 +7956,19 @@ async fn stale_worker_suspend_result_cannot_retire_replacement() -> TestResult {
     } = stored_active_execution(&fixture.pool, sandbox_id).await?;
     assert_eq!(
         (generation, pod_uid),
-        (replacement_execution.generation, Some(replacement_pod_uid))
+        (
+            replacement_execution.generation,
+            Some(replacement_pod_uid.clone())
+        )
+    );
+    // As stored, untrimmed: a later suspend compares the UID exactly.
+    let replacement =
+        execution_by_generation_row(&fixture.pool, sandbox_id, replacement_execution.generation)
+            .await?;
+    assert_eq!(
+        (replacement.active, replacement.pod_uid.as_deref()),
+        (true, Some(replacement_pod_uid.as_str())),
+        "the replacement stays active with its pod UID stored exactly"
     );
     Ok(())
 }
@@ -8724,6 +8814,10 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
     assert!(lease_active, "user restore claim must acquire a live lease");
     assert_eq!(lease_token, Some(first_token));
 
+    // A slow restore: `restoring` long enough to be near the sweeper's reap
+    // window, so a retry that clamped the source cutoff forward would show.
+    age_lifecycle_changed_at(&fixture.pool, sandbox_id).await?;
+
     let err = fixture
         .store
         .begin_restore_lifecycle(sandbox_id, false)
@@ -9447,6 +9541,7 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
     // wake/access redrive renews its lease without moving the source window.
     let markerless = SandboxId::new();
     seed_sandbox(&fixture.pool, markerless, SandboxLifecycle::Restoring).await?;
+    age_lifecycle_changed_at(&fixture.pool, markerless).await?;
     let markerless_boundary = source_boundary(markerless).await?;
     let sandbox = fixture.store.require_sandbox(markerless).await?;
     let prepared = fixture
@@ -9511,6 +9606,7 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
     )
     .await?
     .ok_or("the evacuation restore claim matched nothing")?;
+    age_lifecycle_changed_at(&fixture.pool, marked).await?;
     let marked_boundary = source_boundary(marked).await?;
     let sandbox = fixture.store.require_sandbox(marked).await?;
     let prepared = fixture
@@ -10077,7 +10173,21 @@ async fn persist_k8s_node_inventory_repairs_missing_and_stale_address(
     assert_eq!(address.as_deref(), Some("10.0.0.33"));
     assert_eq!(state.as_deref(), Some("ready"));
 
-    let stable_updated_at = node_k8s_updated_at(&fixture.pool, node_id).await?;
+    // Time passes since the registration last changed: absence demotion
+    // compares this clock with its grace, so an unchanged replay must not
+    // refresh it however old it is.
+    let stable_updated_at = aged_clock()?;
+    let aged = sqlx::query(sql!(
+        "UPDATE node_k8s SET updated_at = $2 WHERE node_id = $1"
+    ))
+    .bind(node_id)
+    .bind(stable_updated_at)
+    .execute(&fixture.pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err("the node_k8s row is missing".into());
+    }
 
     let changed = fixture
         .store
