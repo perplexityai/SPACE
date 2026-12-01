@@ -1363,6 +1363,41 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
         }
     );
 
+    // A pod IP the pod's observation reported without a UID still routes:
+    // the observation reads the IP, not the UID.
+    let routable_without_uid = SandboxId::new();
+    seed_sandbox(
+        &fixture.pool,
+        routable_without_uid,
+        SandboxLifecycle::Started,
+    )
+    .await?;
+    let uidless = fixture
+        .store
+        .ensure_active_execution_row(routable_without_uid)
+        .await?;
+    fixture
+        .store
+        .persist_pod_metadata(
+            routable_without_uid,
+            uidless.generation,
+            None,
+            Some("127.0.0.2"),
+            None,
+        )
+        .await?;
+    assert_eq!(
+        fixture
+            .store
+            .observe_user_restore(routable_without_uid)
+            .await?,
+        UserRestoreObservation::Routable {
+            generation: uidless.generation,
+            pod_name: uidless.pod_name,
+            pod_ip: "127.0.0.2".to_string(),
+        }
+    );
+
     // Started without a routable execution and no live lease: the
     // started-without-restore-context shape — joining cannot help.
     let phantom = SandboxId::new();
