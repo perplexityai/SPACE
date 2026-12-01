@@ -65,8 +65,8 @@ if [[ -n "${CI:-}" ]]; then
 fi
 
 # An admin session token, for every target rather than just the native pass:
-# the local scenarios that drive `/admin/api/v1` (the `:terminate` drain gate)
-# need one too, and a scenario that cannot authenticate reports inconclusive
+# the local scenarios that drive `/admin/api/v1` through the adapter need one
+# too, and a scenario that cannot authenticate reports inconclusive
 # rather than failing, which would read as "not covered" every local run.
 # Minted here from the seeded root account when the caller supplied neither
 # form, so a bench run matches what CI hands the suite.
@@ -94,8 +94,8 @@ resolve_admin_token() {
     echo "       Set SPACE_API_TOKEN or SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE." >&2
     exit 2
   fi
-  # The adapter's admin requests read only the file, and the drain-gate
-  # scenario's `:terminate` POST prefers SPACE_API_TOKEN, so two different
+  # The adapter's admin requests read only the file, and the native pass and
+  # this script's own admin calls prefer SPACE_API_TOKEN, so two different
   # tokens would split one run across two credentials.
   if [[ -n "${SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE:-}" && -s "${SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE}" \
         && "$(<"$SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE")" != "$SPACE_API_TOKEN" ]]; then

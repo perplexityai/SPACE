@@ -24,7 +24,6 @@ from space_smoke.capabilities import (
     DrainV2Control,
     ConcurrentRestoreControl,
     ConsoleControl,
-    DrainGateControl,
     NodeDrainControl,
     NodeGroupControl,
     NodeFenceControl,
@@ -140,7 +139,6 @@ from space_smoke.warm_pool_policy import (
     WarmPoolPolicyControl,
     WarmPoolPolicyEcw,
 )
-from space_smoke.drain_gate import DrainGateAssertions
 from space_smoke.no_free_slot import NoFreeSlotAssertions
 from space_smoke.rate_limiters import RateLimiterAssertions
 from space_smoke.unscheduled_pod_backlog import UnscheduledPodBacklogAssertions
@@ -2893,23 +2891,6 @@ class KindAdmin(ScenarioFixture):
                 self, self._leader_election_control, self._context.scope
             )
         return self._leader_election_assertions
-
-    _drain_gate_control: DrainGateControl | None = None
-    _drain_gate_assertions: DrainGateAssertions | None = None
-
-    @property
-    def drain_gate(self) -> DrainGateAssertions:
-        """Privileged assertions for the admin `:terminate` occupancy guard."""
-
-        if self._drain_gate_control is None:
-            raise SmokeConfigurationError(
-                "drain gate control is only available on the kind backend"
-            )
-        if self._drain_gate_assertions is None:
-            self._drain_gate_assertions = DrainGateAssertions(
-                self, self._drain_gate_control, self._context.scope
-            )
-        return self._drain_gate_assertions
 
     _console_control: ConsoleControl | None = None
     _console_assertions: ConsoleAssertions | None = None

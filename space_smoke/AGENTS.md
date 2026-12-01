@@ -134,9 +134,4 @@ Existing exceptions that are to be replaced. Do not copy them:
 - The run-scoped ECW API key, an `api_keys` row inserted and later deleted by
   its hash (`seed_api_key`): the admin API creates and revokes keys
   (`POST /admin/api/v1/orgs/{org_id}/api-keys`,
-  `DELETE /admin/api/v1/orgs/{org_id}/api-keys/{api_key_id}`); shell ECW key
-  seeding goes through `scripts/tests/lib/ecw-ops.sh`.
-- The drain-gate seed, a `suspending` `sandboxes` row pinned to a node and
-  that node's `drain_phase` set to `drained` (`seed_drain_gate_blocker`): no
-  scenario in this repository calls it, so it is to be deleted with its
-  fixture.
+  `DELETE /admin/api/v1/orgs/{org_id}/api-keys/{api_key_id}`).
