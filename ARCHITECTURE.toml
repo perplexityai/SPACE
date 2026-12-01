@@ -368,7 +368,8 @@ mode = "required"
 
 # sbx-mgr's node-local SQLite database (`sandboxes` and every other sbx-mgr
 # table) is opened, migrated and queried only by its store,
-# `pplx-space-sbx-mgr-store`. Its schema and location, in any crate: its
+# `pplx-space-sbx-mgr-store`, and, to run its migrations, by the database
+# migrator. Its schema and location, in any crate: its
 # migrations, its path and file name, and a default-path helper for it belong
 # to the store; the database migrator takes them from the store's
 # `db::migration::target()`. The migrations crate defines the migrators and

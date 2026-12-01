@@ -1411,10 +1411,10 @@ impl ClusterApiService {
             .map_err(|err| Status::internal(format!("query nodes: {err}")))
     }
 
-    /// Resolve a caller-named node to its existing registration. Rows are
-    /// created only by the cluster controller's Kubernetes node sync, sandbox
-    /// pod placement and Direct admin registration; a name with no row is
-    /// `NotFound`, never minted from the request.
+    /// Resolve a caller-named node to its existing registration. This service
+    /// never creates one: rows come from elsewhere, such as the cluster
+    /// controller's Kubernetes node sync and Direct admin registration. A name
+    /// with no row is `NotFound`, never minted from the request.
     async fn resolve_origin_node_id(
         &self,
         value: &str,
