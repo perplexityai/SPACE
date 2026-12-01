@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex};
 use pplx_space_accounts::NodeId;
 use pplx_space_content_digest::Digest;
 use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, TestDb, insert_ready_worker_node,
-    try_pg_test_db_with_max_connections,
+    SEED_ORG_ID, SEED_USER_ID, TestDb, try_pg_test_db_with_max_connections,
 };
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
@@ -72,8 +71,7 @@ async fn seed_certified_policy(
     state: RuntimeEnvironmentState,
     edge: bool,
 ) -> TestResult<NodeId> {
-    let certifier = NodeId::new();
-    insert_ready_worker_node(pool, certifier).await?;
+    let certifier = registered_worker(pool).await?;
     let edges: &[EnvironmentReference] = if edge { &[target()] } else { &[] };
     certify(pool, certifier, edges, &[], &[]).await?;
     let mut tx = pool.begin().await?;
@@ -265,10 +263,32 @@ async fn unattributable_in_order(
     Ok(sandboxes)
 }
 
+/// A ready Kubernetes worker, as its Node's registration records it.
+async fn registered_worker(pool: &PgPool) -> TestResult<NodeId> {
+    let node = NodeId::new();
+    let name = format!("synthetic-worker-{}", node.as_uuid().simple());
+    let mut conn = pool.acquire().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: node,
+            name: &name,
+            uid: &format!("{name}-uid"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("10.0.0.7"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    Ok(node)
+}
+
 /// A worker node whose status is reachable evidence of its environments.
 async fn node(pool: &PgPool) -> TestResult<NodeId> {
-    let node = NodeId::new();
-    insert_ready_worker_node(pool, node).await?;
+    let node = registered_worker(pool).await?;
     upsert_snapshot(pool, node, SnapshotSeed::default()).await?;
     Ok(node)
 }

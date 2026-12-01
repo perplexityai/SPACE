@@ -29,7 +29,7 @@ use pplx_space_cluster_pool::{NewPoolSlot, PoolSlot, PoolSlotState};
 use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_db_test_fixtures::{TestDb, pg_test_db};
 use pplx_space_execution_spec::VcpuCount;
-use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeRole, SubstrateKind};
+use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeRole};
 use pplx_space_sandbox_pod::{
     DEFAULT_SANDBOX_INTERNAL_CONTROL_TOKEN_KEY, DEFAULT_SANDBOX_INTERNAL_SECRET_NAME,
     DEFAULT_SANDBOX_INTERNAL_TOKEN_KEY, DEFAULT_SANDBOX_NODE_SELECTOR_KEY,
@@ -2857,18 +2857,24 @@ async fn refill_requires_the_environment_a_holder_reported_during_the_tick() -> 
     )
     .await?;
     let holder = Uuid::now_v7();
-    pplx_space_node_registration_store::direct::registry::register_node(
-        &db.pool,
-        NodeId::from_uuid(holder),
-        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
-            address: Some("10.9.8.7"),
+    // A Kubernetes worker, as its Node's registration records it.
+    let mut conn = db.pool.acquire().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: NodeId::from_uuid(holder),
+            name: "synthetic-holder",
+            uid: "synthetic-holder-uid",
             role: NodeRole::Worker,
-            managed_by: SubstrateKind::Kubernetes,
-            state: None,
-            stamp_heartbeat: false,
+            address: Some("10.9.8.7"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
         },
+        |_| {},
     )
     .await?;
+    drop(conn);
     let creates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
     let captured = Arc::clone(&creates);
     let pool = db.pool.clone();

@@ -268,8 +268,7 @@ async fn a_skipped_sandbox_the_catalog_attributes_nowhere_is_found_again_once_it
     // source's identity, so an unbound execution of that identity matches
     // two catalog rows and the catalog places it nowhere.
     let twin = environment(10);
-    let twin_certifier = NodeId::new();
-    insert_ready_worker_node(&db.pool, twin_certifier).await?;
+    let twin_certifier = registered_worker(&db.pool).await?;
     let mut tx = db.pool.begin().await?;
     let recorded = pplx_space_runtime_environment_catalog_store::record_node_certifications(
         &mut *tx,
@@ -535,8 +534,7 @@ async fn only_the_sources_edges_and_every_rows_identity_enter_the_plan() -> Test
     );
     // A node certifying an environment the catalog doesn't have adds a row,
     // and every row's identity judges unbound sandboxes: the pass restarts.
-    let newcomer = NodeId::new();
-    insert_ready_worker_node(&db.pool, newcomer).await?;
+    let newcomer = registered_worker(&db.pool).await?;
     let mut tx = db.pool.begin().await?;
     let recorded = pplx_space_runtime_environment_catalog_store::record_node_certifications(
         &mut *tx,
