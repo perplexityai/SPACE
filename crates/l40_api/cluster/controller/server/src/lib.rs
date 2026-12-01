@@ -8,7 +8,7 @@
 
 use pplx_space_api::controllers::substrate::{Substrate, SubstrateAdapter};
 use pplx_space_api::egress_profiles::{EgressProfiles, EgressProfilesConfigError};
-use pplx_space_api::tls_interception_exemptions::{
+use pplx_space_net_common::tls_interception_exemptions::{
     TlsInterceptionExemptions, TlsInterceptionExemptionsConfigError,
 };
 use tokio_util::sync::CancellationToken;
@@ -118,7 +118,9 @@ pub async fn run(
     shutdown_token: CancellationToken,
 ) -> Result<(), RunClusterControllerError> {
     // Validate on standbys too, before leader election can mark a replica Ready.
-    let tls_interception_exemptions = TlsInterceptionExemptions::from_env()?;
+    let tls_interception_exemptions = TlsInterceptionExemptions::from_environment(std::env::var(
+        pplx_space_net_common::tls_interception_exemptions::ENV_VAR,
+    ))?;
     let egress_profiles = EgressProfiles::from_env()?;
     let pool =
         pplx_space_postgres_pool::connect_space_user_pool_lazy(&config.database_url, SERVICE_NAME)

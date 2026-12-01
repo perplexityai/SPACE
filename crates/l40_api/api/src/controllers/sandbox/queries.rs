@@ -918,20 +918,6 @@ fn pool_attempt_resources(pool_shape: Option<PooledExecutionPoolShape>) -> Sandb
 }
 
 impl SandboxController {
-    pub async fn from_env(pool: &PgPool) -> Result<Self, SandboxControllerInitError> {
-        let policy = crate::federated_identity::FederatedIdentityPolicy::from_env()?;
-        let egress_profiles = crate::egress_profiles::EgressProfiles::from_env()?;
-        let tls_interception_exemptions =
-            crate::tls_interception_exemptions::TlsInterceptionExemptions::from_env()?;
-        Ok(Self::new(Substrate::from_env(pool).await?)
-            .with_federated_grant_audience(policy.grant_audience)
-            .with_egress_profiles(egress_profiles)
-            .with_fork_egress_profile_additions(
-                crate::egress_profiles::fork_additions_enabled_from_env(),
-            )
-            .with_tls_interception_exemptions(tls_interception_exemptions))
-    }
-
     pub async fn list_responses(
         &self,
         pool: &PgPool,

@@ -26,7 +26,7 @@ struct ScopeFixture {
 
 async fn scope_fixture() -> TestResult<ScopeFixture> {
     let db = pg_test_db().await?;
-    let controller = SandboxController::from_env(&db.pool).await?;
+    let controller = SandboxController::new(Substrate::from_env(&db.pool).await?);
     Ok(ScopeFixture { controller, db })
 }
 

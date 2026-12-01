@@ -30,4 +30,5 @@ pplx-space-common-proto-build = { workspace = true }
 tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
+rstest = { workspace = true }
 serde_json = { workspace = true }

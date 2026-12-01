@@ -1,5 +1,5 @@
 use super::*;
-use pplx_space_net_common::{EgressDefaultAction, EgressPolicyV1, TlsInterception};
+use crate::{EgressDefaultAction, EgressPolicyV1, TlsInterception};
 
 #[test]
 fn unset_is_a_noop() {

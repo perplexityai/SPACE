@@ -97,10 +97,6 @@ pub struct AppState {
 #[derive(Debug, thiserror::Error)]
 pub enum AppStateError {
     #[error(transparent)]
-    TlsInterceptionExemptions(
-        #[from] crate::tls_interception_exemptions::TlsInterceptionExemptionsConfigError,
-    ),
-    #[error(transparent)]
     EgressProfiles(#[from] crate::egress_profiles::EgressProfilesConfigError),
     #[error("federated identity configuration failed: {0}")]
     FederatedIdentity(#[from] crate::federated_identity::FederatedIdentityPolicyError),
@@ -188,6 +184,7 @@ impl AppState {
             CancellationToken::new(),
             TaskTracker::new(),
             route_ed25519_authority,
+            None,
         )
         .await
     }
@@ -201,12 +198,13 @@ impl AppState {
         route_ed25519_authority: Option<
             std::sync::Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>,
         >,
+        tls_interception_exemptions: Option<
+            crate::tls_interception_exemptions::TlsInterceptionExemptions,
+        >,
     ) -> Result<Self, AppStateError> {
         let route_signing = route_ed25519_authority.is_some();
         let federated_identity = crate::federated_identity::FederatedIdentityConfig::from_env()?;
         let egress_profiles = crate::egress_profiles::EgressProfiles::from_env()?;
-        let tls_interception_exemptions =
-            crate::tls_interception_exemptions::TlsInterceptionExemptions::from_env()?;
         let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
         let native_hidden_operations = public::hidden_operations::HiddenOperationsGate::from_env()?;
         let client_classification = crate::client_classification::ClientClassification::from_env()?;

@@ -329,6 +329,7 @@ async fn sim_fixture() -> TestDbResult<SimFixture> {
         tokio_util::sync::CancellationToken::new(),
         tokio_util::task::TaskTracker::new(),
         Some(route_signing_authority()),
+        None,
     )
     .await?;
     let app = Router::new()

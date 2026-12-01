@@ -96,10 +96,10 @@ use std::time::Duration;
 
 use pplx_space_api::controllers::substrate::{NodeApiTarget, Substrate, SubstrateError};
 use pplx_space_api::egress_profiles::EgressProfiles;
-use pplx_space_api::tls_interception_exemptions::TlsInterceptionExemptions;
 use pplx_space_cluster_reconciler::{
     TriggerEndpointResolver, TriggerFanoutConfig, TriggerNodeApiTarget, metrics, trigger_fanout,
 };
+use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
 use pplx_space_postgres_pool::Db;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;

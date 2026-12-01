@@ -1,6 +1,14 @@
-use pplx_space_net_common::{EgressDestinationV1, NetworkPolicyV1};
+//! Deployment-configured TLS interception exemptions: the [`ENV_VAR`]
+//! destinations that the API and the cluster controller merge into a
+//! sandbox's network policy when its TLS interception mode is on.
+//!
+//! The caller reads the environment and passes the lookup result in;
+//! [`TlsInterceptionExemptions::from_environment`],
+//! [`TlsInterceptionExemptions::from_config`] and [`compose`] are pure.
 
-const ENV: &str = "SPACE_TLS_INTERCEPTION_EXEMPTIONS";
+use crate::{EgressDestinationV1, NetworkPolicyV1};
+
+pub const ENV_VAR: &str = "SPACE_TLS_INTERCEPTION_EXEMPTIONS";
 
 #[derive(Clone, Debug)]
 pub struct TlsInterceptionExemptions {
@@ -9,22 +17,18 @@ pub struct TlsInterceptionExemptions {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TlsInterceptionExemptionsConfigError {
-    #[error("{ENV} is not valid Unicode")]
+    #[error("{ENV_VAR} is not valid Unicode")]
     Environment(#[source] std::env::VarError),
-    #[error("invalid {ENV}: {0}")]
+    #[error("invalid {ENV_VAR}: {0}")]
     Json(#[source] serde_json::Error),
-    #[error("{ENV} must contain at least one destination; unset it to disable exemptions")]
+    #[error("{ENV_VAR} must contain at least one destination; unset it to disable exemptions")]
     Empty,
-    #[error("{ENV} accepts only domain and wildcard_domain destinations")]
+    #[error("{ENV_VAR} accepts only domain and wildcard_domain destinations")]
     UnsupportedDestination,
 }
 
 impl TlsInterceptionExemptions {
-    pub fn from_env() -> Result<Option<Self>, TlsInterceptionExemptionsConfigError> {
-        Self::from_environment(std::env::var(ENV))
-    }
-
-    fn from_environment(
+    pub fn from_environment(
         value: Result<String, std::env::VarError>,
     ) -> Result<Option<Self>, TlsInterceptionExemptionsConfigError> {
         match value {
@@ -52,7 +56,7 @@ impl TlsInterceptionExemptions {
     }
 }
 
-pub(crate) fn compose(
+pub fn compose(
     configured: Option<&TlsInterceptionExemptions>,
     policy_override: Option<NetworkPolicyV1>,
     template_default: Option<&NetworkPolicyV1>,

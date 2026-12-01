@@ -247,6 +247,7 @@ async fn native_build_fixture() -> TestResult<NativeBuildFixture> {
         shutdown.clone(),
         tasks.clone(),
         None,
+        None,
     )
     .await?;
     // A closed builder port refuses each dial at once, so a short retry
