@@ -33,6 +33,14 @@ use super::super::tests::{
 };
 use super::*;
 
+/// A Kubernetes worker [`node_in_drain`] registered: its node id and the
+/// name and UID of its Kubernetes Node.
+struct DrainNode {
+    id: pplx_space_accounts::NodeId,
+    name: String,
+    uid: String,
+}
+
 /// A registered Kubernetes worker in the drain that `engine` and `phase`
 /// name (both `None`: no drain; `engine` `None` with a phase: a v1 drain),
 /// each reached through the drain's own writes: the admin `:drain` that
@@ -43,7 +51,7 @@ async fn node_in_drain(
     pool: &PgPool,
     engine: Option<&str>,
     phase: Option<&str>,
-) -> Result<pplx_space_accounts::NodeId, BoxError> {
+) -> Result<DrainNode, BoxError> {
     use pplx_space_node_registration_store::drain_v2;
     use pplx_space_node_registration_store::drain_write::{
         DrainColumnsUpdate, update_drain_columns,
@@ -147,7 +155,11 @@ async fn node_in_drain(
             .await?;
         }
     }
-    Ok(node_id)
+    Ok(DrainNode {
+        id: node_id,
+        name,
+        uid,
+    })
 }
 
 /// Place the sandbox on `node_id`, as tracking its pod records the pod's
@@ -172,7 +184,7 @@ async fn started_on_a_v2_node(
 ) -> Result<(SandboxId, Sandbox), BoxError> {
     let sandbox_id = SandboxId::new();
     insert_test_sandbox_row(pool, sandbox_id, "started").await?;
-    let node_id = node_in_drain(pool, Some("v2"), phase).await?;
+    let node_id = node_in_drain(pool, Some("v2"), phase).await?.id;
     place_on(pool, sandbox_id, node_id).await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(pool, sandbox_id)
         .await?
@@ -297,13 +309,15 @@ async fn resident_with_a_lost_pod(
 > {
     let sandbox_id = SandboxId::new();
     insert_test_sandbox_row(pool, sandbox_id, lifecycle.as_str()).await?;
-    let node_id = node_in_drain(pool, engine, phase).await?;
-    place_on(pool, sandbox_id, node_id).await?;
+    let node = node_in_drain(pool, engine, phase).await?;
     let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
     insert_execution(
         pool,
         sandbox_id,
-        ExecutionSeed::running(&pod_name, "uid-lost"),
+        ExecutionSeed {
+            k8s_node_name: None,
+            ..ExecutionSeed::running(&pod_name, "uid-lost")
+        },
     )
     .await?;
 
@@ -316,12 +330,23 @@ async fn resident_with_a_lost_pod(
         }
         _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
     });
-    Ok((
-        sandbox_id,
-        node_id,
-        substrate_with_store_and_client(pool.clone(), client),
-        log,
-    ))
+    let substrate = substrate_with_store_and_client(pool.clone(), client);
+    // The pod was scheduled on the drained worker: its placement records
+    // that node on the active execution and the sandbox, as tracking the pod
+    // does.
+    substrate
+        .store
+        .persist_pod_node_placement(super::super::store::PodNodePlacement {
+            sandbox_id,
+            node_name: &node.name,
+            node_uid: &node.uid,
+            node_id: node.id,
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("10.0.0.82"),
+            instance_id: None,
+        })
+        .await?;
+    Ok((sandbox_id, node.id, substrate, log))
 }
 
 /// `(placement, active_node_id)` of the sandbox's row.
