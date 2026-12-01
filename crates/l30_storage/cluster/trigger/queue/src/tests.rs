@@ -923,3 +923,93 @@ async fn every_rust_reason_has_a_postgres_label() -> TestResult {
     assert_eq!(pg_type, "state_reconciliation_reason[]");
     Ok(())
 }
+
+/// [`wakeup_held_tx`] in a transaction of its own.
+async fn held(pool: &PgPool, node_id: NodeId) -> TestResult<bool> {
+    let mut tx = pool.begin().await?;
+    let held = wakeup_held_tx(&mut *tx, node_id).await?;
+    tx.commit().await?;
+    Ok(held)
+}
+
+/// Catches a held check that misses a dead or backing-off trigger, claimed or
+/// not, which would let a fresh wakeup revive it or reset its backoff; and one
+/// that holds a queued or merely claimed trigger, or fails on a node with
+/// none, which would stop a wakeup that's due.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wakeup_is_held_while_its_trigger_backs_off_or_is_dead() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = Db::from(db.pool.clone());
+    let node_id = NodeId::new();
+    insert_node(
+        &db.pool,
+        node_id,
+        SpaceNodeRole::Worker.as_str(),
+        "space",
+        Some("127.0.0.1:9800"),
+    )
+    .await?;
+    assert!(!held(&db.pool, node_id).await?, "no trigger");
+    enqueue_triggers(&db.pool, [node_id], ReconcileReason::ManualNodeReconcile).await?;
+    assert!(!held(&db.pool, node_id).await?, "queued");
+    let claim = claim_triggers(&db.pool, 10).await?;
+    assert!(!held(&db.pool, node_id).await?, "claimed");
+    complete_claim(
+        &pool,
+        &claim.claim_token,
+        &[],
+        &[(node_id, "failed".into())],
+    )
+    .await?;
+    assert!(held(&db.pool, node_id).await?, "backing off");
+
+    sqlx::query(sql!(
+        "UPDATE node_reconcile_triggers SET next_attempt_at = NOW() WHERE node_id = $1"
+    ))
+    .bind(node_id)
+    .execute(&db.pool)
+    .await?;
+    let retry = claim_triggers(&db.pool, 10).await?;
+    assert_eq!(retry.triggers.len(), 1);
+    assert!(held(&db.pool, node_id).await?, "claimed after a failure");
+    dead_letter_claim(&pool, &retry.claim_token, &[(node_id, "dead".into())]).await?;
+    assert!(held(&db.pool, node_id).await?, "dead");
+    Ok(())
+}
+
+/// Catches a held check that doesn't lock its row until its transaction ends,
+/// or locks it shared: an enqueue could then reset the trigger between the
+/// check and the wakeup that follows it, or two checks deadlock upgrading for
+/// their wakeups.
+#[tokio::test(flavor = "current_thread")]
+async fn a_held_check_locks_its_trigger_until_commit() -> TestResult {
+    // The holder, the probe, and the lock check.
+    let db = pg_test_db_with_max_connections(3).await?;
+    let node_id = NodeId::new();
+    insert_node(
+        &db.pool,
+        node_id,
+        SpaceNodeRole::Worker.as_str(),
+        "space",
+        Some("127.0.0.1:9800"),
+    )
+    .await?;
+    enqueue_triggers(&db.pool, [node_id], ReconcileReason::ManualNodeReconcile).await?;
+    let mut holder = db.pool.begin().await?;
+    assert!(!wakeup_held_tx(&mut *holder, node_id).await?);
+
+    let mut conn = db.pool.acquire().await?;
+    let pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *conn)
+        .await?;
+    let probe = tokio::spawn(async move {
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        let held = wakeup_held_tx(&mut *tx, node_id).await?;
+        tx.commit().await?;
+        TestResult::Ok(held)
+    });
+    wait_until_waiting(&db.pool, pid).await?;
+    holder.commit().await?;
+    assert!(!tokio::time::timeout(Duration::from_secs(10), probe).await???);
+    Ok(())
+}

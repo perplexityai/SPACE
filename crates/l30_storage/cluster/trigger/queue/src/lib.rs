@@ -95,6 +95,29 @@ where
     enqueue_triggers_on(tx, &node_ids, reason).await
 }
 
+/// Whether `node_id`'s trigger is held back: dead-lettered, or backing off
+/// after a failed attempt, claimed or not. The row stays locked `FOR UPDATE`
+/// until `tx` ends, so the answer holds until then, and a wakeup that follows
+/// in the same transaction upserts it without a stronger lock; under a shared
+/// lock, two transactions upgrading it would deadlock. A node with no trigger
+/// row isn't held, and nothing is locked. The caller must pass its open
+/// transaction.
+pub async fn wakeup_held_tx<C>(tx: &mut C, node_id: NodeId) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let held = sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT dead_at IS NOT NULL OR attempts > 0
+         FROM node_reconcile_triggers
+         WHERE node_id = $1
+         FOR UPDATE"
+    ))
+    .bind(node_id)
+    .fetch_optional(tx.into_sqlx())
+    .await?;
+    Ok(held.unwrap_or(false))
+}
+
 fn normalized_node_ids(node_ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
     let node_ids = node_ids.into_iter().collect::<BTreeSet<_>>();
     node_ids.into_iter().collect::<Vec<_>>()
