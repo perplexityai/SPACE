@@ -545,8 +545,7 @@ pub fn emit_auto_lifecycle_delete_receipt_superseded_if_present(
 /// individual delete call sites. Foreign keys are enforced (the bundled SQLite
 /// build defaults `foreign_keys` on and the store never turns it off), but only
 /// some child tables declare `ON DELETE CASCADE`, so the cascade alone is not
-/// the cleanup. It deliberately skips `network_policy_reconcile_queue`, which
-/// nothing writes or reads any more and a later release drops.
+/// the cleanup.
 fn delete_sandbox_child_rows(tx: &Connection, id: &str) -> Result<()> {
     tx.execute(
         "DELETE FROM guest_update_operations WHERE sandbox_id = ?1",

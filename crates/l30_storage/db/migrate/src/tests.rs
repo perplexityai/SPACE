@@ -444,12 +444,12 @@ async fn runtime_upgrade_migrations_follow_their_predecessors_and_round_trip() {
     }
 }
 
-/// The release before this one, which predates the abandoned-operations
-/// migration, starts on a database that holds it: an image-only rollback
-/// leaves the migration applied and every abandonment in place. That release
-/// never reads them, so a late call for an abandoned operation can stage,
-/// fence and boot under it; rolling forward applies nothing new, and the
-/// recorded abandonments refuse late calls again.
+/// A release that predates the abandoned-operations migration starts on a
+/// database that holds it and every later migration: an image-only rollback
+/// leaves them applied and every abandonment in place. That release never
+/// reads them, so a late call for an abandoned operation can stage, fence and
+/// boot under it; rolling forward applies nothing new, and the recorded
+/// abandonments refuse late calls again.
 #[tokio::test]
 async fn an_image_rollback_past_the_abandoned_migration_keeps_every_abandonment() {
     static OLDER: std::sync::LazyLock<Migrator> = std::sync::LazyLock::new(|| {
@@ -470,8 +470,9 @@ async fn an_image_rollback_past_the_abandoned_migration_keeps_every_abandonment(
         migrator: &OLDER,
         ..current
     };
-    // A database the older release created takes this release's migration,
-    // and this release records an abandonment.
+    // A database the older release created takes the abandoned-operations
+    // migration and every later one, and the current catalog's release
+    // records an abandonment.
     migrate_sqlite_up(older, &path).await.unwrap();
     migrate_sqlite_up(current, &path).await.unwrap();
     let conn = Connection::open(&path).unwrap();
