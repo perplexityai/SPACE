@@ -654,6 +654,42 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
         "and the plan must still name the drained node"
     );
 
+    // The drain then terminates the node: its row and, with it, its
+    // `node_k8s` mapping are deleted while the row still targets it. Only
+    // the execution's recorded node name can answer now.
+    let terminating = drain_write::DrainColumnsUpdate {
+        phase: Some(NodeDrainPhase::Terminating.as_str()),
+        set_started_at: false,
+        clear_started_at: false,
+        terminate_decrement_capacity: None,
+        drain_mode: None,
+    };
+    if !drain_write::update_drain_columns(&fixture.pool, node_id, terminating).await? {
+        return Err("the nodes row is missing".into());
+    }
+    let mut tx = fixture.pool.begin().await?;
+    let deleted = tombstone::delete_terminating_k8s_node(&mut *tx, node_id).await?;
+    tx.commit().await?;
+    if !deleted {
+        return Err("the terminating node was not deleted".into());
+    }
+    assert!(
+        lookup::k8s_node_identity(&fixture.pool, node_id)
+            .await?
+            .is_none(),
+        "the terminated node's mapping is gone"
+    );
+    let plan = fixture.store.restore_source_plan(sandbox_id).await?;
+    assert!(
+        plan.stopped_evacuation_unplaced,
+        "the target-only row still reads as unplaced once its node is gone"
+    );
+    assert_eq!(
+        plan.node_name.as_deref(),
+        Some(node_name),
+        "a placement node with no mapping must fall back to the execution's recorded node name"
+    );
+
     // Torn down: the drain's release clears both placement columns, marker
     // still set. Now the refusal is right.
     if !fixture
@@ -6425,6 +6461,54 @@ async fn forget_pod_tracking_keeps_started_without_current_suspend_backup(
     Ok(())
 }
 
+/// An instant long past, for clocks a test ages to show that time has passed
+/// since a row's last write.
+fn aged_clock() -> TestResult<OffsetDateTime> {
+    Ok(OffsetDateTime::from_unix_timestamp(1_704_067_200)?)
+}
+
+/// Age the sandbox's active execution's `updated_at` to `at`, as it reads
+/// once time has passed since its last write.
+async fn age_active_execution_updated_at(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    at: OffsetDateTime,
+) -> TestResult {
+    let aged = sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET updated_at = $2 WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sandbox_id)
+    .bind(at)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err("the sandbox has no active execution".into());
+    }
+    Ok(())
+}
+
+/// Age the sandbox's `placement_changed_at` to `at`, as it reads once time
+/// has passed since its last placement.
+async fn age_placement_changed_at(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    at: OffsetDateTime,
+) -> TestResult {
+    let aged = sqlx::query(sql!(
+        "UPDATE sandboxes SET placement_changed_at = $2 WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(at)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err("the sandboxes row is missing".into());
+    }
+    Ok(())
+}
+
 async fn unchanged_pod_metadata_does_not_touch_execution_row(
     fixture: &PostgresStore,
 ) -> TestResult {
@@ -6445,11 +6529,9 @@ async fn unchanged_pod_metadata_does_not_touch_execution_row(
             None,
         )
         .await?;
-    // A later write stamps a later database `NOW()`, so an unchanged
-    // `updated_at` means the row was not written.
-    let first_write = stored_active_execution(&fixture.pool, sandbox_id)
-        .await?
-        .updated_at;
+    // The same observation arrives long after the last write.
+    let first_write = aged_clock()?;
+    age_active_execution_updated_at(&fixture.pool, sandbox_id, first_write).await?;
     fixture
         .store
         .persist_pod_metadata(
@@ -6514,15 +6596,12 @@ async fn unchanged_pod_node_placement_does_not_touch_current_rows(
             instance_id: None,
         })
         .await?;
-    // A later write stamps a later database `NOW()`, so unchanged stamps
-    // mean neither row was written.
-    let execution_written_at = stored_active_execution(&fixture.pool, sandbox_id)
-        .await?
-        .updated_at;
-    let placement_changed_at = stored_sandbox(&fixture.pool, sandbox_id)
-        .await?
-        .placement_changed_at
-        .ok_or("the placement left no placement_changed_at")?;
+    // The same placement is observed again long after both rows were last
+    // written.
+    let execution_written_at = aged_clock()?;
+    let placement_changed_at = execution_written_at;
+    age_active_execution_updated_at(&fixture.pool, sandbox_id, execution_written_at).await?;
+    age_placement_changed_at(&fixture.pool, sandbox_id, placement_changed_at).await?;
 
     fixture
         .store
