@@ -368,6 +368,7 @@ async fn backend_with_scope(
         .expect("connect backend");
     let clients = BackendClients {
         sbx: SandboxManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
+        sbx_streams: SandboxManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         node: NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         tmpl: TemplateManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, STATIC_TOKEN)

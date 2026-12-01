@@ -158,21 +158,39 @@ pub async fn connect_fresh() -> Result<SandboxManagerGrpcClient, ConnectError> {
     Ok(client_from_channel(channel))
 }
 
+/// Dial a sandbox-manager socket at `socket_path` with the settings
+/// [`connect`] uses, for tests that serve a sandbox-manager of their own.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn connect_channel_at(socket_path: &Path) -> Result<Channel, ConnectError> {
+    Ok(pplx_space_common_grpc::connect_uds_channel_with_endpoint(
+        "sandbox-manager",
+        socket_path,
+        configured_endpoint()?,
+    )
+    .await?)
+}
+
 /// Build an sbx-manager client without opening the Unix socket immediately.
 ///
 /// The lazy channel intentionally uses the same request timeout and HTTP/2
 /// keepalive settings as [`connect`]. Individual RPCs surface socket failures.
 pub fn lazy() -> SandboxManagerGrpcClient {
     static CLIENT: std::sync::OnceLock<SandboxManagerGrpcClient> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            let channel = pplx_space_common_grpc::connect_uds_channel_lazy(
-                Path::new(SOCKET_PATH),
-                configured_endpoint().expect("static endpoint URI is valid"),
-            );
-            client_from_channel(channel)
-        })
-        .clone()
+    CLIENT.get_or_init(lazy_dedicated).clone()
+}
+
+/// Build an sbx-manager client on a connection of its own, opened by its
+/// first RPC.
+///
+/// [`lazy`] hands every caller the same process-wide connection. Each call
+/// here returns a separate one with the same settings, for a caller that
+/// keeps some of its RPCs apart from the rest.
+pub fn lazy_dedicated() -> SandboxManagerGrpcClient {
+    let channel = pplx_space_common_grpc::connect_uds_channel_lazy(
+        Path::new(SOCKET_PATH),
+        configured_endpoint().expect("static endpoint URI is valid"),
+    );
+    client_from_channel(channel)
 }
 
 /// Sandboxes requested per `List` page: one inventory-client round trip.

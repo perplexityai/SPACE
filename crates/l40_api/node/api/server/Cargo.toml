@@ -78,8 +78,10 @@ pplx-space-unix-socket-bind = { workspace = true }
 prost = { workspace = true }
 rstest = { workspace = true }
 axum = { workspace = true }
+http-body-util = { workspace = true }
 pplx-space-env-vars = { workspace = true }
 pplx-space-rpc-auth = { workspace = true, features = ["test-hooks", "test-support"] }
+pplx-space-sbx-mgr-client = { workspace = true, features = ["test-support"] }
 pplx-space-test-env = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }

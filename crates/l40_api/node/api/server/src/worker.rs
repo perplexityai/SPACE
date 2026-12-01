@@ -1,4 +1,4 @@
-use crate::clients::BackendClients;
+use crate::clients::{BackendClients, SbxConnection};
 use crate::node_ctl;
 use crate::proto::worker_api_internal_server::WorkerApiInternal;
 use crate::proto::worker_api_server::WorkerApi;
@@ -275,6 +275,7 @@ impl WorkerApiService {
         crate::restart_handoff::call_with_restart_handoff(
             method,
             safety,
+            SbxConnection::Control,
             request,
             &self.clients,
             call,
@@ -305,6 +306,7 @@ impl WorkerApiService {
         crate::restart_handoff::call_with_restart_handoff(
             method,
             safety,
+            SbxConnection::Control,
             request,
             &self.clients,
             call,
@@ -331,6 +333,7 @@ impl WorkerApiService {
         let response = crate::restart_handoff::call_with_restart_handoff(
             method,
             RpcReplaySafety::RequiresProof,
+            SbxConnection::Streams,
             request,
             &self.clients,
             call,
@@ -386,6 +389,7 @@ impl WorkerApiService {
         let response = crate::restart_handoff::call_with_restart_handoff(
             method,
             RpcReplaySafety::ReadOnly,
+            SbxConnection::Streams,
             request,
             &self.clients,
             |client, request| async move {
@@ -1006,6 +1010,7 @@ impl WorkerApi for WorkerApiService {
             crate::restart_handoff::call_with_restart_handoff(
                 "SpacedGetStatus",
                 RpcReplaySafety::ReadOnly,
+                SbxConnection::Control,
                 r,
                 &self.clients,
                 |mut client, request| async move { client.spaced_get_status(request).await },
@@ -1024,6 +1029,7 @@ impl WorkerApi for WorkerApiService {
             crate::restart_handoff::call_with_restart_handoff(
                 "SpacedWaitReady",
                 RpcReplaySafety::ReadOnly,
+                SbxConnection::Control,
                 r,
                 &self.clients,
                 |mut client, request| async move { client.spaced_wait_ready(request).await },
@@ -1078,7 +1084,7 @@ impl WorkerApi for WorkerApiService {
             .uds_per_sandbox_limiter
             .acquire_with_node("SpacedWrite", &sandbox_id, node_permit)
             .await?;
-        let mut client = self.clients.sbx();
+        let mut client = self.clients.sbx_streams();
         crate::client_stream::forward(
             input,
             Some(first),
@@ -1366,7 +1372,11 @@ impl WorkerApi for WorkerApiService {
         // Bidirectional stream: frames are consumed as they arrive and cannot
         // be rebuilt, so a restart-drain marker at establishment is not
         // replayed; the ingress caller owns reconnecting the whole stream.
-        let response = self.clients.sbx().service_port_ingress(request).await?;
+        let response = self
+            .clients
+            .sbx_streams()
+            .service_port_ingress(request)
+            .await?;
         Ok(response.map(|stream| guard_stream(stream, ingress_permit)))
     }
 
