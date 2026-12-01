@@ -13,6 +13,92 @@ use sqlx::PgPool;
 use pplx_space_test_env::TestResult;
 
 #[tokio::test]
+async fn archive_operation_is_only_visible_to_internal_readers() -> TestResult {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let org = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let sandbox = SandboxId::new();
+    let target_id = PublicSandboxId::from(sandbox).to_string();
+    let store = PublicOperationStore::new(db.pool.clone());
+    let mut ids = Vec::new();
+    for kind in [OperationKind::WakeSandbox, OperationKind::ArchiveSandbox] {
+        let result = store
+            .create_operation(CreatePublicOperation {
+                org_id: org,
+                actor_user_id: None,
+                api_product: ApiProduct::Native,
+                kind,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some(&target_id),
+                payload_json: serde_json::json!({}),
+                idempotency: None,
+                traceparent: None,
+            })
+            .await?;
+        let CreatePublicOperationResult::Created(id) = result else {
+            return Err("operation was not created".into());
+        };
+        ids.push(id);
+    }
+    let [wake, archive] = ids[..] else {
+        return Err("expected two operations".into());
+    };
+    assert_eq!(
+        store
+            .fetch_operation_admin(archive)
+            .await?
+            .map(|op| op.kind),
+        Some(OperationKind::ArchiveSandbox)
+    );
+    let admin = store
+        .list_operations_admin(ListAdminPublicOperations {
+            limit: 10,
+            org_id: Some(org),
+            state: None,
+            kind: None,
+            target_type: None,
+            target_id: None,
+        })
+        .await?;
+    assert!(
+        admin
+            .iter()
+            .any(|op| op.id == archive && op.kind == OperationKind::ArchiveSandbox)
+    );
+    assert!(store.fetch_operation(org, archive).await?.is_none());
+    assert!(!store.operation_in_owner_scope(org, None, archive).await?);
+    assert!(
+        store
+            .fetch_operation_events(org, archive, None, 10)
+            .await?
+            .is_none()
+    );
+    assert!(store.fetch_operation(org, wake).await?.is_some());
+    for (cursor, limit) in [
+        (None, 1),
+        (
+            Some(SandboxOperationEventCursor {
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                operation_id: OperationId::from_uuid(Uuid::nil()),
+                sequence: 0,
+            }),
+            2,
+        ),
+    ] {
+        let events = store
+            .fetch_sandbox_operation_events(org, sandbox, cursor.as_ref(), limit)
+            .await?;
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.operation_id)
+                .collect::<Vec<_>>(),
+            [wake]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn fork_operation_kind_persists_in_native_scope() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
