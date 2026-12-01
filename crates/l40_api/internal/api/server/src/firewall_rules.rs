@@ -2,15 +2,16 @@
 //! worker's firewall assignment and pending round, and records that worker's
 //! answer. The caller's reviewed Kubernetes node name must match exactly one
 //! live worker registration, whose UID must match too; the address is never
-//! used, and the worker must be enrolled. Each RPC needs its own authority.
-//! Neither the node-ctl principal nor an enrollment predicate is approved yet,
-//! so production refuses every caller. Direct workers can't call them:
-//! static-token callers are denied and the lookup requires `managed_by = k8s`,
-//! so an enrollment predicate must exclude them until a Direct binding exists.
+//! used, and the worker must be enrolled. Each RPC needs its own authority,
+//! granted by its own setting, and enrollment is the
+//! `SPACE_FIREWALL_RULES_ENROLLED_NODES` list; with none set every caller is
+//! refused. Direct workers can't call them: static-token callers are denied
+//! and the lookup requires `managed_by = k8s`.
 
 use std::time::SystemTime;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_firewall_rules_enrollment::EnrolledNodes;
 use pplx_space_firewall_rules_protocol::encode_revision;
 use pplx_space_node_registration_store::nodes_for_identity;
 use pplx_space_postgres_pool::Executor;
@@ -61,16 +62,24 @@ impl Call {
     }
 }
 
-/// The workers that may fetch and report. Production enrolls none until an
-/// enrollment predicate is approved; tests name their fixture workers.
+/// The workers that may fetch and report: none until an enrollment predicate
+/// is approved, or those `SPACE_FIREWALL_RULES_ENROLLED_NODES` lists.
 #[derive(Clone, Debug)]
 pub(crate) enum Enrollment {
     Unapproved,
-    #[cfg(any(all(test, feature = "kubernetes"), feature = "test-support"))]
-    Fixture(Vec<NodeId>),
+    Listed(EnrolledNodes),
 }
 
 impl Enrollment {
+    /// Unset and blank lists both enroll no worker, refused as before the
+    /// setting existed.
+    pub(crate) fn from_list(nodes: Option<EnrolledNodes>) -> Self {
+        match nodes {
+            Some(nodes) if !nodes.is_empty() => Self::Listed(nodes),
+            _ => Self::Unapproved,
+        }
+    }
+
     fn admit(&self, node: NodeId, call: Call) -> Result<(), Status> {
         match self {
             Self::Unapproved => Err(call.not_enabled(
@@ -78,10 +87,8 @@ impl Enrollment {
                 node,
                 "no enrollment predicate is approved",
             )),
-            #[cfg(any(all(test, feature = "kubernetes"), feature = "test-support"))]
-            Self::Fixture(enrolled) if enrolled.contains(&node) => Ok(()),
-            #[cfg(any(all(test, feature = "kubernetes"), feature = "test-support"))]
-            Self::Fixture(_) => Err(call.not_enabled("unenrolled", node, "it isn't enrolled")),
+            Self::Listed(enrolled) if enrolled.contains(node) => Ok(()),
+            Self::Listed(_) => Err(call.not_enabled("unenrolled", node, "it isn't enrolled")),
         }
     }
 }

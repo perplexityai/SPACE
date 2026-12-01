@@ -711,6 +711,17 @@ impl ClusterApiService {
                 .map_err(|error| Status::failed_precondition(error.to_string()))?;
         service.abandoned_restore_retirement =
             pplx_space_sandbox_model::AbandonedRestoreRetirement::from_env();
+        service.firewall_enrollment = firewall_rules::Enrollment::from_list(
+            pplx_space_firewall_rules_enrollment::EnrolledNodes::from_env(),
+        );
+        tracing::info!(
+            listed = matches!(
+                service.firewall_enrollment,
+                firewall_rules::Enrollment::Listed(_)
+            ),
+            "firewall rules fetch and report enrollment: listed workers only, or none when \
+             the list is unset or blank"
+        );
         Ok(service)
     }
 

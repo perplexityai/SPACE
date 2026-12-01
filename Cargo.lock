@@ -6434,6 +6434,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-firewall-rules-enrollment"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-k8s-node-id",
+ "pplx-space-node-model",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-firewall-rules-model"
 version = "0.8.2"
 dependencies = [
@@ -6683,11 +6693,13 @@ dependencies = [
  "pplx-space-execution-catalog",
  "pplx-space-execution-common",
  "pplx-space-execution-spec",
+ "pplx-space-firewall-rules-enrollment",
  "pplx-space-firewall-rules-protocol",
  "pplx-space-firewall-rules-store",
  "pplx-space-grpc-server",
  "pplx-space-ingress-admission",
  "pplx-space-k8s-ids",
+ "pplx-space-k8s-node-id",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-network-roles",

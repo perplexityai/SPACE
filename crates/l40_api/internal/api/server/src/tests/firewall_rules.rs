@@ -7,7 +7,9 @@ use crate::proto::{
     FetchFirewallRulesRequest, FetchFirewallRulesResponse, FirewallRulesAssignment,
     FirewallRulesPendingRound, cluster_api_client::ClusterApiClient,
 };
+use crate::test_support::listed;
 use pplx_space_cluster_trigger_queue::enqueue_triggers_tx;
+use pplx_space_firewall_rules_enrollment::EnrolledNodes;
 use pplx_space_firewall_rules_store::test_support::{rollout, save_targets, set_phase};
 use pplx_space_firewall_rules_store::{
     Issuance, LeasedTarget, Opening, Requeue, RolloutId, Wakeup, issue_first_assignment,
@@ -38,7 +40,7 @@ const ORDERED: &str = concat!(
 const SSH: &str = r#"[{"id":"ssh","all_of":[{"left":{"payload":{"protocol":"tcp","field":"dport"}},"op":"==","right":22}]}]"#;
 
 /// Serve `service`, reviewing each token as its status. With `grant`,
-/// node-ctl holds the fetch authority production withholds.
+/// node-ctl holds the fetch authority through its setting.
 async fn serve(
     service: ClusterApiService,
     reviews: Vec<(String, TokenReviewStatus)>,
@@ -110,7 +112,19 @@ async fn register(
     name: &str,
     uid: &str,
 ) -> TestResult<NodeId> {
-    let node = NodeId::new();
+    register_as(pool, NodeId::new(), role, state, address, name, uid).await
+}
+
+/// [`register`] under `node`.
+async fn register_as(
+    pool: &sqlx::PgPool,
+    node: NodeId,
+    role: &str,
+    state: &str,
+    address: &str,
+    name: &str,
+    uid: &str,
+) -> TestResult<NodeId> {
     let mut tx = pool.begin().await?;
     let registered = pplx_space_node_registration_store::register_k8s_node(
         &mut *tx,
@@ -214,27 +228,53 @@ fn response(
 
 /// Only node-ctl, bound by reviewed name and UID to exactly one live,
 /// enrolled worker, learns that worker's instructions, and never by its
-/// address: the server's peer address is worker B's. A's round asks about
-/// generation 0, not its assignment's. A revision that doesn't decode is an
-/// error, not no work.
+/// address: the server's peer address is worker B's. The service reads its
+/// enrollment at startup: A by its Kubernetes node name, which stands for its
+/// worker ID, and B by ID; the other workers are refused before enrollment
+/// counts. A's round asks about generation 0, not its assignment's. A
+/// revision that doesn't decode is an error, not no work.
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_serves_only_node_ctl_on_its_own_enrolled_worker() -> TestResult {
+    // Fixed, so the child process that runs the test lists the same B.
+    let b = NodeId::from_uuid(Uuid::from_u128(0xb));
+    let list = format!(" worker-a , {b}");
+    if !pplx_space_test_env::enter_test_process(&[(
+        "SPACE_FIREWALL_RULES_ENROLLED_NODES",
+        Some(std::ffi::OsStr::new(&list)),
+    )]) {
+        return Ok(());
+    }
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let mut service = fixture.service;
     let pool = fixture.db.pool.clone();
     let pool = &pool;
+    let service = ClusterApiService::from_env_with_security_state(
+        Db::from(pool.clone()),
+        Some(test_route_ed25519_authority()),
+        std::sync::Arc::new(test_ecw_credential_keyring()),
+    )
+    .await?;
     let ordered = insert_revision(pool, ORDERED).await?;
     let ssh = insert_revision(pool, SSH).await?;
 
-    let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
-    let b = register(pool, "worker", "ready", "127.0.0.1", "worker-b", "uid-b").await?;
+    let a = pplx_space_k8s_node_id::space_k8s_node_id("worker-a", "worker");
+    register_as(
+        pool,
+        a,
+        "worker",
+        "ready",
+        "192.0.2.10",
+        "worker-a",
+        "uid-a",
+    )
+    .await?;
+    register_as(pool, b, "worker", "ready", "127.0.0.1", "worker-b", "uid-b").await?;
     let u = register(pool, "worker", "ready", "192.0.2.11", "worker-u", "uid-u").await?;
-    let builder = register(pool, "builder", "ready", "192.0.2.12", "builder-x", "uid-x").await?;
+    register(pool, "builder", "ready", "192.0.2.12", "builder-x", "uid-x").await?;
     let deleted = register(pool, "worker", "deleted", "192.0.2.13", "worker-d", "uid-d").await?;
-    let twin = register(pool, "worker", "ready", "192.0.2.14", "worker-t", "uid-t").await?;
-    let twin_peer = register(pool, "worker", "ready", "192.0.2.15", "worker-t", "uid-t2").await?;
+    register(pool, "worker", "ready", "192.0.2.14", "worker-t", "uid-t").await?;
+    register(pool, "worker", "ready", "192.0.2.15", "worker-t", "uid-t2").await?;
     let unsynced = register(pool, "worker", "ready", "192.0.2.16", "worker-n", "uid-n").await?;
     sqlx::query(sql!(
         "UPDATE node_k8s SET k8s_node_uid = NULL WHERE node_id = $1"
@@ -243,8 +283,6 @@ async fn fetch_serves_only_node_ctl_on_its_own_enrolled_worker() -> TestResult {
     .execute(pool)
     .await?;
     give_work(pool, b, 9, (ssh, SSH), (70, 9)).await?;
-    service.firewall_enrollment =
-        Enrollment::Fixture(vec![a, b, builder, deleted, twin, twin_peer]);
 
     let mut malformed = node_ctl_on("worker-a", "uid-a");
     malformed
@@ -417,7 +455,7 @@ async fn fetch_returns_the_round_its_writer_opened() -> TestResult {
     let pool = &pool;
     let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
     upsert_snapshot(pool, a, SnapshotSeed::default()).await?;
-    service.firewall_enrollment = Enrollment::Fixture(vec![a]);
+    service.firewall_enrollment = listed(&[a]);
     let mut conn = pool.acquire().await?;
 
     let first = rollout(pool, "rolling").await?;
@@ -463,32 +501,32 @@ async fn fetch_returns_the_round_its_writer_opened() -> TestResult {
     Ok(())
 }
 
-/// Production's defaults refuse an otherwise valid caller: no node-ctl
-/// principal holds the authority, and no worker is enrolled.
+/// Unset settings refuse an otherwise valid caller as before they existed:
+/// no node-ctl principal holds the authority, and no worker is enrolled by an
+/// unset list or a blank one.
 #[tokio::test(flavor = "current_thread")]
-async fn fetch_is_closed_while_authority_or_enrollment_is_unapproved() -> TestResult {
+async fn fetch_is_closed_while_authority_or_enrollment_is_unset() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
     let pool = fixture.db.pool.clone();
     let a = register(&pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
+    let unapproved = Err((
+        Code::FailedPrecondition,
+        format!("firewall rules aren't enabled for node {a}: no enrollment predicate is approved"),
+    ));
 
-    for (grant, expected) in [
-        (false, denied()),
+    for (grant, enrollment, expected) in [
+        (false, listed(&[a]), denied()),
+        (true, Enrollment::from_list(None), unapproved.clone()),
         (
             true,
-            Err((
-                Code::FailedPrecondition,
-                format!(
-                    "firewall rules aren't enabled for node {a}: no enrollment predicate is approved"
-                ),
-            )),
+            Enrollment::from_list(Some(EnrolledNodes::parse(" , "))),
+            unapproved,
         ),
     ] {
         let mut service = fixture.service.clone();
-        if !grant {
-            service.firewall_enrollment = Enrollment::Fixture(vec![a]);
-        }
+        service.firewall_enrollment = enrollment;
         let token = projected_token("node-ctl-a");
         let reviews = vec![(token.clone(), node_ctl_on("worker-a", "uid-a"))];
         let mut harness = serve(service, reviews, grant).await?;
@@ -516,7 +554,7 @@ async fn fetch_returns_assignment_and_round_from_one_snapshot() -> TestResult {
     let pool = fixture.db.pool.clone();
     let pool = &pool;
     let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
-    service.firewall_enrollment = Enrollment::Fixture(vec![a]);
+    service.firewall_enrollment = listed(&[a]);
     let revisions = [
         (insert_revision(pool, ORDERED).await?, ORDERED),
         (insert_revision(pool, SSH).await?, SSH),
