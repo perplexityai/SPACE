@@ -5140,6 +5140,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-atomic-file"
+version = "0.8.2"
+dependencies = [
+ "nix 0.31.3",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-auto-lifecycle"
 version = "0.8.2"
 dependencies = [
@@ -7266,6 +7277,7 @@ dependencies = [
  "nix 0.31.3",
  "pplx-space-accounts",
  "pplx-space-artifact-model",
+ "pplx-space-atomic-file",
  "pplx-space-btrfs",
  "pplx-space-cgroup-v2",
  "pplx-space-common-grpc",
