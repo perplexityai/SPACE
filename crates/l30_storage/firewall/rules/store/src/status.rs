@@ -1,0 +1,478 @@
+//! An operator's view of rollout progress. Each read is one statement, so
+//! its header, counts, adoption and evidence ages come from one snapshot; it
+//! takes no lock and writes nothing.
+//!
+//! Progress is out of the rollout's targets, its items as frozen at the
+//! start, whatever nodes are registered now. Done stays done: an item's
+//! evidence age and a later assignment are reported beside it, never
+//! folded into it.
+
+use jiff::Timestamp;
+use pplx_space_accounts::{NodeId, UserId};
+use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_sql_locator::sql;
+use time::OffsetDateTime;
+
+use crate::fetch::non_negative;
+use crate::read::StoredStateError;
+use crate::{HeaderPhase, ItemPhase, REPORT_MAX_AGE, RevisionId, RolloutId, header_phase};
+
+#[cfg(test)]
+mod tests;
+
+/// A rollout's targets by state. Pending is split by its issuance stamp.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ItemCounts {
+    /// Pending, not issued yet.
+    pub unissued: u64,
+    /// Pending and issued: assigned, and still owing proof.
+    pub awaiting_proof: u64,
+    pub in_flight: u64,
+    pub done: u64,
+    pub failed: u64,
+}
+
+impl ItemCounts {
+    /// The fixed denominator: every target, in any state.
+    pub const fn targets(&self) -> u64 {
+        self.unissued + self.awaiting_proof + self.in_flight + self.done + self.failed
+    }
+}
+
+/// A rollout header with its targets' progress.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RolloutStatus {
+    pub id: RolloutId,
+    pub to_revision_id: RevisionId,
+    pub phase: HeaderPhase,
+    pub reason: String,
+    /// The header's generation, which a phase change names in `If-Match`.
+    pub generation: u64,
+    pub created_at: Timestamp,
+    pub created_by_user_id: Option<UserId>,
+    pub updated_at: Timestamp,
+    pub updated_by_user_id: Option<UserId>,
+    pub finished_at: Option<Timestamp>,
+    pub items: ItemCounts,
+    /// Whether `to_revision_id` is the adopted default.
+    pub adopted: bool,
+}
+
+impl RolloutStatus {
+    /// A canary with a done target, waiting for an operator's promotion.
+    /// Promotion may still refuse it if that target's assignment has moved.
+    pub fn awaiting_promotion(&self) -> bool {
+        self.phase == HeaderPhase::Canary && self.items.done > 0
+    }
+}
+
+/// A page of rollouts, newest first.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RolloutPage {
+    pub rollouts: Vec<RolloutStatus>,
+    /// The `after` of the next page; `None` on the last.
+    pub next_after: Option<RolloutId>,
+}
+
+/// One target of a rollout. Its lease token isn't returned.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RolloutItem {
+    pub node_id: NodeId,
+    pub phase: ItemPhase,
+    pub attempts: u64,
+    pub last_error: Option<String>,
+    pub issued: Option<Issued>,
+    pub next_check_at: Option<Timestamp>,
+    pub lease_expires_at: Option<Timestamp>,
+    pub updated_at: Timestamp,
+    /// The node's assignment now, if it has one.
+    pub current_assignment: Option<CurrentAssignment>,
+    /// The round of the node's latest accepted report, whatever assignment
+    /// it answered: its age, not proof. A round issued before this item's
+    /// issuance can't prove it.
+    pub evidence: Option<Evidence>,
+}
+
+impl RolloutItem {
+    /// Whether a later assignment has moved the node since this item issued
+    /// one; `None` unless both are known.
+    pub fn assignment_changed_since_issue(&self) -> Option<bool> {
+        Some(self.current_assignment?.assignment_generation != self.issued?.assignment_generation)
+    }
+}
+
+/// An item's issuance stamp.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Issued {
+    pub assignment_generation: u64,
+    pub issued_at: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CurrentAssignment {
+    pub assignment_generation: u64,
+    pub revision_id: RevisionId,
+}
+
+/// The round of a node's latest accepted report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Evidence {
+    pub accepted_round: u64,
+    /// When the round was first issued, which its age counts from.
+    pub round_issued_at: Timestamp,
+    /// Whole seconds since `round_issued_at` on the database clock, rounded
+    /// down; negative only if that clock stepped back.
+    pub age_seconds: i64,
+}
+
+impl Evidence {
+    /// Whether the round is younger than [`REPORT_MAX_AGE`], the only bound
+    /// the store owns. Age only: not proof, and not the controller's own
+    /// proof bound, which may be tighter.
+    pub fn within_report_window(&self) -> bool {
+        // Whole seconds against a whole-second bound: rounding down is exact.
+        i128::from(self.age_seconds) < i128::from(REPORT_MAX_AGE.as_secs())
+    }
+}
+
+/// A page of a rollout's items in node order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ItemPage {
+    pub items: Vec<RolloutItem>,
+    /// The `after` of the next page; `None` on the last.
+    pub next_after: Option<NodeId>,
+}
+
+#[derive(sqlx::FromRow)]
+struct StatusRow {
+    id: RolloutId,
+    to_revision_id: RevisionId,
+    phase: String,
+    reason: String,
+    generation: i64,
+    created_at: OffsetDateTime,
+    created_by_user_id: Option<UserId>,
+    updated_at: OffsetDateTime,
+    updated_by_user_id: Option<UserId>,
+    finished_at: Option<OffsetDateTime>,
+    /// Whether the control row exists, so its absence isn't read as "not
+    /// adopted".
+    controlled: bool,
+    adopted: bool,
+    unissued: i64,
+    awaiting_proof: i64,
+    in_flight: i64,
+    done: i64,
+    failed: i64,
+    /// Every item, so one in a phase the counts don't name is seen.
+    targets: i64,
+}
+
+impl StatusRow {
+    fn decode(self) -> Result<RolloutStatus, StoredStateError> {
+        if !self.controlled {
+            return Err(StoredStateError::MissingControlRow);
+        }
+        let items = ItemCounts {
+            unissued: non_negative(self.unissued).map_err(DbError::from)?,
+            awaiting_proof: non_negative(self.awaiting_proof).map_err(DbError::from)?,
+            in_flight: non_negative(self.in_flight).map_err(DbError::from)?,
+            done: non_negative(self.done).map_err(DbError::from)?,
+            failed: non_negative(self.failed).map_err(DbError::from)?,
+        };
+        // The schema leaves the item phase to [`ItemPhase`]: another value
+        // is an error, not a target left out.
+        if i128::from(items.targets()) != i128::from(self.targets) {
+            return Err(DbError::from(sqlx::Error::Decode(
+                format!(
+                    "firewall rules rollout {} has an item in an unknown phase",
+                    self.id
+                )
+                .into(),
+            ))
+            .into());
+        }
+        Ok(RolloutStatus {
+            id: self.id,
+            to_revision_id: self.to_revision_id,
+            phase: header_phase(&self.phase)?,
+            reason: self.reason,
+            generation: non_negative(self.generation).map_err(DbError::from)?,
+            created_at: timestamp(self.created_at)?,
+            created_by_user_id: self.created_by_user_id,
+            updated_at: timestamp(self.updated_at)?,
+            updated_by_user_id: self.updated_by_user_id,
+            finished_at: self.finished_at.map(timestamp).transpose()?,
+            items,
+            adopted: self.adopted,
+        })
+    }
+}
+
+/// Rollout `id` and its targets' progress; `None` when there's no such
+/// rollout.
+pub async fn read_rollout(
+    executor: impl Executor<'_>,
+    id: RolloutId,
+) -> Result<Option<RolloutStatus>, StoredStateError> {
+    // The control row is joined, not cross joined: its absence is an error,
+    // not "no such rollout".
+    let row = sqlx::query_as::<_, StatusRow>(sql!(
+        "SELECT r.id, r.to_revision_id, r.phase, r.reason, r.generation, r.created_at,
+                r.created_by_user_id, r.updated_at, r.updated_by_user_id, r.finished_at,
+                c.singleton IS NOT NULL AS controlled,
+                c.enrollment_default_revision_id IS NOT DISTINCT FROM r.to_revision_id AS adopted,
+                n.unissued, n.awaiting_proof, n.in_flight, n.done, n.failed, n.targets
+         FROM firewall_rules_rollouts r
+         LEFT JOIN firewall_rules_control c ON c.singleton
+         CROSS JOIN LATERAL (
+             SELECT count(*) FILTER (WHERE phase = $2 AND issued_at IS NULL) AS unissued,
+                    count(*) FILTER (WHERE phase = $2 AND issued_at IS NOT NULL)
+                        AS awaiting_proof,
+                    count(*) FILTER (WHERE phase = $3) AS in_flight,
+                    count(*) FILTER (WHERE phase = $4) AS done,
+                    count(*) FILTER (WHERE phase = $5) AS failed,
+                    count(*) AS targets
+             FROM firewall_rules_rollout_items
+             WHERE rollout_id = r.id
+         ) n
+         WHERE r.id = $1"
+    ))
+    .bind(id)
+    .bind(ItemPhase::Pending.as_str())
+    .bind(ItemPhase::InFlight.as_str())
+    .bind(ItemPhase::Done.as_str())
+    .bind(ItemPhase::Failed.as_str())
+    .fetch_optional(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    row.map(StatusRow::decode).transpose()
+}
+
+/// Up to `limit` rollouts, newest first, past `after` in that order; only
+/// canary, rolling and paused ones when `unfinished_only`. Ids are UUIDv7,
+/// so id order is creation order to the millisecond and a stable cursor.
+/// `limit` must be at least 1: an empty page reads as the last.
+pub async fn list_rollouts(
+    executor: impl Executor<'_>,
+    unfinished_only: bool,
+    after: Option<RolloutId>,
+    limit: u32,
+) -> Result<RolloutPage, StoredStateError> {
+    // One more than a page, to tell whether another follows.
+    let rows = sqlx::query_as::<_, StatusRow>(sql!(
+        "SELECT r.id, r.to_revision_id, r.phase, r.reason, r.generation, r.created_at,
+                r.created_by_user_id, r.updated_at, r.updated_by_user_id, r.finished_at,
+                c.singleton IS NOT NULL AS controlled,
+                c.enrollment_default_revision_id IS NOT DISTINCT FROM r.to_revision_id AS adopted,
+                n.unissued, n.awaiting_proof, n.in_flight, n.done, n.failed, n.targets
+         FROM (SELECT id, to_revision_id, phase, reason, generation, created_at,
+                      created_by_user_id, updated_at, updated_by_user_id, finished_at
+               FROM firewall_rules_rollouts
+               WHERE (NOT $1 OR finished_at IS NULL)
+                 AND ($2::uuid IS NULL OR id < $2)
+               ORDER BY id DESC
+               LIMIT $3) r
+         LEFT JOIN firewall_rules_control c ON c.singleton
+         CROSS JOIN LATERAL (
+             SELECT count(*) FILTER (WHERE phase = $4 AND issued_at IS NULL) AS unissued,
+                    count(*) FILTER (WHERE phase = $4 AND issued_at IS NOT NULL)
+                        AS awaiting_proof,
+                    count(*) FILTER (WHERE phase = $5) AS in_flight,
+                    count(*) FILTER (WHERE phase = $6) AS done,
+                    count(*) FILTER (WHERE phase = $7) AS failed,
+                    count(*) AS targets
+             FROM firewall_rules_rollout_items
+             WHERE rollout_id = r.id
+         ) n
+         ORDER BY r.id DESC"
+    ))
+    .bind(unfinished_only)
+    .bind(after)
+    .bind(i64::from(limit) + 1)
+    .bind(ItemPhase::Pending.as_str())
+    .bind(ItemPhase::InFlight.as_str())
+    .bind(ItemPhase::Done.as_str())
+    .bind(ItemPhase::Failed.as_str())
+    .fetch_all(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    let (rows, next_after) = page(rows, limit, |row| row.id);
+    Ok(RolloutPage {
+        rollouts: rows
+            .into_iter()
+            .map(StatusRow::decode)
+            .collect::<Result<_, _>>()?,
+        next_after,
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct ItemRow {
+    /// `None` on the one row an existing rollout with no matching item
+    /// returns.
+    node_id: Option<NodeId>,
+    phase: Option<String>,
+    attempts: Option<i64>,
+    last_error: Option<String>,
+    issued_assignment_generation: Option<i64>,
+    issued_at: Option<OffsetDateTime>,
+    next_check_at: Option<OffsetDateTime>,
+    lease_expires_at: Option<OffsetDateTime>,
+    updated_at: Option<OffsetDateTime>,
+    assignment_generation: Option<i64>,
+    revision_id: Option<RevisionId>,
+    accepted_round: Option<i64>,
+    accepted_round_issued_at: Option<OffsetDateTime>,
+    age_seconds: Option<i64>,
+}
+
+impl ItemRow {
+    fn decode(self, node_id: NodeId) -> Result<RolloutItem, DbError> {
+        let invalid = |what: &str| {
+            DbError::from(sqlx::Error::Decode(
+                format!("firewall rules rollout item of node {node_id} has {what}").into(),
+            ))
+        };
+        let (Some(phase), Some(attempts), Some(updated_at)) =
+            (self.phase, self.attempts, self.updated_at)
+        else {
+            return Err(invalid("no phase, attempts or update time"));
+        };
+        let issued = match (self.issued_assignment_generation, self.issued_at) {
+            (None, None) => None,
+            (Some(generation), Some(issued_at)) => Some(Issued {
+                assignment_generation: non_negative(generation)?,
+                issued_at: timestamp(issued_at)?,
+            }),
+            _ => return Err(invalid("a partial issuance stamp")),
+        };
+        let current_assignment = match (self.assignment_generation, self.revision_id) {
+            (Some(generation), Some(revision_id)) => Some(CurrentAssignment {
+                assignment_generation: non_negative(generation)?,
+                revision_id,
+            }),
+            _ => None,
+        };
+        let evidence = match (
+            self.accepted_round,
+            self.accepted_round_issued_at,
+            self.age_seconds,
+        ) {
+            (None, None, None) => None,
+            (Some(round), Some(issued_at), Some(age_seconds)) => Some(Evidence {
+                accepted_round: non_negative(round)?,
+                round_issued_at: timestamp(issued_at)?,
+                age_seconds,
+            }),
+            _ => return Err(invalid("a partial accepted round")),
+        };
+        Ok(RolloutItem {
+            node_id,
+            phase: item_phase(&phase)?,
+            attempts: non_negative(attempts)?,
+            last_error: self.last_error,
+            issued,
+            next_check_at: self.next_check_at.map(timestamp).transpose()?,
+            lease_expires_at: self.lease_expires_at.map(timestamp).transpose()?,
+            updated_at: timestamp(updated_at)?,
+            current_assignment,
+            evidence,
+        })
+    }
+}
+
+/// Up to `limit` of rollout `id`'s items in node order, past `after`, in
+/// `phase` if given; `None` when there's no such rollout. A target whose node
+/// is gone is still listed. `limit` must be at least 1, as for
+/// [`list_rollouts`].
+pub async fn list_rollout_items(
+    executor: impl Executor<'_>,
+    id: RolloutId,
+    phase: Option<ItemPhase>,
+    after: Option<NodeId>,
+    limit: u32,
+) -> Result<Option<ItemPage>, StoredStateError> {
+    // Anchored on the header: no row means no rollout, and one row with no
+    // node means none of its items is on this page.
+    let rows = sqlx::query_as::<_, ItemRow>(sql!(
+        "SELECT page.node_id, page.phase, page.attempts, page.last_error,
+                page.issued_assignment_generation, page.issued_at, page.next_check_at,
+                page.lease_expires_at, page.updated_at, page.assignment_generation,
+                page.revision_id, page.accepted_round, page.accepted_round_issued_at,
+                page.age_seconds
+         FROM firewall_rules_rollouts r
+         LEFT JOIN LATERAL (
+             SELECT i.node_id, i.phase, i.attempts, i.last_error,
+                    i.issued_assignment_generation, i.issued_at, i.next_check_at,
+                    i.lease_expires_at, i.updated_at,
+                    a.assignment_generation, a.revision_id,
+                    o.accepted_round, o.accepted_round_issued_at,
+                    floor(extract(epoch FROM statement_timestamp() - o.accepted_round_issued_at))
+                        ::bigint AS age_seconds
+             FROM firewall_rules_rollout_items i
+             LEFT JOIN firewall_rules_node_assignments a ON a.node_id = i.node_id
+             LEFT JOIN firewall_rules_node_observations o ON o.node_id = i.node_id
+             WHERE i.rollout_id = r.id
+               AND ($2::text IS NULL OR i.phase = $2)
+               AND ($3::uuid IS NULL OR i.node_id > $3)
+             ORDER BY i.node_id
+             LIMIT $4
+         ) page ON true
+         WHERE r.id = $1
+         ORDER BY page.node_id"
+    ))
+    .bind(id)
+    .bind(phase.map(ItemPhase::as_str))
+    .bind(after)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let rows: Vec<(NodeId, ItemRow)> = rows
+        .into_iter()
+        .filter_map(|row| row.node_id.map(|node_id| (node_id, row)))
+        .collect();
+    let (rows, next_after) = page(rows, limit, |(node_id, _)| *node_id);
+    Ok(Some(ItemPage {
+        items: rows
+            .into_iter()
+            .map(|(node_id, row)| row.decode(node_id))
+            .collect::<Result<_, _>>()?,
+        next_after,
+    }))
+}
+
+/// The first `limit` of `rows`, fetched one past a page, and the key of the
+/// last one returned when more follow.
+fn page<T, K>(mut rows: Vec<T>, limit: u32, key: impl Fn(&T) -> K) -> (Vec<T>, Option<K>) {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    if rows.len() <= limit {
+        return (rows, None);
+    }
+    rows.truncate(limit);
+    let next_after = rows.last().map(key);
+    (rows, next_after)
+}
+
+/// The phase an item stores. The schema leaves the value set to
+/// [`ItemPhase`], so another value is an error rather than a guess.
+fn item_phase(stored: &str) -> Result<ItemPhase, DbError> {
+    ItemPhase::ALL
+        .into_iter()
+        .find(|phase| phase.as_str() == stored)
+        .ok_or_else(|| {
+            sqlx::Error::Decode(
+                format!("unknown firewall rules rollout item phase {stored:?}").into(),
+            )
+            .into()
+        })
+}
+
+fn timestamp(value: OffsetDateTime) -> Result<Timestamp, DbError> {
+    Timestamp::from_nanosecond(value.unix_timestamp_nanos())
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)).into())
+}
