@@ -423,13 +423,15 @@ async fn catalog_typed(
 
 /// The row's pinned artifact and its kind.
 async fn pin(pool: &PgPool, id: SandboxId) -> TestResult<(Option<Uuid>, Option<String>)> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT current_local_artifact_id, current_local_artifact_kind
-           FROM sandboxes WHERE id = $1"
+    let record = sandbox_store::get(pool, id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    Ok((
+        record
+            .current_local_artifact_id
+            .map(LocalArtifactId::as_uuid),
+        record.current_local_artifact_kind,
     ))
-    .bind(id)
-    .fetch_one(pool)
-    .await?)
 }
 
 /// Move the row to `node`, active and target, as the pod placement records a

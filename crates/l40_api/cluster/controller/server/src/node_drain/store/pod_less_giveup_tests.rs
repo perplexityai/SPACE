@@ -10,6 +10,7 @@ use pplx_space_accounts::NodeId;
 use pplx_space_accounts::OrgId;
 use pplx_space_api::controllers::substrate::kubernetes::GenerationTeardownEvidence;
 use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_cluster_pool::ClaimedSlotBindSource;
 use pplx_space_db_test_fixtures::SEED_ORG_ID;
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
 use pplx_space_durations::PositiveDuration;
@@ -18,7 +19,8 @@ use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle}
 use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
 use pplx_space_sandbox_store::debug_reads;
-use pplx_space_sandbox_store::k8s_executions::{materialize, retire, started_recovery};
+use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
+use pplx_space_sandbox_store::k8s_executions::{claim, materialize, retire, started_recovery};
 use pplx_space_sandbox_store::row_locks::lock_id;
 use pplx_space_sandbox_teardown::direct::observed_publication::{
     PublishedObservedState, write_published_observed_states,
@@ -29,6 +31,7 @@ use pplx_space_snapshot_store::upload::finalize_attempt;
 use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot, SnapshotArtifact};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::pod_less_giveup::{
     GenerationTeardownObserver, POD_READ_CONCURRENCY, PodAbsenceProber, PodLessCandidate, PodRef,
@@ -89,31 +92,112 @@ impl Execution {
     };
 }
 
+/// Add `row` to `sandbox_id`'s executions through the writes that produce it.
+/// Generation 1 is the warm-pool claim's first generation
+/// (`pool_claim::insert_first_generation`), `running` and carrying the pod
+/// UID when `row.pod_uid`. A later generation is started recovery's successor
+/// (`replace_started_recovery_execution`): minted under the sandbox's row lock,
+/// claimed `creating`, then handed the recovery (`recovering`, no activation
+/// attempt, no pod UID); its predecessor must already be retired. A retired
+/// `row` is then retired in `row.state` with `retire::finish_generation`, the
+/// write that handoff retires the predecessor with; where a successor follows,
+/// this step runs before the successor's mint instead of in its transaction.
+/// Last, `updated_at` is dated `row.idle_secs` back and `created_at` a minute
+/// before that (time passing), so the row's own retirement doesn't restamp
+/// it. Fails when a step matches no row or the stored state and `active`
+/// aren't `row`'s.
 async fn insert_pod_less_execution(
     pool: &PgPool,
     sandbox_id: SandboxId,
     row: Execution,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-             state, active, created_at, updated_at)
-         VALUES ($1, $2, $3, $8, $4, $5, $6,
-                 NOW() - make_interval(secs => $7::BIGINT + 60),
-                 NOW() - make_interval(secs => $7::BIGINT))"
+    let name = pod_name(sandbox_id, row.generation);
+    let mut tx = pool.begin().await?;
+    lock_id(&mut *tx, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    if row.generation == 1 {
+        insert_first_generation(
+            &mut *tx,
+            sandbox_id,
+            &ClaimedSlotBindSource {
+                pod_name: name.clone(),
+                pod_namespace: row.pod_namespace.to_owned(),
+                pod_uid: row.pod_uid.then(|| format!("uid-{}", row.generation)),
+                pod_ip: None,
+                k8s_node_name: None,
+            },
+            Uuid::now_v7(),
+        )
+        .await?;
+    } else {
+        if row.pod_uid {
+            return Err("a recovery successor is minted without a pod UID".into());
+        }
+        if claim::mint_generation(&mut *tx, sandbox_id).await? != row.generation {
+            return Err(format!("generation {} isn't the next to mint", row.generation).into());
+        }
+        claim::insert_creating_claim(
+            &mut *tx,
+            sandbox_id,
+            row.generation,
+            &name,
+            row.pod_namespace,
+        )
+        .await?
+        .ok_or("the predecessor must be retired before its successor is claimed")?;
+        if started_recovery::hand_off_to_successor(
+            &mut *tx,
+            sandbox_id,
+            row.generation,
+            None,
+            None,
+            ACTIVATION_ATTEMPT_LEASE_TTL_SECS,
+        )
+        .await?
+            != 1
+        {
+            return Err("the successor must take the recovery".into());
+        }
+    }
+    if !row.active
+        && !retire::finish_generation(&mut *tx, sandbox_id, row.generation, row.state).await?
+    {
+        return Err(format!("generation {} must be active to retire", row.generation).into());
+    }
+    tx.commit().await?;
+    let dated = sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET created_at = NOW() - make_interval(secs => $3::BIGINT + 60),
+                updated_at = NOW() - make_interval(secs => $3::BIGINT)
+          WHERE sandbox_id = $1 AND generation = $2"
     ))
     .bind(sandbox_id)
     .bind(row.generation)
-    .bind(pod_name(sandbox_id, row.generation))
-    .bind(row.pod_uid.then(|| format!("uid-{}", row.generation)))
-    .bind(row.state)
-    .bind(row.active)
     .bind(row.idle_secs)
-    .bind(row.pod_namespace)
     .execute(pool)
     .await?;
+    if dated.rows_affected() != 1 {
+        return Err(format!("generation {} must exist to date", row.generation).into());
+    }
+    let stored = debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|stored| stored.generation == row.generation)
+        .map(|stored| (stored.state, stored.active));
+    if stored != Some((row.state.to_owned(), row.active)) {
+        return Err(format!(
+            "generation {} came out {stored:?}, not {row:?}",
+            row.generation
+        )
+        .into());
+    }
     Ok(())
 }
+
+/// The started-recovery handoff's activation lease; the successors here hold
+/// no attempt, so it writes no lease end.
+const ACTIVATION_ATTEMPT_LEASE_TTL_SECS: i64 = 60;
 
 /// A `started` resident of a forced-draining node with `executions`.
 async fn resident_with(pool: &PgPool, executions: &[Execution]) -> TestResult<(NodeId, SandboxId)> {

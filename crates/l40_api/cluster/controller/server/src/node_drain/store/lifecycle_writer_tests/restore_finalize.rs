@@ -523,12 +523,14 @@ async fn a_released_stopped_evacuation_is_re_placed_stopped() -> TestResult {
         matches!(outcome, RestoreOutcome::Restored),
         "the re-placement must report a completed restore"
     );
-    let row: (String, String, Option<String>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, placement, evacuation_restore_target FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let record = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the re-placed sandbox must have a row")?;
+    let row = (
+        record.lifecycle,
+        record.placement,
+        record.evacuation_restore_target,
+    );
     assert_eq!(
         row,
         ("stopped".to_owned(), "on_node".to_owned(), None),
@@ -749,12 +751,10 @@ async fn a_re_placement_every_worker_excludes_waits_unschedulable_and_backs_off(
         "an unschedulable re-placement must fail, not converge: {}",
         describe(&first)
     );
-    let row: (String, Option<String>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, evacuation_restore_target FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let record = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the re-placement must have a row")?;
+    let row = (record.lifecycle, record.evacuation_restore_target);
     assert_eq!(
         row,
         ("restoring".to_owned(), Some("stopped".to_owned())),

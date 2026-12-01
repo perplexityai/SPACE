@@ -302,14 +302,14 @@ async fn evacuation_redrives_pod_retirement_after_suspend_commit()
         error.to_string().contains(POD_DELETION_UNCONFIRMED),
         "the first attempt must fail on the injected pod deletion, got {error}"
     );
-    let (lifecycle, marker, artifact_id): (String, Option<String>, Option<Uuid>) =
-        sqlx::query_as(sql!(
-            "SELECT lifecycle, evacuation_restore_target, current_local_artifact_id
-               FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let row = sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    let (lifecycle, marker, artifact_id) = (
+        row.lifecycle,
+        row.evacuation_restore_target,
+        row.current_local_artifact_id.map(LocalArtifactId::as_uuid),
+    );
     assert_eq!(lifecycle, "suspending");
     assert_eq!(marker.as_deref(), Some("started"));
     assert_eq!(artifact_id, Some(committed_artifact_id));
@@ -332,13 +332,10 @@ async fn evacuation_redrives_pod_retirement_after_suspend_commit()
         2,
         "the second evacuation attempt must resume the committed suspend claim"
     );
-    let (lifecycle, marker): (String, Option<String>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, evacuation_restore_target
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let row = sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    let (lifecycle, marker) = (row.lifecycle, row.evacuation_restore_target);
     assert_eq!(lifecycle, "suspending");
     assert_eq!(marker.as_deref(), Some("started"));
     Ok(())
@@ -380,14 +377,14 @@ async fn evacuation_reverts_claim_when_suspend_fails_before_commit()
         1,
         "the claim must land, so the failure reaches the revert"
     );
-    let (lifecycle, marker, artifact_id): (String, Option<String>, Option<Uuid>) =
-        sqlx::query_as(sql!(
-            "SELECT lifecycle, evacuation_restore_target, current_local_artifact_id
-               FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let row = sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    let (lifecycle, marker, artifact_id) = (
+        row.lifecycle,
+        row.evacuation_restore_target,
+        row.current_local_artifact_id.map(LocalArtifactId::as_uuid),
+    );
     assert_eq!(lifecycle, "paused");
     assert_eq!(marker, None);
     assert_eq!(artifact_id, None);
