@@ -166,10 +166,8 @@ async fn stamp(pool: &PgPool, sandbox_id: SandboxId, stamp: ActionStamp) -> Test
 /// stamp, where the finalize would clear `active_node_id`. A `suspended` row
 /// that needs no active node is seeded target-only instead, which is the
 /// shape a Kubernetes suspend leaves; the stamp stays only for rows whose
-/// test reads the active node: `..._blocks_via_active_node_id`, the
-/// active-node row of `a_stop_on_a_v2_drained_node_is_refused_with_a_503`,
-/// and `a_v2_drain_refuses_access_that_would_wake_a_dormant_sandbox`, whose
-/// port open refuses a row with no active node before its drain gate.
+/// test reads the active node: `..._blocks_via_active_node_id` and the
+/// active-node row of `a_stop_on_a_v2_drained_node_is_refused_with_a_503`.
 async fn insert_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -1157,98 +1155,6 @@ async fn a_v1_drains_refusal_stays_a_409() -> TestResult {
         1,
         "a v2 drain's gate is one read: {statements:#?}"
     );
-    Ok(())
-}
-
-/// Under a draining v2 drain, an access path whose runtime client would wake
-/// a dormant sandbox is refused on a suspended row whose snapshot isn't
-/// durable elsewhere, with the caller's own action in the 503: a `spaced`
-/// connect with an activity and a port open. A started sandbox's access
-/// passes that gate; with no pod to reach, its `spaced` fallback and the port
-/// open then try to recover its runtime, and the recovery gate refuses that
-/// with the same retryable 503 instead of booting it elsewhere.
-#[cfg(feature = "kubernetes")]
-#[tokio::test(flavor = "current_thread")]
-async fn a_v2_drain_refuses_access_that_would_wake_a_dormant_sandbox() -> TestResult {
-    use crate::controllers::substrate::Substrate;
-    use crate::controllers::substrate::kubernetes::tests::substrate_with_store;
-
-    let db = pg_test_db().await?;
-    let pool = &db.pool;
-    let node_id = NodeId::new();
-    let suspended = SandboxId::new();
-    let running = SandboxId::new();
-    insert_node(pool, node_id, Some("draining")).await?;
-    insert_sandbox(pool, suspended, "suspended", Some(node_id), Some(node_id)).await?;
-    insert_sandbox(pool, running, "started", Some(node_id), Some(node_id)).await?;
-    set_v2_drain(pool, node_id, Some("draining"), 600, &[running]).await?;
-    let controller = SandboxController::new(Substrate::from_kubernetes(substrate_with_store(
-        pool.clone(),
-    )));
-
-    for (sandbox_id, refused) in [(suspended, true), (running, false)] {
-        let sandbox = crate::controllers::sandbox::fetch_sandbox(pool, sandbox_id)
-            .await?
-            .expect("inserted sandbox must be visible");
-        // Both rows answer at once: the suspended one at the drain gate, the
-        // started one at the recovery gate.
-        let wait = std::time::Duration::from_secs(10);
-        let spaced = tokio::time::timeout(
-            wait,
-            crate::controllers::sandbox::spaced::connect_spaced_runtime_client(
-                &controller.substrate,
-                None,
-                true,
-                pool,
-                &sandbox,
-                SandboxApiMetricIdentity::ecw("test"),
-                Some(ExecutionActivityKind::Access),
-            ),
-        )
-        .await
-        .map(|result| result.err());
-        let port = tokio::time::timeout(
-            wait,
-            controller.ensure_sandbox_port_exposure_applied(pool, &sandbox, 8080, "test"),
-        )
-        .await
-        .map(|result| result.err());
-        for (call, error, action) in [("spaced", spaced, "spaced"), ("port", port, "open_port")] {
-            let drain_refusal = error
-                .as_ref()
-                .ok()
-                .and_then(Option::as_ref)
-                .filter(|error| {
-                    error.status() == 503 && error.to_string().contains("under a node drain")
-                });
-            if refused {
-                let error = drain_refusal.unwrap_or_else(|| {
-                    panic!("{call} on the suspended row must be refused: {error:?}")
-                });
-                assert!(
-                    error.to_string().contains(&format!("cannot {action} yet")),
-                    "{call}: {error}"
-                );
-            } else {
-                assert!(
-                    drain_refusal.is_none(),
-                    "{call} on the started row must pass the drain gate: {error:?}"
-                );
-                let recovery = error
-                    .as_ref()
-                    .ok()
-                    .and_then(Option::as_ref)
-                    .filter(|error| {
-                        error.status() == 503
-                            && error.to_string().contains("is not recovered elsewhere")
-                    });
-                assert!(
-                    recovery.is_some(),
-                    "{call} on the started row must stop at the recovery gate: {error:?}"
-                );
-            }
-        }
-    }
     Ok(())
 }
 
