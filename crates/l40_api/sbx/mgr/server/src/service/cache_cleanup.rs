@@ -202,12 +202,116 @@ struct SandboxInventoryPresence {
 pub(super) struct SandboxInventoryPaths<'a> {
     cache_dir: &'a Path,
     run_dir: &'a Path,
+    cache_mount: CacheMount<'a>,
 }
 
 impl<'a> SandboxInventoryPaths<'a> {
     pub(super) fn new(cache_dir: &'a Path, run_dir: &'a Path) -> Self {
-        Self { cache_dir, run_dir }
+        Self {
+            cache_dir,
+            run_dir,
+            cache_mount: CacheMount::Btrfs {
+                mountinfo: Path::new(PROC_SELF_MOUNTINFO),
+            },
+        }
     }
+
+    #[cfg(test)]
+    pub(super) fn with_cache_mount(self, cache_mount: CacheMount<'a>) -> Self {
+        Self {
+            cache_mount,
+            ..self
+        }
+    }
+}
+
+/// The mount table of this process's mount namespace.
+const PROC_SELF_MOUNTINFO: &str = "/proc/self/mountinfo";
+
+/// How a read proves the cache directory it lists is on the cache
+/// filesystem, and not an empty directory where that filesystem would be
+/// mounted: listed there, an unmounted cache reads as holding nothing.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CacheMount<'a> {
+    /// The mount holding the cache directory, the one in the `mountinfo`
+    /// table whose mount point is its longest prefix, must be btrfs, as
+    /// every SPACE cache is. A pod's bind mount of an unmounted host
+    /// directory, or the root filesystem under an unmounted mountpoint, is
+    /// some other type.
+    Btrfs { mountinfo: &'a Path },
+    /// A test's scratch directory, on whatever filesystem the test host has.
+    #[cfg(test)]
+    Unchecked,
+}
+
+impl CacheMount<'_> {
+    /// Whether `cache_dir` is on the cache filesystem. A table that can't be
+    /// read, or names no mount holding it, says it isn't.
+    fn holds(self, cache_dir: &Path) -> bool {
+        match self {
+            Self::Btrfs { mountinfo } => std::fs::read_to_string(mountinfo)
+                .ok()
+                .and_then(|table| mount_fstype(&table, cache_dir))
+                .is_some_and(|fstype| fstype == "btrfs"),
+            #[cfg(test)]
+            Self::Unchecked => true,
+        }
+    }
+}
+
+/// The filesystem type of the mount holding `path` in a mountinfo `table`
+/// (proc(5)): the mount whose mount point is the longest prefix of `path`,
+/// the later one where two mount the same point, since it is on top.
+fn mount_fstype(table: &str, path: &Path) -> Option<String> {
+    // Mount points escape space, tab, newline and backslash as octal.
+    let unescape = |field: &str| {
+        let bytes = field.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while let Some(&byte) = bytes.get(at) {
+            let code = (byte == b'\\')
+                .then(|| bytes.get(at + 1..at + 4))
+                .flatten()
+                .and_then(|code| std::str::from_utf8(code).ok())
+                .and_then(|code| u8::from_str_radix(code, 8).ok());
+            match code {
+                Some(code) => {
+                    out.push(code);
+                    at += 4;
+                }
+                None => {
+                    out.push(byte);
+                    at += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let mut best: Option<(usize, String)> = None;
+    for line in table.lines() {
+        let (mount, filesystem) = line.split_once(" - ")?;
+        let mount_point = unescape(mount.split_whitespace().nth(4)?);
+        let fstype = filesystem.split_whitespace().next()?;
+        let depth = Path::new(&mount_point).components().count();
+        if path.starts_with(&mount_point) && best.as_ref().is_none_or(|(best, _)| depth >= *best) {
+            best = Some((depth, fstype.to_owned()));
+        }
+    }
+    best.map(|(_, fstype)| fstype)
+}
+
+/// Every entry name in the cache directory, when it lists in full on the
+/// cache filesystem ([`CacheMount`]); `None` when it doesn't, or isn't
+/// mounted, which proves nothing about what the node holds.
+pub(super) fn cache_dir_entries(paths: SandboxInventoryPaths<'_>) -> Option<Vec<String>> {
+    if !paths.cache_mount.holds(paths.cache_dir) {
+        return None;
+    }
+    std::fs::read_dir(paths.cache_dir)
+        .ok()?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .ok()
 }
 
 impl SandboxInventoryPresence {
@@ -230,20 +334,15 @@ impl SandboxInventoryPresence {
 /// The sandboxes among `candidates` the node provably holds no file of: no
 /// cache root, nothing hidden beside it under its name (`.<id>.…`, a
 /// restore's transfer or metadata staging) and no run directory. The cache
-/// directory must list in full first: an unmounted or unreadable cache, or an
-/// entry that can't be read, proves nothing, and then none is. A run
-/// directory that can't be checked holds files too.
+/// directory must list in full on the cache filesystem first
+/// ([`cache_dir_entries`]): an unmounted or unreadable cache, or an entry
+/// that can't be read, proves nothing, and then none is. A run directory
+/// that can't be checked holds files too.
 pub(super) fn sandboxes_without_files(
     paths: SandboxInventoryPaths<'_>,
     candidates: impl IntoIterator<Item = String>,
 ) -> BTreeSet<String> {
-    let Ok(entries) = std::fs::read_dir(paths.cache_dir) else {
-        return BTreeSet::new();
-    };
-    let Ok(names) = entries
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-        .collect::<std::io::Result<Vec<_>>>()
-    else {
+    let Some(names) = cache_dir_entries(paths) else {
         return BTreeSet::new();
     };
     candidates
@@ -1651,6 +1750,19 @@ impl SandboxManagerService {
             mark_sandboxes_dirty(&self.db, changed_ids.iter().map(ToString::to_string));
         }
         Ok(report)
+    }
+
+    /// The cache and run directories this service reads, with the check
+    /// that the cache is mounted ([`CacheMount`]): a test's scratch cache is
+    /// unchecked unless the test names a mount table.
+    pub(super) fn inventory_paths(&self) -> SandboxInventoryPaths<'_> {
+        let paths = SandboxInventoryPaths::new(self.cache_root(), self.run_root());
+        #[cfg(test)]
+        let paths = paths.with_cache_mount(match self.cache_mountinfo.as_deref() {
+            Some(mountinfo) => CacheMount::Btrfs { mountinfo },
+            None => CacheMount::Unchecked,
+        });
+        paths
     }
 
     /// Whether inventory removes abandoned remote restores: only when

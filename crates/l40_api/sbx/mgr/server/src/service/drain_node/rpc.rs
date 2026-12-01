@@ -882,16 +882,10 @@ impl SandboxManagerService {
         if candidates.is_empty() {
             return BTreeSet::new();
         }
-        crate::service::cache_cleanup::sandboxes_without_files(
-            crate::service::cache_cleanup::SandboxInventoryPaths::new(
-                self.cache_root(),
-                self.run_root(),
-            ),
-            candidates,
-        )
-        .into_iter()
-        .filter(|id| self.auto_lifecycle.try_staging_guard(id).is_some())
-        .collect()
+        crate::service::cache_cleanup::sandboxes_without_files(self.inventory_paths(), candidates)
+            .into_iter()
+            .filter(|id| self.auto_lifecycle.try_staging_guard(id).is_some())
+            .collect()
     }
 
     /// Why the Suspend RPC would refuse to suspend `row`, as the drain

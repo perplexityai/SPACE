@@ -491,6 +491,9 @@ pub struct SandboxManagerService {
     cleanup_run_dir: Option<PathBuf>,
     #[cfg(test)]
     create_cache_dir: Option<PathBuf>,
+    /// See [`SandboxManagerServiceOptions::cache_mountinfo`].
+    #[cfg(test)]
+    cache_mountinfo: Option<PathBuf>,
     /// See [`SandboxManagerServiceOptions::pause_reconciliation_backoff`].
     #[cfg(test)]
     pause_reconciliation_backoff: Option<Duration>,
@@ -1143,6 +1146,10 @@ pub struct SandboxManagerServiceOptions {
     /// Cache root for logical Create and checkpoint admission tests; later VM work uses its own fixtures.
     #[cfg(test)]
     pub(crate) create_cache_dir: Option<PathBuf>,
+    /// The mount table that proves the cache directory is on the cache
+    /// filesystem. `None` checks nothing, for a test's scratch cache.
+    #[cfg(test)]
+    pub(crate) cache_mountinfo: Option<PathBuf>,
     /// Delay between pause reconciliation attempts. `None` keeps the
     /// production delay.
     #[cfg(test)]
@@ -1183,6 +1190,8 @@ impl Default for SandboxManagerServiceOptions {
             cleanup_run_dir: None,
             #[cfg(test)]
             create_cache_dir: None,
+            #[cfg(test)]
+            cache_mountinfo: None,
             #[cfg(test)]
             pause_reconciliation_backoff: None,
             #[cfg(test)]
@@ -2015,6 +2024,8 @@ impl SandboxManagerService {
             cleanup_run_dir: options.cleanup_run_dir,
             #[cfg(test)]
             create_cache_dir: options.create_cache_dir,
+            #[cfg(test)]
+            cache_mountinfo: options.cache_mountinfo,
             #[cfg(test)]
             pause_reconciliation_backoff: options.pause_reconciliation_backoff,
             drain_state,

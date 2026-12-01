@@ -1877,6 +1877,19 @@ async fn an_abandoned_remote_restore_holds_no_drain() {
 
     std::fs::remove_dir(&cache).unwrap();
     assert_eq!(kinds(&report().pending), restoring, "cache unlisted");
+
+    // An empty directory where the cache filesystem would be mounted.
+    std::fs::create_dir_all(&cache).unwrap();
+    let mountinfo = scratch.path().join("mountinfo");
+    std::fs::write(
+        &mountinfo,
+        "22 1 259:1 / / rw shared:1 - ext4 /dev/root rw\n",
+    )
+    .unwrap();
+    let mut service = service;
+    service.cache_mountinfo = Some(mountinfo);
+    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    assert_eq!(kinds(&report.pending), restoring, "cache unmounted");
 }
 
 /// An empty node sealed under the call's generation is finished; a scan's

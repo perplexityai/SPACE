@@ -1007,10 +1007,12 @@ fn an_exited_unreaped_runtime_reads_as_gone() {
 }
 
 /// With its switch on, inventory removes a `restoring` row a failed restore
-/// from a remote copy left once the node holds no file of it. Off, while its
-/// staging lock is held, while a file of it is in the cache, while its route
-/// names a Direct-managed node, or while the cache can't be listed, it keeps
-/// the row.
+/// from a remote copy left once the node holds no file of it, on a cache the
+/// mount table shows is btrfs. Off, while its staging lock is held, while a
+/// file of it is in the cache, while its route names a Direct-managed node,
+/// while the cache can't be listed, or while the cache directory is an empty
+/// directory on the root filesystem, as under an unmounted `/space/cache`,
+/// it keeps the row.
 #[test]
 fn inventory_removes_an_abandoned_remote_restore_only_when_enabled_and_holding_nothing() {
     #[derive(Clone, Copy, Debug)]
@@ -1020,6 +1022,8 @@ fn inventory_removes_an_abandoned_remote_restore_only_when_enabled_and_holding_n
         StagingBesideTheCache,
         DirectRoute,
         CacheUnlisted,
+        CacheUnmounted,
+        RemovedFromAMountedCache,
         Removed,
     }
     for case in [
@@ -1028,6 +1032,8 @@ fn inventory_removes_an_abandoned_remote_restore_only_when_enabled_and_holding_n
         Case::StagingBesideTheCache,
         Case::DirectRoute,
         Case::CacheUnlisted,
+        Case::CacheUnmounted,
+        Case::RemovedFromAMountedCache,
         Case::Removed,
     ] {
         let conn = crate::db::test_conn();
@@ -1049,13 +1055,34 @@ fn inventory_removes_an_abandoned_remote_restore_only_when_enabled_and_holding_n
                 .unwrap();
             }
             Case::CacheUnlisted => std::fs::remove_dir(&cache_dir).unwrap(),
-            Case::Off | Case::StagingLockHeld | Case::Removed => {}
+            Case::Off
+            | Case::StagingLockHeld
+            | Case::CacheUnmounted
+            | Case::RemovedFromAMountedCache
+            | Case::Removed => {}
         }
         let staging_free = !matches!(case, Case::StagingLockHeld);
+        // The root filesystem, and, when mounted, the cache's btrfs mount at
+        // the cache directory, as the kernel's table lists them.
+        let mountinfo = scratch.path().join("mountinfo");
+        let mut table = "22 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n".to_owned();
+        if matches!(case, Case::RemovedFromAMountedCache) {
+            table.push_str(&format!(
+                "41 22 7:0 / {} rw,noatime shared:20 - btrfs /dev/loop0 rw,space_cache=v2\n",
+                cache_dir.display()
+            ));
+        }
+        std::fs::write(&mountinfo, table).unwrap();
+        let cache_mount = match case {
+            Case::CacheUnmounted | Case::RemovedFromAMountedCache => CacheMount::Btrfs {
+                mountinfo: &mountinfo,
+            },
+            _ => CacheMount::Unchecked,
+        };
 
         let report = reconcile_sandbox_inventory_ids(
             &conn,
-            SandboxInventoryPaths::new(&cache_dir, &run_dir),
+            SandboxInventoryPaths::new(&cache_dir, &run_dir).with_cache_mount(cache_mount),
             list_sandbox_dirs_in(&cache_dir),
             list_live_sandbox_run_dirs_in(&run_dir),
             list_sandbox_run_dirs_in(&run_dir),
@@ -1070,7 +1097,8 @@ fn inventory_removes_an_abandoned_remote_restore_only_when_enabled_and_holding_n
         .expect("inventory reconcile");
 
         let kept = crate::db::get_sandbox(&conn, &id).unwrap().is_some();
-        assert_eq!(kept, !matches!(case, Case::Removed), "{case:?}");
+        let removed = matches!(case, Case::Removed | Case::RemovedFromAMountedCache);
+        assert_eq!(kept, !removed, "{case:?}");
         assert_eq!(report.changed_ids().is_empty(), kept, "{case:?}");
     }
 }
