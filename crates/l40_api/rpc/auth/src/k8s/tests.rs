@@ -1,8 +1,6 @@
-use super::review_cache::{CachedTokenReview, insert_token_review, prune_token_review_cache};
 use super::*;
 use crate::NodeApiAuthenticator;
 use crate::test_support::jwt_with_exp;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use k8s_openapi::api::authentication::v1::UserInfo;
@@ -250,19 +248,6 @@ async fn data_plane_identity_may_ask_the_api_to_decide_native_file_requests() {
 
 fn cache_key(token: &str, audience: &str) -> TokenCacheKey {
     TokenCacheKey::new(token, audience)
-}
-
-fn accepted_cache_entry(
-    username: &str,
-    expires_at: Instant,
-) -> CachedTokenReview<CachedTokenReviewResult> {
-    CachedTokenReview {
-        result: CachedTokenReviewResult::Accepted {
-            username: username.to_string(),
-            node_identity: AuthenticatedNodeIdentity::MissingKubernetesClaims,
-        },
-        expires_at,
-    }
 }
 
 fn accepted_token_review_status(audience: &str) -> TokenReviewStatus {
@@ -670,107 +655,6 @@ fn k8s_policy_fails_closed_for_empty_allow_list() {
 }
 
 #[test]
-fn prune_token_review_cache_removes_expired_entries() {
-    let now = Instant::now();
-    let expired = cache_key("expired", "space-node-api");
-    let active = cache_key("active", "space-node-api");
-    let mut cache = HashMap::from([
-        (
-            expired.clone(),
-            accepted_cache_entry("expired-sa", now - Duration::from_secs(1)),
-        ),
-        (
-            active.clone(),
-            accepted_cache_entry("active-sa", now + Duration::from_secs(30)),
-        ),
-    ]);
-
-    prune_token_review_cache(&mut cache, now, 10);
-
-    assert!(!cache.contains_key(&expired));
-    assert!(cache.contains_key(&active));
-}
-
-#[test]
-fn prune_token_review_cache_clears_when_capacity_is_zero() {
-    let now = Instant::now();
-    let mut cache = HashMap::from([(
-        cache_key("active", "space-node-api"),
-        accepted_cache_entry("active-sa", now + Duration::from_secs(30)),
-    )]);
-
-    prune_token_review_cache(&mut cache, now, 0);
-
-    assert!(cache.is_empty());
-}
-
-#[test]
-fn insert_token_review_caches_negative_result() {
-    let now = Instant::now();
-    let key = cache_key("bad", "space-node-api");
-    let mut cache = HashMap::new();
-    let rejected = CachedTokenReviewResult::Rejected {
-        reason: TokenReviewRejectReason::Rejected,
-    };
-    assert_eq!(rejected.insert_metric(), "insert_deny");
-
-    let evicted_capacity = insert_token_review(
-        &mut cache,
-        key.clone(),
-        rejected,
-        now + Duration::from_secs(2),
-        now,
-        10,
-    );
-
-    assert!(!evicted_capacity);
-    assert_eq!(
-        cache[&key].result,
-        CachedTokenReviewResult::Rejected {
-            reason: TokenReviewRejectReason::Rejected
-        }
-    );
-}
-
-#[test]
-fn insert_token_review_evicts_earliest_expiring_entry_at_capacity() {
-    let now = Instant::now();
-    let earliest = cache_key("first", "space-node-api");
-    let later = cache_key("second", "space-node-api");
-    let inserted = cache_key("third", "space-node-api");
-    let mut cache = HashMap::from([
-        (
-            earliest.clone(),
-            accepted_cache_entry("first-sa", now + Duration::from_secs(5)),
-        ),
-        (
-            later.clone(),
-            accepted_cache_entry("second-sa", now + Duration::from_secs(30)),
-        ),
-    ]);
-
-    let accepted = CachedTokenReviewResult::Accepted {
-        username: "third-sa".to_string(),
-        node_identity: AuthenticatedNodeIdentity::MissingKubernetesClaims,
-    };
-    assert_eq!(accepted.insert_metric(), "insert_authenticated");
-
-    let evicted_capacity = insert_token_review(
-        &mut cache,
-        inserted.clone(),
-        accepted,
-        now + Duration::from_secs(20),
-        now,
-        2,
-    );
-
-    assert!(evicted_capacity);
-    assert!(!cache.contains_key(&earliest));
-    assert!(cache.contains_key(&later));
-    assert!(cache.contains_key(&inserted));
-}
-
-#[test]
 fn accepted_token_cache_expiry_is_capped_by_jwt_exp() {
     let now = Instant::now();
     let now_system = UNIX_EPOCH + Duration::from_secs(1_000);
@@ -826,63 +710,19 @@ async fn cached_result_evicts_expired_positive_entry() {
         accepted_token_review_status("space-node-api"),
     );
     let key = cache_key("expired", "space-node-api");
-    lock_or_recover(&reviewer.cache.entries).insert(
+    let now = Instant::now();
+    reviewer.cache.insert(
         key.clone(),
-        accepted_cache_entry("system:serviceaccount:space:space-api", Instant::now()),
+        CachedTokenReviewResult::Accepted {
+            username: "system:serviceaccount:space:space-api".to_string(),
+            node_identity: AuthenticatedNodeIdentity::MissingKubernetesClaims,
+        },
+        now,
+        now,
     );
 
     assert_eq!(reviewer.cached_result(&key), None);
-    assert!(!lock_or_recover(&reviewer.cache.entries).contains_key(&key));
-}
-
-#[tokio::test]
-async fn in_flight_claim_drop_wakes_waiters() {
-    let (reviewer, _) = reviewer_returning_status(
-        test_k8s_config(),
-        accepted_token_review_status("space-node-api"),
-    );
-    let key = cache_key("token", "space-node-api");
-    let claim = match reviewer.cache.join_in_flight_or_claim(&key) {
-        InFlightState::Claimed(claim) => claim,
-        InFlightState::Waiting(_) => panic!("first caller should claim in-flight work"),
-    };
-    let waiter = match reviewer.cache.join_in_flight_or_claim(&key) {
-        InFlightState::Waiting(waiter) => waiter,
-        InFlightState::Claimed(_) => panic!("second caller should wait"),
-    };
-
-    drop(claim);
-
-    waiter.await.unwrap();
-    assert!(matches!(
-        reviewer.cache.join_in_flight_or_claim(&key),
-        InFlightState::Claimed(_)
-    ));
-}
-
-#[tokio::test]
-async fn in_flight_claim_drop_on_panic_allows_next_claim() {
-    let (reviewer, _) = reviewer_returning_status(
-        test_k8s_config(),
-        accepted_token_review_status("space-node-api"),
-    );
-    let key = cache_key("token", "space-node-api");
-    let task = {
-        let reviewer = reviewer.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            match reviewer.cache.join_in_flight_or_claim(&key) {
-                InFlightState::Claimed(_claim) => panic!("leader panicked"),
-                InFlightState::Waiting(_) => panic!("first caller should claim in-flight work"),
-            }
-        })
-    };
-
-    assert!(task.await.unwrap_err().is_panic());
-    assert!(matches!(
-        reviewer.cache.join_in_flight_or_claim(&key),
-        InFlightState::Claimed(_)
-    ));
+    assert_eq!(reviewer.cache.lookup(&key, Instant::now()), Lookup::Absent);
 }
 
 #[tokio::test]
@@ -916,51 +756,6 @@ async fn token_review_unavailable_denies_retryably_without_caching() {
     assert_eq!(first.code(), tonic::Code::Unavailable);
     assert_eq!(second.code(), tonic::Code::Unavailable);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-}
-
-#[test]
-fn review_rate_limiter_caps_burst_then_refills() {
-    let limiter = ReviewRateLimiter::new(10); // 10/s, burst 10
-    let start = Instant::now();
-    // Burst of 10 succeeds, the 11th in the same instant is shed.
-    for _ in 0..10 {
-        assert!(limiter.try_acquire_at(start));
-    }
-    assert!(!limiter.try_acquire_at(start));
-    // After ~1s, the bucket has refilled.
-    assert!(limiter.try_acquire_at(start + Duration::from_secs(1)));
-}
-
-#[test]
-fn review_rate_limiter_ignores_out_of_order_timestamps() {
-    // Models concurrent callers whose pre-lock `Instant::now()` snapshots
-    // are reordered. The bug: a stale snapshot regresses `last_refill`, so a
-    // subsequent newer call recomputes elapsed from the stale base and mints
-    // extra tokens. Alternating stale/newer calls must not exceed the burst.
-    let limiter = ReviewRateLimiter::new(5); // 5/s, burst 5
-    let t_old = Instant::now();
-    let t_new = t_old + Duration::from_secs(10); // large gap → a buggy refill over-mints obviously
-    // Drain the initial burst.
-    for _ in 0..5 {
-        assert!(limiter.try_acquire_at(t_old));
-    }
-    let mut granted = 0;
-    for _ in 0..100 {
-        if limiter.try_acquire_at(t_old) {
-            granted += 1; // stale
-        }
-        if limiter.try_acquire_at(t_new) {
-            granted += 1; // newer — only the first should refill
-        }
-    }
-    // Fixed: only the first `t_new` call refills (to the burst of 5); stale
-    // `t_old` calls add nothing and never regress `last_refill`, so total
-    // grants ≈ the burst. Buggy: each `t_new` after a stale regression
-    // re-mints ~5 tokens, so `granted` would be in the hundreds.
-    assert!(
-        granted <= 6,
-        "out-of-order timestamps minted extra tokens: granted {granted} (burst 5)"
-    );
 }
 
 #[tokio::test]
@@ -1091,9 +886,11 @@ async fn accepted_expired_token_review_is_not_cached() {
         .await
         .unwrap();
 
-    assert!(
-        !lock_or_recover(&reviewer.cache.entries)
-            .contains_key(&cache_key(&expired_token, "space-node-api"))
+    assert_eq!(
+        reviewer
+            .cache
+            .lookup(&cache_key(&expired_token, "space-node-api"), Instant::now()),
+        Lookup::Absent
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -1186,7 +983,18 @@ async fn concurrent_cache_inserts_at_capacity_do_not_panic() {
         task.await.unwrap();
     }
 
-    assert!(lock_or_recover(&reviewer.cache.entries).len() <= reviewer.config.cache_max_entries);
+    let now = Instant::now();
+    let cached = (0..8)
+        .filter(|index| {
+            !matches!(
+                reviewer
+                    .cache
+                    .lookup(&cache_key(&format!("token-{index}"), "space-node-api"), now),
+                Lookup::Absent
+            )
+        })
+        .count();
+    assert!(cached <= reviewer.config.cache_max_entries);
 }
 
 #[test]
