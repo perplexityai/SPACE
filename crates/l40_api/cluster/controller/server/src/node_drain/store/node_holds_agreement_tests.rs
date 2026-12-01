@@ -27,6 +27,7 @@ use pplx_space_sandbox_store::node_holds;
 use pplx_space_sandbox_store::test_support::NON_CANONICAL_ROWS;
 use serde_json::Value;
 
+use super::tests::seed;
 use super::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -81,15 +82,7 @@ fn cells() -> Vec<Cell> {
 
 /// A worker with a fresh heartbeat and a fresh complete census.
 async fn insert_node(pool: &PgPool) -> TestResult<NodeId> {
-    let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at)
-         VALUES ($1, '10.0.0.43'::inet, 'worker', 'k8s', 'registered', $2, NOW())"
-    ))
-    .bind(node_id)
-    .bind(PHASE_DRAINING)
-    .execute(pool)
-    .await?;
+    let node_id = seed::draining_worker(pool, "10.0.0.43", PHASE_DRAINING, None).await?;
     // The node publishes `ready`, fresh for an hour, with a census accepted
     // now.
     upsert_from_publish(
@@ -125,7 +118,10 @@ async fn insert_node(pool: &PgPool) -> TestResult<NodeId> {
 }
 
 /// Places `cell` on `node` outside [`CENSUS_PLACEMENT_SETTLE`], so the census
-/// can prove absence, and reported or omitted by that node's census.
+/// can prove absence, and reported or omitted by that node's census. Written
+/// directly: the sweep holds every stored value, those outside the
+/// vocabulary included, in every placement, and its census row reports that
+/// value, so the cells differ in nothing else.
 async fn insert_cell(pool: &PgPool, node: NodeId, cell: Cell) -> TestResult<SandboxId> {
     let id = SandboxId::new();
     let active = matches!(cell.placement, Placement::Active | Placement::Both);

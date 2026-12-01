@@ -18,18 +18,24 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
 
+use pplx_space_k8s_node_id::Ec2InstanceId;
+use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::direct::admin_node;
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_node_status_store::{
     EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
 };
 use pplx_space_sandbox_residency::CENSUS_PLACEMENT_SETTLE;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::action_stamp::ActionStamp;
+use pplx_space_sandbox_store::create;
 use pplx_space_sandbox_teardown::observed_states;
 use serde_json::Value;
 
 use crate::node_drain::PHASE_TERMINATING;
 
+use super::tests::seed;
 use super::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -111,20 +117,15 @@ const UNMODELLED_LIFECYCLES: &[(&str, CountedBy)] = &[
 /// would withhold the discount for two reasons at once and prove neither, and
 /// the discount-expected cases would fail for a reason the test is not about.
 async fn insert_draining_node(pool: &PgPool, heartbeat: Heartbeat) -> TestResult<NodeId> {
-    let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at)
-         VALUES ($1, '10.0.0.42'::inet, 'worker', 'k8s', 'registered', $2, NOW())"
-    ))
-    .bind(node_id)
-    .bind(PHASE_DRAINING)
-    .execute(pool)
-    .await?;
+    let node_id = seed::draining_worker(pool, NODE_ADDRESS, PHASE_DRAINING, None).await?;
     if matches!(heartbeat, Heartbeat::Fresh) {
         publish_census(pool, node_id).await?;
     }
     Ok(node_id)
 }
+
+/// The address [`insert_draining_node`] registers.
+const NODE_ADDRESS: &str = "10.0.0.42";
 
 /// The node publishes `ready`, fresh for 30 seconds, with a census accepted
 /// now.
@@ -195,8 +196,61 @@ enum Heartbeat {
 
 /// Pinned through `active_node_id` (the column both residency definitions
 /// read) and placed well outside [`CENSUS_PLACEMENT_SETTLE`], so a missing
-/// census row would be readable as absence if the mode allowed it.
+/// census row would be readable as absence if the mode allowed it. Reached
+/// through the writers that leave a row in `lifecycle`: a create finalized on
+/// the node, then the stop stamp, the node's quarantine projection, or the API
+/// delete's `deleting` mark. A value none of them writes, such as `created`,
+/// is written as [`insert_stored_lifecycle`] writes it.
 async fn insert_sandbox(pool: &PgPool, node_id: NodeId, lifecycle: &str) -> TestResult<SandboxId> {
+    if !matches!(
+        lifecycle,
+        "started" | "stopped" | "quarantined" | "deleting"
+    ) {
+        return insert_stored_lifecycle(pool, node_id, lifecycle).await;
+    }
+    let sandbox_id = SandboxId::new();
+    seed::create(pool, sandbox_id).await?;
+    seed::finish_create_on(pool, sandbox_id, Some(node_id)).await?;
+    match lifecycle {
+        "started" => {}
+        "stopped" => seed::stamp(pool, sandbox_id, ActionStamp::Stop).await?,
+        "quarantined" => seed::quarantine(pool, node_id, sandbox_id, "started").await?,
+        "deleting" => {
+            let mut tx = pool.begin().await?;
+            pplx_space_sandbox_store::delete::mark_deleting(&mut *tx, sandbox_id).await?;
+            tx.commit().await?;
+        }
+        other => unreachable!("{other} is written raw above"),
+    }
+    settle_placement(pool, sandbox_id).await?;
+    Ok(sandbox_id)
+}
+
+/// Backdate `sandbox_id`'s placement past [`CENSUS_PLACEMENT_SETTLE`]: the
+/// time a placement takes to settle, which no writer can stamp in the past.
+async fn settle_placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET placement_changed_at = NOW() - make_interval(secs => $2)
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind((CENSUS_PLACEMENT_SETTLE * 2).as_secs() as f64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// [`insert_sandbox`]'s row shape holding any stored `lifecycle` value, for
+/// the sweep over the whole stored vocabulary. Every value is written the
+/// same way so the rows differ in their lifecycle alone; several values
+/// have no writer in this release (a past release's, or one a newer release
+/// adds, left by a rollback; the column has no CHECK).
+async fn insert_stored_lifecycle(
+    pool: &PgPool,
+    node_id: NodeId,
+    lifecycle: &str,
+) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
     sqlx::query(sql!(
         "INSERT INTO sandboxes (
@@ -231,16 +285,7 @@ async fn observe_sandbox(
     node_id: NodeId,
     status: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, observed_at, updated_at)
-         VALUES ($1, $2, $3, NOW(), NOW())"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(status)
-    .execute(pool)
-    .await?;
-    Ok(())
+    seed::observe(pool, sandbox_id, node_id, status).await
 }
 
 fn sink(pool: PgPool, residency: ResidencyEvidence) -> SubstrateSink {
@@ -373,7 +418,7 @@ async fn the_two_gates_agree_across_every_lifecycle() -> TestResult {
 
     for (lifecycle, expected) in matrix {
         let node_id = insert_draining_node(&db.pool, Heartbeat::Fresh).await?;
-        insert_sandbox(&db.pool, node_id, lifecycle).await?;
+        insert_stored_lifecycle(&db.pool, node_id, lifecycle).await?;
 
         let resident_occupying = u64::from(expected == CountedBy::BothGates);
         assert_eq!(
@@ -609,31 +654,39 @@ async fn a_sandbox_attaching_concurrently_still_refuses_the_phase_write() -> Tes
     // is the one `set_drain_phase_query`'s comment rests on. Without the `WHERE`
     // this would always write a new version and exercise the plain-`UPDATE`
     // waiter path instead — passing, but not for the documented reason.
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.42'::inet, 'worker', 'k8s', 'registered')
-         ON CONFLICT (id) DO UPDATE SET address = EXCLUDED.address
-             WHERE nodes.address IS DISTINCT FROM EXCLUDED.address"
-    ))
-    .bind(node_id)
-    .execute(&mut *attach)
+    let name = format!("worker-{}.synthetic.internal", node_id.as_uuid().simple());
+    let instance = Ec2InstanceId::parse("i-0000000000000c0c0").ok_or("instance id must parse")?;
+    register_k8s_node(
+        &mut *attach,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: "uid-synthetic",
+            role: NodeRole::Worker,
+            address: Some(NODE_ADDRESS),
+            state: "registered",
+            manage_state: true,
+            instance_id: Some(&instance),
+        },
+        |_| {},
+    )
     .await?;
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, network_policy_generation, placement_changed_at
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'started', 'on_node', 'k8s', $2, 1, NOW()
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&mut *attach)
-    .await?;
+    seed::create(&db.pool, sandbox_id).await?;
+    create::record_created_placement(&mut *attach, sandbox_id, node_id).await?;
+    if !create::finalize_created(
+        &mut *attach,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err("the attaching create's finalize matched no row".into());
+    }
 
     // Pre-warm the connection the racing task will lease. `try_pg_test_db` caps
     // the pool at 2 and this fixture holds one, so if the task paid TCP + auth +

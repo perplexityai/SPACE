@@ -25,54 +25,63 @@
 //! covering the whole tick.
 
 use pplx_space_accounts::NodeId;
-use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 
+use super::tests::seed;
 use super::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// Insert a node in `drain_phase`, with the given mode, whose drain started
-/// `started_secs_ago` ago. `mode = None` writes SQL NULL — the shape of a row
+/// Register a node of `managed_by` and start its drain in `drain_phase` with
+/// the given mode. `mode = None` leaves the column NULL — the shape of a row
 /// whose writer set no mode.
 async fn insert_drained_node(
     pool: &PgPool,
     node_id: NodeId,
-    managed_by: &str,
-    drain_phase: Option<&str>,
+    managed_by: SubstrateKind,
+    drain_phase: &'static str,
     mode: Option<NodeDrainMode>,
-    started_secs_ago: Option<i64>,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (
-             id, address, role, managed_by, state,
-             drain_phase, drain_mode, drain_started_at
-         )
-         VALUES (
-             $1, '10.0.0.77'::inet, 'worker', $2, 'registered',
-             $3, $4,
-             CASE WHEN $5::BIGINT IS NULL
-                  THEN NULL
-                  ELSE NOW() - make_interval(secs => $5::BIGINT)
-             END
-         )"
-    ))
-    .bind(node_id)
-    .bind(managed_by)
-    .bind(drain_phase)
-    .bind(mode)
-    .bind(started_secs_ago)
-    .execute(pool)
-    .await?;
-    Ok(())
+    match managed_by {
+        SubstrateKind::Kubernetes => {
+            let name = format!("worker-{}.synthetic.internal", node_id.as_uuid().simple());
+            seed::register_node(
+                pool,
+                node_id,
+                &name,
+                "uid-synthetic",
+                "10.0.0.77",
+                "registered",
+            )
+            .await?;
+        }
+        SubstrateKind::Space => {
+            register_node(
+                pool,
+                node_id,
+                &RegistryNodeWrite {
+                    address: Some("10.0.0.77"),
+                    role: NodeRole::Worker,
+                    managed_by,
+                    state: None,
+                    stamp_heartbeat: false,
+                },
+            )
+            .await?;
+        }
+    }
+    seed::start_drain(pool, node_id, drain_phase, mode).await
 }
 
 /// Store an arbitrary string in `drain_mode`, bypassing [`NodeDrainMode`]
 /// entirely. Possible because the column carries no `CHECK` constraint — the
 /// closed set is enforced in application code — which is exactly the condition
-/// the lenient column read exists for.
+/// the lenient column read exists for: a mode a newer release writes is such
+/// a string to this one after a rollback.
 async fn write_raw_mode(pool: &PgPool, node_id: NodeId, raw: &str) -> TestResult {
     sqlx::query(sql!("UPDATE nodes SET drain_mode = $2 WHERE id = $1"))
         .bind(node_id)
@@ -96,31 +105,15 @@ async fn evacuation_claim_refuses_a_node_that_turned_gentle() -> TestResult {
         return Ok(());
     };
     let node_id = NodeId::new();
-    let sandbox_id = SandboxId::new();
     insert_drained_node(
         &db.pool,
         node_id,
-        "k8s",
-        Some("draining"),
+        SubstrateKind::Kubernetes,
+        PHASE_DRAINING,
         Some(NodeDrainMode::Forced),
-        Some(60),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, target_node_id, network_policy_generation
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'started', 'on_node', 'k8s', $2, $2, 1
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    let sandbox_id = seed::started_on(&db.pool, node_id).await?;
 
     // While the node is still forced, the claim takes the sandbox.
     assert!(
@@ -128,15 +121,11 @@ async fn evacuation_claim_refuses_a_node_that_turned_gentle() -> TestResult {
         "a forced drain must be claimable"
     );
 
-    // Reset the sandbox, then model the operator's undrain + gentle re-drain.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'started', evacuation_restore_target = NULL
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    // Reset the sandbox as a failed evacuation suspend does, then model the
+    // operator's undrain + gentle re-drain.
+    if !revert_evacuation_suspend_claim(&db.pool, sandbox_id, SandboxLifecycle::Started).await? {
+        return Err("the claim's revert must put the sandbox back".into());
+    }
     let regentled = update_drain_columns(
         &db.pool,
         node_id,
@@ -186,10 +175,9 @@ async fn unrecognized_column_value_still_lists_the_node_as_a_gentle_drain() -> T
     insert_drained_node(
         &db.pool,
         node_id,
-        "k8s",
-        Some("draining"),
+        SubstrateKind::Kubernetes,
+        PHASE_DRAINING,
         Some(NodeDrainMode::Gentle),
-        Some(30),
     )
     .await?;
     write_raw_mode(&db.pool, node_id, "gently").await?;
@@ -231,22 +219,27 @@ async fn draining_listing_reports_mode_with_null_reading_as_gentle() -> TestResu
     insert_drained_node(
         &db.pool,
         gentle,
-        "k8s",
-        Some("draining"),
+        SubstrateKind::Kubernetes,
+        PHASE_DRAINING,
         Some(NodeDrainMode::Gentle),
-        Some(30),
     )
     .await?;
     insert_drained_node(
         &db.pool,
         forced,
-        "k8s",
-        Some("draining"),
+        SubstrateKind::Kubernetes,
+        PHASE_DRAINING,
         Some(NodeDrainMode::Forced),
-        Some(30),
     )
     .await?;
-    insert_drained_node(&db.pool, null_mode, "k8s", Some("draining"), None, Some(30)).await?;
+    insert_drained_node(
+        &db.pool,
+        null_mode,
+        SubstrateKind::Kubernetes,
+        PHASE_DRAINING,
+        None,
+    )
+    .await?;
 
     let rows: Vec<(NodeId, Option<String>)> = drain_reads::nodes_in_drain_phase_with_mode(
         &db.pool,
@@ -277,16 +270,11 @@ async fn draining_listing_skips_direct_nodes() -> TestResult {
     };
     let k8s_node = NodeId::new();
     let direct_node = NodeId::new();
-    for (node_id, managed_by) in [(k8s_node, "k8s"), (direct_node, "space")] {
-        insert_drained_node(
-            &db.pool,
-            node_id,
-            managed_by,
-            Some("draining"),
-            None,
-            Some(30),
-        )
-        .await?;
+    for (node_id, managed_by) in [
+        (k8s_node, SubstrateKind::Kubernetes),
+        (direct_node, SubstrateKind::Space),
+    ] {
+        insert_drained_node(&db.pool, node_id, managed_by, PHASE_DRAINING, None).await?;
     }
 
     let rows: Vec<(NodeId, Option<String>)> = drain_reads::nodes_in_drain_phase_with_mode(

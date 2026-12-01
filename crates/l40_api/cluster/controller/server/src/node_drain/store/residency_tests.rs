@@ -14,36 +14,38 @@ use pplx_space_sandbox_model::SandboxId;
 
 use std::time::Duration;
 
+use pplx_space_accounts::OrgId;
+use pplx_space_db_test_fixtures::SEED_ORG_ID;
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_status_store::create_failure::record_create_failure;
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
 use pplx_space_sandbox_residency::{CENSUS_INVENTORY_MAX_AGE, CENSUS_PLACEMENT_SETTLE};
+use serde_json::Value;
 
+use super::tests::seed;
 use super::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// The heartbeat state a node's `node_status_snapshots` row is in — the two
-/// fields the discount reads, plus their absence.
+/// The heartbeat state a node's `node_status_snapshots` row is in — the
+/// two fields the discount reads, plus their absence. A Kubernetes node's
+/// snapshot is always `reachable`: only the Direct create path writes
+/// `FALSE`, so the unreachable node is a Direct one.
 enum Heartbeat {
     /// Reachable, and the heartbeat has not expired: the node's answer counts.
     Fresh,
-    /// Last poll found the node unreachable.
+    /// A Direct node whose last create failed as unreachable
+    /// (`create_failure::record_create_failure`): `reachable = FALSE`, its
+    /// `stale_after` still ahead.
     Unreachable,
-    /// Reachable when last polled, but `stale_after` has passed.
+    /// The node published, but `stale_after` has passed.
     Expired,
     /// The node has never published a status snapshot.
     Absent,
-}
-
-impl Heartbeat {
-    /// `None` when no row should be written at all; otherwise `reachable` and
-    /// the signed offset applied to `NOW()` for `stale_after`.
-    fn row(&self) -> Option<(bool, i32)> {
-        match self {
-            Self::Fresh => Some((true, 30)),
-            Self::Unreachable => Some((false, 30)),
-            Self::Expired => Some((true, -30)),
-            Self::Absent => None,
-        }
-    }
 }
 
 /// How current the node's last **accepted** sandbox census is — what
@@ -85,36 +87,77 @@ async fn insert_node_with_census(
     heartbeat: Heartbeat,
     census: Census,
 ) -> TestResult<NodeId> {
-    let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.99'::inet, 'worker', 'k8s', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    let node_id = match heartbeat {
+        Heartbeat::Unreachable => {
+            let node_id = NodeId::new();
+            register_node(
+                pool,
+                node_id,
+                &RegistryNodeWrite {
+                    address: Some("10.0.0.99"),
+                    role: NodeRole::Worker,
+                    managed_by: SubstrateKind::Space,
+                    state: None,
+                    stamp_heartbeat: false,
+                },
+            )
+            .await?;
+            node_id
+        }
+        _ => seed::worker(pool, "10.0.0.99").await?,
+    };
+    if matches!(heartbeat, Heartbeat::Absent) {
+        return Ok(node_id);
+    }
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(30.0),
+            scheduling_status: Some("ready"),
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: census.secs_ago().is_some(),
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 30.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
     .await?;
-
-    if let Some((reachable, stale_after_secs)) = heartbeat.row() {
+    // The publication writes nothing for a node it doesn't find.
+    admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .and_then(|node| node.status_observed_at)
+        .ok_or("the publication must have written a snapshot")?;
+    if matches!(heartbeat, Heartbeat::Unreachable) {
+        // The Direct substrate's write after a create on the node failed as
+        // unreachable: fresh for another 30 s, the census kept.
+        record_create_failure(pool, node_id, false, "unreachable", 30, "ready").await?;
+    }
+    // Time passing since the publication: its heartbeat window running out,
+    // and the census it accepted aging.
+    let expired_secs = matches!(heartbeat, Heartbeat::Expired).then_some(60.0);
+    let census_secs = census.secs_ago().filter(|secs| *secs > 0.0);
+    if expired_secs.is_some() || census_secs.is_some() {
         sqlx::query(sql!(
-            "INSERT INTO node_status_snapshots (
-                 node_id, observed_at, stale_after, reachable, role,
-                 scheduling_status, services, sandbox_inventory_pruned_at,
-                 updated_at
-             )
-             VALUES (
-                 $1, NOW(), NOW() + make_interval(secs => $3), $2,
-                 'worker', 'ready', '[]'::jsonb,
-                 CASE WHEN $4::FLOAT8 IS NULL
-                      THEN NULL
-                      ELSE NOW() - make_interval(secs => $4)
-                 END,
-                 NOW()
-             )"
+            "UPDATE node_status_snapshots
+                SET stale_after = stale_after - make_interval(secs => COALESCE($2, 0)),
+                    sandbox_inventory_pruned_at =
+                        sandbox_inventory_pruned_at - make_interval(secs => COALESCE($3, 0))
+              WHERE node_id = $1"
         ))
         .bind(node_id)
-        .bind(reachable)
-        .bind(f64::from(stale_after_secs))
-        .bind(census.secs_ago())
+        .bind(expired_secs)
+        .bind(census_secs)
         .execute(pool)
         .await?;
     }
@@ -155,56 +198,74 @@ async fn insert_sandbox(pool: &PgPool, node_id: NodeId, lifecycle: &str) -> Test
     .await
 }
 
+/// A sandbox created onto `node_id` (its active node) and finalized in
+/// `lifecycle`: `started`, or `suspending` under a forced drain's evacuation
+/// claim (which needs the node force-draining). The create leaves
+/// `placement_changed_at` NULL; `Placed::Ago` backdates it, the time the
+/// placement has had to settle.
 async fn insert_sandbox_placed(
     pool: &PgPool,
     node_id: NodeId,
     lifecycle: &str,
     placed: Placed,
 ) -> TestResult<SandboxId> {
+    insert_sandbox_placed_by(pool, node_id, lifecycle, placed, "k8s").await
+}
+
+/// [`insert_sandbox_placed`] for a sandbox managed by `managed_by`: `k8s`,
+/// or `space` for one on a Direct node.
+async fn insert_sandbox_placed_by(
+    pool: &PgPool,
+    node_id: NodeId,
+    lifecycle: &str,
+    placed: Placed,
+    managed_by: &str,
+) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, target_node_id, network_policy_generation,
-             placement_changed_at
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $3, 'on_node', 'k8s', $2, $2, 1,
-             CASE WHEN $4::FLOAT8 IS NULL
-                  THEN NULL
-                  ELSE NOW() - make_interval(secs => $4)
-             END
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(lifecycle)
-    .bind(placed.secs_ago())
-    .execute(pool)
-    .await?;
+    seed::create_managed_by(pool, sandbox_id, OrgId::from_uuid(SEED_ORG_ID), managed_by).await?;
+    seed::finish_create_on(pool, sandbox_id, Some(node_id)).await?;
+    match lifecycle {
+        "started" => {}
+        "suspending" => {
+            if !claim_evacuation_suspend(pool, sandbox_id, node_id, SandboxLifecycle::Started)
+                .await?
+            {
+                return Err(
+                    format!("sandbox {sandbox_id}: the evacuation claim matched no row").into(),
+                );
+            }
+        }
+        other => return Err(format!("no writer here leaves a row {other}").into()),
+    }
+    if let Some(secs) = placed.secs_ago() {
+        place_ago(pool, sandbox_id, secs).await?;
+    }
     Ok(sandbox_id)
 }
 
+/// Backdate `sandbox_id`'s `placement_changed_at` by `secs`.
+async fn place_ago(pool: &PgPool, sandbox_id: SandboxId, secs: f64) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET placement_changed_at = NOW() - make_interval(secs => $2)
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(secs)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Publish a census row: the node reporting that it holds `sandbox_id` in
-/// `status`.
+/// `status`. The sandbox must be active on `node_id`.
 async fn observe_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
     node_id: NodeId,
     status: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, observed_at, updated_at)
-         VALUES ($1, $2, $3, NOW(), NOW())"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(status)
-    .execute(pool)
-    .await?;
-    Ok(())
+    seed::observe(pool, sandbox_id, node_id, status).await
 }
 
 fn residency_sink(pool: PgPool, residency: ResidencyEvidence) -> SubstrateSink {
@@ -280,10 +341,22 @@ async fn a_node_the_control_plane_cannot_see_keeps_every_row_counting() -> TestR
         Heartbeat::Expired,
         Heartbeat::Absent,
     ] {
+        let managed_by = if matches!(heartbeat, Heartbeat::Unreachable) {
+            "space"
+        } else {
+            "k8s"
+        };
         let node_id = insert_node(&db.pool, heartbeat).await?;
         // No census row at all — the exact shape that IS discounted on a
         // fresh node. Only the heartbeat differs.
-        let sandbox_id = insert_sandbox(&db.pool, node_id, "started").await?;
+        let sandbox_id = insert_sandbox_placed_by(
+            &db.pool,
+            node_id,
+            "started",
+            Placed::Ago(CENSUS_PLACEMENT_SETTLE * 2),
+            managed_by,
+        )
+        .await?;
 
         assert_eq!(
             NodeDrainSink::count_resident_sandboxes_on_node(&sink, node_id).await?,
@@ -382,8 +455,17 @@ async fn a_census_row_naming_another_node_does_not_hold_this_one() -> TestResult
     };
     let node_id = insert_node(&db.pool, Heartbeat::Fresh).await?;
     let other_node_id = insert_node(&db.pool, Heartbeat::Fresh).await?;
-    let moved = insert_sandbox(&db.pool, node_id, "started").await?;
+    // The other node published the sandbox while it ran there; its pod was
+    // then placed on this node, before the other node's next census.
+    let moved = insert_sandbox(&db.pool, other_node_id, "started").await?;
     observe_sandbox(&db.pool, moved, other_node_id, "started").await?;
+    seed::place_pod(&db.pool, moved, node_id).await?;
+    place_ago(
+        &db.pool,
+        moved,
+        (CENSUS_PLACEMENT_SETTLE * 2).as_secs() as f64,
+    )
+    .await?;
 
     let sink = residency_sink(db.pool.clone(), ResidencyEvidence::NodeCensusAware);
     assert_eq!(
@@ -408,16 +490,17 @@ async fn the_census_filter_composes_with_the_in_flight_suspend_branch() -> TestR
         return Ok(());
     };
     let node_id = insert_node(&db.pool, Heartbeat::Fresh).await?;
+    // The evacuation claim that leaves the marker needs a forced drain.
+    seed::start_drain(
+        &db.pool,
+        node_id,
+        PHASE_DRAINING,
+        Some(NodeDrainMode::Forced),
+    )
+    .await?;
     let redrivable = insert_sandbox(&db.pool, node_id, "suspending").await?;
-    let phantom = insert_sandbox(&db.pool, node_id, "suspending").await?;
-    for sandbox_id in [redrivable, phantom] {
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
-    }
+    // The phantom: an in-flight claim the node's census no longer lists.
+    insert_sandbox(&db.pool, node_id, "suspending").await?;
     observe_sandbox(&db.pool, redrivable, node_id, "suspending").await?;
 
     let sink = residency_sink(db.pool.clone(), ResidencyEvidence::NodeCensusAware);

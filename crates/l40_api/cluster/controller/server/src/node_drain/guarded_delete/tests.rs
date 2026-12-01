@@ -1,24 +1,23 @@
 //! The guarded delete against Postgres: each guard refuses on its own, and
 //! names what holds the node; a node nothing names goes with no tombstone.
 
-use pplx_space_cluster_pool::ClaimedSlotBindSource;
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_k8s_node_id::Ec2InstanceId;
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::lookup::k8s_node_name;
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_node_status_store::{
     EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
 };
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
-use pplx_space_sql_locator::sql;
+use pplx_space_sandbox_store::drain::mark_sandbox_lost;
 use pplx_space_test_env::TestResult;
 use serde_json::Value;
 use sqlx::PgPool;
-use uuid::Uuid;
 
 use super::*;
+use crate::node_drain::store::tests::seed;
 
 const INSTANCE: &str = "i-0000000000000a0a0";
 const UID: &str = "uid-synthetic";
@@ -99,49 +98,13 @@ async fn heartbeat(pool: &PgPool, node_id: NodeId) -> TestResult {
     Ok(())
 }
 
-async fn insert_row(
-    pool: &PgPool,
-    lifecycle: &str,
-    active: Option<NodeId>,
-    target: Option<NodeId>,
-) -> TestResult<SandboxId> {
+/// A sandbox started on `node_id` as its active node only: created, then
+/// finalized there without a pod placement.
+async fn started_on_active(pool: &PgPool, node_id: NodeId) -> TestResult<SandboxId> {
     let id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes
-            (id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, target_node_id, network_policy_generation)
-         VALUES ($1, $2::UUID, $3::UUID, $4, $5,
-                 CASE WHEN $6::UUID IS NULL THEN 'unplaced' ELSE 'on_node' END,
-                 $6, $7, 1)"
-    ))
-    .bind(id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(SubstrateKind::Kubernetes)
-    .bind(lifecycle)
-    .bind(active)
-    .bind(target)
-    .execute(pool)
-    .await?;
+    seed::create(pool, id).await?;
+    seed::finish_create_on(pool, id, Some(node_id)).await?;
     Ok(id)
-}
-
-/// Generation 1 of `sandbox_id`, active and `running` on `node_name`.
-async fn insert_execution(pool: &PgPool, sandbox_id: SandboxId, node_name: &str) -> TestResult {
-    insert_first_generation(
-        &mut *pool.acquire().await?,
-        sandbox_id,
-        &ClaimedSlotBindSource {
-            pod_name: format!("space-sbx-{}", sandbox_id.as_uuid().simple()),
-            pod_namespace: "sandboxes".to_string(),
-            pod_uid: None,
-            pod_ip: None,
-            k8s_node_name: Some(node_name.to_string()),
-        },
-        Uuid::now_v7(),
-    )
-    .await?;
-    Ok(())
 }
 
 async fn node_exists(pool: &PgPool, node_id: NodeId) -> TestResult<bool> {
@@ -174,8 +137,9 @@ async fn delete(
 
 /// Each guard refuses the delete on its own and leaves the row: an identity
 /// the caller didn't read, a fresh heartbeat, and each reference, which the
-/// refusal names. Rows in `failed` or `deleted` hold nothing; a node nothing
-/// names goes, with its `node_k8s` row and no tombstone.
+/// refusal names. A row in `failed` holds nothing, whether it names the node
+/// as its active and target node or as its target only; a node nothing names
+/// goes, with its `node_k8s` row and no tombstone.
 #[tokio::test(flavor = "current_thread")]
 async fn each_guard_refuses_the_delete_and_names_what_holds_it() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -199,19 +163,32 @@ async fn each_guard_refuses_the_delete_and_names_what_holds_it() -> TestResult {
             "instance moved" => instance = "i-0000000000000b0b0",
             "heartbeat fresh" => heartbeat(pool, node_id).await?,
             "active_node_id" => {
-                held = Some(insert_row(pool, "quarantined", Some(node_id), None).await?);
+                let row = started_on_active(pool, node_id).await?;
+                seed::quarantine(pool, node_id, row, "started").await?;
+                held = Some(row);
             }
             "target_node_id" => {
-                held = Some(insert_row(pool, "suspended", None, Some(node_id)).await?);
+                held = Some(seed::suspended_from(pool, node_id).await?);
             }
             "active execution" => {
-                let row = insert_row(pool, "started", None, None).await?;
-                insert_execution(pool, row, &name_of(node_id)).await?;
+                let row = SandboxId::new();
+                seed::create(pool, row).await?;
+                seed::first_execution(pool, row, None, Some(&name_of(node_id))).await?;
+                seed::finish_create_on(pool, row, None).await?;
                 held = Some(row);
             }
             _ => {
-                insert_row(pool, "failed", None, Some(node_id)).await?;
-                insert_row(pool, "deleted", Some(node_id), Some(node_id)).await?;
+                // Failed naming the node as active and target: the node's
+                // `failed` report on a row running there.
+                let row = seed::started_on(pool, node_id).await?;
+                seed::fail(pool, node_id, row).await?;
+                // Failed naming it as target only: the drain's give-up on a
+                // suspended row whose local artifact is gone, with no
+                // durable snapshot.
+                let lost = seed::suspended_from(pool, node_id).await?;
+                if mark_sandbox_lost(pool, lost, node_id).await? != 1 {
+                    return Err("the drain's give-up must fail the suspended row".into());
+                }
             }
         }
         let outcome = delete(pool, node_id, uid, instance).await?;
@@ -235,13 +212,10 @@ async fn each_guard_refuses_the_delete_and_names_what_holds_it() -> TestResult {
         let deleted = expected == GuardedDelete::Deleted;
         assert_eq!(node_exists(pool, node_id).await?, !deleted, "{case}");
         if deleted {
-            let left: (bool, bool) = sqlx::query_as(sql!(
-                "SELECT EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1),
-                        EXISTS (SELECT 1 FROM node_k8s_tombstones WHERE node_id = $1)"
-            ))
-            .bind(node_id)
-            .fetch_one(pool)
-            .await?;
+            let left = (
+                k8s_node_name(pool, node_id).await?.is_some(),
+                seed::tombstoned(pool, node_id).await?,
+            );
             assert_eq!(left, (false, false), "{case}");
         }
     }

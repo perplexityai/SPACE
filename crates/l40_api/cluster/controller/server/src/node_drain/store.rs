@@ -1172,10 +1172,10 @@ struct TestStoppedPath {
     /// pinned to exactly the artifact the cluster row records.
     teardown_node_artifact: Option<NodeReportedArtifact>,
     teardowns: std::sync::Mutex<Vec<SandboxId>>,
-    /// A statement another writer commits between the teardown's pod delete
-    /// and its node release, bound to the sandbox id as `$1`. `None` models
-    /// no such writer.
-    before_release: Option<&'static str>,
+    /// The post-action stamp another writer commits over the sandbox between
+    /// the teardown's pod delete and its node release. `None` models no such
+    /// writer.
+    before_release: Option<sandbox_store::action_stamp::ActionStamp>,
 }
 
 type SuspendExecutionResult = Result<Option<PublishedLocalArtifact>, SubstrateError>;
@@ -1611,13 +1611,13 @@ impl SubstrateSink {
     }
 
     /// Same as [`Self::with_stopped_path`], but with another writer committing
-    /// `before_release` (bound to the sandbox id as `$1`) between the
-    /// teardown's pod delete and its node release.
+    /// `before_release`'s stamp over the sandbox between the teardown's pod
+    /// delete and its node release.
     #[cfg(test)]
     fn with_stopped_path_before_release(
         pool: PgPool,
         artifact: EnqueuedArtifactBackup,
-        before_release: &'static str,
+        before_release: sandbox_store::action_stamp::ActionStamp,
     ) -> Self {
         let mut sink = Self::with_stopped_path(pool, artifact);
         sink.substrate = SubstrateSinkBackend::StoppedPath(Arc::new(TestStoppedPath {
@@ -2044,12 +2044,15 @@ impl SubstrateSink {
                 .lock()
                 .expect("stopped-path teardown recorder poisoned")
                 .push(sandbox_id);
-            if let Some(statement) = fake.before_release {
-                sqlx::query(sqlx::AssertSqlSafe(statement))
-                    .bind(sandbox_id)
-                    .execute(&self.pool)
-                    .await
-                    .expect("the concurrent writer's statement must apply");
+            if let Some(stamp) = fake.before_release {
+                let applied = sandbox_store::action_stamp::stamp_action_lifecycle(
+                    &self.pool, sandbox_id, stamp,
+                )
+                .await
+                .expect("the concurrent writer's stamp must run");
+                if !applied {
+                    panic!("the concurrent writer's stamp must apply");
+                }
             }
             return release_stopped_evacuation_placement(
                 self.pool.clone(),
@@ -5075,7 +5078,7 @@ mod pod_less_giveup_tests;
 mod lifecycle_writer_tests;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 mod tombstone_tests;
