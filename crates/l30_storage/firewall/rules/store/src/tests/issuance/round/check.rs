@@ -212,13 +212,10 @@ async fn state(pool: &PgPool, rollout: RolloutId, node: NodeId) -> TestResult<(E
     ))
 }
 
-/// Catches a check that needs more than the saved stamp and due time, or
-/// issues again; a question bound to anything but the issued generation; an
-/// ask without exactly one wakeup, or one that keeps the lease, ends it after
-/// it lapsed, charges the attempt or leaves the item due; a lost reply
-/// replayed into a second question; a live round asked again, retimed or
-/// rewoken, or waited on with a charge or an immediate rescan; and one waited
-/// on before it's due.
+/// Catches an ask that issues again, binds another generation, wakes other than
+/// once, keeps or charges the lease, or ends it lapsed. Also a lost reply or a
+/// live round asked again or waited on with a charge, and a check before it's
+/// due.
 #[tokio::test(flavor = "current_thread")]
 async fn a_saved_due_check_asks_once_then_waits() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -295,11 +292,9 @@ async fn a_saved_due_check_asks_once_then_waits() -> TestResult {
     Ok(())
 }
 
-/// Drives assignment generation 12 through round 7, an Applying answer and
-/// round 8. Catches a settling answer asked again before its round is too
-/// old to answer, or never, and one too old past the attempt deadline asked
-/// again uncharged; a new round numbered or bound wrongly; and one that
-/// overwrites the answer it follows.
+/// Drives generation 12 through round 7, an Applying answer and round 8.
+/// Catches a settling answer asked again at the wrong age or charged wrongly,
+/// and a new round numbered or bound wrongly or overwriting the answer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_settling_answer_is_asked_again_once_its_round_is_too_old() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -385,11 +380,8 @@ async fn a_settling_answer_is_asked_again_once_its_round_is_too_old() -> TestRes
     Ok(())
 }
 
-/// Catches a check run before it's due, which would skip the first check's
-/// delay; a first question refused past the deadline, which would time out a
-/// node never asked; an unanswered round asked again past the deadline,
-/// judged only before a wakeup that can wait past it, or taken from a round
-/// rather than the issuance, so that reopening rolls it forward; and a
+/// Catches a check before it's due, a first question refused past the deadline,
+/// and a deadline judged only before the wakeup or from the round. Also a
 /// timeout charged other than once per expired round, or woken twice.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unanswered_round_is_asked_again_until_the_attempt_deadline() -> TestResult {
@@ -429,8 +421,8 @@ async fn an_unanswered_round_is_asked_again_until_the_attempt_deadline() -> Test
         assert_eq!(attempts, round - first.round + 1);
     }
 
-    // Before the deadline, then past it while the wakeup would wait: the
-    // savepoint drops that wakeup, so the charge's own is the only one.
+    // Past the deadline while the wakeup waits, the savepoint drops that
+    // wakeup, so the charge's own is the only one.
     age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
     age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline / 2).await?;
     let target = due(&db.pool, rollout).await?;
@@ -454,16 +446,10 @@ async fn an_unanswered_round_is_asked_again_until_the_attempt_deadline() -> Test
     Ok(())
 }
 
-/// Catches a check that queues the wakeup of a trigger backing off, past its
-/// backoff but still counting attempts, claimed after a failure, or
-/// dead-lettered, reviving or resetting another reason's delivery; one that
-/// opens an unwakeable round instead; a held check that charges the attempt,
-/// comes straight back or keeps the observation row it created, which would
-/// refuse a later caller's epoch; a held wait that ends a lease lapsed while
-/// the hold was judged; a held first question charged, or a held re-ask
-/// charged without a round, past the deadline; a held last lease failed
-/// before the deadline, or waited on past it; and repeated checks of a live
-/// round that touch the trigger.
+/// Catches a held check that wakes the trigger, opens an unwakeable round,
+/// charges, rescans or keeps the observation row it created. Also a held wait
+/// on a lapsed lease, a held last lease failed early or kept past the deadline,
+/// and a live round's repeat that touches the trigger.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -552,8 +538,7 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
         assert_eq!(trigger().await?, woken);
     }
 
-    // Held as the deadline passes, a re-ask below `max_attempts` waits
-    // uncharged.
+    // Held past the deadline below `max_attempts`, a re-ask waits uncharged.
     age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline / 2).await?;
     age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
     sqlx::query(held[0]).bind(node).execute(&db.pool).await?;
@@ -566,8 +551,8 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     assert_eq!(trigger().await?, before);
     assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
 
-    // On the last lease the hold waits until the deadline, then fails the
-    // item, whose stamp must still match.
+    // The last lease waits on the hold until the deadline, then fails on the
+    // unchanged stamp.
     let ahead = Duration::from_secs(60);
     age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline - ahead).await?;
     sqlx::query(sql!(
@@ -599,10 +584,8 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     Ok(())
 }
 
-/// Catches a check that asks, waits, ends the lease or writes done under
-/// stale authority: a paused or aborted rollout, a lost or lapsed token, a
-/// superseded assignment or another manager's observations. The last call
-/// shows the answer held was proof.
+/// Catches a check that asks, waits, ends the lease or writes done under stale
+/// authority. The last call shows the answer held was proof.
 #[tokio::test(flavor = "current_thread")]
 async fn a_check_under_stale_authority_changes_nothing() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -675,9 +658,8 @@ async fn a_check_under_stale_authority_changes_nothing() -> TestResult {
     Ok(())
 }
 
-/// Catches a check that decides before the observation lock: a report that
-/// commits ahead of it would be waited past, or asked over, rather than
-/// judged.
+/// Catches a check that decides before the observation lock, so a report that
+/// commits first isn't judged.
 #[tokio::test(flavor = "current_thread")]
 async fn a_report_that_reaches_the_observation_first_is_the_answer() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(5).await? else {
@@ -788,9 +770,8 @@ async fn incomplete_answers_settle_rather_than_match() -> TestResult {
         gaps,
         extra_namespaces,
     };
-    // Every reason in a complete census, classified here and listed below: a
-    // new one fails to compile until it is classified. Ineligible is last: a
-    // fresh match is done, so a later case couldn't lease the target.
+    // Classified here, so a new reason fails to compile. Ineligible is last:
+    // its match is done, so a later case couldn't lease the target.
     let done = |reason| match reason {
         R::Ineligible => true,
         R::NamespaceMissing | R::NamespaceUnreadable | R::TableUnreadable | R::Unconfirmed => false,

@@ -1,5 +1,4 @@
-//! Due checks that write their item's outcome: done, retried or failed, each
-//! judged in the commit that writes it.
+//! Due checks that write their item's outcome: done, retried or failed.
 
 use super::*;
 
@@ -49,11 +48,9 @@ async fn failed_items(pool: &PgPool, rollout: RolloutId) -> TestResult<i64> {
     .await?)
 }
 
-/// Catches a match that isn't written done in the commit that judges it, or
-/// is judged ahead of a newer round, live or expired; a done that leaves a
-/// schedule behind, gives the attempt back or rewrites the stamp; a canary's
-/// done that touches its header; and a second call on the same lease that
-/// writes again.
+/// Catches a match not written done in the commit that judges it, or judged
+/// ahead of a newer round. Also a done that keeps a schedule, refunds,
+/// restamps, touches a canary's header or writes twice.
 #[tokio::test(flavor = "current_thread")]
 async fn a_fresh_match_is_done_once() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -128,11 +125,9 @@ async fn a_fresh_match_is_done_once() -> TestResult {
     Ok(())
 }
 
-/// Catches a mismatch retried without a new round, so the next lease charges
-/// it again, or with the attempt given back; a wait that charges; a mismatch
-/// charged again once its successor expires before the deadline; and a retry
-/// that rewrites the stamp or keeps no schedule, so a restarted controller
-/// leases it early or issues again.
+/// Catches a mismatch retried without a new round, refunded, restamped or left
+/// unscheduled, and a wait, or an expired successor before the deadline, that
+/// charges again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_mismatch_charges_once_per_round() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -212,10 +207,9 @@ struct Settled {
     fails: bool,
 }
 
-/// Catches an unowned census retried rather than failed, or a mismatch it
-/// outranks; a lease that is the item's last not failed, or failed with a
-/// round asked or a wakeup queued; a failure that isn't counted once; and a
-/// failed item a repeated call or a redrive touches.
+/// Catches an unowned census retried rather than failed, a last lease not
+/// failed or failed with a round or wakeup, and a failure miscounted. Also a
+/// failed item that a repeated call or a redrive touches.
 #[tokio::test(flavor = "current_thread")]
 async fn settled_answers_take_their_outcome() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -328,10 +322,8 @@ async fn settled_answers_take_their_outcome() -> TestResult {
     Ok(())
 }
 
-/// Catches a charge that asks over a held trigger, reviving or resetting it,
-/// or that charges without the new round it pairs with; and a retry or a held
-/// wait that ends a lease lapsed while the wakeup or the hold waited, or after
-/// the round was asked.
+/// Catches a charge that asks over a held trigger or without its new round.
+/// Also a retry or held wait that ends a lease lapsed before its write.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_wakeup_never_charges() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -392,13 +384,10 @@ async fn a_held_wakeup_never_charges() -> TestResult {
     Ok(())
 }
 
-/// Catches a match taken as proof, or a mismatch or unowned census charged or
-/// failed, though its round was asked before issuance or `proof_max_age` or
-/// longer ago; an early verdict asked again, or charged, while its round is
-/// current; a stale answer asked again with a charge before the attempt
-/// deadline, or free after it; a complete census with no slots refused as
-/// proof, or done keeping the last error; and a policy whose proof could go
-/// stale before it's first checked.
+/// Catches a verdict that counts though its round was asked before issuance or
+/// too long ago, and a stale answer charged wrongly around the deadline. Also
+/// an empty complete census refused as proof, a done keeping the last error,
+/// and a too-short `proof_max_age`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -423,8 +412,7 @@ async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
         gaps: vec![CensusGap::Unowned],
         extra_namespaces: 0,
     };
-    // Each verdict asked before issuance settles while its round is current,
-    // then is asked again.
+    // An early verdict settles while its round is current, then is asked again.
     let mut target = due(&db.pool, rollout).await?;
     let mut early = opened(&db.pool, &target).await?;
     let verdicts = [
@@ -526,8 +514,7 @@ async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
 }
 
 /// Catches a done that doesn't serialize with reassignment: a supersede that
-/// locked the node's assignment first must be seen, not overwritten by a done
-/// on the old generation.
+/// locked first must be seen.
 #[tokio::test(flavor = "current_thread")]
 async fn a_reassignment_that_locks_first_stops_done() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(5).await? else {

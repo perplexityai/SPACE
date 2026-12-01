@@ -1,35 +1,13 @@
-//! An issued target's due check, judged and written in one transaction: ask
-//! its node a new question with its wakeup, wait on the question outstanding,
-//! or turn the accepted answer, or the lack of one past the attempt deadline,
-//! into the item's outcome: done, a retry or failed. Each ends the lease in
-//! the same commit; nothing else writes.
+//! A leased due check in one transaction: ask the node, wait, or write the
+//! item's outcome (done, a retry or failed).
 //!
-//! Locks, in order: the opener's ([`open_round`](crate::open_round)): the
-//! rollout row (shared), the lease handoff lock (shared), the item row, the
-//! node's assignment row (shared) and its observation row; then the wakeup's
-//! rows, through [`RecheckWakeup::held`] before the wakeup itself. The item
-//! row, held since the opener's locks, is written last, so an abort, pause,
-//! reassignment or report that commits first is judged, and a later one waits
-//! for the outcome. Blocking on a trigger row holds the lease handoff lock
-//! shared, so the next claim, and every lease writer queued behind it, waits
-//! too, as for the opener.
+//! Locks: the opener's ([`open_round`](crate::open_round)), then the wakeup's.
 //!
-//! Each round is charged at most once: a retry keeps the lease's attempt only
-//! with a new round in the same commit, and an accepted answer is read only
-//! while no round for the issued generation is pending. Revisits on the same
-//! answer or the same expired round cost nothing; with the wakeup held there
-//! is no new round, so the check waits uncharged.
+//! Each round is charged at most once. A retry re-observes the node; it doesn't
+//! repair a mismatched slot.
 //!
-//! A retry is a fresh observation, not a repair: the worker doesn't reapply a
-//! slot whose readback mismatched, so only a new assignment generation repairs
-//! one.
-//!
-//! Done is final for the assignment generation it proved and the manager
-//! epoch it was proved under. Done items are never leased again, by design:
-//! promotion and completion trust Done and only confirm that the node's
-//! assignment still equals the issued generation and revision. Only a manager
-//! epoch change (milestone three) reopens a Done item, and that work owns the
-//! reopening.
+//! Done is final for its assignment generation and manager epoch: promotion and
+//! completion trust it, and only an epoch change reopens it.
 
 use std::fmt;
 use std::time::Duration;
@@ -54,29 +32,23 @@ use crate::{
 pub struct CheckPolicy {
     /// How long after asking, waiting or retrying the check is next due.
     pub revisit_in: Duration,
-    /// How long after issuance a node that hasn't proved it may be asked
-    /// again for free; past it, each round asked again charges an attempt.
+    /// Past this long after issuance, each re-ask charges an attempt.
     pub attempt_deadline: Duration,
-    /// Charged leases after which an unproven item fails: the `max_attempts`
-    /// the controller passes to [`redrive_expired`](crate::redrive_expired).
+    /// Charged leases after which an unproven item fails; must match
+    /// [`redrive_expired`](crate::redrive_expired)'s.
     pub max_attempts: u64,
-    /// How recently an answer's round must have been asked for its verdict
-    /// to count. Greater than [`REPORT_MAX_AGE`] plus `revisit_in`, as
-    /// [`check_target`] requires, or a valid late answer could be stale when
-    /// first checked; leave margin for controller lag.
+    /// How recently an answer's round must have been asked to count.
+    /// [`check_target`] errors unless it exceeds [`REPORT_MAX_AGE`] plus
+    /// `revisit_in`, so a late answer isn't stale when first checked.
     pub proof_max_age: Duration,
 }
 
 /// A [`Wakeup`] a check may hold back.
 pub trait RecheckWakeup: Wakeup {
-    /// Whether `node`'s trigger row exists with `dead_at` set or `attempts`
-    /// above 0, claimed or not: queueing would revive it, reset its backoff,
-    /// or, on a claimed row, void its claim's failure. Locks the row
-    /// `FOR UPDATE` until `tx` ends, so the wakeup takes no stronger lock. A
-    /// missing row locks nothing; one created before the wakeup is coalesced
-    /// unjudged. Judged after the attempt deadline, which a re-ask meets again
-    /// after any wait here, so a held first question, or a held retry below
-    /// `max_attempts`, waits until a dead row is reaped.
+    /// Whether `node`'s trigger row, claimed or not, has `dead_at` set or
+    /// `attempts` above 0, which queueing would revive or reset. Locks an
+    /// existing row `FOR UPDATE` until `tx` ends, so the wakeup takes no
+    /// stronger lock.
     fn held<C>(
         &mut self,
         tx: &mut C,
@@ -94,11 +66,9 @@ pub enum Check {
     Asked(PendingRound),
     /// The lease ended waiting.
     Waiting(Wait),
-    /// The node's answer in `round` proved the issued assignment; the item is
-    /// done.
+    /// `round`'s answer proved the issued assignment.
     Done { round: u64, attempts: u64 },
-    /// The attempt was charged: this call opened `asked`, queued the wakeup
-    /// and ended the lease to retry.
+    /// Charged the attempt, asked `asked` and ended the lease to retry.
     Retried {
         unproven: Unproven,
         asked: PendingRound,
@@ -117,8 +87,8 @@ pub enum Check {
 pub enum Wait {
     /// The pending round can still be answered.
     Answer(PendingRound),
-    /// The node answered this round still settling, or with a verdict asked
-    /// before issuance or too old to count, too recently to ask again.
+    /// The answer is settling, or its verdict is too early or old to count, and
+    /// is too recent to ask again.
     Settling { round: u64 },
     /// Asking would revive or reset the node's held wakeup.
     WakeHeld,
@@ -129,8 +99,7 @@ pub enum Wait {
 pub enum Unproven {
     /// A slot enforced other rules with no apply pending.
     RulesMismatch { round: u64 },
-    /// Past the attempt deadline, `round` was unanswered, still settling, or
-    /// too old to count.
+    /// Past the attempt deadline, nothing in `round` counted.
     NoProof { round: u64 },
     /// The host names no directory only managed namespaces occupy, so no
     /// census completes until that changes.
@@ -152,27 +121,9 @@ impl fmt::Display for Unproven {
     }
 }
 
-/// Ask, wait or write the outcome of `target`'s check, as the module docs
-/// say. Commits whatever it returns but [`Check::NotDue`] and
-/// [`Check::Refused`].
-///
-/// Authorized as [`open_round`](crate::open_round) authorizes, then only
-/// while the check is due on the database clock. A pending round for the
-/// issued generation is the current question. Without one, the accepted
-/// answer counts if it names the issued generation, revision and the epoch,
-/// and its verdict only if its round was asked at or after issuance, less
-/// than `proof_max_age` ago:
-/// - a match is done;
-/// - a mismatch is retried, or failed once the lease is the item's
-///   `max_attempts`th; `Unowned` is failed;
-/// - any other answer settles until its round is [`REPORT_MAX_AGE`] old, then
-///   is asked again, as is an expired round.
-///
-/// Asking again past `attempt_deadline` from issuance, up to the reading that
-/// would time the new round, is charged as a mismatch is; the first question
-/// is always asked. A charge with the wakeup held waits instead; the final
-/// attempt fails directly, needing no wakeup. Errors if
-/// `policy.proof_max_age` is too short.
+/// Ask, wait or write the outcome of `target`'s check; commits all but
+/// [`Check::NotDue`] and [`Check::Refused`]. Only a verdict from a round asked
+/// since issuance, under `proof_max_age` ago, counts.
 pub async fn check_target(
     conn: &mut PgConnection,
     target: &LeasedTarget,
@@ -214,8 +165,7 @@ pub async fn check_target(
 
 /// What the accepted answer says, if it is about the issued assignment.
 enum Answer {
-    /// The census is complete and every slot verified or ineligible, however
-    /// few.
+    /// A complete census, every slot verified or ineligible, however few.
     Match,
     /// A slot enforces other rules with no apply pending.
     Mismatch,
@@ -225,6 +175,8 @@ enum Answer {
     Settling,
 }
 
+/// The item row, locked by the opener and written last, orders this against a
+/// concurrent abort, pause, reassignment or report.
 async fn check(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     target: &LeasedTarget,
@@ -303,9 +255,8 @@ async fn check(
                         let unproven = Unproven::CensusUnowned { round };
                         return finish(tx, &judged, Outcome::Failed(unproven)).await;
                     }
-                    // A verdict too old to count, or asked before issuance,
-                    // settles like any other answer, so stale evidence never
-                    // charges or fails the item on its own verdict.
+                    // Stale or early evidence settles, so its verdict never
+                    // charges or fails the item.
                     Some(_) if current => {
                         return wait(tx, target, policy, Wait::Settling { round }).await;
                     }
@@ -322,8 +273,8 @@ async fn check(
         return charge(tx, &judged, policy, Unproven::NoProof { round }, wakeup).await;
     }
     if wakeup.held(&mut **tx, target.node_id).await? {
-        // `held` may have waited on the trigger row past the deadline. Only
-        // the final attempt's charge needs no wakeup; any other waits.
+        // `held` may have waited past the deadline. Only the last attempt can
+        // fail without a wakeup.
         if let Some(round) = again
             && judged.attempts >= policy.max_attempts
             && past_deadline(tx, target, policy).await?
@@ -342,8 +293,8 @@ async fn check(
         }
         return wait(tx, target, policy, Wait::WakeHeld).await;
     }
-    // The wakeup may wait on a trigger row past the deadline; the savepoint
-    // keeps it out of the charge.
+    // The savepoint keeps a wakeup that waited past the deadline out of the
+    // charge.
     let deadline = again.map(|_| policy.attempt_deadline);
     let generation = locked.assignment_generation;
     let mut asking = tx.begin().await?;
@@ -422,8 +373,7 @@ async fn charge(
     if judged.attempts >= policy.max_attempts {
         return finish(tx, judged, Outcome::Failed(unproven)).await;
     }
-    // A charge without a new round could be charged again on the same
-    // evidence.
+    // Without a new round, the next lease would charge the same evidence.
     if wakeup.held(&mut **tx, target.node_id).await? {
         return wait(tx, target, policy, Wait::WakeHeld).await;
     }
@@ -449,8 +399,7 @@ enum Outcome {
     Failed(Unproven),
 }
 
-/// End the lease on a terminal outcome, keeping the attempt, as one fenced
-/// update.
+/// End the lease on a terminal outcome, keeping the attempt.
 async fn finish(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     judged: &Judged<'_>,
@@ -461,9 +410,8 @@ async fn finish(
         Outcome::Done { .. } => (ItemPhase::Done, None),
         Outcome::Failed(unproven) => (ItemPhase::Failed, stored_error(&unproven.to_string())),
     };
-    // The lease was judged before the assignment and observation lock waits,
-    // so it's judged again at this clock reading; no test reaches that
-    // without real time passing. The stamp can't change under the item lock.
+    // The lease may have lapsed in the lock waits since it was judged. No test
+    // reaches that without real time passing.
     let attempts = sqlx::query_scalar::<_, i64>(sql!(
         "UPDATE firewall_rules_rollout_items
          SET phase = $4,
@@ -533,10 +481,9 @@ async fn wait(
     end_lease(tx, target, &waiting, Check::Waiting(wait)).await
 }
 
-/// End the lease as `ending`, returning `ended`. Any wait since the judgment
-/// may have outlasted the lease, and under the item lock held since the
-/// opener's locks only that matches no row. The caller rolls back a refusal or
-/// an error, so a round never commits without the requeue it pairs with.
+/// End the lease as `ending`, returning `ended`; under the item lock only a
+/// lapse matches no row. The caller rolls back a refusal, so no round commits
+/// without its requeue.
 async fn end_lease(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     target: &LeasedTarget,

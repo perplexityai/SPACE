@@ -28,10 +28,8 @@ enum Queue {
     Fails,
     /// Queues, then reports this count.
     Reports(u64),
-    /// Queues, then expires the item's lease at the current clock reading, so
-    /// the check must read the clock at the stamp to refuse; after judging a
-    /// held trigger, expires it instead of queueing, so the held wait must
-    /// read the clock to refuse.
+    /// Expires the lease at the current clock reading, after queueing or, once
+    /// a held trigger is judged, instead of it. A refusal must read the clock.
     ThenLapses,
     /// Queues, then gives the item another token, so a release matches
     /// nothing.
@@ -39,13 +37,12 @@ enum Queue {
     /// Sets the issuance this long ago after queueing, or after judging a
     /// held trigger, as a long wait on its row could.
     CrossesDeadline(Duration),
-    /// After judging a held trigger, runs the rest of the transaction this
-    /// far ahead on `clock_timestamp()`, as a long wait on its row could,
-    /// leaving every stored time as it is.
+    /// Once a held trigger is judged, runs the rest of the transaction this far
+    /// ahead on `clock_timestamp()`, as a long wait on its row could. Stored
+    /// times stay as they are.
     HeldAdvancesClock(Duration),
-    /// Queues, then runs every `clock_timestamp()` after the next this far
-    /// ahead, so the round is asked on a live lease and the lease ends on a
-    /// lapsed one.
+    /// Queues, then puts every clock reading after the next this far ahead, so
+    /// the round is asked on a live lease that then lapses.
     LapsesAfterAsking(Duration),
     /// Queues, then adds a check, rolled back with the issuance, that a
     /// release violates.
