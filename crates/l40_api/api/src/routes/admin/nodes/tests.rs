@@ -1858,6 +1858,122 @@ async fn inventory_reads_skip_locked_sandbox_accounting_but_diagnostics_do_not()
     Ok(())
 }
 
+/// The occupancy statement cancelled at the role's `statement_timeout`
+/// (`57014`) costs the reads their counts, not the nodes. The lock holds the
+/// counting statement until a short test-local timeout cancels it; nothing
+/// else these reads run touches `sandboxes`. That timeout applies to every
+/// statement the degraded reads run, so it leaves the others room on a loaded
+/// runner, and the reads after the lock is released run without it.
+#[tokio::test]
+async fn a_cancelled_occupancy_read_serves_nodes_marked_unavailable() -> TestResult<()> {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            db.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("statement_timeout", "200ms"), ("lock_timeout", "0")]),
+        )
+        .await?;
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
+    let router = |state: AppState| {
+        axum::Router::new()
+            .route("/admin/api/v1/nodes", axum::routing::get(list_admin_nodes))
+            .route(
+                "/admin/api/v1/nodes/{spec}",
+                axum::routing::get(get_admin_node),
+            )
+            .layer(Extension(AuthUser(actor.clone())))
+            .with_state(state)
+    };
+    let timed_out = router(AppState::from_pool(pool).await?);
+    let unbounded = router(AppState::from_pool(db.pool.clone()).await?);
+    let get = |app: &axum::Router, uri: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(&uri)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            let status = response.status();
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 100_000).await?,
+            )?;
+            TestResult::<_>::Ok((status, body))
+        }
+    };
+    let nodes = [NodeId::new(), NodeId::new()];
+    register_worker(&db.pool, nodes[0], "127.0.0.1").await?;
+    register_worker(&db.pool, nodes[1], "127.0.0.2").await?;
+    let mut lock = db.pool.begin().await?;
+    sqlx::query(sql!("LOCK TABLE sandboxes IN ACCESS EXCLUSIVE MODE"))
+        .execute(&mut *lock)
+        .await?;
+
+    for uri in [
+        "/admin/api/v1/nodes".to_string(),
+        "/admin/api/v1/nodes?include_occupancy=true".to_string(),
+    ] {
+        let (status, body) = get(&timed_out, uri.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        let rows = body.as_array().expect("node list");
+        assert_eq!(rows.len(), nodes.len(), "{uri}");
+        for row in rows {
+            assert_eq!(row["occupancy_unavailable"], true, "{uri}: {row}");
+            assert!(row["sandboxes_active"].is_null(), "{uri}: {row}");
+            assert!(row["sandboxes_local_snapshots"].is_null(), "{uri}: {row}");
+            assert!(row.get("drainability").is_none(), "{uri}: {row}");
+            // Only the counting statement was cancelled: a cancelled
+            // read-state query would turn into this field instead.
+            assert!(row.get("read_state_error").is_none(), "{uri}: {row}");
+        }
+    }
+    let (status, body) = get(&timed_out, format!("/admin/api/v1/nodes/{}", nodes[0])).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], nodes[0].to_string());
+    assert_eq!(body["occupancy_unavailable"], true, "{body}");
+    assert!(body["sandboxes_active"].is_null(), "{body}");
+    assert!(body["sandboxes_local_snapshots"].is_null(), "{body}");
+    assert!(body.get("drainability").is_none(), "{body}");
+    assert!(body.get("residency_evidence").is_none(), "{body}");
+    assert!(body.get("read_state_error").is_none(), "{body}");
+    // A ranking cannot be served without its counts, so it still fails.
+    let (status, body) = get(
+        &timed_out,
+        "/admin/api/v1/nodes?role=worker&sort=drainability".into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    // Inventory reads never asked for the counts, so nothing is unavailable.
+    let (status, body) = get(
+        &timed_out,
+        "/admin/api/v1/nodes?include_occupancy=false".into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body[0].get("occupancy_unavailable").is_none(), "{body}");
+    lock.rollback().await?;
+
+    let (status, body) = get(&unbounded, "/admin/api/v1/nodes".into()).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[0]["sandboxes_active"], 0, "{body}");
+    assert!(body[0].get("occupancy_unavailable").is_none(), "{body}");
+    let (status, body) = get(&unbounded, format!("/admin/api/v1/nodes/{}", nodes[0])).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sandboxes_active"], 0, "{body}");
+    assert!(body.get("occupancy_unavailable").is_none(), "{body}");
+    Ok(())
+}
+
 fn inventory_test_actor(org_id: OrgId) -> User {
     User {
         id: UserId::new(),

@@ -155,19 +155,32 @@ pub struct AdminNodeResponse {
     pub created_at: String,
     pub updated_at: Option<String>,
     pub deleted_at: Option<String>,
-    /// None on inventory-only responses; never interpret unknown as zero.
+    /// None on inventory-only responses and when `occupancy_unavailable` is
+    /// true; never interpret unknown as zero.
     /// Sandboxes still occupying placement on this node — anything that has
     /// not terminated (`failed`/`deleted`) and has not
     /// migrated off (`suspended`). This is the count the drain reconciler
     /// uses as the threshold for advancing `draining → drained`.
     pub sandboxes_active: Option<i64>,
-    /// None on inventory-only responses.
+    /// None on inventory-only responses and when `occupancy_unavailable` is
+    /// true; never interpret unknown as zero.
     /// Sandboxes whose durable snapshot is still pinned to this node's local
     /// disk (`lifecycle = 'suspended'` with `target_node_id` matching).
     pub sandboxes_local_snapshots: Option<i64>,
+    /// `true` when the caller asked for occupancy but the database cancelled
+    /// the counting statement (SQLSTATE `57014`, normally its
+    /// `statement_timeout`). `sandboxes_active`, `sandboxes_local_snapshots`
+    /// and `drainability` are then absent or null: the counts are unknown, not
+    /// zero. Absent otherwise, including on inventory-only responses, which
+    /// never ask for the counts. A `sort=drainability` listing never sets it;
+    /// a cancelled count still fails that request, because a ranking without
+    /// its counts is not a ranking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub occupancy_unavailable: bool,
     /// Drain-candidate ranking facts, present only when the caller asked for
     /// them: `sort=drainability` on the list endpoint, always on the
-    /// single-node GET unless `include_occupancy=false`.
+    /// single-node GET unless `include_occupancy=false` or the database
+    /// cancelled the count (`occupancy_unavailable`).
     ///
     /// Carries its own `#[serde(default)]` rather than relying on a
     /// container-level one: that would need `Default` on this whole response,

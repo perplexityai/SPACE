@@ -18,7 +18,7 @@ use pplx_space_admin_protocol::{
 };
 use pplx_space_node_model::{NodeDrain, NodeDrainMode, NodeDrainPhase, NodeManagedBy};
 use pplx_space_node_registration_store::direct;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_residency::{NODE_CENSUS_RESIDENCY_ENV, ResidencyEvidence};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
@@ -543,6 +543,7 @@ fn admin_node_response(
         deleted_at: format_optional_time(row.deleted_at),
         sandboxes_active: occupancy.map(|counts| counts.active),
         sandboxes_local_snapshots: occupancy.map(|counts| counts.local_snapshots),
+        occupancy_unavailable: false,
         drainability,
         residency_evidence,
         network_slots: AdminNodeNetworkSlots {
@@ -611,6 +612,16 @@ pub async fn list_admin_nodes(
         .await
     {
         Ok(map) => map,
+        // A ranking without its counts would not be one, so only the plain
+        // listing degrades.
+        Err(err) if ranking.is_none() && occupancy_cancelled(&err, "list") => {
+            let mut responses: Vec<_> = nodes
+                .into_iter()
+                .map(occupancy_unavailable_response)
+                .collect();
+            attach_node_read_state(&state, &store, &mut responses).await;
+            return Json(responses).into_response();
+        }
         Err(err) => return db_error(err).into_response(),
     };
     let mut responses: Vec<_> = nodes
@@ -1129,6 +1140,10 @@ pub async fn get_admin_node(
         .await
     {
         Ok(map) => map.get(&node.id).copied().unwrap_or_default(),
+        Err(err) if occupancy_cancelled(&err, "node") => {
+            return single_node_read_response(&state, &store, occupancy_unavailable_response(node))
+                .await;
+        }
         Err(err) => return db_error(err).into_response(),
     };
     let occupancy = node_occupancy.occupancy;
@@ -1142,6 +1157,29 @@ pub async fn get_admin_node(
         )),
     );
     single_node_read_response(&state, &store, response).await
+}
+
+/// Whether a failed occupancy read is a cancelled statement (`57014`), which
+/// the node reads answer with [`occupancy_unavailable_response`] instead of a
+/// 500. On large fleets the counting statement can outrun the role's
+/// `statement_timeout`; the nodes themselves are still worth listing. Logs
+/// once per request, so a degraded listing is visible without one line per
+/// node.
+fn occupancy_cancelled(err: &DbError, read: &'static str) -> bool {
+    if err.kind() != DbErrorKind::QueryCanceled {
+        return false;
+    }
+    tracing::warn!(read, error = %err, "admin node occupancy cancelled; serving nodes without counts");
+    true
+}
+
+/// A node whose occupancy was asked for and could not be counted: no counts,
+/// no drainability, and the marker that says so.
+fn occupancy_unavailable_response(row: AdminNodeRow) -> AdminNodeResponse {
+    AdminNodeResponse {
+        occupancy_unavailable: true,
+        ..admin_node_response(row, None, None)
+    }
 }
 
 async fn single_node_read_response(

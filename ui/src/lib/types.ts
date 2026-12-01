@@ -546,6 +546,10 @@ export interface AdminNodeResponse {
   deleted_at: string | null;
   sandboxes_active: number | null;
   sandboxes_local_snapshots: number | null;
+  /** Set when occupancy was asked for and the API could not count it (the
+   * counting statement was cancelled); the counts are then null, not zero.
+   * Absent otherwise, and from older APIs. */
+  occupancy_unavailable?: boolean;
   network_slots: {
     ready: number | null;
     min_ready: number | null;
