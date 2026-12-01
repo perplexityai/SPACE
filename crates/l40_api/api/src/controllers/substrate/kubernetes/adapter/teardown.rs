@@ -64,6 +64,34 @@ async fn node_delete_admitted(client: &mut RuntimeClient, sandbox_id: SandboxId)
     })
 }
 
+/// What a delete reports when it could not resolve or confirm the runtime it
+/// is deleting. Nothing has been torn down at that point: the in-VM delete was
+/// not sent, and the pod delete comes after it.
+///
+/// The cluster delete keeps the sandbox's rows and retries only on the errors
+/// that say node-local teardown has not run (`NodeDeleteNotAdmitted` and the
+/// two refusals); on any other error it removes the rows anyway. A delete that
+/// stopped here with a plain `Failed` therefore left its pod running with no
+/// row, which nothing collects. A node-reported address the node could not
+/// confirm stopped it this way, and so did a failed pod read. Either way the
+/// node never saw the delete, which is what `NodeDeleteNotAdmitted` says, so a
+/// delete reports it as that, as it already does when the worker it found is
+/// unreachable. An error that already defers keeps its meaning. A retire's
+/// errors are unchanged.
+fn runtime_unconfirmed(mode: ExecutionTeardown, err: SubstrateError) -> SubstrateError {
+    if !mode.sends_sandbox_delete() {
+        return err;
+    }
+    match err {
+        SubstrateError::SuspendInFlight { .. }
+        | SubstrateError::RetainedFilesystemOnlyCopy { .. }
+        | SubstrateError::NodeDeleteNotAdmitted { .. } => err,
+        err => SubstrateError::NodeDeleteNotAdmitted {
+            message: format!("{err}; node-local delete not sent"),
+        },
+    }
+}
+
 /// Project the world as it is now into the same shape the fence carries, so
 /// the two can be compared as whole values rather than field by field. One
 /// constructor, so the comparison and every database guard read the same
@@ -595,12 +623,13 @@ impl KubernetesSubstrate {
         // pod has nothing to talk to — no IP yet, or `Pending+Unschedulable` —
         // `confirmed_unfenced_runtime` returns `Unavailable`; treat that as "no live
         // runtime" and fall through to the pod-delete loop instead of
-        // short-circuiting. Genuine infra faults still propagate.
+        // short-circuiting. Genuine infra faults still propagate, and a delete
+        // reports them as not admitted (see `runtime_unconfirmed`).
         let pod_ip = match &fenced {
-            Some(fenced) => {
-                self.confirmed_fenced_runtime(sandbox_id, fenced, mode, stop_route)
-                    .await?
-            }
+            Some(fenced) => self
+                .confirmed_fenced_runtime(sandbox_id, fenced, mode, stop_route)
+                .await
+                .map_err(|err| runtime_unconfirmed(mode, err))?,
             None => match self
                 .confirmed_unfenced_runtime(sandbox_uuid, mode, stop_route)
                 .await
@@ -614,7 +643,7 @@ impl KubernetesSubstrate {
                     );
                     None
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(runtime_unconfirmed(mode, err)),
             },
         };
         // Tracks whether anything has actually been done yet, so a refusal
