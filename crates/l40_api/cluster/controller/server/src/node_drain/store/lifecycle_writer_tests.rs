@@ -369,6 +369,12 @@ async fn evacuation_claim_requires_residency_on_a_draining_node() -> TestResult 
         OnNode,
         OnOtherNode,
         Unplaced,
+        /// Targeting the draining node but active elsewhere: a pooled
+        /// sandbox woken onto another node.
+        TargetOnlyActiveElsewhere,
+        /// Targeting the draining node, active on no node: a pooled sandbox
+        /// woken by a substrate that records no node.
+        TargetOnlyNoActive,
     }
     let cases = [
         ("draining node", Some("draining"), Residency::OnNode, true),
@@ -391,6 +397,18 @@ async fn evacuation_claim_requires_residency_on_a_draining_node() -> TestResult 
             false,
         ),
         ("node not draining", None, Residency::OnNode, false),
+        (
+            "targeting the node, active on another",
+            Some("draining"),
+            Residency::TargetOnlyActiveElsewhere,
+            false,
+        ),
+        (
+            "targeting the node, active on none",
+            Some("draining"),
+            Residency::TargetOnlyNoActive,
+            false,
+        ),
     ];
 
     let db = pg_test_db().await?;
@@ -408,9 +426,22 @@ async fn evacuation_claim_requires_residency_on_a_draining_node() -> TestResult 
             }
             None => super::tests::seed::worker(pool, "10.0.0.99").await?,
         };
-        let sandbox_id = insert_resident(pool, node_id, "started", None).await?;
+        let sandbox_id = match residency {
+            // The claim must read the active node only: these rows name the
+            // draining node as their target alone.
+            Residency::TargetOnlyActiveElsewhere => {
+                super::tests::seed::pooled_and_woken(pool, node_id, Some(NodeId::new())).await?
+            }
+            Residency::TargetOnlyNoActive => {
+                super::tests::seed::pooled_and_woken(pool, node_id, None).await?
+            }
+            _ => insert_resident(pool, node_id, "started", None).await?,
+        };
         let active_node_id = match residency {
-            Residency::OnNode => Some(node_id),
+            // Already seeded where they end up.
+            Residency::OnNode
+            | Residency::TargetOnlyActiveElsewhere
+            | Residency::TargetOnlyNoActive => Some(node_id),
             Residency::OnOtherNode => Some(NodeId::new()),
             Residency::Unplaced => None,
         };

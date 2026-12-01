@@ -551,10 +551,13 @@ pub(in crate::node_drain) mod seed {
         K8sNodeRegistration, K8sNodeRegistrationError, register_k8s_node,
     };
     use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use pplx_space_sandbox_store::action_stamp::{
+        ActionStamp, stamp_action_lifecycle, stamp_pooled_post_wake,
+    };
     use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
     use pplx_space_sandbox_store::{
-        SandboxCreate, create, ingest, insert_unplaced, k8s_executions, suspend, wake,
+        SandboxCreate, create, ingest, insert_pooled, insert_unplaced, k8s_executions, suspend,
+        wake,
     };
     use pplx_space_sandbox_teardown::direct::observed_publication::{
         DegradedObservedState, write_degraded_observed_states,
@@ -778,6 +781,65 @@ pub(in crate::node_drain) mod seed {
             SandboxLifecycle::Stopped => stamp(pool, id, ActionStamp::Stop).await?,
             other => return Err(format!("no action stamp leaves a row {other:?}").into()),
         }
+        Ok(id)
+    }
+
+    /// A Kubernetes sandbox adopted from a warm-pool slot on `slot_node`
+    /// (`paused`, its active and target node the slot's), with the slot's pod
+    /// as generation 1, then woken by the pooled create's post-wake stamp onto
+    /// `woken_on`. The stamp moves only `active_node_id`, so the row is
+    /// `started` with `slot_node` still its target, active on `woken_on` (or
+    /// on no node for `None`).
+    pub(in crate::node_drain) async fn pooled_and_woken(
+        pool: &PgPool,
+        slot_node: NodeId,
+        woken_on: Option<NodeId>,
+    ) -> TestResult<SandboxId> {
+        let id = SandboxId::new();
+        let mut tx = pool.begin().await?;
+        insert_pooled(
+            &mut *tx,
+            &SandboxCreate {
+                id,
+                name: None,
+                user_id: UserId::from_uuid(SEED_USER_ID),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                managed_by: "k8s",
+                template: "base",
+                content_hash: "sha256:base",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: DiskIoLimits::default(),
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::default(),
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            Some(slot_node),
+        )
+        .await?;
+        insert_first_generation(
+            &mut *tx,
+            id,
+            &ClaimedSlotBindSource {
+                pod_name: format!("space-sbx-{}", id.as_uuid().simple()),
+                pod_namespace: "space".to_string(),
+                pod_uid: Some("uid-pooled".to_string()),
+                pod_ip: None,
+                k8s_node_name: None,
+            },
+            Uuid::now_v7(),
+        )
+        .await?;
+        tx.commit().await?;
+        let mut tx = pool.begin().await?;
+        if !stamp_pooled_post_wake(&mut *tx, id, woken_on).await? {
+            return Err(format!("sandbox {id}: the pooled post-wake stamp was refused").into());
+        }
+        tx.commit().await?;
         Ok(id)
     }
 
