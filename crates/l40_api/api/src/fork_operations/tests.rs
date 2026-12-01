@@ -82,28 +82,14 @@ fn classed_fork_payload_fences_old_readers_and_keeps_legacy_fingerprint() -> Tes
     }
     let source = SandboxId::new();
     let plain = ForkRequest::from_wire(Some(60), Some(1))?;
-    let legacy_bytes = format!(
-        r#"{{"source_sandbox_id":{},"requested_timeout_seconds":60,"requested_count":1}}"#,
-        serde_json::to_string(&source)?
+    let source_json = serde_json::to_string(&source)?;
+    let request_fields = format!(
+        r#""source_sandbox_id":{source_json},"requested_timeout_seconds":60,"requested_count":1"#
     );
     let legacy_fingerprint = fork_request_fingerprint(source, plain, None, &Default::default())?;
     assert_eq!(
         legacy_fingerprint.to_string(),
-        hex::encode(Sha256::digest(legacy_bytes))
-    );
-    assert_ne!(
-        fork_request_fingerprint(
-            source,
-            plain.with_disk_storage_class(ForkDiskStorageClass::Hot),
-            None,
-            &Default::default()
-        )?,
-        fork_request_fingerprint(
-            source,
-            plain.with_disk_storage_class(ForkDiskStorageClass::Cold),
-            None,
-            &Default::default()
-        )?,
+        hex::encode(Sha256::digest(format!("{{{request_fields}}}")))
     );
     for (class, wire) in [
         (ForkDiskStorageClass::Hot, "HOT"),
@@ -111,16 +97,29 @@ fn classed_fork_payload_fences_old_readers_and_keeps_legacy_fingerprint() -> Tes
     ] {
         let classed = plain.with_disk_storage_class(class);
         let payload = ForkSandboxPayloadV1::new(source, classed, "e2b.example.test".into());
-        let stored = serde_json::to_value(ForkSandboxPayload::from_payload(payload.clone()))?;
-        assert_eq!(stored["version"], "2");
-        assert_eq!(stored["payload"]["disk_storage_class"], wire);
+        let target_json = serde_json::to_string(&payload.target_sandbox_id())?;
+        let stored_bytes =
+            serde_json::to_string(&ForkSandboxPayload::from_payload(payload.clone()))?;
+        assert_eq!(
+            stored_bytes,
+            format!(
+                concat!(
+                    r#"{{"version":"2","payload":{{"disk_storage_class":"{}","#,
+                    r#"{},"hard_deadline_seconds":240,"ecw_host_domain":"e2b.example.test","#,
+                    r#""target_sandbox_id":{},"workflow":{{"phase":"awaiting_source"}}}}}}"#,
+                ),
+                wire, request_fields, target_json
+            )
+        );
+        let stored: serde_json::Value = serde_json::from_str(&stored_bytes)?;
         assert!(serde_json::from_value::<LegacyPayloadVersion>(stored.clone()).is_err());
         let decoded = decode_fork_payload(stored)?;
         assert_eq!(decoded.disk_storage_class(), Some(class));
         assert_eq!(decoded.target_sandbox_id(), payload.target_sandbox_id());
-        assert_ne!(
-            fork_request_fingerprint(source, classed, None, &Default::default())?,
-            legacy_fingerprint
+        let fingerprint_bytes = format!(r#"{{{request_fields},"disk_storage_class":"{wire}"}}"#);
+        assert_eq!(
+            fork_request_fingerprint(source, classed, None, &Default::default())?.to_string(),
+            hex::encode(Sha256::digest(fingerprint_bytes))
         );
     }
     Ok(())

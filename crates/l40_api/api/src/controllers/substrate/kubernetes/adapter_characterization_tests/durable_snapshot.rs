@@ -138,7 +138,7 @@ async fn classed_durable_copy_requires_a_matching_class_receipt() -> TestResult 
                 target_sandbox_id: SandboxId::new(),
                 source_storage_uri: "s3://snapshots/source".to_string(),
                 destination_storage_uri: destination.to_string(),
-                disk_storage_class: Some(sbx::ForkDiskStorageClass::Cold),
+                disk_storage_class: Some(pplx_space_snapshot_model::ForkDiskStorageClass::Cold),
             },
         )
     };
@@ -150,6 +150,11 @@ async fn classed_durable_copy_requires_a_matching_class_receipt() -> TestResult 
             Err(DurableSnapshotError::StorageClassUnverified)
         ));
     }
-    assert_eq!(copy().await?.storage_uri, destination);
+    let published = copy().await?;
+    assert_eq!(published.storage_uri, destination);
+    assert_eq!(
+        published.verified_disk_storage_class,
+        Some(pplx_space_snapshot_model::ForkDiskStorageClass::Cold)
+    );
     Ok(())
 }

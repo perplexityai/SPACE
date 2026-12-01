@@ -913,7 +913,7 @@ impl ForkSandboxOperationExecutor {
                             target_sandbox_id,
                             source_storage_uri,
                             destination_storage_uri: destination_storage_uri.clone(),
-                            disk_storage_class: payload.disk_storage_class().map(Into::into),
+                            disk_storage_class: payload.disk_storage_class(),
                         },
                     ),
                 ),
@@ -946,8 +946,11 @@ impl ForkSandboxOperationExecutor {
             .store
             .mark_copied_artifact_ready(
                 fork_snapshot_id,
+                fork_location_id,
                 initial_owner_sandbox_id,
                 published.bytes_published,
+                &published.storage_uri,
+                published.verified_disk_storage_class,
             )
             .await?
         {

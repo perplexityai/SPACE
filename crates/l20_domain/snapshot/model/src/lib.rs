@@ -774,6 +774,25 @@ impl From<ArtifactOrigin> for String {
     }
 }
 
+/// Provider-neutral storage tier for a fork's disk object. Both tiers are
+/// readable without a restore step; Cold is cheaper to store and costlier to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "UPPERCASE"))]
+pub enum ForkDiskStorageClass {
+    Hot,
+    Cold,
+}
+
+impl ForkDiskStorageClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hot => "hot",
+            Self::Cold => "cold",
+        }
+    }
+}
+
 /// Selection of the local artifact an internal backup request should pin.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Clone, Debug, Eq, PartialEq)]

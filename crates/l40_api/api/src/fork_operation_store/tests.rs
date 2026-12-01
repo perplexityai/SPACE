@@ -237,7 +237,14 @@ async fn retiring_a_published_copy_removes_the_snapshot_and_orphans_its_location
         .unwrap();
     assert!(
         store
-            .mark_copied_artifact_ready(snapshot_id, source_sandbox_id, 128)
+            .mark_copied_artifact_ready(
+                snapshot_id,
+                storage_location_id,
+                source_sandbox_id,
+                128,
+                "s3://fork-copy-retirement/artifact",
+                None
+            )
             .await
             .unwrap()
     );
@@ -307,6 +314,86 @@ async fn retiring_a_published_copy_removes_the_snapshot_and_orphans_its_location
             location.id() == storage_location_id && location.orphaned_at().is_none()
         });
     assert!(location_reattached);
+}
+
+#[tokio::test]
+async fn ready_fork_copy_records_only_the_verified_class_for_its_route()
+-> pplx_space_test_env::TestResult {
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    use pplx_space_sql_locator::sql;
+
+    use ForkDiskStorageClass::{Cold, Hot};
+
+    const ROUTE: &str = "s3://snapshots/fork-copy";
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let owner = SandboxId::new();
+    crate::test_support::seed_sandbox(
+        &db.pool,
+        crate::test_support::SandboxSeed::new(
+            owner,
+            UserId::from_uuid(SEED_USER_ID),
+            org_id,
+            SandboxLifecycle::Suspended,
+        ),
+    )
+    .await?;
+    let store = ForkOperationStore::new(db.pool.clone());
+    let prepare = |snapshot_id, storage_location_id| {
+        store.prepare_copied_artifact(PrepareCopiedArtifact {
+            snapshot_id,
+            storage_location_id,
+            owner_sandbox_id: owner,
+            org_id,
+            destination_storage_uri: ROUTE,
+        })
+    };
+    let read = |snapshot_id: SnapshotId, location_id: Uuid| {
+        sqlx::query_as::<_, (String, Option<String>)>(sql!(
+            "SELECT s.state, l.storage_class FROM snapshots s
+             JOIN snapshot_storage_locations l ON l.snapshot_id = s.id
+             WHERE s.id = $1 AND l.id = $2 AND l.orphaned_at IS NULL"
+        ))
+        .bind(snapshot_id)
+        .bind(location_id)
+        .fetch_one(&db.pool)
+    };
+
+    let ordinary = (SnapshotId::new(), Uuid::now_v7());
+    prepare(ordinary.0, ordinary.1).await?;
+    assert!(
+        store
+            .mark_copied_artifact_ready(ordinary.0, ordinary.1, owner, 42, ROUTE, None)
+            .await?
+    );
+    assert_eq!(read(ordinary.0, ordinary.1).await?, ("ready".into(), None));
+
+    let (snapshot, location) = (SnapshotId::new(), Uuid::now_v7());
+    prepare(snapshot, location).await?;
+    for (route, class, accepted, state, expected) in [
+        ("s3://snapshots/wrong-route", Cold, false, "creating", None),
+        (ROUTE, Cold, true, "ready", Some("cold")),
+        (ROUTE, Cold, true, "ready", Some("cold")),
+        (ROUTE, Hot, false, "ready", Some("cold")),
+    ] {
+        assert_eq!(
+            store
+                .mark_copied_artifact_ready(snapshot, location, owner, 42, route, Some(class))
+                .await?,
+            accepted,
+        );
+        let (actual_state, actual_class) = read(snapshot, location).await?;
+        assert_eq!(
+            (actual_state.as_str(), actual_class.as_deref()),
+            (state, expected)
+        );
+    }
+
+    store.retire_copied_artifact(snapshot, location).await?;
+    prepare(snapshot, location).await?;
+    assert_eq!(read(snapshot, location).await?, ("creating".into(), None));
+    Ok(())
 }
 
 #[tokio::test]

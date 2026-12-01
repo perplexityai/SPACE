@@ -55,7 +55,8 @@ use pplx_space_sandbox_model::{
     SandboxActivationAttemptId, SandboxId, SandboxLifecycle, SandboxRouteIdentity,
 };
 use pplx_space_snapshot_model::{
-    ArtifactKind, ArtifactOrigin, BackupAttemptId, BackupSource, LocalArtifactId,
+    ArtifactKind, ArtifactOrigin, BackupAttemptId, BackupSource, ForkDiskStorageClass,
+    LocalArtifactId,
 };
 use pplx_space_template_model::TemplateName;
 
@@ -574,6 +575,7 @@ impl OwnedNodeApiTarget {
 pub struct PublishedDurableSnapshot {
     pub storage_uri: String,
     pub bytes_published: u64,
+    pub verified_disk_storage_class: Option<ForkDiskStorageClass>,
 }
 
 pub(crate) struct CopyDurableArtifact {
@@ -582,7 +584,7 @@ pub(crate) struct CopyDurableArtifact {
     pub target_sandbox_id: SandboxId,
     pub source_storage_uri: String,
     pub destination_storage_uri: String,
-    pub disk_storage_class: Option<pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass>,
+    pub disk_storage_class: Option<ForkDiskStorageClass>,
 }
 
 /// Substrate-synthesized inventory row. The direct substrate never produces
@@ -2007,7 +2009,7 @@ impl Substrate {
     ) -> Result<PublishedDurableSnapshot, DurableSnapshotError> {
         use pplx_space_sbx_mgr_client::proto::{
             ArtifactOrigin, ClassedDurableArtifactSnapshotSource, DurableArtifactSnapshotSource,
-            create_snapshot_source::Source,
+            ForkDiskStorageClass as WireClass, create_snapshot_source::Source,
         };
         let artifact = DurableArtifactSnapshotSource {
             source_storage_uri: copy.source_storage_uri,
@@ -2015,10 +2017,14 @@ impl Substrate {
             destination_sandbox_id: copy.target_sandbox_id.to_string(),
             destination_origin: ArtifactOrigin::Fork as i32,
         };
-        let source = match copy.disk_storage_class {
+        let requested_class = copy.disk_storage_class.map(|class| match class {
+            ForkDiskStorageClass::Hot => WireClass::Hot as i32,
+            ForkDiskStorageClass::Cold => WireClass::Cold as i32,
+        });
+        let source = match requested_class {
             Some(class) => Source::ClassedDurableArtifact(ClassedDurableArtifactSnapshotSource {
                 artifact: Some(artifact),
-                storage_class: class as i32,
+                storage_class: class,
             }),
             None => Source::DurableArtifact(artifact),
         };
@@ -2051,15 +2057,14 @@ impl Substrate {
                 .ok_or_else(|| SubstrateError::Failed {
                     message: "durable snapshot response omitted its storage identity".to_string(),
                 })?;
-        if copy
-            .disk_storage_class
-            .is_some_and(|class| published.verified_disk_storage_class != Some(class as i32))
+        if requested_class.is_some_and(|class| published.verified_disk_storage_class != Some(class))
         {
             return Err(DurableSnapshotError::StorageClassUnverified);
         }
         Ok(PublishedDurableSnapshot {
             storage_uri: published.storage_uri,
             bytes_published: published.bytes_published,
+            verified_disk_storage_class: copy.disk_storage_class,
         })
     }
 

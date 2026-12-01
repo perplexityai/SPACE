@@ -7,7 +7,7 @@ use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::{OperationId, OperationState};
 use pplx_space_public_operation_store as operation_store;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::LocalArtifactId;
+use pplx_space_snapshot_model::{ForkDiskStorageClass, LocalArtifactId};
 use uuid::Uuid;
 
 use crate::{
@@ -309,17 +309,45 @@ impl ForkOperationStore {
     pub async fn mark_copied_artifact_ready(
         &self,
         snapshot_id: SnapshotId,
+        storage_location_id: Uuid,
         owner_sandbox_id: SandboxId,
         size_bytes: u64,
+        published_storage_uri: &str,
+        verified_disk_storage_class: Option<ForkDiskStorageClass>,
     ) -> Result<bool, ForkOperationStoreError> {
-        pplx_space_snapshot_store::disk_artifact::mark_fork_copy_ready(
-            self.db(),
+        use pplx_space_snapshot_store::disk_artifact;
+        let size_bytes = i64::try_from(size_bytes).unwrap_or(i64::MAX);
+        let Some(class) = verified_disk_storage_class else {
+            return Ok(disk_artifact::mark_fork_copy_ready(
+                self.db(),
+                snapshot_id,
+                owner_sandbox_id,
+                size_bytes,
+            )
+            .await?);
+        };
+        let mut tx = self.db().begin().await?;
+        // Lock the location before the snapshot, in the same order as retirement.
+        if !disk_artifact::record_verified_fork_copy_class(
+            &mut tx,
             snapshot_id,
-            owner_sandbox_id,
-            i64::try_from(size_bytes).unwrap_or(i64::MAX),
+            storage_location_id,
+            published_storage_uri,
+            class,
         )
-        .await
-        .map_err(Into::into)
+        .await?
+            || !disk_artifact::mark_fork_copy_ready(
+                &mut tx,
+                snapshot_id,
+                owner_sandbox_id,
+                size_bytes,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn rebind_copied_artifact_owner(

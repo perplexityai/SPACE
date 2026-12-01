@@ -4,7 +4,7 @@
 use pplx_space_accounts::OrgId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+use pplx_space_snapshot_model::{ForkDiskStorageClass, LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
@@ -127,7 +127,8 @@ pub async fn attach_fork_copy_location(
              SET snapshot_id = EXCLUDED.snapshot_id,
                  storage_connection_string = EXCLUDED.storage_connection_string,
                  org_id = EXCLUDED.org_id,
-                 orphaned_at = NULL
+                 orphaned_at = NULL,
+                 storage_class = NULL
              WHERE snapshot_storage_locations.snapshot_id IS NULL
                AND snapshot_storage_locations.orphaned_at IS NOT NULL"
     ))
@@ -139,6 +140,33 @@ pub async fn attach_fork_copy_location(
     .await?
     .rows_affected();
     Ok(attached == 1)
+}
+
+/// Record the worker-verified disk class on the live location. The caller must
+/// mark the fork copy ready in the same transaction. A matching replay succeeds;
+/// a missing location, mismatched route, or conflicting class does not.
+pub async fn record_verified_fork_copy_class(
+    executor: impl Executor<'_>,
+    snapshot_id: SnapshotId,
+    storage_location_id: Uuid,
+    published_storage_uri: &str,
+    class: ForkDiskStorageClass,
+) -> Result<bool, DbError> {
+    let updated = sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations
+             SET storage_class = $3
+             WHERE id = $1 AND snapshot_id = $2 AND orphaned_at IS NULL
+               AND storage_connection_string = $4
+               AND (storage_class IS NULL OR storage_class = $3)"
+    ))
+    .bind(storage_location_id)
+    .bind(snapshot_id)
+    .bind(class.as_str())
+    .bind(published_storage_uri)
+    .execute(executor.into_sqlx())
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
 }
 
 /// Mark fork copy `snapshot_id`, owned by `owner_sandbox_id`, `ready` with
