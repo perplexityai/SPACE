@@ -101,6 +101,27 @@ async fn an_encrypted_stopped_resident_is_not_offered_and_holds_its_node() -> Te
     Ok(())
 }
 
+/// A stopped evacuation claimed, published durable, and released off its
+/// node by the teardown: `stopped`, marked `stopped`, on no node.
+async fn released_stopped_evacuation(pool: &PgPool) -> TestResult<SandboxId> {
+    let node = forced_draining_node(pool).await?;
+    let released = insert_sandbox(pool, Some(node), "stopped").await?;
+    mark(pool, released, node).await?;
+    let pin = LocalArtifactId::new();
+    set_current_artifact(pool, released, pin, ArtifactKind::Disk).await?;
+    register_backup(pool, released, pin, ArtifactKind::Disk, "disk", "ready").await?;
+    if !pplx_space_sandbox_store::pod_tracking::release_published_stopped_evacuation(
+        &mut *pool.acquire().await?,
+        released,
+        node,
+    )
+    .await?
+    {
+        return Err("the teardown's release must unplace the durable row".into());
+    }
+    Ok(released)
+}
+
 /// **With re-placement off, the sweep opens no stopped re-placement.**
 ///
 /// A released stopped evacuation is refused as a restore failure, so it backs
@@ -119,22 +140,7 @@ async fn with_re_placement_off_a_released_stopped_evacuation_is_refused() -> Tes
     sink.replace_stopped_evacuations = false;
     let timeout = PositiveDuration::new(Duration::from_secs(5)).expect("non-zero");
 
-    // Claimed, published durable, and released off its node by the teardown.
-    let node = forced_draining_node(pool).await?;
-    let released = insert_sandbox(pool, Some(node), "stopped").await?;
-    mark(pool, released, node).await?;
-    let pin = LocalArtifactId::new();
-    set_current_artifact(pool, released, pin, ArtifactKind::Disk).await?;
-    register_backup(pool, released, pin, ArtifactKind::Disk, "disk", "ready").await?;
-    if !pplx_space_sandbox_store::pod_tracking::release_published_stopped_evacuation(
-        &mut *pool.acquire().await?,
-        released,
-        node,
-    )
-    .await?
-    {
-        return Err("the teardown's release must unplace the durable row".into());
-    }
+    let released = released_stopped_evacuation(pool).await?;
     let Err(error) = sink
         .restore_evacuated_sandbox(released, SandboxLifecycle::Stopped, timeout, None)
         .await
@@ -148,5 +154,37 @@ async fn with_re_placement_off_a_released_stopped_evacuation_is_refused() -> Tes
     );
     assert_eq!(lifecycle_of(pool, released).await?, "stopped");
     assert_eq!(marker_of(pool, released).await?.as_deref(), Some("stopped"));
+    Ok(())
+}
+
+/// **A stopped re-placement whose sandbox is deleted after the sweep listed
+/// it defers.**
+///
+/// The owner's delete removes the row between the restore sweep's listing
+/// and the re-placement: the eligibility re-check finds no row, and the
+/// attempt is a deferral the next sweep drops, not a restore failure. The
+/// stopped target reads the disk artifact's readiness, a separate statement
+/// from the full-snapshot one the suspended targets read.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_re_placement_whose_sandbox_was_deleted_defers() -> TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let sink = sink(pool.clone());
+    let timeout = PositiveDuration::new(Duration::from_secs(5)).expect("non-zero");
+
+    let deleted = released_stopped_evacuation(pool).await?;
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::delete::delete_with_dependents(&mut *tx, deleted).await?;
+    tx.commit().await?;
+
+    let outcome = sink
+        .restore_evacuated_sandbox(deleted, SandboxLifecycle::Stopped, timeout, None)
+        .await?;
+    assert!(
+        matches!(outcome, RestoreOutcome::Deferred),
+        "a re-placement of a deleted sandbox must defer"
+    );
     Ok(())
 }
