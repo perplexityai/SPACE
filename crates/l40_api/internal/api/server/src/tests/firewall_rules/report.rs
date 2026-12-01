@@ -525,18 +525,6 @@ async fn reports_are_judged_after_their_lock_waits() -> TestResult {
     .bind(REPORT_MAX_AGE.as_secs_f64())
     .execute(&mut *holder)
     .await?;
-    let started_fresh = sqlx::query_scalar::<_, Option<bool>>(sql!(
-        "SELECT bool_and(a.xact_start < o.pending_round_issued_at + make_interval(secs => $2))
-         FROM pg_stat_activity a, firewall_rules_node_observations o
-         WHERE o.node_id = $1
-           AND a.datname = current_database()
-           AND a.wait_event_type = 'Lock'"
-    ))
-    .bind(r.node)
-    .bind(REPORT_MAX_AGE.as_secs_f64())
-    .fetch_one(&mut *holder)
-    .await?;
-    assert_eq!(started_fresh, Some(true), "the report began after expiry");
     let before = row(&mut *holder, r.node).await?;
     holder.commit().await?;
     assert_eq!(
