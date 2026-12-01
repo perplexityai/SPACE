@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = []
-host-runtime = ["pplx-space-sandbox-model/serde", "dep:aws-lc-rs", "dep:nix", "dep:rustix", "dep:subtle", "dep:zeroize", "dep:pplx-space-transparent-proxy-socket", "dep:pplx-space-metrics-emit", "dep:pplx-space-uds-peer-auth", "dep:socket2"]
+host-runtime = ["pplx-space-sandbox-model/serde", "dep:aws-lc-rs", "dep:nix", "dep:rustix", "dep:subtle", "dep:zeroize", "dep:pplx-space-transparent-proxy-socket", "dep:pplx-space-metrics-emit", "dep:pplx-space-uds-peer-auth", "dep:socket2", "dep:pplx-space-cgroup-v2"]
 # The node's root-owned store of runtime releases and guest kernels, which
 # node-manager publishes into.
 artifact-store = ["dep:rustix", "rustix/fs"]
@@ -48,6 +48,7 @@ pplx-space-sandbox-model = { workspace = true }
 pplx-space-template-runtime = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-host-linux = { workspace = true }
+pplx-space-cgroup-v2 = { workspace = true, optional = true }
 pplx-space-common-grpc = { workspace = true }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
 pplx-space-cpu-arch = { workspace = true, features = ["serde"] }

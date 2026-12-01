@@ -193,23 +193,6 @@ fn termination_never_treats_unknown_population_as_empty() {
 }
 
 #[test]
-fn cgroup_kill_request_writes_kernel_trigger_when_available() {
-    let root = tempfile::tempdir().unwrap();
-    let kill_file = root.path().join("cgroup.kill");
-    fs::write(&kill_file, "").unwrap();
-
-    assert!(request_cgroup_kill(root.path()));
-    assert_eq!(fs::read_to_string(kill_file).unwrap(), "1");
-}
-
-#[test]
-fn cgroup_kill_request_falls_back_when_kernel_trigger_is_absent() {
-    let root = tempfile::tempdir().unwrap();
-
-    assert!(!request_cgroup_kill(root.path()));
-}
-
-#[test]
 fn empty_cgroup_removal_completes_without_retry() {
     let root = tempfile::tempdir().unwrap();
     let cgroup_path = root.path().join("sandbox");
@@ -243,44 +226,6 @@ fn removal_recurses_into_child_cgroups() {
     assert!(report.removed);
     assert_eq!(report.child_cgroups_removed, 2);
     assert!(!cgroup_path.exists());
-}
-
-#[test]
-fn populated_flag_reflects_cgroup_events() {
-    let root = tempfile::tempdir().unwrap();
-    let cgroup_path = root.path().join("sandbox");
-    assert!(cgroup_is_quiescent(&cgroup_path).unwrap());
-    fs::create_dir(&cgroup_path).unwrap();
-
-    // Legacy best-effort enumeration ignores missing events; mutation authority must not.
-    assert_eq!(
-        cgroup_is_quiescent(&cgroup_path).unwrap_err().kind(),
-        std::io::ErrorKind::NotFound
-    );
-    assert!(!cgroup_populated(&cgroup_path));
-    assert_eq!(
-        read_cgroup_populated(&cgroup_path).unwrap_err().kind(),
-        std::io::ErrorKind::NotFound
-    );
-
-    fs::write(cgroup_path.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
-    assert!(cgroup_populated(&cgroup_path));
-    assert!(read_cgroup_populated(&cgroup_path).unwrap());
-    assert!(!cgroup_is_quiescent(&cgroup_path).unwrap());
-
-    fs::write(cgroup_path.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
-    assert!(!cgroup_populated(&cgroup_path));
-    assert!(!read_cgroup_populated(&cgroup_path).unwrap());
-    assert!(cgroup_is_quiescent(&cgroup_path).unwrap());
-    fs::write(cgroup_path.join("cgroup.events"), "populated unknown\n").unwrap();
-    assert_eq!(
-        cgroup_is_quiescent(&cgroup_path).unwrap_err().kind(),
-        std::io::ErrorKind::InvalidData
-    );
-    assert_eq!(
-        read_cgroup_populated(&cgroup_path).unwrap_err().kind(),
-        std::io::ErrorKind::InvalidData
-    );
 }
 
 #[test]
@@ -357,14 +302,6 @@ fn list_sandbox_cgroup_dirs_classifies_naming() {
         !ids.iter().any(|i| i.as_str() == "not-a-uuid"),
         "sbx-<non-uuid> must not be matched by the reclaim sweep"
     );
-}
-
-#[test]
-fn fallible_process_reader_preserves_cgroup_read_errors() {
-    let root = tempfile::tempdir().unwrap();
-    let error = cgroup_process_ids_result(&root.path().join("missing"))
-        .expect_err("attestation must distinguish an unreadable cgroup from empty membership");
-    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]

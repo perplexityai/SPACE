@@ -5,9 +5,14 @@
 /// The parent `/sys/fs/cgroup/space/` is created at provisioning time
 /// (06-sysctl.sh) with controllers already enabled.
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use pplx_space_cgroup_v2::cpuset::read_cpu_list_count;
+use pplx_space_cgroup_v2::occupancy::{
+    cgroup_is_quiescent, cgroup_populated, cgroup_process_ids, cgroup_process_ids_result,
+    cgroup_task_ids_result, read_cgroup_populated,
+};
+use pplx_space_cgroup_v2::removal::{remove_child_cgroups, request_cgroup_kill};
 use pplx_space_execution_spec::VcpuCount;
 use pplx_space_sandbox_model::SandboxId;
 
@@ -444,39 +449,6 @@ fn parent_effective_cpu_count() -> Option<u32> {
         })
 }
 
-fn read_cpu_list_count(path: &str) -> Option<u32> {
-    let contents = fs::read_to_string(path).ok()?;
-    parse_cpu_list_count(contents.trim())
-}
-
-fn parse_cpu_list_count(value: &str) -> Option<u32> {
-    if value.is_empty() {
-        return None;
-    }
-
-    let mut count = 0u32;
-    for part in value.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            return None;
-        }
-        if let Some((start, end)) = part.split_once('-') {
-            let start = start.trim().parse::<u32>().ok()?;
-            let end = end.trim().parse::<u32>().ok()?;
-            if end < start {
-                return None;
-            }
-            let range_count = end.checked_sub(start)?.checked_add(1)?;
-            count = count.checked_add(range_count)?;
-        } else {
-            part.parse::<u32>().ok()?;
-            count = count.checked_add(1)?;
-        }
-    }
-
-    Some(count)
-}
-
 /// Create a cgroup for a sandbox and set resource limits.
 /// Returns whether this call created the cgroup.
 pub fn create_cgroup(
@@ -729,54 +701,6 @@ pub fn firecracker_is_quiescent(sandbox_id: &str) -> std::io::Result<bool> {
     cgroup_is_quiescent(&jailer_cgroup_path(sandbox_id))
 }
 
-fn cgroup_is_quiescent(path: &Path) -> std::io::Result<bool> {
-    match read_cgroup_populated(path) {
-        Ok(populated) => Ok(!populated),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(true)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn read_cgroup_populated(path: &Path) -> std::io::Result<bool> {
-    let events = fs::read_to_string(path.join("cgroup.events"))?;
-    for line in events.lines() {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        match fields.as_slice() {
-            ["populated", "0"] => return Ok(false),
-            ["populated", "1"] => return Ok(true),
-            _ => {}
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "missing or invalid cgroup populated field",
-    ))
-}
-
-/// Reads the cgroup-v2 `populated` flag from `cgroup.events`.
-///
-/// `cgroup.procs` lists only thread-group leaders, so a lingering non-leader
-/// thread (e.g. a Firecracker vCPU thread finishing VM teardown after the
-/// leader has exited) does not appear there even though it still holds the
-/// cgroup. The kernel `populated` flag accounts for any live task in the
-/// cgroup or its descendants, so it is the authoritative "is this cgroup still
-/// occupied?" signal. A missing/unreadable `cgroup.events` is treated as not
-/// populated.
-fn cgroup_populated(cgroup_path: &Path) -> bool {
-    let Ok(contents) = fs::read_to_string(cgroup_path.join("cgroup.events")) else {
-        return false;
-    };
-    contents.lines().any(|line| {
-        let mut fields = line.split_whitespace();
-        fields.next() == Some("populated") && fields.next() == Some("1")
-    })
-}
-
 /// Returns the sandbox cgroup paths that still report `populated 1`.
 ///
 /// Used by cleanup quiescence waits so they do not declare a sandbox drained
@@ -906,46 +830,6 @@ fn remove_cgroup_path(cgroup_path: &Path) -> Result<CgroupPathCleanupReport, Cgr
     })
 }
 
-fn request_cgroup_kill(cgroup_path: &Path) -> bool {
-    let mut file = match fs::OpenOptions::new()
-        .write(true)
-        .open(cgroup_path.join("cgroup.kill"))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return false,
-    };
-    file.write_all(b"1").is_ok()
-}
-
-/// Recursively removes descendant cgroup directories bottom-up, returning the
-/// count removed.
-///
-/// Best-effort per call: a child that still has live tasks fails its `rmdir`
-/// and is retried on the parent's next attempt. Control files inside a cgroup
-/// are not directories and are reclaimed by the kernel when the cgroup `rmdir`
-/// succeeds, so only subdirectories are descended into.
-fn remove_child_cgroups(cgroup_path: &Path) -> usize {
-    let mut removed = 0;
-    let Ok(entries) = fs::read_dir(cgroup_path) else {
-        return removed;
-    };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        let child = entry.path();
-        removed += remove_child_cgroups(&child);
-        if fs::remove_dir(&child).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
 fn kill_cgroup_processes(cgroup_path: &Path) -> usize {
     let mut killed = 0;
     for pid in cgroup_process_ids(cgroup_path) {
@@ -960,21 +844,6 @@ fn kill_cgroup_processes(cgroup_path: &Path) -> usize {
         }
     }
     killed
-}
-
-fn cgroup_process_ids(cgroup_path: &Path) -> Vec<u32> {
-    cgroup_process_ids_result(cgroup_path).unwrap_or_default()
-}
-
-fn cgroup_process_ids_result(cgroup_path: &Path) -> Result<Vec<u32>, std::io::Error> {
-    cgroup_task_ids_result(cgroup_path, "cgroup.procs")
-}
-
-fn cgroup_task_ids_result(cgroup_path: &Path, task_file: &str) -> Result<Vec<u32>, std::io::Error> {
-    Ok(fs::read_to_string(cgroup_path.join(task_file))?
-        .lines()
-        .filter_map(|line| line.trim().parse::<u32>().ok())
-        .collect())
 }
 
 fn write_cgroup_file(cgroup_path: &str, file: &str, value: &str) -> Result<(), String> {
