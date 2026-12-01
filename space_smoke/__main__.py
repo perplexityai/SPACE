@@ -13,6 +13,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from space_smoke.adapters import run_api_key_name
 from space_smoke.registry import SUBSTRATES, TIERS, Scenario
 from space_smoke.runtime import SmokeConfigurationError, _sigterm_raises, execute_scenario
 from space_smoke.scenarios import REGISTRY
@@ -666,31 +667,31 @@ def _run_all(
                 "each scenario runs the full bootstrap"
             )
     environment.pop(SUITE_ECW_API_KEY_ENV, None)
-    # One run-owned ECW credential for every scenario, seeded once here and
-    # deleted once they end, where each scenario would seed and delete its own.
-    # It is deleted only once no scenario process is running: one still
-    # cleaning up after an interrupt deletes its sandboxes with it.
+    # One run-owned ECW credential for every scenario, minted once here and
+    # revoked once they end, where each scenario would mint and revoke its own.
+    # It is revoked only once no scenario process is running: one still
+    # cleaning up after an interrupt deletes its sandboxes with it. It is found
+    # by its run-unique name, so a mint whose reply was lost is revoked too.
     suite_key = (
-        services.api_key
+        run_api_key_name("suite")
         if environment.get("SPACE_SMOKE_BACKEND", "kind") == "kind"
         and services.kind is not None
         and services.owns_api_key
         else None
     )
     processes: list[subprocess.Popen[str]] = []
-    # From the seed on, SIGTERM unwinds into the `finally` too; a second
+    # From the mint on, SIGTERM unwinds into the `finally` too; a second
     # interrupt, which ends the wait for a running scenario, still unwinds.
     with _sigterm_raises():
         try:
             if suite_key is not None:
                 try:
-                    services.kind.seed_api_key(suite_key)
+                    environment[SUITE_ECW_API_KEY_ENV] = services.kind.mint_api_key(suite_key)
                 except Exception as error:  # noqa: BLE001 - suite setup boundary
-                    # The `finally` deletes it: the insert may have committed
-                    # without kubectl seeing it.
-                    print(f"ERROR: seed the suite's ECW credential: {type(error).__name__}: {error}", file=sys.stderr)
+                    # The `finally` revokes it: the create may have committed
+                    # without its reply arriving.
+                    print(f"ERROR: mint the suite's ECW credential: {type(error).__name__}: {error}", file=sys.stderr)
                     return 2
-                environment[SUITE_ECW_API_KEY_ENV] = suite_key
             label = f" {category}" if category is not None else ""
             print(f"Running {len(scenarios)}{label} smoke scenarios sequentially.")
             results = run_scenarios(
@@ -711,8 +712,8 @@ def _run_all(
                             flush=True,
                         )
                     raise SystemExit(2)
-                if not _delete_suite_key(services, suite_key):
-                    telemetry_error = telemetry_error or "the suite's ECW credential was not deleted"
+                if not _revoke_suite_key(services, suite_key):
+                    telemetry_error = telemetry_error or "the suite's ECW credential was not revoked"
     _write_failure_details(results)
 
     passed = sum(result.exit_code == 0 for result in results)
@@ -746,14 +747,17 @@ def _run_all(
     return exit_code
 
 
-def _delete_suite_key(services: SmokeServices, api_key: str) -> bool:
-    """Delete the suite's ECW credential; whether that succeeded, a failure printed."""
+def _revoke_suite_key(services: SmokeServices, name: str) -> bool:
+    """Revoke the suite's ECW credential by name; whether that succeeded, a failure printed."""
 
     assert services.kind is not None
     try:
-        services.kind.delete_api_key(api_key)
+        services.kind.revoke_api_key(name)
     except Exception as error:  # noqa: BLE001 - reported, then the suite's status decides
-        print(f"ERROR: delete the suite's ECW credential: {type(error).__name__}: {error}", file=sys.stderr)
+        print(
+            f"ERROR: revoke the suite's ECW credential {name}: {type(error).__name__}: {error}",
+            file=sys.stderr,
+        )
         return False
     return True
 

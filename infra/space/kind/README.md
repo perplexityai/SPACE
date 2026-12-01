@@ -274,7 +274,9 @@ install -d -m 0700 "$SPACE_SMOKE_KIND_COLD_RECEIPTS"
 
 Keep that directory across retries so an interrupted fixture can restore its
 standing configuration. A named development cluster also needs an explicit
-identity pin before running privileged scenarios:
+identity pin before running privileged scenarios, and before any ECW-surface
+run that leaves `E2B_API_KEY` unset, because the harness then mints its ECW key
+through the admin API:
 
 ```bash
 export SPACE_SMOKE_KIND_CLUSTER_UID="$(kubectl --context "kind-${KIND_CLUSTER:-space-local}" \
@@ -2799,9 +2801,10 @@ detaches the policy rule, and retires the SPACE credential reference; the
 caller remains responsible for deleting the AWS secret and echo fixture.
 
 The template-build scenario (typed, run by name; the shell suite was retired
-2026-09-23) seeds a run-scoped local ECW key, uses the pinned E2B Python SDK
-against `http://127.0.0.1:8080` with the allowlisted loopback Host header, and
-routes command checks through the public data-plane on `:8090`.
+2026-09-23) mints a run-scoped local ECW key through the admin API, uses the
+pinned E2B Python SDK against `http://127.0.0.1:8080` with the allowlisted
+loopback Host header, and routes command checks through the public data-plane
+on `:8090`.
 Using loopback for both the URL and Host also makes the SDK's separate upload
 client resolve the absolute upload URL without local DNS configuration.
 `Template.build` polls the public build-status endpoint until the recipe and

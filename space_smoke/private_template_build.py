@@ -17,6 +17,7 @@ from space_smoke.adapters import (
     EcwSdk,
     KindHarness,
     _ecw_control_plane_json,
+    run_api_key_name,
 )
 from space_smoke.capabilities import EcwSandboxReconcileUnmatched, RateLimitProbe
 from space_smoke.fixtures import retry_sandbox_delete
@@ -76,14 +77,14 @@ class PrivateTemplateBuildAssertions:
         return EcwSdk(self.foreign)
 
     def _key(self, org_id: str, user_id: str) -> EcwConfig:
-        key = secrets.token_hex(32)
+        name = run_api_key_name("build")
         self.resources.defer(
-            "delete run-owned build key",
-            lambda: self.kind.delete_api_key(key),
+            "revoke run-owned build key",
+            lambda: self.kind.revoke_api_key(name, org_id=org_id),
             critical=True,
         )
-        self.kind.seed_api_key(key, org_id=org_id, user_id=user_id)
-        return replace(self.config, api_key=key)
+        secret = self.kind.mint_api_key(name, org_id=org_id, user_id=user_id)
+        return replace(self.config, api_key=secret)
 
     def prepare(self) -> None:
         admin = self.kind.admin_request
