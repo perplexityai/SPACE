@@ -20,11 +20,12 @@
 //! about the path that would have written the row, and a guard the verbs
 //! keep is a guard a fixture skips.
 //!
-//! This crate is reachable only through `[dev-dependencies]`
-//! (`crates/test_support/AGENTS.md`). Every statement is whole at its query
-//! site with a `sql!` locator, and runs on `pplx-space-postgres-pool`'s
-//! [`Executor`]: the pool, an open [`Tx`](pplx_space_postgres_pool::Tx), or
-//! a test's `sqlx` pool.
+//! Any other kind of crate in the stack reaches this crate only through
+//! `[dev-dependencies]`: it is a test-fixtures crate beside the store whose
+//! rows it writes (`crates/l30_storage/AGENTS.md`). Every statement is whole
+//! at its query site with a `sql!` locator, and runs on
+//! `pplx-space-postgres-pool`'s [`Executor`]: the pool, an open
+//! [`Tx`](pplx_space_postgres_pool::Tx), or a test's `sqlx` pool.
 //!
 //! # Timestamps
 //!

@@ -269,7 +269,7 @@ down the stack. The layers are directories under `crates/`, bottom-up:
 | `l30_storage` | stores, the only crates that reach a database, private to the crates that own their state; and coordinators, which run one transaction across stores |
 | `l40_api` | use cases and their entry points (handlers, loops, sweepers, jobs), and each service's `*-client` |
 | `l50_app` | thin mains that compose API crates |
-| `test_support` | test doubles and fixtures, reachable only through `[dev-dependencies]` |
+| `test_support` | test doubles and fixtures, which any other kind of crate in the stack reaches only through `[dev-dependencies]`; a test-fixtures crate, beside the crate whose rows or objects it writes, is test support too |
 | `tools` | repository tools, never shipped; nothing depends on them |
 
 A crate in `crates/<layer>/` takes its layer from the directory. Below it, the
@@ -284,6 +284,49 @@ reads one if it is present. A new crate goes in a layer directory, and a
 crate changes layer by moving into that layer's directory, not by editing an
 entry.
 
+A **test-fixtures crate** is a crate in a stack layer's directory
+(`l10_foundation` to `l50_app`) whose package name ends in `-test-fixtures`,
+such as `pplx-space-sandbox-test-fixtures` at
+`crates/l30_storage/sandbox/test/fixtures`: test support that sits beside the
+code it supports. The `<area>/test/fixtures` path alone does not make a
+test-fixtures crate: the name does, and `layout` ties the name to the path.
+archcheck checks it as a test_support crate, except that its own edges to the
+stack follow its directory's row of the matrix:
+
+- Any other kind of crate in the stack reaches it only through
+  `[dev-dependencies]` (`test_only`), and an `allowed_edges` entry can't
+  change that. test_support crates and tools may use it as a normal
+  dependency, and so may another test-fixtures crate whose directory's row
+  allows this one's directory (see the `direction` item below).
+- It builds only a library: a `bin`, `cdylib`, `staticlib` or `dylib`
+  target, from `[[bin]]`, `src/main.rs`, `src/bin/*.rs` or a `crate-type`, is
+  a `test_only` finding on its `name =` line, which no baseline or
+  `allowed_edges` entry covers. Its build script, tests, examples and benchmarks may stay.
+- So, while `placement` and `test_only` report nothing, no library, binary
+  or build script of any other kind of crate in the stack links a
+  test-fixtures crate; only its tests, examples and benchmarks can, through
+  `[dev-dependencies]`. A test-fixtures crate builds no binary or loadable
+  library itself.
+- Its normal and build dependencies on stack crates follow `direction`, and
+  its dev-dependencies `dev_direction`, by its directory's layer and the
+  target's directory's layer, a test-fixtures crate's included, but without
+  the client, store and coordinator rules: it needs no `store_users` entry.
+  It may depend on test_support crates as normal dependencies, and never on
+  tools.
+- The storage, state and domain checks leave it out, as they do a
+  test_support crate: it declares no state, and its SQL isn't read as a
+  store's.
+- `layout` checks its path in its directory:
+  `pplx-space-sandbox-test-fixtures` is at `<layer>/sandbox/test/fixtures`.
+
+A crate in `test_support` or `tools` is what its directory says, whatever its
+name: `pplx-space-db-test-fixtures`, the database setup every area's tests
+use, is a test_support crate at `crates/test_support/db/test/fixtures`. The
+row helpers it also holds are there already and are not precedent for adding
+more. A crate named
+`*-fixtures` without `-test` is no test-fixtures crate. The rule is
+`is_test_fixtures` in `src/rules/layers/graph.rs`.
+
 Normal and build dependencies follow this matrix; the checks below say what
 each finding means and how to fix it.
 
@@ -294,6 +337,7 @@ each finding means and how to fix it.
 | Storage | Domain, Foundation, a `storage_handles` crate, and another store that lists it as a user; never a coordinator |
 | API | API, Domain, Foundation, and the stores and coordinators that list it as a user; a `*-client` only Domain, Foundation and other clients |
 | App | API, Domain, Foundation; never another app or an `l30_storage` crate |
+| a test-fixtures crate | the layers its directory's row names, any store or coordinator among them without a user entry, and test_support; never tools |
 | test_support, tools | anything but tools |
 
 ```toml
@@ -359,20 +403,28 @@ The checks, each with its own mode:
   to `l40_api`, that it may then depend only on Domain, Foundation and
   clients); or invert the edge through a trait. An
   app depending on an app moves the shared code into an API crate; one
-  depending on a store goes through the API crate that owns it.
+  depending on a store goes through the API crate that owns it. A
+  test-fixtures crate's finding has one fix: remove the dependency, or move
+  what it uses out of the other crate into a crate that crates in its
+  directory may depend on.
 - `dev_direction`: a dev-dependency on a higher layer. Tests may use their
   own and lower layers and test_support, including another service's real
   server or store; the client and store rules don't apply to them, and
   test_support and tools crates may dev-depend on any layer but tools. A
+  test-fixtures crate's dev-dependencies follow its directory's layer. A
   dev-dependency that duplicates a normal or build one is checked only as
   that. Fix by moving the fixtures into test_support or down, or the tests
-  up.
-- `test_only`: a normal or build dependency on a test_support crate from a
-  layer crate, or any dependency on a tools crate. Tools may use test_support
-  as a normal dependency. An `allowed_edges` entry, which exempts an edge
-  from `direction`, `clients`, `store_edges`, `coordinators` and
-  `coordinator_edges`, never exempts one from
-  `test_only`.
+  up; a test-fixtures crate, by removing the dependency or moving what it
+  uses into a crate that crates in its directory may dev-depend on.
+- `test_only`: a normal or build dependency on a test_support crate, a
+  test-fixtures crate included, from any other kind of crate in the stack;
+  any dependency on a tools crate; or a test-fixtures crate that builds a
+  binary or a loadable library (a `bin`, `cdylib`, `staticlib` or `dylib`
+  target). Tools, test_support crates and test-fixtures crates may use
+  test_support as a normal dependency. An
+  `allowed_edges` entry, which exempts an edge from `direction`, `clients`,
+  `store_edges`, `coordinators` and `coordinator_edges`, never exempts one
+  from `test_only`.
 - `clients`: a `*-client` crate in `l40_api` depending on anything but
   Domain, Foundation and other clients, such as its own service or a store.
   The fix is a protocol crate in Domain that both depend on.
@@ -483,8 +535,9 @@ another store's table. A **coordinator** is an `l30_storage` crate whose package
 ends in `-coordinator`, at `<area>/coordinator` (`pplx-space-<area>-coordinator`):
 it runs one transaction across two or more stores, calling each store's
 verb for that store's own rows, and documents the lock order. Every other
-`l30_storage` crate is a store. A coordinator owns no tables, holds no SQL
-and depends on no driver, storage helper or codec facade
+`l30_storage` crate but a test-fixtures crate (`*-test-fixtures`; see
+[Layers](#layers)), which is test support, is a store. A coordinator owns no
+tables, holds no SQL and depends on no driver, storage helper or codec facade
 (`[rules.layers.storage]` in `ARCHITECTURE.toml`): only Domain crates, other
 Foundation crates, the stores that list it as a user, and the
 `storage_handles` crates, such as `pplx-space-postgres-pool`, which need no
@@ -666,13 +719,13 @@ keyed by package:
   checked: depending on a store is how an API crate reaches storage, and a
   feature that reaches a driver only through a store's is no driver feature.
 
-Dev-dependencies are not checked: tests may open a database. Test support
-and tools are left out of both checks. A finding that is stale names the
-reason: the crate or the dependency is gone, the crate is
-now a store, a helper or left out, the target is no longer a driver, helper
-or facade, a Foundation or Domain crate's dependency on a facade or its
-enabling behind its own feature is a codec, a facade's driver dependency is
-its feature, or the feature no longer reaches a driver.
+Dev-dependencies are not checked: tests may open a database. Test support,
+test-fixtures crates included, and tools are left out of both checks. A
+finding that is stale names the reason: the crate or the dependency is gone,
+the crate is now a store, a helper or left out, the target is no longer a
+driver, helper or facade, a Foundation or Domain crate's dependency on a
+facade or its enabling behind its own feature is a codec, a facade's driver
+dependency is its feature, or the feature no longer reaches a driver.
 
 There are no per-edge exceptions, as `allowed_edges` gives the matrix: a
 crate that has to reach storage for good becomes a store, in `l30_storage`,
@@ -689,8 +742,9 @@ entry: a hand-added one fails `no_new_entries`.
 `l20_domain` holds two kinds of crate. A **protocol** holds wire schemas and
 the conversions between them and the models: a Domain crate whose package
 name ends in `-protocol` or `-proto`, or that `[rules.layers] protocols`
-lists, such as `pplx-space-events`. Every other Domain crate is a **model**:
-types and the rules that keep them valid. A crate that holds both, until it
+lists, such as `pplx-space-events`. Every other Domain crate, but a
+test-fixtures crate, which is test support, is a **model**: types and the
+rules that keep them valid. A crate that holds both, until it
 is split, counts as a model. Domain does no I/O, except generating IDs in ID
 constructors and logging, and reaches a database driver only for a codec,
 through an optional dependency on a codec facade (see [Storage
@@ -975,6 +1029,14 @@ so a new table is declared by its owner before its migration lands (see
 
 - **A crate:** create it in its layer's directory, at the path its package
   name gives. If no layer fits, the crate probably holds two things; split it.
+- **A test-fixtures crate:** a fixture that writes one area's rows or
+  objects, for tests outside the crate that owns them, goes in that area's
+  test-fixtures crate, at `<layer>/<area>/test/fixtures` named
+  `pplx-space-<area>-test-fixtures` in the owning crate's layer; a fixture
+  only the owning crate's tests use stays in those tests; test doubles and
+  fixtures that are not one area's rows or objects go in
+  `crates/test_support`. A test-fixtures crate builds only a library and
+  needs no `[rules.layers]` entry.
 - **A store user:** if an API or Storage crate owns state a store keeps, add it
   to the store's list in `[rules.layers.store_users]` with the dependency
   that uses it. `policy_changed` reports the change for review. A crate that

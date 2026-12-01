@@ -27,10 +27,19 @@ goes in the directory whose test it passes. Where two seem to fit, or none
 does, read each directory's "Does not belong" list before choosing. Code
 that still fits nowhere is probably two things: split it.
 
-Test doubles and fixtures that several crates' tests share and no production
-binary links go in `test_support`, and tools that run only in development or
-CI and that nothing depends on go in `tools`, whatever they hold. A new
-crate in the stack needs no second consumer: a clear capability and a
+Tools that run only in development or CI and that nothing depends on go in
+`tools`, whatever they hold. What a fixture writes decides where it goes: a
+fixture that writes one area's rows or objects, for tests outside the crate
+that owns them, goes in that area's test-fixtures crate, at
+`<area>/test/fixtures` named `pplx-space-<area>-test-fixtures` in the owning
+crate's layer, which archcheck checks as test support; a fixture only the
+owning crate's tests use stays in those tests; test doubles and fixtures that
+several crates' tests share and that are not one area's rows or objects go in
+`test_support`, which no production binary links.
+`pplx-space-db-test-fixtures` stays there for the database setup every area's
+tests use; the row helpers it also holds are there already and are not
+precedent for adding more.
+A new crate in the stack needs no second consumer: a clear capability and a
 simpler host are reason enough.
 
 ## Adding or moving a crate

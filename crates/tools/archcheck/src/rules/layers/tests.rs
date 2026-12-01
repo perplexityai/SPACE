@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use super::{
     and_list,
     domain::protocol_suffix,
-    graph::{Member, Problem, layer_dir, list, may_depend, name_segments, use_tree, used_items},
+    graph::{
+        Member, Problem, is_test_fixtures, layer_dir, list, may_depend, name_segments, use_tree,
+        used_items,
+    },
     sql::{self, Created},
     storage::features_of,
 };
@@ -133,6 +136,29 @@ fn layer_directories() {
     assert_eq!(name_segments("other-name"), ["other", "name"]);
 }
 
+/// A test-fixtures crate is one in a stack layer's directory whose name
+/// ends in `-test-fixtures`; in `test_support` or `tools`, or by another
+/// name, such as one ending in `-fixtures` alone, a crate is what its
+/// directory says.
+#[test]
+fn test_fixtures_crates() {
+    for layer in Layer::ALL {
+        let stack = layer.rank().is_some();
+        for name in ["pplx-space-x-test-fixtures", "pplx-space-test-fixtures"] {
+            assert_eq!(is_test_fixtures(layer, name), stack, "{layer} {name}");
+        }
+        for name in [
+            "pplx-space-x-fixtures",
+            "pplx-space-x-test-fixture",
+            "pplx-space-test-fixtures-x",
+            "pplx-space-x-testfixtures",
+            "pplx-space-x-test_fixtures",
+        ] {
+            assert!(!is_test_fixtures(layer, name), "{layer} {name}");
+        }
+    }
+}
+
 /// A crate's features for the storage checks: its `[features]`, and Cargo's
 /// implicit feature for each optional normal or build dependency that no
 /// `dep:` item names, under the name the manifest gives it. A required
@@ -157,6 +183,7 @@ fn features_with_implicit_ones() {
         member: "crates/x".to_owned(),
         name_line: 1,
         lib_name_line: None,
+        artifacts: Vec::new(),
         dependencies: vec![
             dependency("sqlx", None, None, true),
             dependency("redis", Some("kv"), None, true),
@@ -173,6 +200,7 @@ fn features_with_implicit_ones() {
     let member = Member {
         krate: &krate,
         layer: Some(Layer::Foundation),
+        test_fixtures: None,
         layer_path: Some("x"),
     };
     let features = features_of(&member);
@@ -251,6 +279,7 @@ fn items_used_through_a_dependency() {
         member: "member".to_owned(),
         name_line: 2,
         lib_name_line: None,
+        artifacts: Vec::new(),
         dependencies: Vec::new(),
         features: BTreeMap::new(),
         state: None,

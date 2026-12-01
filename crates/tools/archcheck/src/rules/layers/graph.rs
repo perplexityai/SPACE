@@ -20,9 +20,13 @@ const CRATES_DIR: &str = "crates";
 /// A workspace member and its layer.
 pub(super) struct Member<'a> {
     pub krate: &'a Crate,
-    /// From its directory, or else from its `unmoved` entry; `None` when
-    /// neither gives one.
+    /// The layer whose checks apply to it: from its directory, or else from
+    /// its `unmoved` entry, but test support for a test-fixtures crate; `None`
+    /// when neither gives one.
     pub layer: Option<Layer>,
+    /// A test-fixtures crate's directory layer, whose row of the layer matrix
+    /// its edges to the stack follow; `None` for any other crate.
+    pub test_fixtures: Option<Layer>,
     /// The member's path below its layer directory, when it is in one.
     pub layer_path: Option<&'a str>,
 }
@@ -30,6 +34,35 @@ pub(super) struct Member<'a> {
 impl Member<'_> {
     pub fn name(&self) -> &str {
         &self.krate.name
+    }
+
+    /// A test-fixtures crate: a crate in a stack layer's directory named
+    /// `*-test-fixtures` ([`is_test_fixtures`]).
+    pub fn is_test_fixtures(&self) -> bool {
+        self.test_fixtures.is_some()
+    }
+
+    /// The layer its directory or `unmoved` entry gives, as a path or a
+    /// finding names it: [`Self::layer`] but for a test-fixtures crate.
+    pub fn dir_layer(&self) -> Option<Layer> {
+        self.test_fixtures.or(self.layer)
+    }
+
+    /// What a finding about an entry says of the member's layer: for a
+    /// test-fixtures crate, that it is one and its directory, then `then`,
+    /// what that means for the entry, such as "which users lists don't apply to";
+    /// for any other, "its layer is <layer>", then `otherwise`.
+    pub fn layer_text(&self, then: &str, otherwise: &str) -> String {
+        match self.test_fixtures {
+            Some(dir) => format!(
+                "it is a test-fixtures crate (named *-test-fixtures in crates/{dir}), {then}"
+            ),
+            None => format!(
+                "its layer is {}{otherwise}",
+                self.layer
+                    .map_or("no layer".to_owned(), |layer| layer.to_string())
+            ),
+        }
     }
 
     /// A service's client: an API crate named `*-client`.
@@ -50,6 +83,16 @@ impl Member<'_> {
     pub fn is_store(&self) -> bool {
         self.layer == Some(Layer::Storage) && !self.is_coordinator()
     }
+}
+
+/// Whether a crate in `dir`'s directory named `package` is a test-fixtures
+/// crate: test support that sits beside the code it supports, in a stack
+/// layer, named `*-test-fixtures`. It is checked as a test_support crate, but
+/// for its edges to the stack, which follow `dir`'s row of the layer
+/// matrix. A crate in `test_support` or `tools` is what its directory says,
+/// as `pplx-space-db-test-fixtures` is.
+pub(super) fn is_test_fixtures(dir: Layer, package: &str) -> bool {
+    dir.rank().is_some() && package.ends_with("-test-fixtures")
 }
 
 /// The layer directory `member` is in, and its path below it (empty for the
@@ -118,9 +161,16 @@ impl<'a> Graph<'a> {
                     Some((layer, path)) => (Some(layer), Some(path)),
                     None => (config.unmoved.get(&krate.name), None),
                 };
+                let test_fixtures = layer
+                    .filter(|&layer| layer_path.is_some() && is_test_fixtures(layer, &krate.name));
                 let member = Member {
                     krate,
-                    layer,
+                    layer: if test_fixtures.is_some() {
+                        Some(Layer::TestSupport)
+                    } else {
+                        layer
+                    },
+                    test_fixtures,
                     layer_path,
                 };
                 (krate.name.as_str(), member)
@@ -245,10 +295,12 @@ pub(super) fn production_problem(
     if to == Layer::Tools || (to == Layer::TestSupport && !test_only_from) {
         return (Some(Problem::TestOnly), false);
     }
-    if test_only_from {
+    if test_only_from && !edge.from.is_test_fixtures() {
         return (None, false);
     }
-    let problem = if edge.from.is_client() {
+    let problem = if let Some(from) = edge.from.test_fixtures {
+        test_fixtures_problem(from, edge, may_depend)
+    } else if edge.from.is_client() {
         let allowed = matches!(to, Layer::Domain | Layer::Foundation) || edge.to.is_client();
         (!allowed).then_some(Problem::Clients)
     } else if edge.to.is_coordinator() && matches!(from, Layer::Api | Layer::Storage) {
@@ -285,17 +337,39 @@ pub(super) fn production_problem(
 }
 
 /// The problem with a dev edge, if any: it may point only at the same or a
-/// lower layer, or at test support, unless it comes from test support or
-/// tools; nothing depends on tools.
+/// lower layer, or at test support, unless it comes from a test_support
+/// crate or tools; a test-fixtures crate's dev edges to the stack follow its
+/// directory's layer; nothing depends on tools.
 pub(super) fn dev_problem(edge: &Edge<'_>) -> Option<Problem> {
     let (from, to) = (edge.from.layer?, edge.to.layer?);
     if to == Layer::Tools {
         return Some(Problem::TestOnly);
     }
+    if let Some(from) = edge.from.test_fixtures {
+        return test_fixtures_problem(from, edge, |from, to| to.rank() <= from.rank());
+    }
     if matches!(from, Layer::TestSupport | Layer::Tools) || to == Layer::TestSupport {
         return None;
     }
     (to.rank() > from.rank()).then_some(Problem::DevDirection)
+}
+
+/// The problem with an edge from a test-fixtures crate in `from`'s directory to
+/// a crate in the stack, a test-fixtures crate included, by the layer of the
+/// target's directory: `allowed` says whether `from` may reach that layer
+/// by a normal or build edge, or by a dev one. Test support needs nothing.
+fn test_fixtures_problem(
+    from: Layer,
+    edge: &Edge<'_>,
+    allowed: impl Fn(Layer, Layer) -> bool,
+) -> Option<Problem> {
+    let to = edge.to.dir_layer().filter(|to| to.rank().is_some())?;
+    let problem = if edge.dependency.is_dev() {
+        Problem::DevDirection
+    } else {
+        Problem::Direction
+    };
+    (!allowed(from, to)).then_some(problem)
 }
 
 /// The items `krate`'s production files name through `dependency`, such as

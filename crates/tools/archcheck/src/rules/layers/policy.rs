@@ -68,8 +68,9 @@ pub(super) fn stale_entries(
             }
             Some(member) => match member.layer {
                 None | Some(Layer::Storage) => continue,
-                Some(layer) => format!(
-                    "a storage handle crate is an l30_storage crate, and its layer is {layer}"
+                Some(_) => format!(
+                    "a storage handle crate is an l30_storage crate, and {}",
+                    member.layer_text("which is test support", "")
                 ),
             },
         };
@@ -84,21 +85,18 @@ pub(super) fn stale_entries(
     for (store, users) in &config.store_users {
         let (store_line, user_lines) = lines_of(&policy.store_users, store);
         let store_layer = graph.member(store).and_then(|member| member.layer);
-        let reason = match graph.member(store).map(|member| member.layer) {
+        let reason = match graph.member(store) {
             None => Some("no workspace member has this name".to_owned()),
-            Some(Some(layer)) if layer != Layer::Storage => Some(format!(
-                "it is not a store: its layer is {layer}, not l30_storage"
-            )),
-            Some(Some(_))
-                if graph
-                    .member(store)
-                    .is_some_and(|member| member.is_coordinator()) =>
-            {
+            Some(member) if member.layer.is_some_and(|layer| layer != Layer::Storage) => {
                 Some(format!(
-                    "it is a coordinator, not a store, and [rules.{RULE}] coordinator_users lists \
-                     a coordinator's users"
+                    "it is not a store: {}",
+                    member.layer_text("which users lists don't apply to", ", not l30_storage")
                 ))
             }
+            Some(member) if member.is_coordinator() => Some(format!(
+                "it is a coordinator, not a store, and [rules.{RULE}] coordinator_users lists \
+                     a coordinator's users"
+            )),
             Some(_) => None,
         };
         if let Some(reason) = reason {
@@ -135,9 +133,10 @@ pub(super) fn stale_entries(
                         "{user} has no normal or build dependency on {store}, and the list says \
                          who uses the store today"
                     ),
-                    Some(layer) => allows_nothing(format!(
+                    Some(_) => allows_nothing(format!(
                         "only l40_api and l30_storage crates use stores by their users lists, \
-                         and its layer is {layer}"
+                         and {}",
+                        member.layer_text("which users lists don't apply to", "")
                     )),
                 },
             };
@@ -191,9 +190,9 @@ pub(super) fn stale_entries(
                         "{user} has no normal or build dependency on {coordinator}, and the list \
                          says who uses the coordinator today"
                     ),
-                    Some(layer) => allows_nothing(format!(
-                        "only l40_api crates use coordinators by their users lists, and its \
-                         layer is {layer}"
+                    Some(_) => allows_nothing(format!(
+                        "only l40_api crates use coordinators by their users lists, and {}",
+                        member.layer_text("which users lists don't apply to", "")
                     )),
                 },
             };

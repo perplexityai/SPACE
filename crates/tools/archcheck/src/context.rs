@@ -33,6 +33,10 @@ const ROOT_MANIFEST: &str = "Cargo.toml";
 /// Cargo target kinds that build a library crate, whose name code imports.
 const LIB_KINDS: &[&str] = &["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
 
+/// Cargo target kinds that build something a program outside Cargo's tests
+/// runs or loads: a binary, or a library built to be loaded or linked as is.
+const ARTIFACT_KINDS: &[&str] = &["bin", "cdylib", "staticlib", "dylib"];
+
 #[derive(Debug, Error)]
 pub enum LoadError {
     #[error("could not read {path}: {source}")]
@@ -166,6 +170,10 @@ pub struct Crate {
     pub name_line: usize,
     /// The 1-based line of `[lib] name`, when the manifest sets it.
     pub lib_name_line: Option<usize>,
+    /// Its targets of a kind in [`ARTIFACT_KINDS`], each once per such kind:
+    /// a `[[bin]]` or `src/main.rs` binary, or a library whose `crate-type`
+    /// includes `cdylib`, `staticlib` or `dylib`.
+    pub artifacts: Vec<Artifact>,
     /// Every dependency its manifest declares, of any kind and target.
     pub dependencies: Vec<Dependency>,
     /// Its manifest's `[features]`: each feature to what it enables, such
@@ -175,6 +183,16 @@ pub struct Crate {
     pub features: BTreeMap<String, Vec<(String, usize)>>,
     /// Its `[package.metadata.space.state]`, if the manifest has one.
     pub state: Option<StateDeclarations>,
+}
+
+/// A target that builds a binary or a loadable library, as `cargo metadata`
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    /// `bin`, `cdylib`, `staticlib` or `dylib`.
+    pub kind: String,
+    /// The target's name: a binary's, or the library's.
+    pub name: String,
 }
 
 /// A dependency a member's manifest declares, as `cargo metadata` reports
@@ -566,6 +584,20 @@ fn load_crate(workspace_root: &Path, package: MetadataPackage) -> Result<Crate, 
     let (name, metadata) = parsed
         .package
         .map_or((None, None), |package| (package.name, package.metadata));
+    let artifacts = package
+        .targets
+        .iter()
+        .flat_map(|target| {
+            target
+                .kind
+                .iter()
+                .filter(|kind| ARTIFACT_KINDS.contains(&kind.as_str()))
+                .map(|kind| Artifact {
+                    kind: kind.clone(),
+                    name: target.name.clone(),
+                })
+        })
+        .collect();
     let lib_target = package.targets.into_iter().find(|target| {
         target
             .kind
@@ -601,6 +633,7 @@ fn load_crate(workspace_root: &Path, package: MetadataPackage) -> Result<Crate, 
         member,
         name_line: line(name).unwrap_or(1),
         lib_name_line: line(parsed.lib.and_then(|lib| lib.name)),
+        artifacts,
         dependencies,
         features,
         state: match metadata {
