@@ -677,6 +677,12 @@ async fn existing_rows_are_classified_exhaustively_through_executor() -> TestRes
             SeedSandboxPlacement::OnNode(NodeId::new()),
             OperationState::Queued,
         ),
+        // The orphan reconciler's quarantine leaves the row unplaced.
+        (
+            SandboxLifecycle::Quarantined,
+            SeedSandboxPlacement::Unplaced,
+            OperationState::Queued,
+        ),
         (
             SandboxLifecycle::Failed,
             SeedSandboxPlacement::Unplaced,
