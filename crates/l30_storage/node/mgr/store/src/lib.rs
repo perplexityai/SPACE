@@ -9,7 +9,7 @@
 //! [`Transaction`] itself. [`database`] migrates the database, opens it with
 //! its busy timeout and PRAGMAs, and opens it read-only for node-manager's
 //! startup check; the startup repair sequence stays in `pplx-space-node-mgr`,
-//! which holds the one connection behind its pool lock. `AGENTS.md` lists the
+//! which holds the one connection behind its pool lock. `AGENTS.md` points to the
 //! rules for this crate's public surface. Where a slot-keyed write follows
 //! its read inside the caller's transaction, the two come together:
 //! [`slots::ready_slot_to_lease`] and [`slots::lease_to_release`] return the

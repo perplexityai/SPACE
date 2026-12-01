@@ -717,6 +717,10 @@ knowledge_base:
         applyTo: "crates/**/*.rs"
       - files: ".agents/plugins/pplx-space/skills/space-data-store-development/SKILL.md"
         applyTo: "crates/**,db/**"
+      # The rules the node-local SQLite stores share. Each of those stores'
+      # AGENTS.md points to this file instead of repeating them.
+      - files: ".agents/plugins/pplx-space/skills/space-data-store-development/references/node-local-sqlite-stores.md"
+        applyTo: "crates/l30_storage/build/mgr/store/**,crates/l30_storage/node/ctl/store/**,crates/l30_storage/node/mgr/store/**,crates/l30_storage/node/runtime/manager/store/**,crates/l30_storage/sbx/mgr/store/**,crates/l30_storage/template/mgr/store/**,crates/l30_storage/volmgr/store/**"
       - files: ".agents/plugins/pplx-space/skills/space-observability/SKILL.md"
         applyTo: "crates/**"
       - files: ".agents/plugins/pplx-space/skills/space-validation/references/smoke-testing.md"

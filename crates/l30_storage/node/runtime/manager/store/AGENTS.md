@@ -1,26 +1,14 @@
 # `pplx-space-node-runtime-manager-store`
 
-runtime-manager's node-local SQLite store: `operation_results` and the shared
-`jobs` table in `runtime-manager.db`. Outside tests, runtime-manager opens,
-migrates and queries that database only through this crate. The database
-migrator (`pplx-space-db-migrate`) also migrates and resets it.
-`layers.storage_access` in `ARCHITECTURE.toml` keeps rusqlite and
-`pplx-space-common-jobs` out of the normal and build dependencies of
-`pplx-space-node-runtime-manager`; dev-dependencies are not checked, so its
-tests may seed the jobs table directly.
+Outside `test-support`, no public item returns, exposes or re-exports a
+rusqlite connection, transaction, statement, row or error. The one exception,
+and the other rules the node-local SQLite stores share, are in
+`.agents/plugins/pplx-space/skills/space-data-store-development/references/node-local-sqlite-stores.md`:
+read it before changing this crate.
 
-## Changes
-
-- Outside the `test-support` feature, no public item may return, expose or
-  re-export a rusqlite connection, transaction, statement, row or error
-  value. Callers name `database::Connection`, `SharedConnection`,
-  `ConnectionGuard` and `database::Error`; the rusqlite values they wrap stay
-  `pub(crate)`.
-- runtime-manager reaches the job queue's worker only through
-  `jobs::JobWorker` (`src/jobs.rs`), built by
-  `SharedConnection::background_worker`. A worker operation runtime-manager
-  does not call yet is a new forwarding method there, which returns the
-  worker's future directly; never re-export `BackgroundWorker`. Re-export
-  only job items that run no SQL, and list each in the `jobs` module doc.
-- Add a verb, worker method or re-export with its first caller in
-  runtime-manager, never speculatively.
+runtime-manager's node-local SQLite store: `operation_results`
+(`db/runtime-manager`) and the shared `jobs` table (`db/common`) in
+`runtime-manager.db`. The database migrator (`pplx-space-db-migrate`) takes
+this database's service migrations from `database::MIGRATOR` and
+`database::catalog` here, so a change to either changes what it runs; it
+applies `db/common` from its own copy.

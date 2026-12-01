@@ -5,8 +5,9 @@
 //! that runs its queue:
 //! [`SharedConnection::background_worker`](crate::database::SharedConnection::background_worker)
 //! builds one, and each of its methods forwards unchanged to the worker
-//! method of the same name, which runs the queue's SQL. As this crate's
-//! `AGENTS.md` says, a worker operation runtime-manager does not call yet is
+//! method of the same name, which runs the queue's SQL. As
+//! `.agents/plugins/pplx-space/skills/space-data-store-development/references/node-local-sqlite-stores.md`
+//! says, a worker operation runtime-manager does not call yet is
 //! a new forwarding method here, and `BackgroundWorker` is never re-exported.
 //!
 //! The re-exported items are data and traits that run no SQL:

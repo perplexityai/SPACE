@@ -6,7 +6,7 @@
 //! name, and gives `pplx-space-db-migrate` its migration catalog. Its shared
 //! `jobs` table is read and written by the common-jobs worker, which
 //! runtime-manager reaches only through [`jobs::JobWorker`]. This crate's
-//! `AGENTS.md` states the rules for extending either.
+//! `AGENTS.md` points to the rules for extending either.
 
 pub mod database;
 pub mod jobs;

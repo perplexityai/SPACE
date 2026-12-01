@@ -4,8 +4,9 @@
 //! its queue:
 //! [`SharedConnection::background_worker`](super::SharedConnection::background_worker)
 //! builds one, and each of its methods forwards unchanged to the worker
-//! method of the same name, which runs the queue's SQL. As this crate's
-//! `AGENTS.md` says, a worker operation sbx-mgr does not call yet is a new
+//! method of the same name, which runs the queue's SQL. As
+//! `.agents/plugins/pplx-space/skills/space-data-store-development/references/node-local-sqlite-stores.md`
+//! says, a worker operation sbx-mgr does not call yet is a new
 //! forwarding method here, and `BackgroundWorker` is never re-exported. A read
 //! of job rows that must run under the caller's held connection or
 //! transaction goes in [`read`](super::read) instead, as
