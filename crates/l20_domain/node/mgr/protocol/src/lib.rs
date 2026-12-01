@@ -10,6 +10,8 @@
 //! keep working.
 
 pub mod proto {
+    /// Nonempty start token rejected safely by servers predating diagnostic scans.
+    pub const DIAGNOSTIC_ORPHAN_START: &str = "diagnostic-start-v1";
     tonic::include_proto!("space.node.v1");
 }
 

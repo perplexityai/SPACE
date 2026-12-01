@@ -353,6 +353,16 @@ async fn dial_fresh() -> Result<SandboxManagerGrpcClient, Status> {
         .map_err(|error| Status::unavailable(format!("dial sandbox-manager: {error}")))
 }
 
+/// A completed preview's evidence failure is an application observation, even
+/// when its status is Unavailable. Replaying it as a transport failure would
+/// replace its provenance with a dial error or a handoff deadline.
+fn is_preview_evidence_error(method: &str, status: &Status) -> bool {
+    method == "PreviewDrainNode"
+        && status.metadata().contains_key(
+            pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA,
+        )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal core behind a thin public wrapper"
@@ -387,6 +397,9 @@ where
         Ok(response) => return Ok(response),
         Err(status) => status,
     };
+    if is_preview_evidence_error(method, &status) {
+        return Err(status);
+    }
     // Enter replay only when this RPC's safety classification allows it: a
     // provably-untransmitted failure (pre-dispatch marker, or typed
     // client-side dial failure covering the exit-to-bind gap — wire statuses
@@ -462,6 +475,10 @@ where
                     started_at,
                 );
                 return Ok(response);
+            }
+            Err(status) if is_preview_evidence_error(method, &status) => {
+                last_status = status;
+                break RestartHandoffOutcome::Failed;
             }
             Err(status) if status.code() == tonic::Code::DeadlineExceeded => {
                 last_status = status;

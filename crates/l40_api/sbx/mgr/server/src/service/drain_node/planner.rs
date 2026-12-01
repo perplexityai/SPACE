@@ -134,6 +134,17 @@ pub(super) struct DrainRow {
     pub(super) snapshot_bytes: u64,
 }
 
+impl DrainRow {
+    pub(super) fn evidence(&self) -> crate::proto::DrainPreviewRow {
+        crate::proto::DrainPreviewRow {
+            sandbox_id: self.sandbox_id.clone(),
+            lifecycle: crate::proto::SandboxLifecycleState::from(self.lifecycle.lifecycle()) as i32,
+            cleanup: crate::service::grpc_state_snapshot::cleanup_owner(self.lifecycle) as i32,
+            pool_member: self.pool_member,
+        }
+    }
+}
+
 /// Something the planner wants started.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum PlannedAction {
@@ -223,6 +234,30 @@ pub(super) enum Wait {
 }
 
 impl Wait {
+    pub(super) const fn reason_code(self) -> crate::proto::DrainPendingReason {
+        use crate::proto::DrainPendingReason as R;
+        match self {
+            Self::Work(_) => R::DrainWork,
+            Self::Queued(_) => R::WindowSlot,
+            Self::Disk => R::DiskSpace,
+            Self::Refused => R::SuspendRefused,
+            Self::Activation => R::ActivationInFlight,
+            Self::Recheck => R::RecheckRequired,
+            Self::Snapshot => R::ArtifactInFlight,
+            Self::WarmPoolEviction => R::WarmPoolEviction,
+            Self::Stopped => R::Stopped,
+            Self::Hold => R::Hold,
+            Self::Settle(SandboxStatus::Owned {
+                cleanup: CleanupState::Failed,
+                ..
+            }) => R::CleanupFailed,
+            Self::Settle(SandboxStatus::Unowned(SandboxState::Quarantined)) => R::Quarantined,
+            // The only settled suspended state is a pin of the wrong kind.
+            Self::Settle(SandboxStatus::Unowned(SandboxState::Suspended)) => R::InvalidSuspendedPin,
+            Self::Settle(_) => R::LifecycleSettling,
+        }
+    }
+
     /// The kind a report gives: held running, being made durable by the
     /// drain, or waiting on work the drain doesn't drive.
     pub(super) const fn kind(self) -> crate::proto::DrainWait {
@@ -1058,6 +1093,14 @@ impl PlannedAction {
 /// artifacts. Those other uploads, of named snapshots or of artifacts its
 /// pin moved on from, take no slot.
 pub(super) fn plan(rows: &[DrainRow], inputs: &PlanInputs) -> DrainPlan {
+    plan_with_findings(rows, inputs, None)
+}
+
+pub(super) fn plan_with_findings(
+    rows: &[DrainRow],
+    inputs: &PlanInputs,
+    mut findings: Option<&mut Vec<crate::proto::DrainFinding>>,
+) -> DrainPlan {
     let mut plan = DrainPlan {
         started: rows
             .iter()
@@ -1070,9 +1113,17 @@ pub(super) fn plan(rows: &[DrainRow], inputs: &PlanInputs) -> DrainPlan {
     for (sandbox_id, artifacts) in &inputs.local_only {
         if !read.contains(sandbox_id.as_str()) {
             for (artifact, _) in artifacts {
-                plan.blocked.push(format!(
+                let detail = format!(
                     "local-only artifact {artifact} of sandbox {sandbox_id} has no sandbox row"
-                ));
+                );
+                if let Some(findings) = findings.as_mut() {
+                    findings.push(crate::proto::DrainFinding {
+                        code: crate::proto::DrainFindingCode::RowlessArtifact as i32,
+                        sandbox_id: Some(sandbox_id.clone()),
+                        detail: detail.clone(),
+                    });
+                }
+                plan.blocked.push(detail);
             }
         }
     }
@@ -1130,6 +1181,9 @@ pub(super) struct DrainScans {
 /// node-manager's orphan inventory, read as the drain needs it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct OrphanFindings {
+    /// Only diagnostic previews materialize typed evidence.
+    pub(super) evidence: Option<Vec<crate::proto::DrainFinding>>,
+    pub(super) coverage: Option<crate::proto::DrainOrphanInventoryCoverage>,
     pub(super) blocked: Vec<String>,
     /// Cache and run directories, by the sandbox they're named for.
     pub(super) dirs: Vec<(String, String)>,
@@ -1157,21 +1211,51 @@ pub(super) fn classify_orphan_page(
     gateway_run_root: &str,
     findings: &mut OrphanFindings,
 ) {
+    use crate::proto::{DrainFinding, DrainFindingCode};
     for process in &page.orphaned_processes {
-        findings
-            .blocked
-            .push(format!("untracked runtime process {process}"));
+        let detail = format!("untracked runtime process {process}");
+        if let Some(evidence) = &mut findings.evidence {
+            // PID:sandbox_id; "unknown" means cgroup ancestry has no identity.
+            let sandbox_id = process
+                .split_once(':')
+                .and_then(|(_, id)| id.parse::<pplx_space_sandbox_model::SandboxId>().ok())
+                .map(|id| id.to_string());
+            evidence.push(DrainFinding {
+                code: DrainFindingCode::OrphanProcess as i32,
+                sandbox_id,
+                detail: detail.clone(),
+            });
+        }
+        findings.blocked.push(detail);
     }
-    for dir in &page.orphaned_cache_dirs {
-        findings
-            .dirs
-            .push((dir_sandbox(dir), format!("orphan cache directory {dir}")));
-    }
-    for dir in &page.orphaned_run_dirs {
-        if !Path::new(dir).starts_with(gateway_run_root) {
-            findings
-                .dirs
-                .push((dir_sandbox(dir), format!("orphan run directory {dir}")));
+    for (dirs, code, label) in [
+        (
+            &page.orphaned_cache_dirs,
+            DrainFindingCode::OrphanCacheDir,
+            "cache",
+        ),
+        (
+            &page.orphaned_run_dirs,
+            DrainFindingCode::OrphanRunDir,
+            "run",
+        ),
+    ] {
+        for dir in dirs {
+            if code == DrainFindingCode::OrphanRunDir
+                && Path::new(dir).starts_with(gateway_run_root)
+            {
+                continue;
+            }
+            let sandbox_id = dir_sandbox(dir);
+            let detail = format!("orphan {label} directory {dir}");
+            if let Some(evidence) = &mut findings.evidence {
+                evidence.push(DrainFinding {
+                    code: code as i32,
+                    sandbox_id: Some(sandbox_id.clone()),
+                    detail: detail.clone(),
+                });
+            }
+            findings.dirs.push((sandbox_id, detail));
         }
     }
     for warning in &page.warnings {

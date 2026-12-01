@@ -68,6 +68,7 @@ pplx-space-net-gateway-client = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
 pplx-space-rpc-auth = { workspace = true }
+pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }

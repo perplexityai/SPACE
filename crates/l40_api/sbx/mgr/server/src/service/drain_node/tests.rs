@@ -71,7 +71,7 @@ fn running_kinds(service: &SandboxManagerService) -> BTreeMap<String, DrainActio
 pub(super) fn work_of(service: &SandboxManagerService) -> DrainWork {
     DrainWork {
         running: service.drain_actions.running(),
-        disk_headroom: None,
+        disk_headroom: Ok(None),
     }
 }
 
@@ -831,6 +831,16 @@ fn a_suspend_waits_for_disk_room_for_its_snapshot() {
     assert_eq!(
         reason_of(&tight, "b", "disk").as_deref(),
         Some("the cache disk has no room yet for a 600 MiB snapshot")
+    );
+    assert_eq!(
+        tight
+            .pending
+            .iter()
+            .find(|wait| wait.sandbox_id == "b")
+            .unwrap()
+            .wait
+            .reason_code(),
+        crate::proto::DrainPendingReason::DiskSpace,
     );
     assert_eq!(reason_of(&tight, "r", "suspend"), None);
     assert!(tight.blocked.is_empty());
@@ -3954,10 +3964,12 @@ async fn work_that_ends_between_its_read_and_the_rows_still_holds_its_slot() {
 }
 
 fn preview_request() -> Request<PreviewDrainNodeRequest> {
-    crate::service::activation_support::internal_request(PreviewDrainNodeRequest {})
+    crate::service::activation_support::internal_request(PreviewDrainNodeRequest {
+        include_orphan_inventory: false,
+    })
 }
 
-/// The report of a preview's answer, its only field.
+/// The legacy report of a preview's answer.
 #[track_caller]
 fn previewed(response: Response<PreviewDrainNodeResponse>) -> DrainReport {
     response
@@ -3974,7 +3986,9 @@ async fn only_root_and_node_api_preview_the_node() {
     let service = service_with_node_manager(crate::db::test_conn(), &inventory);
     let refused = service
         .preview_drain_node(crate::service::tests::service_tests::node_ctl_request(
-            PreviewDrainNodeRequest {},
+            PreviewDrainNodeRequest {
+                include_orphan_inventory: false,
+            },
         ))
         .await
         .unwrap_err();
@@ -3987,7 +4001,9 @@ async fn only_root_and_node_api_preview_the_node() {
     let relayed = service
         .preview_drain_node(
             crate::service::tests::service_tests::node_api_trusted_lifecycle_request(
-                PreviewDrainNodeRequest {},
+                PreviewDrainNodeRequest {
+                    include_orphan_inventory: false,
+                },
             ),
         )
         .await
@@ -4046,21 +4062,47 @@ async fn a_preview_on_a_sealed_node_is_refused() {
     service.begin_drain(7, HOLD).unwrap();
     let before = row_witness(&service, &id);
     let row = crate::db::read::activation_seal(&service.db.lock().unwrap()).unwrap();
+    for request in [preview_request(), full_preview_request()] {
+        let refused = service.preview_drain_node(request).await.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            tonic::Code::FailedPrecondition,
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .message()
+                .contains(pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER)
+                && refused.message().contains("generation 7"),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .metadata()
+                .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+                .is_none()
+        );
+    }
     let refused = service
-        .preview_drain_node(preview_request())
-        .await
+        .finish_full_preview(
+            service.read_plan_reads().unwrap(),
+            service.activation_seal.status(),
+            OrphanFindings::default(),
+            work_of(&service),
+            Ok(None),
+        )
         .unwrap_err();
-    assert_eq!(
-        refused.code(),
-        tonic::Code::FailedPrecondition,
-        "{refused:?}"
-    );
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert!(
         refused
             .message()
             .contains(pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER)
-            && refused.message().contains("generation 7"),
-        "{refused:?}"
+    );
+    assert!(
+        refused
+            .metadata()
+            .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+            .is_none()
     );
     assert_eq!(
         service
@@ -4542,4 +4584,635 @@ async fn a_preview_reports_when_each_row_entered_its_state() {
     let drain = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
     assert!(drain.blocked.is_empty(), "{drain:?}");
     assert_eq!(stamped(drain.pending), expected);
+}
+
+fn full_preview_request() -> Request<PreviewDrainNodeRequest> {
+    crate::service::activation_support::internal_request(PreviewDrainNodeRequest {
+        include_orphan_inventory: true,
+    })
+}
+
+/// Every status a row can carry, as a lone non-pool row with nothing pinned
+/// or running: its evidence and what the planner reports it pending for. The
+/// expectations match with no wildcard arm, so a new lifecycle, teardown or
+/// cleanup doesn't compile until its case is written; the sweep is over
+/// `SandboxStatus::all()` and must reach every lifecycle and cleanup on the
+/// wire, so a lifecycle missing from that list fails it.
+#[test]
+fn preview_types_preserve_lifecycle_cleanup_and_planner_reasons() {
+    use crate::proto::{
+        DrainPendingReason as R, SandboxCleanupState as C, SandboxLifecycleState as L,
+    };
+    use crate::state::Teardown;
+    use SandboxState as S;
+
+    fn expected(status: SandboxStatus) -> (L, C, Option<R>) {
+        match status {
+            SandboxStatus::Unowned(state) => {
+                let (lifecycle, reason) = match state {
+                    S::Creating => (L::Creating, Some(R::LifecycleSettling)),
+                    S::Created => (L::Created, Some(R::LifecycleSettling)),
+                    S::Starting => (L::Starting, Some(R::LifecycleSettling)),
+                    S::Started => (L::Started, Some(R::DrainWork)),
+                    S::Stopping => (L::Stopping, Some(R::LifecycleSettling)),
+                    S::Stopped => (L::Stopped, Some(R::Stopped)),
+                    S::Deleting => (L::Deleting, Some(R::LifecycleSettling)),
+                    S::Pausing => (L::Pausing, Some(R::LifecycleSettling)),
+                    S::Paused => (L::Paused, Some(R::DrainWork)),
+                    S::Resuming => (L::Resuming, Some(R::LifecycleSettling)),
+                    S::Checkpointing => (L::Checkpointing, Some(R::LifecycleSettling)),
+                    S::Suspending => (L::Suspending, Some(R::LifecycleSettling)),
+                    // Nothing pinned: the drain publishes its snapshot.
+                    S::Suspended => (L::Suspended, Some(R::DrainWork)),
+                    S::Restoring => (L::Restoring, Some(R::LifecycleSettling)),
+                    S::Quarantined => (L::Quarantined, Some(R::Quarantined)),
+                    // Nothing pinned to keep: finished, not pending.
+                    S::Failed => (L::Failed, None),
+                };
+                (lifecycle, C::Unspecified, reason)
+            }
+            SandboxStatus::Owned { teardown, cleanup } => {
+                let lifecycle = match teardown {
+                    Teardown::Stopping => L::Stopping,
+                    Teardown::Deleting => L::Deleting,
+                    Teardown::Suspending => L::Suspending,
+                };
+                let (cleanup, reason) = match cleanup {
+                    CleanupState::Required => (C::Required, R::LifecycleSettling),
+                    CleanupState::Failed => (C::Failed, R::CleanupFailed),
+                };
+                (lifecycle, cleanup, Some(reason))
+            }
+        }
+    }
+
+    let mut lifecycles = BTreeSet::new();
+    let mut cleanups = BTreeSet::new();
+    for status in SandboxStatus::all() {
+        let (lifecycle, cleanup, reason) = expected(status);
+        let row = row("sandbox", status);
+        let evidence = row.evidence();
+        assert_eq!(evidence.lifecycle(), lifecycle, "{status}");
+        assert_eq!(evidence.cleanup(), cleanup, "{status}");
+        let report = report(
+            plan(&[row], &PlanInputs::default()),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        );
+        let reasons: Vec<_> = report.pending.iter().map(|p| p.reason_code()).collect();
+        assert_eq!(reasons, Vec::from_iter(reason), "{status}");
+        lifecycles.insert(lifecycle);
+        cleanups.insert(cleanup);
+    }
+    // The wire enums' values are small; scanning past them finds nothing.
+    let wire = 0..=i32::from(u8::MAX);
+    let wire_lifecycles: BTreeSet<_> = wire
+        .clone()
+        .filter_map(|value| L::try_from(value).ok())
+        .filter(|lifecycle| *lifecycle != L::Unspecified)
+        .collect();
+    let wire_cleanups: BTreeSet<_> = wire.filter_map(|value| C::try_from(value).ok()).collect();
+    assert_eq!(lifecycles, wire_lifecycles);
+    assert_eq!(cleanups, wire_cleanups);
+}
+
+#[tokio::test]
+async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
+    use crate::proto::DrainFindingCode as F;
+    use pplx_space_node_mgr_client::proto::{
+        DIAGNOSTIC_ORPHAN_START, ListOrphanCandidatesRequest as Q,
+        ListOrphanCandidatesResponse as P,
+    };
+    let conn = crate::db::test_conn();
+    let id = started_sandbox(&conn);
+    let orphan = pplx_space_sandbox_model::SandboxId::new().to_string();
+    let gone = pplx_space_sandbox_model::SandboxId::new().to_string();
+    conn.execute(
+        "INSERT INTO local_artifacts (
+             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
+             snapshot_name, local_path, created_at, backup_completed_at, state
+         ) VALUES (?1, ?2, 'disk', 'stop', NULL, '/tmp/artifact', '0', NULL, 'ready')",
+        crate::db::fixture::params![NAMED_ARTIFACT, gone],
+    )
+    .unwrap();
+    let owned = id.clone();
+    let orphan_dir = format!("/space/cache/sandboxes/{orphan}");
+    let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary("ListOrphanCandidates", move |q: Q| {
+            match q.page_token.as_str() {
+                DIAGNOSTIC_ORPHAN_START => Ok(P {
+                    orphaned_cache_dirs: vec![
+                        format!("/space/cache/sandboxes/{owned}"),
+                        orphan_dir.clone(),
+                    ],
+                    next_page_token: "opaque-next".into(),
+                    ..P::default()
+                }),
+                "opaque-next" => Ok(P {
+                    complete: true,
+                    orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                    orphaned_processes: vec!["123:unknown".into(), format!("124:{owned}")],
+                    ..P::default()
+                }),
+                _ => panic!("unexpected inventory request"),
+            }
+        })
+        .serve();
+    let service = service_with_node_manager(conn, &inventory);
+    let before = row_witness(&service, &id);
+    let seal = service.activation_seal.status();
+    let response = service
+        .preview_drain_node_with_work(
+            full_preview_request(),
+            std::future::ready(work_of(&service)),
+            std::future::ready(Ok(None)),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let evidence = response.full_evidence.unwrap();
+    let rowless = evidence
+        .findings
+        .iter()
+        .find(|f| f.code() == F::RowlessArtifact)
+        .unwrap();
+    assert_eq!(
+        response.report.unwrap().blocked.last().unwrap().reason,
+        rowless.detail
+    );
+    assert_eq!(
+        evidence.orphan_inventory_coverage,
+        Some(crate::proto::DrainOrphanInventoryCoverage {
+            gateway_run_dirs: crate::proto::DrainOrphanResourceState::Enumerated.into(),
+            root_forward_chain: crate::proto::DrainOrphanResourceState::Absent.into(),
+        })
+    );
+    assert_eq!(evidence.rows.len(), 1);
+    assert_eq!(evidence.rows[0].sandbox_id, id);
+    // This generic row has NULL pool_template; only local presence is reported.
+    assert!(service.lookup_sandbox(&id).unwrap().pool_template.is_none());
+    assert!(!evidence.rows[0].pool_member);
+    assert_eq!(
+        evidence
+            .findings
+            .iter()
+            .map(|f| f.code())
+            .collect::<Vec<_>>(),
+        [
+            F::OrphanCacheDir,
+            F::OrphanProcess,
+            F::OrphanProcess,
+            F::RowlessArtifact
+        ]
+    );
+    assert_eq!(
+        evidence.findings[0].sandbox_id.as_deref(),
+        Some(orphan.as_str())
+    );
+    assert_eq!(evidence.findings[1].sandbox_id, None);
+    assert_eq!(
+        evidence.findings[2].sandbox_id.as_deref(),
+        Some(id.as_str())
+    );
+    assert_eq!(
+        evidence.findings[3].sandbox_id.as_deref(),
+        Some(gone.as_str())
+    );
+    assert_eq!(row_witness(&service, &id), before);
+    assert_eq!(service.activation_seal.status(), seal);
+    assert!(service.drain_actions.running().is_empty());
+    assert!(service.active_state_transition_methods().is_empty());
+    assert_eq!(inventory.calls().len(), 2);
+    assert!(
+        service
+            .preview_drain_node(preview_request())
+            .await
+            .unwrap()
+            .into_inner()
+            .full_evidence
+            .is_none()
+    );
+    assert_eq!(inventory.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn full_preview_requires_a_complete_warning_free_terminal_page() {
+    use pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse as P;
+    let mut cases = vec![
+        (P::default(), Some(tonic::Code::Unavailable)),
+        (
+            P {
+                complete: true,
+                orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                warnings: vec!["Nft: unreadable".into()],
+                ..P::default()
+            },
+            Some(tonic::Code::Unavailable),
+        ),
+        (
+            P {
+                complete: true,
+                orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                next_page_token: "unexpected".into(),
+                ..P::default()
+            },
+            Some(tonic::Code::DataLoss),
+        ),
+        (
+            P {
+                complete: true,
+                orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                ..P::default()
+            },
+            None,
+        ),
+    ];
+    // Old node-manager/decoding forwarders strip the additive coverage field.
+    use prost::Message;
+    #[derive(Clone, PartialEq, Message)]
+    struct OldPage {
+        #[prost(bool, tag = "8")]
+        complete: bool,
+    }
+    let current = P {
+        complete: true,
+        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+        ..Default::default()
+    };
+    let stripped = OldPage::decode(current.encode_to_vec().as_slice())
+        .unwrap()
+        .encode_to_vec();
+    cases.push((
+        P::decode(stripped.as_slice()).unwrap(),
+        Some(tonic::Code::Unavailable),
+    ));
+    for (gateway, chain) in [(0, 1), (1, 0), (99, 1), (1, 99)] {
+        cases.push((
+            P {
+                complete: true,
+                orphan_inventory_coverage: Some(
+                    pplx_space_node_mgr_client::proto::OrphanInventoryCoverage {
+                        gateway_run_dirs: gateway,
+                        root_forward_chain: chain,
+                    },
+                ),
+                ..Default::default()
+            },
+            Some(tonic::Code::Unavailable),
+        ));
+    }
+    cases.push((
+        P {
+            next_page_token: "later".into(),
+            orphan_inventory_coverage: Some(valid_orphan_coverage()),
+            ..Default::default()
+        },
+        Some(tonic::Code::DataLoss),
+    ));
+    for (page, expected) in cases {
+        let inventory = orphan_inventory(page);
+        let service = service_with_node_manager(crate::db::test_conn(), &inventory);
+        let answer = service
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work_of(&service)),
+                std::future::ready(Ok(None)),
+            )
+            .await;
+        match expected {
+            Some(code) => {
+                let error = answer.unwrap_err();
+                assert_eq!(error.code(), code);
+                assert_eq!(error.metadata().get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA).unwrap(), "orphan_inventory_incomplete");
+            }
+            None => assert_eq!(
+                answer.unwrap().into_inner().full_evidence.unwrap(),
+                crate::proto::DrainPreviewEvidence {
+                    orphan_inventory_coverage: Some(crate::proto::DrainOrphanInventoryCoverage {
+                        gateway_run_dirs: 1,
+                        root_forward_chain: 2
+                    }),
+                    ..Default::default()
+                }
+            ),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_preview_rpc_failure_and_timeout_never_become_empty_receipts() {
+    use pplx_space_node_mgr_client::proto::{
+        DIAGNOSTIC_ORPHAN_START, ListOrphanCandidatesRequest as Q,
+        ListOrphanCandidatesResponse as P,
+    };
+    for code in [
+        tonic::Code::ResourceExhausted,
+        tonic::Code::InvalidArgument,
+        tonic::Code::Unavailable,
+        tonic::Code::DeadlineExceeded,
+    ] {
+        let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary_async("ListOrphanCandidates", move |q: Q| async move {
+                assert_eq!(q.page_token, DIAGNOSTIC_ORPHAN_START);
+                if code == tonic::Code::DeadlineExceeded {
+                    std::future::pending::<()>().await;
+                }
+                Err::<P, _>(Status::new(code, "inventory refused"))
+            })
+            .serve();
+        let service = service_with_node_manager(crate::db::test_conn(), &inventory);
+        let error = service
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work_of(&service)),
+                std::future::ready(Ok(None)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code);
+        assert_eq!(
+            error
+                .metadata()
+                .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+                .unwrap(),
+            "orphan_inventory_incomplete"
+        );
+        assert_eq!(
+            inventory.calls().len(),
+            1,
+            "diagnostic scans do not busy-retry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows() {
+    use pplx_space_node_mgr_client::proto::{
+        DIAGNOSTIC_ORPHAN_START, ListOrphanCandidatesRequest as Q,
+        ListOrphanCandidatesResponse as P,
+    };
+    let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary("ListOrphanCandidates", |q: Q| {
+            Ok(if q.page_token == DIAGNOSTIC_ORPHAN_START {
+                P {
+                    next_page_token: "final".into(),
+                    ..P::default()
+                }
+            } else {
+                assert_eq!(q.page_token, "final");
+                P::default()
+            })
+        })
+        .serve();
+    let conn = crate::db::test_conn();
+    let id = started_sandbox(&conn);
+    let service = service_with_node_manager(conn, &inventory);
+    assert_eq!(
+        service
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work_of(&service)),
+                std::future::ready(Ok(None)),
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
+    );
+    assert_eq!(inventory.calls().len(), 2);
+    let first = service.read_plan_reads().unwrap();
+    service
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE sandboxes SET state = 'paused' WHERE id = ?1", [&id])
+        .unwrap();
+    assert_eq!(
+        service
+            .finish_full_preview(
+                first,
+                service.activation_seal.status(),
+                OrphanFindings::default(),
+                work_of(&service),
+                Ok(None),
+            )
+            .unwrap_err()
+            .code(),
+        tonic::Code::Aborted
+    );
+    service
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("ALTER TABLE sandboxes RENAME TO hidden_sandboxes")
+        .unwrap();
+    let error = service
+        .preview_drain_node_with_work(
+            full_preview_request(),
+            std::future::ready(work_of(&service)),
+            std::future::ready(Ok(None)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(
+        error
+            .metadata()
+            .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+            .unwrap(),
+        "node_read_failed"
+    );
+    let _busy = service.drain_actions.enter_preview().unwrap();
+    let error = service
+        .preview_drain_node_with_work(
+            full_preview_request(),
+            std::future::ready(work_of(&service)),
+            std::future::ready(Ok(None)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Aborted);
+    assert_eq!(
+        error
+            .metadata()
+            .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+            .unwrap(),
+        "recheck_required"
+    );
+    assert_eq!(
+        inventory.calls().len(),
+        2,
+        "strict planner read fails before opening a scan"
+    );
+}
+
+#[tokio::test]
+async fn full_preview_refuses_failed_enabled_disk_reads() {
+    use super::rpc::read_disk_headroom;
+    use pplx_space_node_disk_admission::{CacheDiskAdmissionConfig, CacheDiskProbeError};
+    for worker_failure in [false, true] {
+        let disk = read_disk_headroom(CacheDiskAdmissionConfig::default(), move || {
+            assert!(!worker_failure, "synthetic disk worker failure");
+            Err(CacheDiskProbeError::Statvfs)
+        })
+        .await;
+        assert!(disk.is_err());
+        let service = SandboxManagerService::for_test(crate::db::test_conn());
+        let disk = disk.map_err(Arc::new);
+        let mut work = work_of(&service);
+        work.disk_headroom = disk.clone();
+        let cheap = service
+            .finish_preview(DrainScans::default(), work.clone())
+            .unwrap();
+        assert!(cheap.pending.is_empty() && cheap.blocked.is_empty());
+        assert_eq!(
+            service
+                .read_plan_reads()
+                .unwrap()
+                .with_work(work)
+                .inputs
+                .disk_headroom,
+            Some(0)
+        );
+        // The confirm's own reading failed, whatever the first one read.
+        let error = service
+            .finish_full_preview(
+                service.read_plan_reads().unwrap(),
+                service.activation_seal.status(),
+                OrphanFindings::default(),
+                work_of(&service),
+                disk,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert_eq!(
+            error
+                .metadata()
+                .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+                .unwrap(),
+            "node_read_failed"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+    }
+    let disabled = CacheDiskAdmissionConfig {
+        enabled: false,
+        ..CacheDiskAdmissionConfig::default()
+    };
+    assert_eq!(
+        read_disk_headroom(disabled, || panic!("disabled probe must not run"))
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// A full preview plans its receipt with the cache disk as read after the
+/// orphan inventory walk, not as read before it: a started sandbox is
+/// reported waiting for its suspend when the second reading has room for
+/// its snapshot, and for disk room when only the first one had.
+#[tokio::test]
+async fn full_preview_plans_with_the_disk_read_after_the_orphan_walk() {
+    use crate::proto::DrainPendingReason as R;
+    let conn = crate::db::test_conn();
+    let id = started_sandbox(&conn);
+    let inventory = orphan_inventory(
+        pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse {
+            complete: true,
+            orphan_inventory_coverage: Some(valid_orphan_coverage()),
+            ..Default::default()
+        },
+    );
+    let service = service_with_node_manager(conn, &inventory);
+    let snapshot = service.read_plan_reads().unwrap().rows[0].snapshot_bytes;
+    assert!(snapshot > 0);
+    for (first, fresh, reason) in [
+        (snapshot, snapshot, R::DrainWork),
+        (snapshot, snapshot - 1, R::DiskSpace),
+        (snapshot - 1, snapshot, R::DrainWork),
+    ] {
+        let mut work = work_of(&service);
+        work.disk_headroom = Ok(Some(first));
+        let response = service
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work),
+                std::future::ready(Ok(Some(fresh))),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(response.full_evidence.is_some());
+        let report = response.report.unwrap();
+        assert!(report.blocked.is_empty(), "{report:?}");
+        assert_eq!(
+            report
+                .pending
+                .iter()
+                .map(|entry| (entry.sandbox_id.as_str(), entry.reason_code()))
+                .collect::<Vec<_>>(),
+            [(id.as_str(), reason)],
+            "first {first}, fresh {fresh}: {report:?}"
+        );
+    }
+}
+
+/// With disk admission enabled, a full preview whose cache disk read after
+/// the orphan walk fails is refused as one whose first read failed: with
+/// `Internal`, the failure as its source and the node-read evidence mark.
+/// The first failure refuses it before the walk.
+#[tokio::test]
+async fn full_preview_refuses_a_failed_disk_read_after_the_orphan_walk() {
+    use super::rpc::read_disk_headroom;
+    use pplx_space_node_disk_admission::{CacheDiskAdmissionConfig, CacheDiskProbeError};
+    let failed = || async {
+        read_disk_headroom(CacheDiskAdmissionConfig::default(), || {
+            Err(CacheDiskProbeError::Statvfs)
+        })
+        .await
+        .map_err(Arc::new)
+    };
+    for (first_fails, walks) in [(false, 1), (true, 0)] {
+        let inventory = orphan_inventory(
+            pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse {
+                complete: true,
+                orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                ..Default::default()
+            },
+        );
+        let conn = crate::db::test_conn();
+        started_sandbox(&conn);
+        let service = service_with_node_manager(conn, &inventory);
+        let mut work = work_of(&service);
+        work.disk_headroom = if first_fails {
+            failed().await
+        } else {
+            Ok(Some(u64::MAX))
+        };
+        let error = service
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work),
+                failed(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal, "{error:?}");
+        assert_eq!(
+            error
+                .metadata()
+                .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+                .unwrap(),
+            "node_read_failed"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+        assert_eq!(inventory.calls().len(), walks);
+    }
+}
+
+fn valid_orphan_coverage() -> pplx_space_node_mgr_client::proto::OrphanInventoryCoverage {
+    use pplx_space_node_mgr_client::proto::{OrphanInventoryCoverage, OrphanResourceState as S};
+    OrphanInventoryCoverage {
+        gateway_run_dirs: S::Enumerated.into(),
+        root_forward_chain: S::Absent.into(),
+    }
 }

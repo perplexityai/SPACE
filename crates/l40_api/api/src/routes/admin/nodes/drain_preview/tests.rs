@@ -19,6 +19,7 @@ use crate::routes::admin::test_fixtures::{TestResult, admin_router_harness_with}
 
 fn report() -> PreviewDrainNodeResponse {
     PreviewDrainNodeResponse {
+        full_evidence: None,
         report: Some(DrainReport {
             evacuated: vec![DrainEvacuated {
                 sandbox_id: "sbx-stopped".into(),
@@ -33,6 +34,7 @@ fn report() -> PreviewDrainNodeResponse {
                     ..DrainPending::default()
                 },
                 DrainPending {
+                    reason_code: 0,
                     sandbox_id: "sbx-stuck".into(),
                     wait: DrainWait::External as i32,
                     running: false,
@@ -419,6 +421,7 @@ async fn an_operator_previews_a_node_and_nothing_is_written() -> TestResult {
 #[tokio::test(flavor = "current_thread")]
 async fn the_preview_reports_what_drain_would_refuse_the_node_for() -> TestResult {
     let finished = PreviewDrainNodeResponse {
+        full_evidence: None,
         report: Some(DrainReport::default()),
     };
     let unreachable = || Err(DrainPreviewError::Unreachable("connection refused".into()));
@@ -993,7 +996,9 @@ async fn a_node_without_the_preview_rpc_is_too_old_to_preview() {
         pplx_space_node_api_client::proto::worker_api_internal_client::WorkerApiInternalClient::new(
             channel,
         )
-        .preview_drain_node(pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest {})
+        .preview_drain_node(pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest {
+            include_orphan_inventory: false,
+        })
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
@@ -1216,6 +1221,7 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
             "empty-report".to_owned(),
             Ok(PreviewDrainNodeResponse {
                 report: Some(DrainReport::default()),
+                ..Default::default()
             }),
         ),
         (

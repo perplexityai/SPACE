@@ -670,7 +670,9 @@ impl V2DrainProbe for NodeApiV2DrainProbe {
                 .await
                 .map_err(|error| DrainPreviewError::Unreachable(error.to_string()))?;
             client
-                .preview_drain_node(pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest {})
+                .preview_drain_node(pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest {
+                    include_orphan_inventory: false,
+                })
                 .await
                 .map(tonic::Response::into_inner)
                 .map_err(DrainPreviewError::from_status)

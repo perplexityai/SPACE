@@ -322,29 +322,39 @@ async fn open_ended_streams_end_with_the_drain_status_once_drained() {
 }
 
 /// A sandbox-manager that keeps the path and message of each request it is
-/// sent and answers every one with Unimplemented.
-async fn recording_sandbox_manager() -> (
+/// sent and answers each with the supplied wire message or status.
+async fn recording_sandbox_manager(
+    answer: Result<Vec<u8>, Status>,
+) -> (
     crate::clients::BackendClients,
     std::sync::Arc<std::sync::Mutex<Vec<(String, bytes::Bytes)>>>,
 ) {
     let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let backend = axum::Router::new().fallback({
         let received = std::sync::Arc::clone(&received);
-        move |uri: http::Uri, body: bytes::Bytes| async move {
-            // A gRPC frame: a compression flag and a 4-byte length, then
-            // the message.
-            received
-                .lock()
-                .unwrap()
-                .push((uri.path().to_owned(), body.slice(5..)));
-            http::Response::builder()
-                .header("content-type", "application/grpc")
-                .header(
-                    "grpc-status",
-                    (tonic::Code::Unimplemented as i32).to_string(),
-                )
-                .body(axum::body::Body::empty())
-                .unwrap()
+        move |uri: http::Uri, body: bytes::Bytes| {
+            let answer = answer.clone();
+            async move {
+                // A gRPC frame: a compression flag and a 4-byte length, then
+                // the message.
+                received
+                    .lock()
+                    .unwrap()
+                    .push((uri.path().to_owned(), body.slice(5..)));
+                match answer {
+                    Err(status) => status.into_http::<axum::body::Body>(),
+                    Ok(message) => {
+                        let mut framed = vec![0];
+                        framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+                        framed.extend(message);
+                        http::Response::builder()
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "0")
+                            .body(axum::body::Body::from(framed))
+                            .unwrap()
+                    }
+                }
+            }
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -356,7 +366,7 @@ async fn recording_sandbox_manager() -> (
         .await
         .unwrap();
     (
-        crate::clients::BackendClients::with_channel(channel),
+        crate::clients::BackendClients::with_channel(channel.clone()).with_sbx_successor(channel),
         received,
     )
 }
@@ -537,13 +547,16 @@ async fn the_internal_drain_is_forwarded_only_for_the_control_plane() {
 async fn the_internal_preview_is_relayed_only_for_the_control_plane() {
     use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternal;
     use prost::Message as _;
-    let (clients, received) = recording_sandbox_manager().await;
+    let (clients, received) =
+        recording_sandbox_manager(Err(Status::unimplemented("old server"))).await;
     let service = WorkerApiService {
         clients,
         ..service_with_limiter(UdsPerSandboxLimiter::for_tests_with_reserved(1, 1, 8)).await
     };
 
-    let mut unprivileged = Request::new(proto::PreviewDrainNodeRequest {});
+    let mut unprivileged = Request::new(proto::PreviewDrainNodeRequest {
+        include_orphan_inventory: true,
+    });
     unprivileged
         .extensions_mut()
         .insert(pplx_space_rpc_auth::NodeApiAuthenticatedCaller::unprivileged_workload_for_test());
@@ -559,7 +572,9 @@ async fn the_internal_preview_is_relayed_only_for_the_control_plane() {
 
     let forwarded = WorkerApiInternal::preview_drain_node(
         &service,
-        Request::new(proto::PreviewDrainNodeRequest {}),
+        Request::new(proto::PreviewDrainNodeRequest {
+            include_orphan_inventory: true,
+        }),
     )
     .await
     .unwrap_err();
@@ -572,7 +587,9 @@ async fn the_internal_preview_is_relayed_only_for_the_control_plane() {
     );
     assert_eq!(
         proto::PreviewDrainNodeRequest::decode(received[0].1.clone()).unwrap(),
-        proto::PreviewDrainNodeRequest {}
+        proto::PreviewDrainNodeRequest {
+            include_orphan_inventory: true
+        }
     );
 }
 
@@ -1257,4 +1274,111 @@ async fn the_internal_runtime_upgrade_abandon_is_forwarded_only_for_the_control_
         .await
         .unwrap_err();
     assert_eq!(forwarded.code(), tonic::Code::Unimplemented, "{forwarded}");
+}
+
+#[tokio::test]
+async fn preview_receipt_presence_survives_forwarding_and_old_decoders_drop_it() {
+    use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternal;
+    use prost::Message;
+    #[derive(Clone, PartialEq, Message)]
+    struct OldRequest {}
+    #[derive(Clone, PartialEq, Message)]
+    struct OldResponse {
+        #[prost(message, optional, tag = "1")]
+        report: Option<proto::DrainReport>,
+    }
+    let flagged = proto::PreviewDrainNodeRequest {
+        include_orphan_inventory: true,
+    };
+    let old_forwarded = OldRequest::decode(flagged.encode_to_vec().as_slice())
+        .unwrap()
+        .encode_to_vec();
+    assert!(
+        !proto::PreviewDrainNodeRequest::decode(old_forwarded.as_slice())
+            .unwrap()
+            .include_orphan_inventory
+    );
+    for full_evidence in [
+        None,
+        Some(proto::DrainPreviewEvidence {
+            orphan_inventory_coverage: Some(proto::DrainOrphanInventoryCoverage {
+                gateway_run_dirs: proto::DrainOrphanResourceState::Enumerated.into(),
+                root_forward_chain: proto::DrainOrphanResourceState::Absent.into(),
+            }),
+            ..Default::default()
+        }),
+    ] {
+        let answer = proto::PreviewDrainNodeResponse {
+            report: Some(proto::DrainReport::default()),
+            full_evidence,
+        };
+        let (clients, received) = recording_sandbox_manager(Ok(answer.encode_to_vec())).await;
+        let service = WorkerApiService {
+            clients,
+            ..service_with_limiter(UdsPerSandboxLimiter::for_tests_with_reserved(1, 1, 8)).await
+        };
+        let forwarded = WorkerApiInternal::preview_drain_node(&service, Request::new(flagged))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(forwarded, answer);
+        assert_eq!(
+            proto::PreviewDrainNodeRequest::decode(received.lock().unwrap()[0].1.clone()).unwrap(),
+            flagged
+        );
+        let old = OldResponse::decode(answer.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(old.report, answer.report);
+        assert!(
+            proto::PreviewDrainNodeResponse::decode(old.encode_to_vec().as_slice())
+                .unwrap()
+                .full_evidence
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn full_preview_failure_metadata_survives_node_api_forwarding() {
+    use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternal;
+    use pplx_space_rpc_contracts::drain_node_signals::*;
+    for (code, value) in [
+        (
+            tonic::Code::Unavailable,
+            PREVIEW_ORPHAN_INVENTORY_INCOMPLETE,
+        ),
+        (tonic::Code::Internal, PREVIEW_NODE_READ_FAILED),
+        (tonic::Code::Aborted, PREVIEW_RECHECK_REQUIRED),
+    ] {
+        let mut status = Status::new(code, "preview evidence unavailable");
+        status.metadata_mut().insert(
+            PREVIEW_EVIDENCE_ERROR_METADATA,
+            tonic::metadata::MetadataValue::from_static(value),
+        );
+        let (clients, received) = recording_sandbox_manager(Err(status)).await;
+        let service = WorkerApiService {
+            clients,
+            ..service_with_limiter(UdsPerSandboxLimiter::for_tests_with_reserved(1, 1, 8)).await
+        };
+        let error = WorkerApiInternal::preview_drain_node(
+            &service,
+            Request::new(proto::PreviewDrainNodeRequest {
+                include_orphan_inventory: true,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), code);
+        assert_eq!(
+            received.lock().unwrap().len(),
+            1,
+            "a marked application failure is not replayed"
+        );
+        assert_eq!(
+            error
+                .metadata()
+                .get(PREVIEW_EVIDENCE_ERROR_METADATA)
+                .unwrap(),
+            value
+        );
+    }
 }

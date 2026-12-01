@@ -22,6 +22,43 @@ pub(super) const ORPHAN_INVENTORY_DEADLINE: Duration = Duration::from_secs(20);
 /// How long a call waits before asking a busy orphan inventory again.
 const ORPHAN_INVENTORY_BUSY_RETRY: Duration = Duration::from_millis(200);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InventoryMode {
+    Live,
+    Diagnostic,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EvidenceError {
+    OrphanInventoryIncomplete,
+    NodeReadFailed,
+    RecheckRequired,
+}
+
+impl EvidenceError {
+    fn mark(self, mut status: Status) -> Status {
+        use pplx_space_rpc_contracts::drain_node_signals::*;
+        let value = match self {
+            Self::OrphanInventoryIncomplete => PREVIEW_ORPHAN_INVENTORY_INCOMPLETE,
+            Self::NodeReadFailed => PREVIEW_NODE_READ_FAILED,
+            Self::RecheckRequired => PREVIEW_RECHECK_REQUIRED,
+        };
+        status.metadata_mut().insert(
+            PREVIEW_EVIDENCE_ERROR_METADATA,
+            tonic::metadata::MetadataValue::from_static(value),
+        );
+        status
+    }
+
+    fn node_status(status: Status) -> Status {
+        if status.code() == tonic::Code::Internal {
+            Self::NodeReadFailed.mark(status)
+        } else {
+            status
+        }
+    }
+}
+
 /// What one pass of the drain read and decided.
 pub(super) struct DrainPass {
     pub(super) plan: DrainPlan,
@@ -44,17 +81,22 @@ pub(super) struct PlanReads {
 }
 
 impl PlanReads {
-    /// The reads with the drain's `work`, read before them, to plan from.
+    /// The reads with the drain's `work` to plan from. A pass reads the work
+    /// before the rows; a full preview's confirm pairs the first rows with a
+    /// disk reading taken after them, then re-reads the rows and requires
+    /// them unchanged ([`SandboxManagerService::finish_full_preview`]).
     pub(super) fn with_work(mut self, work: DrainWork) -> Self {
         self.inputs.running = work.running;
-        self.inputs.disk_headroom = work.disk_headroom;
+        // Full previews require a successful read before reaching this fallback.
+        self.inputs.disk_headroom = work.disk_headroom.unwrap_or(Some(0));
         self
     }
 }
 
 /// The drain's own work in flight and the cache disk's headroom, read before
-/// a pass reads the rows ([`SandboxManagerService::read_drain_work`]). It has
-/// no default, so a pass can't plan without it.
+/// a pass reads the rows ([`SandboxManagerService::read_drain_work`]); a full
+/// preview's confirm replaces the headroom with a reading taken after its
+/// orphan walk. It has no default, so a pass can't plan without it.
 #[derive(Clone, Debug)]
 pub(super) struct DrainWork {
     /// The drain's work in flight in this process, with what each action
@@ -63,7 +105,7 @@ pub(super) struct DrainWork {
     /// The bytes of cache disk the drain may commit to new snapshots
     /// ([`drain_disk_headroom`]); `None` when the node admits cache
     /// allocations without measuring.
-    pub(super) disk_headroom: Option<u64>,
+    pub(super) disk_headroom: Result<Option<u64>, Arc<DiskReadError>>,
 }
 
 impl SandboxManagerService {
@@ -159,33 +201,174 @@ impl SandboxManagerService {
         &self,
         request: Request<PreviewDrainNodeRequest>,
     ) -> Result<Response<PreviewDrainNodeResponse>, Status> {
+        self.preview_drain_node_with_work(
+            request,
+            self.read_drain_work(),
+            read_cache_disk_headroom(),
+        )
+        .await
+    }
+
+    /// A preview from `work`, read first. A full preview awaits
+    /// `confirm_disk` only after the orphan inventory walk, and plans its
+    /// receipt with that reading of the cache disk, not `work`'s; a cheap
+    /// preview never awaits it.
+    pub(super) async fn preview_drain_node_with_work(
+        &self,
+        request: Request<PreviewDrainNodeRequest>,
+        work: impl std::future::Future<Output = DrainWork>,
+        confirm_disk: impl std::future::Future<Output = Result<Option<u64>, Arc<DiskReadError>>>,
+    ) -> Result<Response<PreviewDrainNodeResponse>, Status> {
         // It changes nothing, but answers what a drain would find on the
         // whole node, so it takes the drain's authority.
         self.authorize_peer(&request, "PreviewDrainNode", ALLOW_NODE_DRAIN)?;
-        let PreviewDrainNodeRequest {} = request.into_inner();
-        self.refuse_preview_while_sealed()?;
-        let _preview = self.drain_actions.enter_preview()?;
+        let PreviewDrainNodeRequest {
+            include_orphan_inventory,
+        } = request.into_inner();
+        self.refuse_preview_while_sealed().map_err(|status| {
+            if include_orphan_inventory {
+                EvidenceError::node_status(status)
+            } else {
+                status
+            }
+        })?;
+        let _preview = self.drain_actions.enter_preview().map_err(|status| {
+            if include_orphan_inventory {
+                EvidenceError::RecheckRequired.mark(status)
+            } else {
+                status
+            }
+        })?;
         let timeout = self.drain_actions.call_timeout;
         // Tagged, so what the drain's scans log during a preview says it came
         // from one.
         let span = tracing::info_span!("drain_node_preview", preview = true);
-        let report = tokio::time::timeout(timeout, async {
-            // Not node-manager's orphan inventory: its scans are shared by
-            // every caller on the node and few, so a preview's could evict a
-            // drain call's or node-ctl's.
-            let work = self.read_drain_work().instrument(span.clone()).await;
-            span.in_scope(|| self.finish_preview(DrainScans::default(), work))
+        let response = tokio::time::timeout(timeout, async {
+            let work = work.instrument(span.clone()).await;
+            if include_orphan_inventory {
+                work.require_disk_read()?;
+                let first = self
+                    .read_plan_reads()
+                    .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
+                let seal = self.activation_seal.status();
+                let orphans = self
+                    .read_orphan_inventory_mode(InventoryMode::Diagnostic)
+                    .await
+                    .map_err(|status| EvidenceError::OrphanInventoryIncomplete.mark(status))?;
+                // The walk can take long enough for cache allocations to
+                // change the disk, so the receipt plans with a reading taken
+                // after it.
+                let disk = confirm_disk.instrument(span.clone()).await;
+                self.finish_full_preview(first, seal, orphans, work, disk)
+                    .map_err(EvidenceError::node_status)
+            } else {
+                let report = span.in_scope(|| self.finish_preview(DrainScans::default(), work))?;
+                Ok(PreviewDrainNodeResponse {
+                    report: Some(report),
+                    full_evidence: None,
+                })
+            }
         })
         .await
         .map_err(|_| {
-            Status::deadline_exceeded(format!(
+            let status = Status::deadline_exceeded(format!(
                 "the drain preview didn't finish within {}s",
                 timeout.as_secs()
-            ))
+            ));
+            if include_orphan_inventory {
+                EvidenceError::OrphanInventoryIncomplete.mark(status)
+            } else {
+                status
+            }
         })??;
-        Ok(Response::new(PreviewDrainNodeResponse {
-            report: Some(report),
-        }))
+        Ok(Response::new(response))
+    }
+
+    /// Confirm the same local planner evidence under artifact read locks, and
+    /// plan the receipt with `disk`, the cache disk read again after the
+    /// orphan inventory walk in place of `work`'s reading: a failed reading
+    /// fails the preview. The rows are read again after it, under the locks,
+    /// so the confirmed reads keep the drain's order: work, then disk, then
+    /// rows. The orphan inventory remains a bounded live walk, never an
+    /// atomic host snapshot.
+    pub(super) fn finish_full_preview(
+        &self,
+        first: PlanReads,
+        seal: ActivationSealStatus,
+        orphans: OrphanFindings,
+        work: DrainWork,
+        disk: Result<Option<u64>, Arc<DiskReadError>>,
+    ) -> Result<PreviewDrainNodeResponse, Status> {
+        use crate::proto::{DrainFindingCode, DrainPreviewEvidence};
+        self.refuse_preview_while_sealed()?;
+        let work = DrainWork {
+            disk_headroom: disk,
+            ..work
+        };
+        work.require_disk_read()?;
+        let guards = first
+            .rows
+            .iter()
+            .map(|row| {
+                self.write_gate
+                    .try_lock_for_read(&row.sandbox_id, write_gate::Reader::DrainConfirm)
+                    .ok_or_else(|| {
+                        EvidenceError::RecheckRequired
+                            .mark(Status::aborted("drain preview artifacts are busy; retry"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let again = self
+            .read_plan_reads()
+            .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
+        if first.rows != again.rows
+            || first.entered != again.entered
+            || first.inputs.local_only != again.inputs.local_only
+            || first.inputs.pending_backups != again.inputs.pending_backups
+            || first.inputs.active_uploads != again.inputs.active_uploads
+            || seal != self.activation_seal.status()
+            || work.running != self.drain_actions.running()
+        {
+            return Err(EvidenceError::RecheckRequired
+                .mark(Status::aborted("drain preview evidence changed; retry")));
+        }
+        self.refuse_preview_while_sealed()?;
+        drop(guards);
+        let ids = row_ids(&first.rows);
+        let mut findings: Vec<_> = orphans
+            .evidence
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|finding| {
+                !matches!(
+                    finding.code(),
+                    DrainFindingCode::OrphanCacheDir | DrainFindingCode::OrphanRunDir
+                ) || !finding
+                    .sandbox_id
+                    .as_ref()
+                    .is_some_and(|id| ids.contains(id))
+            })
+            .collect();
+        let reads = first.with_work(work);
+        let mut plan = plan_with_findings(&reads.rows, &reads.inputs, Some(&mut findings));
+        let evidence = DrainPreviewEvidence {
+            rows: reads.rows.iter().map(DrainRow::evidence).collect(),
+            findings,
+            orphan_inventory_coverage: orphans.coverage,
+        };
+        fold_scans(
+            &mut plan,
+            &ids,
+            DrainScans {
+                blocked: orphans.blocked,
+                orphan_dirs: orphans.dirs,
+            },
+            &seal,
+        );
+        Ok(PreviewDrainNodeResponse {
+            report: Some(report(plan, &reads.entered, &pool_member_ids(&reads.rows))),
+            full_evidence: Some(evidence),
+        })
     }
 
     /// What a drain call scans outside the rows: node-manager's orphan
@@ -203,13 +386,14 @@ impl SandboxManagerService {
     /// the rows: work that ends between the reads is never missed. The disk
     /// may count it twice, by the action's reservation and by the snapshot
     /// it left on the disk; the window counts its sandbox once, by the
-    /// action or by the upload it left in the rows. The only builder of a
-    /// [`DrainWork`] outside tests, so no pass plans without it.
+    /// action or by the upload it left in the rows. Outside tests, every
+    /// [`DrainWork`] starts here; a full preview's confirm only replaces its
+    /// headroom with a fresh reading.
     pub(super) async fn read_drain_work(&self) -> DrainWork {
         let running = self.drain_actions.running();
         DrainWork {
             running,
-            disk_headroom: read_disk_headroom().await,
+            disk_headroom: read_cache_disk_headroom().await,
         }
     }
 
@@ -436,14 +620,36 @@ impl SandboxManagerService {
     /// Read node-manager's whole orphan inventory, one page at a time,
     /// within [`ORPHAN_INVENTORY_DEADLINE`].
     async fn read_orphan_inventory(&self) -> OrphanFindings {
-        let mut findings = OrphanFindings::default();
+        self.read_orphan_inventory_mode(InventoryMode::Live)
+            .await
+            .unwrap_or_else(|error| OrphanFindings {
+                blocked: vec![error.message().to_owned()],
+                ..OrphanFindings::default()
+            })
+    }
+
+    async fn read_orphan_inventory_mode(
+        &self,
+        mode: InventoryMode,
+    ) -> Result<OrphanFindings, Status> {
+        let mut findings = OrphanFindings {
+            evidence: (mode == InventoryMode::Diagnostic).then(Vec::new),
+            ..OrphanFindings::default()
+        };
         let gateway_run_root = pplx_space_host_layout::paths::NET_GATEWAY_RUN_DIR;
         let read = async {
-            let mut client =
-                self.node_manager.connect().await.map_err(|error| {
-                    format!("can't reach node-manager's orphan inventory: {error}")
-                })?;
-            let mut page_token = String::new();
+            let mut client = self.node_manager.connect().await.map_err(|error| {
+                Status::unavailable(format!(
+                    "can't reach node-manager's orphan inventory: {error}"
+                ))
+            })?;
+            let mut page_token = match mode {
+                InventoryMode::Live => String::new(),
+                InventoryMode::Diagnostic => {
+                    pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START.to_owned()
+                }
+            };
+            let mut seen = BTreeSet::new();
             loop {
                 let page = match client
                     .list_orphan_candidates(
@@ -458,12 +664,44 @@ impl SandboxManagerService {
                     // answers a page asked while another caller's (an
                     // overlapping `:terminate` probe, or node-ctl) is served
                     // busy: ask again within the deadline.
-                    Err(status) if status.code() == tonic::Code::ResourceExhausted => {
+                    Err(status)
+                        if mode == InventoryMode::Live
+                            && status.code() == tonic::Code::ResourceExhausted =>
+                    {
                         tokio::time::sleep(ORPHAN_INVENTORY_BUSY_RETRY).await;
                         continue;
                     }
-                    Err(status) => return Err(format!("orphan inventory failed: {status}")),
+                    Err(status) if mode == InventoryMode::Diagnostic => return Err(status),
+                    Err(status) => {
+                        return Err(Status::new(
+                            status.code(),
+                            format!("orphan inventory failed: {status}"),
+                        ));
+                    }
                 };
+                if mode == InventoryMode::Diagnostic {
+                    if !page.warnings.is_empty()
+                        || (page.next_page_token.is_empty() && !page.complete)
+                    {
+                        return Err(Status::unavailable(
+                            "orphan inventory incomplete or warning-bearing",
+                        ));
+                    }
+                    if (!page.next_page_token.is_empty() && page.complete)
+                        || (!page.next_page_token.is_empty()
+                            && !seen.insert(page.next_page_token.clone()))
+                        || page.next_page_token
+                            == pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START
+                    {
+                        return Err(Status::data_loss("malformed orphan inventory page"));
+                    }
+                    if page.next_page_token.is_empty() {
+                        findings.coverage =
+                            Some(map_orphan_coverage(page.orphan_inventory_coverage)?);
+                    } else if page.orphan_inventory_coverage.is_some() {
+                        return Err(Status::data_loss("orphan coverage on nonterminal page"));
+                    }
+                }
                 classify_orphan_page(&page, gateway_run_root, &mut findings);
                 if page.next_page_token.is_empty() {
                     return Ok(());
@@ -471,16 +709,24 @@ impl SandboxManagerService {
                 page_token = page.next_page_token;
             }
         };
-        let failure = match tokio::time::timeout(ORPHAN_INVENTORY_DEADLINE, read).await {
-            Ok(Ok(())) => None,
-            Ok(Err(failure)) => Some(failure),
-            Err(_) => Some(format!(
-                "orphan inventory didn't finish within {}s",
-                ORPHAN_INVENTORY_DEADLINE.as_secs()
+        match tokio::time::timeout(ORPHAN_INVENTORY_DEADLINE, read).await {
+            Ok(Ok(())) => Ok(findings),
+            Ok(Err(error)) if mode == InventoryMode::Live => {
+                findings.blocked.push(error.message().to_owned());
+                Ok(findings)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) if mode == InventoryMode::Live => {
+                findings.blocked.push(format!(
+                    "orphan inventory didn't finish within {}s",
+                    ORPHAN_INVENTORY_DEADLINE.as_secs()
+                ));
+                Ok(findings)
+            }
+            Err(_) => Err(Status::deadline_exceeded(
+                "orphan inventory deadline exceeded",
             )),
-        };
-        findings.blocked.extend(failure);
-        findings
+        }
     }
 
     /// The reads every pass makes of the rows: every row, when each entered
@@ -585,26 +831,58 @@ impl SandboxManagerService {
     }
 }
 
-/// [`drain_disk_headroom`] of `/space/cache` as disk admission measures it;
-/// none when it can't be measured.
-async fn read_disk_headroom() -> Option<u64> {
-    use pplx_space_node_disk_admission::{CacheDiskAdmissionConfig, read_cache_disk_measurement};
-    let config = CacheDiskAdmissionConfig::from_env();
-    if !config.enabled {
-        return None;
+#[derive(Debug, thiserror::Error)]
+pub(super) enum DiskReadError {
+    #[error("can't measure the cache disk: {0}")]
+    Probe(#[from] pplx_space_node_disk_admission::CacheDiskProbeError),
+    #[error("the cache disk probe worker failed: {0}")]
+    Worker(#[from] tokio::task::JoinError),
+}
+
+impl DrainWork {
+    fn require_disk_read(&self) -> Result<(), Status> {
+        if let Err(error) = &self.disk_headroom {
+            let mut status = Status::internal(error.to_string());
+            status.set_source(error.clone());
+            return Err(EvidenceError::NodeReadFailed.mark(status));
+        }
+        Ok(())
     }
-    let measured = tokio::task::spawn_blocking(read_cache_disk_measurement).await;
-    Some(match measured {
-        Ok(Ok(measurement)) => drain_disk_headroom(config, measurement),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "node drain: can't measure the cache disk; no suspend starts");
-            0
-        }
-        Err(error) => {
-            tracing::warn!(%error, "node drain: the cache disk probe failed; no suspend starts");
-            0
-        }
-    })
+}
+
+/// The cache disk's headroom as the node's disk admission measures it
+/// ([`read_disk_headroom`]).
+async fn read_cache_disk_headroom() -> Result<Option<u64>, Arc<DiskReadError>> {
+    read_disk_headroom(
+        pplx_space_node_disk_admission::CacheDiskAdmissionConfig::from_env(),
+        pplx_space_node_disk_admission::read_cache_disk_measurement,
+    )
+    .await
+    .map_err(Arc::new)
+}
+
+/// `None` means explicitly disabled admission; an enabled failed probe is not
+/// evidence of a measured deficit. Live and cheap planning still reserve zero.
+pub(super) async fn read_disk_headroom(
+    config: pplx_space_node_disk_admission::CacheDiskAdmissionConfig,
+    probe: impl FnOnce() -> Result<
+        pplx_space_node_disk_admission::CacheDiskMeasurement,
+        pplx_space_node_disk_admission::CacheDiskProbeError,
+    > + Send
+    + 'static,
+) -> Result<Option<u64>, DiskReadError> {
+    if !config.enabled {
+        return Ok(None);
+    }
+    let measured = async {
+        let measurement = tokio::task::spawn_blocking(probe).await??;
+        Ok(Some(drain_disk_headroom(config, measurement)))
+    }
+    .await;
+    if let Err(error) = &measured {
+        tracing::warn!(%error, "node drain: cache disk read failed; no suspend starts");
+    }
+    measured
 }
 
 /// The pass of a call whose read of the rows failed with `reason`.
@@ -709,6 +987,7 @@ pub(super) fn report(
                 running: plan.started.contains(&wait.sandbox_id),
                 pool_member: pool_members.contains(&wait.sandbox_id),
                 reason: wait.reason(),
+                reason_code: wait.wait.reason_code() as i32,
                 sandbox_id: wait.sandbox_id,
             })
             .collect(),
@@ -718,4 +997,23 @@ pub(super) fn report(
             .map(|reason| DrainBlocked { reason })
             .collect(),
     }
+}
+
+// Decode explicitly: default/forward-unknown states cannot certify a full preview.
+fn map_orphan_coverage(
+    coverage: Option<pplx_space_node_mgr_client::proto::OrphanInventoryCoverage>,
+) -> Result<crate::proto::DrainOrphanInventoryCoverage, Status> {
+    use crate::proto::{DrainOrphanInventoryCoverage, DrainOrphanResourceState as Drain};
+    use pplx_space_node_mgr_client::proto::OrphanResourceState as Node;
+    let invalid = || Status::unavailable("orphan inventory coverage missing or invalid");
+    let coverage = coverage.ok_or_else(invalid)?;
+    let state = |value| match Node::try_from(value) {
+        Ok(Node::Enumerated) => Ok(i32::from(Drain::Enumerated)),
+        Ok(Node::Absent) => Ok(i32::from(Drain::Absent)),
+        Ok(Node::Unspecified) | Err(_) => Err(invalid()),
+    };
+    Ok(DrainOrphanInventoryCoverage {
+        gateway_run_dirs: state(coverage.gateway_run_dirs)?,
+        root_forward_chain: state(coverage.root_forward_chain)?,
+    })
 }
