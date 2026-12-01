@@ -7,7 +7,10 @@ use pplx_space_cluster_trigger_queue::ref_claims::{
 };
 use pplx_space_cluster_trigger_queue::{QueuedRefConflict, queue_node_reconcile_refs};
 use pplx_space_db_test_fixtures::try_pg_test_db;
-use pplx_space_node_model::NodeRole;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{
+    RegistryNodeUpdate, RegistryNodeWrite, register_node, update_registered_node,
+};
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{
@@ -303,6 +306,34 @@ async fn node_queue_lag_only_includes_ready_nodes() -> TestResult {
     )
     .await?;
     drop(conn);
+    // An operator took a Direct worker offline: the admin node update writes
+    // the requested state through the registry.
+    let offline_node_id = NodeId::new();
+    register_node(
+        &db.pool,
+        offline_node_id,
+        &RegistryNodeWrite {
+            address: Some("127.0.0.2"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    update_registered_node(
+        &db.pool,
+        offline_node_id,
+        SubstrateKind::Space,
+        &RegistryNodeUpdate {
+            address: None,
+            role: None,
+            state: Some("offline"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?
+    .ok_or("the Direct worker is registered")?;
     insert_queue_row(
         &db.pool,
         ready_node_id,
@@ -319,21 +350,31 @@ async fn node_queue_lag_only_includes_ready_nodes() -> TestResult {
         QueuedRef::Ready,
     )
     .await?;
-    backdate_queue_row(
+    insert_queue_row(
         &db.pool,
-        inactive_node_id,
-        "inactive",
-        Backdate {
-            requested_secs: Some(6 * 3600),
-            ..Backdate::default()
-        },
+        offline_node_id,
+        FACET_SANDBOX_DESIRED_STATE,
+        "offline",
+        QueuedRef::Ready,
     )
     .await?;
+    for (node_id, element) in [(inactive_node_id, "inactive"), (offline_node_id, "offline")] {
+        backdate_queue_row(
+            &db.pool,
+            node_id,
+            element,
+            Backdate {
+                requested_secs: Some(6 * 3600),
+                ..Backdate::default()
+            },
+        )
+        .await?;
+    }
 
     let claim_lag = lag_for(&db.pool, FACET_SANDBOX_DESIRED_STATE, QueueLagStage::Claim).await?;
     assert!(
         claim_lag < 60.0,
-        "inactive node ref inflated actionable lag to {claim_lag}s"
+        "a registered or offline node's ref inflated actionable lag to {claim_lag}s"
     );
     Ok(())
 }
