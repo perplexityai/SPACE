@@ -126,6 +126,11 @@ pub(crate) enum Fault {
     Unlistable,
 }
 
+/// The nft commands the fake answers, as [`FakeHost::commands`] records them.
+const SUBMIT: &str = "-j -f -";
+const LIST_TABLE: &str = "-j list table ip space_firewall_rules";
+const LIST_TABLES: &str = "-j list tables ip";
+
 pub(crate) type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
 pub(crate) fn hook(slot: &Hook, hook: impl FnOnce() + Send + 'static) {
@@ -145,7 +150,8 @@ pub(crate) struct FakeHost {
     pub(crate) tables: Mutex<HashMap<NamespaceIdentity, Vec<Value>>>,
     /// Each install's namespace and the table it submitted.
     installs: Mutex<Vec<(NamespaceIdentity, Vec<Value>)>>,
-    calls: Mutex<Vec<NamespaceIdentity>>,
+    /// Each nft run's namespace and arguments.
+    calls: Mutex<Vec<(NamespaceIdentity, String)>>,
     /// Fired once, after the next lookup.
     pub(crate) looked_up: Hook,
     /// Fired once, after the next install commits.
@@ -190,14 +196,24 @@ impl FakeHost {
     }
 
     pub(crate) fn calls(&self) -> Vec<NamespaceIdentity> {
-        self.calls.lock().unwrap().clone()
+        let calls = self.calls.lock().unwrap();
+        calls.iter().map(|(namespace, _)| *namespace).collect()
+    }
+
+    pub(crate) fn commands(&self) -> Vec<String> {
+        let calls = self.calls.lock().unwrap();
+        calls.iter().map(|(_, command)| command.clone()).collect()
     }
 
     /// nft's reply, or None once it timed out.
     pub(crate) fn reply(&self, netns: &File, args: &[&str], stdin: &[u8]) -> Option<Output> {
         let namespace = identity(netns.metadata()).unwrap();
-        self.calls.lock().unwrap().push(namespace);
-        if args == ["-j", "-f", "-"] {
+        let command = args.join(" ");
+        self.calls
+            .lock()
+            .unwrap()
+            .push((namespace, command.clone()));
+        if command == SUBMIT {
             let table = added(stdin);
             self.installs
                 .lock()
@@ -217,11 +233,12 @@ impl FakeHost {
             return Some(output(1, Vec::new()));
         }
         let table = self.tables.lock().unwrap().get(&namespace).cloned();
-        let table = table.unwrap_or_default();
-        let objects = match args {
-            ["-j", "list", "tables", "ip"] => table.into_iter().take(1).collect(),
-            ["-j", "list", "table", "ip", "space_firewall_rules"] => table,
-            other => panic!("unexpected nft {other:?}"),
+        let objects = match (command.as_str(), table) {
+            (LIST_TABLES, table) => table.into_iter().flatten().take(1).collect(),
+            (LIST_TABLE, Some(table)) => table,
+            // As nft does, fails to list an absent table.
+            (LIST_TABLE, None) => return Some(output(1, Vec::new())),
+            (other, _) => panic!("unexpected nft {other:?}"),
         };
         let metainfo = json!({"metainfo": {"json_schema_version": 1}});
         let objects: Vec<_> = std::iter::once(metainfo).chain(objects).collect();
@@ -461,14 +478,19 @@ async fn refusals_never_run_nft() {
     assert_eq!(host.calls(), []);
 }
 
-// Catches a skipped readback, a retry, or verification from nft's exit.
+// Catches a skipped readback, a retry, verification from nft's exit, or a
+// present table listed more than once.
 #[tokio::test]
 async fn submit_outcome_and_readback_are_reported_separately() {
-    for (fault, submitted, readback) in [
-        (Fault::Rejects, "rejected", "match"),
-        (Fault::TimesOut, "unknown", "match"),
-        (Fault::Drops, "committed", "mismatch"),
-        (Fault::Unlistable, "committed", "inconclusive"),
+    let (listed, fell_back) = (
+        &[SUBMIT, LIST_TABLE][..],
+        &[SUBMIT, LIST_TABLE, LIST_TABLES][..],
+    );
+    for (fault, submitted, readback, commands) in [
+        (Fault::Rejects, "rejected", "match", listed),
+        (Fault::TimesOut, "unknown", "match", listed),
+        (Fault::Drops, "committed", "mismatch", fell_back),
+        (Fault::Unlistable, "committed", "inconclusive", fell_back),
     ] {
         let (pool, _jobs) = pool(1);
         let (_dir, store) = store(Some(12));
@@ -491,7 +513,7 @@ async fn submit_outcome_and_readback_are_reported_separately() {
         assert_eq!(observed, (submitted, readback), "{fault:?}");
         assert_eq!(attempt.verified(), readback == "match", "{fault:?}");
         assert_eq!(host.installs().len(), 1, "{fault:?}: submitted once");
-        assert!(host.calls().len() > 1, "{fault:?}: read back");
+        assert_eq!(host.commands(), commands, "{fault:?}");
     }
 }
 

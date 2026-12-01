@@ -36,9 +36,9 @@ async fn a_round_is_observed_once_and_never_recreated() {
     let observation = round_7.answer.as_ref().unwrap();
     assert!(observation.census.complete(), "{observation:?}");
     assert_eq!(outcomes(&round_7), [SlotOutcome::Verified; 2]);
-    // Two listings for each slot.
+    // One listing for each slot.
     let swept = calls();
-    assert_eq!(swept - before, 4);
+    assert_eq!(swept - before, 2);
 
     let idle = bound.namespaces[1];
     bound
@@ -86,7 +86,7 @@ async fn a_round_is_observed_once_and_never_recreated() {
     );
     // Every round from 9 to 18 but 10.
     let evicted = calls();
-    assert_eq!(evicted - through_8, 9 * 4);
+    assert_eq!(evicted - through_8, 9 * 2);
     assert_eq!(refused(12, 10), Some(RoundRefused::Stale));
     let kept = bounded(sync.observe(pool, NODE, 12, 11).unwrap()).await;
     assert!(Arc::ptr_eq(&kept, &queued[1]));

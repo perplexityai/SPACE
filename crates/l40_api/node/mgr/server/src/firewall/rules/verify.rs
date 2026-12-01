@@ -33,25 +33,27 @@ pub(crate) fn verify_with(
     nft: &Nft<'_>,
 ) -> Verification {
     let list = |args: &[&str]| nft(netns, args, &[], crate::host_command::PROBE_BUDGET);
-    observed(revision, list(&["-j", "list", "tables", FAMILY]), || {
-        list(&["-j", "list", "table", FAMILY, TABLE])
-    })
+    observed(
+        revision,
+        list(&["-j", "list", "table", FAMILY, TABLE]),
+        || list(&["-j", "list", "tables", FAMILY]),
+    )
 }
 
-/// Lists the table only once the family's tables include it, so an absent
-/// table is told apart from a failed command without reading nft's errors.
+/// Lists the family's tables only when the owned table can't be listed, so an
+/// absent table is told apart from a failed command without reading nft's
+/// errors, and a present table costs one nft run.
 fn observed(
     revision: &FirewallRuleRevision,
-    tables: io::Result<Output>,
-    table: impl FnOnce() -> io::Result<Output>,
+    table: io::Result<Output>,
+    tables: impl FnOnce() -> io::Result<Output>,
 ) -> Verification {
-    let checked = stdout(tables)
-        .and_then(|tables| owned_table_listed(&tables))
-        .and_then(|listed| {
-            if listed {
-                stdout(table())
-            } else {
-                Err(mismatch(format!("no table {FAMILY} {TABLE}")))
+    let checked = stdout(table)
+        .map_err(|failed| {
+            match stdout(tables()).and_then(|tables| owned_table_listed(&tables)) {
+                Ok(false) => mismatch(format!("no table {FAMILY} {TABLE}")),
+                // Listed, or unreadable too: only the first failure says why.
+                Ok(true) | Err(_) => failed,
             }
         })
         .and_then(|table| check(revision, &table));
