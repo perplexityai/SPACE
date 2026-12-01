@@ -252,6 +252,7 @@ pub async fn in_owner_scope(
              SELECT 1 FROM public_operations op
              LEFT JOIN users actor ON actor.id = op.actor_user_id
              WHERE op.org_id = $1 AND op.operation_id = $2
+               AND op.kind <> $4
                AND ($3::UUID IS NULL OR op.api_product = 'native')
                AND (($3::UUID IS NOT NULL AND op.actor_user_id = $3)
                  OR ($3::UUID IS NULL AND
@@ -261,6 +262,7 @@ pub async fn in_owner_scope(
     .bind(org_id)
     .bind(operation_id.as_uuid())
     .bind(subject_id)
+    .bind(OperationKind::ArchiveSandbox.as_str())
     .fetch_one(executor.into_sqlx())
     .await?)
 }
@@ -500,8 +502,8 @@ pub async fn list_admin(
     .collect())
 }
 
-/// Whether `operation_id` exists in `org_id`.
-pub async fn exists_in_org(
+/// Whether `operation_id` is visible to public readers in `org_id`.
+pub async fn public_exists_in_org(
     executor: impl Executor<'_>,
     org_id: OrgId,
     operation_id: OperationId,
@@ -510,11 +512,12 @@ pub async fn exists_in_org(
         "SELECT EXISTS(
              SELECT 1
              FROM public_operations
-             WHERE org_id = $1 AND operation_id = $2
+             WHERE org_id = $1 AND operation_id = $2 AND kind <> $3
          )"
     ))
     .bind(org_id)
     .bind(operation_id.as_uuid())
+    .bind(OperationKind::ArchiveSandbox.as_str())
     .fetch_one(executor.into_sqlx())
     .await?)
 }

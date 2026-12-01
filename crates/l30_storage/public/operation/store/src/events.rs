@@ -2,7 +2,7 @@
 
 use pplx_space_accounts::OrgId;
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_public_api::{OperationId, PublicOperationEventType};
+use pplx_space_public_api::{OperationId, OperationKind, PublicOperationEventType};
 use pplx_space_sql_locator::sql;
 use sqlx::{FromRow, types::Json};
 use time::OffsetDateTime;
@@ -66,6 +66,7 @@ pub async fn list_for_targets_after(
          WHERE o.org_id = $1
            AND o.target_type = 'sandbox'
            AND o.target_id = ANY($2)
+           AND o.kind <> $7
            AND (e.created_at, e.operation_id, e.sequence) > ($3, $4, $5)
          ORDER BY e.created_at ASC, e.operation_id ASC, e.sequence ASC
          LIMIT $6"
@@ -76,6 +77,7 @@ pub async fn list_for_targets_after(
     .bind(after.operation_id)
     .bind(after.sequence)
     .bind(limit)
+    .bind(OperationKind::ArchiveSandbox.as_str())
     .fetch_all(executor.into_sqlx())
     .await?)
 }
@@ -97,6 +99,7 @@ pub async fn list_recent_for_targets(
              WHERE o.org_id = $1
                AND o.target_type = 'sandbox'
                AND o.target_id = ANY($2)
+               AND o.kind <> $4
              ORDER BY e.created_at DESC, e.operation_id DESC, e.sequence DESC
              LIMIT $3
          ) recent
@@ -105,6 +108,7 @@ pub async fn list_recent_for_targets(
     .bind(org_id)
     .bind(target_ids)
     .bind(limit)
+    .bind(OperationKind::ArchiveSandbox.as_str())
     .fetch_all(executor.into_sqlx())
     .await?)
 }
