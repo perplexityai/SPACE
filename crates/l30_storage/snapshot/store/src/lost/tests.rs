@@ -11,7 +11,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    FailedUpload, fail_inflight_uploads_from_gone_node, fail_quiet_full_uploads_from_node,
+    FailedUpload, fail_inflight_uploads_from_gone_node, fail_quiet_disk_uploads_from_node,
+    fail_quiet_full_uploads_from_node, fail_quiet_non_fork_uploads, lock_creating_non_fork_uploads,
 };
 
 const SETTLE: Duration = Duration::from_mins(10);
@@ -210,6 +211,74 @@ async fn fail_quiet_full_uploads_from_node_fails_only_the_nodes_dead_uploads() -
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn lock_and_fail_quiet_disk_uploads_from_node_act_only_on_the_nodes_dead_disk_uploads()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (gone, live) = (NodeId::new(), NodeId::new());
+    let (lost, bystander) = (insert_sandbox(pool).await?, insert_sandbox(pool).await?);
+
+    let (mut sweep, mut qf, mut qd) = (Vec::new(), None, None);
+    for &kind in SnapshotKind::all() {
+        for st in every_state() {
+            let id = insert_snapshot(pool, lost, gone, kind, st, QUIET, None).await?;
+            if (kind, st) == (SnapshotKind::Full, SnapshotState::Creating) {
+                qf = Some(id);
+            }
+            let flips = (kind, st) == (SnapshotKind::Disk, SnapshotState::Creating);
+            qd = flips.then_some(id).or(qd);
+            sweep.push((id, if flips { SnapshotState::Failed } else { st }.as_str()));
+        }
+    }
+    let (dk, cr, hr) = (
+        SnapshotKind::Disk,
+        SnapshotState::Creating,
+        Duration::from_hours(1),
+    );
+    let disk = |s, n, a, h| insert_snapshot(pool, s, n, dk, cr, a, h);
+    let [fresh, hb, stale_hb, on, os] = [
+        disk(lost, gone, FRESH, None).await?,
+        disk(lost, gone, hr, Some(FRESH)).await?,
+        disk(lost, gone, hr, Some(QUIET)).await?,
+        disk(lost, live, QUIET, None).await?,
+        disk(bystander, gone, QUIET, None).await?,
+    ];
+    let of = insert_snapshot(pool, lost, live, SnapshotKind::Full, cr, QUIET, None).await?;
+    let (nq, fk) = (SnapshotId::new(), SnapshotId::new());
+    sqlx::query(sql!("INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, source_node_id, local_artifact_id, artifact_kind, artifact_origin) VALUES ($1, $3, 'disk', 'creating', NOW() - make_interval(secs => $4), NULL, NULL, NULL, NULL), ($2, $3, 'disk', 'creating', NOW() - make_interval(secs => $4), NULL, space_uuid_v7(), 'disk', 'fork')")).bind(nq).bind(fk).bind(lost).bind(QUIET.as_secs_f64()).execute(pool).await?;
+    let mut exp_locked = vec![qf.unwrap(), qd.unwrap(), fresh, hb, stale_hb, on, of, nq];
+    exp_locked.sort_by_key(|id| id.as_uuid());
+
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        lock_creating_non_fork_uploads(&mut *tx, &[lost]).await?,
+        exp_locked
+    );
+    fail_quiet_disk_uploads_from_node(&mut *tx, gone, &[lost], SETTLE).await?;
+    tx.commit().await?;
+    for (id, exp) in sweep
+        .into_iter()
+        .chain([(stale_hb, "failed"), (nq, "failed")])
+        .chain([fresh, hb, on, of, os, fk].map(|i| (i, "creating")))
+    {
+        assert_eq!(snapshot_state(pool, id).await?, exp, "{id}");
+    }
+    let mut tx2 = pool.begin().await?;
+    fail_quiet_non_fork_uploads(&mut *tx2, &[lost], SETTLE).await?;
+    tx2.commit().await?;
+    for (id, exp) in [qf.unwrap(), on, of]
+        .map(|i| (i, "failed"))
+        .into_iter()
+        .chain([fresh, hb, os, fk].map(|i| (i, "creating")))
+    {
+        assert_eq!(snapshot_state(pool, id).await?, exp, "{id}");
+    }
+    Ok(())
+}
+
 const GONE_UID: &str = "uid-gone";
 const REASON: &str = "the upload worker died with the instance";
 
@@ -273,9 +342,17 @@ async fn fail_inflight_uploads_from_gone_node_fails_the_nodes_creating_full_uplo
     let ready = insert(gone, SnapshotKind::Full, SnapshotState::Ready).await?;
     let other_node = insert(live, SnapshotKind::Full, SnapshotState::Creating).await?;
     let disk = insert(gone, SnapshotKind::Disk, SnapshotState::Creating).await?;
+    let (fl, cr, m1, m5) = (
+        SnapshotKind::Full,
+        SnapshotState::Creating,
+        Duration::from_mins(1),
+        Duration::from_mins(5),
+    );
+    let in_settle = insert_snapshot(pool, sandbox, gone, fl, cr, m1, None).await?;
+    let hb_in_settle = insert_snapshot(pool, sandbox, gone, fl, cr, QUIET, Some(m1)).await?;
 
     let mut failed =
-        fail_inflight_uploads_from_gone_node(pool, gone, Some(GONE_UID), REASON).await?;
+        fail_inflight_uploads_from_gone_node(pool, gone, Some(GONE_UID), REASON, m5).await?;
     failed.sort_by_key(|row| row.snapshot_id.as_uuid());
     let mut expected = vec![
         FailedUpload {
@@ -302,10 +379,12 @@ async fn fail_inflight_uploads_from_gone_node_fails_the_nodes_creating_full_uplo
     );
     assert_eq!(snapshot_state(pool, ready).await?, "ready");
     assert_eq!(snapshot_state(pool, other_node).await?, "creating");
-    assert_eq!(
-        snapshot_state_and_reason(pool, disk).await?,
-        ("creating".to_owned(), None)
-    );
+    for id in [disk, in_settle, hb_in_settle] {
+        assert_eq!(
+            snapshot_state_and_reason(pool, id).await?,
+            ("creating".to_owned(), None)
+        );
+    }
     Ok(())
 }
 
@@ -333,9 +412,10 @@ async fn fail_inflight_uploads_from_gone_node_changes_nothing_when_its_guards_re
     )
     .await?;
     let untouched = ("creating".to_owned(), None);
+    let z = Duration::ZERO;
 
     for observed in [Some("uid-replacement"), None] {
-        let failed = fail_inflight_uploads_from_gone_node(pool, node, observed, REASON).await?;
+        let failed = fail_inflight_uploads_from_gone_node(pool, node, observed, REASON, z).await?;
         assert!(failed.is_empty(), "observed uid {observed:?}");
         assert_eq!(snapshot_state_and_reason(pool, upload).await?, untouched);
     }
@@ -346,7 +426,8 @@ async fn fail_inflight_uploads_from_gone_node_changes_nothing_when_its_guards_re
     .bind(node)
     .execute(pool)
     .await?;
-    let failed = fail_inflight_uploads_from_gone_node(pool, node, Some(GONE_UID), REASON).await?;
+    let failed =
+        fail_inflight_uploads_from_gone_node(pool, node, Some(GONE_UID), REASON, z).await?;
     assert!(failed.is_empty(), "a node no longer draining");
     assert_eq!(snapshot_state_and_reason(pool, upload).await?, untouched);
 
@@ -362,7 +443,7 @@ async fn fail_inflight_uploads_from_gone_node_changes_nothing_when_its_guards_re
     )
     .await?;
     let failed =
-        fail_inflight_uploads_from_gone_node(pool, unregistered, Some(GONE_UID), REASON).await?;
+        fail_inflight_uploads_from_gone_node(pool, unregistered, Some(GONE_UID), REASON, z).await?;
     assert!(failed.is_empty(), "a node with no row");
     assert_eq!(
         snapshot_state_and_reason(pool, orphan_upload).await?,

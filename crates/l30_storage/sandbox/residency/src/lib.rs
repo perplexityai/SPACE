@@ -301,6 +301,22 @@ pub fn resident_lifecycle_strs() -> Vec<&'static str> {
         .collect()
 }
 
+/// Wire forms of the lifecycles `node_drain`'s gone-node bulk-fail may flip to
+/// `failed` once both Kubernetes and EC2 confirm the worker is terminated:
+/// [`RESIDENT_LIFECYCLES`], plus [`SandboxLifecycle::Stopped`] when
+/// `include_stopped` (`SPACE_NODE_DRAIN_FAIL_GONE_NODE_STOPPED_RESIDENTS`) is
+/// enabled. `created` holds no bytes on the worker and is released back to
+/// `unplaced` instead of failed; `suspended`, `deleting`, `quarantined`, and
+/// `failed` stay excluded too.
+pub fn gone_node_failable_resident_lifecycle_strs(include_stopped: bool) -> Vec<&'static str> {
+    RESIDENT_LIFECYCLES
+        .iter()
+        .copied()
+        .chain(include_stopped.then_some(SandboxLifecycle::Stopped))
+        .map(SandboxLifecycle::as_str)
+        .collect()
+}
+
 /// Boolean SQL fragment: TRUE iff `{sandbox_alias}.lifecycle` is one of
 /// [`RESIDENT_LIFECYCLES`].
 ///
@@ -768,6 +784,38 @@ pub fn node_unreferenced(node_param: &str, name_param: &str) -> String {
               WHERE active
                 AND k8s_node_name = {name_param}
          )"
+    )
+}
+
+/// Boolean SQL fragment: TRUE iff `sandbox_alias` has an active Kubernetes
+/// execution bound (`k8s_node_name IS NOT NULL`) to a worker other than `node_id_param`.
+pub fn active_execution_bound_elsewhere(sandbox_alias: &str, node_id_param: &str) -> String {
+    format!(
+        "EXISTS (
+            SELECT 1 FROM sandbox_k8s_executions e
+             WHERE e.sandbox_id = {sandbox_alias}.id AND e.active AND e.k8s_node_name IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM node_k8s nk
+                    WHERE nk.node_id = {node_id_param} AND nk.k8s_node_name = e.k8s_node_name
+               )
+        )"
+    )
+}
+
+/// Boolean SQL fragment: TRUE iff `sandbox_alias` has an `active` Kubernetes
+/// execution holding an unexpired non-`'created'` `activation_attempt_id`
+/// (sparing a live start or wake while releasing cold-create `'created'`
+/// claims and expired or unleased legacy attempts).
+pub fn active_inflight_start_execution_exists(sandbox_alias: &str) -> String {
+    let created = SandboxLifecycle::Created.as_str();
+    format!(
+        "EXISTS (
+            SELECT 1 FROM sandbox_k8s_executions e
+             WHERE e.sandbox_id = {sandbox_alias}.id AND e.active
+               AND e.activation_attempt_id IS NOT NULL
+               AND e.activation_attempt_target_state IS DISTINCT FROM '{created}'
+               AND e.activation_attempt_expires_at > NOW()
+        )"
     )
 }
 

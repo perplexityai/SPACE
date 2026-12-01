@@ -839,10 +839,12 @@ pub async fn run_reconcilers(
                 "resolved node-census residency evidence for drain + terminate gates"
             );
             let node_drain_config = node_drain::ReconcilerConfig::from_env();
-            // Read `enabled` once: `node_drain_config` is consumed by
-            // the spawn arms below and re-read by the drained-node
-            // terminator gate that follows the match.
+            // Read `enabled` and `fail_gone_node_stopped_residents` once:
+            // `node_drain_config` is consumed by the spawn arms below and
+            // re-read by the drained-node terminator wiring that follows.
             let node_drain_enabled = node_drain_config.enabled;
+            let fails_gone_node_stopped_residents =
+                node_drain_config.fail_gone_node_stopped_residents;
             // Read the switch once, for both of v1's loops below.
             let drain_writers =
                 DrainWriters::from_environment(&pplx_space_env_vars::ProcessEnvironment);
@@ -887,6 +889,7 @@ pub async fn run_reconcilers(
                 tracing::info!(
                     evacuate_stopped_residents = evacuates_stopped_residents,
                     replace_stopped_evacuations = node_drain_config.replace_stopped_evacuations,
+                    fail_gone_node_stopped_residents = fails_gone_node_stopped_residents,
                     "resolved stopped-resident evacuation for the node-drain reconciler"
                 );
             }
@@ -936,6 +939,7 @@ pub async fn run_reconcilers(
                         evacuates_stopped_residents,
                         node_drain_config.replace_stopped_evacuations,
                     )
+                    .with_fail_gone_node_stopped_residents(fails_gone_node_stopped_residents)
                 });
                 match (node_drain_sink, backend) {
                     // Logged above: the switch is on, and v1's loop doesn't start.
@@ -1135,7 +1139,11 @@ pub async fn run_reconcilers(
             // v1's writer of `drained` rows: not started with the switch on.
             if drain_writers.runs_v1() {
                 let drained_terminator_sink =
-                    drained_node_terminator::NodeDbStore::new(pool.clone(), residency_evidence);
+                    drained_node_terminator::NodeDbStore::with_fail_gone_node_stopped_residents(
+                        pool.clone(),
+                        residency_evidence,
+                        fails_gone_node_stopped_residents,
+                    );
                 let drained_annotation_lookup = drained_node_terminator::KubeAnnotationLookup::new(
                     pool.clone(),
                     kube.k8s.client.clone(),

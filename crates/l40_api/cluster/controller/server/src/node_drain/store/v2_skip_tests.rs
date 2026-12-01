@@ -355,9 +355,10 @@ impl Writer {
             }
             Self::GoneNodeFail => {
                 sandbox_on(pool, node_id, "started", None).await?;
-                !pplx_space_sandbox_store::drain::fail_resident_sandboxes_on_gone_node(
+                !crate::gone_node_write_off::fail_gone_node_residents_tx(
                     pool,
                     node_id,
+                    "draining",
                     &["started"],
                     Some(UID),
                 )
@@ -405,6 +406,7 @@ impl Writer {
                     node_id,
                     Some(UID),
                     "the node is gone",
+                    std::time::Duration::ZERO,
                 )
                 .await?
                 .is_empty()

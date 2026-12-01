@@ -2,19 +2,23 @@
 //! as lost because the node holding their only copy is gone, and the scan
 //! that finds the `started` ones ([`started_lost_candidates`]).
 
-use pplx_space_accounts::NodeId;
-use pplx_space_node_model::SubstrateKind;
-use pplx_space_sandbox_model::SandboxId;
-
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use pplx_space_sandbox_portability::{
     inflight_suspend_upload_from_other_node_exists, snapshot_durable_for_source_release,
     started_restore_source_absent,
 };
+use pplx_space_sandbox_residency::{
+    active_execution_bound_elsewhere, active_inflight_start_execution_exists,
+};
 use pplx_space_sql_locator::sql;
+use uuid::Uuid;
 
 /// Quiet period a same-node `creating` snapshot row must have sat without a
 /// worker heartbeat (`COALESCE(last_attempt_at, timestamp)`) before the
@@ -188,7 +192,11 @@ where
 ///
 /// Guarded only by `lifecycle = 'failed'`: the caller flips the rows in the
 /// same transaction and holds their locks.
-async fn release_lost_placement<C>(tx: &mut C, ids: &[SandboxId]) -> Result<(), DbError>
+async fn release_lost_placement<C>(
+    tx: &mut C,
+    node_id: NodeId,
+    ids: &[SandboxId],
+) -> Result<(), DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
@@ -197,9 +205,11 @@ where
             SET placement = 'unplaced',
                 active_node_id = NULL
           WHERE id = ANY($1)
-            AND lifecycle = 'failed'"
+            AND lifecycle = 'failed'
+            AND (active_node_id IS NULL OR active_node_id = $2)"
     ))
     .bind(ids)
+    .bind(node_id)
     .execute(tx.into_sqlx())
     .await?;
     Ok(())
@@ -244,18 +254,35 @@ where
     .await?;
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
-            SET active = FALSE,
-                state = 'forgotten',
-                pod_ip = NULL,
-                terminated_at = COALESCE(terminated_at, NOW()),
-                updated_at = NOW()
-          WHERE sandbox_id = ANY($1)
-            AND active"
+            SET active = FALSE, state = 'forgotten', pod_ip = NULL,
+                terminated_at = COALESCE(terminated_at, NOW()), updated_at = NOW()
+          WHERE sandbox_id = ANY($1) AND active
+            AND (k8s_node_name IS NULL OR EXISTS (
+                SELECT 1 FROM node_k8s nk
+                 WHERE nk.node_id = $2 AND nk.k8s_node_name = sandbox_k8s_executions.k8s_node_name
+            ))"
     ))
     .bind(ids)
+    .bind(node_id)
     .execute((&mut *tx).into_sqlx())
     .await?;
-    release_lost_placement(tx, ids).await
+    release_lost_placement(&mut *tx, node_id, ids).await?;
+    let slot_cleanup_ids: Vec<SandboxId> = sqlx::query_scalar(sql!(
+        "SELECT s.id FROM sandboxes s
+          WHERE s.id = ANY($1) AND s.lifecycle = 'failed' AND s.active_node_id IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = s.id AND e.active
+            )"
+    ))
+    .bind(ids)
+    .fetch_all((&mut *tx).into_sqlx())
+    .await?;
+    pplx_space_cluster_pool::WarmPoolStore::delete_claimed_slots_for_retired_executions(
+        tx,
+        &slot_cleanup_ids,
+    )
+    .await?;
+    Ok(())
 }
 
 /// `$1` = node id, `$2` = the kube uid observed at the EC2 cross-check,
@@ -314,11 +341,13 @@ pub fn mark_unrecoverable_sandboxes_lost_query() -> String {
     let durable = snapshot_durable_for_source_release("sandboxes");
     let inflight_from_other_node =
         inflight_suspend_upload_from_other_node_exists("sandboxes", "$1");
+    let bound_elsewhere = active_execution_bound_elsewhere("sandboxes", "$1");
     format!(
         "UPDATE sandboxes
             SET lifecycle = 'failed'
           WHERE lifecycle = 'suspended'
             AND target_node_id = $1
+            AND (sandboxes.active_node_id IS NULL OR sandboxes.active_node_id = $1)
             -- Settle guard on same-node creating uploads ($4 = quiet
             -- seconds, see DEAD_UPLOAD_SETTLE): EC2 'terminated' proves the
             -- worker is dead but not that a READY finalize for already-
@@ -344,6 +373,7 @@ pub fn mark_unrecoverable_sandboxes_lost_query() -> String {
             AND id = ANY($3)
             AND NOT {durable}
             AND NOT {inflight_from_other_node}
+            AND NOT {bound_elsewhere}
             AND EXISTS (
                 SELECT 1 FROM nodes
                 WHERE id = $1 AND drain_phase = 'drained' AND managed_by = $5
@@ -370,12 +400,15 @@ pub fn mark_unrecoverable_sandboxes_lost_query() -> String {
 /// nothing else: the durability check is a sublink.
 static LOCK_UNRECOVERABLE_CANDIDATES: LazyLock<String> = LazyLock::new(|| {
     let durable = snapshot_durable_for_source_release("s");
+    let bound_elsewhere = active_execution_bound_elsewhere("s", "$1");
     sql!(format!(
         "SELECT s.id
            FROM sandboxes s
           WHERE s.lifecycle = 'suspended'
             AND s.target_node_id = $1
+            AND (s.active_node_id IS NULL OR s.active_node_id = $1)
             AND NOT (SELECT {durable})
+            AND NOT (SELECT {bound_elsewhere})
           ORDER BY s.id
           FOR UPDATE"
     ))
@@ -446,6 +479,167 @@ where
             .fetch_all(tx.into_sqlx())
             .await?,
     )
+}
+
+/// Release unmarked Kubernetes `created` residents (which hold no bytes on the
+/// worker) from a confirmed-gone node in `drain_phase` (`'draining'` or
+/// `'drained'`), unplacing them and retiring any dead-worker active executions
+/// as `'forgotten'`. Open tx required.
+pub async fn release_created_residents_on_gone_node<C>(
+    tx: &mut C,
+    node_id: NodeId,
+    drain_phase: &str,
+    expected_uid: Option<&str>,
+) -> Result<(Vec<SandboxId>, bool), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    static CLAIM_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let inflight_start = active_inflight_start_execution_exists("s");
+        let bound_elsewhere = active_execution_bound_elsewhere("s", "$1");
+        sql!(format!(
+            "SELECT s.id FROM sandboxes s
+              WHERE s.active_node_id = $1 AND s.managed_by = $2
+                AND s.lifecycle = 'created' AND s.evacuation_restore_target IS NULL
+                AND NOT (SELECT {inflight_start})
+                AND NOT (SELECT {bound_elsewhere})
+              ORDER BY s.id FOR UPDATE SKIP LOCKED"
+        ))
+    });
+    static ELIGIBLE_REMAINS_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let inflight_start = active_inflight_start_execution_exists("s");
+        let bound_elsewhere = active_execution_bound_elsewhere("s", "$1");
+        sql!(format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM sandboxes s
+                 WHERE s.active_node_id = $1 AND s.managed_by = $2
+                   AND s.lifecycle = 'created' AND s.evacuation_restore_target IS NULL
+                   AND NOT (SELECT {inflight_start})
+                   AND NOT (SELECT {bound_elsewhere})
+            )"
+        ))
+    });
+    static RELEASE_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let inflight_start = active_inflight_start_execution_exists("s");
+        let bound_elsewhere = active_execution_bound_elsewhere("s", "$1");
+        sql!(format!(
+            "UPDATE sandboxes s
+                SET placement = 'unplaced', active_node_id = NULL, target_node_id = NULL,
+                    placement_changed_at = NULL
+              WHERE s.id = ANY($3) AND s.active_node_id = $1 AND s.managed_by = $5
+                AND s.lifecycle = 'created' AND s.evacuation_restore_target IS NULL
+                AND NOT {inflight_start}
+                AND NOT {bound_elsewhere}
+                AND NOT EXISTS (
+                    SELECT 1 FROM sandbox_k8s_executions e
+                     WHERE e.sandbox_id = s.id AND e.active AND NOT (e.id = ANY($6))
+                )
+                AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $4 AND drain_engine IS NULL AND managed_by = $5)
+                AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $2)
+              RETURNING s.id"
+        ))
+    });
+    static LOCK_EXECS_QUERY: LazyLock<String> = LazyLock::new(|| {
+        sql!(
+            "SELECT id, sandbox_id, generation, activation_attempt_id, pod_uid, route_activation_id
+               FROM sandbox_k8s_executions
+              WHERE sandbox_id = ANY($1) AND active
+              ORDER BY sandbox_id, id FOR UPDATE SKIP LOCKED"
+                .to_string()
+        )
+    });
+
+    let claimed: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(CLAIM_QUERY.as_str()))
+        .bind(node_id)
+        .bind(SubstrateKind::Kubernetes)
+        .fetch_all((&mut *tx).into_sqlx())
+        .await?;
+    if claimed.is_empty() {
+        let remaining: bool =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(ELIGIBLE_REMAINS_QUERY.as_str()))
+                .bind(node_id)
+                .bind(SubstrateKind::Kubernetes)
+                .fetch_one((&mut *tx).into_sqlx())
+                .await?;
+        return Ok((Vec::new(), !remaining));
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct LockedActiveExecution {
+        id: Uuid,
+        sandbox_id: SandboxId,
+        generation: i64,
+        activation_attempt_id: Option<SandboxActivationAttemptId>,
+        pod_uid: Option<String>,
+        route_activation_id: Option<SandboxActivationAttemptId>,
+    }
+
+    let locked_rows: Vec<LockedActiveExecution> =
+        sqlx::query_as(sqlx::AssertSqlSafe(LOCK_EXECS_QUERY.as_str()))
+            .bind(&claimed)
+            .fetch_all((&mut *tx).into_sqlx())
+            .await?;
+    let locked_exec_ids: Vec<Uuid> = locked_rows.iter().map(|r| r.id).collect();
+    let mut locked_by_sandbox: HashMap<SandboxId, Vec<LockedActiveExecution>> = HashMap::new();
+    for row in locked_rows {
+        locked_by_sandbox
+            .entry(row.sandbox_id)
+            .or_default()
+            .push(row);
+    }
+
+    let released: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(RELEASE_QUERY.as_str()))
+        .bind(node_id)
+        .bind(expected_uid)
+        .bind(&claimed)
+        .bind(drain_phase)
+        .bind(SubstrateKind::Kubernetes)
+        .bind(&locked_exec_ids)
+        .fetch_all((&mut *tx).into_sqlx())
+        .await?;
+    if !released.is_empty() {
+        sqlx::query(sql!(
+            "DELETE FROM node_local_backup_pending WHERE node_id = $1 AND sandbox_id = ANY($2)"
+        ))
+        .bind(node_id)
+        .bind(&released)
+        .execute((&mut *tx).into_sqlx())
+        .await?;
+        pplx_space_cluster_pool::WarmPoolStore::delete_claimed_slots_for_retired_executions(
+            &mut *tx, &released,
+        )
+        .await?;
+        for sandbox_id in &released {
+            if let Some(execs) = locked_by_sandbox.get(sandbox_id) {
+                for exec in execs {
+                    let fence = crate::k8s_executions::retire::ExecutionFence {
+                        generation: Some(exec.generation),
+                        activation_attempt_id: exec.activation_attempt_id,
+                        pod_uid: exec
+                            .pod_uid
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                        route_activation_id: exec.route_activation_id,
+                    };
+                    crate::k8s_executions::retire::finish_fenced(
+                        &mut *tx,
+                        *sandbox_id,
+                        fence,
+                        "forgotten",
+                    )
+                    .await?;
+                }
+            }
+            crate::port_exposures::invalidate_open_observations(&mut *tx, *sandbox_id).await?;
+        }
+    }
+    let remaining: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(ELIGIBLE_REMAINS_QUERY.as_str()))
+        .bind(node_id)
+        .bind(SubstrateKind::Kubernetes)
+        .fetch_one((&mut *tx).into_sqlx())
+        .await?;
+    Ok((released, !remaining))
 }
 
 #[cfg(test)]
