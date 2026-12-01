@@ -167,3 +167,61 @@ fn a_slot_gap_fits_only_its_unknown_reasons() {
         }
     }
 }
+
+/// Each invariant `Report::new` enforces refuses its own violation with its
+/// own error. Catches a missing check for a duplicate slot, a repeated gap, a
+/// gap for an unlisted slot, an integer past `BIGINT`, or too many slots.
+#[test]
+fn each_report_invariant_is_refused() {
+    let revision = RevisionId(uuid::Uuid::nil());
+    let too_large = u64::try_from(i64::MAX).unwrap() + 1;
+    let verified = |slot_id| slot(slot_id, SlotOutcome::Verified);
+    let complete = |round, generation, epoch, slots| {
+        Report::new(round, generation, revision, epoch, Census::Complete, slots)
+    };
+    let too_many = u32::try_from(MAX_REPORT_SLOTS).unwrap();
+    let mut large_slot = verified(0);
+    large_slot.slot_generation = too_large;
+    let out_of_range = |field| InvalidReport::OutOfRange {
+        field,
+        value: too_large,
+    };
+    let cases = [
+        (
+            complete(7, 12, 1, vec![verified(3), verified(3)]),
+            InvalidReport::DuplicateSlot(3),
+        ),
+        (
+            incomplete(vec![CensusGap::Unowned, CensusGap::Unowned], 0, Vec::new()),
+            InvalidReport::RepeatedGap(CensusGap::Unowned),
+        ),
+        (
+            incomplete(vec![CensusGap::Missing { slot_id: 5 }], 0, Vec::new()),
+            InvalidReport::GapForUnlistedSlot(5),
+        ),
+        (
+            complete(too_large, 12, 1, Vec::new()),
+            out_of_range("round"),
+        ),
+        (
+            complete(7, too_large, 1, Vec::new()),
+            out_of_range("assignment_generation"),
+        ),
+        (
+            complete(7, 12, too_large, Vec::new()),
+            out_of_range("manager_epoch"),
+        ),
+        (
+            complete(7, 12, 1, vec![large_slot]),
+            out_of_range("slot_generation"),
+        ),
+        (
+            complete(7, 12, 1, (0..=too_many).map(verified).collect()),
+            InvalidReport::TooManySlots(MAX_REPORT_SLOTS + 1),
+        ),
+    ];
+    for (report, refusal) in cases {
+        let label = refusal.to_string();
+        assert_eq!(report.err(), Some(refusal), "{label}");
+    }
+}
