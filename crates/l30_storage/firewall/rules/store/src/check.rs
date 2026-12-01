@@ -57,10 +57,10 @@ pub struct CheckPolicy {
     /// Charged leases after which an unproven item fails: the `max_attempts`
     /// the controller passes to [`redrive_expired`](crate::redrive_expired).
     pub max_attempts: u64,
-    /// How recently a matching answer's round must have been asked to prove
-    /// the assignment. At least [`REPORT_MAX_AGE`] plus `revisit_in`, which
-    /// [`check_target`] refuses to go below, or a valid late answer could be
-    /// stale when first checked; leave margin for controller lag.
+    /// How recently an answer's round must have been asked for its verdict
+    /// to count. Greater than [`REPORT_MAX_AGE`] plus `revisit_in`, as
+    /// [`check_target`] requires, or a valid late answer could be stale when
+    /// first checked; leave margin for controller lag.
     pub proof_max_age: Duration,
 }
 
@@ -72,8 +72,8 @@ pub trait RecheckWakeup: Wakeup {
     /// `FOR UPDATE` until `tx` ends, so the wakeup takes no stronger lock. A
     /// missing row locks nothing; one created before the wakeup is coalesced
     /// unjudged. Judged after the attempt deadline, which a re-ask meets again
-    /// after any wait here, so a held first question waits until a dead row
-    /// is reaped.
+    /// after any wait here, so a held first question, or a held retry below
+    /// `max_attempts`, waits until a dead row is reaped.
     fn held<C>(
         &mut self,
         tx: &mut C,
@@ -127,7 +127,7 @@ pub enum Unproven {
     /// A slot enforced other rules with no apply pending.
     RulesMismatch { round: u64 },
     /// Past the attempt deadline, `round` was unanswered, still settling, or
-    /// too old to prove.
+    /// too old to count.
     NoProof { round: u64 },
     /// The host names no directory only managed namespaces occupy, so no
     /// census completes until that changes.
@@ -156,9 +156,10 @@ impl fmt::Display for Unproven {
 /// Authorized as [`open_round`](crate::open_round) authorizes, then only
 /// while the check is due on the database clock. A pending round for the
 /// issued generation is the current question. Without one, the accepted
-/// answer counts if it names the issued generation, revision and the epoch:
-/// - a match whose round was asked at or after issuance, less than
-///   `proof_max_age` ago, is done;
+/// answer counts if it names the issued generation, revision and the epoch,
+/// and its verdict only if its round was asked at or after issuance, less
+/// than `proof_max_age` ago:
+/// - a match is done;
 /// - a mismatch is retried, or failed once the lease is the item's
 ///   `max_attempts`th; `Unowned` is failed;
 /// - any other answer settles until its round is [`REPORT_MAX_AGE`] old, then
@@ -166,7 +167,8 @@ impl fmt::Display for Unproven {
 ///
 /// Asking again past `attempt_deadline` from issuance, up to the reading that
 /// would time the new round, is charged as a mismatch is; the first question
-/// is always asked. A charge with the wakeup held waits instead. Errors if
+/// is always asked. A charge with the wakeup held waits instead; the final
+/// attempt fails directly, needing no wakeup. Errors if
 /// `policy.proof_max_age` is too short.
 pub async fn check_target(
     conn: &mut PgConnection,
@@ -235,7 +237,7 @@ async fn check(
         Err(refusal) => return Ok(Check::Refused(refusal)),
     };
     // On one clock reading, under the locks.
-    let (due, attempts, issued_at, round, document, current, proven, overdue) = sqlx::query_as::<
+    let (due, attempts, issued_at, round, document, current, fresh, overdue) = sqlx::query_as::<
         _,
         (
             bool,
@@ -290,20 +292,21 @@ async fn check(
             (Some(round), Some(document)) => {
                 let round = non_negative(round)?;
                 match answer(&document, &locked, manager_epoch)? {
-                    Some(Answer::Settled(Verdict::Match)) if proven => {
+                    Some(Answer::Settled(Verdict::Match)) if fresh => {
                         return finish(tx, &judged, Outcome::Done { round }).await;
                     }
-                    Some(Answer::Settled(Verdict::Mismatch)) => {
+                    Some(Answer::Settled(Verdict::Mismatch)) if fresh => {
                         let unproven = Unproven::RulesMismatch { round };
                         return charge(tx, &judged, policy, unproven, wakeup).await;
                     }
-                    Some(Answer::Settled(Verdict::Unowned)) => {
+                    Some(Answer::Settled(Verdict::Unowned)) if fresh => {
                         let unproven = Unproven::CensusUnowned { round };
                         return finish(tx, &judged, Outcome::Failed(unproven)).await;
                     }
-                    // A match too old to prove, or asked before issuance,
-                    // settles like any other answer.
-                    Some(Answer::Settled(Verdict::Match) | Answer::Settling) if current => {
+                    // A verdict too old to count, or asked before issuance,
+                    // settles like any other answer, so stale evidence never
+                    // charges or fails the item.
+                    Some(_) if current => {
                         return wait(tx, target, policy, Wait::Settling { round }).await;
                     }
                     Some(_) => Some(round),
@@ -319,11 +322,14 @@ async fn check(
         return charge(tx, &judged, policy, Unproven::NoProof { round }, wakeup).await;
     }
     if wakeup.held(&mut **tx, target.node_id).await? {
-        // `held` may have waited on the trigger row past the deadline.
+        // `held` may have waited on the trigger row past the deadline. Only
+        // the final attempt's charge needs no wakeup; any other waits.
         if let Some(round) = again
+            && judged.attempts >= policy.max_attempts
             && past_deadline(tx, target, policy).await?
         {
-            return charge(tx, &judged, policy, Unproven::NoProof { round }, wakeup).await;
+            let unproven = Unproven::NoProof { round };
+            return finish(tx, &judged, Outcome::Failed(unproven)).await;
         }
         // A row with no round would refuse the next caller's epoch.
         if locked.created {
@@ -334,7 +340,7 @@ async fn check(
             .execute(&mut **tx)
             .await?;
         }
-        return wait(tx, target, policy, Wait::WakeHeld).await;
+        return wait_held(tx, target, policy).await;
     }
     // The wakeup may wait on a trigger row past the deadline; the savepoint
     // keeps it out of the charge.
@@ -420,11 +426,7 @@ async fn charge(
     // A charge without a new round could be charged again on the same
     // evidence.
     if wakeup.held(&mut **tx, target.node_id).await? {
-        // `held` may have waited on the trigger row.
-        if !lease_live(tx, target).await? {
-            return Ok(Check::Refused(OpenRefusal::Lapsed));
-        }
-        return wait(tx, target, policy, Wait::WakeHeld).await;
+        return wait_held(tx, target, policy).await;
     }
     let generation = judged.locked.assignment_generation;
     // Charged, so past any deadline.
@@ -539,6 +541,19 @@ async fn past_deadline(
     .bind(policy.attempt_deadline.as_secs_f64())
     .fetch_one(&mut **tx)
     .await
+}
+
+/// `held` may have waited on the trigger row past the lease, and `requeue`
+/// doesn't judge expiry.
+async fn wait_held(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    target: &LeasedTarget,
+    policy: &CheckPolicy,
+) -> Result<Check, sqlx::Error> {
+    if !lease_live(tx, target).await? {
+        return Ok(Check::Refused(OpenRefusal::Lapsed));
+    }
+    wait(tx, target, policy, Wait::WakeHeld).await
 }
 
 async fn wait(

@@ -37,6 +37,10 @@ enum Queue {
     /// Sets the issuance this long ago after queueing, or after judging a
     /// held trigger, as a long wait on its row could.
     CrossesDeadline(Duration),
+    /// After judging a held trigger, runs the rest of the transaction this
+    /// far ahead on `clock_timestamp()`, as a long wait on its row could,
+    /// leaving every stored time as it is.
+    HeldAdvancesClock(Duration),
     /// Queues, then adds a check, rolled back with the issuance, that a
     /// release violates.
     ThenBlocksRelease,

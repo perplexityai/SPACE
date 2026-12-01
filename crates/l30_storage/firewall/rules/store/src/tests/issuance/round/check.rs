@@ -35,7 +35,8 @@ impl RecheckWakeup for Queue {
         .await?;
         let held = held == Some(true);
         match *self {
-            Self::ThenLapses => {
+            // Unheld, the wakeup lapses it after queueing.
+            Self::ThenLapses if held => {
                 sqlx::query(sql!(
                     "UPDATE firewall_rules_rollout_items
                      SET lease_expires_at = clock_timestamp()
@@ -51,6 +52,32 @@ impl RecheckWakeup for Queue {
                     .bind(by.as_secs_f64())
                     .execute((&mut *tx).into_sqlx())
                     .await?;
+            }
+            Self::HeldAdvancesClock(by) if held => {
+                // Shadows pg_catalog's function until `tx` ends; the test
+                // database is the test's own.
+                for statement in [
+                    sql!("CREATE SCHEMA IF NOT EXISTS later"),
+                    sql!(
+                        "CREATE OR REPLACE FUNCTION later.clock_timestamp()
+                         RETURNS timestamptz LANGUAGE sql
+                         AS $$ SELECT pg_catalog.clock_timestamp()
+                                      + make_interval(secs => current_setting('later.secs')::float8) $$"
+                    ),
+                ] {
+                    sqlx::query(statement)
+                        .execute((&mut *tx).into_sqlx())
+                        .await?;
+                }
+                sqlx::query(sql!(
+                    "SELECT set_config('later.secs', $1, true),
+                            set_config('search_path',
+                                       'later, pg_catalog, ' || current_setting('search_path'),
+                                       true)"
+                ))
+                .bind(by.as_secs_f64().to_string())
+                .execute((&mut *tx).into_sqlx())
+                .await?;
             }
             _ => {}
         }
@@ -425,9 +452,11 @@ async fn an_unanswered_round_is_asked_again_until_the_attempt_deadline() -> Test
 /// dead-lettered, reviving or resetting another reason's delivery; one that
 /// opens an unwakeable round instead; a held check that charges the attempt,
 /// comes straight back or keeps the observation row it created, which would
-/// refuse a later caller's epoch; a held first question charged, or a held
-/// re-ask charged without a round, past the deadline; and repeated checks of
-/// a live round that touch the trigger.
+/// refuse a later caller's epoch; a held wait that ends a lease lapsed while
+/// the hold was judged; a held first question charged, or a held re-ask
+/// charged without a round, past the deadline; a held last lease failed
+/// before the deadline, or waited on past it; and repeated checks of a live
+/// round that touch the trigger.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -485,6 +514,15 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
             assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
         }
     }
+    // The lease lapsing while the hold is judged.
+    let target = due(&db.pool, rollout).await?;
+    let before = state(&db.pool, rollout, node).await?;
+    assert_eq!(
+        check_queued(&db.pool, &target, Queue::ThenLapses).await?,
+        Check::Refused(OpenRefusal::Lapsed)
+    );
+    assert_eq!(state(&db.pool, rollout, node).await?, before);
+    assert!(requeue(&db.pool, &target, &RELEASE).await?);
 
     sqlx::query(sql!(
         "DELETE FROM node_reconcile_triggers WHERE node_id = $1"
@@ -493,7 +531,9 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     .execute(&db.pool)
     .await?;
     let target = due(&db.pool, rollout).await?;
-    assert!(matches!(checked(&db.pool, &target).await?, Check::Asked(_)));
+    let Check::Asked(asked) = checked(&db.pool, &target).await? else {
+        panic!("the unheld wakeup wasn't asked");
+    };
     let woken = trigger().await?;
     assert!(woken.is_some());
     for _ in 0..2 {
@@ -517,6 +557,37 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     );
     assert_eq!(trigger().await?, before);
     assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
+
+    // On the last lease the hold waits until the deadline, then fails the
+    // item, whose stamp must still match.
+    let ahead = Duration::from_secs(60);
+    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline - ahead).await?;
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items SET attempts = $2 WHERE node_id = $1"
+    ))
+    .bind(node)
+    .bind(MAX_ATTEMPTS.cast_signed() - 1)
+    .execute(&db.pool)
+    .await?;
+    let before = effects(&db.pool, rollout, node).await?;
+    let target = due(&db.pool, rollout).await?;
+    assert_eq!(
+        checked(&db.pool, &target).await?,
+        Check::Waiting(Wait::WakeHeld)
+    );
+    let target = due(&db.pool, rollout).await?;
+    assert_eq!(
+        check_queued(&db.pool, &target, Queue::HeldAdvancesClock(ahead * 2)).await?,
+        Check::Failed {
+            unproven: Unproven::NoProof { round: asked.round },
+            attempts: MAX_ATTEMPTS
+        }
+    );
+    let after = effects(&db.pool, rollout, node).await?;
+    assert_eq!(
+        (after.trigger, after.observation),
+        (before.trigger, before.observation)
+    );
     Ok(())
 }
 

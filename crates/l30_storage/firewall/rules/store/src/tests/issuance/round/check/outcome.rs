@@ -49,10 +49,11 @@ async fn failed_items(pool: &PgPool, rollout: RolloutId) -> TestResult<i64> {
     .await?)
 }
 
-/// Catches a match that isn't written done in the commit that judges it; a
-/// done that leaves the last error or a schedule behind, gives the attempt
-/// back or rewrites the stamp; a canary's done that touches its header; and
-/// a second call on the same lease that writes again.
+/// Catches a match that isn't written done in the commit that judges it, or
+/// is judged ahead of a newer round, live or expired; a done that leaves the
+/// last error or a schedule behind, gives the attempt back or rewrites the
+/// stamp; a canary's done that touches its header; and a second call on the
+/// same lease that writes again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_fresh_match_is_done_once() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -68,6 +69,19 @@ async fn a_fresh_match_is_done_once() -> TestResult {
     let target = due(&db.pool, rollout).await?;
     let question = opened(&db.pool, &target).await?;
     answer(&db.pool, rollout, node, question, Census::Complete, &PROOF).await?;
+    // The same proof behind a newer round.
+    let newer = opened(&db.pool, &target).await?;
+    assert_eq!(
+        checked(&db.pool, &target).await?,
+        Check::Waiting(Wait::Answer(newer))
+    );
+    age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
+    let target = due(&db.pool, rollout).await?;
+    let Check::Asked(question) = checked(&db.pool, &target).await? else {
+        panic!("the expired round wasn't asked again");
+    };
+    answer(&db.pool, rollout, node, question, Census::Complete, &PROOF).await?;
+    let target = due(&db.pool, rollout).await?;
     let header = || async {
         sqlx::query_scalar::<_, String>(sql!(
             "SELECT to_jsonb(r)::text FROM firewall_rules_rollouts r WHERE id = $1"
@@ -372,11 +386,11 @@ async fn a_held_wakeup_never_charges() -> TestResult {
     Ok(())
 }
 
-/// Catches a match taken as proof though its round was asked before
-/// issuance or `proof_max_age` or longer ago; a stale match asked again with
-/// a charge before the attempt deadline, or free after it; a complete census
-/// with no slots refused as proof; and a policy whose proof could go stale
-/// before it's first checked.
+/// Catches a match taken as proof, or a mismatch or unowned census charged or
+/// failed, though its round was asked before issuance or `proof_max_age` or
+/// longer ago; a stale answer asked again with a charge before the attempt
+/// deadline, or free after it; a complete census with no slots refused as
+/// proof; and a policy whose proof could go stale before it's first checked.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -420,6 +434,14 @@ async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
     };
     assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
 
+    answer(&db.pool, rollout, node, stale, Census::Complete, &MISMATCH).await?;
+    age(&db.pool, AGE_ANSWER, node, Duration::from_secs(700)).await?;
+    let target = due(&db.pool, rollout).await?;
+    let Check::Asked(stale) = checked(&db.pool, &target).await? else {
+        panic!("the stale mismatch wasn't asked again");
+    };
+    assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
+
     answer(&db.pool, rollout, node, stale, Census::Complete, &PROOF).await?;
     age(&db.pool, AGE_ANSWER, node, Duration::from_secs(700)).await?;
     age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline).await?;
@@ -437,14 +459,34 @@ async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
         (Unproven::NoProof { round: stale.round }, 1)
     );
 
+    let unowned = Census::Incomplete {
+        gaps: vec![CensusGap::Unowned],
+        extra_namespaces: 0,
+    };
+    answer(&db.pool, rollout, node, asked, unowned, &PROOF).await?;
+    age(&db.pool, AGE_ANSWER, node, Duration::from_secs(700)).await?;
+    let target = due(&db.pool, rollout).await?;
+    let Check::Retried {
+        unproven,
+        asked: last,
+        attempts,
+    } = checked(&db.pool, &target).await?
+    else {
+        panic!("the stale unowned census wasn't charged past the deadline");
+    };
+    assert_eq!(
+        (unproven, attempts),
+        (Unproven::NoProof { round: asked.round }, 2)
+    );
+
     // Complete with no slots: nothing on the node to enforce.
-    answer(&db.pool, rollout, node, asked, Census::Complete, &[]).await?;
+    answer(&db.pool, rollout, node, last, Census::Complete, &[]).await?;
     let target = due(&db.pool, rollout).await?;
     assert_eq!(
         checked(&db.pool, &target).await?,
         Check::Done {
-            round: asked.round,
-            attempts: 2
+            round: last.round,
+            attempts: 3
         }
     );
     Ok(())
