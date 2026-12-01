@@ -265,12 +265,14 @@ fn shortlist_from_candidates(
 /// `node-services-ready=false` before the signal is treated as unusable and
 /// ignored for candidate *filtering*.
 ///
-/// A worker DaemonSet rolls at `maxUnavailable: 10%`, and two node-local
-/// DaemonSets rolling over disjoint nodes at once still land well under this,
-/// so a genuine rollout never trips it. Half the fleet reading as degraded is
-/// far more likely a *signal* failure — the writer wedged with stale `false`
-/// labels, a DaemonSet renamed out from under the component list, a watch that
-/// never recovered — than half the fleet actually being down.
+/// The writer watches all six sandbox-blocking worker DaemonSets and caps its
+/// own fail-open ceiling at `50%` (matching this constant) on fleets of 10 or
+/// more nodes. Most rollouts stay below half the eligible fleet because four of
+/// those six DaemonSets roll with `ServiceMutex` surge handoff, while a wide
+/// concurrent rollout across disjoint waves (or cordoned nodes / small fleets
+/// shifting the eligible share past half) or a wedged signal with stale `false`
+/// labels trips this `50%` guard so candidate filtering falls back to unbiased
+/// placement.
 ///
 /// The valve exists because filtering *removes* candidates: a fleet-wide stale
 /// `false` would shrink the restore shortlist to the source node alone. The

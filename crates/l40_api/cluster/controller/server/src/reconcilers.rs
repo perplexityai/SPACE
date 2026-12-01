@@ -752,12 +752,14 @@ pub async fn run_reconcilers(
                 shutdown_token.child_token(),
             )));
 
-            // Node-local service readiness: publishes whether each worker's
-            // node-ctl/volume-manager DaemonSet pods are Ready onto the kube
-            // Node, so placement drains off nodes whose daemons are restarting
-            // during a worker DaemonSet rollout instead of stalling creates on
-            // them. Soft signal only — nothing here makes a node
-            // unschedulable. Default-disabled; starts in dry-run.
+            // Node-local service readiness: publishes whether each worker's six
+            // sandbox-blocking DaemonSets (`node-ctl`, `volume-manager`,
+            // `sandbox-manager`, `node-manager`, `node-api`,
+            // `template-manager`) have a non-terminating `Ready` pod onto the
+            // kube Node, so placement drains off nodes whose daemons are
+            // restarting or unready instead of stalling creates on them. Soft
+            // signal only — nothing here makes a node unschedulable.
+            // Default-disabled (`SPACE_NODE_SERVICE_READINESS_ENABLED`).
             handles.push(tokio::spawn(node_service_readiness::run(
                 kube.clone(),
                 node_service_readiness::ReconcilerConfig::from_env(),
