@@ -81,6 +81,8 @@ impl FilesystemWorkerService {
             watch_manager: watch::WatchManager::new(shutdown.clone()),
             shutdown,
             operation_admission,
+            // Eight upload buffers keep concurrent megabyte uploads at the
+            // default drive bandwidth limit.
             upload_buffers: Arc::new(write::UploadBufferPool::new()),
         }
     }

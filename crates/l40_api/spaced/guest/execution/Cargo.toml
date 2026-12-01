@@ -41,6 +41,7 @@ pplx-space-guest-process = { workspace = true }
 pplx-space-observability = { workspace = true, optional = true }
 pplx-space-pii = { workspace = true }
 pplx-space-spaced-guest-protocol = { workspace = true }
+pplx-space-upload-writer = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 

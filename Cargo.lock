@@ -8673,6 +8673,7 @@ dependencies = [
  "pplx-space-service-host",
  "pplx-space-spaced-guest-protocol",
  "pplx-space-test-env",
+ "pplx-space-upload-writer",
  "prost",
  "prost-types",
  "rustix",
@@ -9424,6 +9425,16 @@ name = "pplx-space-unix-socket-path"
 version = "0.8.2"
 dependencies = [
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-upload-writer"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

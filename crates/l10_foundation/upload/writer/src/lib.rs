@@ -4,7 +4,7 @@
 //! write reaches it in as many requests as its data spans separate physical
 //! runs. In a guest that has been running a while, page-cache pages and newly
 //! faulted buffers are scattered, and only huge pages guarantee contiguity.
-//! A non-append upload past [`SMALL_UPLOAD_BYTES`] is therefore collected in
+//! A non-append upload past 256 KiB is therefore collected in
 //! a huge-page buffer and written from it with O_DIRECT where the file and
 //! its filesystem allow it; a smaller one borrows a buffer only for its final
 //! write. Without a huge page, or without a free buffer, the writes still
@@ -13,34 +13,38 @@
 use std::io;
 use std::sync::Arc;
 
-pub(super) const UPLOAD_WRITE_BYTES: usize = 2 * 1024 * 1024;
+const UPLOAD_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// O_DIRECT offsets and lengths must be whole filesystem blocks.
-pub(super) const DIRECT_IO_ALIGNMENT: usize = 4096;
+const DIRECT_IO_ALIGNMENT: usize = 4096;
 /// An upload at most this large is collected in ordinary memory and written
 /// in one write when it finishes, copied into a free huge-page buffer and
 /// written direct where it can be: too common to hold a 2 MiB buffer while
 /// its frames arrive, but common enough that its disk requests add up.
-pub(super) const SMALL_UPLOAD_BYTES: usize = 256 * 1024;
-/// Upload buffers one filesystem service holds at most, in use or idle. An
+const SMALL_UPLOAD_BYTES: usize = 256 * 1024;
+/// Upload buffers one service holds at most, in use or idle. An
 /// upload that finds none free writes its frames as they arrive, through the
 /// page cache, where they reach the disk as single-page requests against its
 /// operations limit; waiting for a buffer instead would stop reading frames
-/// on the connection all uploads share. Eight (16 MiB at most) keep
-/// concurrent megabyte uploads at the default drive bandwidth limit.
-pub(super) const UPLOAD_BUFFERS_PER_SERVICE: usize = 8;
+/// on the connection all uploads share. Eight (16 MiB at most) bound the
+/// memory the pool can hold.
+const UPLOAD_BUFFERS_PER_SERVICE: usize = 8;
 
-/// The upload buffers of one filesystem service. Idle buffers are kept, so
+/// The upload buffers of one service. Idle buffers are kept, so
 /// a later upload need not find a free huge page in a guest whose memory has
 /// fragmented since, but their pages are released lazily: the kernel
 /// reclaims them first under memory pressure.
-pub(in crate::filesystem) struct UploadBufferPool {
+pub struct UploadBufferPool {
     idle: std::sync::Mutex<Vec<UploadBuffer>>,
     /// One permit per buffer that may exist; each buffer holds its own.
     slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl UploadBufferPool {
-    pub(in crate::filesystem) fn new() -> Self {
+    #[expect(
+        clippy::new_without_default,
+        reason = "a pool bounds the buffers its owner holds; each owner makes its own"
+    )]
+    pub fn new() -> Self {
         Self {
             idle: std::sync::Mutex::new(Vec::new()),
             slots: Arc::new(tokio::sync::Semaphore::new(UPLOAD_BUFFERS_PER_SERVICE)),
@@ -50,7 +54,7 @@ impl UploadBufferPool {
     /// An idle buffer, else a new one if the service has fewer than
     /// [`UPLOAD_BUFFERS_PER_SERVICE`], else `None`. Call from a blocking
     /// thread: a new buffer is faulted in here.
-    pub(super) fn take(&self) -> Option<UploadBuffer> {
+    fn take(&self) -> Option<UploadBuffer> {
         if let Some(buffer) = self.lock().pop() {
             return Some(buffer);
         }
@@ -59,19 +63,19 @@ impl UploadBufferPool {
     }
 
     /// Keep a finished upload's buffer for the next one.
-    pub(super) fn give(&self, mut buffer: UploadBuffer) {
+    fn give(&self, mut buffer: UploadBuffer) {
         buffer.filled = 0;
         release_lazily(buffer.window_mut());
         self.lock().push(buffer);
     }
 
     #[cfg(test)]
-    pub(super) fn idle(&self) -> usize {
+    fn idle(&self) -> usize {
         self.lock().len()
     }
 
     #[cfg(test)]
-    pub(super) fn held(&self) -> usize {
+    fn held(&self) -> usize {
         UPLOAD_BUFFERS_PER_SERVICE - self.slots.available_permits()
     }
 
@@ -86,11 +90,11 @@ impl UploadBufferPool {
 ///
 /// Invariants: `start + UPLOAD_WRITE_BYTES <= storage.len()`, and
 /// `filled <= UPLOAD_WRITE_BYTES`.
-pub(super) struct UploadBuffer {
+struct UploadBuffer {
     /// Twice the buffer's size, so that a window aligned to it fits inside.
     storage: Box<[u8]>,
     start: usize,
-    pub(super) filled: usize,
+    filled: usize,
     /// The pool's permit for this buffer, returned when it is dropped.
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
@@ -118,7 +122,7 @@ impl UploadBuffer {
     }
 
     #[cfg(test)]
-    pub(super) fn address(&self) -> usize {
+    fn address(&self) -> usize {
         self.window().as_ptr() as usize
     }
 
@@ -134,14 +138,14 @@ impl UploadBuffer {
             .expect("the window lies inside its storage")
     }
 
-    pub(super) fn filled(&self) -> &[u8] {
+    fn filled(&self) -> &[u8] {
         self.window()
             .get(..self.filled)
             .expect("the filled length never exceeds the window")
     }
 
     /// Copy as much of `data` as fits and return how much that was.
-    pub(super) fn fill(&mut self, data: &[u8]) -> usize {
+    fn fill(&mut self, data: &[u8]) -> usize {
         let filled = self.filled;
         let spare = self
             .window_mut()
@@ -191,8 +195,11 @@ fn release_lazily(window: &mut [u8]) {
 #[cfg(not(target_os = "linux"))]
 fn release_lazily(_window: &mut [u8]) {}
 
+/// Set or clear O_DIRECT on `file`'s open file description, which every
+/// descriptor duplicated from it shares. Off Linux, setting it fails with
+/// `Unsupported` and clearing it does nothing.
 #[cfg(target_os = "linux")]
-pub(super) fn set_direct_io(file: &std::fs::File, enabled: bool) -> io::Result<()> {
+pub fn set_direct_io(file: &std::fs::File, enabled: bool) -> io::Result<()> {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     let flags = OFlag::from_bits_retain(fcntl(file, FcntlArg::F_GETFL)?);
     let flags = if enabled {
@@ -204,8 +211,11 @@ pub(super) fn set_direct_io(file: &std::fs::File, enabled: bool) -> io::Result<(
     Ok(())
 }
 
+/// Set or clear O_DIRECT on `file`'s open file description, which every
+/// descriptor duplicated from it shares. Off Linux, setting it fails with
+/// `Unsupported` and clearing it does nothing.
 #[cfg(not(target_os = "linux"))]
-pub(super) fn set_direct_io(_file: &std::fs::File, enabled: bool) -> io::Result<()> {
+pub fn set_direct_io(_file: &std::fs::File, enabled: bool) -> io::Result<()> {
     if enabled {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     } else {
@@ -213,7 +223,8 @@ pub(super) fn set_direct_io(_file: &std::fs::File, enabled: bool) -> io::Result<
     }
 }
 
-pub(super) struct UploadWriter {
+/// Writes one upload's bytes to a file, in as few large disk requests as it can.
+pub struct UploadWriter {
     file: std::fs::File,
     mode: UploadMode,
     buffers: Arc<UploadBufferPool>,
@@ -235,7 +246,7 @@ enum UploadMode {
 }
 
 impl UploadWriter {
-    pub(super) async fn new(
+    pub async fn new(
         file: tokio::fs::File,
         append: bool,
         buffers: Arc<UploadBufferPool>,
@@ -251,7 +262,7 @@ impl UploadWriter {
         })
     }
 
-    pub(super) async fn write(&mut self, data: &[u8]) -> io::Result<()> {
+    pub async fn write(&mut self, data: &[u8]) -> io::Result<()> {
         let UploadMode::Small(collected) = &mut self.mode else {
             return self.write_through(data).await;
         };
@@ -322,7 +333,12 @@ impl UploadWriter {
     }
 
     /// Write what is collected and return the file.
-    pub(super) async fn finish(mut self) -> io::Result<std::fs::File> {
+    ///
+    /// The file may still have O_DIRECT set, and so does every descriptor
+    /// that shares its open file description: one duplicated from it, or
+    /// from the file passed to [`UploadWriter::new`]. Clear it with
+    /// [`set_direct_io`] before unaligned reads or writes.
+    pub async fn finish(mut self) -> io::Result<std::fs::File> {
         if let UploadMode::Small(collected) = &mut self.mode
             && !collected.is_empty()
         {
@@ -336,7 +352,12 @@ impl UploadWriter {
     }
 
     /// Return the file without writing what is collected.
-    pub(super) fn discard(self) -> std::fs::File {
+    ///
+    /// The file may still have O_DIRECT set, and so does every descriptor
+    /// that shares its open file description: one duplicated from it, or
+    /// from the file passed to [`UploadWriter::new`]. Clear it with
+    /// [`set_direct_io`] before unaligned reads or writes.
+    pub fn discard(self) -> std::fs::File {
         if let UploadMode::Collecting {
             buffer: Some(buffer),
             ..
@@ -368,7 +389,7 @@ impl UploadWriter {
     }
 }
 
-pub(super) async fn blocking<T: Send + 'static>(
+async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     tokio::task::spawn_blocking(work)

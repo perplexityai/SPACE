@@ -14,11 +14,11 @@ use tonic::Status;
 use super::map_io_error;
 
 mod replace;
-mod upload;
+use pplx_space_upload_writer as upload;
 
 use replace::{WriteTarget, open_write_target};
 pub(super) use upload::UploadBufferPool;
-use upload::{UploadWriter, blocking};
+use upload::UploadWriter;
 
 trait DurableFile {
     async fn flush(&mut self) -> io::Result<()>;
@@ -45,6 +45,14 @@ impl DurableFile for std::fs::File {
         let file = self.try_clone()?;
         blocking(move || file.sync_all()).await
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| io::Error::other(format!("upload write task failed: {error}")))?
 }
 
 /// Complete a written file's writes before the write is acknowledged. A file

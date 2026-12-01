@@ -1,9 +1,12 @@
 use super::*;
 
+/// The size of the frames an upload arrives in.
+const FRAME_BYTES: usize = 64 * 1024;
+
 #[tokio::test]
 async fn uploads_of_any_size_are_written_exactly() {
     let directory = tempfile::tempdir().unwrap();
-    let frame = pplx_space_spaced_guest_protocol::filesystem_limits::WRITE_CHUNK_BYTES;
+    let frame = FRAME_BYTES;
     for size in [
         0,
         1,
@@ -92,8 +95,7 @@ fn a_service_holds_a_bounded_number_of_upload_buffers_and_reuses_them() {
 }
 
 async fn write_in_frames(writer: &mut UploadWriter, data: &[u8]) {
-    for chunk in data.chunks(pplx_space_spaced_guest_protocol::filesystem_limits::WRITE_CHUNK_BYTES)
-    {
+    for chunk in data.chunks(FRAME_BYTES) {
         writer.write(chunk).await.unwrap();
     }
 }
