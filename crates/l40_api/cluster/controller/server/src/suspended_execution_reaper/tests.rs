@@ -735,35 +735,40 @@ mod postgres_backed {
         .bind(spec.lifecycle_age_secs)
         .execute(pool)
         .await?;
-        insert_creating_claim(
-            pool,
-            sandbox_id,
-            spec.generation,
-            &spec.pod_name(),
-            "sandboxes",
-        )
-        .await?
-        .ok_or("the creating claim was refused")?;
-        if !record_pod_metadata(pool, sandbox_id, spec.generation, spec.pod_uid, spec.pod_ip)
+        // Only the Kubernetes substrate writes executions: a Direct row has
+        // none.
+        if matches!(spec.managed_by, SubstrateKind::Kubernetes) {
+            insert_creating_claim(
+                pool,
+                sandbox_id,
+                spec.generation,
+                &spec.pod_name(),
+                "sandboxes",
+            )
             .await?
-        {
-            return Err("the pod metadata matched no execution".into());
+            .ok_or("the creating claim was refused")?;
+            if !record_pod_metadata(pool, sandbox_id, spec.generation, spec.pod_uid, spec.pod_ip)
+                .await?
+            {
+                return Err("the pod metadata matched no execution".into());
+            }
+            if !spec.execution_active
+                && !finish_generation(pool, sandbox_id, spec.generation, spec.execution_state)
+                    .await?
+            {
+                return Err("the retire matched no execution".into());
+            }
+            sqlx::query(
+                "UPDATE sandbox_k8s_executions
+                    SET created_at = NOW() - make_interval(secs => $3::BIGINT)
+                  WHERE sandbox_id = $1 AND generation = $2",
+            )
+            .bind(sandbox_id)
+            .bind(spec.generation)
+            .bind(spec.execution_age_secs)
+            .execute(pool)
+            .await?;
         }
-        if !spec.execution_active
-            && !finish_generation(pool, sandbox_id, spec.generation, spec.execution_state).await?
-        {
-            return Err("the retire matched no execution".into());
-        }
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions
-                SET created_at = NOW() - make_interval(secs => $3::BIGINT)
-              WHERE sandbox_id = $1 AND generation = $2",
-        )
-        .bind(sandbox_id)
-        .bind(spec.generation)
-        .bind(spec.execution_age_secs)
-        .execute(pool)
-        .await?;
         if spec.durable_suspend_snapshot {
             let (snapshot_id, location_id) = insert_snapshot(
                 pool,
@@ -1198,20 +1203,14 @@ mod postgres_backed {
         let outcome = store.retire_stale_execution(&candidates[0]).await?;
         assert_eq!(outcome, RetireOutcome::Retired);
 
-        let (artifact_id, artifact_kind, artifact_origin): (
-            Option<Uuid>,
-            Option<String>,
-            Option<String>,
-        ) = sqlx::query_as(
-            "SELECT current_local_artifact_id,
-                    current_local_artifact_kind,
-                    current_local_artifact_origin
-               FROM sandboxes
-              WHERE id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let stored = sandbox_store::get(&db.pool, spec.sandbox_id)
+            .await?
+            .expect("sandbox row");
+        let (artifact_id, artifact_kind, artifact_origin) = (
+            stored.current_local_artifact_id,
+            stored.current_local_artifact_kind,
+            stored.current_local_artifact_origin,
+        );
         assert_eq!(
             artifact_id, None,
             "stale prior-cycle artifact identity must be cleared with active_node_id, \

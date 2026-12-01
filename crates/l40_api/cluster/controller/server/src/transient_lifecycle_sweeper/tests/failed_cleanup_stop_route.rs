@@ -21,8 +21,8 @@ use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApiServer;
 use pplx_space_node_api_sim::state::status;
 use pplx_space_node_api_sim::{SimState, SimWorkerApiService};
-use pplx_space_node_model::{NodeRole, SubstrateKind};
-use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_store::debug_reads::executions;
 use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
 use pplx_space_sandbox_store::k8s_executions::materialize::{
@@ -139,18 +139,20 @@ async fn insert_failed_resident(
     execution_node: Option<&str>,
 ) -> TestResult<(String, serde_json::Value)> {
     let node_id = pplx_space_k8s_node_id::space_k8s_node_id(WORKER_NODE, "worker");
-    // The Direct registry's `register_node` is the store's one plain `nodes`
-    // insert. It fails on an existing id, so each test calls this helper once.
-    register_node(
-        pool,
-        node_id,
-        &RegistryNodeWrite {
-            address: Some("127.0.0.1"),
+    // The Kubernetes node sync's registration of the worker.
+    register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: WORKER_NODE,
+            uid: "node-a-uid",
             role: NodeRole::Worker,
-            managed_by: SubstrateKind::Kubernetes,
-            state: Some("ready"),
-            stamp_heartbeat: false,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
         },
+        |_| {},
     )
     .await?;
     insert_sandbox(

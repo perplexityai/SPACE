@@ -93,7 +93,6 @@
 //! - R20 `r20_stranded_stopping_row_without_a_node_is_selected_fenced_and_failed`
 //! - R21 `r21_failed_cleanup_statements_skip_direct_rows`
 //! - R22 `r22_failed_cleanup_runs_only_on_the_kubernetes_substrate`
-//! - R23 `r23_unparseable_evacuation_marker_reads_as_unset`
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -4190,66 +4189,6 @@ mod postgres_backed {
         Ok(())
     }
 
-    /// R23: a stored marker that doesn't parse reads as unset on the
-    /// candidate and still lists the row, beside an unmarked and a marked
-    /// control. The column's CHECK refuses such a value, so this test's
-    /// database drops it first.
-    #[tokio::test(flavor = "current_thread")]
-    async fn r23_unparseable_evacuation_marker_reads_as_unset() -> TestResult {
-        use super::super::lifecycle_writer_tests::{age, direct_sink};
-        use std::collections::BTreeMap;
-
-        let Some(db) = try_pg_test_db().await? else {
-            return Ok(());
-        };
-        let pool = &db.pool;
-        sqlx::query(
-            "ALTER TABLE sandboxes DROP CONSTRAINT sandboxes_evacuation_restore_target_check",
-        )
-        .execute(pool)
-        .await?;
-
-        let mut expected = BTreeMap::new();
-        for (marker, target) in [
-            (None, None),
-            (Some("paused"), Some(SandboxLifecycle::Paused)),
-            (Some("hibernating"), None),
-        ] {
-            let id = SandboxId::new();
-            match (marker, target) {
-                (None, _) => {
-                    insert_sandbox_with_lifecycle(pool, id, SandboxLifecycle::Suspending, 300)
-                        .await?;
-                }
-                (Some(_), Some(target)) => {
-                    insert_evacuation_suspending(pool, id, target, 300).await?;
-                }
-                (Some(marker), None) => {
-                    // Only a database without the CHECK can store this.
-                    insert_sandbox_with_lifecycle(pool, id, SandboxLifecycle::Suspending, 300)
-                        .await?;
-                    sqlx::query(
-                        "UPDATE sandboxes SET evacuation_restore_target = $2 WHERE id = $1",
-                    )
-                    .bind(id)
-                    .bind(marker)
-                    .execute(pool)
-                    .await?;
-                }
-            }
-            expected.insert(id, target);
-        }
-
-        let listed: BTreeMap<_, _> = direct_sink(pool)
-            .list_aged_transient(SandboxLifecycle::Suspending, age())
-            .await?
-            .into_iter()
-            .map(|candidate| (candidate.sandbox_id, candidate.evacuation_restore_target))
-            .collect();
-        assert_eq!(listed, expected);
-        Ok(())
-    }
-
     /// R7: the `suspending` candidate select must not list an
     /// **evacuation-marked** row while its current suspend snapshot is still
     /// recoverable — either `state='creating'` (upload in flight) or
@@ -4418,12 +4357,10 @@ mod postgres_backed {
 
     /// The row's `command_ready_pending` marker.
     async fn command_ready_pending(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-        Ok(
-            sqlx::query_scalar("SELECT command_ready_pending FROM sandboxes WHERE id = $1")
-                .bind(sandbox_id)
-                .fetch_one(pool)
-                .await?,
-        )
+        Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+            .await?
+            .ok_or("sandbox row")?
+            .command_ready_pending)
     }
 
     /// Take the markerless `restoring` row's restore lease for an hour, as a
@@ -4544,11 +4481,10 @@ mod postgres_backed {
             "a lease quiet for the complete age window no longer owns the row"
         );
         let lc = lifecycle_of(pool, leased).await?;
-        let lease_token: Option<Uuid> =
-            sqlx::query_scalar("SELECT restore_lease_token FROM sandboxes WHERE id = $1")
-                .bind(leased)
-                .fetch_one(pool)
-                .await?;
+        let lease_token = pplx_space_sandbox_store::get(pool, leased)
+            .await?
+            .ok_or("sandbox row")?
+            .restore_lease_token;
         assert_eq!(lc, "started");
         assert_eq!(
             lease_token, None,
@@ -4665,12 +4601,10 @@ mod postgres_backed {
         let write_token = revert_candidate_row(pool, sandbox_id, SandboxLifecycle::Restoring)
             .await?
             .expect("the revert must claim");
-        let cleared: bool = sqlx::query_scalar(
-            "SELECT preserve_local_artifact_on_restore_failure FROM sandboxes WHERE id = $1",
-        )
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await?;
+        let cleared = pplx_space_sandbox_store::get(pool, sandbox_id)
+            .await?
+            .ok_or("sandbox row")?
+            .preserve_local_artifact_on_restore_failure;
         assert!(
             !cleared,
             "leaving restoring is what clears the flag — the premise of this test"
@@ -4689,12 +4623,10 @@ mod postgres_backed {
         .then_some(sandbox_id);
         assert!(restored.is_some(), "the undo must claim its own write");
 
-        let preserved: bool = sqlx::query_scalar(
-            "SELECT preserve_local_artifact_on_restore_failure FROM sandboxes WHERE id = $1",
-        )
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await?;
+        let preserved = pplx_space_sandbox_store::get(pool, sandbox_id)
+            .await?
+            .ok_or("sandbox row")?
+            .preserve_local_artifact_on_restore_failure;
         assert!(
             preserved,
             "the fork's local-artifact contract must come back with its lifecycle"

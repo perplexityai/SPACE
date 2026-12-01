@@ -1201,8 +1201,11 @@ mod postgres_backed {
         };
         for change in ["moved to another node", "node draining", "suspending"] {
             match change {
+                // Only the active node moves, as a create's placement record
+                // moves it; the target node still names the source, so a flip
+                // that read the target instead would not refuse.
                 "moved to another node" => {
-                    place_on(&db.pool, seeded.sandbox_id, NodeId::new()).await?;
+                    record_created_placement(&db.pool, seeded.sandbox_id, NodeId::new()).await?;
                 }
                 "node draining" => {
                     if !update_drain_columns(&db.pool, seeded.node_id, draining(Some("draining")))
@@ -1216,7 +1219,7 @@ mod postgres_backed {
             assert!(!store.mark_lost(&candidate).await?, "{change}");
             match change {
                 "moved to another node" => {
-                    place_on(&db.pool, seeded.sandbox_id, seeded.node_id).await?;
+                    record_created_placement(&db.pool, seeded.sandbox_id, seeded.node_id).await?;
                 }
                 "node draining" => {
                     if !update_drain_columns(&db.pool, seeded.node_id, draining(None)).await? {

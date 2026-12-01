@@ -374,14 +374,10 @@ async fn end_owners(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
 
 /// Whether the row still carries a restore lease or its token.
 async fn restore_lease_held(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT restore_lease_expires_at IS NOT NULL OR restore_lease_token IS NOT NULL
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let stored = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row")?;
+    Ok(stored.restore_lease_expires_at.is_some() || stored.restore_lease_token.is_some())
 }
 
 /// A pod-IP writer locks the active execution, not the sandbox, so the revert

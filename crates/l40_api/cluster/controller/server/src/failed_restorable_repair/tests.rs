@@ -27,7 +27,7 @@
 
 use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_node_model::{NodeRole, SubstrateKind};
-use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_snapshot_model::{
@@ -211,15 +211,18 @@ async fn insert_failed_sandbox(pool: &PgPool, spec: &FailedSandboxSpec) -> TestR
     .execute(pool)
     .await?;
 
-    let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
-    insert_creating_claim(pool, sandbox_id, 1, &pod_name, "sandboxes")
-        .await?
-        .ok_or("the creating claim was refused")?;
-    if !record_pod_metadata(pool, sandbox_id, 1, Some("uid-1"), None).await? {
-        return Err("the pod UID matched no execution".into());
-    }
-    if !spec.execution_active && !finish_generation(pool, sandbox_id, 1, "forgotten").await? {
-        return Err("the retire matched no execution".into());
+    // Only the Kubernetes substrate writes executions: a Direct row has none.
+    if matches!(spec.managed_by, SubstrateKind::Kubernetes) {
+        let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
+        insert_creating_claim(pool, sandbox_id, 1, &pod_name, "sandboxes")
+            .await?
+            .ok_or("the creating claim was refused")?;
+        if !record_pod_metadata(pool, sandbox_id, 1, Some("uid-1"), None).await? {
+            return Err("the pod UID matched no execution".into());
+        }
+        if !spec.execution_active && !finish_generation(pool, sandbox_id, 1, "forgotten").await? {
+            return Err("the retire matched no execution".into());
+        }
     }
 
     if let Some(status) = spec.observed_status {
@@ -358,20 +361,23 @@ async fn publish_activity(
     Ok(())
 }
 
-/// Insert a `ready` Kubernetes worker `nodes` row at `address`, with no
-/// `node_k8s` row: the Direct registry's `register_node` is the store's one
-/// plain `nodes` insert.
+/// Register a `ready` Kubernetes worker at `address` as `node_id`, as the
+/// Kubernetes node sync does.
 async fn register_ready_node(pool: &PgPool, node_id: NodeId, address: &str) -> TestResult {
-    register_node(
-        pool,
-        node_id,
-        &RegistryNodeWrite {
-            address: Some(address),
+    let name = format!("node-{}", node_id.as_uuid().simple());
+    register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &format!("{name}-uid"),
             role: NodeRole::Worker,
-            managed_by: SubstrateKind::Kubernetes,
-            state: Some("ready"),
-            stamp_heartbeat: false,
+            address: Some(address),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
         },
+        |_| {},
     )
     .await?;
     Ok(())
@@ -565,21 +571,24 @@ async fn f2_repair_flips_row_and_preserves_marker() -> TestResult {
         row.active_node_id,
         row.placement_changed_at.is_none(),
     );
-    let lease_cleared: bool =
-        sqlx::query_scalar("SELECT restore_lease_expires_at IS NULL FROM sandboxes WHERE id = $1")
-            .bind(spec.sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
-    let marker = sandbox_store::get(&db.pool, spec.sandbox_id)
+    let stored = sandbox_store::get(&db.pool, spec.sandbox_id)
         .await?
-        .expect("sandbox row")
-        .current_local_artifact_id;
+        .expect("sandbox row");
+    let (lease_cleared, marker) = (
+        stored.restore_lease_expires_at.is_none(),
+        stored.current_local_artifact_id,
+    );
     assert_eq!(
         (lifecycle.as_str(), placement.as_str()),
         ("suspended", "unplaced")
     );
     assert_eq!(node, None);
     assert!(placement_cleared, "placement_changed_at must be cleared");
+    // A `failed` row never holds a restore lease:
+    // `sandboxes_clear_restore_lease` clears it on every write that leaves a
+    // row outside `restoring` (or `suspended` staying `suspended`). So this
+    // holds before the repair runs, and the repair's own clearing of the lease
+    // columns has no case here.
     assert!(lease_cleared, "stale restore lease must be cleared");
     assert_eq!(
         marker, candidates[0].current_local_artifact_id,
@@ -863,15 +872,19 @@ async fn f6_unassigned_frozen_failed_projection_repaired_and_purged() -> TestRes
         .await?
         .expect("sandbox row");
     let (lifecycle, placement) = (row.lifecycle, row.placement);
-    let command_ready_pending: bool =
-        sqlx::query_scalar("SELECT command_ready_pending FROM sandboxes WHERE id = $1")
-            .bind(frozen.sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let command_ready_pending = sandbox_store::get(&db.pool, frozen.sandbox_id)
+        .await?
+        .expect("sandbox row")
+        .command_ready_pending;
     assert_eq!(
         (lifecycle.as_str(), placement.as_str()),
         ("suspended", "unplaced")
     );
+    // `command_ready_pending` exists only on `started` rows:
+    // `sandboxes_clear_command_ready_pending` clears it on every move off
+    // `started`, and only a create's finalize to `started` sets it. So this
+    // holds before the repair runs, and the repair's own clearing of the flag
+    // has no case here.
     assert!(
         !command_ready_pending,
         "suspended finalization must still clear observed readiness"
