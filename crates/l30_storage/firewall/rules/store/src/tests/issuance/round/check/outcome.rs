@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod complete;
+
 const PROOF: [SlotOutcome; 2] = [
     SlotOutcome::Verified,
     SlotOutcome::Unknown(UnknownReason::Ineligible),

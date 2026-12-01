@@ -127,8 +127,8 @@ fn spawn_start(
     tokio::spawn(async move { start_by(&pool, expected_adopted, &revision, targets).await })
 }
 
-/// Stand in for the completion step: finish `started` and adopt its
-/// revision.
+/// Stand in for [`complete_rollout`](crate::complete_rollout), which these
+/// fixtures' targets can't satisfy: finish `started` and adopt its revision.
 async fn complete(pool: &PgPool, started: &StartedRollout) -> TestResult {
     set_phase(pool, started.rollout_id, "completed").await?;
     sqlx::query(sql!(

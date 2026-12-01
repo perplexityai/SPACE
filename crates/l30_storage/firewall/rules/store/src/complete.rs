@@ -1,0 +1,226 @@
+//! Completing a rollout: the one step that adopts a revision. In one
+//! transaction it confirms that every saved target is done, makes the
+//! rollout's revision the enrollment default, and finishes the rollout,
+//! releasing the slot. Nothing else writes the default.
+//!
+//! Done is final ([`check_target`](crate::check_target)), so completion trusts
+//! it: it reads no report, assignment or node. It writes no assignment,
+//! observation, lease or wakeup; the targets already hold the revision, and
+//! the default only matters to enrollment and the next push's review.
+//!
+//! Locks in start's order: the control row, then the rollout row, then it
+//! reads the items, running [`pplx_space_rollout_queue::complete_if_drained`]
+//! on these tables.
+
+use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_rollout_queue::{Drain, FailedItems, HeaderPhase, Leasing, PhaseStore};
+use pplx_space_sql_locator::sql;
+use sqlx::{Connection, PgConnection};
+
+use crate::lease::NO_FAILURE_BUDGET;
+use crate::start::lock_control;
+use crate::{
+    AdoptedRevision, ItemPhase, RevisionId, RolloutId, StoredStateError, roll_back, rollout_phase,
+};
+
+/// What [`complete_rollout`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Completion {
+    /// This call finished the rollout and adopted `revision` in place of
+    /// `previous`, and committed.
+    Completed {
+        revision: RevisionId,
+        previous: AdoptedRevision,
+    },
+    /// Nothing changed.
+    NotComplete,
+}
+
+/// Complete `rollout_id` and adopt its revision, if it's rolling and it has
+/// saved targets, every one done. A canary waits for its promotion, and a
+/// failed target holds the rollout open: there's no failure budget. Commits
+/// before it returns; otherwise nothing is written.
+pub async fn complete_rollout(
+    conn: &mut PgConnection,
+    rollout_id: RolloutId,
+) -> Result<Completion, StoredStateError> {
+    // Its own transaction, never a savepoint: a caller's locks would break the
+    // lock order, and its snapshot the read after the header lock.
+    let mut tx = conn
+        .begin_with(sql!("BEGIN ISOLATION LEVEL READ COMMITTED"))
+        .await
+        .map_err(DbError::from)?;
+    match complete(&mut tx, rollout_id).await {
+        Ok(completed @ Completion::Completed { .. }) => {
+            tx.commit().await.map_err(DbError::from)?;
+            Ok(completed)
+        }
+        ended => {
+            roll_back(tx).await;
+            ended
+        }
+    }
+}
+
+/// Whether `rollout_id` has saved targets, every one done. Read without a
+/// lock, so a caller can skip the control lock while completion can't
+/// happen; only [`complete_rollout`] decides.
+pub async fn all_targets_done(
+    executor: impl Executor<'_>,
+    rollout_id: RolloutId,
+) -> Result<bool, DbError> {
+    Ok(targets_done(executor, rollout_id).await?)
+}
+
+/// At least one saved target, every one done.
+async fn targets_done(
+    executor: impl Executor<'_>,
+    rollout_id: RolloutId,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+                    SELECT 1 FROM firewall_rules_rollout_items WHERE rollout_id = $1)
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM firewall_rules_rollout_items
+                    WHERE rollout_id = $1
+                      AND phase <> $2)"
+    ))
+    .bind(rollout_id)
+    .bind(ItemPhase::Done.as_str())
+    .fetch_one(executor.into_sqlx())
+    .await
+}
+
+async fn complete(
+    tx: &mut PgConnection,
+    rollout_id: RolloutId,
+) -> Result<Completion, StoredStateError> {
+    let previous = lock_control(&mut *tx)
+        .await
+        .map_err(DbError::from)?
+        .ok_or(StoredStateError::MissingControlRow)?;
+    let mut completing = Completing {
+        tx,
+        rollout_id,
+        adopted: None,
+    };
+    let completed = pplx_space_rollout_queue::complete_if_drained(&mut completing)
+        .await
+        .map_err(DbError::from)?;
+    // Set exactly when `write_completed` returns true.
+    Ok(match completing.adopted.filter(|_| completed) {
+        Some(revision) => Completion::Completed {
+            revision,
+            previous: previous.into(),
+        },
+        None => Completion::NotComplete,
+    })
+}
+
+struct Completing<'c> {
+    tx: &'c mut PgConnection,
+    rollout_id: RolloutId,
+    adopted: Option<RevisionId>,
+}
+
+impl FailedItems for Completing<'_> {
+    type Error = sqlx::Error;
+
+    /// Unused: completion reads failures from [`PhaseStore::drain`], and
+    /// there's no failure budget ([`NO_FAILURE_BUDGET`]).
+    async fn failed(&mut self) -> Result<u64, sqlx::Error> {
+        Ok(0)
+    }
+}
+
+impl PhaseStore for Completing<'_> {
+    async fn lock_leasing(&mut self) -> Result<Option<Leasing>, sqlx::Error> {
+        let canary = sqlx::query_scalar::<_, bool>(sql!(
+            "SELECT phase = $2
+             FROM firewall_rules_rollouts
+             WHERE id = $1
+               AND phase IN ($2, $3)
+             FOR UPDATE"
+        ))
+        .bind(self.rollout_id)
+        .bind(rollout_phase(HeaderPhase::Canary))
+        .bind(rollout_phase(HeaderPhase::Rolling))
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(canary.map(|canary| Leasing {
+            canary,
+            failure_budget: NO_FAILURE_BUDGET,
+        }))
+    }
+
+    async fn drain(&mut self) -> Result<Drain, sqlx::Error> {
+        let (open, failed, any_done) = sqlx::query_as::<_, (bool, i64, bool)>(sql!(
+            "SELECT EXISTS (
+                        SELECT 1
+                        FROM firewall_rules_rollout_items
+                        WHERE rollout_id = $1
+                          AND phase IN ($2, $3)),
+                    (SELECT count(*)
+                     FROM firewall_rules_rollout_items
+                     WHERE rollout_id = $1
+                       AND phase = $4),
+                    EXISTS (
+                        SELECT 1
+                        FROM firewall_rules_rollout_items
+                        WHERE rollout_id = $1
+                          AND phase = $5)"
+        ))
+        .bind(self.rollout_id)
+        .bind(ItemPhase::Pending.as_str())
+        .bind(ItemPhase::InFlight.as_str())
+        .bind(ItemPhase::Failed.as_str())
+        .bind(ItemPhase::Done.as_str())
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok(Drain {
+            open,
+            // count(*) is never negative.
+            failed: u64::try_from(failed).unwrap_or(0),
+            any_done,
+        })
+    }
+
+    /// Firewall rollouts don't pause on their own; only an operator pauses.
+    async fn write_paused(&mut self) -> Result<(), sqlx::Error> {
+        Err(sqlx::Error::Protocol(
+            "firewall rules rollouts don't pause on their own".into(),
+        ))
+    }
+
+    /// The shared rule lets failed items through, and an empty rollout drains,
+    /// so the evidence is at least one saved target, every one done.
+    async fn write_completed(&mut self) -> Result<bool, sqlx::Error> {
+        if !targets_done(&mut *self.tx, self.rollout_id).await? {
+            return Ok(false);
+        }
+        let revision = sqlx::query_scalar::<_, RevisionId>(sql!(
+            "UPDATE firewall_rules_rollouts
+             SET phase = $2,
+                 unfinished_slot = NULL,
+                 finished_at = clock_timestamp(),
+                 updated_by_user_id = NULL
+             WHERE id = $1
+             RETURNING to_revision_id"
+        ))
+        .bind(self.rollout_id)
+        .bind(rollout_phase(HeaderPhase::Completed))
+        .fetch_one(&mut *self.tx)
+        .await?;
+        sqlx::query(sql!(
+            "UPDATE firewall_rules_control
+             SET enrollment_default_revision_id = $1
+             WHERE singleton"
+        ))
+        .bind(revision)
+        .execute(&mut *self.tx)
+        .await?;
+        self.adopted = Some(revision);
+        Ok(true)
+    }
+}
