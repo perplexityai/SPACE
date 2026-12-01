@@ -5206,8 +5206,6 @@ name = "pplx-space-build-mgr"
 version = "0.8.2"
 dependencies = [
  "async-trait",
- "aws-config",
- "aws-sdk-ecr",
  "bytes",
  "hex",
  "jiff",
@@ -5237,6 +5235,7 @@ dependencies = [
  "pplx-space-node-registration-store",
  "pplx-space-node-runtime-core",
  "pplx-space-object-store",
+ "pplx-space-oci-registry",
  "pplx-space-page-cache",
  "pplx-space-policy-authority",
  "pplx-space-rpc-auth",
@@ -5253,7 +5252,6 @@ dependencies = [
  "pplx-space-test-env",
  "pplx-space-uds-peer-auth",
  "prost",
- "reqwest 0.13.5",
  "rstest",
  "semver",
  "serde",
@@ -7757,6 +7755,28 @@ dependencies = [
  "tracing-log",
  "tracing-opentelemetry",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "pplx-space-oci-registry"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-ecr",
+ "oci-spec",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "reqwest 0.13.5",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]

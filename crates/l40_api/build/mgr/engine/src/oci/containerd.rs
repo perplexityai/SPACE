@@ -12,8 +12,8 @@ use tokio::process::Command as TokioCommand;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::Instrument as _;
 
-use super::registry;
 use super::storage::{OciPullBudget, OciStorageConfig, OciStorageError};
+use super::{ECR_AUTH_DIR_PREFIX, ECR_REPOSITORIES_ENV, ecr_auth_root, registry};
 #[cfg(test)]
 use crate::storage::StorageAdmissionError;
 use crate::storage::{StatvfsStorageProbe, StorageProbe};
@@ -807,8 +807,8 @@ async fn cleanup_dropped_rootfs(mut cleanup: OciCleanup) {
 
 pub async fn mount(request: OciMountRequest) -> Result<OciRootfs, OciBuildError> {
     let arch = std::env::consts::ARCH.parse()?;
-    let registry = registry::session_for(&request.reference).await?;
-    let ecr_auth_root = registry::ecr_auth_root();
+    let registry = registry::session_for(&request.reference, ECR_REPOSITORIES_ENV).await?;
+    let ecr_auth_root = ecr_auth_root();
     mount_with_manifest_source(
         request,
         arch,
@@ -965,7 +965,7 @@ async fn mount_with_registry_dependencies(
     let pull_guard = pull_lock.lock_owned().await;
     let pull_budget = OciPullBudget::admit(storage_config, storage_probe.as_ref())?;
     let ecr_auth_directory = ecr_pull_auth
-        .map(|auth| auth.materialize(ecr_auth_root))
+        .map(|auth| auth.materialize(ecr_auth_root, ECR_AUTH_DIR_PREFIX))
         .transpose()?;
     let mut source_image = SourceImageGuard {
         reference: Some(request.reference.clone()),

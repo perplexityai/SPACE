@@ -1,3 +1,7 @@
+//! Resolves an OCI image reference to its manifest and config digest on
+//! Docker Hub or, with the `aws-ecr` feature, on an allowlisted Amazon ECR
+//! repository, and writes ECR pull credentials as a containerd `hosts.toml`.
+
 use async_trait::async_trait;
 use oci_spec::distribution::Reference as OciReference;
 use pplx_space_content_digest::{Digest, DigestParseError};
@@ -16,12 +20,12 @@ pub use ecr::EcrConfigurationError;
 const DOCKER_HUB_REGISTRY: &str = "docker.io";
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum RegistryError {
+#[non_exhaustive]
+pub enum RegistryError {
     #[error("OCI image configuration exceeds the 4 MiB limit")]
     ImageConfigTooLarge,
     #[error("OCI manifest contains alternate download URLs")]
     AlternateDownloadUrls,
-    #[cfg(not(feature = "aws-ecr"))]
     #[error("OCI image registry is not supported")]
     UnsupportedRegistry,
     #[error("failed to configure the OCI registry client")]
@@ -91,6 +95,8 @@ pub(super) enum RegistryError {
     #[cfg(feature = "aws-ecr")]
     #[error("ECR returned no authorization token for the requested registry")]
     EmptyEcrAuthenticationToken,
+    #[error("OCI registry name is not a single path component")]
+    RegistryNotPathComponent,
     #[error("failed to create the ECR authentication directory {path}")]
     EcrAuthDirectory {
         path: std::path::PathBuf,
@@ -110,13 +116,16 @@ pub(super) enum RegistryError {
     },
 }
 
-pub(super) struct ManifestPayload {
-    pub(super) digest: Digest,
-    pub(super) body: Vec<u8>,
+pub struct ManifestPayload {
+    pub digest: Digest,
+    pub body: Vec<u8>,
 }
 
 #[async_trait]
-pub(super) trait ManifestSource: Send + Sync {
+pub trait ManifestSource: Send + Sync {
+    /// Returns the manifest bytes and their SHA-256 digest. [`resolve_with_source`] checks
+    /// `digest` against the digest the reference or the parent index names, when there is one,
+    /// pins the result to it, and does not hash `body` again.
     async fn fetch(
         &self,
         repository: &str,
@@ -124,7 +133,7 @@ pub(super) trait ManifestSource: Send + Sync {
     ) -> Result<ManifestPayload, RegistryError>;
 }
 
-pub(super) struct RegistrySession {
+pub struct RegistrySession {
     manifest_source: client::RegistryManifestSource,
     ecr_pull_auth: Option<ecr_auth::EcrPullAuth>,
 }
@@ -140,17 +149,18 @@ impl RegistrySession {
         }
     }
 
-    pub(super) fn manifest_source(&self) -> &dyn ManifestSource {
+    pub fn manifest_source(&self) -> &dyn ManifestSource {
         &self.manifest_source
     }
 
-    pub(super) fn ecr_pull_auth(&self) -> Option<&ecr_auth::EcrPullAuth> {
+    pub fn ecr_pull_auth(&self) -> Option<&ecr_auth::EcrPullAuth> {
         self.ecr_pull_auth.as_ref()
     }
 }
 
-pub(super) async fn session_for(
+pub async fn session_for(
     reference: &OciReference,
+    #[cfg_attr(not(feature = "aws-ecr"), expect(unused_variables))] repositories_env: &'static str,
 ) -> Result<RegistrySession, RegistryError> {
     if reference.registry() == DOCKER_HUB_REGISTRY {
         let source = client::RegistryManifestSource::docker_hub(reference.repository()).await?;
@@ -158,26 +168,26 @@ pub(super) async fn session_for(
     }
     #[cfg(feature = "aws-ecr")]
     {
-        return ecr::session_for(reference).await;
+        return ecr::session_for(reference, repositories_env).await;
     }
     #[cfg(not(feature = "aws-ecr"))]
     Err(RegistryError::UnsupportedRegistry)
 }
 
-pub(super) use ecr_auth::{EcrPullAuth, ecr_auth_root};
+pub use ecr_auth::{EcrAuthDirectory, EcrPullAuth};
 
 #[cfg(feature = "aws-ecr")]
-pub(super) fn validate_configuration() -> Result<(), EcrConfigurationError> {
-    ecr::validate_configuration()
+pub fn validate_configuration(repositories_env: &'static str) -> Result<(), EcrConfigurationError> {
+    ecr::validate_configuration(repositories_env)
 }
 
 #[derive(Debug)]
-pub(super) struct ResolvedImage {
+pub struct ResolvedImage {
     pub reference: OciReference,
     pub config_digest: Digest,
 }
 
-pub(super) async fn resolve_with_source(
+pub async fn resolve_with_source(
     reference: &OciReference,
     arch: Arch,
     source: &dyn ManifestSource,
