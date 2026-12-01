@@ -1,6 +1,7 @@
 use super::{
     DrainWriters, ReconcilerRuntimeError, Supervision, TerminatorBackend, TerminatorKind,
-    build_if_enabled, ensure_drain_v2_has_its_loop, supervise_reconcilers,
+    build_if_enabled, ensure_drain_v2_has_its_loop, orphaned_nodes_drains_gone_workers,
+    supervise_reconcilers,
 };
 use std::future::Future;
 use tokio::task::JoinError;
@@ -222,6 +223,30 @@ fn the_v2_loop_terminates_only_through_ec2() {
             matches!(terminator, V2Terminator::Ec2 { .. }),
             terminates,
             "{case}"
+        );
+    }
+}
+
+/// `orphaned_nodes` hands non-empty gone workers into a `drain_engine IS NULL`
+/// forced drain only when v1 drain writers run (`SPACE_DRAIN_V2_ENABLED` off),
+/// `SPACE_ORPHANED_NODES_FORCED_DRAIN_ENABLED` is explicitly enabled, and
+/// `drained_node_terminator` is enabled on the `aws` backend.
+#[test]
+fn orphaned_nodes_drain_handoff_requires_v1_writers_flag_and_aws_drained_terminator() {
+    use DrainWriters::{V1AndV2, V2Only};
+    use TerminatorKind::{Aws, KubeDelete, Noop};
+    for (writers, forced_flag, terminator_enabled, kind, expected) in [
+        (V1AndV2, false, true, Aws, false),
+        (V1AndV2, true, true, Aws, true),
+        (V2Only, true, true, Aws, false),
+        (V1AndV2, true, false, Aws, false),
+        (V1AndV2, true, true, KubeDelete, false),
+        (V1AndV2, true, true, Noop, false),
+    ] {
+        assert_eq!(
+            orphaned_nodes_drains_gone_workers(writers, forced_flag, terminator_enabled, kind),
+            expected,
+            "writers={writers:?} forced={forced_flag} terminator_enabled={terminator_enabled} kind={kind:?}"
         );
     }
 }

@@ -10,10 +10,12 @@
 //! refuses to act if the UID has moved.
 
 use pplx_space_accounts::NodeId;
-use pplx_space_node_registration_store::orphaned_nodes::{self, OrphanCandidateRow};
+use pplx_space_node_registration_store::orphaned_nodes::{
+    self, OrphanCandidateRow, PinnedOrphanCandidateRow,
+};
 use sqlx::PgPool;
 
-use super::{OrphanCandidate, OrphanedNodesSink};
+use super::{OrphanCandidate, OrphanedNodesSink, PinnedOrphanCandidate};
 
 pub struct NodeDbStore {
     pool: PgPool,
@@ -61,5 +63,51 @@ impl OrphanedNodesSink for NodeDbStore {
         orphaned_nodes::delete_if_orphan(&self.pool, node_id, expected_uid.as_deref())
             .await
             .map_err(sqlx::Error::from)
+    }
+
+    async fn list_pinned_candidates(
+        &self,
+        limit: i64,
+        after: Option<NodeId>,
+        live_k8s_node_names: &[String],
+    ) -> Result<Vec<PinnedOrphanCandidate>, sqlx::Error> {
+        let rows = orphaned_nodes::pinned_candidates(&self.pool, after, limit, live_k8s_node_names)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |PinnedOrphanCandidateRow {
+                     node_id,
+                     k8s_node_name,
+                     k8s_node_uid,
+                     instance_id,
+                 }| PinnedOrphanCandidate {
+                    node_id,
+                    k8s_node_name,
+                    k8s_node_uid,
+                    instance_id,
+                },
+            )
+            .collect())
+    }
+
+    async fn start_forced_drain_if_gone(
+        &self,
+        node_id: NodeId,
+        expected_uid: Option<String>,
+        expected_instance_id: String,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let started = orphaned_nodes::start_forced_drain_if_gone(
+            &mut *tx,
+            node_id,
+            expected_uid.as_deref(),
+            &expected_instance_id,
+        )
+        .await?;
+        if started {
+            tx.commit().await?;
+        }
+        Ok(started)
     }
 }
