@@ -46,6 +46,8 @@ crates/l40_api/api/src/controllers/substrate/kubernetes/node_sync.rs
 crates/l40_api/api/src/controllers/substrate/kubernetes/node_sync/**
 crates/l40_api/api/src/controllers/substrate/kubernetes/store/node_inventory.rs
 crates/l40_api/build/mgr/**
+# The OCI registry resolver build-manager pulls base images through.
+crates/l10_foundation/oci/registry/**
 crates/l40_api/cluster/controller/**
 crates/l40_api/rpc/auth/src/build.rs
 crates/l40_api/rpc/auth/src/build/**

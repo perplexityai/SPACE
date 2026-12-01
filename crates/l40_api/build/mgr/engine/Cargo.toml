@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = []
-aws-ecr = ["dep:aws-config", "dep:aws-sdk-ecr"]
+aws-ecr = ["pplx-space-oci-registry/aws-ecr"]
 otel = ["pplx-space-template-mgr-client/otel"]
 datadog = ["otel", "pplx-space-template-mgr-client/datadog"]
 # Deprecated for one release; use otel and datadog.
@@ -20,8 +20,6 @@ datadog-otel = ["otel", "datadog"]
 
 [dependencies]
 async-trait = { workspace = true }
-aws-config = { workspace = true, optional = true, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
-aws-sdk-ecr = { workspace = true, optional = true, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 bytes = { workspace = true }
 hex = { workspace = true }
 jiff = { workspace = true }
@@ -29,7 +27,6 @@ oci-spec = { workspace = true, features = ["image"] }
 object = { workspace = true }
 pplx-space-artifact-model = { workspace = true, features = ["serde"] }
 pplx-space-template-model = { workspace = true }
-reqwest = { workspace = true, features = ["query"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 semver = { workspace = true }
@@ -62,6 +59,7 @@ pplx-space-node-disk-admission = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
 pplx-space-node-runtime-core = { workspace = true }
 pplx-space-object-store = { workspace = true }
+pplx-space-oci-registry = { workspace = true }
 pplx-space-page-cache = { workspace = true }
 pplx-space-policy-authority = { workspace = true }
 pplx-space-rpc-auth = { workspace = true }

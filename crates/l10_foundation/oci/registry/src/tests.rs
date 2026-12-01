@@ -42,11 +42,29 @@ fn manifest_digest_header_must_match_body(manifest_body: Vec<u8>) {
     assert!(matches!(error, RegistryError::ManifestDigestMismatch));
 }
 
+#[rstest::rstest]
+#[case("")]
+#[case("..")]
+#[case("registry.example/nested")]
+#[case("registry.example/.")]
+fn registry_that_is_not_one_path_component_is_refused(#[case] registry: &str) {
+    let root = tempfile::tempdir().expect("create authentication root");
+    let auth = EcrPullAuth::new(registry.to_string(), "token".to_string());
+
+    let error = match auth.materialize(root.path(), "auth-") {
+        Ok(_) => panic!("{registry:?} must be refused"),
+        Err(error) => error,
+    };
+
+    assert!(matches!(error, RegistryError::RegistryNotPathComponent));
+}
+
 #[cfg(feature = "aws-ecr")]
 #[rstest::fixture]
 fn ecr_repositories() -> Vec<ecr::EcrRepository> {
     ecr::repositories_from_json(
         r#"[{"reference":"111111111111.dkr.ecr.us-east-1.amazonaws.com/example/browser-runtime","region":"us-east-1"}]"#,
+        "ECR_REPOSITORIES",
     )
     .expect("valid ECR repository configuration")
 }
@@ -84,7 +102,7 @@ fn ecr_allowlist_does_not_authorize_other_repositories_or_registries(
 #[case(r#"[{"reference":"not a reference","region":"us-east-1"}]"#)]
 #[case(r#"[{"reference":"docker.io/library/python","region":""}]"#)]
 fn invalid_ecr_repository_configuration_is_rejected(#[case] raw: &str) {
-    ecr::repositories_from_json(raw).unwrap_err();
+    ecr::repositories_from_json(raw, "ECR_REPOSITORIES").unwrap_err();
 }
 
 struct FixtureSource {

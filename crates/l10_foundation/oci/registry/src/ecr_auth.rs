@@ -1,20 +1,18 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path};
 
 use serde::Serialize;
 
 use super::RegistryError;
 
-const DEFAULT_ECR_AUTH_DIR: &str = "/run/space-ecr-auth";
-
-pub(in crate::oci) struct EcrPullAuth {
+pub struct EcrPullAuth {
     registry: String,
     authorization_token: String,
 }
 
-pub(in crate::oci) struct EcrAuthDirectory(tempfile::TempDir);
+pub struct EcrAuthDirectory(tempfile::TempDir);
 
 #[derive(Serialize)]
 struct HostsFile<'a> {
@@ -30,20 +28,32 @@ struct HostsHeader<'a> {
 }
 
 impl EcrPullAuth {
-    #[cfg(any(feature = "aws-ecr", test))]
-    pub(in crate::oci) fn new(registry: String, authorization_token: String) -> Self {
+    /// `registry` is the registry host as [`oci_spec::distribution::Reference::registry`] returns
+    /// it. [`Self::materialize`] uses it as one directory name and as the `https://` server.
+    pub fn new(registry: String, authorization_token: String) -> Self {
         Self {
             registry,
             authorization_token,
         }
     }
 
-    pub(in crate::oci) fn materialize(
+    /// Fails with [`RegistryError::RegistryNotPathComponent`] when `registry` is not exactly one
+    /// normal path component.
+    pub fn materialize(
         &self,
         root: &Path,
+        prefix: &str,
     ) -> Result<EcrAuthDirectory, RegistryError> {
+        let mut components = Path::new(&self.registry).components();
+        let is_one_component = matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(name)), None) if name == self.registry.as_str()
+        );
+        if !is_one_component {
+            return Err(RegistryError::RegistryNotPathComponent);
+        }
         let directory = tempfile::Builder::new()
-            .prefix("space-ecr-auth-")
+            .prefix(prefix)
             .tempdir_in(root)
             .map_err(|source| RegistryError::EcrAuthDirectory {
                 path: root.to_path_buf(),
@@ -84,11 +94,7 @@ impl EcrPullAuth {
 }
 
 impl EcrAuthDirectory {
-    pub(in crate::oci) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         self.0.path()
     }
-}
-
-pub(in crate::oci) fn ecr_auth_root() -> PathBuf {
-    PathBuf::from(DEFAULT_ECR_AUTH_DIR)
 }
