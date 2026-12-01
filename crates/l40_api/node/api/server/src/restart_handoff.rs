@@ -26,7 +26,7 @@ use pplx_space_sbx_mgr_client::{
     mark_restart_retry_on_successor,
 };
 
-use crate::clients::BackendClients;
+use crate::clients::{BackendClients, SbxConnection};
 
 /// Retry budget spanning a restart of a node-local peer, sandbox-manager or
 /// node-manager: it covers a predecessor drain that finishes within
@@ -196,10 +196,20 @@ impl<C: Clone> RestartHandoffDialer<C> {
     }
 }
 
-fn production_dialer() -> &'static RestartHandoffDialer<SandboxManagerGrpcClient> {
-    static DIALER: std::sync::OnceLock<RestartHandoffDialer<SandboxManagerGrpcClient>> =
-        std::sync::OnceLock::new();
-    DIALER.get_or_init(|| RestartHandoffDialer::new(SHARED_DIAL_TTL))
+/// The dialer whose fresh connections replay `connection`'s calls. Each kind
+/// of connection has its own, so a replayed stream never shares a fresh
+/// connection with the calls kept apart from streams.
+fn production_dialer(
+    connection: SbxConnection,
+) -> &'static RestartHandoffDialer<SandboxManagerGrpcClient> {
+    type Dialer = std::sync::OnceLock<RestartHandoffDialer<SandboxManagerGrpcClient>>;
+    static CONTROL: Dialer = Dialer::new();
+    static STREAMS: Dialer = Dialer::new();
+    let dialer = match connection {
+        SbxConnection::Control => &CONTROL,
+        SbxConnection::Streams => &STREAMS,
+    };
+    dialer.get_or_init(|| RestartHandoffDialer::new(SHARED_DIAL_TTL))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,12 +270,12 @@ pub(crate) fn mark_unsent_for_successor(status: Status) -> Status {
 /// drain-sized budget. Every other failure is returned unchanged because the
 /// RPC may have executed.
 ///
-/// Replays never reuse `client`; each one uses a fresh, uncached connection
-/// to reach whichever process currently owns the socket, because an
-/// established HTTP/2 connection can stay pinned to the draining
-/// predecessor. Fresh dials are single-flighted process-wide: all concurrent
-/// marked callers share one dial result per TTL window rather than each
-/// running its own dial loop.
+/// The first attempt travels on `connection`. Replays never reuse it; they
+/// dial the socket again to reach whichever process currently owns it,
+/// because an established HTTP/2 connection can stay pinned to the draining
+/// predecessor. Fresh dials are single-flighted process-wide for each kind
+/// of connection: all concurrent marked callers of one kind share one dial
+/// result per TTL window rather than each running its own dial loop.
 ///
 /// The whole wait — sleeps, dials, and in-flight replays — is bounded by the
 /// sooner of the caller's `grpc-timeout` deadline and the hard handoff
@@ -274,6 +284,7 @@ pub(crate) fn mark_unsent_for_successor(status: Status) -> Status {
 pub(crate) async fn call_with_restart_handoff<Req, Resp, F, Fut>(
     method: &'static str,
     safety: RpcReplaySafety,
+    connection: SbxConnection,
     request: Request<Req>,
     clients: &BackendClients,
     call: F,
@@ -296,7 +307,7 @@ where
             method,
             safety,
             request,
-            clients.sbx(),
+            clients.sbx_on(connection),
             &dialer,
             dial,
             call,
@@ -307,8 +318,8 @@ where
         method,
         safety,
         request,
-        clients.sbx(),
-        production_dialer(),
+        clients.sbx_on(connection),
+        production_dialer(connection),
         dial_fresh,
         call,
     )

@@ -47,6 +47,7 @@ async fn builder_limits_system_submissions_to_bundled_templates() {
         .unwrap();
     let clients = BackendClients {
         sbx: SandboxManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
+        sbx_streams: SandboxManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         node: NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         tmpl: TemplateManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, "test-token").unwrap(),
@@ -122,6 +123,7 @@ async fn build_manager_rejection_of_gateway_credential_is_internal() {
         .unwrap();
     let clients = BackendClients {
         sbx: SandboxManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
+        sbx_streams: SandboxManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         node: NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         tmpl: TemplateManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, "test-token").unwrap(),

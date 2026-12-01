@@ -153,9 +153,11 @@ hop from copying them, and keep hops that only forward them off the path.
   receiver advertises the limit: raise it on servers (`Server::max_frame_size`)
   and on clients (`Endpoint::max_frame_size`) of channels that carry bulk
   data.
-- **Reuse channels.** Keep one long-lived `tonic::transport::Channel` per peer
+- **Reuse channels.** Keep long-lived `tonic::transport::Channel`s per peer
   instead of dialling per call. Let concurrent callers share one in-flight
-  dial, and do not cache a failed one.
+  dial, and do not cache a failed one. One channel per peer is the default;
+  [unary calls kept apart from streams](async-and-tokio.md#bursts-waits-and-shared-connections)
+  take a second.
 
 ---
 

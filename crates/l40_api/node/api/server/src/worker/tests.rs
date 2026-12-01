@@ -1382,3 +1382,101 @@ async fn full_preview_failure_metadata_survives_node_api_forwarding() {
         );
     }
 }
+
+/// A sandbox-manager on a Unix socket in `dir`, served by the shared gRPC
+/// server builder. `SpacedRead` answers 64 KiB chunks for as long as flow
+/// control lets it send; every other call reads its request and answers an
+/// empty message.
+async fn bulk_read_sandbox_manager(dir: &std::path::Path) -> std::path::PathBuf {
+    #[derive(Clone)]
+    struct Backend;
+    impl tonic::server::NamedService for Backend {
+        const NAME: &'static str = "space.sandbox.manager.v1.SandboxManager";
+    }
+    impl tower::Service<http::Request<tonic::body::Body>> for Backend {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+            Box::pin(async move {
+                let streams = request.uri().path().ends_with("/SpacedRead");
+                let mut body = request.into_body();
+                while let Some(Ok(_)) =
+                    std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx))
+                        .await
+                {}
+                // A gRPC-framed `FileChunk { data }` of 64 KiB, and an empty message.
+                let mut chunk = vec![0, 0, 1, 0, 4, 0x0a, 0x80, 0x80, 0x04];
+                chunk.resize(chunk.len() + 64 * 1024, 0xab);
+                let chunk = bytes::Bytes::from(chunk);
+                let body = if streams {
+                    tonic::body::Body::new(axum::body::Body::from_stream(
+                        futures_util::stream::repeat_with(move || {
+                            Ok::<_, std::convert::Infallible>(chunk.clone())
+                        }),
+                    ))
+                } else {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    tonic::body::Body::new(http_body_util::BodyExt::with_trailers(
+                        http_body_util::Full::new(bytes::Bytes::from_static(&[0; 5])),
+                        std::future::ready(Some(Ok(trailers))),
+                    ))
+                };
+                Ok(http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(body)
+                    .unwrap())
+            })
+        }
+    }
+    let socket = dir.join("sandbox-manager.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(
+        pplx_space_grpc_server::grpc_server_builder()
+            .add_service(Backend)
+            .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener)),
+    );
+    socket
+}
+
+/// A streamed read holds the bytes its caller has not read against its
+/// HTTP/2 connection's receive window. Reads are opened until one cannot get
+/// its first chunk, so their connection has no window left; a unary call
+/// still completes because it travels on another connection.
+#[tokio::test]
+async fn unread_streamed_reads_do_not_hold_up_unary_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = bulk_read_sandbox_manager(dir.path()).await;
+    let connect = || pplx_space_sbx_mgr_client::connect_channel_at(&socket);
+    let service = WorkerApiService::new(
+        crate::clients::BackendClients::with_channel(connect().await.unwrap())
+            .with_sbx_streams(connect().await.unwrap()),
+    );
+    let sandbox_id = || uuid::Uuid::now_v7().to_string();
+    let mut unread = Vec::new();
+    for _ in 0..64 {
+        let read = service.spaced_read(Request::new(proto::SpacedReadRequest {
+            sandbox_id: sandbox_id(),
+            ..Default::default()
+        }));
+        match tokio::time::timeout(Duration::from_secs(1), read).await {
+            Ok(read) => unread.push(read.unwrap()),
+            Err(_) => break,
+        }
+    }
+    assert!(unread.len() < 64, "reads never exhausted their connection");
+    let state = service.sandbox_state(Request::new(proto::StateRequest {
+        sandbox_ids: vec![sandbox_id()],
+    }));
+    tokio::time::timeout(Duration::from_secs(5), state)
+        .await
+        .expect("a unary call waited behind unread streamed reads")
+        .unwrap();
+}
