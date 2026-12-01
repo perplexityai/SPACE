@@ -3357,22 +3357,20 @@ mod postgres_backed {
         let id = SandboxId::new();
         insert_sandbox_with_lifecycle(&db.pool, id, SandboxLifecycle::Creating, 1_000).await?;
 
-        let before: time::OffsetDateTime =
-            sqlx::query_scalar("SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1")
-                .bind(id)
-                .fetch_one(&db.pool)
-                .await?;
+        let before = pplx_space_sandbox_store::get(&db.pool, id)
+            .await?
+            .ok_or("sandbox row")?
+            .lifecycle_changed_at;
 
         sqlx::query("UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1")
             .bind(id)
             .execute(&db.pool)
             .await?;
 
-        let after: time::OffsetDateTime =
-            sqlx::query_scalar("SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1")
-                .bind(id)
-                .fetch_one(&db.pool)
-                .await?;
+        let after = pplx_space_sandbox_store::get(&db.pool, id)
+            .await?
+            .ok_or("sandbox row")?
+            .lifecycle_changed_at;
         assert!(
             after > before,
             "trigger must bump lifecycle_changed_at when lifecycle changes"
@@ -3390,22 +3388,20 @@ mod postgres_backed {
         };
         let id = SandboxId::new();
         insert_sandbox_with_lifecycle(&db.pool, id, SandboxLifecycle::Pausing, 600).await?;
-        let before: time::OffsetDateTime =
-            sqlx::query_scalar("SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1")
-                .bind(id)
-                .fetch_one(&db.pool)
-                .await?;
+        let before = pplx_space_sandbox_store::get(&db.pool, id)
+            .await?
+            .ok_or("sandbox row")?
+            .lifecycle_changed_at;
 
         sqlx::query("UPDATE sandboxes SET placement = 'on_node' WHERE id = $1")
             .bind(id)
             .execute(&db.pool)
             .await?;
 
-        let after: time::OffsetDateTime =
-            sqlx::query_scalar("SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1")
-                .bind(id)
-                .fetch_one(&db.pool)
-                .await?;
+        let after = pplx_space_sandbox_store::get(&db.pool, id)
+            .await?
+            .ok_or("sandbox row")?
+            .lifecycle_changed_at;
         assert_eq!(
             before, after,
             "lifecycle_changed_at must be untouched when lifecycle did not change"
