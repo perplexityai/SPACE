@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_public_api::{OperationKind, OperationTargetType};
-use pplx_space_sql_locator::sql;
+use pplx_space_public_operation_store::operations;
 use uuid::Uuid;
 
 use super::*;
@@ -180,15 +180,23 @@ async fn operation_event_stream_stops_when_operation_state_is_terminal() -> Test
     else {
         panic!("test operation should be created");
     };
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET state = $2, updated_at = NOW()
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .bind(OperationState::Canceled.as_str())
-    .execute(&db.pool)
-    .await?;
+    // The operation's claim and terminal write without the terminal event
+    // its transaction appends: what the stream reads when that transaction
+    // commits between its event read and its state read.
+    let claim_token = "terminal-claim";
+    operations::claim_created(&mut *db.pool.acquire().await?, operation_id, claim_token).await?;
+    let woken = serde_json::to_value(pplx_space_public_api::PublicOperationResult::Sandbox(
+        pplx_space_public_api::PublicSandboxOperationResult {
+            sandbox_id: pplx_space_public_api::PublicSandboxId::new(),
+            state: pplx_space_public_api::SandboxLifecycleState::Running,
+            action: Some(pplx_space_public_api::SandboxLifecycleAction::Wake),
+            controller_response: None,
+        },
+    ))?;
+    operations::complete_claimed(&db.pool, operation_id, claim_token, "done", woken)
+        .await?
+        .then_some(())
+        .ok_or("the operation completes under its claim")?;
 
     let initial_events = store
         .fetch_operation_events(

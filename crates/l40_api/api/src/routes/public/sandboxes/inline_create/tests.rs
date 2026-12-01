@@ -259,6 +259,54 @@ mod postgres {
         Ok(())
     }
 
+    /// The sandbox a warm-pool adoption creates under `sandbox_id`: inserted
+    /// from the pool, then stamped `started` once its wake completes. A
+    /// Kubernetes sandbox has no database node to name.
+    async fn adopt_pooled_sandbox(
+        fixture: &AdmissionPoolFixture,
+        sandbox_id: pplx_space_sandbox_model::SandboxId,
+    ) -> TestDbResult<()> {
+        let env = Default::default();
+        let metadata = Default::default();
+        let auto_lifecycle = Default::default();
+        let content_hash = fixture.content_hash.to_string();
+        let mut tx = fixture.db.pool.begin().await?;
+        pplx_space_sandbox_store::insert_pooled(
+            &mut *tx,
+            &pplx_space_sandbox_store::SandboxCreate {
+                id: sandbox_id,
+                name: None,
+                user_id: fixture.user_id,
+                org_id: fixture.org_id,
+                managed_by: "k8s",
+                template: crate::routes::public::sandboxes::admission_test_fixture::TEMPLATE,
+                content_hash: &content_hash,
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: Default::default(),
+                env: &env,
+                metadata: &metadata,
+                auto_lifecycle: &auto_lifecycle,
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(
+            &fixture.db.pool,
+            sandbox_id,
+            None,
+        )
+        .await?
+        .then_some(())
+        .ok_or("the adopted sandbox's wake is stamped")?;
+        Ok(())
+    }
+
     async fn wait_for_state(
         fixture: &AdmissionPoolFixture,
         operation_id: OperationId,
@@ -612,18 +660,7 @@ mod postgres {
         // After an adoption the task did not record: the sandbox row is
         // there under the claimed ID, and the re-drive confirms it without
         // building a second one.
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 active_node_id, network_policy_generation
-             )
-             VALUES ($1, $2, $3, 'k8s', 'started', 'unplaced', NULL, 1)"
-        ))
-        .bind(fixture.slots[0].reserved_sandbox_id)
-        .bind(fixture.user_id)
-        .bind(fixture.org_id)
-        .execute(&fixture.db.pool)
-        .await?;
+        adopt_pooled_sandbox(&fixture, fixture.slots[0].reserved_sandbox_id).await?;
         age_claim(&fixture, operation_id).await?;
         let result = redrive(&fixture, &controller, operation_id).await?;
         assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
@@ -633,12 +670,16 @@ mod postgres {
         );
         let row = operation_row(&fixture, operation_id).await?;
         assert_eq!(row.state, "succeeded");
-        let rows: i64 =
-            sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE org_id = $1"))
-                .bind(fixture.org_id)
-                .fetch_one(&fixture.db.pool)
-                .await?;
-        assert_eq!(rows, 1);
+        let rows = pplx_space_sandbox_store::direct::sandbox_listing::admin::list(
+            &fixture.db.pool,
+            pplx_space_sandbox_store::direct::sandbox_listing::admin::AdminListFilter {
+                org_id: Some(fixture.org_id),
+                ..Default::default()
+            },
+            i64::MAX,
+        )
+        .await?;
+        assert_eq!(rows.len(), 1);
 
         // The old inline execution finishing late cannot record over it.
         script.open_gate();

@@ -7,7 +7,7 @@ use pplx_space_accounts_store::{
     NewOrganization, NewUser, OrganizationPatch, UserRole, organizations, users,
 };
 use pplx_space_byte_size::MemorySize;
-use pplx_space_cluster_pool::{NewPoolSlot, WarmPoolStore};
+use pplx_space_cluster_pool::{ManualPoolConfigSpec, NewPoolSlot, WarmPoolStore};
 use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_db_test_fixtures::{TestDb, TestDbResult, pg_test_db_with_max_connections};
 use pplx_space_execution_spec::VcpuCount;
@@ -25,7 +25,6 @@ use pplx_space_template_store::{
     release_tags,
     templates::{self, NewTemplate},
 };
-use sqlx::types::Json as SqlJson;
 use uuid::Uuid;
 
 use crate::controllers::{
@@ -134,19 +133,22 @@ impl AdmissionPoolFixture {
         .await?
         .then_some(())
         .ok_or("the fixture tag is new")?;
-        let config_id = Uuid::now_v7();
-        sqlx::query(sql!(
-            "INSERT INTO kubernetes_pool_configs (
-                 id, template_release_id, vcpu, memory_mib, target_ready_slots,
-                 refill_per_tick, max_warming_slots, namespace, enabled
-             ) VALUES ($1, $2, $3, $4, 4, 1, 1, $5, TRUE)"
-        ))
-        .bind(config_id)
-        .bind(release_id)
-        .bind(VCPU as i32)
-        .bind(MEMORY_MIB as i32)
-        .bind(NAMESPACE)
-        .execute(&db.pool)
+        let config_id = WarmPoolStore::upsert_manual_config(
+            &mut *db.pool.acquire().await?,
+            release_id,
+            &ManualPoolConfigSpec {
+                vcpu: VCPU as i32,
+                memory_mib: MEMORY_MIB as i32,
+                disk_mib: None,
+                reset_disk_to_template_default: false,
+                target_ready_slots: 4,
+                refill_per_tick: 1,
+                max_warming_slots: 1,
+                namespace: NAMESPACE,
+                enabled: true,
+                encryptable: false,
+            },
+        )
         .await?;
 
         let store = WarmPoolStore::new(pplx_space_postgres_pool::Db::from(db.pool.clone()));
@@ -267,32 +269,53 @@ impl AdmissionPoolFixture {
 
     /// `(state, claim_id)` of a fixture slot.
     pub(crate) async fn slot_state(&self, slot_id: Uuid) -> TestDbResult<(String, Option<Uuid>)> {
-        Ok(sqlx::query_as(sql!(
-            "SELECT state, claim_id FROM kubernetes_pool_slots WHERE id = $1"
-        ))
-        .bind(slot_id)
-        .fetch_one(&self.db.pool)
-        .await?)
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.id == slot_id)
+            .ok_or("the slot is the fixture's")?;
+        self.reserved_slot_state(slot.reserved_sandbox_id)
+            .await?
+            .ok_or_else(|| "the fixture slot exists".into())
     }
 
+    /// The `(state, claim_id)` of the slot reserving `reserved_sandbox_id`.
+    async fn reserved_slot_state(
+        &self,
+        reserved_sandbox_id: SandboxId,
+    ) -> TestDbResult<Option<(String, Option<Uuid>)>> {
+        let mut tx = self.db.pool.begin().await?;
+        let slot = WarmPoolStore::lock_reserved_slot(&mut *tx, reserved_sandbox_id)
+            .await?
+            .map(|slot| (slot.state.as_str().to_string(), slot.claim_id));
+        tx.commit().await?;
+        Ok(slot)
+    }
+
+    /// How many of the release's slots are in `state`. The fixture inserted
+    /// every slot of its release, which is its own, so these are all of them.
     pub(crate) async fn slot_count(&self, state: &str) -> TestDbResult<i64> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM kubernetes_pool_slots
-             WHERE template_release_id = $1 AND state = $2"
-        ))
-        .bind(self.release_id)
-        .bind(state)
-        .fetch_one(&self.db.pool)
-        .await?)
+        let mut count = 0;
+        for slot in &self.slots {
+            if let Some((slot_state, _)) =
+                self.reserved_slot_state(slot.reserved_sandbox_id).await?
+            {
+                count += i64::from(slot_state == state);
+            }
+        }
+        Ok(count)
     }
 
+    /// The create's stored payload, read without claiming it: no read verb
+    /// returns a create's payload, and production reads it only through the
+    /// executors' claims.
     pub(crate) async fn payload(
         &self,
         operation_id: OperationId,
     ) -> TestDbResult<CreateSandboxOperationPayload> {
-        let SqlJson(payload): SqlJson<serde_json::Value> = sqlx::query_scalar(sql!(
-            "SELECT payload_json FROM public_operations WHERE operation_id = $1"
-        ))
+        let sqlx::types::Json(payload): sqlx::types::Json<serde_json::Value> = sqlx::query_scalar(
+            sql!("SELECT payload_json FROM public_operations WHERE operation_id = $1"),
+        )
         .bind(operation_id.as_uuid())
         .fetch_one(&self.db.pool)
         .await?;
