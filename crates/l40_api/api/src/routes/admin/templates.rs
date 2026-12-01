@@ -115,7 +115,7 @@ struct TemplateBaseSnapshotPolicyResponse {
 /// `support::require_managing_org_admin` for why the contention arm classifies
 /// and why it is `ReadOnly`.
 async fn require_template_admin(pool: &sqlx::PgPool, actor: &User) -> Result<(), ApiErrorResponse> {
-    match authz::is_managing_org_admin(pool, actor)
+    match authz::is_managing_org_admin(&pplx_space_postgres_pool::Db::from(pool.clone()), actor)
         .await
         .map_err(DbError::from)
     {
@@ -2133,7 +2133,7 @@ async fn query_template_releases(
     pool: &sqlx::PgPool,
     actor: &User,
 ) -> Result<Vec<TemplateReleaseResponse>, ReleaseReadError> {
-    let org_ids = authz::visible_org_ids(pool, actor)
+    let org_ids = authz::visible_org_ids(&pplx_space_postgres_pool::Db::from(pool.clone()), actor)
         .await
         .map_err(DbError::from)?;
     let rows =

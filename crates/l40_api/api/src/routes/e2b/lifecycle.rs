@@ -864,6 +864,7 @@ pub(super) async fn connect_sandbox_inner(
     body: Option<crate::e2b::E2bJson<ConnectSandboxRequestE2b>>,
     observed_at: prost_types::Timestamp,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
+    let db = pplx_space_postgres_pool::Db::from(state.pool.clone());
     let wake_trace = crate::wake_trace::current().unwrap_or_else(crate::wake_trace::WakeTrace::new);
     let reconnect_started_at = std::time::Instant::now();
     let client_id = request_client_id(&headers);
@@ -928,10 +929,7 @@ pub(super) async fn connect_sandbox_inner(
     }
     let native = match state
         .sandbox_controller
-        .tracked_response(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            sandbox.clone(),
-        )
+        .tracked_response(&db, sandbox.clone())
         .await
     {
         Ok(native) => native,
@@ -980,7 +978,7 @@ pub(super) async fn connect_sandbox_inner(
         match state
             .sandbox_controller
             .action(
-                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                &db,
                 sandbox.id,
                 Some(&sandbox),
                 reconnect_identity,
@@ -1035,10 +1033,7 @@ pub(super) async fn connect_sandbox_inner(
             }
             let native = match state
                 .sandbox_controller
-                .tracked_response(
-                    &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-                    sandbox.clone(),
-                )
+                .tracked_response(&db, sandbox.clone())
                 .await
             {
                 Ok(native) => native,
@@ -1051,7 +1046,7 @@ pub(super) async fn connect_sandbox_inner(
                     state
                         .sandbox_controller
                         .action(
-                            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                            &db,
                             sandbox.id,
                             Some(&sandbox),
                             reconnect_identity,
@@ -1104,10 +1099,7 @@ pub(super) async fn connect_sandbox_inner(
             let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
             let native = match state
                 .sandbox_controller
-                .tracked_response(
-                    &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-                    sandbox.clone(),
-                )
+                .tracked_response(&db, sandbox.clone())
                 .await
             {
                 Ok(native) => native,
@@ -1390,6 +1382,7 @@ pub(super) async fn action_sandbox_e2b(
     domain: Option<String>,
     activating_client: ActivationClient,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
+    let db = pplx_space_postgres_pool::Db::from(state.pool.clone());
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
 
     if action == SandboxAction::Restore && sandbox.lifecycle.eq_ignore_ascii_case("failed") {
@@ -1399,7 +1392,7 @@ pub(super) async fn action_sandbox_e2b(
     match state
         .sandbox_controller
         .action(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             sandbox.id,
             Some(&sandbox),
             metric_identity,
@@ -1417,10 +1410,7 @@ pub(super) async fn action_sandbox_e2b(
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
     let native = match state
         .sandbox_controller
-        .tracked_response(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            sandbox.clone(),
-        )
+        .tracked_response(&db, sandbox.clone())
         .await
     {
         Ok(native) => native,
@@ -1448,14 +1438,12 @@ pub(super) async fn timeout_sandbox(
     Path(sandbox_id): Path<String>,
     crate::e2b::E2bJson(request): crate::e2b::E2bJson<SandboxTimeoutRequestE2b>,
 ) -> Result<StatusCode, E2bApiError> {
+    let db = pplx_space_postgres_pool::Db::from(state.pool.clone());
     let scope = ecw_access_scope(&org, &federated);
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
     let native = state
         .sandbox_controller
-        .tracked_response(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            sandbox.clone(),
-        )
+        .tracked_response(&db, sandbox.clone())
         .await
         .map_err(controller_error)?;
     if translate_sandbox_state(&native).is_none() {
@@ -1465,14 +1453,7 @@ pub(super) async fn timeout_sandbox(
     let deadline = tokio::time::Instant::now() + crate::controllers::substrate::NODE_RPC_TIMEOUT;
     state
         .sandbox_controller
-        .set_access_idle_timeout(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            &sandbox,
-            request.timeout,
-            observed_at,
-            deadline,
-            None,
-        )
+        .set_access_idle_timeout(&db, &sandbox, request.timeout, observed_at, deadline, None)
         .await
         .map_err(controller_error)?;
     Ok(StatusCode::NO_CONTENT)

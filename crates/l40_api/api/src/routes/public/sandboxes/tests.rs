@@ -11,6 +11,7 @@ use pplx_space_state_reconciliation::{
     SANDBOX_FAILURE_EPISODE_KEY, SANDBOX_FAILURE_EXECUTION_GENERATION_KEY,
     SANDBOX_FAILURE_POD_UID_KEY,
 };
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::*;
@@ -607,7 +608,7 @@ async fn native_create_records_no_client_with_the_attribution_switch_unset() -> 
     let response = scope_request_client_id(
         ClientIdTag::allowlisted("admitting-client"),
         create_native_sandbox_operation(
-            &db.pool,
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
             OrgId::from_uuid(SEED_ORG_ID),
             UserId::from_uuid(SEED_USER_ID),
             &IdempotencyKey::parse("native-create-attribution-switch-unset")?,
@@ -655,7 +656,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
         let response = scope_request_client_id(
             ClientIdTag::allowlisted("admitting-client"),
             create_native_sandbox_operation(
-                &db.pool,
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
                 OrgId::from_uuid(SEED_ORG_ID),
                 UserId::from_uuid(SEED_USER_ID),
                 &idempotency_key,
@@ -674,7 +675,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
             let result = scope_request_client_id(
                 ClientIdTag::allowlisted("replaying-client"),
                 create_native_sandbox_operation(
-                    &db.pool,
+                    &pplx_space_postgres_pool::Db::from(db.pool.clone()),
                     OrgId::from_uuid(SEED_ORG_ID),
                     UserId::from_uuid(SEED_USER_ID),
                     &idempotency_key,
@@ -750,7 +751,7 @@ async fn native_create_refuses_a_new_create_at_the_org_quota() -> TestDbResult<(
         let pool = db.pool.clone();
         async move {
             create_native_sandbox_operation(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 org_id,
                 user_id,
                 &IdempotencyKey::parse(key).expect("test key parses"),
@@ -861,7 +862,7 @@ async fn a_native_create_that_waits_out_its_quota_lock_is_retryable() -> TestDbR
         )
         .await?;
     let refused = create_native_sandbox_operation(
-        &bounded,
+        &pplx_space_postgres_pool::Db::from(bounded.clone()),
         org_id,
         user_id,
         &IdempotencyKey::parse("quota-contended").expect("test key parses"),
@@ -1294,9 +1295,17 @@ async fn delete_replay_survives_target_removal_without_crossing_tenant_or_reques
     ] {
         let mut headers = HeaderMap::new();
         headers.insert(IDEMPOTENCY_KEY_HEADER, key.parse()?);
-        let result =
-            enqueue_lifecycle_operation(&db.pool, None, org, actor, headers, &target, action, None)
-                .await;
+        let result = enqueue_lifecycle_operation(
+            &Db::from(db.pool.clone()),
+            None,
+            org,
+            actor,
+            headers,
+            &target,
+            action,
+            None,
+        )
+        .await;
         match result {
             Ok((status, Json(response))) => {
                 assert_eq!(status, expected);
@@ -1313,7 +1322,7 @@ async fn delete_replay_survives_target_removal_without_crossing_tenant_or_reques
 /// without its sandbox row.
 async fn queued_native_create(pool: &PgPool) -> TestDbResult<SandboxOperationResponse> {
     Ok(create_native_sandbox_operation(
-        pool,
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
         OrgId::from_uuid(SEED_ORG_ID),
         UserId::from_uuid(SEED_USER_ID),
         &IdempotencyKey::parse("queued-native-create")?,
@@ -1347,7 +1356,7 @@ async fn a_delete_admitted_while_its_create_records_the_row_is_not_lost() -> Tes
         created.sandbox_id,
         async move {
             enqueue_lifecycle_operation(
-                &pool,
+                &Db::from(pool.clone()),
                 None,
                 OrgId::from_uuid(SEED_ORG_ID),
                 UserId::from_uuid(SEED_USER_ID),
@@ -1375,7 +1384,7 @@ async fn a_delete_never_sees_another_orgs_create_in_flight() -> TestDbResult<()>
     let db = pg_test_db().await?;
     let created = queued_native_create(&db.pool).await?;
     let result = enqueue_lifecycle_operation(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         None,
         OrgId::from_uuid(Uuid::now_v7()),
         UserId::from_uuid(SEED_USER_ID),
@@ -1457,7 +1466,7 @@ async fn sandbox_reads_exclude_deleted_tombstones_before_pagination() -> TestDbR
         }
 
         let row = fetch_public_sandbox(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             OrgId::from_uuid(SEED_ORG_ID),
             PublicSandboxId::from(id),
         )
@@ -1484,7 +1493,7 @@ async fn sandbox_reads_exclude_deleted_tombstones_before_pagination() -> TestDbR
     visible.reverse();
 
     let rows = fetch_sandboxes_page(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::from_uuid(SEED_ORG_ID),
         None,
         None,
@@ -1508,7 +1517,7 @@ async fn sandbox_reads_exclude_deleted_tombstones_before_pagination() -> TestDbR
     assert!(page.next_cursor.is_some());
 
     let next = fetch_sandboxes_page(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::from_uuid(SEED_ORG_ID),
         None,
         Some(visible[0]),
@@ -1688,9 +1697,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     .await?;
     let public_id = PublicSandboxId::from(sandbox_id);
 
-    let stale_generation = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
-        .await?
-        .expect("sandbox");
+    let stale_generation = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        public_id,
+    )
+    .await?
+    .expect("sandbox");
     let stale_generation = public_sandbox_from_row(stale_generation).expect("valid public sandbox");
     assert!(stale_generation.failure_code.is_none());
 
@@ -1703,9 +1716,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         Some(route_activation_id),
     )
     .await?;
-    let current = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
-        .await?
-        .expect("sandbox");
+    let current = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        public_id,
+    )
+    .await?
+    .expect("sandbox");
     let current = public_sandbox_from_row(current).expect("valid public sandbox");
     assert_eq!(
         current.failure_code,
@@ -1721,9 +1738,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         None,
     )
     .await?;
-    let missing_attempt = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
-        .await?
-        .expect("sandbox");
+    let missing_attempt = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        public_id,
+    )
+    .await?
+    .expect("sandbox");
     let missing_attempt = public_sandbox_from_row(missing_attempt).expect("valid public sandbox");
     assert!(missing_attempt.failure_code.is_none());
 
@@ -1738,10 +1759,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         Some(Uuid::now_v7()),
     )
     .await?;
-    let replacement_route =
-        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
-            .await?
-            .expect("sandbox");
+    let replacement_route = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        public_id,
+    )
+    .await?
+    .expect("sandbox");
     let replacement_route =
         public_sandbox_from_row(replacement_route).expect("valid public sandbox");
     assert!(replacement_route.failure_code.is_none());
@@ -1766,9 +1790,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     .await?
     .then_some(())
     .ok_or("the execution records its replacement pod")?;
-    let replacement_pod = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), public_id)
-        .await?
-        .expect("sandbox");
+    let replacement_pod = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        public_id,
+    )
+    .await?
+    .expect("sandbox");
     let replacement_pod = public_sandbox_from_row(replacement_pod).expect("valid public sandbox");
     assert!(replacement_pod.failure_code.is_none());
     // Then the node reports the replacement pod's failure.
@@ -1782,7 +1810,7 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     )
     .await?;
     let listed = fetch_sandboxes_page(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::from_uuid(SEED_ORG_ID),
         None,
         None,
@@ -1796,7 +1824,7 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     assert_eq!(listed.data, vec![current]);
     assert!(
         fetch_sandboxes_page(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             OrgId::new(),
             None,
             None,
@@ -1808,7 +1836,7 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     );
     assert!(
         fetch_sandboxes_page(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             OrgId::from_uuid(SEED_ORG_ID),
             None,
             Some(cursor),
@@ -1819,7 +1847,7 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         .is_empty()
     );
     assert!(
-        fetch_public_sandbox(&db.pool, OrgId::new(), public_id)
+        fetch_public_sandbox(&Db::from(db.pool.clone()), OrgId::new(), public_id)
             .await?
             .is_none()
     );
@@ -1856,7 +1884,7 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     )
     .await?;
     let missing_route = fetch_public_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::from_uuid(SEED_ORG_ID),
         PublicSandboxId::from(legacy_id),
     )
@@ -1905,9 +1933,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         Some(direct_attempt_id),
     )
     .await?;
-    let direct = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
-        .await?
-        .expect("sandbox");
+    let direct = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        direct_public_id,
+    )
+    .await?
+    .expect("sandbox");
     let direct = public_sandbox_from_row(direct).expect("valid public sandbox");
     assert_eq!(
         direct.failure_code,
@@ -1924,10 +1956,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         Some(Uuid::now_v7()),
     )
     .await?;
-    let replacement_attempt =
-        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
-            .await?
-            .expect("sandbox");
+    let replacement_attempt = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        direct_public_id,
+    )
+    .await?
+    .expect("sandbox");
     let replacement_attempt =
         public_sandbox_from_row(replacement_attempt).expect("valid public sandbox");
     assert!(replacement_attempt.failure_code.is_none());
@@ -1942,10 +1977,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         Some(direct_attempt_id),
     )
     .await?;
-    let stale_direct =
-        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
-            .await?
-            .expect("sandbox");
+    let stale_direct = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        direct_public_id,
+    )
+    .await?
+    .expect("sandbox");
     let stale_direct = public_sandbox_from_row(stale_direct).expect("valid public sandbox");
     assert!(stale_direct.failure_code.is_none());
 
@@ -1959,10 +1997,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     )
     .await?;
     publish_observed_status(&db.pool, direct_node_id, direct_id, "started", None).await?;
-    let mismatched_status =
-        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
-            .await?
-            .expect("sandbox");
+    let mismatched_status = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        direct_public_id,
+    )
+    .await?
+    .expect("sandbox");
     let mismatched_status =
         public_sandbox_from_row(mismatched_status).expect("valid public sandbox");
     assert!(mismatched_status.failure_code.is_none());
@@ -1977,10 +2018,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         Some(INTERNAL_FAILURE_REASON),
     )
     .await?;
-    let failed_again =
-        fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
-            .await?
-            .expect("sandbox");
+    let failed_again = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        direct_public_id,
+    )
+    .await?
+    .expect("sandbox");
     let failed_again = public_sandbox_from_row(failed_again).expect("valid public sandbox");
     assert_eq!(
         failed_again.failure_code,
@@ -1997,9 +2041,13 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     .await?
     .then_some(())
     .ok_or("the reap is undone")?;
-    let recovered = fetch_public_sandbox(&db.pool, OrgId::from_uuid(SEED_ORG_ID), direct_public_id)
-        .await?
-        .expect("sandbox");
+    let recovered = fetch_public_sandbox(
+        &Db::from(db.pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        direct_public_id,
+    )
+    .await?
+    .expect("sandbox");
     let recovered = public_sandbox_from_row(recovered).expect("valid public sandbox");
     assert_eq!(recovered.state, SandboxLifecycleState::Running);
     assert!(recovered.failure_code.is_none());
@@ -2063,7 +2111,7 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     )
     .await?;
     let unplaced = fetch_public_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::from_uuid(SEED_ORG_ID),
         PublicSandboxId::from(unplaced_id),
     )
@@ -2349,8 +2397,9 @@ mod admission_pool_claim {
         let controller = fixture.controller();
         let holder = hold_org_quota_lock(&fixture.db.pool, fixture.org_id).await?;
         let capped_key = IdempotencyKey::parse("quota-claim-capped").expect("test key parses");
+        let pool_db = pplx_space_postgres_pool::Db::from(fixture.db.pool.clone());
         let capped = create_native_sandbox_operation(
-            &fixture.db.pool,
+            &pool_db,
             fixture.org_id,
             fixture.user_id,
             &capped_key,
@@ -2881,7 +2930,7 @@ async fn sandbox_list_query_bounds_the_bytes_it_returns() -> TestDbResult<()> {
     let mut cursor = None;
     loop {
         let rows = fetch_sandboxes_page(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             org_id,
             None,
             cursor,
@@ -2917,7 +2966,15 @@ async fn sandbox_list_query_bounds_the_bytes_it_returns() -> TestDbResult<()> {
 
     // Within the budget, the walk stops at the limit's lookahead row.
     let after_oversized = Some((newest, expected[0]));
-    let rows = fetch_sandboxes_page(&db.pool, org_id, None, after_oversized, 2, BUDGET).await?;
+    let rows = fetch_sandboxes_page(
+        &Db::from(db.pool.clone()),
+        org_id,
+        None,
+        after_oversized,
+        2,
+        BUDGET,
+    )
+    .await?;
     assert_eq!(
         rows.iter().map(|row| row.id).collect::<Vec<_>>(),
         expected[1..4]
@@ -2945,7 +3002,7 @@ async fn sandbox_list_budget_ignores_env() -> TestDbResult<()> {
     }
 
     let rows = fetch_sandboxes_page(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::from_uuid(SEED_ORG_ID),
         None,
         None,
@@ -2967,7 +3024,7 @@ async fn native_create_is_admitted_for_the_sandbox_it_records() -> TestDbResult<
     };
     let db = pg_test_db().await?;
     let created = create_native_sandbox_operation(
-        &db.pool,
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         OrgId::from_uuid(SEED_ORG_ID),
         UserId::from_uuid(SEED_USER_ID),
         &IdempotencyKey::parse("native-create-admission")?,

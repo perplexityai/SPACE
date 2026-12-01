@@ -8,9 +8,8 @@ use axum::{
 };
 use pplx_space_accounts_store::{NewSession, clusters, organizations, sessions, users};
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 use serde::Serialize;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::AppState;
@@ -173,10 +172,9 @@ async fn create_session(
     headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, AuthRouteError> {
+    let db = Db::from(state.pool.clone());
     if state.external_console.is_none() {
-        return Ok(Json(
-            create_session_for_password(&state.pool, request).await?,
-        ));
+        return Ok(Json(create_session_for_password(&db, request).await?));
     }
     // A console request in external mode authenticates with its assertion
     // alone, so it never obtains a password session. Any other login must
@@ -187,7 +185,7 @@ async fn create_session(
         crate::metrics::auth::external_console_password_session("login_refused");
         return Err(AuthRouteError::PasswordLoginDisabled);
     }
-    let result = create_session_for_password(&state.pool, request).await;
+    let result = create_session_for_password(&db, request).await;
     match &result {
         Ok(_) => crate::metrics::auth::external_console_password_session("login_accepted"),
         Err(AuthRouteError::InvalidCredentials) => {
@@ -211,7 +209,7 @@ async fn me(
 }
 
 async fn cluster(State(state): State<AppState>) -> Result<Json<Cluster>, AuthRouteError> {
-    Ok(Json(fetch_cluster(&state.pool).await?))
+    Ok(Json(fetch_cluster(&Db::from(state.pool.clone())).await?))
 }
 
 async fn delete_current_session(
@@ -231,21 +229,21 @@ async fn delete_current_session(
         return Ok(StatusCode::NO_CONTENT);
     }
     let token = bearer_token(&headers).ok_or(AuthRouteError::MissingBearerToken)?;
-    delete_session(&state.pool, token).await?;
+    delete_session(&Db::from(state.pool.clone()), token).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_session_for_password(
-    pool: &PgPool,
+    db: &Db,
     request: LoginRequest,
 ) -> Result<LoginResponse, AuthRouteError> {
     // Taken before the transaction, so a login waiting for a slot holds no
     // connection or lock; released when the password check ends.
     let slot = crate::auth::password_verification_slot().await?;
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let mut tx = db.begin().await?;
     // Hold the password read through session insertion so resets revoke every
     // session authenticated with the old password.
-    let Some(user) = users::share_lock_user_by_email(&mut *tx, &request.email).await? else {
+    let Some(user) = users::share_lock_user_by_email(&mut tx, &request.email).await? else {
         return Err(AuthRouteError::InvalidCredentials);
     };
 
@@ -260,13 +258,13 @@ async fn create_session_for_password(
         return Err(AuthRouteError::InvalidCredentials);
     }
 
-    let org = organizations::get_organization(&mut *tx, user.org_id)
+    let org = organizations::get_organization(&mut tx, user.org_id)
         .await?
         .ok_or(AuthRouteError::MissingOrganization(MissingRow))?;
 
     let (token, token_hash) = generate_session_token();
     sessions::create_session(
-        &mut *tx,
+        &mut tx,
         NewSession {
             id: Uuid::now_v7(),
             user_id: user.id,
@@ -275,19 +273,19 @@ async fn create_session_for_password(
         },
     )
     .await?;
-    tx.commit().await.map_err(DbError::from)?;
+    tx.commit().await?;
 
     Ok(LoginResponse { token, user, org })
 }
 
-async fn delete_session(pool: &PgPool, raw_token: &str) -> Result<(), AuthRouteError> {
+async fn delete_session(db: &Db, raw_token: &str) -> Result<(), AuthRouteError> {
     let token_hash = hash_token(raw_token);
-    sessions::delete_session_by_token_hash(pool, &token_hash).await?;
+    sessions::delete_session_by_token_hash(db, &token_hash).await?;
     Ok(())
 }
 
-async fn fetch_cluster(pool: &PgPool) -> Result<Cluster, AuthRouteError> {
-    clusters::get_cluster(pool)
+async fn fetch_cluster(db: &Db) -> Result<Cluster, AuthRouteError> {
+    clusters::get_cluster(db)
         .await?
         .ok_or(AuthRouteError::MissingCluster(MissingRow))
 }

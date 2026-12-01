@@ -2,6 +2,7 @@ use pplx_space_accounts::{OrgId, UserId};
 
 use axum::{Router, routing::get};
 use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -63,7 +64,7 @@ async fn login_creates_uuid_v7_session_and_delete_revokes_it() -> TestResult {
     let (org_id, user_id) = seed_user(pool, "auth@example.com", &password).await?;
 
     let response = create_session_for_password(
-        pool,
+        &Db::from(pool.clone()),
         LoginRequest {
             email: "auth@example.com".to_owned(),
             password,
@@ -88,7 +89,7 @@ async fn login_creates_uuid_v7_session_and_delete_revokes_it() -> TestResult {
     assert!(ttl_seconds > SESSION_TTL_SECONDS - 60);
     assert!(ttl_seconds <= SESSION_TTL_SECONDS);
 
-    delete_session(pool, &response.token).await?;
+    delete_session(&Db::from(pool.clone()), &response.token).await?;
     let remaining: i64 =
         sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sessions WHERE token_hash = $1"))
             .bind(token_hash)
@@ -110,7 +111,7 @@ async fn disabled_password_markers_reject_login_and_existing_sessions() -> TestR
         let password = Uuid::now_v7().to_string();
         let (_, user_id) = seed_user(&db.pool, &email, &password).await?;
         let login = create_session_for_password(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             LoginRequest {
                 email: email.clone(),
                 password: password.clone(),
@@ -124,7 +125,11 @@ async fn disabled_password_markers_reject_login_and_existing_sessions() -> TestR
             .execute(&db.pool)
             .await?;
 
-        let result = create_session_for_password(&db.pool, LoginRequest { email, password }).await;
+        let result = create_session_for_password(
+            &Db::from(db.pool.clone()),
+            LoginRequest { email, password },
+        )
+        .await;
         assert!(matches!(
             result,
             Err(super::AuthRouteError::InvalidCredentials)
@@ -176,7 +181,7 @@ async fn federated_user_rejects_password_login_and_existing_sessions() -> TestRe
     .await?;
 
     let result = create_session_for_password(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         LoginRequest {
             email: email.to_owned(),
             password,
@@ -215,7 +220,7 @@ async fn login_rejects_wrong_password() -> TestResult {
     seed_user(&db.pool, "wrong@example.com", &Uuid::now_v7().to_string()).await?;
 
     let error = create_session_for_password(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         LoginRequest {
             email: "wrong@example.com".to_owned(),
             password: Uuid::now_v7().to_string(),
@@ -251,8 +256,9 @@ async fn concurrent_password_reset_rejects_old_password_login() -> TestResult {
         .execute(&mut *reset)
         .await?;
 
+    let login_db = Db::from(db.pool.clone());
     let login = create_session_for_password(
-        &db.pool,
+        &login_db,
         LoginRequest {
             email: email.to_owned(),
             password: old_password,
@@ -297,7 +303,7 @@ async fn concurrent_password_reset_rejects_old_password_login() -> TestResult {
             .await?;
     assert_eq!(remaining, 0);
     create_session_for_password(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         LoginRequest {
             email: email.to_owned(),
             password: new_password,

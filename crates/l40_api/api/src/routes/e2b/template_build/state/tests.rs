@@ -3,6 +3,7 @@ use pplx_space_db_test_fixtures::{TestDbResult, pg_test_db};
 use pplx_space_sql_locator::sql;
 use pplx_space_template_store::build_blobs;
 use rstest::rstest;
+use sqlx::PgPool;
 
 /// The `files` blob of `name` as `owner` reads it, and as an organization
 /// that never uploaded reads it. `(Some(digest), None)` is a row holding

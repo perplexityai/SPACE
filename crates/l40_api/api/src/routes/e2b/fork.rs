@@ -11,6 +11,7 @@ use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
 use pplx_space_guest_process::IdempotencyKey;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::PublicErrorCode;
 use pplx_space_sandbox_model::SandboxId;
 
@@ -61,6 +62,7 @@ pub(super) async fn fork_sandbox(
     let request = ForkRequest::from_wire(request.timeout, request.count)
         .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
     let idempotency_key = parse_idempotency_key(&headers)?;
+    let db = Db::from(state.pool.clone());
     let store = PublicOperationStore::new(state.pool.clone());
     let federated_owner = super::lifecycle::federated_owner_ref(&federated);
     // Malformed federated material is rejected up front even when the source
@@ -80,7 +82,7 @@ pub(super) async fn fork_sandbox(
     // anywhere is the replay, and a mismatch only counts in the namespace this
     // request is recorded under, which is known once the source's owner is
     // resolved below.
-    let replay_org_id = resolve_fork_replay_org_id(&state.pool, org.id, federated_owner).await?;
+    let replay_org_id = resolve_fork_replay_org_id(&db, org.id, federated_owner).await?;
     let mut replay_namespaces = Vec::new();
     if let Some(org_id) = replay_org_id {
         replay_namespaces.push((org_id, federated_owner.map(|owner| &owner.subject_id)));
@@ -145,14 +147,7 @@ pub(super) async fn fork_sandbox(
     }
     let (request_owner_org_id, federated_service_grant) = match federated_owner {
         Some(_) => {
-            prepare_fork_owner(
-                &state.pool,
-                org.id,
-                replay_org_id,
-                &headers,
-                federated_owner,
-            )
-            .await?
+            prepare_fork_owner(&db, org.id, replay_org_id, &headers, federated_owner).await?
         }
         None => (org.id, None),
     };
@@ -301,7 +296,7 @@ pub(super) async fn fork_sandbox(
 }
 
 async fn prepare_fork_owner(
-    pool: &sqlx::PgPool,
+    db: &Db,
     local_org_id: OrgId,
     replay_org_id: Option<OrgId>,
     headers: &HeaderMap,
@@ -318,13 +313,10 @@ async fn prepare_fork_owner(
     let owner_org_id = match (replay_org_id, federated_owner) {
         (Some(org_id), _) => org_id,
         (None, Some(owner)) => {
-            crate::federated_identity::materialize_owner(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                owner,
-            )
-            .await
-            .map_err(fork_owner_error)?
-            .org_id
+            crate::federated_identity::materialize_owner(db, owner)
+                .await
+                .map_err(fork_owner_error)?
+                .org_id
         }
         (None, None) => local_org_id,
     };
@@ -638,7 +630,7 @@ fn fork_execution_actor_id(
 }
 
 async fn resolve_fork_replay_org_id(
-    pool: &sqlx::PgPool,
+    db: &Db,
     api_key_org_id: OrgId,
     federated_owner: Option<&crate::federated_identity::FederatedOwner>,
 ) -> Result<Option<OrgId>, E2bApiError> {
@@ -647,7 +639,7 @@ async fn resolve_fork_replay_org_id(
     };
 
     pplx_space_accounts_store::organizations::federated_organization_id(
-        pool,
+        db,
         owner.issuer.as_str(),
         owner.org_id.as_str(),
     )

@@ -105,7 +105,7 @@ async fn current_failure_reads_the_execution_record_of_the_sandbox_substrate() -
     let mut by_id = Vec::new();
     for (sandbox_id, _) in &expected {
         let row = fetch_public_sandbox(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             OrgId::from_uuid(SEED_ORG_ID),
             PublicSandboxId::from(*sandbox_id),
         )
@@ -116,7 +116,7 @@ async fn current_failure_reads_the_execution_record_of_the_sandbox_substrate() -
     assert_eq!(by_id, expected, "sandbox read");
 
     let mut listed = fetch_sandboxes_page(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::from_uuid(SEED_ORG_ID),
         None,
         None,

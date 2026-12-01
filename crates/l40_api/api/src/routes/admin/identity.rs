@@ -665,9 +665,14 @@ pub(super) async fn create_user_for_org(
     Path(org_id): Path<OrgId>,
     Json(request): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<AdminUserResponse>), IdentityAdminError> {
-    if !authz::can_create_user_with_role(&state.pool, &actor, org_id, request.role)
-        .await
-        .map_err(DbError::from)?
+    if !authz::can_create_user_with_role(
+        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+        &actor,
+        org_id,
+        request.role,
+    )
+    .await
+    .map_err(DbError::from)?
     {
         return Err(IdentityAdminError::Forbidden);
     }
@@ -705,9 +710,13 @@ pub(super) async fn update_user(
     Json(request): Json<UpdateUserRequest>,
 ) -> Result<Json<AdminUserResponse>, IdentityAdminError> {
     let target = fetch_user(&state, user_id).await?;
-    if !authz::can_update_user_profile(&state.pool, &actor, &target)
-        .await
-        .map_err(DbError::from)?
+    if !authz::can_update_user_profile(
+        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+        &actor,
+        &target,
+    )
+    .await
+    .map_err(DbError::from)?
     {
         return Err(IdentityAdminError::Forbidden);
     }
@@ -751,9 +760,14 @@ pub(super) async fn update_user_role(
         return Err(IdentityAdminError::SelfMutation);
     }
     let target = fetch_user(&state, user_id).await?;
-    if !authz::can_update_user_role(&state.pool, &actor, &target, request.role)
-        .await
-        .map_err(DbError::from)?
+    if !authz::can_update_user_role(
+        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+        &actor,
+        &target,
+        request.role,
+    )
+    .await
+    .map_err(DbError::from)?
     {
         return Err(IdentityAdminError::Forbidden);
     }
@@ -862,9 +876,12 @@ async fn require_managing_org_admin(
 }
 
 async fn is_managing_org_admin(state: &AppState, actor: &User) -> Result<bool, IdentityAdminError> {
-    Ok(authz::is_managing_org_admin(&state.pool, actor)
-        .await
-        .map_err(DbError::from)?)
+    Ok(authz::is_managing_org_admin(
+        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+        actor,
+    )
+    .await
+    .map_err(DbError::from)?)
 }
 
 /// Check an organization's branding before it is stored: the console renders

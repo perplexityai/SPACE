@@ -1,6 +1,6 @@
 use pplx_space_accounts::OrgId;
 
-use sqlx::PgPool;
+use pplx_space_postgres_pool::Db;
 
 use crate::{
     models::User,
@@ -8,23 +8,23 @@ use crate::{
 };
 use pplx_space_accounts_store::{clusters, organizations};
 
-pub(crate) async fn is_managing_org_admin(pool: &PgPool, user: &User) -> Result<bool, sqlx::Error> {
+pub(crate) async fn is_managing_org_admin(db: &Db, user: &User) -> Result<bool, sqlx::Error> {
     if user.role != UserRole::OrganizationAdmin {
         return Ok(false);
     }
 
-    Ok(user.org_id == clusters::cluster_managing_org_id(pool).await?)
+    Ok(user.org_id == clusters::cluster_managing_org_id(db).await?)
 }
 
-pub(crate) async fn visible_org_ids(pool: &PgPool, user: &User) -> Result<Vec<OrgId>, sqlx::Error> {
+pub(crate) async fn visible_org_ids(db: &Db, user: &User) -> Result<Vec<OrgId>, sqlx::Error> {
     match user.role {
         UserRole::OrganizationAdmin => {
-            if is_managing_org_admin(pool, user).await? {
-                organizations::organization_ids(pool)
+            if is_managing_org_admin(db, user).await? {
+                organizations::organization_ids(db)
                     .await
                     .map_err(sqlx::Error::from)
             } else {
-                organizations::organization_subtree_ids(pool, user.org_id)
+                organizations::organization_subtree_ids(db, user.org_id)
                     .await
                     .map_err(sqlx::Error::from)
             }
@@ -34,16 +34,16 @@ pub(crate) async fn visible_org_ids(pool: &PgPool, user: &User) -> Result<Vec<Or
 }
 
 pub(crate) async fn user_can_access_org(
-    pool: &PgPool,
+    db: &Db,
     user: &User,
     org_id: OrgId,
 ) -> Result<bool, sqlx::Error> {
     match user.role {
         UserRole::OrganizationAdmin => {
-            if is_managing_org_admin(pool, user).await? {
+            if is_managing_org_admin(db, user).await? {
                 Ok(true)
             } else {
-                organizations::organization_subtree_contains(pool, user.org_id, org_id)
+                organizations::organization_subtree_contains(db, user.org_id, org_id)
                     .await
                     .map_err(sqlx::Error::from)
             }
@@ -53,16 +53,16 @@ pub(crate) async fn user_can_access_org(
 }
 
 pub(crate) async fn can_manage_users_in_org(
-    pool: &PgPool,
+    db: &Db,
     actor: &User,
     target_org_id: OrgId,
 ) -> Result<bool, sqlx::Error> {
     match actor.role {
         UserRole::OrganizationAdmin => {
-            if is_managing_org_admin(pool, actor).await? {
+            if is_managing_org_admin(db, actor).await? {
                 Ok(true)
             } else {
-                user_can_access_org(pool, actor, target_org_id).await
+                user_can_access_org(db, actor, target_org_id).await
             }
         }
         UserRole::Member => Ok(false),
@@ -70,12 +70,12 @@ pub(crate) async fn can_manage_users_in_org(
 }
 
 pub(crate) async fn can_create_user_with_role(
-    pool: &PgPool,
+    db: &Db,
     actor: &User,
     target_org_id: OrgId,
     role: UserRole,
 ) -> Result<bool, sqlx::Error> {
-    if !can_manage_users_in_org(pool, actor, target_org_id).await? {
+    if !can_manage_users_in_org(db, actor, target_org_id).await? {
         return Ok(false);
     }
 
@@ -83,7 +83,7 @@ pub(crate) async fn can_create_user_with_role(
 }
 
 pub(crate) async fn can_update_user_profile(
-    pool: &PgPool,
+    db: &Db,
     actor: &User,
     target: &User,
 ) -> Result<bool, sqlx::Error> {
@@ -99,16 +99,16 @@ pub(crate) async fn can_update_user_profile(
         return Ok(false);
     }
 
-    can_manage_users_in_org(pool, actor, target.org_id).await
+    can_manage_users_in_org(db, actor, target.org_id).await
 }
 
 pub(crate) async fn can_update_user_role(
-    pool: &PgPool,
+    db: &Db,
     actor: &User,
     target: &User,
     role: UserRole,
 ) -> Result<bool, sqlx::Error> {
-    if !can_update_user_profile(pool, actor, target).await? {
+    if !can_update_user_profile(db, actor, target).await? {
         return Ok(false);
     }
 

@@ -21,8 +21,7 @@ use pplx_space_accounts::OrgId;
 use pplx_space_template_model::TemplateName;
 use std::sync::Arc;
 
-use pplx_space_postgres_pool::DbError;
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
 
 pub(super) use crate::template_build_jobs_store::{BuildJob, BuildSpec};
 use crate::template_build_jobs_store::{TemplateBuildJobsStore, TemplateBuildJobsStoreError};
@@ -36,15 +35,16 @@ pub(super) enum RecordBlobError {
 }
 
 pub struct TemplateBuildState {
-    pool: PgPool,
+    db: Db,
     jobs: TemplateBuildJobsStore,
 }
 
 impl TemplateBuildState {
-    pub fn new(pool: PgPool) -> Arc<Self> {
+    pub fn new(db: impl Into<Db>) -> Arc<Self> {
+        let db = db.into();
         Arc::new(Self {
-            jobs: TemplateBuildJobsStore::new(pool.clone()),
-            pool,
+            jobs: TemplateBuildJobsStore::new(db.clone()),
+            db,
         })
     }
 
@@ -67,7 +67,7 @@ impl TemplateBuildState {
         blob_sha256: &str,
     ) -> Result<(), RecordBlobError> {
         if !pplx_space_template_store::templates::not_owned_by_another_org(
-            &self.pool,
+            &self.db,
             template_name,
             org_id,
         )
@@ -76,7 +76,7 @@ impl TemplateBuildState {
             return Err(RecordBlobError::Conflict);
         }
         let recorded = pplx_space_template_store::build_blobs::record(
-            &self.pool,
+            &self.db,
             template_name,
             files_hash,
             blob_sha256,
@@ -96,7 +96,7 @@ impl TemplateBuildState {
         files_hash: &str,
     ) -> Result<Option<String>, DbError> {
         if !pplx_space_template_store::templates::not_owned_by_another_org(
-            &self.pool,
+            &self.db,
             template_name,
             org_id,
         )
@@ -105,7 +105,7 @@ impl TemplateBuildState {
             return Ok(None);
         }
         pplx_space_template_store::build_blobs::blob_sha256(
-            &self.pool,
+            &self.db,
             template_name,
             files_hash,
             org_id,

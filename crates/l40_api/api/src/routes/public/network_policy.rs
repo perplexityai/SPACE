@@ -15,8 +15,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pplx_space_net_common::NetworkPolicy;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::PublicSandboxId;
-use sqlx::PgPool;
 
 use crate::middleware::auth::AuthOrg;
 use crate::routes::AppState;
@@ -29,7 +29,7 @@ pub async fn get_sandbox_network_policy(
     Path(sandbox_id): Path<String>,
 ) -> Result<Response, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    ensure_sandbox_owner(&state.pool, org.id, sandbox_id).await?;
+    ensure_sandbox_owner(&Db::from(state.pool.clone()), org.id, sandbox_id).await?;
     document::get(&state, sandbox_id)
         .await?
         .ok_or_else(|| PublicApiError::not_found("sandbox has no network policy"))
@@ -144,12 +144,12 @@ mod document {
 }
 
 async fn ensure_sandbox_owner(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
 ) -> Result<(), PublicApiError> {
     let found = pplx_space_sandbox_store::row_reads::org_owns(
-        pool,
+        db,
         pplx_space_sandbox_model::SandboxId::from(sandbox_id),
         org_id,
     )

@@ -334,7 +334,7 @@ pub(super) async fn require_managing_org_admin(
     pool: &sqlx::PgPool,
     actor: &User,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    match is_managing_org_admin(pool, actor)
+    match is_managing_org_admin(&pplx_space_postgres_pool::Db::from(pool.clone()), actor)
         .await
         .map_err(DbError::from)
     {

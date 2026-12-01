@@ -1,4 +1,4 @@
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_model::SandboxId;
 
 use axum::{
@@ -50,7 +50,7 @@ fn contention_response(error: &DbError) -> Option<Response> {
 /// `support::require_managing_org_admin` for why the contention arm classifies
 /// and why it is `ReadOnly`.
 async fn require_managing_org_admin(state: &AppState, actor: &User) -> Result<(), Box<Response>> {
-    match is_managing_org_admin(&state.pool, actor).await {
+    match is_managing_org_admin(&Db::from(state.pool.clone()), actor).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(api_error(
             StatusCode::FORBIDDEN,
@@ -99,16 +99,17 @@ async fn fetch_postgres_debug_sections(
     state: &AppState,
     sandbox_id: SandboxId,
 ) -> Result<Option<SandboxDebugResponse>, DbError> {
-    let Some(sandbox) = sources::lifecycle::fetch(&state.pool, sandbox_id).await? else {
+    let db = Db::from(state.pool.clone());
+    let Some(sandbox) = sources::lifecycle::fetch(&db, sandbox_id).await? else {
         return Ok(None);
     };
 
-    let observed = sources::observed::fetch(&state.pool, sandbox_id);
-    let pods = sources::pods::fetch(&state.pool, sandbox_id);
-    let snapshots = sources::snapshots::fetch(&state.pool, sandbox_id);
-    let ports = sources::ports::fetch(&state.pool, sandbox_id);
-    let timeline = sources::timeline::fetch(&state.pool, sandbox_id);
-    let quarantine = sources::quarantine::fetch(&state.pool, sandbox_id);
+    let observed = sources::observed::fetch(&db, sandbox_id);
+    let pods = sources::pods::fetch(&db, sandbox_id);
+    let snapshots = sources::snapshots::fetch(&db, sandbox_id);
+    let ports = sources::ports::fetch(&db, sandbox_id);
+    let timeline = sources::timeline::fetch(&db, sandbox_id);
+    let quarantine = sources::quarantine::fetch(&db, sandbox_id);
 
     let (observed, pods, snapshots, ports, timeline, quarantine) =
         tokio::join!(observed, pods, snapshots, ports, timeline, quarantine);

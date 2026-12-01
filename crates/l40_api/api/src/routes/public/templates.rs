@@ -8,6 +8,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use pplx_space_execution_spec::RuntimeKind;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     PageCursor, PublicPage, PublicTemplate, PublicTemplateSnapshot, PublicTemplateVariant,
     SandboxResources,
@@ -15,7 +16,6 @@ use pplx_space_public_api::{
 use pplx_space_template_model::TemplateName;
 use pplx_space_template_store::templates::VisibleTemplate as TemplateRow;
 use serde::Deserialize;
-use sqlx::PgPool;
 
 use crate::{middleware::auth::AuthOrg, routes::AppState};
 
@@ -34,12 +34,13 @@ pub async fn list_templates(
 ) -> Result<Json<PublicPage<PublicTemplate>>, PublicApiError> {
     let limit = query.limit();
     let cursor = query.cursor()?;
-    let rows = fetch_template_rows(&state.pool, org.id, cursor.as_deref(), limit)
+    let db = Db::from(state.pool.clone());
+    let rows = fetch_template_rows(&db, org.id, cursor.as_deref(), limit)
         .await
         .map_err(database_error)?;
     let (rows, next_cursor) = template_page_rows(rows, limit)?;
     let names = rows.iter().map(|row| row.name.clone()).collect::<Vec<_>>();
-    let variants = fetch_template_variants(&state.pool, &names)
+    let variants = fetch_template_variants(&db, &names)
         .await
         .map_err(database_error)?;
     let data = public_templates(rows, variants);
@@ -56,14 +57,14 @@ pub async fn get_template(
         .map_err(|error| PublicApiError::bad_request(format!("invalid template name: {error}")))?
         .as_str()
         .to_string();
-    let Some(row) =
-        pplx_space_template_store::templates::get_visible(&state.pool, org.id, &template_name)
-            .await
-            .map_err(database_error)?
+    let db = Db::from(state.pool.clone());
+    let Some(row) = pplx_space_template_store::templates::get_visible(&db, org.id, &template_name)
+        .await
+        .map_err(database_error)?
     else {
         return Err(PublicApiError::not_found("template not found"));
     };
-    let variants = fetch_template_variants(&state.pool, std::slice::from_ref(&template_name))
+    let variants = fetch_template_variants(&db, std::slice::from_ref(&template_name))
         .await
         .map_err(database_error)?;
     let mut data = public_templates(vec![row], variants);
@@ -98,24 +99,24 @@ type TemplateVariantRow =
     pplx_space_node_template_inventory_store::TemplateVariant<Vec<PublicTemplateSnapshot>>;
 
 async fn fetch_template_rows(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     cursor: Option<&str>,
     limit: u16,
 ) -> Result<Vec<TemplateRow>, pplx_space_postgres_pool::DbError> {
-    pplx_space_template_store::templates::list_visible(pool, org_id, cursor, i64::from(limit) + 1)
+    pplx_space_template_store::templates::list_visible(db, org_id, cursor, i64::from(limit) + 1)
         .await
 }
 
 async fn fetch_template_variants(
-    pool: &PgPool,
+    db: &Db,
     template_names: &[String],
 ) -> Result<Vec<TemplateVariantRow>, pplx_space_postgres_pool::DbError> {
     if template_names.is_empty() {
         return Ok(Vec::new());
     }
 
-    pplx_space_node_template_inventory_store::template_variants(pool, template_names).await
+    pplx_space_node_template_inventory_store::template_variants(db, template_names).await
 }
 
 fn public_templates(

@@ -137,7 +137,13 @@ pub async fn list_snapshots(
     let result = async {
         let Query(query) =
             query.map_err(|rejection| PublicApiError::bad_request(rejection.body_text()))?;
-        snapshot_page(&state.pool, sandbox.org_id, public_id, &query).await
+        snapshot_page(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            sandbox.org_id,
+            public_id,
+            &query,
+        )
+        .await
     }
     .await
     .map(Json);
