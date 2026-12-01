@@ -1,7 +1,8 @@
 //! The lifecycle API's native file access RPCs, served on its activation
 //! listener, as the files routes call them.
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Body,
@@ -11,7 +12,8 @@ use axum::{
 use pplx_space_bearer_token::{SpaceBearerToken, insert_space_bearer_token};
 use pplx_space_common_grpc::internal_transport::{ClientTransport, Service, TransportError};
 use pplx_space_common_grpc::{
-    GrpcClientTrace, trace_grpc_client_transport as wrap_grpc_client_channel,
+    ClientConnectFailureCause, ExpectedConnectFailure, GrpcClientTrace,
+    client_connect_failure_cause, trace_grpc_client_transport as wrap_grpc_client_channel,
 };
 use pplx_space_native_files::FileOperation;
 use pplx_space_node_api_client::proto::{
@@ -35,6 +37,15 @@ const ENDPOINT_ENV: &str = "SPACE_INGRESS_ACTIVATION_ENDPOINT";
 /// dropped by the network, and every call waiting on it would pay the
 /// bound before its 503.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long after a dial fails the channel fails the next ones without
+/// dialing, so the calls queued behind it get their 503 with it rather than
+/// each a [`CONNECT_TIMEOUT`] after the one before. Once it has passed, the
+/// next call dials again: files calls reach an API that answers again within
+/// it plus a dial.
+const FAILED_DIAL_HOLD: Duration = Duration::from_millis(500);
+/// The least time between two warnings that the activation listener could
+/// not be dialed. While it cannot, every files call fails that way.
+const UNREACHABLE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 /// How the channel keeps finding out whether its connection still reaches
 /// the API: production's [`KeepAlive`].
 const KEEP_ALIVE: KeepAlive = KeepAlive {
@@ -80,7 +91,8 @@ pub enum NativeFileAccessConfigError {
 /// authorize) before its 503, and the next call is sent on it again. With
 /// them a call on such a connection fails within `interval + timeout` of the
 /// connection's last answer, and the next call dials a new one, which fails
-/// within [`CONNECT_TIMEOUT`] while the API stays unreachable.
+/// within [`CONNECT_TIMEOUT`] while the API stays unreachable, as does every
+/// call queued behind it ([`FAILED_DIAL_HOLD`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeepAlive {
     pub(crate) interval: Duration,
@@ -99,6 +111,7 @@ impl KeepAlive {
 #[derive(Clone)]
 pub(crate) struct NativeFileAccessClient {
     client: NativeFileAccessApiClient<GrpcClientTrace<Channel>>,
+    unreachable: Arc<UnreachableWarnings>,
 }
 
 impl NativeFileAccessClient {
@@ -127,13 +140,14 @@ impl NativeFileAccessClient {
             .await
             .and_then(|transport| transport.connect_endpoint(endpoint))
             .map_err(NativeFileAccessConfigError::Transport)?
-            .connect_lazy();
+            .connect_lazy_holding_failed_dials(FAILED_DIAL_HOLD);
         Ok(Self::new(channel))
     }
 
     pub(crate) fn new(channel: Channel) -> Self {
         Self {
             client: NativeFileAccessApiClient::new(wrap_grpc_client_channel(channel)),
+            unreachable: Arc::default(),
         }
     }
 
@@ -155,7 +169,7 @@ impl NativeFileAccessClient {
             .clone()
             .authorize_native_file_request(rpc)
             .await
-            .map_err(|status| Refusal::from(rpc_failure("authorize", &status)))?
+            .map_err(|status| Refusal::from(rpc_failure("authorize", &status, &self.unreachable)))?
             .into_inner();
         match response.outcome {
             Some(Outcome::Authorized(authorization)) => Ok(authorization),
@@ -184,7 +198,7 @@ impl NativeFileAccessClient {
             .clone()
             .prepare_native_file_call(rpc)
             .await
-            .map_err(|status| Refusal::from(rpc_failure("prepare", &status)))?
+            .map_err(|status| Refusal::from(rpc_failure("prepare", &status, &self.unreachable)))?
             .into_inner();
         match response.outcome {
             Some(Outcome::Granted(grant)) => Grant::from_proto(grant).map_err(|error| {
@@ -241,6 +255,7 @@ fn proto_operation(operation: FileOperation) -> NativeFileOperation {
 fn rpc_request<T>(message: T, timeout: Duration) -> Result<tonic::Request<T>, Refusal> {
     let mut request = tonic::Request::new(message);
     request.set_timeout(timeout);
+    ExpectedConnectFailure.mark(&mut request);
     insert_space_bearer_token(request.metadata_mut(), SpaceBearerToken::ClusterApi).map_err(
         |error| {
             tracing::warn!(%error, "cannot attach the native file access credential");
@@ -279,7 +294,15 @@ fn rendered(refused: NativeHttpResponse) -> Response {
 
 /// The API could not be asked, or did not answer: nothing was decided, so the
 /// request may be sent again.
-fn rpc_failure(rpc: &'static str, status: &tonic::Status) -> Response {
+fn rpc_failure(
+    rpc: &'static str,
+    status: &tonic::Status,
+    unreachable: &UnreachableWarnings,
+) -> Response {
+    if let Some(cause) = client_connect_failure_cause(status) {
+        unreachable.warn(rpc, cause, status);
+        return unavailable();
+    }
     tracing::warn!(
         rpc,
         code = ?status.code(),
@@ -293,6 +316,44 @@ fn rpc_failure(rpc: &'static str, status: &tonic::Status) -> Response {
         | tonic::Code::Unauthenticated
         | tonic::Code::FailedPrecondition => PublicApiError::internal().into_response(),
         _ => unavailable(),
+    }
+}
+
+/// Warnings that a call could not dial the activation listener, at most one
+/// per [`UNREACHABLE_WARNING_INTERVAL`], each counting the calls that failed
+/// so since the last. The calls are marked [`ExpectedConnectFailure`], so
+/// their traces leave these failures to this report; any other transport
+/// failure stays an error.
+#[derive(Debug, Default)]
+struct UnreachableWarnings(Mutex<UnreachableWarned>);
+
+#[derive(Debug, Default)]
+struct UnreachableWarned {
+    at: Option<Instant>,
+    suppressed: u64,
+}
+
+impl UnreachableWarnings {
+    fn warn(&self, rpc: &'static str, cause: ClientConnectFailureCause, status: &tonic::Status) {
+        let mut warned = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if warned
+            .at
+            .is_some_and(|at| now.duration_since(at) < UNREACHABLE_WARNING_INTERVAL)
+        {
+            warned.suppressed += 1;
+            return;
+        }
+        warned.at = Some(now);
+        let suppressed = std::mem::take(&mut warned.suppressed);
+        drop(warned);
+        tracing::warn!(
+            rpc,
+            %cause,
+            grpc_message = status.message(),
+            suppressed,
+            "native file access cannot reach the API's activation listener"
+        );
     }
 }
 
