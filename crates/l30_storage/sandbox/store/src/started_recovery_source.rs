@@ -1,7 +1,8 @@
 //! The restore source a Kubernetes started recovery reads for a `started`
 //! sandbox whose active execution is `recovering`: the snapshot of the row's
 //! current suspend-origin artifact, its source node when that node is a ready,
-//! undrained worker, and its newest live storage location.
+//! undrained worker, and its newest live storage location; and, when there is
+//! none, whether a suspend upload that could become it is still settling.
 //!
 //! A plain read: it takes no lock and runs on the executor its caller passes,
 //! which for the recovery handoff is the transaction that has already locked
@@ -9,10 +10,13 @@
 //! recovery.
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
-use pplx_space_sandbox_portability::no_newer_full_snapshot;
+use pplx_space_sandbox_portability::{
+    no_newer_full_snapshot, pending_suspend_upload_may_become_source,
+};
 use pplx_space_sql_locator::sql;
 
 /// What [`started_recovery_restore_candidate`] selects, undecoded.
@@ -92,4 +96,41 @@ pub async fn started_recovery_restore_candidate(
             storage_uri,
         },
     ))
+}
+
+/// Whether `sandbox_id` has an upload that could become the source the next
+/// started recovery accepts ([`pending_suspend_upload_may_become_source`])
+/// whose latest attempt started within `settle`
+/// (`COALESCE(last_attempt_at, timestamp)`), and which no newer full snapshot
+/// already supersedes ([`no_newer_full_snapshot`], the rule
+/// [`started_recovery_restore_candidate`] applies once it is ready). A plain
+/// read on `executor`.
+pub async fn started_recovery_source_publishing(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    settle: Duration,
+) -> Result<bool, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let may_become_source = pending_suspend_upload_may_become_source("s", "sn");
+        let no_newer = no_newer_full_snapshot("s", "sn");
+        sql!(format!(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM sandboxes s
+                   JOIN snapshots sn ON sn.sandbox_id = s.id
+                  WHERE s.id = $1
+                    AND {may_become_source}
+                    AND {no_newer}
+                    AND COALESCE(sn.last_attempt_at, sn.timestamp)
+                        >= NOW() - make_interval(secs => $2::BIGINT)
+             )"
+        ))
+    });
+    Ok(
+        sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(QUERY.as_str()))
+            .bind(sandbox_id)
+            .bind(i64::try_from(settle.as_secs()).unwrap_or(i64::MAX))
+            .fetch_one(executor.into_sqlx())
+            .await?,
+    )
 }

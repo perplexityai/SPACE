@@ -1452,6 +1452,7 @@ fn converging_restore_outcome(
     match error {
         SubstrateError::RestoreInFlight { message, .. }
         | SubstrateError::RestoreSourcePending { message }
+        | SubstrateError::RestoreUploadSettling { message }
         | SubstrateError::SuspendInFlight { message } => Some(RestoreOutcome::Converging {
             detail: message.clone(),
             wait_phase: None,
@@ -2957,6 +2958,7 @@ impl NodeDrainSink for SubstrateSink {
                 | SubstrateError::Timeout { message, .. }
                 | SubstrateError::RestoreContextUnavailable { message }
                 | SubstrateError::RestoreSourcePending { message }
+                | SubstrateError::RestoreUploadSettling { message }
                 | SubstrateError::RestoreInFlight { message, .. }
                 | SubstrateError::SuspendInFlight { message }
                 | SubstrateError::RetainedFilesystemOnlyCopy { message }

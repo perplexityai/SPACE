@@ -4,6 +4,7 @@
 use super::*;
 use pplx_space_sandbox_store::started_recovery_source::{
     StartedRecoveryRestoreCandidate, started_recovery_restore_candidate,
+    started_recovery_source_publishing,
 };
 
 impl K8sStore {
@@ -199,6 +200,33 @@ impl K8sStore {
                 Ok(StartedRecoveryRestoreContext::Unavailable)
             }
         }
+    }
+
+    /// Whether a started recovery with no restore source may only be racing
+    /// the node's own suspend: an upload that could become the source the
+    /// next wake accepts
+    /// ([`pplx_space_sandbox_portability::pending_suspend_upload_may_become_source`]) whose
+    /// latest attempt started within
+    /// [`pplx_space_sandbox_store::lost::DEAD_UPLOAD_SETTLE`]
+    /// (`COALESCE(last_attempt_at, timestamp)`).
+    ///
+    /// sbx-mgr stamps `last_attempt_at` once per upload attempt, not
+    /// periodically, so a live upload whose current attempt started more
+    /// than the window ago stops counting and the wake gets the usual 412.
+    /// The window reuses the settle bound the lost-sandbox give-up applies
+    /// to the same rows, which ties the client's retry window to that
+    /// constant. It is well inside the stuck-snapshot reaper's age.
+    pub(in crate::controllers::substrate::kubernetes) async fn started_recovery_source_publishing(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<bool, SubstrateError> {
+        started_recovery_source_publishing(
+            &self.pool,
+            sandbox_id,
+            pplx_space_sandbox_store::lost::DEAD_UPLOAD_SETTLE,
+        )
+        .await
+        .db_context("failed to check for an in-flight started recovery upload")
     }
 
     pub(in crate::controllers::substrate::kubernetes) async fn replace_started_recovery_execution(

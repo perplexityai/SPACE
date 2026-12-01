@@ -15,7 +15,9 @@ use std::sync::LazyLock;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
-use pplx_space_sandbox_portability::missing_suspending_pod_revert_eligibility;
+use pplx_space_sandbox_portability::{
+    missing_suspending_pod_revert_eligibility, pending_suspend_upload_may_become_source,
+};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{FACET_SANDBOX_DESIRED_STATE, SANDBOX_LOCAL_SUSPEND_KEY};
@@ -222,15 +224,19 @@ pub async fn durable_suspend_artifact(
 /// execution at `generation` on `pod_uid`, and its active node's exact
 /// local-suspend observation of that execution matches a `creating` full
 /// suspend upload from that node, taken no earlier than the sandbox's last
-/// command or access.
+/// command or access. The upload filters are
+/// [`pending_suspend_upload_may_become_source`], the same predicate started
+/// recovery waits on, so the two checks cannot drift apart.
 pub async fn local_backup_pending(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     generation: ExecutionGeneration,
     pod_uid: &PodUid,
 ) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
+    static LOCAL_BACKUP_PENDING: LazyLock<String> = LazyLock::new(|| {
+        let may_become_source = pending_suspend_upload_may_become_source("s", "sn");
+        sql!(format!(
+            "SELECT EXISTS (
                  SELECT 1
                    FROM sandboxes s
                    JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
@@ -239,33 +245,30 @@ pub async fn local_backup_pending(
                     AND observed.facet = $4
                     AND observed.element = s.id::TEXT
                    JOIN snapshots sn
-                     ON sn.sandbox_id = s.id
-                    AND sn.source_node_id = observed.node_id
-                    AND sn.local_artifact_id::TEXT =
+                     ON sn.local_artifact_id::TEXT =
                         observed.observed_payload -> $5::TEXT ->> 'local_artifact_id'
                   WHERE s.id = $1
-                    AND s.lifecycle = 'started'
                     AND e.generation = $2
                     AND e.pod_uid = $3
                     AND e.active
                     AND e.state = 'recovering'
                     AND observed.observed_payload -> $5::TEXT ->> 'execution_generation' = e.generation::TEXT
                     AND observed.observed_payload -> $5::TEXT ->> 'pod_uid' = e.pod_uid
-                    AND sn.type = 'full'
-                    AND sn.artifact_kind = 'full'
-                    AND sn.artifact_origin = 'suspend'
-                    AND sn.state = 'creating'
-                    AND (s.last_command_at IS NULL OR sn.timestamp >= s.last_command_at)
-                    AND (s.last_access_at IS NULL OR sn.timestamp >= s.last_access_at)
+                    AND {may_become_source}
              )"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(generation.get())
-    .bind(pod_uid.as_str())
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(SANDBOX_LOCAL_SUSPEND_KEY)
-    .fetch_one(executor.into_sqlx())
-    .await?)
+        )
+        .as_str())
+    });
+    Ok(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(LOCAL_BACKUP_PENDING.as_str()))
+            .bind(sandbox_id.as_uuid())
+            .bind(generation.get())
+            .bind(pod_uid.as_str())
+            .bind(FACET_SANDBOX_DESIRED_STATE)
+            .bind(SANDBOX_LOCAL_SUSPEND_KEY)
+            .fetch_one(executor.into_sqlx())
+            .await?,
+    )
 }
 
 /// Whether the `suspending` `sandbox_id`, still placed, whose active execution
