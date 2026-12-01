@@ -51,6 +51,16 @@ async fn counts(pool: &PgPool, campaign: CampaignId) -> TestResult<ItemCounts> {
 }
 
 async fn campaign_phase(pool: &PgPool, campaign: CampaignId) -> TestResult<String> {
+    let record = store::get_record(pool, campaign)
+        .await?
+        .ok_or("the campaign is readable")?;
+    Ok(record.campaign.phase.as_str().to_owned())
+}
+
+/// The stored phase of a campaign of a kind this build doesn't know, as a
+/// newer build writes and this one meets after a rollback. The store's reads
+/// skip such a campaign, so this reads the row itself.
+async fn unknown_kind_campaign_phase(pool: &PgPool, campaign: CampaignId) -> TestResult<String> {
     Ok(sqlx::query_scalar::<_, String>(sql!(
         "SELECT phase FROM runtime_upgrade_campaigns WHERE id = $1"
     ))
@@ -553,7 +563,10 @@ async fn an_unknown_campaign_kind_does_not_stop_the_reconciler() -> TestResult {
 
     assert_eq!(report.leased, 1);
     assert_eq!(counts(&db.pool, templates).await?.done, 1);
-    assert_eq!(campaign_phase(&db.pool, unknown).await?, "rolling");
+    assert_eq!(
+        unknown_kind_campaign_phase(&db.pool, unknown).await?,
+        "rolling"
+    );
     assert_eq!(item(&db.pool, unknown, untouched).await?.0, "in_flight");
     Ok(())
 }

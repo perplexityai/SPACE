@@ -118,12 +118,11 @@ async fn the_wakeup_queues_firewall_rules_changed() -> TestResult {
     let mut tx = db.pool.begin().await?;
     assert_eq!(FirewallWakeup.wake(&mut *tx, node).await?, 1);
     tx.commit().await?;
-    let reasons = sqlx::query_scalar::<_, Vec<String>>(sql!(
-        "SELECT reasons::text[] FROM node_reconcile_triggers WHERE node_id = $1"
-    ))
-    .bind(node)
-    .fetch_one(&db.pool)
-    .await?;
+    let [queued] = &pplx_space_cluster_trigger_queue::queued_triggers(&db.pool, &[node]).await?[..]
+    else {
+        return Err("expected one queued wakeup".into());
+    };
+    let reasons = queued.reasons.clone();
     assert_eq!(
         reasons,
         [ReconcileReason::FirewallRulesChanged.as_str().to_owned()]

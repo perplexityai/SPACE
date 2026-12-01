@@ -178,6 +178,30 @@ async fn queue_all(
     Ok(queued)
 }
 
+/// [`queue_all`], each operation waiting out an hour-long retry backoff.
+async fn queue_all_backed_off(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    operations: &[(OperationKind, &str)],
+) -> Result<Vec<OperationId>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut queued = Vec::new();
+    for (kind, target_id) in operations {
+        queued.push(
+            create_backed_off_operation(
+                store,
+                org_id,
+                ApiProduct::Native,
+                *kind,
+                target_id,
+                Duration::from_secs(3600),
+                false,
+            )
+            .await?,
+        );
+    }
+    Ok(queued)
+}
+
 async fn wait_for_running(executor: &HeldWork, count: usize) -> TestResult {
     tokio::time::timeout(Duration::from_secs(10), async {
         while executor.running.load(Ordering::SeqCst) < count {
@@ -531,11 +555,12 @@ async fn other_work_starts_while_teardowns_hold_every_other_slot() -> TestResult
     Ok(())
 }
 
-/// Make `operations` due now, or with `due` unset, an hour from now.
-async fn set_due(pool: &PgPool, operations: &[OperationId], due: bool) -> TestResult {
+/// Make `operations` due now, all at once, as if their backoffs had run out
+/// together: only time passing does that.
+async fn make_due(pool: &PgPool, operations: &[OperationId]) -> TestResult {
     sqlx::query(sql!(
         "UPDATE public_operations
-         SET next_attempt_at = CASE WHEN $2 THEN NOW() ELSE NOW() + INTERVAL '1 hour' END
+         SET next_attempt_at = NOW()
          WHERE operation_id = ANY($1)"
     ))
     .bind(
@@ -544,7 +569,6 @@ async fn set_due(pool: &PgPool, operations: &[OperationId], due: bool) -> TestRe
             .map(|operation_id| operation_id.as_uuid())
             .collect::<Vec<_>>(),
     )
-    .bind(due)
     .execute(pool)
     .await?;
     Ok(())
@@ -571,9 +595,8 @@ async fn other_work_starts_while_other_work_already_runs_and_teardowns_are_due()
         .map(|target_id| (OperationKind::DeleteSandbox, target_id.as_str()))
         .collect::<Vec<_>>();
     queued.push((OperationKind::CreateSandbox, "sbx_create_after_the_wave"));
-    let mut operations = queue_all(&store, org_id, &queued).await?;
+    let mut operations = queue_all_backed_off(&store, org_id, &queued).await?;
     let create = *operations.last().expect("the create was queued");
-    set_due(&db.pool, &operations, false).await?;
     let executor = HeldWork {
         hold_teardowns: true,
         ..HeldWork::default()
@@ -592,7 +615,7 @@ async fn other_work_starts_while_other_work_already_runs_and_teardowns_are_due()
     // The first create already holds a slot when the deletes and the second
     // create come due, all at once and the deletes first in order.
     wait_for_running(&executor, 1).await?;
-    set_due(&db.pool, &operations, true).await?;
+    make_due(&db.pool, &operations).await?;
 
     // One held delete and the create share the two free slots.
     wait_for_running(&executor, 3).await?;
@@ -692,7 +715,7 @@ async fn a_teardown_still_starts_with_no_reservation_and_a_floor_at_every_slot()
         &[(OperationKind::CreateSandbox, "sbx_first_held_create")],
     )
     .await?[0];
-    let mut operations = queue_all(
+    let mut operations = queue_all_backed_off(
         &store,
         org_id,
         &[
@@ -705,7 +728,6 @@ async fn a_teardown_still_starts_with_no_reservation_and_a_floor_at_every_slot()
     let [delete, second, third] = operations[..] else {
         unreachable!("three operations were queued");
     };
-    set_due(&db.pool, &operations, false).await?;
     let executor = HeldWork {
         hold_teardowns: true,
         ..HeldWork::default()
@@ -722,7 +744,7 @@ async fn a_teardown_still_starts_with_no_reservation_and_a_floor_at_every_slot()
         shutdown.clone(),
     ));
     wait_for_running(&executor, 1).await?;
-    set_due(&db.pool, &operations, true).await?;
+    make_due(&db.pool, &operations).await?;
 
     // The floor leaves the delete one slot, and the second create the other.
     wait_for_running(&executor, 3).await?;
@@ -1318,19 +1340,11 @@ async fn a_claim_that_finds_its_work_held_back_waits_before_the_next() -> TestRe
         wait_for_state(&db.pool, create, OperationState::Succeeded).await?;
     }
     // Work waiting out a backoff is not held back: claims keep every tick.
-    let later = queue_all(
+    queue_all_backed_off(
         &store,
         org_id,
         &[(OperationKind::CreateSandbox, "sbx_capped_later")],
     )
-    .await?[0];
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET next_attempt_at = NOW() + INTERVAL '1 hour'
-         WHERE operation_id = $1"
-    ))
-    .bind(later.as_uuid())
-    .execute(&db.pool)
     .await?;
     // Claims now follow the 20 ms tick: a typical wait after a claim is a
     // fraction of the backoff the held-back claims waited out.

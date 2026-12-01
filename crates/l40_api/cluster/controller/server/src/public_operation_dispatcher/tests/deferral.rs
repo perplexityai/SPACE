@@ -97,21 +97,19 @@ async fn age_and_make_due(pool: &PgPool, operation_id: OperationId, age_secs: i6
     Ok(())
 }
 
+/// The operation's state, attempts, the delay its last write scheduled (its
+/// next attempt less that write's database time) and its terminal error.
 async fn operation_row(
     pool: &PgPool,
     operation_id: OperationId,
 ) -> Result<(String, i32, f64, Option<serde_json::Value>), sqlx::Error> {
-    sqlx::query_as(sql!(
-        "SELECT state,
-                attempts,
-                EXTRACT(EPOCH FROM next_attempt_at - NOW())::DOUBLE PRECISION,
-                terminal_error_json
-         FROM public_operations
-         WHERE operation_id = $1"
+    let operation = stored_operation(pool, operation_id).await?;
+    Ok((
+        operation.state,
+        operation.attempts,
+        (operation.next_attempt_at - operation.updated_at).as_seconds_f64(),
+        operation.terminal_error_json,
     ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(pool)
-    .await
 }
 
 #[tokio::test]
@@ -409,15 +407,15 @@ async fn each_switch_turns_off_only_its_own_mechanism() -> TestResult {
         let (_, attempts, _, _) = operation_row(&db.pool, first).await?;
         let expected_attempts = i32::from(!retry_deferral_enabled);
         assert_eq!(attempts, expected_attempts, "{combination}");
-        // Mark both done so the next combination starts from an empty queue.
-        sqlx::query(sql!(
-            "UPDATE public_operations
-             SET state = 'succeeded', claim_token = '', completed_at = NOW()
-             WHERE operation_id = ANY($1)"
-        ))
-        .bind(vec![first.as_uuid(), second.as_uuid()])
-        .execute(&db.pool)
+        // Remove both so the next combination starts from an empty queue.
+        let removed = pplx_space_public_operation_store::operations::delete_by_ids(
+            &db.pool,
+            &[first.as_uuid(), second.as_uuid()],
+        )
         .await?;
+        if removed.len() != 2 {
+            return Err("both operations were not removed".into());
+        }
     }
     Ok(())
 }

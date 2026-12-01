@@ -480,9 +480,18 @@ async fn the_plan_holds_until_every_worker_reads_twins() -> TestResult {
         driver.plan(&campaign).await?,
         Plan::Scan(ScanPlan { moves: true, .. })
     ));
-    sqlx::query("DELETE FROM nodes")
-        .execute(fixture.pool())
-        .await?;
+    // No worker stays registered: both rows go through the orphaned-nodes sweep's guarded delete.
+    for node in [fixture.worker, worker] {
+        if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
+            fixture.pool(),
+            node,
+            None,
+        )
+        .await?
+        {
+            return Err(format!("node {node} was not deleted").into());
+        }
+    }
     assert_eq!(
         driver.plan(&campaign).await?,
         Plan::Hold("nodes_dont_read_twins"),

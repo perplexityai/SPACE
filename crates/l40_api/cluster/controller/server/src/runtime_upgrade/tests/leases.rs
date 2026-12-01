@@ -28,7 +28,8 @@ async fn lease_token(
 }
 
 /// Seed an in-flight item of `campaign` for `subject` whose lease expires
-/// `expires` from now (an interval, negative for lapsed), `attempts` in.
+/// `expires` from now (an interval, negative for lapsed), `attempts` in. A
+/// lapsed lease is what only time passing leaves.
 async fn in_flight(
     pool: &PgPool,
     campaign: CampaignId,
@@ -54,6 +55,25 @@ async fn in_flight(
     Ok(())
 }
 
+/// Record `subject` as a pending template item of `campaign` and lease it for
+/// ten minutes, as a live worker holds it.
+async fn lease_one(pool: &PgPool, campaign: CampaignId, subject: Uuid) -> TestResult {
+    let db = Db::from(pool.clone());
+    store::insert_pending(
+        &db,
+        campaign,
+        SubjectKind::TemplateRelease,
+        &[subject],
+        MAX_ATTEMPTS,
+    )
+    .await?;
+    let leased = store::lease_items(&db, campaign, Duration::from_secs(600), 10).await?;
+    if leased.iter().map(|item| item.subject_id).ne([subject]) {
+        return Err(format!("expected {subject} leased, got {leased:?}").into());
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn an_item_stuck_in_flight_past_its_lease_is_redriven() -> TestResult {
     let Some(db) = test_db().await? else {
@@ -65,7 +85,7 @@ async fn an_item_stuck_in_flight_past_its_lease_is_redriven() -> TestResult {
     // A worker that died mid-upgrade left its lease behind, lapsed, beside
     // one that's still running.
     in_flight(&db.pool, campaign, lapsed, 1, "-1 second").await?;
-    in_flight(&db.pool, campaign, still_leased, 1, "10 minutes").await?;
+    lease_one(&db.pool, campaign, still_leased).await?;
     let driver = FakeDriver::with_subjects(&found);
     let reconciler = reconciler(&db.pool, driver.clone());
 

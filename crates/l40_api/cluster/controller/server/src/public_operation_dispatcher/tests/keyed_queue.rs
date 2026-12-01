@@ -137,14 +137,15 @@ async fn operation_events(
     )
 }
 
-async fn defer_until(pool: &PgPool, operation_id: OperationId, secs: i64) -> TestResult {
+/// Make `operation_id` due now, as if its backoff had run out: only time
+/// passing does that.
+async fn make_due(pool: &PgPool, operation_id: OperationId) -> TestResult {
     sqlx::query(sql!(
         "UPDATE public_operations
-         SET next_attempt_at = NOW() + make_interval(secs => $2::BIGINT)
+         SET next_attempt_at = NOW()
          WHERE operation_id = $1"
     ))
     .bind(operation_id.as_uuid())
-    .bind(secs)
     .execute(pool)
     .await?;
     Ok(())
@@ -538,7 +539,7 @@ async fn claim_holds_back_operations_behind_their_sandboxs_live_or_earlier_work(
         .await?;
     assert!(claimed_ids(&claim_all(&store).await?).is_empty());
 
-    defer_until(&db.pool, first, 0).await?;
+    make_due(&db.pool, first).await?;
     assert_eq!(claimed_ids(&claim_all(&store).await?), vec![first]);
     assert_eq!(
         operation_state(&db.pool, second).await?,
@@ -626,7 +627,7 @@ async fn delete_supersedes_backed_off_work_but_not_a_pending_create() -> TestRes
     }
     // The wake comes due while the delete runs: the delete's live claim
     // holds it back.
-    defer_until(&db.pool, wake, 0).await?;
+    make_due(&db.pool, wake).await?;
     assert_eq!(claimed_ids(&claim_all(&store).await?), Vec::new());
     Ok(())
 }
@@ -682,14 +683,16 @@ async fn stale_claim_recovery_keeps_the_sandboxs_order() -> TestResult {
     // A delete that passed a wake in backoff goes stale. Once the wake is
     // due, the delete is reclaimed first, fencing its old execution, rather
     // than letting the wake start beside it.
-    let wake = create_op(
+    let wake = create_backed_off_operation(
         &store,
         org_id,
+        ApiProduct::Native,
         OperationKind::WakeSandbox,
         "sbx_stale_bypass",
+        Duration::from_secs(600),
+        false,
     )
     .await?;
-    defer_until(&db.pool, wake, 600).await?;
     let delete = create_op(
         &store,
         org_id,
@@ -706,7 +709,7 @@ async fn stale_claim_recovery_keeps_the_sandboxs_order() -> TestResult {
     .bind(delete.as_uuid())
     .execute(&db.pool)
     .await?;
-    defer_until(&db.pool, wake, 0).await?;
+    make_due(&db.pool, wake).await?;
     assert_eq!(claimed_ids(&claim_all(&store).await?), vec![delete]);
     Ok(())
 }
@@ -827,7 +830,7 @@ async fn a_delete_requested_after_a_create_never_runs_first() -> TestResult {
         "the delete must wait for the pending create"
     );
 
-    defer_until(&db.pool, create, 0).await?;
+    make_due(&db.pool, create).await?;
     while tick(&config, &store, &executor).await?.claimed > 0 {}
 
     let completed = executor.completed.lock().expect("lock").clone();
@@ -866,19 +869,35 @@ async fn busy_key_hand_back_delay(
     } else {
         running
     };
-    let stale = if second_delete {
-        sqlx::query(sql!(
-            "UPDATE public_operations
-             SET state = 'succeeded', claim_token = '', completed_at = NOW()
-             WHERE operation_id = $1"
-        ))
+    if second_delete {
+        // The running delete's completion commits before its execution is
+        // reaped.
+        let claim_token = executor
+            .claim_token
+            .lock()
+            .expect("lock")
+            .clone()
+            .ok_or("the blocked execution recorded its claim")?;
+        if !store
+            .complete_claimed_operation(CompleteClaimedPublicOperation {
+                claim_token,
+                operation_id: running,
+                progress_message: "completed".to_string(),
+                result_json: serde_json::json!({}),
+            })
+            .await?
+        {
+            return Err("the running delete's claim was lost".into());
+        }
     } else {
         sqlx::query(sql!(
             "UPDATE public_operations SET claimed_at = NOW() - INTERVAL '1 hour'
              WHERE operation_id = $1"
         ))
-    };
-    stale.bind(running.as_uuid()).execute(&db.pool).await?;
+        .bind(running.as_uuid())
+        .execute(&db.pool)
+        .await?;
+    }
     let delay_secs: f64 = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             // Events first: the hand-back writes the row and its `requeued`
@@ -1042,9 +1061,16 @@ async fn a_delete_cancels_its_sandboxs_queued_create_which_then_never_runs() -> 
     let other_org = OrgId::from_uuid(seed_org(&db.pool).await?);
     let store = PublicOperationStore::new(db.pool.clone());
     // One create is waiting out a retry backoff, one has never been claimed.
-    let backed_off =
-        create_op(&store, org_id, OperationKind::CreateSandbox, "sbx_cancel_1").await?;
-    defer_until(&db.pool, backed_off, 300).await?;
+    let backed_off = create_backed_off_operation(
+        &store,
+        org_id,
+        ApiProduct::Native,
+        OperationKind::CreateSandbox,
+        "sbx_cancel_1",
+        Duration::from_secs(300),
+        false,
+    )
+    .await?;
     let fresh = create_op(&store, org_id, OperationKind::CreateSandbox, "sbx_cancel_2").await?;
     // Neither another sandbox's create nor another organization's create of
     // the same id is the delete's to cancel.
@@ -1067,7 +1093,7 @@ async fn a_delete_cancels_its_sandboxs_queued_create_which_then_never_runs() -> 
         execution_concurrency: 8,
         ..single_claim_config()
     };
-    defer_until(&db.pool, backed_off, 0).await?;
+    make_due(&db.pool, backed_off).await?;
     while tick(&config, &store, &executor).await?.claimed > 0 {}
 
     let mut ran = executor

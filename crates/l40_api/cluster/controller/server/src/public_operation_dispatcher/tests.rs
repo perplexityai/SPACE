@@ -393,25 +393,39 @@ async fn requeued_operation_waits_behind_work_queued_before_its_retry() -> TestR
         "sbx_fresh_delete",
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET requested_at = NOW() - INTERVAL '60 seconds',
-             next_attempt_at = NOW() - INTERVAL '1 second',
-             attempts = 3
-         WHERE operation_id = $1"
-    ))
-    .bind(retry.as_uuid())
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET requested_at = NOW() - INTERVAL '30 seconds',
-             next_attempt_at = NOW() - INTERVAL '30 seconds'
-         WHERE operation_id = $1"
-    ))
-    .bind(fresh.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    // The wake, requested first, fails an attempt and is due again at once:
+    // its retry now comes after the delete queued before it.
+    let attempt = store
+        .claim_operations(ClaimPublicOperations {
+            limits: ClaimLimits::any(1),
+            claim_stale_after: Duration::from_secs(60),
+            claimable_kinds: &[OperationKind::WakeSandbox],
+        })
+        .await?;
+    if attempt
+        .operations
+        .iter()
+        .map(|operation| operation.id)
+        .ne([retry])
+    {
+        return Err("the first claim takes only the wake".into());
+    }
+    if store
+        .release_claimed_operation(ReleaseClaimedPublicOperation {
+            claim_token: attempt.claim_token,
+            operation_id: retry,
+            progress_message: "retrying".to_string(),
+            retry_after: Duration::ZERO,
+            count_attempt: true,
+            undo_first_start: false,
+            cancel_if_superseded: false,
+            carried_error: None,
+        })
+        .await?
+        != pplx_space_api::public_operations::ReleasedClaim::Requeued
+    {
+        return Err("the claim was not requeued".into());
+    }
 
     let claim = store
         .claim_operations(ClaimPublicOperations {
@@ -946,17 +960,13 @@ async fn native_executor_persists_operator_policy_on_update_and_template_reset()
 
     for configured in [false, true] {
         let sandbox_id = PublicSandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 template_id, network_policy_generation, egress_profiles
-             ) VALUES ($1, $2, $3, 'k8s', 'started', 'unplaced', 'seed', 1, $4)"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .bind(user_id)
-        .bind(org_id)
-        .bind(if configured { vec!["sensor"] } else { vec![] })
-        .execute(&db.pool)
+        create_started_sandbox(
+            &db.pool,
+            SandboxId::from_uuid(sandbox_id.as_uuid()),
+            user_id,
+            org_id,
+            if configured { &["sensor"] } else { &[] },
+        )
         .await?;
         let executor = direct_native_executor(
             &db.pool,
@@ -1189,6 +1199,59 @@ async fn create_queued_operation(
     }
 }
 
+/// An operation waiting out a retry backoff of `retry_after`: claimed when
+/// created, then handed back. With `started`, the hand-back counts the
+/// attempt it ran, as a retryable execution's release does; otherwise it
+/// undoes the first start, as the dispatcher's busy-key hand-back does, so
+/// the operation still reads as never started.
+async fn create_backed_off_operation(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    api_product: ApiProduct,
+    kind: OperationKind,
+    target_id: &str,
+    retry_after: Duration,
+    started: bool,
+) -> Result<OperationId, Box<dyn std::error::Error + Send + Sync>> {
+    let created = store
+        .create_claimed_operation(pplx_space_api::public_operations::CreatePublicOperation {
+            org_id,
+            actor_user_id: None,
+            api_product,
+            kind,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(target_id),
+            payload_json: serde_json::json!({}),
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?;
+    let pplx_space_api::public_operations::CreateClaimedPublicOperationResult::Claimed {
+        claim_token,
+        operation,
+    } = created
+    else {
+        return Err(format!("expected a claimed operation, got {created:?}").into());
+    };
+    if store
+        .release_claimed_operation(ReleaseClaimedPublicOperation {
+            claim_token,
+            operation_id: operation.id,
+            progress_message: "backing off".to_string(),
+            retry_after,
+            count_attempt: started,
+            undo_first_start: !started,
+            cancel_if_superseded: false,
+            carried_error: None,
+        })
+        .await?
+        != pplx_space_api::public_operations::ReleasedClaim::Requeued
+    {
+        return Err("the claim was not requeued".into());
+    }
+    Ok(operation.id)
+}
+
 #[tokio::test]
 async fn claim_records_how_long_the_operation_waited_in_the_queue() -> TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
@@ -1332,6 +1395,8 @@ struct AlwaysSuccessExecutor;
 struct BlockingExecutor {
     started: Arc<Notify>,
     release: Arc<Notify>,
+    /// The token of the claim the blocked execution runs under.
+    claim_token: Arc<Mutex<Option<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -1342,9 +1407,10 @@ impl PublicOperationExecutor for BlockingExecutor {
 
     async fn execute(
         &self,
-        _claim_token: &str,
+        claim_token: &str,
         _operation: ClaimedPublicOperation,
     ) -> OperationExecutionResult {
+        *self.claim_token.lock().expect("lock") = Some(claim_token.to_owned());
         self.started.notify_one();
         self.release.notified().await;
         OperationExecutionResult {
@@ -1534,14 +1600,65 @@ async fn seed_user(pool: &PgPool, org_id: OrgId) -> Result<Uuid, sqlx::Error> {
     Ok(id)
 }
 
-async fn seed_template_release(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        sql!("INSERT INTO templates (id, name, description, org_id, visibility, network_policy_generation)
-         VALUES ($1, 'seed', NULL, NULL, 'generic', 1)
-         ON CONFLICT (name) DO NOTHING"),
+/// A Kubernetes sandbox of the `seed` template, created and started as a
+/// create leaves it: inserted `creating`, then finalized `started`.
+async fn create_started_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    user_id: UserId,
+    org_id: OrgId,
+    egress_profiles: &[&str],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pplx_space_sandbox_store::create::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::create::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id,
+            org_id,
+            managed_by: "k8s",
+            template: "seed",
+            content_hash: "sha256:cluster-admission-test",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: Default::default(),
+            env: &BTreeMap::new(),
+            metadata: &Default::default(),
+            auto_lifecycle: &Default::default(),
+            network_policy_override_json: None,
+            egress_profiles,
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
     )
-    .bind(TemplateId::new().as_uuid())
-    .execute(pool)
+    .await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool, sandbox_id, "started", "unplaced", None, true, None,
+    )
+    .await?
+    {
+        return Err("the create was not finalized".into());
+    }
+    Ok(())
+}
+
+async fn seed_template_release(pool: &PgPool) -> Result<(), sqlx::Error> {
+    // A template another test of this database already registered stays.
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: TemplateId::new(),
+            name: "seed",
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &Default::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
     .await?;
     let mut tx = pool.begin().await?;
     let release_id = pplx_space_template_release_store::registration::insert_release(

@@ -29,7 +29,7 @@ use pplx_space_cluster_pool::{NewPoolSlot, PoolSlot, PoolSlotState};
 use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_db_test_fixtures::{TestDb, pg_test_db};
 use pplx_space_execution_spec::VcpuCount;
-use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeRole, SubstrateKind};
+use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeRole};
 use pplx_space_sandbox_pod::{
     DEFAULT_SANDBOX_INTERNAL_CONTROL_TOKEN_KEY, DEFAULT_SANDBOX_INTERNAL_SECRET_NAME,
     DEFAULT_SANDBOX_INTERNAL_TOKEN_KEY, DEFAULT_SANDBOX_NODE_SELECTOR_KEY,
@@ -380,14 +380,7 @@ pub(super) async fn seed_pool_config(
         },
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id) VALUES ($1, $2, $3)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(template_name.as_str())
-    .bind(org_id)
-    .execute(pool)
-    .await?;
+    insert_template(pool, template_name, org_id).await?;
     sqlx::query(sql!(
         "INSERT INTO template_releases (id, template_name, type, hash)
          VALUES ($1, $2, 'fc', $3)"
@@ -409,6 +402,29 @@ pub(super) async fn seed_pool_config(
     .execute(pool)
     .await?;
 
+    Ok(())
+}
+
+/// Register `template_name`, owned by `org_id` and visible to every org.
+async fn insert_template(
+    pool: &sqlx::PgPool,
+    template_name: &TemplateName,
+    org_id: OrgId,
+) -> TestResult {
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: template_name.as_str(),
+            description: None,
+            org_id: Some(org_id),
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &Default::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or_else(|| format!("template {template_name} is already registered"))?;
     Ok(())
 }
 
@@ -1349,8 +1365,6 @@ async fn seed_republished_policy_release(
     db: &TestDb,
 ) -> TestResult<(Uuid, ContentHash, TemplateName)> {
     let template_name = TemplateName::parse("ask-project-files")?;
-    let republished_release_id = Uuid::now_v7();
-    let current_release_id = Uuid::now_v7();
     let republished_hash = ContentHash::new(Digest::sha256([0x63; 32]));
     let current_hash = ContentHash::new(Digest::sha256([0x64; 32]));
     let org_id = OrgId::new();
@@ -1361,42 +1375,33 @@ async fn seed_republished_policy_release(
         format!("warm-pool-republish-test-{org_id}"),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id) VALUES ($1, $2, $3)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(template_name.as_str())
-    .bind(org_id)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (
-             id, template_name, type, hash, created_at
-         ) VALUES
-             ($1, $3, 'fc', $4, NOW() - INTERVAL '2 days'),
-             ($2, $3, 'fc', $5, NOW() - INTERVAL '1 day')"
-    ))
-    .bind(republished_release_id)
-    .bind(current_release_id)
-    .bind(template_name.as_str())
-    .bind(republished_hash.to_string())
-    .bind(current_hash.to_string())
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (
-             template_release_id, template_name, tag, created_at, modified_at
-         ) VALUES
-             ($1, $3, $4, NOW() - INTERVAL '2 days', NOW() - INTERVAL '2 days'),
-             ($2, $3, $5, NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day')"
-    ))
-    .bind(republished_release_id)
-    .bind(current_release_id)
-    .bind(template_name.as_str())
-    .bind(republished_hash.to_string())
-    .bind(current_hash.to_string())
-    .execute(&db.pool)
-    .await?;
+    insert_template(&db.pool, &template_name, org_id).await?;
+    // Published and tagged in turn: the republished build first, then the
+    // current one.
+    let mut published = Vec::new();
+    for hash in [&republished_hash, &current_hash] {
+        let mut tx = db.pool.begin().await?;
+        let release = pplx_space_template_release_store::registration::insert_release(
+            &mut *tx,
+            template_name.as_str(),
+            "fc",
+            &hash.to_string(),
+            None,
+            None,
+        )
+        .await?
+        .ok_or("the release is already registered")?;
+        tx.commit().await?;
+        pplx_space_template_store::release_tags::upsert(
+            &db.pool,
+            release.id,
+            template_name.as_str(),
+            &hash.to_string(),
+        )
+        .await?;
+        published.push(release.id);
+    }
+    let republished_release_id = published[0];
     pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
         &db.pool,
         &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
@@ -1502,12 +1507,20 @@ async fn reconcile_once_starts_preparing_republished_exact_release() -> TestResu
     assert_eq!(target_ready_slots, 1);
     assert!(enabled);
     assert_eq!(managed_by, "autoscaler");
-    let slot = sqlx::query_as::<_, (Uuid, String, String, String)>(sql!(
-        "SELECT template_release_id, template_name, content_hash, state
-         FROM kubernetes_pool_slots"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let slot = store
+        .open_slots(config.id)
+        .await?
+        .into_iter()
+        .next()
+        .map(|slot| {
+            (
+                slot.template_release_id,
+                slot.template_name.to_string(),
+                slot.content_hash.to_string(),
+                slot.state.as_str().to_owned(),
+            )
+        })
+        .ok_or("the pass opened a slot")?;
     assert_eq!(
         slot,
         (
@@ -2844,18 +2857,24 @@ async fn refill_requires_the_environment_a_holder_reported_during_the_tick() -> 
     )
     .await?;
     let holder = Uuid::now_v7();
-    pplx_space_node_registration_store::direct::registry::register_node(
-        &db.pool,
-        NodeId::from_uuid(holder),
-        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
-            address: Some("10.9.8.7"),
+    // A Kubernetes worker, as its Node's registration records it.
+    let mut conn = db.pool.acquire().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: NodeId::from_uuid(holder),
+            name: "synthetic-holder",
+            uid: "synthetic-holder-uid",
             role: NodeRole::Worker,
-            managed_by: SubstrateKind::Kubernetes,
-            state: None,
-            stamp_heartbeat: false,
+            address: Some("10.9.8.7"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
         },
+        |_| {},
     )
     .await?;
+    drop(conn);
     let creates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
     let captured = Arc::clone(&creates);
     let pool = db.pool.clone();
@@ -2878,21 +2897,23 @@ async fn refill_requires_the_environment_a_holder_reported_during_the_tick() -> 
                     (Method::GET, "/api/v1/nodes") => {
                         // The holder reports the build's environment while
                         // the tick asks nodes to write it.
-                        sqlx::query(sql!(
-                            "INSERT INTO node_template_inventory (
-                                 node_id, template_name, content_hash, runtime, arch,
-                                 has_base_snapshot, vcpu, memory_mib, guest_os,
-                                 state_format_name, state_format_version, execution_metadata
-                             )
-                             VALUES ($1, 'app-runtime', $2, 'fc', 'aarch64', TRUE, 1, 512,
-                                     'linux', 'firecracker-snapshot', '9.0.0',
-                                     jsonb_build_object('environment', $3::TEXT))
-                             ON CONFLICT DO NOTHING"
-                        ))
-                        .bind(holder)
-                        .bind(&hash)
-                        .bind(E1)
-                        .execute(&pool)
+                        pplx_space_node_template_inventory_store::upsert_published_templates(
+                            &pool,
+                            NodeId::from_uuid(holder),
+                            &serde_json::json!([{
+                                "template_name": "app-runtime",
+                                "content_hash": hash,
+                                "runtime": "fc",
+                                "arch": "aarch64",
+                                "has_base_snapshot": true,
+                                "vcpu": 1,
+                                "memory_mib": 512,
+                                "guest_os": "linux",
+                                "state_format_name": "firecracker-snapshot",
+                                "state_format_version": "9.0.0",
+                                "execution_metadata": { "environment": E1 },
+                            }]),
+                        )
                         .await?;
                         kubernetes_json_response(
                             StatusCode::OK,

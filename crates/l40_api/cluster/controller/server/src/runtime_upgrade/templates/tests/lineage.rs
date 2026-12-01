@@ -164,14 +164,22 @@ async fn a_deep_lineage_is_twinned_from_its_deepest_descendant() -> TestResult {
     assert_eq!(leases, i64::from(DEPTH));
     // Each found the twin the first item made, and wrote no metadata of its
     // own.
-    let on_target: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM template_releases
-         WHERE execution_metadata->>'environment' = $1",
-    )
-    .bind(fixture.e1.to_string())
-    .fetch_one(fixture.pool())
-    .await?;
-    assert_eq!(on_target, i64::from(DEPTH), "one twin per level");
+    // Every release is a level's, stored under either spelling of its digest.
+    let mut on_target = 0;
+    for level in 0..DEPTH {
+        let hash = hash(level);
+        let bare = hash.trim_start_matches("sha256:").to_owned();
+        for spelling in [hash, bare] {
+            if fixture
+                .bound_to_e1(&name(level), &spelling)
+                .await?
+                .is_some()
+            {
+                on_target += 1;
+            }
+        }
+    }
+    assert_eq!(on_target, DEPTH, "one twin per level");
     for level in 0..DEPTH {
         let (twin, _) = fixture
             .twin(&name(level), &hash(level))

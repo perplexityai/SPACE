@@ -5449,6 +5449,8 @@ dependencies = [
  "pplx-space-auto-lifecycle",
  "pplx-space-aws-client",
  "pplx-space-bearer-token",
+ "pplx-space-byok-model",
+ "pplx-space-byok-store",
  "pplx-space-byte-size",
  "pplx-space-cluster-id",
  "pplx-space-cluster-pool",

@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex};
 use pplx_space_accounts::NodeId;
 use pplx_space_content_digest::Digest;
 use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, TestDb, insert_ready_worker_node,
-    try_pg_test_db_with_max_connections,
+    SEED_ORG_ID, SEED_USER_ID, TestDb, try_pg_test_db_with_max_connections,
 };
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
@@ -61,39 +60,20 @@ fn change() -> PolicyChange {
 /// environments known, the source in `state`, the target the default, and
 /// an upgrade edge between them when `edge` is set.
 async fn seed_policy(pool: &PgPool, state: RuntimeEnvironmentState, edge: bool) -> TestResult {
-    for (environment, edges) in [
-        (
-            source(),
-            if edge {
-                vec![target().to_string()]
-            } else {
-                vec![]
-            },
-        ),
-        (target(), vec![]),
-    ] {
-        sqlx::query(sql!(
-            "INSERT INTO runtime_environments (
-                 environment_ref, runtime, runtime_version, version_sort_key,
-                 kernel_version, state_format_name, state_format_version, upgrade_edges
-             )
-             VALUES ($1, 'firecracker', $2, '{1}', '6.1.155', 'firecracker-snapshot', $3, $4)"
-        ))
-        .bind(environment.to_string())
-        .bind(if environment == source() {
-            "1.15.1"
-        } else {
-            "1.17.0"
-        })
-        .bind(if environment == source() {
-            "9.0.0"
-        } else {
-            "12.0.0"
-        })
-        .bind(edges)
-        .execute(pool)
-        .await?;
-    }
+    seed_certified_policy(pool, state, edge).await?;
+    Ok(())
+}
+
+/// [`seed_policy`], returning the node whose certification put both
+/// environments in the catalog, so a test can certify them again.
+async fn seed_certified_policy(
+    pool: &PgPool,
+    state: RuntimeEnvironmentState,
+    edge: bool,
+) -> TestResult<NodeId> {
+    let certifier = registered_worker(pool).await?;
+    let edges: &[EnvironmentReference] = if edge { &[target()] } else { &[] };
+    certify(pool, certifier, edges, &[], &[]).await?;
     let mut tx = pool.begin().await?;
     pplx_space_runtime_environment_policy_store::set_default(&mut *tx, target(), &change()).await?;
     pplx_space_runtime_environment_policy_store::set_environment_state(
@@ -104,6 +84,51 @@ async fn seed_policy(pool: &PgPool, state: RuntimeEnvironmentState, edge: bool) 
     )
     .await?;
     tx.commit().await?;
+    Ok(certifier)
+}
+
+/// Record `node`'s certification of both environments, as a publication of
+/// its build does: the source with `upgrade` and `memory` edges, the target
+/// with `target_upgrade` edges.
+async fn certify(
+    pool: &PgPool,
+    node: NodeId,
+    upgrade: &[EnvironmentReference],
+    memory: &[EnvironmentReference],
+    target_upgrade: &[EnvironmentReference],
+) -> TestResult {
+    use pplx_space_runtime_environment_catalog_store::{
+        CatalogIdentity, CertificationOutcome, CertifiedEnvironment, record_node_certifications,
+    };
+    let environment = |reference,
+                       runtime_version: &str,
+                       state_format_version: &str,
+                       upgrade: &[EnvironmentReference],
+                       memory: &[EnvironmentReference]| {
+        Ok::<_, pplx_space_execution_spec::VersionSortKeyError>(CertifiedEnvironment {
+            reference,
+            identity: Some(CatalogIdentity {
+                runtime: "firecracker".to_owned(),
+                runtime_version: runtime_version.to_owned(),
+                kernel_version: "6.1.155".to_owned(),
+                state_format_name: "firecracker-snapshot".to_owned(),
+                state_format_version: state_format_version.to_owned(),
+            }),
+            version_sort_key: Some(pplx_space_execution_spec::VersionSortKey::new(vec![1])?),
+            upgrade_edges: upgrade.iter().copied().collect(),
+            memory_edges: memory.iter().copied().collect(),
+        })
+    };
+    let certified = [
+        environment(source(), "1.15.1", "9.0.0", upgrade, memory)?,
+        environment(target(), "1.17.0", "12.0.0", target_upgrade, &[])?,
+    ];
+    let mut tx = pool.begin().await?;
+    let outcome = record_node_certifications(&mut *tx, node, &certified).await?;
+    tx.commit().await?;
+    if outcome != CertificationOutcome::Recorded {
+        return Err(format!("the certification was not recorded: {outcome:?}").into());
+    }
     Ok(())
 }
 
@@ -238,10 +263,32 @@ async fn unattributable_in_order(
     Ok(sandboxes)
 }
 
+/// A ready Kubernetes worker, as its Node's registration records it.
+async fn registered_worker(pool: &PgPool) -> TestResult<NodeId> {
+    let node = NodeId::new();
+    let name = format!("synthetic-worker-{}", node.as_uuid().simple());
+    let mut conn = pool.acquire().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: node,
+            name: &name,
+            uid: &format!("{name}-uid"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("10.0.0.7"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    Ok(node)
+}
+
 /// A worker node whose status is reachable evidence of its environments.
 async fn node(pool: &PgPool) -> TestResult<NodeId> {
-    let node = NodeId::new();
-    insert_ready_worker_node(pool, node).await?;
+    let node = registered_worker(pool).await?;
     upsert_snapshot(pool, node, SnapshotSeed::default()).await?;
     Ok(node)
 }

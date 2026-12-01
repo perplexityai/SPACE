@@ -190,16 +190,27 @@ async fn a_sandbox_the_node_keeps_declining_is_dispatched_a_bounded_number_of_ti
     Ok(())
 }
 
-/// Seed `campaign`'s item for `sandbox` as skipped after one lease.
+/// Record `campaign`'s item for `sandbox` as skipped after one lease, as a
+/// pass that recorded, leased and skipped it leaves it.
 async fn skipped_once(pool: &PgPool, campaign: CampaignId, sandbox: Uuid) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, attempts)
-         VALUES ($1, 'sandbox', $2, 'skipped', 1)"
-    ))
-    .bind(campaign)
-    .bind(sandbox)
-    .execute(pool)
-    .await?;
+    record(pool, campaign, &[sandbox]).await?;
+    let db = pplx_space_postgres_pool::Db::from(pool.clone());
+    let leased = store::lease_items(&db, campaign, std::time::Duration::from_secs(60), 10).await?;
+    let [item] = &leased[..] else {
+        return Err(format!("expected the one item leased, got {leased:?}").into());
+    };
+    if item.subject_id != sandbox {
+        return Err(format!("leased {} instead of {sandbox}", item.subject_id).into());
+    }
+    if !store::finish_item(
+        pool,
+        item,
+        &store::ItemOutcome::Skipped(store::ItemError::new("")),
+    )
+    .await?
+    {
+        return Err("the skip was not recorded".into());
+    }
     Ok(())
 }
 
@@ -253,9 +264,51 @@ async fn a_skipped_sandbox_the_catalog_attributes_nowhere_is_found_again_once_it
     let node = node(&db.pool).await?;
     // Holds the campaign open: its first upgrade is retried.
     let other = stopped_on_source(&db.pool, node).await?;
-    // Skipped while the catalog put it on the source; kernel 5.10.0 matches
-    // no catalog row now.
-    let unplaced = unattributable(&db.pool, node, "1.15.1").await?;
+    // A node certifies a twin of the source: another environment with the
+    // source's identity, so an unbound execution of that identity matches
+    // two catalog rows and the catalog places it nowhere.
+    let twin = environment(10);
+    let twin_certifier = registered_worker(&db.pool).await?;
+    let mut tx = db.pool.begin().await?;
+    let recorded = pplx_space_runtime_environment_catalog_store::record_node_certifications(
+        &mut *tx,
+        twin_certifier,
+        &[
+            pplx_space_runtime_environment_catalog_store::CertifiedEnvironment {
+                reference: twin,
+                identity: Some(
+                    pplx_space_runtime_environment_catalog_store::CatalogIdentity {
+                        runtime: "firecracker".to_owned(),
+                        runtime_version: "1.15.1".to_owned(),
+                        kernel_version: "6.1.155".to_owned(),
+                        state_format_name: "firecracker-snapshot".to_owned(),
+                        state_format_version: "9.0.0".to_owned(),
+                    },
+                ),
+                version_sort_key: Some(pplx_space_execution_spec::VersionSortKey::new(vec![1])?),
+                upgrade_edges: Default::default(),
+                memory_edges: Default::default(),
+            },
+        ],
+    )
+    .await?;
+    tx.commit().await?;
+    if recorded != pplx_space_runtime_environment_catalog_store::CertificationOutcome::Recorded {
+        return Err(format!("the twin's certification was not recorded: {recorded:?}").into());
+    }
+    // Skipped while the catalog put it on the source.
+    let unplaced = insert_sandbox(
+        &db.pool,
+        K8S,
+        SandboxLifecycle::Stopped,
+        node,
+        Published::Unbound {
+            runtime_version: "1.15.1",
+            kernel: "6.1.155",
+            state_format_version: "9.0.0",
+        },
+    )
+    .await?;
     skipped_once(&db.pool, campaign, unplaced).await?;
     let dispatcher = FakeDispatcher::default();
     dispatcher.script(
@@ -272,11 +325,12 @@ async fn a_skipped_sandbox_the_catalog_attributes_nowhere_is_found_again_once_it
     );
     assert_eq!(campaign_phase(&db.pool, campaign).await?, "rolling");
 
-    // The source's catalog row now names kernel 5.10.0.
+    // An operator retires the twin, which no code writes: the source is the
+    // only match again.
     sqlx::query(sql!(
-        "UPDATE runtime_environments SET kernel_version = '5.10.0' WHERE environment_ref = $1"
+        "UPDATE runtime_environments SET retired_at = now() WHERE environment_ref = $1"
     ))
-    .bind(source().to_string())
+    .bind(twin.to_string())
     .execute(&db.pool)
     .await?;
     tick_until_finished(&reconciler, &db.pool, campaign, 5).await?;
@@ -340,10 +394,13 @@ async fn a_declined_sandbox_is_found_again_and_a_deleted_one_doesnt_hold_complet
     let retryable = stopped_on_source(&db.pool, node).await?;
     let gone = stopped_on_source(&db.pool, node).await?;
     record(&db.pool, campaign, &[retryable, gone]).await?;
-    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
-        .bind(gone)
-        .execute(&db.pool)
-        .await?;
+    // Only the row goes, as a delete outside `delete_with_dependents` leaves
+    // it: the sandbox's observed state stays behind.
+    pplx_space_sandbox_store::create::delete_failed_create(
+        &db.pool,
+        pplx_space_sandbox_model::SandboxId::from_uuid(gone),
+    )
+    .await?;
     let dispatcher = FakeDispatcher::default();
     dispatcher.script(
         retryable,
@@ -374,47 +431,6 @@ async fn a_declined_sandbox_is_found_again_and_a_deleted_one_doesnt_hold_complet
             1
         )
     );
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_catalog_change_mid_pass_restarts_the_pass() -> TestResult {
-    let Some(db) = test_db().await? else {
-        return Ok(());
-    };
-    seed_policy(&db.pool, RuntimeEnvironmentState::Deprecated, true).await?;
-    let campaign = insert_campaign(&db.pool, seed()).await?;
-    let node = node(&db.pool).await?;
-    // In id order: one on the source's runtime with kernel 5.10.0, which
-    // matches no catalog row yet, then two on another runtime.
-    let late = unattributable_in_order(&db.pool, node, "1.16.0", 3).await?[0];
-    sqlx::query(sql!(
-        "UPDATE sandbox_observed_states SET runtime_version = '1.15.1' WHERE sandbox_id = $1"
-    ))
-    .bind(late)
-    .execute(&db.pool)
-    .await?;
-    let dispatcher = FakeDispatcher::default();
-    let reconciler = paging(&db.pool, dispatcher.clone(), 2);
-    tick(&reconciler).await;
-    assert!(dispatcher.calls().is_empty());
-
-    // The source's catalog row now names kernel 5.10.0, so `late`, on the
-    // pass's first page, is on the source. The plan's moves are unchanged;
-    // only its fingerprint of the catalog tells the loop to start over.
-    sqlx::query(sql!(
-        "UPDATE runtime_environments SET kernel_version = '5.10.0' WHERE environment_ref = $1"
-    ))
-    .bind(source().to_string())
-    .execute(&db.pool)
-    .await?;
-    let restarted = tick(&reconciler).await;
-    assert!(restarted.completed.is_empty());
-    assert_eq!(restarted.inserted, 1, "the pass started over");
-
-    tick_until_finished(&reconciler, &db.pool, campaign, 5).await?;
-    assert_eq!(campaign_phase(&db.pool, campaign).await?, "completed");
-    assert_eq!(dispatcher.upgraded(), vec![late]);
     Ok(())
 }
 
@@ -485,7 +501,8 @@ async fn only_the_sources_edges_and_every_rows_identity_enter_the_plan() -> Test
     let Some(db) = test_db().await? else {
         return Ok(());
     };
-    seed_policy(&db.pool, RuntimeEnvironmentState::Deprecated, true).await?;
+    let certifier =
+        seed_certified_policy(&db.pool, RuntimeEnvironmentState::Deprecated, true).await?;
     let campaign = insert_campaign(&db.pool, seed()).await?;
     let driver = SandboxDriver::new(db.pool.clone(), K8S.as_str(), FakeDispatcher::default());
     let campaign = store::list_unfinished(&db.pool)
@@ -497,22 +514,17 @@ async fn only_the_sources_edges_and_every_rows_identity_enter_the_plan() -> Test
 
     // An edge recompute on the target's row judges none of the source's
     // sandboxes, so the pass carries on.
-    sqlx::query(sql!(
-        "UPDATE runtime_environments SET upgrade_edges = $2 WHERE environment_ref = $1"
-    ))
-    .bind(target().to_string())
-    .bind(vec![environment(7).to_string()])
-    .execute(&db.pool)
-    .await?;
+    certify(&db.pool, certifier, &[target()], &[], &[environment(7)]).await?;
     assert_eq!(scan_plan(&driver, &campaign).await?, before);
 
     // The source's own edges are what the plan reads.
-    sqlx::query(sql!(
-        "UPDATE runtime_environments SET memory_edges = $2 WHERE environment_ref = $1"
-    ))
-    .bind(source().to_string())
-    .bind(vec![target().to_string()])
-    .execute(&db.pool)
+    certify(
+        &db.pool,
+        certifier,
+        &[target()],
+        &[target()],
+        &[environment(7)],
+    )
     .await?;
     let after = scan_plan(&driver, &campaign).await?;
     assert_eq!(after.moves, before.moves);
@@ -520,5 +532,39 @@ async fn only_the_sources_edges_and_every_rows_identity_enter_the_plan() -> Test
         after, before,
         "a change to the source's edges restarts the pass"
     );
+    // A node certifying an environment the catalog doesn't have adds a row,
+    // and every row's identity judges unbound sandboxes: the pass restarts.
+    let newcomer = registered_worker(&db.pool).await?;
+    let mut tx = db.pool.begin().await?;
+    let recorded = pplx_space_runtime_environment_catalog_store::record_node_certifications(
+        &mut *tx,
+        newcomer,
+        &[
+            pplx_space_runtime_environment_catalog_store::CertifiedEnvironment {
+                reference: environment(8),
+                identity: Some(
+                    pplx_space_runtime_environment_catalog_store::CatalogIdentity {
+                        runtime: "firecracker".to_owned(),
+                        runtime_version: "1.16.0".to_owned(),
+                        kernel_version: "6.1.155".to_owned(),
+                        state_format_name: "firecracker-snapshot".to_owned(),
+                        state_format_version: "10.0.0".to_owned(),
+                    },
+                ),
+                version_sort_key: Some(pplx_space_execution_spec::VersionSortKey::new(vec![1])?),
+                upgrade_edges: Default::default(),
+                memory_edges: Default::default(),
+            },
+        ],
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(
+        recorded,
+        pplx_space_runtime_environment_catalog_store::CertificationOutcome::Recorded
+    );
+    let grown = scan_plan(&driver, &campaign).await?;
+    assert_eq!(grown.moves, after.moves);
+    assert_ne!(grown, after, "a new catalog row restarts the pass");
     Ok(())
 }

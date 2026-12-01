@@ -29,14 +29,14 @@ async fn an_encrypted_release_fails_its_item() -> TestResult {
     .await?
     .id
     .as_uuid();
-    let master_key: Uuid = sqlx::query_scalar(
-        "INSERT INTO org_master_keys (org_id, provider, key_identifier)
-         VALUES ($1, 'in_memory', 'owner-key')
-         RETURNING id",
+    let master_key = pplx_space_byok_store::insert_active_master_key(
+        fixture.pool(),
+        pplx_space_accounts::OrgId::from_uuid(org),
+        pplx_space_byok_model::KekProvider::InMemory,
+        &pplx_space_byok_model::MasterKeyIdentifier::parse("owner-key")?,
     )
-    .bind(org)
-    .fetch_one(fixture.pool())
-    .await?;
+    .await?
+    .ok_or("the organization already has an active master key")?;
     // The fixture's template is generic; it keeps that and takes the owner.
     pplx_space_template_store::templates::update_visibility(
         fixture.pool(),
