@@ -122,6 +122,7 @@ members = [
     "crates/l10_foundation/semver",
     "crates/l10_foundation/durations",
     "crates/l10_foundation/stopwatch",
+    "crates/l10_foundation/cgroup/v2",
     "crates/l10_foundation/common/cli",
     "crates/l10_foundation/connection/admission",
     "crates/l10_foundation/common/grpc/transport",
@@ -422,6 +423,7 @@ pplx-space-build-mgr-store = { path = "crates/l30_storage/build/mgr/store" }
 pplx-space-byte-size = { path = "crates/l10_foundation/byte/size" }
 pplx-space-durations = { path = "crates/l10_foundation/durations" }
 pplx-space-stopwatch = { path = "crates/l10_foundation/stopwatch" }
+pplx-space-cgroup-v2 = { path = "crates/l10_foundation/cgroup/v2" }
 pplx-space-common-cli = { path = "crates/l10_foundation/common/cli" }
 pplx-space-connection-admission = { path = "crates/l10_foundation/connection/admission" }
 pplx-space-common-grpc = { path = "crates/l10_foundation/common/grpc/transport" }

@@ -1,4 +1,4 @@
-use pplx_space_node_runtime_core::cgroup_memory::CgroupMemoryEvents;
+use pplx_space_cgroup_v2::memory::CgroupMemoryEvents;
 
 use super::new_events;
 

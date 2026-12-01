@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
 use jiff::Timestamp;
-use pplx_space_node_runtime_core::cgroup_memory::{CgroupMemoryUsage, read_cgroup_memory_usage};
+use pplx_space_cgroup_v2::memory::{CgroupMemoryUsage, read_cgroup_memory_usage};
 use pplx_space_node_runtime_core::cgroup_paths::jailer_cgroup_path_in;
 use pplx_space_sandbox_model::SandboxId;
 use tokio::sync::Mutex;

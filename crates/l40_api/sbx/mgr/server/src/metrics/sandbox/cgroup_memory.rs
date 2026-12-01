@@ -1,8 +1,8 @@
 //! Distributions of memory charged to resident VM jailer cgroups.
 
+use pplx_space_cgroup_v2::memory::CgroupMemoryLimit;
 use pplx_space_metrics_emit::{counter, distribution, metric_vocabulary, tag};
 use pplx_space_node_runtime_core::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
-use pplx_space_node_runtime_core::cgroup_memory::CgroupMemoryLimit;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const HEADROOM_BYTES: u64 = DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB * 1024 * 1024;

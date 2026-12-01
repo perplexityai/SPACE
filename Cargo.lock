@@ -5421,6 +5421,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-cgroup-v2"
+version = "0.8.2"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "pplx-space-cluster-controller-server"
 version = "0.8.2"
 dependencies = [
@@ -7243,6 +7250,7 @@ dependencies = [
  "pplx-space-accounts",
  "pplx-space-artifact-model",
  "pplx-space-btrfs",
+ "pplx-space-cgroup-v2",
  "pplx-space-common-grpc",
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
@@ -8211,6 +8219,7 @@ dependencies = [
  "pplx-space-bearer-token",
  "pplx-space-btrfs",
  "pplx-space-byte-size",
+ "pplx-space-cgroup-v2",
  "pplx-space-cluster-id",
  "pplx-space-common-grpc",
  "pplx-space-common-jobs",

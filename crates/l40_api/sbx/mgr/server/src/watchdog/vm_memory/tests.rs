@@ -1,6 +1,6 @@
 use super::*;
+use pplx_space_cgroup_v2::memory::CgroupMemoryLimit;
 use pplx_space_node_runtime_core::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
-use pplx_space_node_runtime_core::cgroup_memory::CgroupMemoryLimit;
 
 #[test]
 fn samples_only_populated_cgroups_and_never_substitutes_zero_for_unreadable_memory() {

@@ -61,6 +61,7 @@ pplx-space-node-mgr-store = { workspace = true }
 pplx-space-btrfs = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-host-linux = { workspace = true }
+pplx-space-cgroup-v2 = { workspace = true }
 pplx-space-node-disk-admission = { workspace = true }
 pplx-space-common-grpc = { workspace = true }
 pplx-space-env-vars = { workspace = true }

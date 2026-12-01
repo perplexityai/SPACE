@@ -2,8 +2,8 @@
 //! (`/sys/fs/cgroup/space`), which holds every sandbox's VM and sidecar
 //! cgroups and carries the node's aggregate sandbox `memory.max`.
 
+use pplx_space_cgroup_v2::memory::CgroupMemoryState;
 use pplx_space_metrics_emit::{counter, gauge, tag};
-use pplx_space_node_runtime_core::cgroup_memory::CgroupMemoryState;
 
 /// One reading of the parent cgroup. Byte gauges the kernel does not report
 /// are skipped, as is `max_bytes` when the parent is unlimited.
