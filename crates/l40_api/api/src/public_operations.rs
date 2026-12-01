@@ -197,7 +197,9 @@ impl PublicOperationStore {
         operation_id: OperationId,
     ) -> Result<Option<PublicOperationRecord>, PublicOperationStoreError> {
         let row = operation_store::operations::fetch(&self.db, org_id, operation_id).await?;
-        row.map(public_operation_record).transpose()
+        row.filter(|row| row.kind != OperationKind::ArchiveSandbox.as_str())
+            .map(public_operation_record)
+            .transpose()
     }
 
     /// Queued creates have no sandbox row yet. Their durable actor is the
@@ -384,7 +386,8 @@ impl PublicOperationStore {
         limit: i64,
     ) -> Result<Option<Vec<PublicOperationEvent>>, PublicOperationStoreError> {
         let exists =
-            operation_store::operations::exists_in_org(&self.db, org_id, operation_id).await?;
+            operation_store::operations::public_exists_in_org(&self.db, org_id, operation_id)
+                .await?;
         if !exists {
             return Ok(None);
         }
@@ -2276,7 +2279,8 @@ where
 /// claim (`blocked`) and [`claim_created_if_sole_active_tx`] bind it into
 /// their SQL, so who serializes, who holds work back and who counts as other
 /// work for the sandbox cannot drift apart.
-const OUTSIDE_SANDBOX_QUEUE_KINDS: &[OperationKind] = &[OperationKind::ForkSandbox];
+const OUTSIDE_SANDBOX_QUEUE_KINDS: &[OperationKind] =
+    &[OperationKind::ForkSandbox, OperationKind::ArchiveSandbox];
 
 /// The sandbox whose queue an operation of `kind` on `target_id` joins: its
 /// target when that names a sandbox, unless `kind` is one of

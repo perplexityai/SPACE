@@ -200,13 +200,16 @@ macro_rules! wire_enum {
 /// as an open string, and the contract check accepts additions.
 macro_rules! wire_enum_open_schema {
     ($name:ident, $label:literal, {$($variant:ident => $wire:literal),+ $(,)?}) => {
+        wire_enum_open_schema!($name, $label, {$($variant => $wire),+}, Self::KNOWN_VALUES);
+    };
+    ($name:ident, $label:literal, {$($variant:ident => $wire:literal),+ $(,)?}, $examples:expr) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
         pub enum $name {
             $($variant),+
         }
 
         closed_wire_enum_impls!($name, $label, {$($variant => $wire),+});
-        extensible_string_schema!($name, $label, Self::KNOWN_VALUES);
+        extensible_string_schema!($name, $label, $examples);
     };
 }
 
@@ -596,7 +599,14 @@ wire_enum_open_schema!(OperationKind, "operation kind", {
     RollbackSandbox => "rollback_sandbox",
     DeleteTemplate => "delete_template",
     CreateSession => "create_session",
-});
+    ArchiveSandbox => "archive_sandbox",
+}, Self::ALL.iter().copied().filter(|kind| !kind.is_internal()).map(Self::as_str).collect::<Vec<_>>());
+
+impl OperationKind {
+    pub const fn is_internal(self) -> bool {
+        matches!(self, Self::ArchiveSandbox)
+    }
+}
 
 open_wire_enum!(OperationTargetType, "operation target type", {
     Sandbox => "sandbox",
