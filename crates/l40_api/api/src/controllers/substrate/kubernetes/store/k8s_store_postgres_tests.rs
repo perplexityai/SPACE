@@ -232,6 +232,21 @@ async fn first_port_exposure(
     )
 }
 
+/// The sandbox's port exposure on `guest_port`.
+async fn port_exposure_at(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    guest_port: i32,
+) -> TestResult<pplx_space_sandbox_store::port_exposures::PortExposureRecord> {
+    Ok(
+        pplx_space_sandbox_store::port_exposures::list(pool, sandbox_id)
+            .await?
+            .into_iter()
+            .find(|exposure| exposure.guest_port == guest_port)
+            .ok_or("the sandbox has no port exposure on that port")?,
+    )
+}
+
 /// Set the sandbox's current local artifact marker to `artifact_id` with
 /// origin `suspend`, through the marker's unguarded write (no row lock,
 /// lifecycle or deleting-artifact check), then read the id back.
@@ -1065,6 +1080,17 @@ async fn finish_suspended_execution_for_test(
     fixture: &PostgresStore,
     sandbox_id: SandboxId,
 ) -> TestResult<super::super::super::PublishedLocalArtifact> {
+    finish_suspended_execution_with_artifact(fixture, sandbox_id, LocalArtifactId::new()).await
+}
+
+/// [`finish_suspended_execution_for_test`], committing the full artifact
+/// `artifact_id`, for a test that registers that artifact's backup before
+/// the suspend finalizes.
+async fn finish_suspended_execution_with_artifact(
+    fixture: &PostgresStore,
+    sandbox_id: SandboxId,
+    artifact_id: LocalArtifactId,
+) -> TestResult<super::super::super::PublishedLocalArtifact> {
     let claim = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -1114,7 +1140,7 @@ async fn finish_suspended_execution_for_test(
         .pod_uid
         .expect("test execution must have a pod UID");
     let published_artifact = super::super::super::PublishedLocalArtifact {
-        id: LocalArtifactId::new(),
+        id: artifact_id,
         kind: ArtifactKind::Full,
     };
     fixture
@@ -6741,6 +6767,35 @@ async fn finish_suspended_execution_clears_active_node_but_preserves_target_node
     {
         return Err("the exposure failure was not recorded".into());
     }
+    // A second exposure the node applied, still applied when the suspend
+    // finalizes.
+    pplx_space_sandbox_store::port_exposures::upsert_open(
+        &fixture.pool,
+        sandbox_id,
+        "tcp",
+        9014,
+        "private",
+        "api",
+    )
+    .await?;
+    pplx_space_sandbox_store::port_exposures::mark_applied(
+        &fixture.pool,
+        sandbox_id,
+        9014,
+        node_id,
+        pplx_space_sandbox_store::port_exposures::BridgeObservation {
+            bridge_status: "loopback_forwarded",
+            service_generation: Some("bridge-generation-2"),
+        },
+    )
+    .await?
+    .ok_or("the second open exposure was not marked applied")?;
+    let before = port_exposure_at(&fixture.pool, sandbox_id, 9014).await?;
+    assert_eq!(
+        (before.apply_state.as_str(), before.last_applied_node_id),
+        ("applied", Some(node_id)),
+        "the second exposure enters finalization applied on the node"
+    );
 
     finish_suspended_execution_for_test(fixture, sandbox_id).await?;
 
@@ -6787,6 +6842,18 @@ async fn finish_suspended_execution_clears_active_node_but_preserves_target_node
     assert_eq!(last_bridge_status, None);
     assert_eq!(last_applied_bridge_generation, None);
     assert!(!has_last_observed_at);
+    let after = port_exposure_at(&fixture.pool, sandbox_id, 9014).await?;
+    assert_eq!(
+        (
+            after.apply_state.as_str(),
+            after.last_applied_node_id,
+            after.last_bridge_status.as_deref(),
+            after.last_applied_bridge_generation.as_deref(),
+            after.last_observed_at.is_some(),
+        ),
+        ("pending", None, None, None, false),
+        "finalization must reset an applied exposure as well as a failed one"
+    );
     Ok(())
 }
 
@@ -7719,7 +7786,9 @@ async fn finish_suspended_execution_keeps_fresh_snapshot_portable(
         .placement_changed_at
         .ok_or("the pod node placement stamps the placement clock")?;
 
-    let published_artifact = finish_suspended_execution_for_test(fixture, sandbox_id).await?;
+    // The suspend's backup is registered before the suspend finalizes, for
+    // the artifact the suspend then commits.
+    let artifact_id = LocalArtifactId::new();
     register_snapshot(
         &fixture.pool,
         sandbox_id,
@@ -7727,13 +7796,10 @@ async fn finish_suspended_execution_keeps_fresh_snapshot_portable(
         pplx_space_snapshot_model::SnapshotState::Ready,
         "s3://space-test/suspend-snapshot?region=us-east-1",
         Some(node_id),
-        Some((
-            published_artifact.id,
-            ArtifactKind::Full,
-            ArtifactOrigin::Suspend,
-        )),
+        Some((artifact_id, ArtifactKind::Full, ArtifactOrigin::Suspend)),
     )
     .await?;
+    finish_suspended_execution_with_artifact(fixture, sandbox_id, artifact_id).await?;
 
     let placement_changed_at = stored_sandbox(&fixture.pool, sandbox_id)
         .await?
