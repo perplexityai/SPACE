@@ -68,9 +68,10 @@ async fn a_call_on_an_activation_connection_that_went_quiet_is_a_prompt_503() {
 
 /// Linux drops a SYN to a listener whose accept queue is full, so a dial to
 /// it never completes, as one does where the network drops its packets.
+/// Calls that arrive together all wait on the client's one dial.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_call_whose_activation_dial_goes_unanswered_is_a_prompt_503() {
+async fn calls_whose_activation_dial_goes_unanswered_are_each_a_prompt_503() {
     if !test_process() {
         return;
     }
@@ -94,18 +95,23 @@ async fn a_call_whose_activation_dial_goes_unanswered_is_a_prompt_503() {
     }
     let harness = harness_reaching(api, worker, unanswered, FAST_KEEP_ALIVE).await;
 
-    let started = std::time::Instant::now();
-    let response = tokio::time::timeout(Duration::from_secs(10), harness.send(stat(&harness)))
+    let calls = futures_util::future::join_all((0..4).map(|_| async {
+        let started = std::time::Instant::now();
+        let response = harness.send(stat(&harness)).await;
+        (response, started.elapsed())
+    }));
+    let answered = tokio::time::timeout(Duration::from_secs(10), calls)
         .await
-        .expect("the call is answered once its dial gives up");
-    let elapsed = started.elapsed();
-    assert_retryable_503(response).await;
-    // The dial's own bound, with room for a slow runner; three times it
-    // would not fit.
-    assert!(
-        elapsed < Duration::from_millis(2500),
-        "the dial gave up after {elapsed:?}"
-    );
+        .expect("the calls are answered once their dial gives up");
+    for (response, elapsed) in answered {
+        assert_retryable_503(response).await;
+        // The dial's own bound, with room for a slow runner; three times it,
+        // or a dial of its own after each call before it, would not fit.
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "the call was answered after {elapsed:?}"
+        );
+    }
     assert!(harness.worker.calls().is_empty());
     drop((listener, queued));
 }

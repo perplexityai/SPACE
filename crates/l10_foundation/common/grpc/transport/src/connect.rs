@@ -997,6 +997,22 @@ pub(crate) fn lazy_tcp_channel(
     endpoint.connect_with_connector_lazy(connector)
 }
 
+/// [`lazy_tcp_channel`] whose dials go through a [`HoldFailedDials`] that
+/// holds dialing for `hold` after one fails.
+pub(crate) fn lazy_tcp_channel_holding_failed_dials(
+    endpoint: tonic::transport::Endpoint,
+    tls_handshake_timeout: Option<std::time::Duration>,
+    hold: std::time::Duration,
+) -> tonic::transport::Channel {
+    let (endpoint, connector) = tcp_connector(
+        endpoint,
+        tls_handshake_timeout,
+        ConnectAllowances::DEFAULT,
+        hyper_util::client::legacy::connect::HttpConnector::new(),
+    );
+    endpoint.connect_with_connector_lazy(HoldFailedDials::new(connector, hold))
+}
+
 /// SPACE's TCP connector over `http`, configured from `endpoint`, and the
 /// endpoint to hand tonic with it: see [`connect_tcp_channel`].
 fn tcp_connector<R>(
@@ -1095,6 +1111,87 @@ where
                 Ok(connected) => connected.map_err(ConnectPhaseError::new),
                 Err(_) => Err(ConnectPhaseError::new(ConnectPhaseTimeout { bound })),
             }
+        })
+    }
+}
+
+/// SPACE's TCP connector `tcp` for a lazy channel, failing every dial asked
+/// for within `hold` of one that failed at once, without dialing, with a
+/// [`ConnectPhaseError`] as that one did. The first dial asked for once
+/// `hold` has passed dials again.
+///
+/// A lazy tonic channel dials for the call at the head of its queue and hands
+/// a failed dial's error to that call alone; the next queued call then waits
+/// for a dial of its own. While the peer drops the dials unanswered, the
+/// calls queued behind one therefore fail a dial bound apart, the last of N
+/// after about N bounds. Holding dials fails all of them with the first, and
+/// the channel reaches a peer that answers again within `hold` plus a dial.
+#[derive(Clone)]
+struct HoldFailedDials<C> {
+    tcp: C,
+    hold: std::time::Duration,
+    failed_at: std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+}
+
+impl<C> HoldFailedDials<C> {
+    fn new(tcp: C, hold: std::time::Duration) -> Self {
+        Self {
+            tcp,
+            hold,
+            failed_at: Default::default(),
+        }
+    }
+}
+
+fn lock_failed_at(
+    failed_at: &std::sync::Mutex<Option<tokio::time::Instant>>,
+) -> std::sync::MutexGuard<'_, Option<tokio::time::Instant>> {
+    failed_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A dial [`HoldFailedDials`] did not make, since one failed within its hold.
+#[derive(Debug, thiserror::Error)]
+#[error("not dialing: a dial failed within the last {hold:?}")]
+struct DialHeld {
+    hold: std::time::Duration,
+}
+
+impl<C> tower::Service<http::Uri> for HoldFailedDials<C>
+where
+    C: tower::Service<http::Uri, Error = ConnectPhaseError>,
+    C::Response: Send + 'static,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = ConnectPhaseError;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.tcp.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let hold = self.hold;
+        if lock_failed_at(&self.failed_at).is_some_and(|failed_at| failed_at.elapsed() < hold) {
+            return Box::pin(std::future::ready(Err(ConnectPhaseError::new(DialHeld {
+                hold,
+            }))));
+        }
+        let dialing = self.tcp.call(uri);
+        let failed_at = self.failed_at.clone();
+        Box::pin(async move {
+            let dialed = dialing.await;
+            if dialed.is_err() {
+                *lock_failed_at(&failed_at) = Some(tokio::time::Instant::now());
+            }
+            dialed
         })
     }
 }

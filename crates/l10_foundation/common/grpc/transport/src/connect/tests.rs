@@ -949,6 +949,51 @@ async fn a_lazy_channels_timed_out_dial_is_a_client_connect_failure() {
     assert!(crate::is_client_connect_failure(&status), "{status:?}");
 }
 
+// Calls queued together on a lazy channel wait on one dial, which hands its
+// failure to only one of them; each of the others waits for a dial of its
+// own. Holding dials after one fails fails them all with it, at once, rather
+// than each one dial bound after the one before, and the first call once the
+// hold has passed dials again, reaching the peer that now answers at the
+// address. Under the paused clock the dial bound fires before the kernel's
+// own SYN retries could end the dial.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn calls_queued_on_a_failed_dial_fail_with_it_until_its_hold_passes() {
+    const DIAL: Duration = Duration::from_secs(1);
+    const HOLD: Duration = Duration::from_secs(1);
+    let blackhole = crate::test_support::Blackhole::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let address = blackhole.address();
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect_timeout(DIAL);
+    let channel = super::lazy_tcp_channel_holding_failed_dials(endpoint, None, HOLD);
+
+    let started = tokio::time::Instant::now();
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let channel = channel.clone();
+        calls.spawn(async move { (health_check_status(channel).await, started.elapsed()) });
+    }
+    for (status, elapsed) in calls.join_all().await {
+        assert!(crate::is_client_connect_failure(&status), "{status:?}");
+        assert!(elapsed < 2 * DIAL, "failed after {elapsed:?}");
+    }
+
+    drop(blackhole);
+    let (stop, server) =
+        serve_tcp_health(tokio::net::TcpListener::bind(address).await.unwrap()).await;
+    tokio::time::advance(HOLD).await;
+    tokio::time::resume();
+    HealthClient::new(channel)
+        .check(health_request())
+        .await
+        .expect("the dial once the hold has passed reaches the peer");
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
 // The same timed-out dial through tonic's own connector carries only the bare
 // `TimedOut`, which an established connection that gives up on a request it
 // already sent reports too, so it proves nothing.
