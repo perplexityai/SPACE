@@ -540,11 +540,15 @@ async fn resident_without_an_active_execution_is_covered() -> TestResult {
 async fn each_guard_leaves_the_row_resident() -> TestResult {
     let db = pg_test_db().await?;
     let pool = db.pool.clone();
-    let cases: [(PodLessHold, &str); 5] = [
+    let cases: [(PodLessHold, &str); 6] = [
         // Started recovery's claim, or a pod-metadata write, advanced it.
         (PodLessHold::RecentProgress, "started recovery re-claimed"),
         // The pod watcher bound a pod.
         (PodLessHold::PodBound, "pod UID recorded"),
+        // The pod watcher recorded the pod's IP before its UID, the row
+        // `k8s_executions::pod_tracking::backfill_missing_pod_uid` later
+        // completes: the IP alone holds the give-up.
+        (PodLessHold::PodBound, "pod IP recorded without a UID"),
         // A node still publishes a live VM, whose pod may have been
         // force-deleted under it.
         (PodLessHold::VmObserved, "published started with a pid"),
@@ -566,6 +570,13 @@ async fn each_guard_leaves_the_row_resident() -> TestResult {
                     .await?
                 {
                     return Err("the pod watcher must record the UID".into());
+                }
+            }
+            "pod IP recorded without a UID" => {
+                if !materialize::record_pod_metadata(&pool, sandbox_id, 2, None, Some("10.1.2.3"))
+                    .await?
+                {
+                    return Err("the pod watcher must record the IP".into());
                 }
             }
             "published started with a pid" => {
