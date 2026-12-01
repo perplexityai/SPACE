@@ -100,6 +100,102 @@ async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -
     Ok(())
 }
 
+/// Seed a Kubernetes sandbox `restoring` with no restore lease token, as a
+/// drain evacuation's restore claim leaves it: adopted onto a node under a
+/// forced v1 drain, its suspend claimed and committed by the evacuation
+/// (`drain::claim_evacuation_suspend`, `commit_evacuation_suspend`), then its
+/// restore claimed (`restore_lease::claim_evacuation_restore`, which writes
+/// neither a lease token nor an expiry).
+async fn insert_evacuation_restoring(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    use pplx_space_node_registration_store::drain_write::{
+        DrainColumnsUpdate, update_drain_columns,
+    };
+    use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+    let node_id = pplx_space_accounts::NodeId::new();
+    let (name, uid) = (format!("node-{node_id}"), format!("uid-{node_id}"));
+    if !register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &uid,
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("10.0.0.1"),
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?
+    {
+        return Err(format!("node {node_id} registers").into());
+    }
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    pplx_space_sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(
+                pplx_space_db_test_fixtures::SEED_USER_ID,
+            ),
+            org_id: pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "seed",
+            content_hash: "hash-seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: Some(&network_policy),
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        Some(node_id),
+    )
+    .await?;
+    if !update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(pplx_space_node_model::NodeDrainMode::Forced),
+        },
+    )
+    .await?
+    {
+        return Err(format!("node {node_id} takes the forced drain").into());
+    }
+    if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
+        pool,
+        sandbox_id,
+        node_id,
+        SandboxLifecycle::Paused,
+    )
+    .await?
+    {
+        return Err(format!("the evacuation claims {sandbox_id}'s suspend").into());
+    }
+    pplx_space_sandbox_store::drain::commit_evacuation_suspend(pool, sandbox_id).await?;
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
+        pool,
+        sandbox_id,
+        60,
+        60,
+        Some(SandboxLifecycle::Paused),
+    )
+    .await?
+    .ok_or("the evacuation claims the suspended row's restore")?;
+    Ok(())
+}
+
 async fn lifecycle_and_placement(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -212,6 +308,24 @@ async fn wake_completion_cas_outcome_for_every_prior_lifecycle() -> TestResult {
             lifecycle_and_placement(pool, sandbox_id).await?,
             Some(expected_row),
             "prior lifecycle {lifecycle:?}, {substrate} substrate ({fence:?})"
+        );
+    }
+
+    // A `restoring` row with no restore lease token, as a drain evacuation's
+    // restore claim leaves it, completes too: the CAS checks no lease.
+    for (substrate, capabilities, _) in substrates {
+        let fence = PublishedSuspendFence::for_capabilities(capabilities);
+        let sandbox_id = SandboxId::new();
+        insert_evacuation_restoring(pool, sandbox_id).await?;
+        assert_eq!(
+            complete_wake_lifecycle(pool, sandbox_id, fence).await?,
+            Completed,
+            "an evacuation's lease-less restoring row, {substrate} substrate"
+        );
+        assert_eq!(
+            lifecycle_and_placement(pool, sandbox_id).await?,
+            Some(("started".to_owned(), "on_node".to_owned())),
+            "an evacuation's lease-less restoring row, {substrate} substrate"
         );
     }
 
