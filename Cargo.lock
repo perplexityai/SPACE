@@ -7311,6 +7311,8 @@ dependencies = [
  "pplx-space-node-disk-admission",
  "pplx-space-node-mgr-client",
  "pplx-space-node-mgr-store",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
  "pplx-space-node-runtime-core",
  "pplx-space-node-status-store",
  "pplx-space-observability",

@@ -97,6 +97,9 @@ async fn claims_page_in_id_order_with_their_location_and_age() -> TestResult {
         insert_snapshot(pool, sandbox, "deleting", age, Some("s3://b/plain"), false).await?;
     let (sealed, sealed_location) =
         insert_snapshot(pool, sandbox, "deleting", age, Some("s3://b/sealed"), true).await?;
+    // A claim with no location row. Retention refuses to claim a snapshot
+    // without a usable location, but its recovery has a branch for a claim
+    // without one: it skips the backend delete and goes on to finalize.
     let (bare, _) = insert_snapshot(pool, sandbox, "deleting", age, None, false).await?;
     // Neither a `ready` row nor a claim above the bound belongs to the epoch.
     insert_snapshot(pool, sandbox, "ready", age, Some("s3://b/ready"), false).await?;

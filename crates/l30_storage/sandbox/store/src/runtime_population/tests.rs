@@ -368,13 +368,11 @@ async fn tombstones_alone_produce_no_population_rows() -> TestResult {
         return Ok(());
     };
     let node = NodeId::new();
-    let (sp, k8s) = (SubstrateKind::Space, SubstrateKind::Kubernetes);
     insert_ready_worker_node(&db.pool, node).await?;
+    // Only the census prune writes `deleted`, and it binds Direct rows, so no
+    // Kubernetes row becomes a tombstone.
     let obs = (Some("running"), Some(11), env_meta("e0"));
-    let cases = vec![
-        case!(sp, "deleted"; obs: obs.clone(); snaps: [rs(d(20), "e1")]),
-        case!(k8s, "deleted"; obs: obs; snaps: [rs(d(20), "e1")]),
-    ];
+    let cases = vec![case!(SubstrateKind::Space, "deleted"; obs: obs; snaps: [rs(d(20), "e1")])];
     run_cases_and_verify(&db.pool, node, cases, "", "e0 e1").await?;
     assert!(sandbox_population(&Db::from(db.pool)).await?.is_empty());
     Ok(())
