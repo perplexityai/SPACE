@@ -841,7 +841,8 @@ impl S3ObjectStore {
     ///
     /// - `SPACE_OBJECT_STORE_MULTIPART_PART_SIZE_BYTES`: 8 MiB ..= 5 GiB
     ///   (S3's hard limit is 5 MiB; SPACE uses an 8 MiB policy floor).
-    ///   Governs multipart uploads only.
+    ///   Governs multipart uploads and server-side copies (copies cap it at
+    ///   4 GiB).
     /// - `SPACE_OBJECT_STORE_MULTIPART_CONCURRENCY`: 1..=64 multipart upload
     ///   tasks (soft cap to bound transient memory; each in-flight part
     ///   buffers `part_size` bytes).
@@ -857,9 +858,9 @@ impl S3ObjectStore {
     /// - `SPACE_OBJECT_STORE_{REQUEST,BODY_UPLOAD,SERVER_SIDE}_ATTEMPT_TIMEOUT_SECS`:
     ///   5..=21600, defaults 10, 60, and 30. Bound each attempt of an
     ///   operation in that class; see `timeouts` for which operations each
-    ///   class holds and the reasoning behind the defaults. The
-    ///   body-upload default fits one 256 MiB part, so raise it with the part
-    ///   size.
+    ///   class holds and the reasoning behind the defaults. The body-upload
+    ///   and server-side defaults fit one 256 MiB part, so raise them with the
+    ///   part size.
     /// - `SPACE_OBJECT_STORE_{REQUEST,BODY_UPLOAD,SERVER_SIDE}_OPERATION_TIMEOUT_SECS`:
     ///   5..=86400, default three attempt timeouts plus 5 s of retry backoff
     ///   (35, 185, and 95). Bound an operation across all of its retries.
@@ -2180,7 +2181,10 @@ fn byte_range_header(range: MultipartPartRange) -> String {
 ///
 /// Unlike [`multipart_part_ranges`] this never rebalances: fixed-size
 /// chunks keep range math trivial, and a short tail (down to one byte) is
-/// fine for a ranged GET — S3's minimum-part rule applies to uploads only.
+/// valid for both ranged GETs and `S3ObjectStore::multipart_copy`
+/// (`UploadPartCopy`): S3's 5 MiB minimum-part rule exempts the last part,
+/// every non-last range is a whole `chunk_size`, and `multipart_copy` passes a
+/// part size of at least 8 MiB.
 fn download_chunk_ranges(size: u64, chunk_size: usize) -> Vec<MultipartPartRange> {
     if size == 0 {
         return Vec::new();

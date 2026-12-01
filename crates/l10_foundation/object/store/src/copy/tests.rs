@@ -63,6 +63,18 @@ fn every_multipart_copy_part_stays_within_one_part() {
     }
 }
 
+#[test]
+fn copy_part_size_clamps_at_max_single_copy_bytes() {
+    let recorder = Arc::new(Recorder::default());
+    let mut s3 = store(
+        every_class(Duration::from_secs(2), Duration::from_secs(10)),
+        Duration::from_secs(1),
+        &recorder,
+    );
+    s3.multipart_part_size = crate::MULTIPART_PART_SIZE_MAX;
+    assert_eq!(s3.copy_part_size() as u64, MAX_SINGLE_COPY_BYTES);
+}
+
 #[tokio::test]
 async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
     for size in [MAX_SINGLE_COPY_BYTES, MAX_SINGLE_COPY_BYTES + 1] {

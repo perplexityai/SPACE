@@ -22,8 +22,9 @@
 //! 78 GiB.
 //!
 //! Using the part size as the cutover keeps every server-side request, whether
-//! a `CopyObject` or an `UploadPartCopy`, to at most one part of data, so the
-//! per-attempt server-side timeout does not depend on the object's size.
+//! a `CopyObject` or an `UploadPartCopy`, to at most one part of data (capped
+//! at [`MAX_SINGLE_COPY_BYTES`]), so the per-attempt server-side timeout scales
+//! with the configured part size rather than the object's size.
 //!
 //! A multipart copy reads the source once per part and nothing pins its
 //! revision, so a source replaced mid-copy would yield a destination mixed
@@ -163,11 +164,12 @@ impl S3ObjectStore {
                 "copying object with a single server-side copy"
             );
             // S3 holds a single `CopyObject` open until the copy finishes. The
-            // source is at most one part, the same amount each `UploadPartCopy`
-            // carries, so the server-side attempt timeout does not grow with
-            // the object. A separate source bucket, especially in another
-            // region, can still copy slower; raise
-            // `SPACE_OBJECT_STORE_SERVER_SIDE_ATTEMPT_TIMEOUT_SECS` for it.
+            // source is at most one part (capped at `MAX_SINGLE_COPY_BYTES`),
+            // the same amount each `UploadPartCopy` carries, so the server-side
+            // attempt timeout scales with the part size rather than the
+            // object's size. Raising `SPACE_OBJECT_STORE_MULTIPART_PART_SIZE_BYTES`
+            // or copying across buckets/regions may require raising
+            // `SPACE_OBJECT_STORE_SERVER_SIDE_ATTEMPT_TIMEOUT_SECS`.
             self.base
                 .copy_object()
                 .bucket(dest.bucket)
