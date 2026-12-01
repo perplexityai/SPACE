@@ -11,6 +11,7 @@ use pplx_space_node_status_store::{
     EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
 };
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::drain::mark_sandbox_lost;
 use pplx_space_test_env::TestResult;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -136,9 +137,9 @@ async fn delete(
 
 /// Each guard refuses the delete on its own and leaves the row: an identity
 /// the caller didn't read, a fresh heartbeat, and each reference, which the
-/// refusal names. A row in `failed` holds nothing, even naming the node as
-/// its active and target node; a node nothing names goes, with its
-/// `node_k8s` row and no tombstone.
+/// refusal names. A row in `failed` holds nothing, whether it names the node
+/// as its active and target node or as its target only; a node nothing names
+/// goes, with its `node_k8s` row and no tombstone.
 #[tokio::test(flavor = "current_thread")]
 async fn each_guard_refuses_the_delete_and_names_what_holds_it() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -177,8 +178,17 @@ async fn each_guard_refuses_the_delete_and_names_what_holds_it() -> TestResult {
                 held = Some(row);
             }
             _ => {
+                // Failed naming the node as active and target: the node's
+                // `failed` report on a row running there.
                 let row = seed::started_on(pool, node_id).await?;
                 seed::fail(pool, node_id, row).await?;
+                // Failed naming it as target only: the drain's give-up on a
+                // suspended row whose local artifact is gone, with no
+                // durable snapshot.
+                let lost = seed::suspended_from(pool, node_id).await?;
+                if mark_sandbox_lost(pool, lost, node_id).await? != 1 {
+                    return Err("the drain's give-up must fail the suspended row".into());
+                }
             }
         }
         let outcome = delete(pool, node_id, uid, instance).await?;
