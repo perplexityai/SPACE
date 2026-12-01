@@ -546,8 +546,9 @@ async fn after_a_controller_dies_mid_tick_the_next_one_finishes_its_work() -> Te
 }
 
 /// Catches a hard-blocked check released into a hot loop, retried uncharged
-/// or never failed, and a check whose store call failed left to lapse, which
-/// charges it.
+/// or never failed, or failed without holding the first assignments leased
+/// with it; and a check whose store call failed left to lapse, which charges
+/// it.
 #[tokio::test(flavor = "current_thread")]
 async fn blocked_checks_are_charged_until_they_fail_and_controller_faults_wait() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -558,10 +559,13 @@ async fn blocked_checks_are_charged_until_they_fail_and_controller_faults_wait()
             max_attempts: 2,
             ..CONFIG.policy
         },
+        active_limit: 3,
         ..CONFIG
     };
-    let (rollout, nodes) = targets(&db.pool, "rolling", 2).await?;
-    let (blocked, waiting) = (nodes[0], nodes[1]);
+    let (rollout, nodes) = targets(&db.pool, "rolling", 3).await?;
+    let (blocked, waiting, unissued) = (nodes[0], nodes[1], nodes[2]);
+    // Offline until its first assignment is leased with the failing check.
+    set_reachable(&db.pool, unissued, false).await?;
     tick_with(&db.pool, &config).await?;
     make_checks_due(&db.pool, rollout).await?;
     assert_eq!(tick_with(&db.pool, &config).await?.len(), 2, "asked");
@@ -582,11 +586,21 @@ async fn blocked_checks_are_charged_until_they_fail_and_controller_faults_wait()
     );
     assert_eq!(tick_with(&db.pool, &config).await?, [], "a hot loop");
 
+    set_reachable(&db.pool, unissued, true).await?;
     make_checks_due(&db.pool, rollout).await?;
-    tick_with(&db.pool, &config).await?;
+    let handled = steps(&tick_with(&db.pool, &config).await?);
+    assert_eq!(
+        handled.last(),
+        Some(&(unissued, Step::Skipped)),
+        "{handled:?}"
+    );
     assert_eq!(
         schedule(&db.pool, blocked).await?,
         ("failed".to_owned(), 2, false, true)
+    );
+    assert_eq!(
+        schedule(&db.pool, unissued).await?,
+        ("pending".to_owned(), 0, false, false)
     );
 
     // `check_target` refuses this policy before it writes anything.
@@ -610,7 +624,8 @@ async fn blocked_checks_are_charged_until_they_fail_and_controller_faults_wait()
 }
 
 /// Catches the failure hold ignored: a first assignment issued in the tick
-/// whose check failed, or in a later one while the item stays failed.
+/// whose check failed, or in a later one while the item stays failed; and a
+/// redrive that doesn't fail a lapsed claim at the config's `max_attempts`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_item_holds_new_first_assignments() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -652,6 +667,23 @@ async fn a_failed_item_holds_new_first_assignments() -> TestResult {
         ("pending".to_owned(), 0, false, false)
     );
     assert_eq!(tick_with(&db.pool, &config).await?, []);
+
+    // A dead controller's claim, lapsed on its first attempt.
+    let leased = lease_targets(
+        &mut *db.pool.acquire().await?,
+        rollout,
+        2,
+        CONFIG.lease,
+        LEASE_SCAN,
+    )
+    .await?;
+    assert_eq!(leased.len(), 1, "{leased:?}");
+    lapse(&db.pool, rollout, held).await?;
+    assert_eq!(tick_with(&db.pool, &config).await?, []);
+    assert_eq!(
+        schedule(&db.pool, held).await?,
+        ("failed".to_owned(), 1, false, true)
+    );
     assert_eq!(snapshot(&db.pool).await?.assignments.len(), 1);
     Ok(())
 }
