@@ -1,13 +1,11 @@
-//! Whether the paths the runtime manager relies on are protected from other
-//! local accounts.
+//! Whether the paths a service relies on are protected from other local
+//! accounts.
 //!
-//! The runtime manager reads the releases and kernels a node image ships,
-//! asks node-manager to publish into a separate store, keeps private job
-//! state, and reads
-//! kernels that are staged into the shared cache. Each is safe only if no other account can
+//! A service may read what root-owned install roots hold, keep private state,
+//! and read what root stages into a shared cache. Each is safe only if no other account can
 //! write it and no other account can rename it, or any directory above it,
-//! out of the way. Provisioning establishes that; this module checks it, so a
-//! node that was provisioned wrongly or not yet says so. It reports and never
+//! out of the way. Provisioning establishes that; this crate checks it, so a
+//! host that was provisioned wrongly or not yet says so. It reports and never
 //! repairs.
 
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
@@ -18,32 +16,32 @@ const GROUP_WRITE: u32 = 0o020;
 const OTHER_WRITE: u32 = 0o002;
 const GROUP_OR_OTHER_ANY: u32 = 0o077;
 const GROUP_OR_OTHER_WRITE: u32 = GROUP_WRITE | OTHER_WRITE;
-/// Entries walked beneath one protected root. A node carries a handful of
-/// releases and kernels; the bound keeps a pathological tree from stalling a
-/// status call.
+/// Entries walked beneath one protected root. A root holds a handful of
+/// installs; the bound keeps a pathological tree from stalling the
+/// caller.
 const MAX_AUDITED_ENTRIES: usize = 4096;
 /// Content problems reported per root before the rest are summarized.
 const MAX_REPORTED_CONTENT_PROBLEMS: usize = 8;
 
 /// What a protected path is for, which decides who may write it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PathRole {
-    /// A root of releases or kernels in the node store: root-owned and
-    /// writable by no other account, the runtime manager included, since
-    /// install candidates and execution artifacts must both be immutable to
+pub enum PathRole {
+    /// An install root: root-owned and
+    /// writable by no other account, the service included, since
+    /// what is installed there and what runs from it must both be immutable to
     /// unprivileged services. A compatibility link is audited at its target.
     InstallRoot,
-    /// Staged into the shared cache by root-run node bootstrap: root-owned and
+    /// Staged into a shared cache by root-run provisioning: root-owned and
     /// writable by nobody else.
     RootManagedCache,
-    /// The runtime manager's own state directory, which also holds its
+    /// The service's own state directory, which may also hold its
     /// socket: owned by it and writable by no other account, its files
     /// private to it.
     StateDirectory,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Protection {
+pub enum Protection {
     Protected,
     /// Not provisioned yet.
     Absent,
@@ -52,38 +50,45 @@ pub(crate) enum Protection {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PathReport {
-    pub(crate) path: PathBuf,
-    pub(crate) role: PathRole,
-    pub(crate) protection: Protection,
+pub struct PathReport {
+    pub path: PathBuf,
+    pub role: PathRole,
+    pub protection: Protection,
 }
 
 /// The accounts the audit trusts.
 #[derive(Clone, Debug)]
-pub(crate) struct AuditIdentity {
+pub struct AuditIdentity {
     /// Owner every directory above a protected path must have: root.
-    pub(crate) trusted_uid: u32,
-    /// The runtime manager's own account and primary group.
-    pub(crate) service_uid: u32,
-    pub(crate) service_gid: u32,
+    pub trusted_uid: u32,
+    /// The service's own account and primary group.
+    pub service_uid: u32,
+    pub service_gid: u32,
     /// Where the ancestor walk starts; `/` outside tests.
-    pub(crate) audit_from: PathBuf,
+    pub audit_from: PathBuf,
+    /// How messages name the service, such as "the service".
+    pub service: &'static str,
+    /// How messages name the store install roots belong to, such as "the
+    /// install store".
+    pub install_store: &'static str,
 }
 
 impl AuditIdentity {
-    pub(crate) fn of_this_process() -> Self {
+    pub fn of_this_process(service: &'static str, install_store: &'static str) -> Self {
         Self {
             trusted_uid: 0,
             service_uid: nix::unistd::geteuid().as_raw(),
             service_gid: nix::unistd::getegid().as_raw(),
             audit_from: PathBuf::from("/"),
+            service,
+            install_store,
         }
     }
 }
 
 /// Check `path` for `role`. Blocking: it stats every directory from
 /// [`AuditIdentity::audit_from`] down to `path`.
-pub(crate) fn audit(path: &Path, role: PathRole, identity: &AuditIdentity) -> PathReport {
+pub fn audit(path: &Path, role: PathRole, identity: &AuditIdentity) -> PathReport {
     let report = |protection| PathReport {
         path: path.to_path_buf(),
         role,
@@ -216,9 +221,9 @@ fn check_ancestor(
     }
 }
 
-/// A protected root is only as safe as what is inside it: a kernel image
+/// A protected root is only as safe as what is inside it: a file
 /// another account can write is as exposed as a writable directory. Walks the
-/// tree without following symlinks (the version aliases) or leaving the root's
+/// tree without following symlinks (such as version aliases) or leaving the root's
 /// filesystem, and requires every directory and file to be owned by an account
 /// allowed to write there and closed to group and other writes.
 fn audit_contents(
@@ -277,7 +282,7 @@ fn audit_contents(
                 found.push(format!("{shown} is on another filesystem"));
                 continue;
             }
-            // The runtime manager's socket lives beside its state; who may
+            // The service's socket may live beside its state; who may
             // connect is the socket's mode and group, by design.
             let socket = role == PathRole::StateDirectory && file_type.is_socket();
             if !file_type.is_dir() && !file_type.is_file() && !socket {
@@ -304,8 +309,9 @@ fn audit_contents(
                 && metadata.mode() & GROUP_OR_OTHER_ANY != 0
             {
                 found.push(format!(
-                    "{shown} has mode {:o}; state must be private to the runtime manager",
-                    metadata.mode() & 0o7777
+                    "{shown} has mode {:o}; state must be private to {}",
+                    metadata.mode() & 0o7777,
+                    identity.service
                 ));
             }
             if file_type.is_dir() {
@@ -347,8 +353,9 @@ fn audit_target(
             }
             if mode & GROUP_WRITE != 0 {
                 problems.push(format!(
-                    "{shown} is writable by group gid {}; only root may write the node store",
-                    metadata.gid()
+                    "{shown} is writable by group gid {}; only root may write {}",
+                    metadata.gid(),
+                    identity.install_store
                 ));
             }
             if mode & OTHER_WRITE != 0 {
@@ -369,16 +376,18 @@ fn audit_target(
         PathRole::StateDirectory => {
             if metadata.uid() != identity.service_uid {
                 problems.push(format!(
-                    "{shown} is owned by uid {}, not the runtime manager's uid {}",
+                    "{shown} is owned by uid {}, not {}'s uid {}",
                     metadata.uid(),
+                    identity.service,
                     identity.service_uid
                 ));
             }
             // Clients traverse it to reach the socket; nobody else writes it.
             if mode & GROUP_OR_OTHER_WRITE != 0 {
                 problems.push(format!(
-                    "{shown} has mode {:o}, writable by accounts other than the runtime manager",
-                    mode & 0o7777
+                    "{shown} has mode {:o}, writable by accounts other than {}",
+                    mode & 0o7777,
+                    identity.service
                 ));
             }
         }

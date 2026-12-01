@@ -39,6 +39,8 @@ impl Tree {
             service_uid: metadata.uid(),
             service_gid: metadata.gid(),
             audit_from: self.root.clone(),
+            service: "the service",
+            install_store: "the install store",
         }
     }
 
@@ -65,8 +67,8 @@ fn an_install_root_is_roots_alone() {
         Protection::Protected
     );
 
-    // The runtime manager's, as earlier layouts had it: what is in the store
-    // runs as root, so no other account may own it.
+    // Owned by any account but root, the service's included: what is in
+    // the store runs as root, so no other account may own it.
     let mut identity = tree.identity();
     identity.trusted_uid += 1;
     let found = problems(audit(&store, PathRole::InstallRoot, &identity).protection);
@@ -80,15 +82,14 @@ fn an_install_root_is_roots_alone() {
 fn an_install_root_writable_by_a_group_or_everyone_is_unprotected() {
     let tree = Tree::new();
     tree.dir("vendor", 0o755);
-    // Group-writable, sticky or not, as the runtime manager's group once
-    // was allowed.
+    // Group-writable, sticky or not: only root may write an install root.
     for mode in [0o775, 0o1775] {
         let root = tree.dir("vendor/firecracker", mode);
         let found = problems(tree.audit(&root, PathRole::InstallRoot));
         assert!(
             found
                 .iter()
-                .any(|problem| problem.contains("only root may write")),
+                .any(|problem| problem.contains("only root may write the install store")),
             "{mode:o}: {found:?}"
         );
     }
@@ -106,31 +107,32 @@ fn an_install_root_writable_by_a_group_or_everyone_is_unprotected() {
 #[test]
 fn a_linked_install_root_is_audited_where_it_resolves() {
     let tree = Tree::new();
-    tree.dir("vendor/runtime-manager/kernels", 0o755);
+    tree.dir("vendor/service/kernels", 0o755);
     std::fs::set_permissions(
-        tree.path("vendor/runtime-manager"),
+        tree.path("vendor/service"),
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    symlink("runtime-manager/kernels", tree.path("vendor/kernels")).unwrap();
+    symlink("service/kernels", tree.path("vendor/kernels")).unwrap();
     assert_eq!(
         tree.audit(&tree.path("vendor/kernels"), PathRole::InstallRoot),
         Protection::Protected
     );
 
     std::fs::set_permissions(
-        tree.path("vendor/runtime-manager/kernels"),
+        tree.path("vendor/service/kernels"),
         std::fs::Permissions::from_mode(0o757),
     )
     .unwrap();
     let found = problems(tree.audit(&tree.path("vendor/kernels"), PathRole::InstallRoot));
     assert!(
-        found.iter().any(|problem| problem
-            .contains("runtime-manager/kernels is writable by every account")),
+        found
+            .iter()
+            .any(|problem| problem.contains("service/kernels is writable by every account")),
         "{found:?}"
     );
 
-    symlink("runtime-manager/missing", tree.path("vendor/firecracker")).unwrap();
+    symlink("service/missing", tree.path("vendor/firecracker")).unwrap();
     let found = problems(tree.audit(&tree.path("vendor/firecracker"), PathRole::InstallRoot));
     assert!(
         found
@@ -156,7 +158,7 @@ fn a_cache_kernel_root_under_sticky_shared_parents_is_protected() {
 #[test]
 fn a_group_writable_parent_without_the_sticky_bit_exposes_its_children() {
     let tree = Tree::new();
-    // Today's cache skeleton: 2775 without the sticky bit.
+    // Group-writable parents without the sticky bit.
     tree.dir("cache", 0o775);
     tree.dir("cache/firecracker", 0o775);
     let kernels = tree.dir("cache/firecracker/kernels", 0o755);
@@ -189,18 +191,18 @@ fn a_group_writable_cache_kernel_root_is_unprotected() {
 }
 
 #[test]
-fn state_must_be_private_to_the_runtime_manager() {
+fn state_must_be_private_to_the_service() {
     let tree = Tree::new();
     tree.dir("vendor", 0o755);
-    tree.dir("vendor/runtime-manager", 0o755);
-    let state = tree.dir("vendor/runtime-manager/state", 0o700);
+    tree.dir("vendor/service", 0o755);
+    let state = tree.dir("vendor/service/state", 0o700);
     assert_eq!(
         tree.audit(&state, PathRole::StateDirectory),
         Protection::Protected
     );
     // Clients traverse it to reach the socket beside the store.
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o750)).unwrap();
-    let database = state.join("runtime-manager.db");
+    let database = state.join("service.db");
     std::fs::write(&database, b"").unwrap();
     std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
@@ -211,7 +213,9 @@ fn state_must_be_private_to_the_runtime_manager() {
     std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o640)).unwrap();
     let found = problems(tree.audit(&state, PathRole::StateDirectory));
     assert!(
-        found.iter().any(|problem| problem.contains("private")),
+        found
+            .iter()
+            .any(|problem| problem.contains("state must be private to the service")),
         "{found:?}"
     );
     std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -220,7 +224,7 @@ fn state_must_be_private_to_the_runtime_manager() {
     assert!(
         found
             .iter()
-            .any(|problem| problem.contains("writable by accounts other")),
+            .any(|problem| problem.contains("writable by accounts other than the service")),
         "{found:?}"
     );
 }
@@ -237,7 +241,7 @@ fn state_owned_by_another_account_is_unprotected() {
     assert!(
         found
             .iter()
-            .any(|problem| problem.contains("not the runtime manager's uid")),
+            .any(|problem| problem.contains("not the service's uid")),
         "{found:?}"
     );
 }
@@ -322,7 +326,7 @@ fn a_kernel_image_another_account_can_write_is_unprotected() {
         "{found:?}"
     );
 
-    // Jail setup used to chown the shared kernel inode to a sandbox uid.
+    // An entry owned by any account but root, whatever its mode.
     std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o644)).unwrap();
     let mut identity = tree.identity();
     identity.trusted_uid += 1;
@@ -352,7 +356,7 @@ fn install_root_entries_must_be_roots() {
         Protection::Protected
     );
     let mut identity = tree.identity();
-    identity.trusted_uid += 1; // the test user plays the runtime manager here
+    identity.trusted_uid += 1; // the test user plays the service here
     let report = audit(&root, PathRole::InstallRoot, &identity).protection;
     let found = problems(report);
     assert!(

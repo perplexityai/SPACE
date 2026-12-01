@@ -7505,6 +7505,7 @@ dependencies = [
  "pplx-space-node-runtime-manager-client",
  "pplx-space-node-runtime-manager-store",
  "pplx-space-observability",
+ "pplx-space-path-protection",
  "pplx-space-s3-http-client",
  "pplx-space-sqlite",
  "pplx-space-uds-peer-auth",
@@ -7751,6 +7752,14 @@ dependencies = [
  "nix 0.31.3",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "pplx-space-path-protection"
+version = "0.8.2"
+dependencies = [
+ "nix 0.31.3",
+ "tempfile",
 ]
 
 [[package]]
