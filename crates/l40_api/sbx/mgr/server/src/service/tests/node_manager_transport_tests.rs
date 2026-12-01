@@ -136,10 +136,23 @@ fn record_encrypted_capture(
     age: std::time::Duration,
     committed: bool,
 ) -> (LocalArtifactId, std::path::PathBuf) {
-    insert_encrypted_sandbox(conn, id, SandboxState::Suspending);
+    insert_encrypted_sandbox(conn, id, SandboxState::Paused);
     let result = record_encrypted_capture_in(cache, id, age, committed);
-    conn.execute("UPDATE sandboxes SET suspend_attempt_artifact_id = ?1, suspend_attempt_started_at = ?2 WHERE id = ?3",
-        crate::db::fixture::params![result.0.to_string(), jiff::Timestamp::now().as_second() - age.as_secs() as i64, id]).unwrap();
+    crate::db::begin_suspend(conn, id, result.0)
+        .unwrap()
+        .then_some(())
+        .expect("the paused row begins its suspend");
+    if !age.is_zero() {
+        // The attempt was admitted `age` ago.
+        conn.execute(
+            "UPDATE sandboxes SET suspend_attempt_started_at = ?1 WHERE id = ?2",
+            crate::db::fixture::params![
+                jiff::Timestamp::now().as_second() - age.as_secs() as i64,
+                id
+            ],
+        )
+        .unwrap();
+    }
     result
 }
 
@@ -605,20 +618,20 @@ async fn memory_policy_read_stops_retrying_at_the_caller_deadline() {
 /// With node-manager down, as through its restart, `Stats` still answers:
 /// without the cgroup figures only node-manager's inspect supplies, but with
 /// the network figures sandbox-manager holds itself.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stats_answers_without_cgroup_figures_while_node_manager_is_down() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &sandbox_id, SandboxState::Started);
-    // No net-gateway PID, so no live gateway probe: the byte counters come
-    // from the persisted row.
-    conn.execute(
-        "UPDATE sandboxes
-         SET uid = 10000, slot = 7, network_tx_bytes = 1234, network_rx_bytes = 5678
-         WHERE id = ?1",
-        crate::db::fixture::params![sandbox_id],
+    // No net-gateway answers its probe, so the byte counters come from the
+    // persisted row.
+    crate::db::update_runtime_fields(
+        &conn,
+        sandbox_id.parse().unwrap(),
+        runtime_fields(ExecutionGeneration::new(1).unwrap(), 7),
     )
     .unwrap();
+    crate::db::update_network_counters(&conn, &sandbox_id, 1234, 5678).unwrap();
     let service = service_with_node_manager(
         conn,
         crate::node_manager_transport::fake::unbound_in_absent_dir(),
@@ -650,9 +663,10 @@ async fn stats_reads_cgroup_figures_through_a_cgroup_only_inspect() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &sandbox_id, SandboxState::Started);
-    conn.execute(
-        "UPDATE sandboxes SET uid = 10000, slot = 7 WHERE id = ?1",
-        crate::db::fixture::params![sandbox_id],
+    crate::db::update_runtime_fields(
+        &conn,
+        sandbox_id.parse().unwrap(),
+        runtime_fields(ExecutionGeneration::new(1).unwrap(), 7),
     )
     .unwrap();
     let node_manager = FakeNodeManager::default()
@@ -732,16 +746,19 @@ async fn memory_policy_read_gives_up_on_a_stalled_node_manager_at_its_budget() {
 
 /// `Stats` bounds its inspect the same way: a node-manager that accepts but
 /// never answers costs it `STATS_INSPECT_TIMEOUT`, after which it answers
-/// without the cgroup figures.
+/// without the cgroup figures. The seeded runtime records a net-gateway PID,
+/// so `Stats` then also waits out its probe of the absent gateway.
 #[tokio::test(start_paused = true)]
 async fn stats_answers_without_cgroup_figures_when_node_manager_stalls() {
     let budget = STATS_INSPECT_TIMEOUT;
+    let gateway_probe = NET_GATEWAY_FOREGROUND_STATS_TIMEOUT;
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &sandbox_id, SandboxState::Started);
-    conn.execute(
-        "UPDATE sandboxes SET uid = 10000, slot = 7 WHERE id = ?1",
-        crate::db::fixture::params![sandbox_id],
+    crate::db::update_runtime_fields(
+        &conn,
+        sandbox_id.parse().unwrap(),
+        runtime_fields(ExecutionGeneration::new(1).unwrap(), 7),
     )
     .unwrap();
     let node_manager = StalledNodeManager::bind();
@@ -749,7 +766,7 @@ async fn stats_answers_without_cgroup_figures_when_node_manager_stalls() {
 
     let started = tokio::time::Instant::now();
     let stats = tokio::time::timeout(
-        budget + std::time::Duration::from_secs(1),
+        budget + gateway_probe + std::time::Duration::from_secs(1),
         service.stats(internal_request(StatsRequest {
             sandbox_id: sandbox_id.clone(),
         })),
@@ -759,7 +776,7 @@ async fn stats_answers_without_cgroup_figures_when_node_manager_stalls() {
     .expect("Stats must answer while node-manager stalls")
     .into_inner();
     assert!(
-        started.elapsed() >= budget,
+        started.elapsed() >= budget + gateway_probe,
         "gave up after {:?}",
         started.elapsed()
     );
@@ -780,9 +797,10 @@ async fn stats_rejects_polls_beyond_its_cap_without_queueing() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &sandbox_id, SandboxState::Started);
-    conn.execute(
-        "UPDATE sandboxes SET uid = 10000, slot = 7 WHERE id = ?1",
-        crate::db::fixture::params![sandbox_id],
+    crate::db::update_runtime_fields(
+        &conn,
+        sandbox_id.parse().unwrap(),
+        runtime_fields(ExecutionGeneration::new(1).unwrap(), 7),
     )
     .unwrap();
     let node_manager = StalledNodeManager::bind();
@@ -840,11 +858,15 @@ async fn both_seal_entry_points_reject_a_live_runtime_and_ignore_other_attempts(
         let (_, stale) = record_encrypted_capture(&conn, cache.path(), &id, Duration::ZERO, true);
         let (current, staging) =
             record_encrypted_capture_in(cache.path(), &id, Duration::ZERO, true);
-        conn.execute(
-            "UPDATE sandboxes SET suspend_attempt_artifact_id = ?1 WHERE id = ?2",
-            crate::db::fixture::params![current.to_string(), &id],
-        )
-        .unwrap();
+        // The stale attempt rolled back to paused and a new one began.
+        crate::db::rollback_suspending_to_paused(&conn, &id)
+            .unwrap()
+            .then_some(())
+            .expect("the stale attempt rolls back");
+        crate::db::begin_suspend(&conn, &id, current)
+            .unwrap()
+            .then_some(())
+            .expect("the new attempt begins");
         if matches!(case, "contradiction" | "failed") {
             std::fs::copy(
                 staging.join(pplx_space_node_mgr_client::capture_receipt::COMMITTED),
