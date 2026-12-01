@@ -28,7 +28,7 @@ from space_smoke.adapters import (
     _call_answer,
     _preview_busy_retry_after,
 )
-from space_smoke.capabilities import CallAnswer, DrainV2Status, NodeCliOutcome, SandboxResidency
+from space_smoke.capabilities import CallAnswer, DrainV2Status, NodeCliOutcome, SandboxResidency, SnapshotRecord
 from space_smoke.config import SandboxConfig
 from space_smoke.drain_v2 import (
     CALL_PASSED_STATUS,
@@ -124,7 +124,9 @@ class _Control:
         node_states: dict[str, list[str]] | None = None,
         switches: dict[str, str | None] | None = None,
         hooks: dict[str, str | None] | None = None,
+        snapshots: dict[str, list[SnapshotRecord]] | None = None,
     ) -> None:
+        self.snapshots = snapshots or {}
         self.node_states = node_states or {}
         self.switches = {"api": "true", "controller": "true"} if switches is None else switches
         self.hooks = hooks or {}
@@ -141,6 +143,9 @@ class _Control:
 
     def admin_node_drain(self, _node_id: str) -> dict[str, Any] | None:
         return self.view
+
+    def ready_full_snapshots(self, sandbox_id: str) -> list[SnapshotRecord]:
+        return self.snapshots.get(sandbox_id, [])
 
     def drain_v2_status(self, _node_id: str) -> DrainV2Status | None:
         return DrainV2Status(engine="v2", status=self.status)
@@ -300,12 +305,37 @@ class ReportReads(unittest.TestCase):
                 {"evacuated": [{"sandbox_id": sandbox, EVACUATED_KIND_FIELD: "full"}]}, [sandbox], timeout=0
             )
 
-    def test_a_resident_counted_by_its_release_is_waited_for(self) -> None:
-        reported, evicted = "00000000-0000-4000-8000-00000000000d", "00000000-0000-4000-8000-00000000000e"
+    def test_a_resident_a_later_report_records_is_waited_for(self) -> None:
+        reported, later = "00000000-0000-4000-8000-00000000000d", "00000000-0000-4000-8000-00000000000e"
         first = {"evacuated_total": [reported], "evacuated": [{"sandbox_id": reported, EVACUATED_KIND_FIELD: "full"}]}
-        drain, fixture = _assertions(_Control(view={"evacuated_total": [reported, evicted], "evacuated": []}))
-        drain.expect_evacuated(first, [reported, evicted], timeout=60)
-        self.assertEqual(fixture.evidence["evacuated_total"], sorted([reported, evicted]))
+        drain, fixture = _assertions(
+            _Control(
+                {later: [SandboxResidency("suspending", NODE_ID)]},
+                view={"evacuated_total": [reported, later], "evacuated": []},
+            )
+        )
+        drain.expect_evacuated(first, [reported, later], timeout=60)
+        self.assertEqual(fixture.evidence["evacuated_total"], sorted([reported, later]))
+        self.assertEqual(fixture.evidence["evicted_unreported"], [])
+
+    def test_a_resident_no_report_named_counts_once_durable_and_unplaced(self) -> None:
+        reported, evicted = "00000000-0000-4000-8000-00000000000d", "00000000-0000-4000-8000-00000000000f"
+        report = {"evacuated_total": [reported], "evacuated": [{"sandbox_id": reported, EVACUATED_KIND_FIELD: "full"}]}
+        stored = SnapshotRecord("snapshot", "artifact", "full", "s3://test-bucket/synthetic", 1)
+        drain, fixture = _assertions(
+            _Control({evicted: [SandboxResidency("suspended", None)]}, snapshots={evicted: [stored]})
+        )
+        drain.expect_evacuated(report, [reported, evicted], timeout=0)
+        self.assertEqual(fixture.evidence["evicted_unreported"], [evicted])
+        for residency, snapshots in [
+            (SandboxResidency("suspended", NODE_ID), [stored]),
+            (SandboxResidency("suspended", None), []),
+            (SandboxResidency("started", None), [stored]),
+        ]:
+            with self.subTest(residency=residency, snapshots=len(snapshots)):
+                drain, _ = _assertions(_Control({evicted: [residency]}, snapshots={evicted: snapshots}))
+                with self.assertRaises(InvariantViolation):
+                    drain.expect_evacuated(report, [reported, evicted], timeout=0)
 
     def test_a_blocked_entry_may_not_name_a_sandbox(self) -> None:
         drain, _ = _assertions()

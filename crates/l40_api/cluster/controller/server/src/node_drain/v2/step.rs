@@ -341,7 +341,7 @@ pub(super) async fn step<S: DrainV2Sink, A: V2InstanceAuthority>(
     let outcome = match node.phase.as_deref() {
         None => cancel(sink, node, generation).await,
         Some("draining") => drain(sink, node, generation, config).await,
-        Some("drained") => drained(sink, node, generation, warn_pacer).await,
+        Some("drained") => drained(sink, node, warn_pacer).await,
         Some("terminating") => terminate(sink, authority, node, generation, config).await,
         Some(other) => {
             if warn_pacer.due(node.id, "unknown_phase") {
@@ -598,18 +598,16 @@ async fn drain<S: DrainV2Sink>(
 }
 
 /// A drained node waits for `:terminate` or `:undrain`. It is still sealed,
-/// so its tick keeps its cordon; it writes no sandbox row and makes no node
-/// call, and counts evacuated every row still naming it that the
-/// terminate would release. Its status is a failed count, else a failed
-/// cordon, else none. A node a terminate returned here keeps why
-/// ([`TERMINATE_REFUSED`]) until the next `:terminate` or `:undrain`, its
-/// tick's own failures included, which then go only to a paced warning;
-/// only a let-go that waits on the node's machine replaces it
-/// ([`let_go_unfenced`]).
+/// so its tick keeps its cordon; it writes nothing else and makes no node
+/// call: what the node still holds is for the terminate's fresh call to
+/// say. Its status is a failed cordon, else none. A node a terminate
+/// returned here keeps why ([`TERMINATE_REFUSED`]) until the next
+/// `:terminate` or `:undrain`, a failed cordon included, which then goes
+/// only to a paced warning; only a let-go that waits on the node's machine
+/// replaces it ([`let_go_unfenced`]).
 async fn drained<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
-    generation: u64,
     warn_pacer: &PerNodeWarnPacer,
 ) -> NodeOutcome {
     let refused = node
@@ -621,11 +619,7 @@ async fn drained<S: DrainV2Sink>(
         Err(NoCall::Moved) => return NodeOutcome::kept(),
         Err(NoCall::AnotherNode(error)) => Some(error),
     };
-    match count_drained(sink, node.id, generation)
-        .await
-        .err()
-        .or(cordon_error)
-    {
+    match cordon_error {
         Some(error) if refused => {
             if warn_pacer.due(node.id, "drained_failure") {
                 tracing::warn!(
