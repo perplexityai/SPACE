@@ -1,8 +1,7 @@
 //! Socket option helpers for transparent proxying.
 //!
-//! Provides `IP_TRANSPARENT` (required for TPROXY), `IP_RECVORIGDSTADDR`
-//! (to recover the original destination from ancillary data), and
-//! `SO_ORIGINAL_DST` (legacy, for REDIRECT-based setups).
+//! Provides `IP_TRANSPARENT` (required for TPROXY) and `IP_RECVORIGDSTADDR`
+//! (to recover the original destination from ancillary data).
 
 #[cfg(target_os = "linux")]
 mod linux;

@@ -2,19 +2,11 @@ use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::os::fd::AsFd;
 
-pub fn get_original_dst_v4(_socket: &impl AsFd) -> io::Result<SocketAddrV4> {
-    Err(unsupported())
-}
-
 pub fn set_recvorigdstaddr(_socket: &impl AsFd) -> io::Result<()> {
     Err(unsupported())
 }
 
 pub fn set_ip_transparent(_socket: &impl AsFd) -> io::Result<()> {
-    Err(unsupported())
-}
-
-pub fn create_transparent_udp_socket(_bind_addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
     Err(unsupported())
 }
 
