@@ -607,6 +607,15 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
     if !converged {
         return Err("the activation rollback matched nothing".into());
     }
+    let rolled_back = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
+    assert!(
+        rolled_back.target_node_id.is_some(),
+        "the activation rollback must keep the node as the sandbox's target"
+    );
+    assert!(
+        rolled_back.active_node_id.is_none(),
+        "the activation rollback must leave nothing active on the node"
+    );
     let plan = fixture.store.restore_source_plan(sandbox_id).await?;
     assert!(
         plan.stopped_evacuation_unplaced,
