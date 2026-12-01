@@ -8,15 +8,22 @@
 //! The other guards are pinned at the query level in
 //! `inflight_upload_terminate_gate_tests`.
 
-use pplx_space_accounts::NodeId;
-use pplx_space_db_test_fixtures::{pg_test_db, publish_ready_disk_artifact};
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db, publish_ready_disk_artifact};
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sandbox_store::debug_reads::record;
+use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+use pplx_space_sandbox_store::debug_reads::{executions, record};
+use pplx_space_sandbox_store::delete::{delete_with_dependents, mark_deleting};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
-use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId, SnapshotState};
+use pplx_space_snapshot_model::{
+    ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+};
+use pplx_space_snapshot_store as snapshot_store;
 use pplx_space_snapshot_store::upload::finalize_attempt;
+use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -75,6 +82,73 @@ async fn insert_drained_node(pool: &PgPool) -> TestResult<NodeId> {
     .await?;
     tx.commit().await?;
     Ok(node_id)
+}
+
+/// Record `artifact` as the row's current local disk artifact, published by
+/// a stop.
+async fn pin_disk_artifact(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    artifact: LocalArtifactId,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    set_current_local_artifact(
+        &mut *tx,
+        sandbox_id,
+        Some((artifact, ArtifactKind::Disk)),
+        ArtifactOrigin::Stop,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Register a `creating` upload of `sandbox_id` from `source` through the
+/// snapshot store's registration, with `artifact` as its local artifact
+/// identity; `None` leaves the identity columns NULL.
+async fn register_upload(
+    pool: &PgPool,
+    snapshot_id: SnapshotId,
+    sandbox_id: SandboxId,
+    kind: SnapshotKind,
+    source: NodeId,
+    artifact: Option<(LocalArtifactId, ArtifactKind, ArtifactOrigin)>,
+) -> TestResult {
+    let mut snapshot = NewSnapshot::new(
+        snapshot_id,
+        sandbox_id,
+        kind,
+        SnapshotState::Creating,
+        OrgId::from_uuid(SEED_ORG_ID),
+        ExactStorageUri::parse(&format!(
+            "s3://example-bucket/{sandbox_id}/{snapshot_id}?region=us-east-1"
+        ))?,
+    )
+    .with_source_node_id(Some(source));
+    if let Some((id, artifact_kind, origin)) = artifact {
+        snapshot = snapshot.with_artifact(SnapshotArtifact::new(
+            Some(id),
+            artifact_kind,
+            origin,
+            None,
+        )?);
+    }
+    let mut tx = pool.begin().await?;
+    snapshot_store::insert(&mut *tx, &snapshot).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Delete the row as a Kubernetes delete does: the `deleting` intent, then
+/// the hard delete with its dependents.
+async fn delete_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    let mut tx = pool.begin().await?;
+    mark_deleting(&mut *tx, sandbox_id).await?;
+    tx.commit().await?;
+    let mut tx = pool.begin().await?;
+    delete_with_dependents(&mut *tx, sandbox_id).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
@@ -156,11 +230,46 @@ async fn mark_lost_converges_created_and_unbacked_stopped_residents_for_reap() -
     let q_age = (DEAD_UPLOAD_SETTLE.as_secs() + 60).cast_signed();
     let (qa, other_node) = (LocalArtifactId::new(), NodeId::new());
     let [qu, fu_dead, fu_cross_dead, fu_fin] = std::array::from_fn(|_| SnapshotId::new());
-    let up_sbx = [ms, full_dead, cross_dead, full_fin];
     let up_ids = [qu, fu_dead, fu_cross_dead, fu_fin];
-    let up_src = [node_id, node_id, other_node, other_node];
-    sqlx::query(sql!("WITH u AS (UPDATE sandboxes SET current_local_artifact_id = $3, current_local_artifact_kind = 'disk', current_local_artifact_origin = 'stop' WHERE id IN ($1[1], $1[3], $1[4])), ins AS (INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, local_artifact_id, artifact_kind, artifact_origin, timestamp) SELECT u_id, s_id, CASE WHEN ord = 1 THEN 'disk' ELSE 'full' END, 'creating', src, CASE WHEN ord = 1 THEN $3 WHEN ord >= 3 THEN space_uuid_v7() END, CASE WHEN ord = 1 THEN 'disk' WHEN ord >= 3 THEN 'full' END, CASE WHEN ord = 1 THEN 'stop' WHEN ord >= 3 THEN 'suspend' END, NOW() - make_interval(secs => $5::BIGINT) FROM UNNEST($2::uuid[], $1::uuid[], $4::uuid[]) WITH ORDINALITY AS t(u_id, s_id, src, ord)) INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string) VALUES ($2[4], 's3://b/f.full')"))
-        .bind(&up_sbx[..]).bind(&up_ids[..]).bind(qa).bind(&up_src[..]).bind(q_age).execute(pool).await?;
+    for id in [ms, cross_dead, full_fin] {
+        pin_disk_artifact(pool, id, qa).await?;
+    }
+    let disk = Some((qa, ArtifactKind::Disk, ArtifactOrigin::Stop));
+    let full = || {
+        Some((
+            LocalArtifactId::new(),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+        ))
+    };
+    for (snapshot_id, sandbox_id, kind, source, artifact) in [
+        (qu, ms, SnapshotKind::Disk, node_id, disk),
+        (fu_dead, full_dead, SnapshotKind::Full, node_id, None),
+        (
+            fu_cross_dead,
+            cross_dead,
+            SnapshotKind::Full,
+            other_node,
+            full(),
+        ),
+        (fu_fin, full_fin, SnapshotKind::Full, other_node, full()),
+    ] {
+        register_upload(pool, snapshot_id, sandbox_id, kind, source, artifact).await?;
+    }
+    // Time passing: every upload has been quiet for longer than the settle
+    // window.
+    let aged = sqlx::query(sql!(
+        "UPDATE snapshots SET timestamp = NOW() - make_interval(secs => $2::BIGINT)
+          WHERE id = ANY($1)"
+    ))
+    .bind(&up_ids[..])
+    .bind(q_age)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if aged != 4 {
+        return Err("an upload is gone".into());
+    }
 
     let uid = Some(NODE_UID.to_owned());
     let refused = |snap, n| {
@@ -206,9 +315,26 @@ async fn mark_lost_converges_created_and_unbacked_stopped_residents_for_reap() -
     }
     assert_eq!(check_reap(&store_fail).await?, refused(0, 3));
 
-    let post: (String, String, String, bool, String) = sqlx::query_as(sql!("SELECT s.lifecycle, s.placement, e.state, e.active, (SELECT state FROM snapshots WHERE id = $2) FROM sandboxes s JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.generation = 1 WHERE s.id = $1")).bind(created).bind(qu).fetch_one(pool).await?;
+    let created_row = pplx_space_sandbox_store::get(pool, created)
+        .await?
+        .ok_or("the sandbox row is gone")?;
+    let created_execution = executions(pool, created)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 1)
+        .ok_or("the created row's execution is gone")?;
+    let qu_state = snapshot_store::get(pool, qu)
+        .await?
+        .ok_or("the disk upload is gone")?
+        .state();
     assert_eq!(
-        (&*post.0, &*post.1, &*post.2, post.3, &*post.4),
+        (
+            &*created_row.lifecycle,
+            &*created_row.placement,
+            &*created_execution.state,
+            created_execution.active,
+            qu_state.as_str()
+        ),
         ("created", "unplaced", "forgotten", false, "failed")
     );
     for id in [dur_sp, sup_sp, full_fin] {
@@ -218,7 +344,9 @@ async fn mark_lost_converges_created_and_unbacked_stopped_residents_for_reap() -
             ("stopped", Some(node_id))
         );
     }
-    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = 'deleted', placement = 'unplaced', active_node_id = NULL WHERE id = ANY($1)")).bind(&[dur_sp, sup_sp, full_fin][..]).execute(pool).await?;
+    for id in [dur_sp, sup_sp, full_fin] {
+        delete_sandbox(pool, id).await?;
+    }
     assert_eq!(check_reap(&store_fail).await?, OrphanDeleteOutcome::Deleted);
     Ok(())
 }

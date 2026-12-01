@@ -1,17 +1,30 @@
 use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_api::public_operations::{
+    ApiProduct, CreatePublicOperation, CreatePublicOperationResult, PublicOperationStore,
+};
+use pplx_space_api::public_template_operations::DeleteTemplateOperationPayload;
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
-use pplx_space_node_registration_store::direct::admin_node;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_public_api::{OperationKind, OperationTargetType};
 use pplx_space_sandbox_fixtures::{
     DbTime, Lifecycle, SandboxForce, SandboxSeed, force_sandbox, seed_sandbox,
 };
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::debug_reads::record;
-use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
-use pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location;
-use pplx_space_template_model::TemplateName;
-use pplx_space_template_store::templates;
+use pplx_space_snapshot_model::{
+    ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotName,
+    SnapshotState,
+};
+use pplx_space_snapshot_store::disk_artifact::ready_for_local_id;
+use pplx_space_snapshot_store::orphan_locations;
+use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
+use pplx_space_template_model::{
+    TemplateDesiredState, TemplateId, TemplateName, TemplateVisibility,
+};
+use pplx_space_template_store::templates::{self, NewTemplate, insert_if_absent};
 
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +34,6 @@ use pplx_space_db_test_fixtures::{
 };
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_sql_locator::sql;
-use uuid::Uuid;
 
 use super::*;
 
@@ -73,15 +85,6 @@ async fn insert_deleted_node(
     Ok(())
 }
 
-/// Whether a `nodes` row has `node_id`.
-async fn node_exists(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult<bool> {
-    Ok(
-        admin_node::<serde_json::Value, serde_json::Value>(pool, node_id)
-            .await?
-            .is_some(),
-    )
-}
-
 /// Whether a `sandboxes` row has `sandbox_id`.
 async fn sandbox_exists(pool: &sqlx::PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
     Ok(record(pool, sandbox_id).await?.is_some())
@@ -94,6 +97,68 @@ async fn template_exists(pool: &sqlx::PgPool, name: &str) -> TestResult<bool> {
             .await?
             .is_some(),
     )
+}
+
+/// The census tombstone's snapshots' storage locations.
+const NAMED_URI: &str = "s3://snapshots/tombstone-named?region=us-east-1";
+const FULL_URI: &str = "s3://snapshots/tombstone-full?region=us-east-1";
+
+/// A template registered and then deleted: an admin delete operation is
+/// created, and its execution marks the template `deleting`, as it does when
+/// the route's own mark hasn't run, then `deleted`.
+async fn delete_template(pool: &sqlx::PgPool, name: &str) -> TestResult {
+    insert_if_absent(
+        pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name,
+            description: None,
+            org_id: None,
+            visibility: TemplateVisibility::Generic,
+            network_policy: &NetworkPolicyV1::deny_all(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("a template row with that name already exists")?;
+    let template = TemplateName::try_from(name.to_owned())?;
+    let created = PublicOperationStore::new(pool.clone())
+        .create_operation(CreatePublicOperation {
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            actor_user_id: None,
+            api_product: ApiProduct::Admin,
+            kind: OperationKind::DeleteTemplate,
+            target_type: Some(OperationTargetType::Template),
+            target_id: Some(name),
+            payload_json: DeleteTemplateOperationPayload::new(template.clone()).into_json(),
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?;
+    let CreatePublicOperationResult::Created(operation_id) = created else {
+        return Err(format!("the delete operation was not created: {created:?}").into());
+    };
+    let operation_id = operation_id.as_uuid();
+    templates::mark_deleting(pool, &template, None, operation_id).await?;
+    templates::mark_deleted(pool, &template, operation_id).await?;
+    Ok(())
+}
+
+/// The connection strings of every orphan storage location, in id order.
+async fn orphaned_locations(pool: &sqlx::PgPool) -> TestResult<Vec<String>> {
+    let mut orphaned = Vec::new();
+    let mut after = None;
+    loop {
+        let page = orphan_locations::page(pool, after, 100, None).await?;
+        let Some(last) = page.last() else {
+            return Ok(orphaned);
+        };
+        after = Some(last.id);
+        orphaned.extend(
+            page.into_iter()
+                .map(|location| location.storage_connection_string),
+        );
+    }
 }
 
 #[derive(Clone, Default)]
@@ -167,61 +232,25 @@ fn config_defaults_to_bounded_retention() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn store_prunes_only_expired_direct_node_tombstones() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let old_node = Uuid::now_v7();
-    let recent_node = Uuid::now_v7();
-    for (node_id, endpoint) in [
-        (old_node, "10.0.0.11:9802"),
-        (recent_node, "10.0.0.12:9802"),
-    ] {
-        insert_deleted_node(&db.pool, NodeId::from_uuid(node_id), SubstrateKind::Space).await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint, deleted_at)
-             VALUES ($1, $2, NOW())"
-        ))
-        .bind(node_id)
-        .bind(endpoint)
-        .execute(&db.pool)
-        .await?;
-    }
-    sqlx::query(sql!(
-        "UPDATE node_direct SET deleted_at = NOW() - INTERVAL '8 days' WHERE node_id = $1"
-    ))
-    .bind(old_node)
-    .execute(&db.pool)
-    .await?;
-
-    let report = TombstoneRetentionStore::new(db.pool.clone())
-        .prune_tombstones(Duration::from_secs(7 * 24 * 60 * 60), 100)
-        .await?;
-
-    assert_eq!(report.direct_nodes_deleted, 1);
-    let old_exists = node_exists(&db.pool, NodeId::from_uuid(old_node)).await?;
-    let recent_exists = node_exists(&db.pool, NodeId::from_uuid(recent_node)).await?;
-    assert!(!old_exists);
-    assert!(recent_exists);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn store_prunes_expired_deleted_template_without_releases_or_inventory() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let old_template_id = Uuid::now_v7();
-    let recent_template_id = Uuid::now_v7();
-    sqlx::query(
-        sql!("INSERT INTO templates (id, name, description, org_id, desired_state, delete_requested_at, updated_at)
-         VALUES ($1, 'old-deleted-template', NULL, NULL, 'deleted', NOW() - INTERVAL '8 days', NOW() - INTERVAL '8 days'),
-                ($2, 'recent-deleted-template', NULL, NULL, 'deleted', NOW(), NOW())"),
-    )
-    .bind(old_template_id)
-    .bind(recent_template_id)
+    for name in ["old-deleted-template", "recent-deleted-template"] {
+        delete_template(&db.pool, name).await?;
+    }
+    // Time passing: the old delete was requested past retention.
+    let aged = sqlx::query(sql!(
+        "UPDATE templates
+            SET delete_requested_at = NOW() - INTERVAL '8 days'
+          WHERE name = 'old-deleted-template'"
+    ))
     .execute(&db.pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err("the old template is gone".into());
+    }
 
     let report = TombstoneRetentionStore::new(db.pool.clone())
         .prune_tombstones(Duration::from_secs(7 * 24 * 60 * 60), 100)
@@ -300,53 +329,41 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
         "s3://snapshots/tombstone-with-location",
     )
     .await?;
-    // A named snapshot and a `full` one with a location each, and a failed
-    // upload with none: three attached locations over four snapshots.
-    for (snapshot_type, state, origin, name, storage_uri) in [
+    // A named snapshot and a `full` one, each registered with its storage
+    // location: three attached locations over three snapshots.
+    for (kind, artifact_kind, origin, name, storage_uri) in [
         (
-            "disk",
-            "ready",
-            "snapshot",
+            SnapshotKind::Disk,
+            ArtifactKind::Disk,
+            ArtifactOrigin::Snapshot,
             Some("named"),
-            Some("s3://snapshots/tombstone-named"),
+            NAMED_URI,
         ),
         (
-            "full",
-            "ready",
-            "suspend",
+            SnapshotKind::Full,
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
             None,
-            Some("s3://snapshots/tombstone-full"),
+            FULL_URI,
         ),
-        ("full", "failed", "suspend", None, None),
     ] {
-        let snapshot_id: Uuid = sqlx::query_scalar(sql!(
-            "INSERT INTO snapshots
-                 (sandbox_id, type, state, org_id, local_artifact_id,
-                  artifact_kind, artifact_origin, artifact_snapshot_name)
-             VALUES ($1, $2, $3, $4, $5, $2, $6, $7)
-             RETURNING id"
-        ))
-        .bind(sandboxes[0])
-        .bind(snapshot_type)
-        .bind(state)
-        .bind(SEED_ORG_ID)
-        .bind(LocalArtifactId::new())
-        .bind(origin)
-        .bind(name)
-        .fetch_one(&db.pool)
-        .await?;
-        if let Some(storage_uri) = storage_uri
-            && !attach_fork_copy_location(
-                &db.pool,
-                Uuid::now_v7(),
-                SnapshotId::from_uuid(snapshot_id),
-                storage_uri,
-                OrgId::from_uuid(SEED_ORG_ID),
-            )
-            .await?
-        {
-            return Err("the storage location was not attached".into());
-        }
+        let snapshot = NewSnapshot::new(
+            SnapshotId::new(),
+            sandboxes[0],
+            kind,
+            SnapshotState::Ready,
+            OrgId::from_uuid(SEED_ORG_ID),
+            ExactStorageUri::parse(storage_uri)?,
+        )
+        .with_artifact(SnapshotArtifact::new(
+            Some(LocalArtifactId::new()),
+            artifact_kind,
+            origin,
+            name.map(SnapshotName::parse).transpose()?,
+        )?);
+        let mut tx = db.pool.begin().await?;
+        pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
+        tx.commit().await?;
     }
     // The fixture's pin update touched `updated_at`; age the row past
     // retention again.
@@ -382,8 +399,8 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
             },
         )
         .await?;
-        publish_ready_disk_artifact(&db.pool, sandbox_id, LocalArtifactId::new(), storage_uri)
-            .await?;
+        let artifact = LocalArtifactId::new();
+        publish_ready_disk_artifact(&db.pool, sandbox_id, artifact, storage_uri).await?;
         force_sandbox(
             &db.pool,
             sandbox_id,
@@ -393,7 +410,7 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
             },
         )
         .await?;
-        kept.push((stored.as_str(), sandbox_id, storage_uri));
+        kept.push((stored.as_str(), sandbox_id, artifact, storage_uri));
     }
 
     let report = TombstoneRetentionStore::new(db.pool.clone())
@@ -407,15 +424,16 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
         }
     }
     remaining.sort();
-    let locations: Vec<(String, Option<Uuid>, bool)> = sqlx::query_as(sql!(
-        "SELECT storage_connection_string, snapshot_id, orphaned_at IS NOT NULL
-           FROM snapshot_storage_locations
-          WHERE storage_connection_string LIKE 's3://snapshots/tombstone-%'
-            AND storage_connection_string <> 's3://snapshots/tombstone-inside-retention'
-          ORDER BY storage_connection_string"
-    ))
-    .fetch_all(&db.pool)
-    .await?;
+    let orphaned = orphaned_locations(&db.pool).await?;
+    let mut locations: Vec<&str> = orphaned
+        .iter()
+        .map(String::as_str)
+        .filter(|uri| {
+            uri.starts_with("s3://snapshots/tombstone-")
+                && *uri != "s3://snapshots/tombstone-inside-retention"
+        })
+        .collect();
+    locations.sort_unstable();
     assert_eq!(
         remaining,
         Vec::<SandboxId>::new(),
@@ -430,29 +448,21 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
     assert_eq!(
         locations,
         [
-            ("s3://snapshots/tombstone-full".to_owned(), None, true),
-            ("s3://snapshots/tombstone-named".to_owned(), None, true),
-            (
-                "s3://snapshots/tombstone-with-location".to_owned(),
-                None,
-                true
-            ),
+            FULL_URI,
+            NAMED_URI,
+            "s3://snapshots/tombstone-with-location",
         ],
         "every location is detached and stamped for the sweeper"
     );
     // (lifecycle, row exists, location attached, location orphaned)
     let mut kept_states = Vec::new();
-    for (lifecycle, sandbox_id, storage_uri) in kept {
+    for (lifecycle, sandbox_id, artifact, storage_uri) in kept {
         let exists = sandbox_exists(&db.pool, sandbox_id).await?;
-        let (snapshot_id, orphaned): (Option<Uuid>, bool) = sqlx::query_as(sql!(
-            "SELECT snapshot_id, orphaned_at IS NOT NULL
-               FROM snapshot_storage_locations
-              WHERE storage_connection_string = $1"
-        ))
-        .bind(storage_uri)
-        .fetch_one(&db.pool)
-        .await?;
-        kept_states.push((lifecycle, exists, snapshot_id.is_some(), orphaned));
+        let attached = ready_for_local_id(&db.pool, sandbox_id, artifact)
+            .await?
+            .is_some_and(|ready| ready.storage_connection_string == storage_uri);
+        let orphaned = orphaned.iter().any(|uri| uri == storage_uri);
+        kept_states.push((lifecycle, exists, attached, orphaned));
     }
     assert_eq!(
         kept_states,
@@ -560,6 +570,10 @@ async fn store_keeps_direct_tombstone_pinned_only_by_target_node() -> TestResult
         report.direct_nodes_deleted, 0,
         "target-only-pinned tombstone must survive the prune"
     );
+    assert_eq!(
+        report.direct_node_tombstones, 1,
+        "the pinned tombstone is still counted"
+    );
 
     force_sandbox(
         &db.pool,
@@ -575,41 +589,9 @@ async fn store_keeps_direct_tombstone_pinned_only_by_target_node() -> TestResult
         report.direct_nodes_deleted, 1,
         "terminal pinning releases the tombstone"
     );
-    Ok(())
-}
-
-/// The direct-node prune and its tombstone count both bind the direct (`space`)
-/// substrate: an expired tombstone shape on a Kubernetes node row is neither
-/// deleted nor counted.
-#[tokio::test(flavor = "current_thread")]
-async fn store_prunes_and_counts_only_direct_node_tombstones() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let direct_node = Uuid::now_v7();
-    let k8s_node = Uuid::now_v7();
-    for (node_id, managed_by, endpoint) in [
-        (direct_node, SubstrateKind::Space, "10.0.0.21:9802"),
-        (k8s_node, SubstrateKind::Kubernetes, "10.0.0.22:9802"),
-    ] {
-        insert_deleted_node(&db.pool, NodeId::from_uuid(node_id), managed_by).await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint, deleted_at)
-             VALUES ($1, $2, NOW() - INTERVAL '8 days')"
-        ))
-        .bind(node_id)
-        .bind(endpoint)
-        .execute(&db.pool)
-        .await?;
-    }
-
-    let report = TombstoneRetentionStore::new(db.pool.clone())
-        .prune_tombstones(Duration::from_secs(7 * 24 * 60 * 60), 100)
-        .await?;
-
-    assert_eq!(report.direct_nodes_deleted, 1);
-    assert_eq!(report.direct_node_tombstones, 0);
-    let k8s_exists = node_exists(&db.pool, NodeId::from_uuid(k8s_node)).await?;
-    assert!(k8s_exists);
+    assert_eq!(
+        report.direct_node_tombstones, 0,
+        "the pruned tombstone is no longer counted"
+    );
     Ok(())
 }

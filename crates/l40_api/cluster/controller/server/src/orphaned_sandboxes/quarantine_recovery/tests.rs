@@ -332,19 +332,13 @@ async fn publication_quarantine_repair_preserves_identity_and_retires_stale_owne
     let sandbox = pplx_space_sandbox_store::get(&db.pool, c.sandbox_id)
         .await?
         .ok_or("the sandbox row is gone")?;
-    let command_ready_pending: bool = sqlx::query_scalar(sql!(
-        "SELECT command_ready_pending FROM sandboxes WHERE id = $1"
-    ))
-    .bind(c.sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
     assert_eq!(
         (
             sandbox.lifecycle,
             sandbox.placement,
             sandbox.active_node_id,
             sandbox.current_local_artifact_id,
-            command_ready_pending
+            sandbox.command_ready_pending
         ),
         (
             "suspended".into(),

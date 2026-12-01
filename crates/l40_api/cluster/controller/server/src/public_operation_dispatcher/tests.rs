@@ -326,27 +326,33 @@ async fn delete_execution_renews_claim_while_a_phase_is_blocked() -> TestResult 
         async move { tick(&config, &store, &executor).await }
     });
     started.notified().await;
+    let mut tx = db.pool.begin().await?;
     sqlx::query(sql!(
         "UPDATE public_operations
             SET claimed_at = NOW() - INTERVAL '2 seconds'
           WHERE operation_id = $1"
     ))
     .bind(operation_id.as_uuid())
-    .execute(&db.pool)
+    .execute(&mut *tx)
     .await?;
+    // Read the backdated claim before committing it, so a renewal can't
+    // replace it first; a renewal stamps a claim more than the one-second
+    // staleness window after it.
+    let backdated =
+        pplx_space_public_operation_store::operations::fetch_admin(&mut *tx, operation_id)
+            .await?
+            .ok_or("the operation is gone")?
+            .claimed_at
+            .ok_or("the operation was never claimed")?;
+    tx.commit().await?;
+    let renewed_after = backdated + time::Duration::seconds(1);
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let fresh: bool = sqlx::query_scalar(sql!(
-                "SELECT claimed_at > NOW() - INTERVAL '1 second'
-                   FROM public_operations
-                  WHERE operation_id = $1"
-            ))
-            .bind(operation_id.as_uuid())
-            .fetch_one(&db.pool)
-            .await
-            .expect("claim freshness query succeeds");
-            if fresh {
+            let claimed = claimed_at(&db.pool, operation_id)
+                .await
+                .expect("claim read succeeds");
+            if claimed > renewed_after {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -463,6 +469,17 @@ async fn stored_operation(
         .await?
         .map(|row| row.operation)
         .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// When `operation_id` was last claimed or had its claim renewed.
+async fn claimed_at(pool: &PgPool, operation_id: OperationId) -> TestResult<time::OffsetDateTime> {
+    Ok(
+        pplx_space_public_operation_store::operations::fetch_admin(pool, operation_id)
+            .await?
+            .ok_or("the operation is gone")?
+            .claimed_at
+            .ok_or("the operation was never claimed")?,
+    )
 }
 
 async fn operation_state(pool: &PgPool, operation_id: OperationId) -> Result<String, sqlx::Error> {
