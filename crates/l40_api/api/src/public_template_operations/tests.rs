@@ -148,60 +148,73 @@ async fn delete_removes_disabled_empty_pool_configs_and_policies() -> TestResult
 async fn a_slot_committed_while_the_delete_runs_fails_it_terminally() -> TestResult {
     // The open slot transaction, the delete and the lock-wait probe.
     let db = pg_test_db_with_max_connections(3).await?;
-    let template = TemplateName::parse("racing-slot")?;
-    insert_template(&db.pool, &template).await?;
-    let release = insert_release(&db.pool, &template, 0x21).await?;
-    let config = insert_pool_config(&db.pool, release, PoolConfigOwner::Manual, false).await?;
-    let operation = create_delete_operation(&db.pool, &template).await?;
+    // The slot is warming, as the pool inserts it, or already ready.
+    for (name, hash_byte, ready) in [
+        ("racing-slot", 0x21, false),
+        ("racing-ready-slot", 0x23, true),
+    ] {
+        let template = TemplateName::parse(name)?;
+        insert_template(&db.pool, &template).await?;
+        let release = insert_release(&db.pool, &template, hash_byte).await?;
+        let config = insert_pool_config(&db.pool, release, PoolConfigOwner::Manual, false).await?;
+        let operation = create_delete_operation(&db.pool, &template).await?;
 
-    let mut slot = db.pool.begin().await?;
-    // The pool inserts every slot warming; any slot but a bound one is open.
-    pplx_space_cluster_pool::WarmPoolStore::insert_warming_slot_tx(
-        &mut *slot,
-        pplx_space_cluster_pool::NewPoolSlot {
-            config_id: config,
-            template_release_id: release,
-            reserved_sandbox_id: pplx_space_sandbox_model::SandboxId::new(),
-            template_name: &template,
-            content_hash: pplx_space_content_digest::ContentHash::new(
-                pplx_space_content_digest::Digest::sha256([0x21; 32]),
-            ),
-            vcpu: pplx_space_execution_spec::VcpuCount::try_from_u32(2)?,
-            memory: pplx_space_byte_size::MemorySize::mib(4096)?,
-            pod_name: "warm-slot-racing",
-            pod_namespace: "space-sandboxes",
-        },
-    )
-    .await?;
-    let executor = DeleteTemplateOperationExecutor::new(db.pool.clone());
-    let delete = tokio::spawn(async move { executor.execute(&operation).await });
-    wait_until_a_session_waits_on_a_lock(&db.pool, &delete).await?;
-    slot.commit().await?;
-    let result = delete.await?;
+        let mut slot = db.pool.begin().await?;
+        if ready {
+            // A slot the pool inserted warming and then marked ready, both
+            // committing while the delete waits; no verb marks a slot ready
+            // inside the inserting transaction, so it is written ready.
+            insert_pool_slot(&mut *slot, config, release, &template, PoolSlotState::Ready).await?;
+        } else {
+            // The pool inserts every slot warming; any slot but a bound one is open.
+            pplx_space_cluster_pool::WarmPoolStore::insert_warming_slot_tx(
+                &mut *slot,
+                pplx_space_cluster_pool::NewPoolSlot {
+                    config_id: config,
+                    template_release_id: release,
+                    reserved_sandbox_id: pplx_space_sandbox_model::SandboxId::new(),
+                    template_name: &template,
+                    content_hash: pplx_space_content_digest::ContentHash::new(
+                        pplx_space_content_digest::Digest::sha256([hash_byte; 32]),
+                    ),
+                    vcpu: pplx_space_execution_spec::VcpuCount::try_from_u32(2)?,
+                    memory: pplx_space_byte_size::MemorySize::mib(4096)?,
+                    pod_name: "warm-slot-racing",
+                    pod_namespace: "space-sandboxes",
+                },
+            )
+            .await?;
+        }
+        let executor = DeleteTemplateOperationExecutor::new(db.pool.clone());
+        let delete = tokio::spawn(async move { executor.execute(&operation).await });
+        wait_until_a_session_waits_on_a_lock(&db.pool, &delete).await?;
+        slot.commit().await?;
+        let result = delete.await?;
 
-    assert_eq!(
-        result.state,
-        OperationState::Failed,
-        "{}",
-        result.progress_message
-    );
-    assert_eq!(result.terminal_error_code, Some(PublicErrorCode::Conflict));
-    assert!(
-        result.progress_message.contains("1 open warm-pool slot"),
-        "{}",
-        result.progress_message
-    );
-    assert_eq!(
-        fetch_template_desired_state(&db.pool, &template).await?,
-        Some(TemplateDesiredState::Deleting)
-    );
-    // The refused delete left the config's only slot.
-    let slots = pplx_space_cluster_pool::WarmPoolStore::new(pplx_space_postgres_pool::Db::from(
-        db.pool.clone(),
-    ))
-    .slot_counts(config)
-    .await?;
-    assert_eq!(slots.warming + slots.ready, 1);
+        assert_eq!(
+            result.state,
+            OperationState::Failed,
+            "{}",
+            result.progress_message
+        );
+        assert_eq!(result.terminal_error_code, Some(PublicErrorCode::Conflict));
+        assert!(
+            result.progress_message.contains("1 open warm-pool slot"),
+            "{}",
+            result.progress_message
+        );
+        assert_eq!(
+            fetch_template_desired_state(&db.pool, &template).await?,
+            Some(TemplateDesiredState::Deleting)
+        );
+        // The refused delete left the config's only slot.
+        let slots = pplx_space_cluster_pool::WarmPoolStore::new(
+            pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        )
+        .slot_counts(config)
+        .await?;
+        assert_eq!(slots.warming + slots.ready, 1);
+    }
     Ok(())
 }
 
