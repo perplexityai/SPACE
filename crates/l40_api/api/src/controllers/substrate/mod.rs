@@ -1988,6 +1988,11 @@ impl Substrate {
     /// Copy a durable artifact into a new sandbox's snapshot on the node
     /// behind `target`. Shared over any substrate: the adapter only says how
     /// to reach the node.
+    ///
+    /// For a classed copy, a worker success whose `verified_disk_storage_class`
+    /// does not match the requested class returns
+    /// [`DurableSnapshotError::StorageClassUnverified`], which the fork
+    /// executor treats as a terminal failed precondition.
     pub(crate) async fn create_snapshot_from_durable_artifact(
         &self,
         target: &NodeApiTarget<'_>,
