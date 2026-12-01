@@ -571,16 +571,11 @@ impl KubernetesSubstrate {
                                     });
                                 }
                                 WakeRpcErrorDisposition::NodeSealed => {
-                                    self.store
+                                    let orphaned = self
+                                        .store
                                         .note_sealed_refusal(sandbox_id, error.message())
                                         .await;
-                                    return Err(SubstrateError::NodeSealed {
-                                        message: format!(
-                                            "sandbox cannot be woken yet: its node is \
-                                             draining; retry shortly: {}",
-                                            error.message()
-                                        ),
-                                    });
+                                    return Err(sealed_wake_refusal(orphaned, error.message()));
                                 }
                                 WakeRpcErrorDisposition::Fail => {
                                     return Err(SubstrateError::Conflict {

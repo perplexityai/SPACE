@@ -3,8 +3,8 @@
 //! how long its restore lease has left, and whose activation its runtime
 //! records. [`owner`] also
 //! reads whether the owning organization brings its own key, and
-//! [`home_node_v2_drain`] whether the node the row names is under a v2
-//! drain, from `nodes`, which belongs to
+//! [`home_node_drain`] the drain columns of the node the row names, from
+//! `nodes`, which belongs to
 //! `pplx-space-node-registration-store`.
 //!
 //! Plain reads: none takes a lock, and each runs on the executor its caller
@@ -144,16 +144,25 @@ pub async fn owner(
     .await?)
 }
 
+/// What [`home_node_drain`] reads, unparsed: the node the sandbox's row
+/// names, then that node's `drain_engine`, `drain_phase` and `drain_mode`
+/// (all NULL when the row names no node, or one whose `nodes` row is gone).
+pub type HomeNodeDrain = (
+    Option<NodeId>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 /// The node `sandbox_id`'s row names (its `active_node_id`, else its
-/// `target_node_id`), and whether a v2 drain of that node is recorded
-/// (`drain_engine = 'v2'`). `None` when the row is gone; `Some((None,
-/// false))` when it names no node, or one whose `nodes` row is gone.
-pub async fn home_node_v2_drain(
+/// `target_node_id`) and that node's drain columns. `None` when the row is
+/// gone.
+pub async fn home_node_drain(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-) -> Result<Option<(Option<NodeId>, bool)>, DbError> {
+) -> Result<Option<HomeNodeDrain>, DbError> {
     Ok(sqlx::query_as(sql!(
-        "SELECT n.id, COALESCE(n.drain_engine = 'v2', FALSE)
+        "SELECT n.id, n.drain_engine, n.drain_phase, n.drain_mode
                FROM sandboxes s
                LEFT JOIN nodes n ON n.id = COALESCE(s.active_node_id, s.target_node_id)
               WHERE s.id = $1"

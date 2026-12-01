@@ -150,6 +150,24 @@ pub enum ControllerRetryAfterCause {
     /// a failure: the async dispatcher re-queues it without spending its
     /// transient-error retry budget.
     PoolSlotRelease,
+    /// A node drain refuses this call for now ([`ControllerError::node_draining`]):
+    /// the drain is still making the sandbox durable, or the node is being
+    /// undrained. The wait is the drain's, which routinely outlasts the
+    /// transient-error retry budget, so the async dispatcher defers it
+    /// without spending that budget.
+    NodeDrain,
+    /// A node drain refuses this call until the node is undrained
+    /// ([`ControllerError::node_draining_until_undrained`]): a stop, a kill
+    /// or a rollback without restart, or a call on a stopped sandbox, which
+    /// a drain never moves, so its progress doesn't end the refusal. So does
+    /// a wake a node sealed with no drain recorded refuses (an orphaned
+    /// seal), which only an operator ends, and a sealed node's own refusal
+    /// of a call the drain gate let through (`From<tonic::Status>`). The
+    /// async dispatcher retries it on the transient-error budget: a deferred
+    /// stop would hold the sandbox's later operations behind it, and one
+    /// that lands after the user restarts the sandbox elsewhere would stop
+    /// the new execution.
+    NodeDrainUntilUndrained,
 }
 
 impl ControllerError {
@@ -689,9 +707,19 @@ pub(crate) const NODE_DRAIN_RETRY_AFTER: Duration = Duration::from_secs(10);
 
 impl ControllerError {
     /// The retryable 503 of a call a node drain refuses for now, with
-    /// [`NODE_DRAIN_RETRY_AFTER`].
+    /// [`NODE_DRAIN_RETRY_AFTER`] and [`ControllerRetryAfterCause::NodeDrain`].
     pub(crate) fn node_draining(message: impl Into<String>) -> Self {
-        Self::service_unavailable(message).with_retry_after_header(NODE_DRAIN_RETRY_AFTER)
+        Self::service_unavailable(message)
+            .with_retry_after_header(NODE_DRAIN_RETRY_AFTER)
+            .with_retry_after_cause(ControllerRetryAfterCause::NodeDrain)
+    }
+
+    /// [`Self::node_draining`]'s 503 for a call the drain refuses until the
+    /// node is undrained, with [`ControllerRetryAfterCause::NodeDrainUntilUndrained`].
+    pub(crate) fn node_draining_until_undrained(message: impl Into<String>) -> Self {
+        Self::service_unavailable(message)
+            .with_retry_after_header(NODE_DRAIN_RETRY_AFTER)
+            .with_retry_after_cause(ControllerRetryAfterCause::NodeDrainUntilUndrained)
     }
 }
 
@@ -708,10 +736,19 @@ impl From<tonic::Status> for ControllerError {
     fn from(status: tonic::Status) -> Self {
         use pplx_space_native_files::FileCallFailure as _;
         // A sealed node refuses before any VM work, so the call is retried,
-        // as the drain gate's own refusal is.
+        // as the drain gate's own refusal is, but on the attempt budget. The
+        // gate refuses, as one to defer, the activations a recorded drain
+        // makes wait for the sandbox to be durable, and the wake paths read
+        // the node's drain before they answer a seal
+        // (`SubstrateError::NodeSealed`). A call that meets the seal here
+        // went past both: the seal is orphaned, the drain isn't recorded yet,
+        // or the node refuses the work until it is unsealed. Deferred, it
+        // would hold the sandbox's later operations behind it.
         if is_activation_sealed(&status) {
-            return Self::node_draining(format!(
-                "sandbox cannot be activated yet: a node drain sealed its node; retry shortly: {}",
+            return Self::node_draining_until_undrained(format!(
+                "sandbox cannot be activated yet: a node drain sealed its node, which refuses \
+                 this until it is unsealed, by the drain's end or an undrain, or by an \
+                 operator for a seal with no drain recorded: {}",
                 status.message()
             ));
         }

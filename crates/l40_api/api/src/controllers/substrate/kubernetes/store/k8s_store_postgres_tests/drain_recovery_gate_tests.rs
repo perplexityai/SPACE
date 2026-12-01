@@ -320,9 +320,11 @@ async fn the_recovery_gate_adds_no_statement() -> TestResult {
 }
 
 /// The orphaned-seal detector: a sealed refusal from a node Postgres
-/// records no v2 drain of is counted on
+/// records no v2 drain, nor one this build doesn't know, of answers that the
+/// seal is orphaned and is counted on
 /// `node_drain.v2.orphaned_seal_refusals`, tagged with the node; one from a
-/// node a v2 drain holds, its cancel included, is the drain's own and isn't.
+/// node a v2 drain holds, its cancel included, is the drain's own, and one
+/// under an unknown engine may be, so neither is.
 #[tokio::test(flavor = "current_thread")]
 async fn a_sealed_refusal_with_no_v2_drain_recorded_is_an_orphaned_seal() -> TestResult {
     let fixture = postgres_store().await?;
@@ -331,15 +333,17 @@ async fn a_sealed_refusal_with_no_v2_drain_recorded_is_an_orphaned_seal() -> Tes
         ("a v1 drain", None, Some("draining"), true),
         ("a v2 drain", Some("v2"), Some("draining"), false),
         ("a v2 cancel pending", Some("v2"), None, false),
+        ("an unknown engine", Some("v3"), Some("draining"), false),
     ] {
         let sandbox_id = SandboxId::new();
         insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
         let node_id = insert_active_node(&fixture.pool, sandbox_id, engine, phase).await?;
         let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-        fixture
+        let answered = fixture
             .store
             .note_sealed_refusal(sandbox_id, "node activations are sealed")
             .await;
+        assert_eq!(answered, orphaned, "{case}");
         let counted = counters.finish();
         assert_eq!(
             counted.iter().any(

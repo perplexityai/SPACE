@@ -1130,6 +1130,17 @@ async fn a_draining_v2_drain_refuses_only_activations_with_a_503() -> TestResult
             let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, action)
                 .await
                 .expect_err("the sealed node refuses it");
+            // The gate's refusal of a paused sandbox's activation, its resume
+            // included, waits for the drain, deferred: the sealed node's own
+            // refusal of a resume, which spends the budget, comes only past
+            // this gate.
+            if sandbox_id == paused {
+                assert_eq!(
+                    err.retry_after_cause(),
+                    Some(crate::controllers::ControllerRetryAfterCause::NodeDrain),
+                    "{case}: {action:?}"
+                );
+            }
             assert_retryable(err, &format!("{case}: {action:?} on {sandbox_id}"));
         }
     }
@@ -1360,7 +1371,8 @@ async fn insert_fallback_execution(
 /// one whose placement columns are both NULL and whose latest execution
 /// names the node: the gate's drain state comes from the executions
 /// fallback. A drain engine this build doesn't know, with no phase, is
-/// refused the same way: the gate fails closed. The refusal follows the
+/// refused the same way: the gate fails closed. Each refusal waits for the
+/// undrain, not for the drain to make the sandbox durable. It follows the
 /// node's persisted drain, so it holds on a replica whose
 /// `SPACE_DRAIN_V2_ENABLED` is off: the gate reads no switch.
 #[tokio::test(flavor = "current_thread")]
@@ -1399,11 +1411,21 @@ async fn a_stop_on_a_v2_drained_node_is_refused_with_a_503() -> TestResult {
             record_unknown_engine(pool, node_id, engine).await?;
         }
         for sandbox_id in sandboxes {
-            for err in stop_gate(pool, sandbox_id).await? {
-                assert_retryable(
-                    err.expect_err("a stop on a v2 drained node is refused"),
-                    &format!("{case}: {sandbox_id}"),
+            let mut answers = stop_gate(pool, sandbox_id).await?;
+            // A rollback without restart's production gate, whose activation
+            // check may refuse it first: it waits for the undrain all the same.
+            answers.push(
+                ensure_stop_admitted_by_drain(pool, sandbox_id, SandboxAction::Rollback).await,
+            );
+            for err in answers {
+                let err = err.expect_err("a stop on a v2 drained node is refused");
+                let case = format!("{case}: {sandbox_id}");
+                assert_eq!(
+                    err.retry_after_cause(),
+                    Some(crate::controllers::ControllerRetryAfterCause::NodeDrainUntilUndrained),
+                    "{case}: {err}"
                 );
+                assert_retryable(err, &case);
             }
         }
     }

@@ -1357,27 +1357,49 @@ pub(super) fn drain_block_conflict(action: SandboxAction, drain: NodeDrain) -> C
 /// retries. Its text says what the call waits for: a v2 drain's node makes a
 /// sandbox that isn't `stopped` durable while it is sealed, and once it has,
 /// the same call lands on another node; a `stopped` one stays where it is
-/// until the node is undrained or the sandbox is deleted; a cancel pending
-/// ends once the node is undrained.
+/// until the node is undrained or the sandbox is deleted
+/// ([`ControllerError::node_draining_until_undrained`]); a cancel pending
+/// ends once the node is undrained. A call that `leaves_stopped` the
+/// sandbox, a rollback without restart, waits for the undrain whatever the
+/// drain state: the stopped sandbox it would leave stays on the node, and
+/// the stop gate refuses it while the drain lasts.
 pub(crate) fn drain_refusal(
     action: SandboxAction,
     drain: NodeDrain,
     stopped: bool,
+    leaves_stopped: bool,
 ) -> ControllerError {
-    let waits_for = match drain {
+    let (waits_for, until_undrained) = match drain {
         NodeDrain::V1 { .. } => return drain_block_conflict(action, drain),
         NodeDrain::V2 {
             phase: V2DrainPhase::Cancelling,
-        } => "the node is being undrained; retry shortly",
-        NodeDrain::V2 { .. } if stopped => {
-            "a v2 drain doesn't move stopped sandboxes: undrain the node or delete the sandbox"
-        }
-        NodeDrain::V2 { .. } => "the drain is making it durable elsewhere; retry shortly",
-        NodeDrain::Unknown => "retry shortly",
+        } => ("the node is being undrained; retry shortly", leaves_stopped),
+        NodeDrain::V2 { .. } if stopped => (
+            "a v2 drain doesn't move stopped sandboxes: undrain the node or delete the sandbox",
+            true,
+        ),
+        NodeDrain::V2 { .. } if leaves_stopped => (
+            "it would leave the sandbox stopped, which a v2 drain doesn't move: retry once the \
+             node is undrained, or delete the sandbox",
+            true,
+        ),
+        NodeDrain::V2 { .. } => (
+            "the drain is making it durable elsewhere; retry shortly",
+            false,
+        ),
+        NodeDrain::Unknown if leaves_stopped => (
+            "it would leave the sandbox stopped: retry once the node is undrained",
+            true,
+        ),
+        NodeDrain::Unknown => ("retry shortly", false),
     };
-    ControllerError::node_draining(format!(
-        "sandbox cannot {action} yet: its node is {drain} under a node drain; {waits_for}"
-    ))
+    let message =
+        format!("sandbox cannot {action} yet: its node is {drain} under a node drain; {waits_for}");
+    if until_undrained {
+        ControllerError::node_draining_until_undrained(message)
+    } else {
+        ControllerError::node_draining(message)
+    }
 }
 
 /// Drain gate for paths that will unconditionally place / re-place the sandbox
@@ -1422,7 +1444,7 @@ pub(super) async fn ensure_resolved_node_not_draining(
     action: SandboxAction,
 ) -> Result<(), ControllerError> {
     let gate = fetch_drain_gate(pool, sandbox_id).await?;
-    refuse_under_drain(pool, sandbox_id, action, &gate).await
+    refuse_under_drain(pool, sandbox_id, action, &gate, false).await
 }
 
 /// The drain gate's read, as a controller error when it fails.
@@ -1437,12 +1459,14 @@ async fn fetch_drain_gate(
         })
 }
 
-/// [`ensure_resolved_node_not_draining`]'s decision from the gate's read.
+/// [`ensure_resolved_node_not_draining`]'s decision from the gate's read,
+/// for a call that `leaves_stopped` the sandbox or not ([`drain_refusal`]).
 async fn refuse_under_drain(
     pool: &PgPool,
     sandbox_id: SandboxId,
     action: SandboxAction,
     gate: &NodeDrainGate,
+    leaves_stopped: bool,
 ) -> Result<(), ControllerError> {
     let drain_state = gate.state;
     let refused = match drain_state {
@@ -1457,7 +1481,7 @@ async fn refuse_under_drain(
     if let Some(state) = drain_state
         && refused
     {
-        return Err(drain_refusal(action, state, gate.stopped));
+        return Err(drain_refusal(action, state, gate.stopped, leaves_stopped));
     }
     Ok(())
 }
@@ -1474,7 +1498,10 @@ pub(super) async fn ensure_stop_admitted_by_drain(
     action: SandboxAction,
 ) -> Result<(), ControllerError> {
     let gate = fetch_drain_gate(pool, sandbox_id).await?;
-    refuse_under_drain(pool, sandbox_id, action, &gate).await?;
+    // A v2 or unknown drain state that refuses it here would have the stop
+    // refusal below refuse it too once the drain made the sandbox durable:
+    // either way it waits for the undrain.
+    refuse_under_drain(pool, sandbox_id, action, &gate, true).await?;
     refuse_stop_under_v2_drain(action, &gate)
 }
 
@@ -1526,12 +1553,12 @@ fn refuse_stop_under_v2_drain(
         return Ok(());
     }
     if gate.unknown_engine_named || state_unknown {
-        return Err(ControllerError::node_draining(format!(
+        return Err(ControllerError::node_draining_until_undrained(format!(
             "sandbox cannot {action} yet: its node is in a drain state this build doesn't know \
-             under a node drain; retry shortly"
+             under a node drain; retry once the node is undrained"
         )));
     }
-    Err(ControllerError::node_draining(format!(
+    Err(ControllerError::node_draining_until_undrained(format!(
         "sandbox cannot {action} yet: its node is under a v2 node drain, which doesn't move \
          stopped sandboxes; retry once the node is undrained, or delete the sandbox"
     )))

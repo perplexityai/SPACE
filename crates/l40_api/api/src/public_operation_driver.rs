@@ -253,6 +253,8 @@ impl TickReport {
 /// [`RetryDeferral`] scope, and a transient retry after one of its steps
 /// deferred a wait is released as [`PublicOperationRequeueReason::RetryDeferred`],
 /// which spends no attempt, so the wait does not hold the executor's slot.
+/// Without it, an execution that asks for a deferred retry itself gets a
+/// transient one, which spends an attempt: the switch governs every deferral.
 pub async fn drive_deferrable_operation<F>(
     store: PublicOperationStore,
     claim_token: String,
@@ -285,6 +287,14 @@ where
                 && recorded.as_ref().is_some_and(RetryDeferral::deferred)
             {
                 result.requeue_reason = PublicOperationRequeueReason::RetryDeferred;
+            }
+            // With the switch off, a deferral the execution asked for itself
+            // is a transient retry, which spends an attempt.
+            if result.state == OperationState::Queued
+                && result.requeue_reason == PublicOperationRequeueReason::RetryDeferred
+                && !config.defer_retry_waits
+            {
+                result.requeue_reason = PublicOperationRequeueReason::TransientFailure;
             }
             result
         },

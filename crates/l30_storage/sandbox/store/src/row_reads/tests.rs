@@ -41,11 +41,10 @@ async fn insert_sandbox(pool: &PgPool, target: Option<NodeId>) -> TestResult<San
     Ok(id)
 }
 
-/// The read names the row's home node and whether a v2 drain of it is
-/// recorded; a row with no node reads no node and no drain, and a missing
-/// row reads nothing.
+/// The read names the row's home node and its drain columns; a row with
+/// no node reads no node and no drain, and a missing row reads nothing.
 #[tokio::test(flavor = "current_thread")]
-async fn home_node_v2_drain_reads_the_home_nodes_engine() -> TestResult {
+async fn home_node_drain_reads_the_home_nodes_drain() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -57,17 +56,17 @@ async fn home_node_v2_drain_reads_the_home_nodes_engine() -> TestResult {
     let nowhere = insert_sandbox(pool, None).await?;
 
     assert_eq!(
-        home_node_v2_drain(pool, on_v2).await?,
-        Some((Some(v2), true))
+        home_node_drain(pool, on_v2).await?,
+        Some((Some(v2), Some("v2".to_owned()), None, None))
     );
     assert_eq!(
-        home_node_v2_drain(pool, on_plain).await?,
-        Some((Some(plain), false))
+        home_node_drain(pool, on_plain).await?,
+        Some((Some(plain), None, None, None))
     );
     assert_eq!(
-        home_node_v2_drain(pool, nowhere).await?,
-        Some((None, false))
+        home_node_drain(pool, nowhere).await?,
+        Some((None, None, None, None))
     );
-    assert_eq!(home_node_v2_drain(pool, SandboxId::new()).await?, None);
+    assert_eq!(home_node_drain(pool, SandboxId::new()).await?, None);
     Ok(())
 }

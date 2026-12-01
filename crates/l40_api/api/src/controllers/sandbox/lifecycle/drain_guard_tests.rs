@@ -378,54 +378,117 @@ fn every_action_is_listed_for_a_sealed_node() {
 /// A v1 refusal stays a 409; a v2 one, and one this build doesn't know, is a
 /// 503 with `Retry-After`, whose text says what the call waits for: a cancel
 /// pending, a stopped sandbox a v2 drain doesn't move, or the drain making the
-/// sandbox durable.
+/// sandbox durable. Only the stopped sandbox waits for the undrain, and so
+/// does a call that would leave it stopped, a rollback without restart,
+/// whatever the drain state, without saying the drain will make it durable.
 #[test]
 fn a_v2_refusal_is_a_retryable_503() {
+    use crate::controllers::ControllerRetryAfterCause::{
+        NodeDrain as ForNow, NodeDrainUntilUndrained,
+    };
     use axum::response::IntoResponse as _;
     use pplx_space_node_drain::V2DrainPhase;
     let v2 = |phase| NodeDrain::V2 { phase };
-    for (drain, stopped, status, says) in [
+    let undrain_text = "it would leave the sandbox stopped, which a v2 drain doesn't move: \
+                        retry once the node is undrained, or delete the sandbox";
+    for (drain, stopped, leaves_stopped, status, cause, says) in [
         (
             state(NodeDrainPhase::Drained, NodeDrainMode::Gentle),
             false,
+            false,
             axum::http::StatusCode::CONFLICT,
+            None,
             "the node-drain reconciler is migrating it off",
         ),
         (
             v2(V2DrainPhase::Cancelling),
             true,
+            false,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(ForNow),
+            "the node is being undrained; retry shortly",
+        ),
+        (
+            v2(V2DrainPhase::Cancelling),
+            false,
+            true,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(NodeDrainUntilUndrained),
             "the node is being undrained; retry shortly",
         ),
         (
             v2(V2DrainPhase::Terminating),
             false,
+            false,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(ForNow),
             "the drain is making it durable elsewhere",
         ),
         (
             v2(V2DrainPhase::Draining),
             true,
+            false,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(NodeDrainUntilUndrained),
             "a v2 drain doesn't move stopped sandboxes: undrain the node or delete the sandbox",
+        ),
+        (
+            v2(V2DrainPhase::Draining),
+            false,
+            true,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(NodeDrainUntilUndrained),
+            undrain_text,
+        ),
+        (
+            v2(V2DrainPhase::Terminating),
+            false,
+            true,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(NodeDrainUntilUndrained),
+            undrain_text,
         ),
         (
             NodeDrain::Unknown,
             false,
+            false,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(ForNow),
             "under a node drain; retry shortly",
         ),
+        (
+            NodeDrain::Unknown,
+            false,
+            true,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Some(NodeDrainUntilUndrained),
+            "under a node drain; it would leave the sandbox stopped: retry once the node is \
+             undrained",
+        ),
     ] {
-        let refusal = super::drain_refusal(SandboxAction::Wake, drain, stopped);
-        assert!(refusal.to_string().contains(says), "{drain:?}: {refusal}");
+        let case = format!("{drain:?}, stopped: {stopped}, leaves it stopped: {leaves_stopped}");
+        let action = if leaves_stopped {
+            SandboxAction::Rollback
+        } else {
+            SandboxAction::Wake
+        };
+        let refusal = super::drain_refusal(action, drain, stopped, leaves_stopped);
+        assert!(refusal.to_string().contains(says), "{case}: {refusal}");
+        if leaves_stopped {
+            assert!(
+                !refusal.to_string().contains("durable"),
+                "{case}: {refusal}"
+            );
+        }
+        assert_eq!(refusal.retry_after_cause(), cause, "{case}");
         let response = refusal.into_response();
-        assert_eq!(response.status(), status, "{drain:?}");
+        assert_eq!(response.status(), status, "{case}");
         assert_eq!(
             response
                 .headers()
                 .contains_key(axum::http::header::RETRY_AFTER),
             status == axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "{drain:?}"
+            "{case}"
         );
     }
 }

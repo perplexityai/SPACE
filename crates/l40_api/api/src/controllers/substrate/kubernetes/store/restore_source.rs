@@ -49,17 +49,19 @@ impl K8sStore {
     }
 
     /// Whether the node `sandbox_id`'s row names is under a v2 drain
-    /// ([`pplx_space_sandbox_store::row_reads::home_node_v2_drain`]). A drain
+    /// (`drain_engine = 'v2'`, from
+    /// [`pplx_space_sandbox_store::row_reads::home_node_drain`]). A drain
     /// engine this build doesn't know does not count.
     pub(in crate::controllers::substrate::kubernetes) async fn home_node_in_v2_drain(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<bool, SubstrateError> {
         Ok(matches!(
-            pplx_space_sandbox_store::row_reads::home_node_v2_drain(&self.pool, sandbox_id)
+            pplx_space_sandbox_store::row_reads::home_node_drain(&self.pool, sandbox_id)
                 .await
                 .db_context("failed to read the drain of the sandbox's node")?,
-            Some((Some(_), true))
+            Some((Some(_), Some(engine), _, _))
+                if engine == pplx_space_node_drain::NODE_DRAIN_ENGINE_V2
         ))
     }
 

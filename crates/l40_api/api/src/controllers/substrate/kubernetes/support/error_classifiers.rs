@@ -43,6 +43,27 @@ pub(in crate::controllers::substrate::kubernetes) fn classify_wake_rpc_error(
     WakeRpcErrorDisposition::Fail
 }
 
+/// The retryable [`SubstrateError::NodeSealed`] of a wake its node refused
+/// because it is sealed, `node_said` being the node's refusal. `orphaned` is
+/// what `note_sealed_refusal` found: a seal with no drain recorded, which
+/// nothing ends on its own, so the text sends the caller to an operator
+/// rather than telling it to retry.
+pub(in crate::controllers::substrate::kubernetes) fn sealed_wake_refusal(
+    orphaned: bool,
+    node_said: &str,
+) -> SubstrateError {
+    let waits_for = if orphaned {
+        "its node is sealed with no node drain recorded, an orphaned seal, which only an \
+         operator ends by unsealing the node"
+    } else {
+        "its node is draining; retry shortly"
+    };
+    SubstrateError::NodeSealed {
+        orphaned,
+        message: format!("sandbox cannot be woken yet: {waits_for}: {node_said}"),
+    }
+}
+
 pub(in crate::controllers::substrate::kubernetes) const KUBE_API_ERROR_MARKER: &str =
     "Kubernetes API";
 

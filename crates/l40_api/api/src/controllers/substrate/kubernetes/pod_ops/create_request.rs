@@ -514,6 +514,7 @@ impl KubernetesSubstrate {
             Err(SubstrateError::RestoreContextUnavailable { message }) => {
                 match self.store.home_node_in_v2_drain(sandbox_id).await {
                     Ok(true) => Err(SubstrateError::NodeSealed {
+                        orphaned: false,
                         message: format!(
                             "{message}; the sandbox's node is in a v2 drain, which may still \
                              be making it durable; retry shortly"
@@ -565,6 +566,7 @@ impl KubernetesSubstrate {
         };
         match self.store.restore_pin_v2_drain(node_name).await? {
             Some(drain) => Err(SubstrateError::NodeSealed {
+                orphaned: false,
                 message: format!(
                     "sandbox {sandbox_id} can restore only from node {node_name}, which is \
                      {drain} in a v2 drain and refuses activations; it is not placed there; \

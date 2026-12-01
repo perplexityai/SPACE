@@ -584,15 +584,20 @@ STALL_ERROR_PREFIX = "the drain is stalled"
 # operation's `progress_message`.
 GATE_REFUSAL_STATUS = 503
 GATE_RETRY_TEXT = "retry shortly"
-# What the drain's refusal of a call says in its JSON `error`, beside
-# `GATE_RETRY_TEXT`, whether the gate refused it ("under a node drain") or
-# the sealed node did ("a node drain sealed its node"): the API's
-# `drain_refusal` and its sealed-activation answer. A busy API's 503 says
-# neither.
+# What the drain's refusal of a call says in its JSON `error`, whether the
+# gate refused it ("under a node drain"), beside `GATE_RETRY_TEXT`, or the
+# sealed node did ("a node drain sealed its node"), which says the node
+# refuses it until it is unsealed instead: the API's `drain_refusal` and its
+# sealed-activation answer. A busy API's 503 says neither.
 GATE_DRAIN_TEXT = "node drain"
-# An operation the dispatcher retried on that refusal until its retry budget
-# ran out fails with this `terminal_error.reason`; its client asks again.
-RETRIES_EXHAUSTED_REASON = "retry_attempts_exhausted"
+# An operation whose wait on the drain's refusal ran out fails with this
+# `terminal_error_code` and `terminal_error.cause`; its `reason` names the
+# bound that ended it. The dispatcher defers an activation's wait, spending no
+# retry attempt, until its age deadline or its 36-minute retry-deferral window
+# runs out (a wake's 30-minute deadline usually comes first), and retries a
+# stop's until its retry budget runs out. Its client asks again.
+DRAIN_WAIT_CODE = "service_unavailable"
+DRAIN_WAIT_CAUSE = "node_draining_v2"
 # What the API's recovery gate says in its 503's JSON `message`, beside
 # `GATE_RETRY_TEXT`, when a call would recover a `started` sandbox's runtime
 # while the node its row is active on is under a v2 drain. The gate reads
@@ -608,8 +613,9 @@ RUNTIME_UNREACHABLE_TEXT = "runtime is not currently reachable"
 # `:stop` and `:kill` and an operator's `:force-stop` and `:force-kill`. Each
 # is refused with the gate's 503 and `Retry-After`, said in the operation's
 # `progress_message` with this text while the dispatcher retries it, until
-# its retry budget runs out; once the node is undrained the call goes
-# through. A delete is not refused.
+# its retry budget runs out and it fails with `DRAIN_WAIT_CODE`,
+# `DRAIN_WAIT_CAUSE` and this text in `terminal_error.message`; once the node
+# is undrained the call goes through. A delete is not refused.
 STOP_VERBS: tuple[str, ...] = ("stop", "kill", "force-stop", "force-kill")
 ADMIN_ACTION_PREFIX = "force-"
 STOP_REFUSAL_TEXT = "retry once the node is undrained"
@@ -697,17 +703,17 @@ def artifact_kind(value: object) -> str:
     return str(value).lower().removeprefix("artifact_kind_")
 
 
-def retries_exhausted_on_the_gate(operation: Mapping[str, Any]) -> bool:
-    """The operation failed only because the dispatcher's retry budget ran
-    out on the gate's retryable refusal: its terminal error says the retries
-    were exhausted, and its last progress is the gate's retry."""
+def drain_wait_ran_out(operation: Mapping[str, Any]) -> bool:
+    """The operation failed only because its wait on the drain's refusal ran
+    out: failed with the drain's code and cause, whichever bound its
+    `reason` names."""
 
     error = operation.get("terminal_error")
     return (
         operation.get("state") == "failed"
+        and operation.get("terminal_error_code") == DRAIN_WAIT_CODE
         and isinstance(error, Mapping)
-        and error.get("reason") == RETRIES_EXHAUSTED_REASON
-        and GATE_RETRY_TEXT in str(operation.get("progress_message") or "")
+        and error.get("cause") == DRAIN_WAIT_CAUSE
     )
 
 
@@ -760,13 +766,21 @@ def runtime_unreachable(call: Mapping[str, Any]) -> bool:
     return call.get("status") == GATE_REFUSAL_STATUS and RUNTIME_UNREACHABLE_TEXT in _message(call)
 
 
-def stop_refused_by_the_drain(answer: Mapping[str, Any]) -> bool:
+def stop_refused_by_the_drain(answer: Mapping[str, Any], *, full_budget: bool = False) -> bool:
     """A stop or kill (`DrainV2Assertions.request_stop`) the v2 drain
     refused: answered with the gate's 503, a `Retry-After` and the drain's
     refusal in its `error` before anything was accepted, or accepted and
-    retried on the drain's refusal until the dispatcher's budget ran out.
-    Never one that succeeded, failed for anything else, or is still running,
-    nor a 503 the drain didn't send, such as a busy API's."""
+    retried on the drain's refusal until its retry budget ran out: failed
+    with the drain's code and cause (`drain_wait_ran_out`) and the refusal
+    in its `terminal_error.message`, where the API records the controller's
+    error. With `full_budget`, the caller followed the operation for longer
+    than that budget, so only that failure counts; without it, one still
+    pending with the drain's refusal as its latest progress counts too: a
+    stop the dispatcher retried without spending its budget would still be
+    pending after the budget. Never one that succeeded or failed for
+    anything else, a different drain wait's failure, one pending on
+    anything else, whatever an earlier progress said, nor a 503 the drain
+    didn't send, such as a busy API's."""
 
     refusals = list(answer.get("refusals") or [])
     if answer.get("operation_id") is None:
@@ -781,13 +795,14 @@ def stop_refused_by_the_drain(answer: Mapping[str, Any]) -> bool:
     operation = answer.get("operation")
     if not isinstance(operation, Mapping):
         return False
-    error = operation.get("terminal_error")
-    return (
-        operation.get("state") == "failed"
-        and isinstance(error, Mapping)
-        and error.get("reason") == RETRIES_EXHAUSTED_REASON
-        and any(STOP_REFUSAL_TEXT in str(message) for message in answer.get("progress") or [])
-    )
+    if operation.get("state") in _TERMINAL_OPERATION_STATES:
+        error = operation.get("terminal_error")
+        return (
+            drain_wait_ran_out(operation)
+            and isinstance(error, Mapping)
+            and STOP_REFUSAL_TEXT in str(error.get("message") or "")
+        )
+    return not full_budget and STOP_REFUSAL_TEXT in str(operation.get("progress_message") or "")
 
 
 def refused_as_suspended(answer: CallAnswer) -> bool:
@@ -2417,18 +2432,18 @@ class DrainV2Assertions:
             if operation.get("state") in _TERMINAL_OPERATION_STATES or time.monotonic() >= deadline:
                 break
             self._fixture.wait(2)
-        if not retries_exhausted_on_the_gate(operation) or time.monotonic() >= deadline:
+        if not drain_wait_ran_out(operation) or time.monotonic() >= deadline:
             return answer
-        # The dispatcher retried the gate's 503 until its budget ran out
-        # while the drain was still making the sandbox durable: told to
-        # retry all along, so the client asks again.
-        answer.setdefault("exhausted", []).append(operation_id)
+        # The dispatcher deferred the gate's 503 until the wait's deadline
+        # or window ran out while the drain was still making the sandbox
+        # durable: told to retry all along, so the client asks again.
+        answer.setdefault("ran_out", []).append(operation_id)
         again = self.request_activation(
             sandbox, str(answer["verb"]), timeout=max(deadline - time.monotonic(), 1)
         )
         again["refusals"] = answer["refusals"] + again["refusals"]
         again["progress"] = progress + again["progress"]
-        again["exhausted"] = answer["exhausted"] + again.get("exhausted", [])
+        again["ran_out"] = answer["ran_out"] + again.get("ran_out", [])
         return again
 
     def expect_told_to_retry(self, answer: dict[str, Any]) -> None:
@@ -2664,16 +2679,26 @@ class DrainV2Assertions:
         """A `verb` of a running sandbox on the v2-drained worker is refused
         with the drain's retryable 503 (`stop_refused_by_the_drain`), and the
         sandbox still runs there: started on the worker in the catalog and
-        in the worker's sandbox-manager, and answering a command. Returns
-        what the stop got."""
+        in the worker's sandbox-manager, and answering a command. Followed
+        for `REFUSED_STOP_SECONDS` or longer, an accepted one must have
+        failed with the drain's error once its retry budget ran out; still
+        pending then fails. Returns what the stop got."""
 
         bare = self.bare_id(sandbox.sandbox_id)
         answer = self.request_stop(sandbox, verb, timeout=timeout)
         self._fixture.record(f"{verb}_on_drained_{bare}", answer)
+        full_budget = timeout >= REFUSED_STOP_SECONDS
+        expected = (
+            "a 503 before it was accepted, or a failure with the drain's error once its retry budget ran out"
+            if full_budget
+            else "a 503 before it was accepted, a failure with the drain's error, or still pending on the drain"
+        )
         self._fixture.verify(
-            stop_refused_by_the_drain(answer),
-            f"a {verb} of a sandbox on a v2-drained worker was not refused with the drain's retryable 503",
+            stop_refused_by_the_drain(answer, full_budget=full_budget),
+            f"a {verb} of a sandbox on a v2-drained worker was not refused with the drain's retryable 503: "
+            f"expected {expected}",
             verb=verb,
+            full_budget=full_budget,
             refusals=answer["refusals"],
             progress=answer["progress"],
             operation=answer["operation"],

@@ -8731,7 +8731,10 @@ mod kubernetes_tests {
     /// A wake waiting for its pod's address answers the retryable
     /// `NodeSealed` as soon as the node refuses the pod's activation because
     /// a drain sealed it, instead of waiting out the readiness deadline.
-    /// Without that refusal the wait is unchanged.
+    /// Without that refusal the wait is unchanged. The answer waits for the
+    /// drain when the sandbox's node records a v2 drain, or the row names no
+    /// node, and until the node is undrained when it records none: an
+    /// orphaned seal.
     #[tokio::test(flavor = "current_thread")]
     async fn a_sealed_refusal_ends_the_wake_wait_as_retryable() -> Result<(), BoxError> {
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -8756,7 +8759,7 @@ mod kubernetes_tests {
             "status": { "phase": "Pending" }
         }))?;
         let substrate = substrate_with_store_client_proxy_port_pod_and_nodes(
-            pool,
+            pool.clone(),
             replace_existing_pod_kubernetes_client(
                 pod.clone(),
                 Arc::new(Mutex::new(Vec::new())),
@@ -8794,29 +8797,82 @@ mod kubernetes_tests {
         substrate
             .pod_sandbox_rejections
             .observe(&event, jiff::Timestamp::now(), Instant::now());
-        let error = tokio::time::timeout(Duration::from_secs(5), wake(Duration::from_secs(60)))
-            .await
-            .expect("the sealed refusal ends the wait before its deadline")
-            .expect_err("a sealed node cannot wake the sandbox");
-        let SubstrateError::NodeSealed { message } = &error else {
-            panic!("expected the retryable NodeSealed, got {error:?}");
-        };
-        assert!(
-            message.contains("retry shortly") && message.contains("activations are sealed"),
-            "{message}"
-        );
-        let response = axum::response::IntoResponse::into_response(
-            crate::controllers::ControllerError::from(error),
-        );
-        assert_eq!(
-            response.status(),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert!(
-            response
-                .headers()
-                .contains_key(axum::http::header::RETRY_AFTER)
-        );
+        // The row starts with no node, so the first case needs no write; each
+        // later one places it on a node of its own.
+        for (case, node, v2_drain, cause, says) in [
+            (
+                "no node",
+                false,
+                false,
+                crate::controllers::ControllerRetryAfterCause::NodeDrain,
+                "its node is draining; retry shortly",
+            ),
+            (
+                "no drain recorded",
+                true,
+                false,
+                crate::controllers::ControllerRetryAfterCause::NodeDrainUntilUndrained,
+                "an orphaned seal, which only an operator ends by unsealing the node",
+            ),
+            (
+                "a v2 drain",
+                true,
+                true,
+                crate::controllers::ControllerRetryAfterCause::NodeDrain,
+                "its node is draining; retry shortly",
+            ),
+        ] {
+            if node {
+                let node_id = NodeId::new();
+                pplx_space_db_test_fixtures::insert_ready_worker_node(&pool, node_id).await?;
+                if v2_drain {
+                    use pplx_space_node_registration_store::{drain_v2, drain_write};
+                    let moved = drain_write::update_drain_columns(
+                        &pool,
+                        node_id,
+                        drain_write::DrainColumnsUpdate {
+                            phase: Some("draining"),
+                            set_started_at: true,
+                            clear_started_at: false,
+                            terminate_decrement_capacity: None,
+                            drain_mode: None,
+                        },
+                    )
+                    .await?;
+                    assert!(moved, "{case}: the node has a row to drain");
+                    drain_v2::start_v2_drain(&mut *pool.acquire().await?, node_id, 600).await?;
+                }
+                pplx_space_sandbox_store::create::record_created_placement(
+                    &pool, sandbox_id, node_id,
+                )
+                .await?;
+            }
+            let error = tokio::time::timeout(Duration::from_secs(5), wake(Duration::from_secs(60)))
+                .await
+                .expect("the sealed refusal ends the wait before its deadline")
+                .expect_err("a sealed node cannot wake the sandbox");
+            let SubstrateError::NodeSealed { message, .. } = &error else {
+                panic!("{case}: expected the retryable NodeSealed, got {error:?}");
+            };
+            assert!(
+                message.contains(says) && message.contains("activations are sealed"),
+                "{case}: {message}"
+            );
+            let error = crate::controllers::ControllerError::from(error);
+            assert_eq!(error.retry_after_cause(), Some(cause), "{case}");
+            let response = axum::response::IntoResponse::into_response(error);
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{case}"
+            );
+            assert!(
+                response
+                    .headers()
+                    .contains_key(axum::http::header::RETRY_AFTER),
+                "{case}"
+            );
+        }
         Ok(())
     }
 

@@ -819,12 +819,8 @@ impl KubernetesSubstrate {
         {
             return reachable.await.map(drop);
         }
-        self.store.note_sealed_refusal(sandbox_id, &node_said).await;
-        Err(SubstrateError::NodeSealed {
-            message: format!(
-                "sandbox cannot be woken yet: its node is draining; retry shortly: {node_said}"
-            ),
-        })
+        let orphaned = self.store.note_sealed_refusal(sandbox_id, &node_said).await;
+        Err(sealed_wake_refusal(orphaned, &node_said))
     }
 }
 
