@@ -489,7 +489,7 @@ async fn ensure_artifacts(
                 source,
             })?;
 
-        let upstream_size = match (present, upstream) {
+        let upstream_meta = match (present, upstream) {
             // A complete copy already. Sizes are the check available without
             // reading either object; the manifest verification below is what
             // actually pins the contents.
@@ -515,7 +515,7 @@ async fn ensure_artifacts(
                     },
                 });
             }
-            (_, Some(there)) => there.size,
+            (_, Some(there)) => there,
         };
 
         info!(
@@ -530,7 +530,7 @@ async fn ensure_artifacts(
                 credentials,
                 source.target(&key),
                 destination.target(&key),
-                upstream_size,
+                &upstream_meta,
             )
             .await
             .map_err(|error| RunTemplatePublishError::ObjectStore {
