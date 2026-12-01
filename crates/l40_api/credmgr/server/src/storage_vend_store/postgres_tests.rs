@@ -173,11 +173,13 @@ async fn reads_sandbox_template_and_per_org_vend_authority() -> TestDbResult<()>
 #[tokio::test]
 async fn reads_unplaced_node_history_and_the_recorded_snapshot_uri() -> TestDbResult<()> {
     let db = pg_test_db().await?;
+    let earlier_node_id = NodeId::new();
     let execution_node_id = NodeId::new();
     let snapshot_node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let snapshot_id = SnapshotId::new();
     for (node_id, name, uid) in [
+        (earlier_node_id, "worker-earlier", "earlier-uid"),
         (execution_node_id, "worker-execution", "execution-uid"),
         (snapshot_node_id, "worker-snapshot", "snapshot-uid"),
     ] {
@@ -185,17 +187,21 @@ async fn reads_unplaced_node_history_and_the_recorded_snapshot_uri() -> TestDbRe
     }
     set_snapshot_base_uri(&db, "not a storage uri").await?;
     seed_sandbox(&db, sandbox_id, None).await?;
-    // The sandbox ran on `worker-execution`, and that execution has ended.
-    {
+    // The sandbox ran on `worker-earlier`, then, at generation 2, on
+    // `worker-execution`; both executions have ended. Only the latest
+    // execution's node is attributed.
+    for (pod_name, node_name) in [
+        ("earlier-sandbox", "worker-earlier"),
+        ("retired-sandbox", "worker-execution"),
+    ] {
         use pplx_space_sandbox_store::k8s_executions::{claim, materialize, retire};
         let mut tx = db.pool.begin().await?;
         let generation = claim::mint_generation(&mut *tx, sandbox_id).await?;
-        claim::insert_creating_claim(&mut *tx, sandbox_id, generation, "retired-sandbox", "space")
+        claim::insert_creating_claim(&mut *tx, sandbox_id, generation, pod_name, "space")
             .await?
-            .expect("the sandbox has no execution yet");
+            .expect("the sandbox has no active execution");
         tx.commit().await?;
-        let recorded = materialize::record_node_name(&db.pool, sandbox_id, "worker-execution")
-            .await?
+        let recorded = materialize::record_node_name(&db.pool, sandbox_id, node_name).await?
             && retire::finish_active(&db.pool, sandbox_id, "terminated").await?;
         recorded
             .then_some(())
@@ -223,6 +229,10 @@ async fn reads_unplaced_node_history_and_the_recorded_snapshot_uri() -> TestDbRe
         .expect("sandbox context");
     let node_uids: Vec<_> = context.nodes.iter().map(|node| node.uid.as_str()).collect();
     assert!(node_uids.contains(&"execution-uid"));
+    assert!(
+        !node_uids.contains(&"earlier-uid"),
+        "an earlier execution's node is not attributed"
+    );
     assert!(node_uids.contains(&"snapshot-uid"));
     assert_eq!(context.snapshot_storage.len(), 1);
     assert_eq!(context.snapshot_storage[0].bucket, "historical-snapshots");
