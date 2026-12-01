@@ -1153,12 +1153,11 @@ async fn ready_backup_projects_suspended_only_out_of_running_and_restoring_lifec
 /// `suspended`, deletes the Postgres quarantine state and records
 /// `recovered_to_suspended`. Once another writer has moved the row out of
 /// `quarantined`, the receipt changes nothing and the quarantine state
-/// stays. A delete is the writer this build has that can move a restore
-/// quarantine: no stamp, projection or recovery but this receipt takes a
-/// `quarantined` row of this reason. The other values stand for rows an older
-/// release left in its transient lifecycles or `failed`. The guard compares
-/// the lifecycle trimmed and lower-cased, so a padded `quarantined` is
-/// recovered like the canonical one; an unknown value is not.
+/// stays. The sweep covers the whole stored vocabulary: a delete moves the row
+/// to `deleting` as production does, and every other value is written over
+/// the quarantined row. The guard compares the lifecycle trimmed and
+/// lower-cased, so a padded `quarantined` is recovered like the canonical one;
+/// an unknown value is not.
 #[rstest::rstest]
 #[tokio::test(flavor = "current_thread")]
 async fn recovery_receipt_suspends_only_a_still_quarantined_row(
@@ -1171,19 +1170,8 @@ async fn recovery_receipt_suspends_only_a_still_quarantined_row(
 
     let mut mismatches = Vec::new();
     // Every other row of the sweep, so its two halves run side by side.
-    let rows = [
-        "quarantined",
-        " Quarantined ",
-        "deleting",
-        "starting",
-        "pausing",
-        "resuming",
-        "checkpointing",
-        "stopping",
-        "failed",
-        "bogus",
-    ];
-    for stored in rows.into_iter().skip(shard).step_by(2) {
+    let rows = StoredSandboxLifecycle::all_as_str().chain([" Quarantined ", "bogus"]);
+    for stored in rows.skip(shard).step_by(2) {
         let (sandbox_id, _) = insert_running(pool, node_id, "restoring").await?;
         let snapshot_id = insert_ready_suspend_snapshot(pool, sandbox_id, node_id).await?;
         let local_artifact_id = pin_snapshot_artifact(pool, sandbox_id, snapshot_id).await?;
@@ -1214,6 +1202,9 @@ async fn recovery_receipt_suspends_only_a_still_quarantined_row(
             }
         }
         let before = row(pool, sandbox_id).await?;
+        if before.lifecycle != stored {
+            return Err(format!("{stored}: the seed left the row {}", before.lifecycle).into());
+        }
 
         let mut receipt = with_receipt(
             published_sandbox_state(sandbox_id, "suspended"),

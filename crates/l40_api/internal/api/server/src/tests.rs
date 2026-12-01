@@ -970,6 +970,9 @@ async fn register_template_does_not_reactivate_deleting_or_deleted_template() ->
         register_template(&fixture.service, &template_name).await?;
         let delete_operation =
             request_template_delete(&fixture.db.pool, &template_name, desired_state).await?;
+        let requested_at = template_delete_requested_at(&fixture.db.pool, &template_name)
+            .await?
+            .ok_or("the delete request records its time")?;
 
         let error = register_template_with_org(
             &fixture.service,
@@ -987,12 +990,28 @@ async fn register_template_does_not_reactivate_deleting_or_deleted_template() ->
         .await?
         .ok_or("template row")?;
         assert_eq!(delete_state.desired_state, desired_state);
-        // The delete request's time and operation are recorded and cleared
-        // together (`mark_deleting`, `create_or_undelete`), so the operation
-        // stands for the request.
         assert_eq!(delete_state.delete_operation_id, Some(delete_operation));
+        assert_eq!(
+            template_delete_requested_at(&fixture.db.pool, &template_name).await?,
+            Some(requested_at),
+            "the refused registration keeps the original delete request time"
+        );
     }
     Ok(())
+}
+
+/// `template_name`'s recorded delete request time. No read verb returns it:
+/// production reads it only inside the template store's predicates.
+async fn template_delete_requested_at(
+    pool: &sqlx::PgPool,
+    template_name: &str,
+) -> TestResult<Option<time::OffsetDateTime>> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT delete_requested_at FROM templates WHERE name = $1"
+    ))
+    .bind(template_name)
+    .fetch_one(pool)
+    .await?)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2722,6 +2741,31 @@ async fn data_plane_route_resolve_hydrates_backend_and_bumps_generation() -> Tes
         ExecutionGeneration::new(42).unwrap()
     );
 
+    // A pending migration: the second node is the target while the sandbox
+    // is still active on the first, so the route stays where it is.
+    target_sandbox_at(&fixture.db.pool, sandbox_id, first_node, second_node).await?;
+    let pending_row = pplx_space_sandbox_store::get(&fixture.db.pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?;
+    if (pending_row.active_node_id, pending_row.target_node_id)
+        != (Some(first_node), Some(second_node))
+    {
+        return Err(format!("the pending migration left {pending_row:?}").into());
+    }
+    let pending = fixture
+        .service
+        .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            session_id: session_id.clone(),
+            protocol_session_id: None,
+            token_sha256: None,
+            required_scope: None,
+            requested_transport: None,
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(pending.current_node_id, first_node.to_string());
+    assert_eq!(pending.route_generation, 2);
+
     move_sandbox_to(&fixture.db.pool, sandbox_id, second_node).await?;
 
     let migrated = fixture
@@ -2911,6 +2955,23 @@ async fn data_plane_revocation_state_reports_persisted_epoch_and_reason() -> Tes
         revoke_data_plane_session(&fixture.db.pool, &session_id, sandbox_id, "user_requested")
             .await?;
     }
+    // Revoking another session of the organization advances its epoch again,
+    // so the session's epoch and the organization's differ.
+    let other_session_id = format!("term_{}", Uuid::now_v7());
+    seed_data_plane_session(
+        &fixture.db.pool,
+        &other_session_id,
+        sandbox_id,
+        SessionSeed::open("terminal"),
+    )
+    .await?;
+    revoke_data_plane_session(
+        &fixture.db.pool,
+        &other_session_id,
+        sandbox_id,
+        "user_requested",
+    )
+    .await?;
 
     let state = fixture
         .service
@@ -2926,6 +2987,7 @@ async fn data_plane_revocation_state_reports_persisted_epoch_and_reason() -> Tes
         .expect("revocation state");
 
     assert_eq!(state.epoch, 1);
+    assert_eq!(state.org_epoch, 2);
     assert_eq!(state.status, DataPlaneRevocationStatus::Revoked as i32);
     assert_eq!(state.reason.as_deref(), Some("user_requested"));
     Ok(())
@@ -4842,20 +4904,34 @@ async fn placed_sandbox_locations_resolve_for_its_node_only() -> TestResult {
         );
     }
     // An attempt still uploading or that failed proves nothing, and neither
-    // does an older ready attempt once retention claims it below the newer one.
-    for state in ["creating", "failed", "deleting"] {
+    // does the latest suspend attempt once retention claims it. The claim runs
+    // first, while that attempt is still the newest suspend row.
+    for state in ["deleting", "creating", "failed"] {
         let (artifact, attempt) = if state == "deleting" {
-            // Retention claims an attempt only below a newer ready one (its
-            // keep-N floor): the older suspend attempt, under `newer_attempt`.
+            // A fork's full backup, newer than the latest suspend attempt,
+            // gives retention its keep-N floor without outranking that
+            // attempt as the latest ready suspend backup.
+            let fork_attempt = SnapshotId::new();
+            begin_artifact_backup_from_node(
+                &fixture.service,
+                std::net::IpAddr::V4(worker_b_ip),
+                sandbox_id,
+                LocalArtifactId::new(),
+                fork_attempt,
+                pplx_space_sbx_mgr_client::proto::ArtifactKind::Full,
+                pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Fork,
+            )
+            .await?;
+            finalize_ready_from_node(&fixture.service, worker_b_ip, fork_attempt).await?;
             if !pplx_space_snapshot_store::retention::claim(
                 &mut *pool.acquire().await?,
-                suspend_attempt,
+                newer_attempt,
             )
             .await?
             {
-                return Err("retention could not claim the older attempt".into());
+                return Err("retention could not claim the latest suspend attempt".into());
             }
-            (suspend_artifact, suspend_attempt)
+            (newer_artifact, newer_attempt)
         } else {
             let (artifact, attempt) = (LocalArtifactId::new(), SnapshotId::new());
             begin_artifact_backup_from_node(
