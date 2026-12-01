@@ -20,22 +20,6 @@ async fn issue_canary(
         .map_err(sqlx::Error::from)
 }
 
-/// `node`'s item's phase, lease token, lease expiry and attempts.
-async fn lease_of(
-    pool: &PgPool,
-    rollout: RolloutId,
-    node: NodeId,
-) -> TestResult<(String, Option<Uuid>, Option<OffsetDateTime>, i64)> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT phase, lease_token, lease_expires_at, attempts
-         FROM firewall_rules_rollout_items WHERE rollout_id = $1 AND node_id = $2"
-    ))
-    .bind(rollout)
-    .bind(node)
-    .fetch_one(pool)
-    .await?)
-}
-
 /// Catches a claim, or a lapsed claim taken back, in a rollout that isn't an
 /// unfinished canary, which would issue outside canary; and a canary phase
 /// read only before the header lock, or only at the claim, which would

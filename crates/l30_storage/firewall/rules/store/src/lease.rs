@@ -4,14 +4,15 @@
 //! [`issue_first_assignment`](crate::issue_first_assignment) writes the
 //! assignment, issuance stamp and wakeup under the lease, and no observation.
 //! Only a retried or waiting check reschedules `next_check_at`
-//! ([`Requeue::Retry`], [`Requeue::Wait`]).
+//! ([`Requeue::Retry`], [`Requeue::Wait`]), and only [`fail_target`]
+//! unschedules it.
 //!
 //! Claims and renewals run [`pplx_space_rollout_queue::claim`] and
 //! [`pplx_space_rollout_queue::renew`] on these tables, in their lock order:
 //! the rollout row, then the lease handoff lock, then item rows. A canary's
 //! first claim takes back its lapsed unissued claims in the same transaction,
-//! right after the rollout row. Requeues and redrives are single fenced
-//! updates under the shared outcome contract
+//! right after the rollout row. Requeues, failures and redrives are single
+//! fenced updates of item rows, under the shared outcome contract
 //! ([`pplx_space_rollout_queue::LEASE_EXPIRED`]).
 //!
 //! A lease isn't permission to assign: the assignment step must still recheck
@@ -25,13 +26,15 @@
 //! its check. A node's reachability doesn't end a live lease's hold.
 //!
 //! A check lease spends an attempt, so repeated lapses can redrive an issued
-//! canary to failed. The pin then holds the rollout in canary, and with no
-//! failure budget it never pauses on its own.
+//! canary to failed, as [`fail_target`] can fail it. The pin then holds the
+//! rollout in canary, and with no failure budget it never pauses on its own.
 //!
 //! Rolling has no failure budget and no bound on nodes issued but not yet
 //! proven: once the canary proves, only lease turnover limits how fast an
-//! unproven revision spreads. The rolling driver must add a proof or failure
-//! gate before it calls [`lease_targets`].
+//! unproven revision spreads. The rolling driver's gate is a failure hold:
+//! while [`rollout_has_failed`], it leases with [`lease_checks`], so no new
+//! node is issued and issued ones are still checked. The hold changes no
+//! phase; an operator decides what follows.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -99,6 +102,45 @@ pub async fn lease_targets(
     lease: Duration,
     scan_limit: u32,
 ) -> Result<Vec<LeasedTarget>, DbError> {
+    lease_in(
+        conn,
+        rollout_id,
+        active_limit,
+        lease,
+        scan_limit,
+        Scope::Any,
+    )
+    .await
+}
+
+/// [`lease_targets`], leasing only due checks: never a first assignment. The
+/// rolling driver leases with it while [`rollout_has_failed`].
+pub async fn lease_checks(
+    conn: &mut PgConnection,
+    rollout_id: RolloutId,
+    active_limit: u64,
+    lease: Duration,
+    scan_limit: u32,
+) -> Result<Vec<LeasedTarget>, DbError> {
+    lease_in(
+        conn,
+        rollout_id,
+        active_limit,
+        lease,
+        scan_limit,
+        Scope::Checks,
+    )
+    .await
+}
+
+async fn lease_in(
+    conn: &mut PgConnection,
+    rollout_id: RolloutId,
+    active_limit: u64,
+    lease: Duration,
+    scan_limit: u32,
+    scope: Scope,
+) -> Result<Vec<LeasedTarget>, DbError> {
     // Its own transaction, never a savepoint: a caller's snapshot or locks
     // would break the shared claim's lock order.
     let mut tx = conn
@@ -109,10 +151,32 @@ pub async fn lease_targets(
         rollout_id,
         active_limit,
         held: Vec::new(),
-        scope: Scope::Any,
+        scope,
     };
     let leased = pplx_space_rollout_queue::claim(&mut claiming, lease, scan_limit).await;
     end_transaction(tx, leased.map_err(DbError::from)).await
+}
+
+/// Whether any of `rollout_id`'s items failed. Read apart from the claim,
+/// after the driver redrives its lapsed leases: failed is final, so the hold
+/// only lags a failure that lands after the read, from another controller's
+/// overlapping tick or from one of this claim's own checks, and at most that
+/// claim's first assignments get past it.
+pub async fn rollout_has_failed(
+    executor: impl Executor<'_>,
+    rollout_id: RolloutId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM firewall_rules_rollout_items
+             WHERE rollout_id = $1
+               AND phase = $2)"
+    ))
+    .bind(rollout_id)
+    .bind(ItemPhase::Failed.as_str())
+    .fetch_one(executor.into_sqlx())
+    .await?)
 }
 
 /// Lease one first assignment of the database's unfinished rollout for
@@ -129,16 +193,7 @@ pub async fn lease_first_canary(
     lease: Duration,
     scan_limit: u32,
 ) -> Result<Option<LeasedTarget>, DbError> {
-    let Some(rollout_id) = sqlx::query_scalar::<_, RolloutId>(sql!(
-        "SELECT id
-         FROM firewall_rules_rollouts
-         WHERE unfinished_slot IS NOT NULL
-           AND phase = $1"
-    ))
-    .bind(rollout_phase(HeaderPhase::Canary))
-    .fetch_optional(&mut *conn)
-    .await?
-    else {
+    let Some((rollout_id, HeaderPhase::Canary)) = unfinished_rollout(&mut *conn).await? else {
         return Ok(None);
     };
     let mut tx = conn
@@ -158,13 +213,45 @@ pub async fn lease_first_canary(
         .pop())
 }
 
+/// The database's unfinished rollout and its phase, if there is one. Read
+/// without a lock, so the phase may change at once; each verb rechecks it
+/// under its own.
+pub async fn unfinished_rollout(
+    executor: impl Executor<'_>,
+) -> Result<Option<(RolloutId, HeaderPhase)>, DbError> {
+    let Some((id, phase)) = sqlx::query_as::<_, (RolloutId, String)>(sql!(
+        "SELECT id, phase
+         FROM firewall_rules_rollouts
+         WHERE unfinished_slot IS NOT NULL"
+    ))
+    .fetch_optional(executor.into_sqlx())
+    .await?
+    else {
+        return Ok(None);
+    };
+    // The schema ties the slot to these phases.
+    let unfinished = [
+        HeaderPhase::Canary,
+        HeaderPhase::Rolling,
+        HeaderPhase::Paused,
+    ];
+    let phase = unfinished
+        .into_iter()
+        .find(|&unfinished| rollout_phase(unfinished) == phase)
+        .ok_or_else(|| {
+            sqlx::Error::Decode(format!("firewall rules rollout {id} has phase {phase:?}").into())
+        })?;
+    Ok(Some((id, phase)))
+}
+
 struct Claiming<'c> {
     tx: &'c mut PgConnection,
     rollout_id: RolloutId,
     active_limit: u64,
     /// What `held_elsewhere` read, for `candidates` to skip.
     held: Vec<uuid::Uuid>,
-    /// [`Scope::FirstCanary`] leases only a canary's first assignments.
+    /// [`Scope::FirstCanary`] leases only a canary's first assignments,
+    /// [`Scope::Checks`] only due checks.
     scope: Scope,
 }
 
@@ -199,7 +286,10 @@ impl ClaimStore for Claiming<'_> {
         .await?;
         // A canary's first claim found its rollout without a lock: this is
         // its only canary check.
-        let canary = canary.filter(|&canary| canary || self.scope == Scope::Any);
+        let canary = canary.filter(|&canary| match self.scope {
+            Scope::Any | Scope::Checks => true,
+            Scope::FirstCanary => canary,
+        });
         if canary == Some(true) && self.scope == Scope::FirstCanary {
             // Never failed, which is the later driver's call; the attempts stay.
             redrive(&mut *self.tx, self.rollout_id, u64::MAX, Scope::FirstCanary).await?;
@@ -287,7 +377,8 @@ impl ClaimStore for Claiming<'_> {
         // that's offline or not due still holds it. It counts: as an EXISTS,
         // the planner scans every rollout's items. `held` is excluded before
         // the limits, so it can't fill the scan; under the exclusive handoff
-        // lock it can only shrink.
+        // lock it can only shrink. A bound flag gates off the array a scope
+        // doesn't use, checked once before its scan.
         let (in_flight, due, first) =
             sqlx::query_as::<_, (i64, Vec<uuid::Uuid>, Vec<uuid::Uuid>)>(sql!(
                 "SELECT
@@ -300,7 +391,8 @@ impl ClaimStore for Claiming<'_> {
                            FROM (SELECT i.node_id
                                  FROM firewall_rules_rollout_items i
                                  JOIN node_status_snapshots nss ON nss.node_id = i.node_id
-                                 WHERE i.rollout_id = $1
+                                 WHERE $7
+                                   AND i.rollout_id = $1
                                    AND i.phase = $3
                                    AND i.issued_at IS NOT NULL
                                    AND i.next_check_at <= clock_timestamp()
@@ -313,7 +405,8 @@ impl ClaimStore for Claiming<'_> {
                      ARRAY(SELECT i.node_id
                            FROM firewall_rules_rollout_items i
                            JOIN node_status_snapshots nss ON nss.node_id = i.node_id
-                           WHERE i.rollout_id = $1
+                           WHERE $8
+                             AND i.rollout_id = $1
                              AND i.phase = $3
                              AND i.issued_at IS NULL
                              AND (NOT $4
@@ -333,15 +426,12 @@ impl ClaimStore for Claiming<'_> {
             .bind(canary)
             .bind(i64::from(scan_limit))
             .bind(&self.held)
+            // In canary a due check means one is issued, so there are no
+            // first assignments for it to crowd out.
+            .bind(self.scope != Scope::FirstCanary)
+            .bind(self.scope != Scope::Checks)
             .fetch_one(&mut *self.tx)
             .await?;
-        // In canary a due check means one is issued, so there are no first
-        // assignments for it to crowd out.
-        let due = if self.scope == Scope::Any {
-            due
-        } else {
-            Vec::new()
-        };
         Ok(Candidates {
             in_flight: u64::try_from(in_flight).unwrap_or(0),
             pending: due
@@ -574,12 +664,7 @@ pub async fn requeue(
         } => (0, Some(next_check_in.as_secs_f64()), error.as_deref()),
         Requeue::Wait { next_check_in } => (1, Some(next_check_in.as_secs_f64()), None),
     };
-    // As the schema's check allows: no NULs, which Postgres text can't hold,
-    // at most 4096 characters, and never empty.
-    let error = error.and_then(|error| {
-        let error: String = error.chars().filter(|c| *c != '\0').take(4096).collect();
-        (!error.is_empty()).then_some(error)
-    });
+    let error = error.and_then(stored_error);
     let requeued = sqlx::query(sql!(
         "UPDATE firewall_rules_rollout_items
          SET phase = $4,
@@ -608,6 +693,53 @@ pub async fn requeue(
     .await?
     .rows_affected();
     Ok(requeued == 1)
+}
+
+/// `error` as the schema's check allows it: no NULs, which Postgres text can't
+/// hold, at most 4096 characters, and never empty.
+fn stored_error(error: &str) -> Option<String> {
+    let error: String = error.chars().filter(|c| *c != '\0').take(4096).collect();
+    (!error.is_empty()).then_some(error)
+}
+
+/// End `target`'s live lease by failing its item, unscheduling its check and
+/// keeping its attempts and issuance; `error` becomes its `last_error`. Any
+/// lease, of any rollout, finished or not, as for [`requeue`]. `false` when
+/// the token no longer holds the item or its lease lapsed on the database
+/// clock, in which case nothing changes: a lapsed lease is left to
+/// [`redrive_expired`]. It locks only the item row.
+pub async fn fail_target(
+    executor: impl Executor<'_>,
+    target: &LeasedTarget,
+    error: &str,
+) -> Result<bool, DbError> {
+    // One statement, as a requeue: a writer that changes the row while this
+    // waits for it makes Postgres recheck the fence, and one that only locks
+    // it hands the item to nobody, so a clock read before the wait is enough
+    // to end the lease.
+    let failed = sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items
+         SET phase = $4,
+             last_error = $6,
+             next_check_at = NULL,
+             lease_token = NULL,
+             lease_expires_at = NULL
+         WHERE rollout_id = $1
+           AND node_id = $2
+           AND phase = $5
+           AND lease_token = $3
+           AND lease_expires_at > clock_timestamp()"
+    ))
+    .bind(target.rollout_id)
+    .bind(target.node_id)
+    .bind(target.lease_token)
+    .bind(ItemPhase::Failed.as_str())
+    .bind(ItemPhase::InFlight.as_str())
+    .bind(stored_error(error))
+    .execute(executor.into_sqlx())
+    .await?
+    .rows_affected();
+    Ok(failed == 1)
 }
 
 /// Return `rollout_id`'s items whose leases lapsed on the database clock to

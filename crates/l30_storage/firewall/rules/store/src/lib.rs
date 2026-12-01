@@ -14,12 +14,15 @@
 //! [`start_rollout`] saves a reviewed revision and the nodes it targets
 //! without adopting it.
 //!
-//! [`lease_targets`] leases a rollout's saved targets to a controller under
-//! the shared queue's rules ([`pplx_space_rollout_queue`]); [`renew_lease`],
-//! [`requeue`] and [`redrive_expired`] keep or end the lease.
+//! [`unfinished_rollout`] finds the rollout a controller drives.
+//! [`lease_targets`] leases its saved targets to the controller under the
+//! shared queue's rules ([`pplx_space_rollout_queue`]); [`lease_checks`]
+//! leases only their due checks, while [`rollout_has_failed`]. [`renew_lease`],
+//! [`requeue`], [`fail_target`] and [`redrive_expired`] keep or end the lease.
 //! [`issue_first_assignment`] issues a leased target's first assignment with
 //! its node's wakeup. [`lease_first_canary`] and [`issue_canary_and_release`]
-//! do both for a canary's one target, leaving it pending once issued.
+//! do both for a canary's one target, leaving it pending once issued;
+//! [`issue_and_release`] issues and releases a rolling target.
 //!
 //! [`open_round`] asks an issued target's node to verify that assignment,
 //! with its wakeup. [`fetch_instructions`] reads one node's assignment and
@@ -30,7 +33,6 @@
 use std::fmt;
 
 use pplx_space_postgres_pool::{DbError, Tx};
-use pplx_space_rollout_queue::HeaderPhase;
 
 mod check;
 mod fetch;
@@ -45,13 +47,14 @@ mod start;
 pub use check::{Check, CheckPolicy, Evidence, RecheckWakeup, Verdict, Wait, check_target};
 pub use fetch::{Assignment, NodeInstructions, PendingRound, fetch_instructions};
 pub use issue::{
-    Issuance, Refusal, Stamp, Wakeup, issue_canary_and_release, issue_first_assignment,
+    Issuance, Refusal, Stamp, Wakeup, issue_and_release, issue_canary_and_release,
+    issue_first_assignment,
 };
 pub use lease::{
-    LeasedTarget, Requeue, Work, lease_first_canary, lease_targets, redrive_expired, renew_lease,
-    requeue,
+    LeasedTarget, Requeue, Work, fail_target, lease_checks, lease_first_canary, lease_targets,
+    redrive_expired, renew_lease, requeue, rollout_has_failed, unfinished_rollout,
 };
-pub use pplx_space_rollout_queue::{MAX_LEASE, RedriveReport, clamp_lease};
+pub use pplx_space_rollout_queue::{HeaderPhase, MAX_LEASE, RedriveReport, clamp_lease};
 pub use read::{StoredStateError, read_adopted};
 pub use report::{
     Acceptance, Census, CensusGap, Failure, InvalidReport, REPORT_MAX_AGE, Report, ReportRefusal,
@@ -122,12 +125,13 @@ impl ItemPhase {
     }
 }
 
-/// Which verbs a statement serves: all of them, or only
-/// [`lease_first_canary`] and [`issue_canary_and_release`].
+/// Which lease verbs a statement serves: [`lease_targets`] and
+/// [`redrive_expired`], only [`lease_first_canary`], or only [`lease_checks`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Scope {
     Any,
     FirstCanary,
+    Checks,
 }
 
 /// Commit on `Ok`, roll back otherwise, so a verb's locks end with it rather
