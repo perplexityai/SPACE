@@ -779,8 +779,26 @@ mod cold_copy_tests {
             .await
             .unwrap_err();
 
-        // A fresh snapshot of an unreachable node: a failed create records it
-        // `unavailable` along with unreachable.
+        // A fresh snapshot of an unreachable node still reporting `ready`, so
+        // only the reachability check refuses it. The failed-create writer
+        // records reachability and status as its caller passes them.
+        pplx_space_node_status_store::create_failure::record_create_failure(
+            &db.pool,
+            node_id,
+            false,
+            "worker is unreachable",
+            3600,
+            "ready",
+        )
+        .await
+        .unwrap();
+        substrate
+            .select_ready_worker_node_api_target()
+            .await
+            .unwrap_err();
+
+        // The same, as a failed create records it: `unavailable` along with
+        // unreachable.
         pplx_space_node_status_store::create_failure::record_create_failure(
             &db.pool,
             node_id,

@@ -544,8 +544,11 @@ pub(crate) async fn seed_sandbox(
 
 /// Create `seed`'s row on `connection`, inside its open transaction, through
 /// the writers that leave a sandbox in its lifecycle. A create inserts it
-/// `creating` and unplaced (`restoring` when it restores a snapshot), and a
-/// Kubernetes pod scheduled meanwhile records its node; otherwise the create
+/// `creating` and unplaced (`restoring` when it restores a snapshot). A
+/// `creating` row on a node has the node the create landed on recorded as its
+/// active node only (`record_created_placement`, leaving the placement unplaced
+/// and no target node); a `restoring` row on a node has a Kubernetes pod's node
+/// recorded as its active and target node, `on_node`. Otherwise the create
 /// finishes it at its placement, `started`, or `failed` when the substrate
 /// reported a failure. From `started`, a stop or pause stamps its action's
 /// lifecycle, a suspend stamps `suspended` as a Direct suspend does (on a
@@ -555,10 +558,9 @@ pub(crate) async fn seed_sandbox(
 /// quarantine hold marks it `quarantined`, a node's activation rollback returns
 /// it to `created`, and a node census that omits a Direct row tombstones it
 /// `deleted`. The hold needs the row on a node; the rollback and the census
-/// start from one and leave the row unplaced. Only a `creating` or `restoring`
-/// row records a Kubernetes pod's node, so a row the create finishes on a node
-/// has no `target_node_id`, and a `created` row keeps the node it rolled back
-/// from as its `target_node_id`.
+/// start from one and leave the row unplaced. A row the create finishes on a
+/// node has no `target_node_id`, and a `created` row keeps the node it rolled
+/// back from as its `target_node_id`.
 pub(crate) async fn seed_sandbox_in(
     connection: &mut sqlx::PgConnection,
     seed: SandboxSeed<'_>,
@@ -601,12 +603,21 @@ pub(crate) async fn seed_sandbox_in(
             return Err("a creating or restoring row on a node names its node".into());
         }
         if let Some(node_id) = seed.placement.active_node_id() {
-            pplx_space_sandbox_store::wake::record_pod_node_placement(
-                &mut *connection,
-                seed.id,
-                node_id,
-            )
-            .await?;
+            if restores {
+                pplx_space_sandbox_store::wake::record_pod_node_placement(
+                    &mut *connection,
+                    seed.id,
+                    node_id,
+                )
+                .await?;
+            } else {
+                pplx_space_sandbox_store::create::record_created_placement(
+                    &mut *connection,
+                    seed.id,
+                    node_id,
+                )
+                .await?;
+            }
         }
         return check_seeded(connection, seed).await;
     }
