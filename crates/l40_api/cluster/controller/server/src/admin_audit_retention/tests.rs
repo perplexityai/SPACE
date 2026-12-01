@@ -80,9 +80,8 @@ async fn store_prunes_expired_audit_events() -> TestResult {
         return Ok(());
     };
     let store = AdminAuditRetentionStore::new(db.pool.clone());
-    insert_backdated_audit_event(&db.pool, "GET", "/old", 40).await?;
-    // A day old: a cutoff shortened to a day would delete it too.
-    insert_backdated_audit_event(&db.pool, "DELETE", "/recent", 1).await?;
+    insert_audit_event(&db.pool, "GET", "/old", 40).await?;
+    insert_audit_event(&db.pool, "DELETE", "/recent", 1).await?;
 
     let report = store
         .prune_audit_events(Duration::from_secs(30 * 24 * 60 * 60), 100, 100)
@@ -101,10 +100,9 @@ async fn store_caps_audit_events_by_newest_rows() -> TestResult {
         return Ok(());
     };
     let store = AdminAuditRetentionStore::new(db.pool.clone());
-    // Each insert commits on its own, so each is stamped later than the last.
-    insert_audit_event(&db.pool, "DELETE", "/oldest").await?;
-    insert_audit_event(&db.pool, "POST", "/middle").await?;
-    insert_audit_event(&db.pool, "PATCH", "/newest").await?;
+    insert_audit_event(&db.pool, "DELETE", "/oldest", 3).await?;
+    insert_audit_event(&db.pool, "POST", "/middle", 2).await?;
+    insert_audit_event(&db.pool, "PATCH", "/newest", 1).await?;
 
     let report = store
         .prune_audit_events(Duration::from_secs(90 * 24 * 60 * 60), 2, 100)
@@ -120,32 +118,7 @@ async fn store_caps_audit_events_by_newest_rows() -> TestResult {
     Ok(())
 }
 
-/// An event as the admin gate records it, stamped now.
-async fn insert_audit_event(pool: &PgPool, method: &str, path: &str) -> Result<(), sqlx::Error> {
-    pplx_space_admin_audit_store::insert(
-        pool,
-        pplx_space_admin_audit_store::NewAdminAuditEvent {
-            id: Uuid::now_v7(),
-            actor_user_id: pplx_space_accounts::UserId::new(),
-            actor_org_id: pplx_space_accounts::OrgId::new(),
-            actor_email: "admin@example.test",
-            method,
-            path,
-            status_code: 200,
-            success: true,
-            duration_ms: 1,
-            target_org_id: None,
-            target_type: None,
-            target_id: None,
-            target_user_id: None,
-        },
-    )
-    .await
-    .map_err(sqlx::Error::from)
-}
-
-/// An event recorded `age_days` ago, which only time passing produces.
-async fn insert_backdated_audit_event(
+async fn insert_audit_event(
     pool: &PgPool,
     method: &str,
     path: &str,
