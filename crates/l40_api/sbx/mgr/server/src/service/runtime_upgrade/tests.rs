@@ -1726,35 +1726,122 @@ async fn a_suspended_sandbox_needs_memory_loss_consent() {
 }
 
 /// A cleanup the fence refuses is refused before the staged disk is
-/// finished, when the row records its completion while it is still
-/// suspended, as a durable cleanup's persisted intent leaves it.
+/// finished, whether the row records its completion while it is still
+/// suspended, as a durable cleanup's persisted intent leaves it, or only an
+/// outstanding cleanup episode owns the row: a pool clone whose disposal was
+/// quarantined keeps its `delete_pool_clone` episode with no row intent.
 #[tokio::test]
 async fn a_cleanup_is_refused_before_the_staged_disk_is_finished() {
-    let h = harness(SandboxState::Suspended);
-    seeded(
-        crate::db::set_cleanup_intent(
-            &h.db.lock().unwrap(),
-            &h.sandbox_id,
-            true,
-            crate::db::CleanupCompletion::MarkSuspended,
+    for seed in ["row intent", "episode only"] {
+        let h = harness(SandboxState::Suspended);
+        if seed == "row intent" {
+            seeded(
+                crate::db::set_cleanup_intent(
+                    &h.db.lock().unwrap(),
+                    &h.sandbox_id,
+                    true,
+                    crate::db::CleanupCompletion::MarkSuspended,
+                )
+                .unwrap(),
+                "set_cleanup_intent",
+            );
+            assert!(h.row().state.is_unowned(SandboxState::Suspended));
+        } else {
+            quarantine_pool_clone_disposal(&h.db.lock().unwrap(), &h.sandbox_id);
+            let row = h.row();
+            assert!(
+                row.state.is_unowned(SandboxState::Quarantined) && row.cleanup_completion.is_none(),
+                "only the episode owns the row: {}",
+                row.state
+            );
+        }
+        let operation_id = operation();
+
+        let error = h
+            .upgrader
+            .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Started))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code(), tonic::Code::Unavailable, "{seed}: {error}");
+        assert!(error.message().contains("cleanup owns"), "{seed}: {error}");
+        assert_eq!(h.fake.calls(), ["exclude", "release unfenced"], "{seed}");
+        assert_eq!(h.fake.completed.load(Ordering::SeqCst), 0, "{seed}");
+        assert_eq!(h.record(operation_id), None, "{seed}");
+    }
+}
+
+/// Replace `sandbox_id`'s row with a pool clone whose create was interrupted
+/// and whose disposal cleanup was quarantined, through the writers that leave
+/// it: the clone's insert with its `delete_pool_clone` episode, the episode's
+/// cleanup request, and the quarantine that clears the row's intent but keeps
+/// a pool clone's disposal episode.
+fn quarantine_pool_clone_disposal(db: &crate::db::Connection, sandbox_id: &str) {
+    crate::db::delete_sandbox(db, sandbox_id).unwrap();
+    let parsed: SandboxId = sandbox_id.parse().unwrap();
+    let episode_id = SandboxCleanupEpisodeId::new();
+    crate::db::insert_sandbox_with_cleanup_episode_and_route_evidence(
+        db,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id: sandbox_id,
+            uuid8: &pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(parsed),
+            state: SandboxState::Creating.into(),
+            template: "seed",
+            template_hash: Some("hash"),
+            user: &pplx_space_accounts::SandboxOwner::parse("user").unwrap(),
+            runtime: "fc",
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: Some("seed"),
+            volume_encryption: false,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+        crate::db::CleanupEpisodeSpec {
+            id: episode_id,
+            completion: crate::db::CleanupCompletion::DeletePoolClone,
+            keep_filesystem: false,
+            entered_from_state: None,
+            activation_state: SandboxState::Creating,
+            execution_generation: None,
+            activation_attempt_id: None,
+        },
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    crate::db::request_cleanup_episode(
+        db,
+        sandbox_id,
+        episode_id,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::CreateInterrupted,
+        "pool clone create interrupted",
+    )
+    .unwrap();
+    assert!(
+        crate::db::quarantine_cleanup_episode_for_job(
+            db,
+            sandbox_id,
+            episode_id,
+            "disposal evidence unsafe",
+            None,
         )
         .unwrap(),
-        "set_cleanup_intent",
+        "the disposal cleanup is quarantined"
     );
-    assert!(h.row().state.is_unowned(SandboxState::Suspended));
-    let operation_id = operation();
-
-    let error = h
-        .upgrader
-        .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Started))
-        .await
-        .unwrap_err();
-
-    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
-    assert!(error.message().contains("cleanup owns"), "{error}");
-    assert_eq!(h.fake.calls(), ["exclude", "release unfenced"]);
-    assert_eq!(h.fake.completed.load(Ordering::SeqCst), 0);
-    assert_eq!(h.record(operation_id), None);
+    assert!(
+        crate::db::cleanup_episode(db, sandbox_id)
+            .unwrap()
+            .is_some(),
+        "the pool clone keeps its disposal episode"
+    );
 }
 
 #[tokio::test]
