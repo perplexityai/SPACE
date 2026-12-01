@@ -60,6 +60,49 @@ async fn an_unpolled_clone_holds_no_connection() {
     );
 }
 
+/// Requests waiting on a full channel buffer must each get a slot in turn.
+/// The balanced channel starts with no endpoint, so its buffer fills and the
+/// rest of the requests wait for a slot. Once the endpoint arrives, every
+/// waiter has to be served, including when they outnumber the buffer's slots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_waiting_on_a_full_buffer_all_complete() {
+    // tonic's balanced-channel buffer, one request held by its worker, and more
+    // waiters than slots.
+    const BUFFER: usize = 1024;
+    const REQUESTS: usize = 1 + 2 * BUFFER + 100;
+
+    let (addr, _connections) = serve_health().await;
+    let (channel, endpoints) = tonic::transport::Channel::balance_channel(1);
+    let client = HealthClient::new(RotatingChannel::from_channel("test", channel));
+
+    let requests: Vec<_> = (0..REQUESTS)
+        .map(|_| {
+            let mut client = client.clone();
+            tokio::spawn(async move { check(&mut client).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let endpoint = Endpoint::from_shared(format!("http://{addr}")).expect("endpoint");
+    endpoints
+        .send(tonic::transport::channel::Change::Insert(addr, endpoint))
+        .await
+        .expect("insert endpoint");
+
+    let completed = tokio::time::timeout(Duration::from_secs(10), async {
+        for request in requests {
+            request
+                .await
+                .expect("request task")
+                .expect("request succeeds");
+        }
+    })
+    .await;
+    assert!(
+        completed.is_ok(),
+        "requests waiting on the full buffer never completed"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_channel_without_an_age_never_redials() {
     let (addr, connections) = serve_health().await;
