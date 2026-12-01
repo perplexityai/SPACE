@@ -1871,11 +1871,6 @@ impl SandboxManagerService {
         artifact_kind: ArtifactKind,
         disk_storage_class: Option<crate::proto::ForkDiskStorageClass>,
     ) -> Result<Response<crate::proto::CreateSnapshotResponse>, Status> {
-        if artifact_kind != ArtifactKind::Disk {
-            return Err(Status::unimplemented(
-                "durable full snapshot publication is reserved for rich runtime capture",
-            ));
-        }
         let identity = req.creation_identity.as_ref().ok_or_else(|| {
             Status::invalid_argument(
                 "creation_identity is required for a durable artifact snapshot source",
@@ -1900,12 +1895,13 @@ impl SandboxManagerService {
         let destination_storage =
             crate::snapshot_upload::SnapshotUploadConfig::from_uri(&source.destination_storage_uri)
                 .map_err(|_| Status::invalid_argument("invalid destination_storage_uri"))?;
-        let destination_origin = durable_copy_destination_origin(source.destination_origin)?;
-        if disk_storage_class.is_some() && destination_origin != ArtifactOrigin::Fork {
-            return Err(Status::invalid_argument(
-                "classed durable copies require a fork destination",
-            ));
-        }
+        let mode = durable_copy_mode(
+            artifact_kind,
+            source.destination_origin,
+            source_sandbox_id,
+            destination_sandbox_id,
+            disk_storage_class,
+        )?;
         if !source_storage.same_store(&destination_storage) {
             return Err(Status::invalid_argument(
                 "snapshot source and destination must use the same object store",
@@ -1918,17 +1914,26 @@ impl SandboxManagerService {
                 "snapshot source and destination prefixes must differ",
             ));
         }
+        // The replaced location is later deleted recursively, so a replica
+        // must not sit inside it or contain it.
+        if matches!(mode, crate::service::fork_artifact::CopyMode::FullReplica)
+            && (req.r#type != crate::proto::SnapshotType::Full as i32
+                || prefixes_nest(&source_storage.key_prefix, &destination_storage.key_prefix))
+        {
+            return Err(Status::invalid_argument(
+                "a full replica needs an explicit FULL type and a disjoint destination prefix",
+            ));
+        }
 
         crate::service::fork_artifact::copy_objects(
             self,
             crate::service::fork_artifact::CopyObjectsRequest {
                 operation_id,
                 source_sandbox_id,
-                target_sandbox_id: destination_sandbox_id,
+                mode,
                 source: &source_storage,
                 destination: &destination_storage,
                 destination_storage_uri: source.destination_storage_uri.clone(),
-                destination_origin,
                 disk_storage_class,
             },
         )
@@ -2142,6 +2147,55 @@ impl SandboxManagerService {
             }
         }
     }
+}
+
+/// A durable disk copy projects a fork disk. A durable full copy is only a
+/// classed replica of a suspend snapshot for its own sandbox; workers before
+/// this mode refuse every full copy, so a replica never degrades into a
+/// projection.
+fn durable_copy_mode(
+    artifact_kind: ArtifactKind,
+    destination_origin: i32,
+    source_sandbox_id: SandboxId,
+    destination_sandbox_id: SandboxId,
+    disk_storage_class: Option<crate::proto::ForkDiskStorageClass>,
+) -> Result<crate::service::fork_artifact::CopyMode, Status> {
+    use crate::service::fork_artifact::CopyMode;
+    if artifact_kind == ArtifactKind::Full {
+        let replica = disk_storage_class.is_some()
+            && destination_origin == crate::proto::ArtifactOrigin::Suspend as i32
+            && destination_sandbox_id == source_sandbox_id;
+        return if replica {
+            Ok(CopyMode::FullReplica)
+        } else {
+            Err(Status::unimplemented(
+                "durable full copies are classed replicas of a sandbox's own suspend snapshot",
+            ))
+        };
+    }
+    let destination_origin = durable_copy_destination_origin(destination_origin)?;
+    if disk_storage_class.is_some() && destination_origin != ArtifactOrigin::Fork {
+        return Err(Status::invalid_argument(
+            "classed durable copies require a fork destination",
+        ));
+    }
+    Ok(CopyMode::DiskProjection {
+        target_sandbox_id: destination_sandbox_id,
+        destination_origin,
+    })
+}
+
+/// Whether one key prefix equals or contains the other, on `/` boundaries.
+fn prefixes_nest(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim_matches('/'), b.trim_matches('/'));
+    let within = |inner: &str, outer: &str| {
+        outer.is_empty()
+            || inner == outer
+            || inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    within(a, b) || within(b, a)
 }
 
 fn durable_copy_destination_origin(value: i32) -> Result<ArtifactOrigin, Status> {
