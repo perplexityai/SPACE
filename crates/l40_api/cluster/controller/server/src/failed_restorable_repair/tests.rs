@@ -638,16 +638,25 @@ async fn f4_authoritative_state_races_skip() -> TestResult {
 
     let active_execution = FailedSandboxSpec::repairable(SandboxId::new());
     let observed_state = FailedSandboxSpec::repairable(SandboxId::new());
+    let foreign_observed = FailedSandboxSpec::repairable(SandboxId::new());
+    let moved_control = FailedSandboxSpec::repairable(SandboxId::new());
     let lifecycle_change = FailedSandboxSpec::repairable(SandboxId::new());
     insert_failed_sandbox(&db.pool, &active_execution).await?;
     let observed_node_id = insert_failed_sandbox(&db.pool, &observed_state)
         .await?
         .node_id;
+    let foreign_node_id = insert_failed_sandbox(&db.pool, &foreign_observed)
+        .await?
+        .node_id;
+    insert_failed_sandbox(&db.pool, &moved_control).await?;
     insert_failed_sandbox(&db.pool, &lifecycle_change).await?;
 
     let store = RepairDbStore::new(db.pool.clone());
-    let candidates = store.list_candidates(100, None, min_age()).await?;
-    assert_eq!(candidates.len(), 3);
+    let all = store.list_candidates(100, None, min_age()).await?;
+    let (controls, candidates): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|candidate| candidate.sandbox_id == moved_control.sandbox_id);
+    assert_eq!(candidates.len(), 4);
 
     // A wake claims a new execution generation after the listing.
     insert_creating_claim(
@@ -672,7 +681,38 @@ async fn f4_authoritative_state_races_skip() -> TestResult {
         None,
     )
     .await?;
+    // The sandbox's node publishes it `started`, then its pod lands on
+    // another node: the old node's observation stays until the publish fence
+    // and the observed-state GC catch up, so the assigned sandbox carries a
+    // live observation from a node it is no longer on.
+    register_ready_node(&db.pool, foreign_node_id, "10.1.0.201").await?;
+    publish_observed(
+        &db.pool,
+        foreign_node_id,
+        foreign_observed.sandbox_id,
+        "started",
+        None,
+    )
+    .await?;
+    for (sandbox_id, address) in [
+        (foreign_observed.sandbox_id, "10.1.0.202"),
+        (moved_control.sandbox_id, "10.1.0.203"),
+    ] {
+        let new_node_id = NodeId::new();
+        register_ready_node(&db.pool, new_node_id, address).await?;
+        record_pod_node_placement(&mut *db.pool.acquire().await?, sandbox_id, new_node_id).await?;
+    }
     mark_deleting(&mut *db.pool.acquire().await?, lifecycle_change.sandbox_id).await?;
+
+    // The same move with no observation leaves the row repairable, so the
+    // foreign observation is what refuses it.
+    let [control] = controls.as_slice() else {
+        return Err("the moved control is listed once".into());
+    };
+    assert_eq!(
+        store.revert_failed_to_suspended(control, min_age()).await?,
+        ApplyOutcome::RevertedToSuspended
+    );
 
     for candidate in &candidates {
         let outcome = store
