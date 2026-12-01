@@ -828,7 +828,22 @@ fn activation_rejection_kinds_requeue_as_their_kind_says() {
             ActivationRejectionKind::NoFreeSlot,
             PublicOperationRequeueReason::TransientFailure,
         ),
+        (
+            ActivationRejectionKind::UnscheduledPodBacklog,
+            PublicOperationRequeueReason::TransientFailure,
+        ),
+        (
+            ActivationRejectionKind::LiveCap,
+            PublicOperationRequeueReason::TransientFailure,
+        ),
     ] {
+        match kind {
+            ActivationRejectionKind::RateLimited
+            | ActivationRejectionKind::EmptyCluster
+            | ActivationRejectionKind::NoFreeSlot
+            | ActivationRejectionKind::UnscheduledPodBacklog
+            | ActivationRejectionKind::LiveCap => {}
+        }
         let result = controller_error_result(
             &op,
             kind.controller_error("refused".to_string(), Some(hint)),

@@ -32,6 +32,7 @@ mod runtime_upgrade_dispatch;
 mod slot_headroom;
 mod stopped_start_stale_pod;
 mod substrate_scope;
+mod unscheduled_backlog;
 
 mod kubernetes_tests {
 

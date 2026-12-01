@@ -108,6 +108,7 @@ _DURATION_SECONDS = {
         "local.telemetry_reaches_local_backends": 75,
         "local.template_startup_recovery_decision_table": 18,
         "local.unanswered_template_deleted_after_wait": 104,
+        "local.unscheduled_pod_backlog_sheds_cold_creates": 45,
         "local.warm_pool_policy_follows_new_release": 56,
         "network_policy.v1_cidr_allow": 6,
         "network_policy.v1_cidr_deny": 6,

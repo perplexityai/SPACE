@@ -65,6 +65,9 @@ CAPACITY_LIMIT_MESSAGE = "Server capacity limit:"
 # The slot check's own refusal (`check_network_slot_headroom`), told apart
 # from the empty-cluster guard's by the rest of its message.
 NO_FREE_SLOT_MESSAGE = "Server capacity limit: no eligible sandbox node has a free sandbox slot"
+UNSCHEDULED_BACKLOG_MESSAGE = (
+    "Server capacity limit: too many sandbox pods are waiting to be scheduled"
+)
 
 # The limiter env a smoke may write on the public API Deployment, and nothing
 # else. `enable` refuses anything outside it before kubectl runs. The store's
@@ -78,6 +81,9 @@ LIMITER_ENV_KEYS: tuple[str, ...] = (
     "SPACE_CLUSTER_ACTIVATION_ADMISSION_ENABLED",
     "SPACE_CLUSTER_ACTIVATION_ADMISSION_BURST",
     "SPACE_CLUSTER_ACTIVATION_ADMISSION_REFILL_RPS",
+    "SPACE_CLUSTER_ACTIVATION_ADMISSION_SLOT_CHECK_ENABLED",
+    "SPACE_CLUSTER_ACTIVATION_ADMISSION_MAX_UNSCHEDULED_PODS",
+    "SPACE_CLUSTER_ACTIVATION_ADMISSION_UNSCHEDULED_POD_MAX_STALE_SECS",
     "SPACE_API_CLIENT_CONCURRENCY_MODE",
     "SPACE_API_CLIENT_CONCURRENCY_MAX_PER_CLIENT",
     "SPACE_API_CLIENT_CONCURRENCY_KNOWN_CLIENTS",
@@ -86,15 +92,14 @@ LIMITER_ENV_KEYS: tuple[str, ...] = (
     "SPACE_NATIVE_INLINE_MAX_CONCURRENT",
     "SPACE_NATIVE_INLINE_TEST_HOLD_SECS",
     "SPACE_NATIVE_INLINE_TEST_RELEASE_FILE",
-    # The attribution, live-cap and slot-check switches. Listed here so the
-    # same capture-and-restore and the same Lease record cover them: a build
-    # that does not know a key ignores it, so writing one costs nothing on a
-    # cluster without the capability, while leaving it off the list would mean
-    # a second uncaptured write with no orphan repair behind it.
+    # The attribution and live-cap switches. Listed here so the same
+    # capture-and-restore and the same Lease record cover them: a build that
+    # does not know a key ignores it, so writing one costs nothing on a cluster
+    # without the capability, while leaving it off the list would mean a second
+    # uncaptured write with no orphan repair behind it.
     "SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED",
     "SPACE_API_CLIENT_LIVE_CAP_PER_CLIENT",
     "SPACE_API_CLIENT_LIVE_CAP_UNKNOWN",
-    "SPACE_CLUSTER_ACTIVATION_ADMISSION_SLOT_CHECK_ENABLED",
 )
 # The isolation rounds need more allowlisted ids, a noisy and a control id
 # for each of the two rounds. Only an id in
@@ -231,10 +236,15 @@ def limiter_tightenings(env: Mapping[str, str | None]) -> list[str]:
         ):
             tightened.append(f"{refill_key}={env.get(refill_key)}")
     # Off by default, and checked outside the bucket's switch: the API runs the
-    # slot check on a cold create even with the bucket disabled.
+    # slot check and unscheduled-pod backlog gate on a cold create even with the
+    # bucket disabled.
     slot_key = "SPACE_CLUSTER_ACTIVATION_ADMISSION_SLOT_CHECK_ENABLED"
     if (env.get(slot_key) or "").strip().lower() in _ENV_TRUTHY:
         tightened.append(f"{slot_key}={env.get(slot_key)}")
+    backlog_key = "SPACE_CLUSTER_ACTIVATION_ADMISSION_MAX_UNSCHEDULED_PODS"
+    backlog_raw = (env.get(backlog_key) or "").strip()
+    if re.fullmatch(r"\+?[0-9]+", backlog_raw) and 0 < int(backlog_raw) <= _U64_MAX:
+        tightened.append(f"{backlog_key}={env.get(backlog_key)}")
     mode = env.get("SPACE_API_CLIENT_CONCURRENCY_MODE")
     if (mode or "").strip().lower() == "enforce":
         tightened.append(f"SPACE_API_CLIENT_CONCURRENCY_MODE={mode}")
@@ -255,18 +265,29 @@ def is_slot_shortage(outcome: LimiterProbeOutcome) -> bool:
     )
 
 
+def is_unscheduled_backlog(outcome: LimiterProbeOutcome) -> bool:
+    """True for the pre-admission unscheduled-pod backlog 503."""
+
+    return outcome.status == 503 and outcome.message.startswith(UNSCHEDULED_BACKLOG_MESSAGE)
+
+
 def create_uncertain(outcome: LimiterProbeOutcome) -> bool:
     """A create whose answer can't say whether it left a sandbox behind.
 
-    No answer at all, a 5xx other than the pre-admission slot-shortage 503 (for
-    example a gateway error or a post-start fetch failure), or a success that
-    carried no id: any of them may have committed, so the sweep has to reconcile
-    by metadata. None counts as admission evidence, which takes an id.
+    No answer at all, a 5xx other than the pre-admission slot-shortage or
+    unscheduled-backlog 503 (for example a gateway error or a post-start fetch
+    failure), or a success that carried no id: any of them may have committed,
+    so the sweep has to reconcile by metadata. None counts as admission
+    evidence, which takes an id.
     """
 
     return not outcome.sandbox_id and (
         outcome.status == 0
-        or (outcome.status >= 500 and not is_slot_shortage(outcome))
+        or (
+            outcome.status >= 500
+            and not is_slot_shortage(outcome)
+            and not is_unscheduled_backlog(outcome)
+        )
         or 200 <= outcome.status < 300
     )
 
@@ -644,6 +665,7 @@ class RateLimiterAssertions:
         overrides = {
             "SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED": str(client_attribution).lower(),
             "SPACE_CLUSTER_ACTIVATION_ADMISSION_SLOT_CHECK_ENABLED": "false",
+            "SPACE_CLUSTER_ACTIVATION_ADMISSION_MAX_UNSCHEDULED_PODS": "0",
             **dict.fromkeys(_LIVE_CAP_KEYS, "0"),
         }
         self._control.set_public_api_env(
@@ -2469,6 +2491,7 @@ class RateLimiterAssertions:
             or is_limiter_rejection(o, PER_CLIENT_LIMIT_MESSAGE)
             or is_limiter_rejection(o, LIVE_CAP_MESSAGE)
             or (o.status == 503 and o.message.startswith(NO_FREE_SLOT_MESSAGE))
+            or is_unscheduled_backlog(o)
         ]
         histogram = status_histogram(outcomes)
         self._fixture.record("default_config_statuses", histogram)

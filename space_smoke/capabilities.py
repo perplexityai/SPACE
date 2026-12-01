@@ -582,6 +582,7 @@ class RateLimitProbe(Protocol):
         client_id: str,
         timeout: float,
         gate: Callable[[], None] | None = None,
+        api_url: str | None = None,
     ) -> LimiterProbeOutcome: ...
 
     def kill_matching(
@@ -601,6 +602,14 @@ class RateLimitProbe(Protocol):
     def kill_sandbox(self, sandbox_id: str) -> None:
         """ECW kill of one bare sandbox uuid, not-found counting as done."""
         ...
+
+    def list_pages(
+        self,
+        metadata: Mapping[str, str],
+        *,
+        limit: int,
+        max_pages: int,
+    ) -> EcwSandboxPages: ...
 
 
 class RateLimiterControl(Protocol):
@@ -735,6 +744,91 @@ class RateLimiterControl(Protocol):
 
     def wait_redis_rollout(self, *, timeout: float, shared_deadline: bool = False) -> None:
         """`shared_deadline=True`: `timeout` bounds the rollout and its record clear together."""
+        ...
+
+
+class UnscheduledPodBacklogControl(Protocol):
+    """Kind-only operations for the unscheduled-pod backlog circuit-breaker scenario.
+
+    The public API's admission env and paused control-plane scheduler nodes
+    share the public-API mutation Lease so an interrupted run repairs both
+    before the next Kind scenario starts.
+    """
+
+    def acquire_public_api_mutation(self) -> Callable[[], None]: ...
+
+    def public_api_env(self, keys: Sequence[str]) -> dict[str, str | None]: ...
+
+    def set_public_api_env(self, overrides: Mapping[str, str]) -> None: ...
+
+    def restore_public_api_env(
+        self,
+        standing: Mapping[str, str | None],
+        *,
+        rollout_timeout: float = 240,
+        shared_deadline: bool = False,
+    ) -> None: ...
+
+    def wait_public_api_ready(self, *, timeout: float) -> None: ...
+
+    def control_plane_nodes(self) -> list[str]:
+        """Control-plane nodes hosting `kube-scheduler` (`node-role.kubernetes.io/control-plane`)."""
+        ...
+
+    def public_api_pod_names(self) -> list[str]:
+        """Ready, non-deleting `space-api` pod names serving the public API Deployment."""
+        ...
+
+    def open_public_api_pod_forward(
+        self, pod_name: str
+    ) -> tuple[str, Callable[[], None]]:
+        """Forward an ephemeral loopback port to `pod_name:8080`, returning `(api_url, close)`."""
+        ...
+
+    def pause_kube_scheduler(self, nodes: Sequence[str]) -> None:
+        """SIGSTOP `kube-scheduler` on `nodes` after recording all paused nodes on the Lease."""
+        ...
+
+    def resume_kube_scheduler(self, nodes: Sequence[str]) -> None:
+        """SIGCONT `kube-scheduler` on `nodes` and remove resumed nodes from the Lease record."""
+        ...
+
+    def unscheduled_sandbox_pods(self) -> dict[str, str]:
+        """`pod_name -> sandbox_id` for `space-api`-managed pods counted as unscheduled backlog."""
+        ...
+
+    def watch_managed_sandbox_pods(self) -> SandboxPodWatch:
+        """Watch `space-api`-managed pods in `sandboxes` from a baseline list's `resourceVersion`."""
+        ...
+
+    def fence_managed_sandbox_pod_watch(self, pod_name: str) -> int:
+        """Stamp a smoke-only annotation on `pod_name` and return its committed `resourceVersion`."""
+        ...
+
+    def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]: ...
+
+    def admin_force_delete_sandbox(
+        self, sandbox_id: str, *, timeout: float | None = None
+    ) -> bool:
+        """Force-delete one sandbox through the admin API, not the run's ECW key;
+        whether the delete is confirmed done (`False` while it is still queued)."""
+        ...
+
+    def admin_force_delete_matching(
+        self, metadata: Mapping[str, str], *, timeout: float | None = None
+    ) -> list[str]:
+        """Force-delete every live sandbox whose metadata holds each pair; the ids
+        whose delete is queued but not yet confirmed done."""
+        ...
+
+    def record_orphaned_run_metadata(self, metadata: Mapping[str, str]) -> None:
+        """Record run-identifying sandbox metadata on the public API Lease so an
+        interrupted run's sandboxes are reaped by the next Kind preflight."""
+        ...
+
+    def clear_orphaned_run_metadata(self, metadata: Mapping[str, str]) -> None:
+        """Remove `metadata` from the public API Lease's orphaned-run metadata
+        record once every run-owned sandbox is confirmed deleted."""
         ...
 
 
@@ -2471,6 +2565,10 @@ class SandboxPodWatch(Protocol):
 
     def listed_uids(self) -> frozenset[str]:
         """The UIDs of the pods in the listing the watch started from."""
+        ...
+
+    def latest_resource_version(self) -> int:
+        """Highest integer `metadata.resourceVersion` observed from the initial list or watch stream."""
         ...
 
     def failure(self) -> str | None:

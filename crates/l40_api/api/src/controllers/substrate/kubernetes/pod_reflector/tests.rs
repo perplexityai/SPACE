@@ -184,9 +184,18 @@ async fn reflect_sandbox_pods_updates_store_and_slots_then_broadcasts_readable_u
         rx.recv().await.map(|ev| (ev, rx))
     });
     let reflector_task = tokio::spawn({
-        let (store, ready) = (store.clone(), ready.clone());
+        let ready = ready.clone();
         async move {
-            reflect_sandbox_pods(stream.boxed(), writer, &store, &ready, publisher, TEST_NS).await;
+            reflect_sandbox_pods(
+                stream.boxed(),
+                None,
+                writer,
+                &ready,
+                publisher,
+                TEST_NS,
+                CancellationToken::new(),
+            )
+            .await;
         }
     });
     let init_done_waiter = {
@@ -264,10 +273,18 @@ async fn reflect_sandbox_pods_tracks_watch_health_and_wakes_subscribers_on_relis
     });
 
     let reflector = tokio::spawn({
-        let store = store.clone();
         let ready = ready.clone();
         async move {
-            reflect_sandbox_pods(feed.boxed(), writer, &store, &ready, publisher, TEST_NS).await;
+            reflect_sandbox_pods(
+                feed.boxed(),
+                None,
+                writer,
+                &ready,
+                publisher,
+                TEST_NS,
+                CancellationToken::new(),
+            )
+            .await;
         }
     });
     let watch_healthy = || {
@@ -359,7 +376,7 @@ async fn reflect_sandbox_pods_marks_writer_dropped_when_stream_ends_before_init_
         atomic::{AtomicBool, Ordering},
     };
 
-    let (store, indexes, writer) = sandbox_pod_view::sandbox_pod_cache();
+    let (_store, indexes, writer) = sandbox_pod_view::sandbox_pod_cache();
     let (events, publisher) = PodEvents::new();
     let mut rx = events.subscribe();
     let ready = ReflectorReady::new();
@@ -384,7 +401,16 @@ async fn reflect_sandbox_pods_marks_writer_dropped_when_stream_ends_before_init_
         sandbox_pod_view::sandbox_pod_view_event(Event::Init),
     )]);
 
-    reflect_sandbox_pods(raw.boxed(), writer, &store, &ready, publisher, TEST_NS).await;
+    reflect_sandbox_pods(
+        raw.boxed(),
+        None,
+        writer,
+        &ready,
+        publisher,
+        TEST_NS,
+        CancellationToken::new(),
+    )
+    .await;
 
     assert!(checked.load(Ordering::Acquire));
     assert!(!ready.is_ready());
