@@ -136,9 +136,7 @@ async fn shadow_reads_a_failed_binding_read_as_unbound_and_on_fails() {
 /// upgrade's target, and says which switch to turn off.
 #[test]
 fn kubernetes_runs_on_unless_resume_time_upgrades_are_on() {
-    use crate::controllers::substrate::runtime_upgrade::RuntimeUpgradeAtActivation::{
-        Disabled, Enabled,
-    };
+    use crate::runtime_upgrade::RuntimeUpgradeAtActivation::{Disabled, Enabled};
     use EnvironmentPlacementGate::{Off, On, Shadow};
     for upgrade in [Disabled, Enabled] {
         Off.check_kubernetes_support(upgrade)
@@ -149,8 +147,7 @@ fn kubernetes_runs_on_unless_resume_time_upgrades_are_on() {
     }
     On.check_kubernetes_support(Disabled)
         .expect("with no upgrade, every pod requires the environment it boots");
-    let Err(crate::controllers::substrate::SubstrateError::Unsupported { message }) =
-        On.check_kubernetes_support(Enabled)
+    let Err(crate::SubstrateError::Unsupported { message }) = On.check_kubernetes_support(Enabled)
     else {
         panic!("on with resume-time upgrades is refused at startup");
     };

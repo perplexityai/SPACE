@@ -83,7 +83,7 @@ pub async fn sandbox_states_with_client(
     Ok(observed_sandbox_states(response))
 }
 
-pub(super) fn observed_sandbox_states(
+pub fn observed_sandbox_states(
     response: pplx_space_sbx_mgr_client::proto::StateResponse,
 ) -> BTreeMap<SandboxId, ObservedSandboxState> {
     let mut states = BTreeMap::new();

@@ -1,8 +1,11 @@
 use super::*;
 use crate::driver_db::DriverDbContext;
+use pplx_space_node_api_client::proto::worker_api_client::WorkerApiClient;
 use pplx_space_node_api_sim::SimWorkerHarness;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto as sbx_proto;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 #[test]
 fn unknown_lifecycle_cannot_become_dead_or_missing_probe_evidence() {

@@ -198,7 +198,7 @@ pub fn refusal_label(path: EnvironmentPlacementPath, refusal: EnvironmentRefusal
 /// Returns what it recorded, as (label, node). Off and on record nothing; on
 /// has left refused candidates out of the statement. Recording never fails a
 /// placement, so shadow places exactly as off.
-pub(crate) fn record_refusals<'a>(
+pub fn record_refusals<'a>(
     gate: EnvironmentPlacementGate,
     path: EnvironmentPlacementPath,
     candidates: impl IntoIterator<Item = (NodeId, Option<&'a str>)>,
@@ -253,7 +253,7 @@ pub(crate) fn record_refusals<'a>(
 /// preference resolves. The release records at most one binding, which
 /// stands in for a row that names none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BindingScope {
+pub enum BindingScope {
     /// The release's binding only, for candidates that hold the build.
     Release,
     /// The release's binding, else the one every holder whose row names a
@@ -279,7 +279,7 @@ pub(crate) enum BindingScope {
 /// original's binding. A Kubernetes pod reads `resolved_work_environment`
 /// with the gate `on` and this otherwise, and `pool_pod_environment` a
 /// chosen release.
-pub(crate) async fn work_environment(
+pub async fn work_environment(
     gate: EnvironmentPlacementGate,
     db: &Db,
     template: &str,
@@ -302,7 +302,7 @@ pub(crate) async fn work_environment(
 /// else the original. A Kubernetes pod boots the environment its pod
 /// requires, so its binding follows the create's resolution.
 #[cfg(feature = "kubernetes")]
-pub(crate) async fn resolved_work_environment(
+pub async fn resolved_work_environment(
     gate: EnvironmentPlacementGate,
     db: &Db,
     template: &str,
@@ -482,7 +482,7 @@ pub fn pod_environment(
 /// unbound. In shadow it's logged and reads as unbound, so shadow places
 /// exactly as off, as [`work_environment`] does for a failed read.
 #[cfg(feature = "kubernetes")]
-pub(crate) fn bound_pod_environment(
+pub fn bound_pod_environment(
     gate: EnvironmentPlacementGate,
     subject: impl fmt::Display,
     value: Option<String>,

@@ -72,8 +72,9 @@ For new work:
   `Unsupported` trait defaults (`list_pool_configs`, `upsert_pool_config`,
   `disable_pool_config`, `select_ready_worker_node_api_target`) are debt,
   not precedent.
-- `Substrate`'s variants (`Inner` in `mod.rs`) stay private; shared code
-  builds one with `Substrate::from_direct` or `Substrate::from_kubernetes`.
+- `Substrate`'s variants (`Inner` in `controllers/substrate.rs`) stay
+  private; shared code builds one with `Substrate::from_direct` or
+  `Substrate::from_kubernetes`.
   For a static fact about the substrate, add a `SubstrateCapabilities` field
   with a doc comment, set it in `::DIRECT` and `::KUBERNETES`, and read it
   through `capabilities()`. A capability states an infrastructure fact, never

@@ -575,14 +575,6 @@ pub fn sandbox_to_response(sandbox: &Sandbox, live: Option<&SandboxInfo>) -> San
     }
 }
 
-/// The sandbox's response row; `None` when there is no row.
-pub async fn fetch_sandbox(
-    executor: impl pplx_space_postgres_pool::Executor<'_>,
-    id: SandboxId,
-) -> Result<Option<Sandbox>, DbError> {
-    sandbox_store::direct::sandbox_listing::by_id(executor, id).await
-}
-
 /// Marks a pooled sandbox as started/on-node after its wake completes and
 /// returns the freshly-joined response row. The store verb's lifecycle guard
 /// ([`sandbox_store::action_stamp::stamp_pooled_post_wake`]) refuses a row

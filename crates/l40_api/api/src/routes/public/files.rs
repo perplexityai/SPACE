@@ -15,11 +15,10 @@ use axum::{
 use futures_util::{Stream, StreamExt, stream};
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_native_files::{
-    BatchEntry, FileCallFailure, admit_list_entry, decode_write_batch_entries, decode_write_chunks,
-    guest_key, list_depth, parse_guest_path, parse_guest_user, public_file_info,
-    shared_spaced_write_requests, spaced_write_requests, start_read, validate_modified_filters,
-    validate_read_length, validate_tracking_enabled, validate_write_batch_shape,
-    write_creating_parents,
+    BatchEntry, admit_list_entry, decode_write_batch_entries, decode_write_chunks, guest_key,
+    list_depth, parse_guest_path, parse_guest_user, public_file_info, shared_spaced_write_requests,
+    spaced_write_requests, start_read, validate_modified_filters, validate_read_length,
+    validate_tracking_enabled, validate_write_batch_shape, write_creating_parents,
 };
 use pplx_space_node_api_client::NodeApiOperationBudget;
 use pplx_space_public_api::routes::{
@@ -580,38 +579,6 @@ pub(in crate::routes::public) fn controller_error(error: ControllerError) -> Pub
 
 fn unprotected_mutation_error(error: ControllerError) -> PublicApiError {
     pplx_space_native_files::unprotected_mutation_error(&error).into()
-}
-
-impl FileCallFailure for ControllerError {
-    fn status(&self) -> StatusCode {
-        ControllerError::status(self)
-    }
-
-    fn retry_after(&self) -> Option<std::time::Duration> {
-        self.retry_after_header()
-    }
-
-    fn is_guest_path_not_found(&self) -> bool {
-        ControllerError::is_guest_path_not_found(self)
-    }
-
-    fn is_refused_before_start(&self) -> bool {
-        ControllerError::is_refused_before_start(self)
-    }
-
-    fn is_lock_contention(&self) -> bool {
-        ControllerError::is_lock_contention(self)
-    }
-
-    fn sandbox_not_running(
-        &self,
-    ) -> Option<(
-        pplx_space_sandbox_model::SandboxId,
-        pplx_space_sandbox_model::SandboxLifecycle,
-    )> {
-        self.sandbox_not_running_refusal()
-            .map(|refusal| (refusal.sandbox_id, refusal.lifecycle))
-    }
 }
 
 pub(crate) mod access;

@@ -10,7 +10,7 @@ pub struct PublishedLocalArtifact {
 }
 
 impl PublishedLocalArtifact {
-    pub(crate) fn from_published(
+    pub fn from_published(
         published: Option<pplx_space_sbx_mgr_client::proto::PublishedArtifact>,
         operation: &str,
         expected_kind: ArtifactKind,
@@ -51,7 +51,7 @@ impl PublishedLocalArtifact {
         Self::from_published(response.published_artifact, "suspend", ArtifactKind::Full)
     }
 
-    pub(crate) fn from_committed_suspend_response(
+    pub fn from_committed_suspend_response(
         response: pplx_space_sbx_mgr_client::proto::SuspendResponse,
         sandbox_id: SandboxId,
         substrate: &'static str,
@@ -76,7 +76,7 @@ impl PublishedLocalArtifact {
 /// later statement observes the committed winner and cannot pin a claimed
 /// artifact for restore. `tx` is that transaction: a `Tx`, or a driver
 /// transaction's connection as `&mut *tx`.
-pub(crate) async fn reject_deleting_current_local_artifact<C>(
+pub async fn reject_deleting_current_local_artifact<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
     artifact: PublishedLocalArtifact,

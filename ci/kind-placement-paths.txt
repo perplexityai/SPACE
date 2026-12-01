@@ -3,6 +3,7 @@
 # match also requires Kind when no routine path matched. Patterns cover both
 # renderers, shared selector parsing, eligibility and chart configuration.
 crates/l40_api/sandbox/pod/src/**
+crates/l40_api/api/src/controllers/substrate.rs
 crates/l40_api/api/src/controllers/substrate/**
 crates/l40_api/substrate/core/src/**
 crates/l40_api/api/src/cluster_admission.rs

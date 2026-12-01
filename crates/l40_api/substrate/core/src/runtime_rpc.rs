@@ -5,13 +5,13 @@ use pplx_space_grpc_metrics::ClientReplayOutcome;
 use pplx_space_sandbox_model::SandboxId;
 use tokio::time::Instant;
 
-use super::{ControllerError, RuntimeClient, Substrate, SubstrateAdapter};
+use super::{ControllerError, RuntimeClient, SubstrateAdapter};
 
 /// Tags `grpc.client.replay`, as the worker dials tag their connect spans.
 const SERVICE: &str = "worker-node-api";
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RuntimeRpcError {
+pub enum RuntimeRpcError {
     #[error(transparent)]
     Client(#[from] ControllerError),
     #[error(transparent)]
@@ -35,15 +35,16 @@ impl RuntimeClient {
     /// Each replay decision counts once in `grpc.client.replay`, with the
     /// proof the first failure carried and what became of the replay; a call
     /// its caller abandons midway counts nothing.
-    pub(crate) async fn call<Req, T, F, Fut>(
+    pub async fn call<A, Req, T, F, Fut>(
         &mut self,
-        substrate: &Substrate,
+        substrate: &A,
         sandbox_id: SandboxId,
         deadline: Instant,
         request: tonic::Request<Req>,
         mut operation: F,
     ) -> Result<T, RuntimeRpcError>
     where
+        A: SubstrateAdapter + ?Sized,
         Req: Clone,
         F: FnMut(Self, tonic::Request<Req>) -> Fut,
         Fut: Future<Output = Result<T, tonic::Status>>,
@@ -122,6 +123,3 @@ impl RuntimeClient {
         result
     }
 }
-
-#[cfg(test)]
-mod tests;
