@@ -383,7 +383,30 @@ struct SandboxSeed {
     placement: SeedSandboxPlacement,
 }
 
-async fn seed_sandbox(pool: &PgPool, seed: SandboxSeed) -> Result<SandboxId, sqlx::Error> {
+async fn seed_sandbox(pool: &PgPool, seed: SandboxSeed) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    crate::test_support::seed_sandbox(
+        pool,
+        crate::test_support::SandboxSeed {
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            placement: match seed.placement {
+                SeedSandboxPlacement::Unplaced => crate::test_support::SeedPlacement::Unplaced,
+                SeedSandboxPlacement::OnNode(node_id) => {
+                    crate::test_support::SeedPlacement::OnNode(Some(node_id))
+                }
+            },
+            ..crate::test_support::SandboxSeed::new(id, seed.user_id, seed.org_id, seed.lifecycle)
+        },
+    )
+    .await?;
+    Ok(id)
+}
+
+/// A row an older release left in a lifecycle no writer stores today
+/// (`starting`, `pausing`, `resuming`, `stopping` or `checkpointing`; see
+/// `pplx_space_sandbox_store::action_stamp` and the transient-lifecycle
+/// sweeper). Such rows can remain in the database.
+async fn seed_left_by_older_writer(pool: &PgPool, seed: SandboxSeed) -> TestResult<SandboxId> {
     let id = SandboxId::new();
     sqlx::query(sql!(
         "INSERT INTO sandboxes (
@@ -515,13 +538,18 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
             _ => OperationState::Succeeded,
         };
         assert_eq!(result.state, expected_state, "{lifecycle}");
-        let blob: Vec<u8> = sqlx::query_scalar(sql!(
-            "SELECT grant_blob FROM sandbox_federated_service_grants WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
-        assert_eq!(blob, b"renewed-grant", "{lifecycle}");
+        // Its grant is live, so the read that prefers it returns it.
+        let stored = pplx_space_federated_grant_store::live_federated_grant_prefer_sandbox(
+            &db.pool,
+            org_id,
+            crate::federated_identity::DEFAULT_FEDERATED_GRANT_AUDIENCE,
+            crate::federated_identity::FEDERATED_OWNER_GRANT_PURPOSE,
+            sandbox_id,
+        )
+        .await?
+        .filter(|grant| grant.sandbox_id == sandbox_id)
+        .ok_or("the sandbox's grant is stored")?;
+        assert_eq!(stored.grant_blob, b"renewed-grant", "{lifecycle}");
     }
 
     Ok(())
@@ -643,9 +671,10 @@ async fn existing_rows_are_classified_exhaustively_through_executor() -> TestRes
             SeedSandboxPlacement::OnNode(NodeId::new()),
             OperationState::Succeeded,
         ),
+        // A quarantine hold is its node's report.
         (
             SandboxLifecycle::Quarantined,
-            SeedSandboxPlacement::Unplaced,
+            SeedSandboxPlacement::OnNode(NodeId::new()),
             OperationState::Queued,
         ),
         (
@@ -656,16 +685,24 @@ async fn existing_rows_are_classified_exhaustively_through_executor() -> TestRes
     ];
 
     for (lifecycle, placement, expected_state) in cases {
-        let sandbox_id = seed_sandbox(
-            &db.pool,
-            SandboxSeed {
-                org_id,
-                user_id,
-                lifecycle,
-                placement,
-            },
-        )
-        .await?;
+        let seed = SandboxSeed {
+            org_id,
+            user_id,
+            lifecycle,
+            placement,
+        };
+        let sandbox_id = if matches!(
+            lifecycle,
+            SandboxLifecycle::Starting
+                | SandboxLifecycle::Pausing
+                | SandboxLifecycle::Resuming
+                | SandboxLifecycle::Stopping
+                | SandboxLifecycle::Checkpointing
+        ) {
+            seed_left_by_older_writer(&db.pool, seed).await?
+        } else {
+            seed_sandbox(&db.pool, seed).await?
+        };
         let result = executor
             .execute(&claimed_create_operation_for(sandbox_id, org_id, user_id))
             .await;
@@ -1537,7 +1574,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
     // A checkpoint returns the sandbox to the state it left, with its runtime,
     // so a pause during one is not refused, though its public state reads as
     // suspending.
-    let sandbox_id = seed_sandbox(
+    let sandbox_id = seed_left_by_older_writer(
         &db.pool,
         SandboxSeed {
             org_id,
@@ -1797,19 +1834,37 @@ async fn a_delete_that_cannot_wait_fails_with_its_conflict() -> TestResult {
         }
         let operation = claimed_delete_operation(sandbox_id, org_id, actor, api_product);
         if let Some(waited_secs) = waited_secs {
-            // The operation's row, first claimed `waited_secs` ago.
+            // The operation's row, recorded and claimed, ...
+            pplx_space_public_operation_store::operations::insert(
+                &db.pool,
+                pplx_space_public_operation_store::operations::NewOperation {
+                    operation_id: operation.id,
+                    org_id,
+                    actor_user_id: None,
+                    api_product: "native",
+                    kind: OperationKind::DeleteSandbox,
+                    target_type: Some(&OperationTargetType::Sandbox),
+                    target_id: operation.target_id.as_deref(),
+                    payload_json: serde_json::json!({}),
+                    gc_after_days: 7,
+                    traceparent: None,
+                },
+            )
+            .await?;
+            pplx_space_public_operation_store::operations::claim_created(
+                &mut *db.pool.acquire().await?,
+                operation.id,
+                &format!("test-execution-{}", operation.id),
+            )
+            .await?;
+            // ... first `waited_secs` ago: backdated, since only time passing
+            // ages a claim.
             sqlx::query(sql!(
-                "INSERT INTO public_operations (
-                     operation_id, org_id, kind, target_type, target_id, state, started_at
-                 )
-                 VALUES (
-                     $1, $2, 'delete_sandbox', 'sandbox', $3, 'running',
-                     NOW() - make_interval(secs => $4::BIGINT)
-                 )"
+                "UPDATE public_operations
+                 SET started_at = NOW() - make_interval(secs => $2::BIGINT)
+                 WHERE operation_id = $1"
             ))
             .bind(operation.id.as_uuid())
-            .bind(org_id)
-            .bind(operation.target_id.as_deref())
             .bind(i64::try_from(waited_secs)?)
             .execute(&db.pool)
             .await?;

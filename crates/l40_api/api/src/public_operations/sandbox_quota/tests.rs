@@ -90,15 +90,20 @@ async fn the_org_limit_counts_every_owner_and_a_subject_limit_its_own() -> TestR
     // In flight before their row inserts.
     record_create(&store, org_id, local, SandboxId::new()).await?;
     record_create(&store, org_id, subject_a, SandboxId::new()).await?;
-    for terminal in ["succeeded", "failed"] {
+    for succeeded in [true, false] {
         let operation_id = record_create(&store, org_id, local, SandboxId::new()).await?;
-        sqlx::query(sql!(
-            "UPDATE public_operations SET state = $2 WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .bind(terminal)
-        .execute(pool)
-        .await?;
+        let finish = if succeeded {
+            crate::test_support::Finish::Succeeded(serde_json::json!({}))
+        } else {
+            crate::test_support::Finish::Failed(
+                pplx_space_public_operation_store::operations::TerminalError {
+                    progress_message: "sandbox create failed",
+                    code: "internal",
+                    error: serde_json::json!({"message": "sandbox create failed"}),
+                },
+            )
+        };
+        crate::test_support::claim_and_finish(pool, operation_id, finish).await?;
     }
 
     // The org holds four live rows and three creates; subject A one of each.
@@ -317,8 +322,10 @@ async fn a_near_limit_create_waits_for_in_flight_shared_creates() -> TestResult 
     let org_id = seed_org(&db.pool).await?;
     let actor_id = seed_user(&db.pool, org_id, None).await?;
     let store = PublicOperationStore::new(db.pool.clone());
-    let quota = org_quota(org_id, 1000);
-    seed_sandboxes(&db.pool, org_id, actor_id, 799).await?;
+    // The smallest limit a create can plan under the shared lock (it must
+    // be over twice the minimum headroom), so the race needs few rows.
+    let limit = u32::try_from(2 * MIN_LOCK_HEADROOM + 1)?;
+    let quota = org_quota(org_id, limit);
 
     // Well under the limit: admitted under the shared lock, not yet recorded.
     let mut shared = begin(&store, org_id, "shared-in-flight").await?;
@@ -327,7 +334,7 @@ async fn a_near_limit_create_waits_for_in_flight_shared_creates() -> TestResult 
         SandboxQuotaOutcome::Admit
     );
     // Others fill the org to one under its limit.
-    seed_sandboxes(&db.pool, org_id, actor_id, 200).await?;
+    seed_sandboxes(&db.pool, org_id, actor_id, i32::try_from(limit - 1)?).await?;
 
     let mut near = begin(&store, org_id, "near-limit").await?;
     let plan = planned(&mut near, quota).await?;
@@ -351,7 +358,7 @@ async fn a_near_limit_create_waits_for_in_flight_shared_creates() -> TestResult 
     assert!(matches!(recorded, CreatePublicOperationResult::Created(_)));
     assert_eq!(
         near.await???,
-        SandboxQuotaOutcome::Refuse(SandboxQuotaRefusal::Org { limit: 1000 })
+        SandboxQuotaOutcome::Refuse(SandboxQuotaRefusal::Org { limit })
     );
     Ok(())
 }
@@ -366,8 +373,10 @@ async fn a_shared_count_that_moved_near_the_limit_is_contended() -> TestResult {
     let org_id = seed_org(&db.pool).await?;
     let actor_id = seed_user(&db.pool, org_id, None).await?;
     let store = PublicOperationStore::new(db.pool.clone());
-    let quota = org_quota(org_id, 1000);
-    seed_sandboxes(&db.pool, org_id, actor_id, 799).await?;
+    // The smallest limit a create can plan under the shared lock (it must
+    // be over twice the minimum headroom), so the race needs few rows.
+    let limit = u32::try_from(2 * MIN_LOCK_HEADROOM + 1)?;
+    let quota = org_quota(org_id, limit);
 
     let mut shared = begin(&store, org_id, "planned-shared").await?;
     let plan = planned(&mut shared, quota).await?;
@@ -380,14 +389,13 @@ async fn a_shared_count_that_moved_near_the_limit_is_contended() -> TestResult {
         LockMode::Exclusive,
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
-         SELECT gen_random_uuid(), $1, $2, 'k8s', 'started', 1 FROM generate_series(1, 150)"
-    ))
-    .bind(actor_id)
-    .bind(org_id)
-    .execute(&mut *racing)
-    .await?;
+    for _ in 1..limit {
+        crate::test_support::seed_sandbox_in(
+            &mut racing,
+            started_k8s_sandbox(SandboxId::new(), actor_id, org_id),
+        )
+        .await?;
+    }
 
     let shared = tokio::spawn(async move {
         let outcome = shared.enforce_sandbox_quota(plan).await;
@@ -653,41 +661,69 @@ async fn seed_user(pool: &PgPool, org_id: OrgId, subject: Option<&str>) -> TestR
     Ok(user.id)
 }
 
+/// A started Kubernetes sandbox of `user_id`.
+fn started_k8s_sandbox(
+    id: SandboxId,
+    user_id: UserId,
+    org_id: OrgId,
+) -> crate::test_support::SandboxSeed<'static> {
+    crate::test_support::SandboxSeed {
+        managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+        ..crate::test_support::SandboxSeed::new(
+            id,
+            user_id,
+            org_id,
+            pplx_space_sandbox_model::SandboxLifecycle::Started,
+        )
+    }
+}
+
+/// A Kubernetes sandbox left `lifecycle`. A quarantine hold is its node's
+/// report, so that row is seeded on a node, and only a Direct row is
+/// tombstoned (the count reads neither the substrate nor the placement).
 async fn seed_sandbox(
     pool: &PgPool,
     id: SandboxId,
     user_id: UserId,
     org_id: OrgId,
     lifecycle: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes
-             (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
-         VALUES ($1, $2, $3, 'k8s', $4, 1)"
-    ))
-    .bind(id)
-    .bind(user_id)
-    .bind(org_id)
-    .bind(lifecycle)
-    .execute(pool)
+) -> TestResult {
+    use pplx_space_sandbox_store::StoredSandboxLifecycle;
+
+    let lifecycle: StoredSandboxLifecycle = lifecycle.parse()?;
+    let reported_by_node = lifecycle
+        == StoredSandboxLifecycle::Live(pplx_space_sandbox_model::SandboxLifecycle::Quarantined);
+    crate::test_support::seed_sandbox(
+        pool,
+        crate::test_support::SandboxSeed {
+            managed_by: if lifecycle == StoredSandboxLifecycle::Deleted {
+                pplx_space_node_model::SubstrateKind::Space
+            } else {
+                pplx_space_node_model::SubstrateKind::Kubernetes
+            },
+            lifecycle,
+            placement: if reported_by_node {
+                crate::test_support::SeedPlacement::OnNode(Some(pplx_space_accounts::NodeId::new()))
+            } else {
+                crate::test_support::SeedPlacement::Unplaced
+            },
+            ..started_k8s_sandbox(id, user_id, org_id)
+        },
+    )
     .await?;
     Ok(())
 }
 
-async fn seed_sandboxes(
-    pool: &PgPool,
-    org_id: OrgId,
-    user_id: UserId,
-    count: i32,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
-         SELECT gen_random_uuid(), $1, $2, 'k8s', 'started', 1 FROM generate_series(1, $3)"
-    ))
-    .bind(user_id)
-    .bind(org_id)
-    .bind(count)
-    .execute(pool)
-    .await?;
+/// `count` started Kubernetes sandboxes of `user_id`, in one transaction.
+async fn seed_sandboxes(pool: &PgPool, org_id: OrgId, user_id: UserId, count: i32) -> TestResult {
+    let mut tx = pool.begin().await?;
+    for _ in 0..count {
+        crate::test_support::seed_sandbox_in(
+            &mut tx,
+            started_k8s_sandbox(SandboxId::new(), user_id, org_id),
+        )
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }

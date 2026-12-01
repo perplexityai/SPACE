@@ -15,7 +15,7 @@ mod postgres_tests {
         proto::{PublishNodeStateRequest, PublishedSandboxState, cluster_api_server::ClusterApi},
         publish_sandbox_states,
     };
-    use pplx_space_snapshot_model::SnapshotId;
+    use pplx_space_snapshot_model::{SnapshotId, SnapshotState};
     use uuid::Uuid;
 
     use super::*;
@@ -23,28 +23,41 @@ mod postgres_tests {
     use pplx_space_test_env::TestResult;
 
     async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, placement, managed_by,
-                 network_policy_override_json, network_policy_generation
-             )
-             VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 '00000000-0000-0000-0000-000000000001',
-                 $2,
-                 'unplaced',
-                 'k8s',
-                 $3,
-                 1
-             )"
-        ))
-        .bind(sandbox_id)
-        .bind(lifecycle)
-        .bind(sqlx::types::Json(
-            &pplx_space_net_common::NetworkPolicyV1::default(),
-        ))
-        .execute(pool)
+        insert_placed_sandbox(
+            pool,
+            sandbox_id,
+            lifecycle,
+            pplx_space_node_model::SubstrateKind::Kubernetes,
+            crate::test_support::SeedPlacement::Unplaced,
+        )
+        .await
+    }
+
+    async fn insert_placed_sandbox(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        lifecycle: &str,
+        managed_by: pplx_space_node_model::SubstrateKind,
+        placement: crate::test_support::SeedPlacement,
+    ) -> TestResult {
+        let network_policy =
+            serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+        crate::test_support::seed_sandbox(
+            pool,
+            crate::test_support::SandboxSeed {
+                managed_by,
+                network_policy_override: Some(&network_policy),
+                placement,
+                ..crate::test_support::SandboxSeed::new(
+                    sandbox_id,
+                    pplx_space_accounts::UserId::from_uuid(
+                        pplx_space_db_test_fixtures::SEED_USER_ID,
+                    ),
+                    pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+                    lifecycle.parse()?,
+                )
+            },
+        )
         .await?;
         Ok(())
     }
@@ -113,13 +126,13 @@ mod postgres_tests {
         let sandbox_id = SandboxId::new();
         let arriving_sandbox_id = SandboxId::new();
         for id in [sandbox_id, arriving_sandbox_id] {
-            insert_sandbox(pool, id, "started").await?;
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET active_node_id = $2, placement = 'on_node' WHERE id = $1"
-            ))
-            .bind(id)
-            .bind(node_id)
-            .execute(pool)
+            insert_placed_sandbox(
+                pool,
+                id,
+                "started",
+                pplx_space_node_model::SubstrateKind::Kubernetes,
+                crate::test_support::SeedPlacement::OnNode(Some(node_id)),
+            )
             .await?;
         }
         let sandbox = fetch_sandbox(pool, sandbox_id)
@@ -243,32 +256,34 @@ mod postgres_tests {
         Ok(())
     }
 
+    /// A ready full snapshot of `sandbox_id`, and the id of its storage
+    /// location.
     async fn insert_snapshot_with_storage_location(
         pool: &PgPool,
         sandbox_id: SandboxId,
         snapshot_id: SnapshotId,
-        storage_location_id: Uuid,
-    ) -> TestResult {
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (id, sandbox_id, type, state)
-             VALUES ($1, $2, 'full', 'ready')"
-        ))
-        .bind(snapshot_id)
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations (
-                 id, snapshot_id, storage_connection_string
-             )
-             VALUES ($1, $2, $3)"
-        ))
-        .bind(storage_location_id)
-        .bind(snapshot_id)
-        .bind(format!("s3://test-bucket/snapshots/{snapshot_id}"))
-        .execute(pool)
-        .await?;
-        Ok(())
+    ) -> TestResult<Uuid> {
+        insert_snapshot_with_state(pool, sandbox_id, snapshot_id, SnapshotState::Ready).await
+    }
+
+    async fn insert_snapshot_with_state(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        snapshot_id: SnapshotId,
+        state: SnapshotState,
+    ) -> TestResult<Uuid> {
+        crate::test_support::insert_snapshot(
+            pool,
+            &pplx_space_snapshot_store::NewSnapshot::new(
+                snapshot_id,
+                sandbox_id,
+                pplx_space_snapshot_model::SnapshotKind::Full,
+                state,
+                pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+                format!("s3://test-bucket/snapshots/{snapshot_id}?region=us-east-1").parse()?,
+            ),
+        )
+        .await
     }
 
     async fn sandbox_exists(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
@@ -294,19 +309,19 @@ mod postgres_tests {
         Ok(i64::from(located))
     }
 
-    async fn storage_location_orphan_row(
+    /// The orphan storage location `storage_location_id`, if it is one:
+    /// detached from its snapshot (`snapshot_id` NULL) and stamped
+    /// `orphaned_at`. Every writer that orphans a location sets both, and the
+    /// orphan read checks both.
+    async fn storage_location_orphan(
         pool: &PgPool,
         storage_location_id: Uuid,
-    ) -> TestResult<Option<(Option<Uuid>, Option<time::OffsetDateTime>)>> {
+    ) -> TestResult<Option<pplx_space_snapshot_store::orphan_locations::OrphanLocation>> {
         Ok(
-            sqlx::query_as::<_, (Option<Uuid>, Option<time::OffsetDateTime>)>(sql!(
-                "SELECT snapshot_id, orphaned_at
-             FROM snapshot_storage_locations
-             WHERE id = $1"
-            ))
-            .bind(storage_location_id)
-            .fetch_optional(pool)
-            .await?,
+            pplx_space_snapshot_store::orphan_locations::page(pool, None, 100, None)
+                .await?
+                .into_iter()
+                .find(|location| location.id == storage_location_id),
         )
     }
 
@@ -316,16 +331,10 @@ mod postgres_tests {
         let db = pg_test_db().await?;
         let sandbox_id = SandboxId::new();
         let snapshot_id = SnapshotId::new();
-        let storage_location_id = Uuid::now_v7();
 
         insert_sandbox(&db.pool, sandbox_id, "suspended").await?;
-        insert_snapshot_with_storage_location(
-            &db.pool,
-            sandbox_id,
-            snapshot_id,
-            storage_location_id,
-        )
-        .await?;
+        let storage_location_id =
+            insert_snapshot_with_storage_location(&db.pool, sandbox_id, snapshot_id).await?;
 
         finalize_sandbox_db_delete(&db.pool, sandbox_id).await?;
 
@@ -337,14 +346,19 @@ mod postgres_tests {
             storage_location_rows_for_snapshot(&db.pool, snapshot_id).await?,
             0
         );
-        let orphan = storage_location_orphan_row(&db.pool, storage_location_id)
-            .await?
-            .expect("storage_location row should survive sandbox delete");
+        let orphan = storage_location_orphan(&db.pool, storage_location_id).await?;
         assert!(
-            orphan.0.is_none(),
-            "snapshot_id should be NULL after orphan"
+            orphan.is_some(),
+            "storage_location row should survive sandbox delete, its snapshot_id NULL and \
+             orphaned_at stamped"
         );
-        assert!(orphan.1.is_some(), "orphaned_at should be stamped");
+        assert_eq!(
+            orphan.map(|location| location.storage_connection_string),
+            Some(format!(
+                "s3://test-bucket/snapshots/{snapshot_id}?region=us-east-1"
+            )),
+            "the orphan keeps the route the S3 sweeper reaps"
+        );
         Ok(())
     }
 
@@ -375,24 +389,6 @@ mod postgres_tests {
         Ok(())
     }
 
-    async fn insert_snapshot_with_state(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        snapshot_id: SnapshotId,
-        state: &str,
-    ) -> TestResult {
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (id, sandbox_id, type, state)
-             VALUES ($1, $2, 'full', $3)"
-        ))
-        .bind(snapshot_id)
-        .bind(sandbox_id)
-        .bind(state)
-        .execute(pool)
-        .await?;
-        Ok(())
-    }
-
     /// User-facing DELETE must refuse to orphan storage-location
     /// rows while a suspend-snapshot upload is still in flight
     /// (`snapshots.state = 'creating'`). Otherwise the orphan-on-
@@ -405,7 +401,13 @@ mod postgres_tests {
         let creating_snapshot_id = SnapshotId::new();
 
         insert_sandbox(&db.pool, sandbox_id, "suspending").await?;
-        insert_snapshot_with_state(&db.pool, sandbox_id, creating_snapshot_id, "creating").await?;
+        insert_snapshot_with_state(
+            &db.pool,
+            sandbox_id,
+            creating_snapshot_id,
+            SnapshotState::Creating,
+        )
+        .await?;
 
         let result = finalize_sandbox_db_delete_user_initiated(&db.pool, sandbox_id).await;
         assert!(
@@ -435,29 +437,28 @@ mod postgres_tests {
         let db = pg_test_db().await?;
         let sandbox_id = SandboxId::new();
         let snapshot_id = SnapshotId::new();
-        let storage_location_id = Uuid::now_v7();
 
         insert_sandbox(&db.pool, sandbox_id, "suspended").await?;
-        insert_snapshot_with_storage_location(
-            &db.pool,
-            sandbox_id,
-            snapshot_id,
-            storage_location_id,
-        )
-        .await?;
+        let storage_location_id =
+            insert_snapshot_with_storage_location(&db.pool, sandbox_id, snapshot_id).await?;
 
         finalize_sandbox_db_delete_user_initiated(&db.pool, sandbox_id).await?;
 
         assert!(!sandbox_exists(&db.pool, sandbox_id).await?);
         assert_eq!(snapshot_rows_for_sandbox(&db.pool, sandbox_id).await?, 0);
-        let orphan = storage_location_orphan_row(&db.pool, storage_location_id)
-            .await?
-            .expect("storage_location row should survive sandbox delete");
+        let orphan = storage_location_orphan(&db.pool, storage_location_id).await?;
         assert!(
-            orphan.0.is_none(),
-            "snapshot_id should be NULL after orphan"
+            orphan.is_some(),
+            "storage_location row should survive sandbox delete, its snapshot_id NULL and \
+             orphaned_at stamped"
         );
-        assert!(orphan.1.is_some(), "orphaned_at should be stamped");
+        assert_eq!(
+            orphan.map(|location| location.storage_connection_string),
+            Some(format!(
+                "s3://test-bucket/snapshots/{snapshot_id}?region=us-east-1"
+            )),
+            "the orphan keeps the route the S3 sweeper reaps"
+        );
         Ok(())
     }
 
@@ -478,20 +479,17 @@ mod postgres_tests {
         } else {
             "stopped"
         };
-        insert_sandbox(&db.pool, sandbox_id, lifecycle).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-             SET placement = 'on_node', active_node_id = $2, target_node_id = $2, managed_by = $3
-             WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(node_id)
-        .bind(if present == Some(true) {
-            "k8s"
-        } else {
-            "space"
-        })
-        .execute(&db.pool)
+        insert_placed_sandbox(
+            &db.pool,
+            sandbox_id,
+            lifecycle,
+            if present == Some(true) {
+                pplx_space_node_model::SubstrateKind::Kubernetes
+            } else {
+                pplx_space_node_model::SubstrateKind::Space
+            },
+            crate::test_support::SeedPlacement::OnNode(Some(node_id)),
+        )
         .await?;
 
         let mut state = PublishedSandboxState {
@@ -509,12 +507,16 @@ mod postgres_tests {
             // Give the prune's DELETE a snapshot inventory row to visit.
             // Otherwise PostgreSQL can drain its two write CTEs in either
             // order without scanning their results.
-            sqlx::query(sql!(
-                "INSERT INTO sandbox_snapshot_inventory (sandbox_id, snapshot_id, type, state)
-                 VALUES ($1, 'observed-snapshot', 'disk', 'ready')"
-            ))
-            .bind(sandbox_id)
-            .execute(&db.pool)
+            pplx_space_sandbox_store::snapshot_inventory::upsert_published(
+                &db.pool,
+                &[sandbox_id],
+                serde_json::json!([{
+                    "sandbox_id": sandbox_id,
+                    "snapshot_id": "observed-snapshot",
+                    "type": "disk",
+                    "state": "ready",
+                }]),
+            )
             .await?;
         }
         if present == Some(true) {
