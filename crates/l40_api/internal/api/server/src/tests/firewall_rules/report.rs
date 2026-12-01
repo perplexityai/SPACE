@@ -807,11 +807,11 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
 /// all 0 and whose census lists every gap kind, is INVALID_ARGUMENT and
 /// writes nothing, and the report itself is accepted: 0 is a value, and an
 /// unset field never reads as 0. Catches a decoder that defaults an unset
-/// field or enum, accepts an unknown or removed enum value, a reason or gap
-/// slot that doesn't fit, a complete census with gaps or extra namespaces, or
-/// a bare census standing in for evidence, and a report the store refuses,
-/// here a duplicate slot, answered as anything but INVALID_ARGUMENT. The
-/// store's own tests cover each of its refusals.
+/// field or enum, accepts an unknown enum value, a reason or gap slot that
+/// doesn't fit, a complete census with gaps or extra namespaces, or a bare
+/// census standing in for evidence, and a report the store refuses, here a
+/// duplicate slot, answered as anything but INVALID_ARGUMENT. The store's own
+/// tests cover each of its refusals.
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_reports_write_nothing() -> TestResult {
     let Some(mut r) = reporter(2).await? else {
@@ -856,7 +856,7 @@ async fn malformed_reports_write_nothing() -> TestResult {
             q.census_gaps.clear();
             q.extra_namespaces = Some(1);
         }),
-        ("removed gap kind", |q| q.census_gaps[1].kind = 6),
+        ("unknown gap kind", |q| q.census_gaps[1].kind = 99),
         ("slot gap without its slot", |q| {
             q.census_gaps[0].slot_id = None;
         }),

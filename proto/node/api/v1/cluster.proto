@@ -1590,10 +1590,6 @@ enum FirewallRulesCensus {
 }
 
 message FirewallRulesCensusGap {
-  // Retired before any worker sent it; keep its number and name reserved.
-  reserved 3;
-  reserved "omitted";
-
   FirewallRulesCensusGapKind kind = 1;
   // Set exactly for MISSING and UNREAD, to a slot the report lists.
   optional uint32 slot_id = 2;
@@ -1611,11 +1607,6 @@ enum FirewallRulesCensusGapKind {
   FIREWALL_RULES_CENSUS_GAP_KIND_MISSING = 4;
   // An eligible slot wasn't read at its final lifecycle.
   FIREWALL_RULES_CENSUS_GAP_KIND_UNREAD = 5;
-  // Retired before any worker sent them: EXTRA became the request's
-  // `extra_namespaces`, which made TRUNCATED unnecessary. Keep their numbers
-  // and names reserved.
-  reserved 6, 7;
-  reserved "FIREWALL_RULES_CENSUS_GAP_KIND_EXTRA", "FIREWALL_RULES_CENSUS_GAP_KIND_TRUNCATED";
 }
 
 message FirewallRulesSlotEvidence {
