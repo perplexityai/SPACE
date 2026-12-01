@@ -4,6 +4,7 @@
 # renderers, shared selector parsing, eligibility and chart configuration.
 crates/l40_api/sandbox/pod/src/**
 crates/l40_api/api/src/controllers/substrate/**
+crates/l40_api/substrate/core/src/**
 crates/l40_api/api/src/cluster_admission.rs
 crates/l40_api/api/src/cluster_admission/**
 crates/l40_api/cluster/controller/server/src/pod.rs

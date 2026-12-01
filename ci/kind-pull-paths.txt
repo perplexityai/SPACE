@@ -84,8 +84,8 @@ scripts/check-m1-sdk-generation.sh
 crates/l40_api/api/src/public_operations.rs
 crates/l40_api/api/src/public_operations/**
 crates/l40_api/api/src/public_operation_driver.rs
-crates/l40_api/api/src/retry_deferral.rs
-crates/l40_api/api/src/retry_deferral/**
+crates/l40_api/substrate/core/src/retry_deferral.rs
+crates/l40_api/substrate/core/src/retry_deferral/**
 crates/l40_api/cluster/controller/server/src/public_operation_dispatcher.rs
 crates/l40_api/cluster/controller/server/src/public_operation_dispatcher/**
 # The native /v1 surface: its contract crate, route handlers, session and
