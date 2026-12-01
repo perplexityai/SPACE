@@ -73,6 +73,7 @@ pub(super) enum Code {
     EvidenceLimit,
     NodeIdentityChanged,
     DrainInProgress,
+    NonV2DrainInProgress,
     OrphanedSeal,
     ActivationInFlight,
     ArtifactInFlight,
@@ -82,6 +83,14 @@ pub(super) enum Code {
 }
 
 impl Code {
+    pub(super) fn recorded_drain(identity: &PreviewNodeIdentity) -> Self {
+        if identity.drain_engine.as_deref() == Some(pplx_space_node_drain::NODE_DRAIN_ENGINE_V2) {
+            Self::DrainInProgress
+        } else {
+            Self::NonV2DrainInProgress
+        }
+    }
+
     fn unknown_status(self) -> Option<StatusCode> {
         Some(match self {
             Self::Stopped
@@ -112,6 +121,7 @@ impl Code {
             | Self::EvidenceLimit => StatusCode::BAD_GATEWAY,
             Self::NodeIdentityChanged
             | Self::DrainInProgress
+            | Self::NonV2DrainInProgress
             | Self::OrphanedSeal
             | Self::ActivationInFlight
             | Self::ArtifactInFlight
@@ -498,7 +508,7 @@ pub(super) async fn read_postgres(
     };
     if final_read.identity != *initial {
         let code = if final_read.identity.has_drain() {
-            Code::DrainInProgress
+            Code::recorded_drain(&final_read.identity)
         } else {
             Code::NodeIdentityChanged
         };

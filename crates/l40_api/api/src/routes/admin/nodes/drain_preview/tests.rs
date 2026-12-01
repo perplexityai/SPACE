@@ -5,6 +5,7 @@ use pplx_space_accounts::NodeId;
 use pplx_space_direct_store::nodes::NodeDirectWrite;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_rpc_contracts::drain_node_signals::DRAIN_CALL_IN_PROGRESS_MARKER;
 use pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER;
 use pplx_space_sbx_mgr_client::proto::{
@@ -1045,11 +1046,10 @@ async fn a_node_without_the_preview_rpc_is_too_old_to_preview() {
     );
 }
 
-/// A node with a v2 drain recorded, a cancel pending included, is sealed or
-/// about to be: the preview answers 409 without asking it. One no drain
-/// holds is asked.
+/// Preview never asks a worker with a recorded drain and distinguishes v2
+/// (including pending cancellation) from a drain with no v2 engine.
 #[tokio::test(flavor = "current_thread")]
-async fn a_node_with_a_v2_drain_recorded_is_not_previewed() -> TestResult {
+async fn a_node_with_a_drain_recorded_is_not_previewed() -> TestResult {
     let called = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = std::sync::Arc::clone(&called);
     let Some(harness) = admin_router_harness_with(|state| {
@@ -1057,6 +1057,7 @@ async fn a_node_with_a_v2_drain_recorded_is_not_previewed() -> TestResult {
             script: ScriptedPreviews(BTreeMap::from([
                 ("drained-v2".to_owned(), Ok(report())),
                 ("cancelling-v2".to_owned(), Ok(report())),
+                ("draining-v1".to_owned(), Ok(report())),
                 ("idle".to_owned(), Ok(report())),
             ])),
             called: log,
@@ -1067,36 +1068,70 @@ async fn a_node_with_a_v2_drain_recorded_is_not_previewed() -> TestResult {
         return Ok(());
     };
     let pool = &harness.db.pool;
-    for (name, phase, previews) in [
-        ("drained-v2", Some("drained"), false),
-        ("cancelling-v2", None, false),
-        ("idle", None, true),
+    for (name, phase, engine, reason) in [
+        (
+            "drained-v2",
+            Some("drained"),
+            Some("v2"),
+            Some(DRAIN_IN_PROGRESS_REASON),
+        ),
+        (
+            "cancelling-v2",
+            None,
+            Some("v2"),
+            Some(DRAIN_IN_PROGRESS_REASON),
+        ),
+        (
+            "draining-v1",
+            Some("draining"),
+            None,
+            Some("non_v2_drain_in_progress"),
+        ),
+        ("idle", None, None, None),
     ] {
         let node = insert_node(pool, "worker", "k8s", name).await?;
         if name != "idle" {
-            super::super::tests::seed_v2_drain(
-                pool,
-                node,
-                super::super::tests::V2Drain {
-                    phase,
-                    hold_seconds: 0,
-                    report: None,
-                    fence: None,
-                },
-            )
-            .await?;
+            if engine == Some("v2") {
+                super::super::tests::seed_v2_drain(
+                    pool,
+                    node,
+                    super::super::tests::V2Drain {
+                        phase,
+                        hold_seconds: 0,
+                        report: None,
+                        fence: None,
+                    },
+                )
+                .await?;
+            } else {
+                let written = update_drain_columns(
+                    pool,
+                    node,
+                    DrainColumnsUpdate {
+                        phase,
+                        set_started_at: phase.is_some(),
+                        clear_started_at: false,
+                        terminate_decrement_capacity: None,
+                        drain_mode: Some(pplx_space_node_model::NodeDrainMode::Gentle),
+                    },
+                )
+                .await?;
+                if !written {
+                    return Err(format!("node {name}'s drain columns weren't written").into());
+                }
+            }
         }
         let (status, body) = answer_of(
             preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await,
         )
         .await;
-        if previews {
+        assert_eq!(body["verdict"], "unknown");
+        if reason.is_none() {
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{name}: {body}");
-            assert_eq!(body["verdict"], "unknown");
         } else {
             assert_eq!(
                 (status, body["reason"].as_str()),
-                (StatusCode::CONFLICT, Some(DRAIN_IN_PROGRESS_REASON)),
+                (StatusCode::CONFLICT, reason),
                 "{name}: {body}"
             );
         }

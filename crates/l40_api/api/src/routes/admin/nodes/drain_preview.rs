@@ -289,8 +289,9 @@ pub(in crate::routes::admin) async fn preview_node_drain(
 ///
 /// A node with a v2 drain recorded, its cancel included, is sealed or about
 /// to be: the preview answers 409 ([`DRAIN_IN_PROGRESS_REASON`]) without
-/// asking it. A node that refuses as sealed while no v2 drain of it is
-/// recorded has an orphaned seal: the preview answers 409
+/// asking it. Other recorded drains also get 409 but do not establish a v2
+/// seal. A node that refuses as sealed with no drain recorded has an
+/// orphaned seal: the preview answers 409
 /// ([`ORPHANED_SEAL_REASON`]), warns and counts it
 /// (`node_drain.v2.orphaned_seal_refusals`); when the re-read that tells
 /// the two apart fails, the read's own error answers, with what the node
@@ -347,7 +348,7 @@ async fn preview_within(
     };
     let fingerprint = initial.identity;
     if fingerprint.has_drain() {
-        return drain_in_progress().into_response();
+        return drain_in_progress(&fingerprint);
     }
     if target.managed_by != fingerprint.managed_by
         || target.role != fingerprint.role
@@ -437,7 +438,7 @@ async fn preview_within(
             )
             .await
             {
-                Ok(Some(node)) if node.identity.has_drain() => drain_in_progress().into_response(),
+                Ok(Some(node)) if node.identity.has_drain() => drain_in_progress(&node.identity),
                 // The node's row went while the node answered: it is gone,
                 // not orphaned.
                 Ok(None) => api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
@@ -482,21 +483,32 @@ async fn preview_within(
     }
 }
 
-/// The 409 a preview of a node with a v2 drain recorded gets.
-fn drain_in_progress() -> (StatusCode, Json<serde_json::Value>) {
+/// Preview does not run on a node with a recorded drain, under any engine.
+fn drain_in_progress(identity: &PreviewNodeIdentity) -> axum::response::Response {
+    let code = Code::recorded_drain(identity);
+    let (reason, error) = if code == Code::DrainInProgress {
+        (
+            DRAIN_IN_PROGRESS_REASON,
+            "a v2 drain of the node is recorded, so the node is sealed or about to \
+             be; a preview previews only a node no drain holds",
+        )
+    } else {
+        (
+            "non_v2_drain_in_progress",
+            "the node has a recorded drain but no v2 engine; \
+             a preview previews only a node no drain holds",
+        )
+    };
     let mut readiness = Readiness::default();
-    readiness.push(Code::DrainInProgress, Source::Postgres, None, None);
+    readiness.push(code, Source::Postgres, None, None);
     (
         StatusCode::CONFLICT,
         Json(readiness.body(
-            serde_json::json!({
-                "error": "a v2 drain of the node is recorded, so the node is sealed or about to \
-                          be; a preview previews only a node no drain holds",
-                "reason": DRAIN_IN_PROGRESS_REASON,
-            }),
+            serde_json::json!({ "error": error, "reason": reason }),
             StatusCode::CONFLICT,
         )),
     )
+        .into_response()
 }
 
 fn finish(readiness: Readiness, body: serde_json::Value) -> axum::response::Response {
