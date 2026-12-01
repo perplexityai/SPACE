@@ -135,3 +135,25 @@ pub async fn wait_for_lock_waiters(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// A canary rollout whose issued target is done, issued at generation 1 and
+/// still assigned it, beside a target it hasn't issued: what promotion takes.
+/// Seeded directly. The schema admits one unfinished header per database.
+pub async fn promotable_canary(db: &Db) -> Result<(RolloutId, NodeId), DbError> {
+    let rollout = rollout(db, "canary").await?;
+    let node = NodeId::new();
+    sqlx::query(sql!(
+        "WITH item AS (
+             INSERT INTO firewall_rules_rollout_items (
+                 rollout_id, node_id, phase, issued_assignment_generation, issued_at
+             )
+             VALUES ($1, $2, 'done', 1, now()), ($1, gen_random_uuid(), 'pending', NULL, NULL))
+         INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
+         SELECT $2, 1, to_revision_id FROM firewall_rules_rollouts WHERE id = $1"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .execute(db.into_sqlx())
+    .await?;
+    Ok((rollout, node))
+}

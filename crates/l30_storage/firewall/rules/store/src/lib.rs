@@ -29,6 +29,10 @@
 //! pending round. [`accept_report`] records the node's answer to that round.
 //! [`check_target`] judges a leased due check: it asks, waits, or writes the
 //! item's outcome (done, a retry or failed).
+//!
+//! [`pause_rollout`], [`resume_rollout`] and [`promote_rollout`] are an
+//! operator's phase changes. Promotion trusts the canary's done item and
+//! confirms only its assignment; resume is never a promotion.
 
 use std::fmt;
 
@@ -39,6 +43,7 @@ mod fetch;
 mod issue;
 mod lease;
 mod leased_item;
+mod operator;
 mod read;
 mod report;
 mod round;
@@ -54,6 +59,10 @@ pub use lease::{
     LeasedTarget, Requeue, Work, fail_target, lease_checks, lease_first_canary, lease_targets,
     redrive_expired, renew_lease, requeue, rollout_has_failed, unfinished_rollout,
 };
+pub use operator::{
+    ChangePhaseError, PhaseChange, PhaseChanged, PhaseRefusal, pause_rollout, promote_rollout,
+    resume_rollout,
+};
 pub use pplx_space_rollout_queue::{HeaderPhase, MAX_LEASE, RedriveReport, clamp_lease};
 pub use read::{StoredStateError, read_adopted};
 pub use report::{
@@ -63,7 +72,7 @@ pub use report::{
 pub use round::{OpenRefusal, Opening, open_round};
 pub use start::{
     AdoptedRevision, REASON_MAX_CHARS, Review, StartError, StartRollout, StartedRollout,
-    start_rollout,
+    start_rollout, valid_reason,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -94,7 +103,7 @@ impl fmt::Display for RevisionId {
 }
 
 /// `firewall_rules_rollouts.phase` for each phase of the shared queue.
-const fn rollout_phase(phase: HeaderPhase) -> &'static str {
+pub const fn rollout_phase(phase: HeaderPhase) -> &'static str {
     match phase {
         HeaderPhase::Canary => "canary",
         HeaderPhase::Rolling => "rolling",
@@ -102,6 +111,23 @@ const fn rollout_phase(phase: HeaderPhase) -> &'static str {
         HeaderPhase::Completed => "completed",
         HeaderPhase::Aborted => "aborted",
     }
+}
+
+/// The phase `firewall_rules_rollouts.phase` stores.
+fn header_phase(stored: &str) -> Result<HeaderPhase, DbError> {
+    [
+        HeaderPhase::Canary,
+        HeaderPhase::Rolling,
+        HeaderPhase::Paused,
+        HeaderPhase::Completed,
+        HeaderPhase::Aborted,
+    ]
+    .into_iter()
+    .find(|&phase| rollout_phase(phase) == stored)
+    .ok_or_else(|| {
+        sqlx::Error::Decode(format!("unknown firewall rules rollout phase {stored:?}").into())
+            .into()
+    })
 }
 
 /// `firewall_rules_rollout_items.phase`. The schema leaves the value set to

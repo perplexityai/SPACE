@@ -6,6 +6,7 @@ use super::*;
 use crate::test_support::make_checks_due;
 
 mod outcome;
+mod promote;
 
 /// Fixture values only: no production pacing is approved.
 const POLICY: CheckPolicy = CheckPolicy {
