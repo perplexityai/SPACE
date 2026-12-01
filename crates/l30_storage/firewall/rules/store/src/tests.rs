@@ -428,7 +428,8 @@ async fn in_rolling_only_a_live_lease_holds_a_slot() -> TestResult {
     Ok(())
 }
 
-/// Catches an offline node or a header that doesn't lease being leased.
+/// Catches an offline node or a header that doesn't lease being leased; and
+/// a finished rollout, or a wrong phase, read as the unfinished one.
 #[tokio::test(flavor = "current_thread")]
 async fn only_online_targets_of_a_leasing_rollout_are_leased() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -445,12 +446,21 @@ async fn only_online_targets_of_a_leasing_rollout_are_leased() -> TestResult {
         .execute(&db.pool)
         .await?;
 
-    for phase in ["paused", "completed", "aborted"] {
+    let unfinished = [Some((rollout, HeaderPhase::Paused)), None, None];
+    for (phase, unfinished) in ["paused", "completed", "aborted"]
+        .into_iter()
+        .zip(unfinished)
+    {
         set_phase(&db.pool, rollout, phase).await?;
         let leased = lease(&db.pool, rollout, 10).await?;
         assert!(leased.is_empty(), "{phase}: leased {leased:?}");
+        assert_eq!(unfinished_rollout(&db.pool).await?, unfinished, "{phase}");
     }
     set_phase(&db.pool, rollout, "rolling").await?;
+    assert_eq!(
+        unfinished_rollout(&db.pool).await?,
+        Some((rollout, HeaderPhase::Rolling))
+    );
     assert_eq!(nodes_of(&lease(&db.pool, rollout, 10).await?), [eligible]);
     Ok(())
 }
@@ -688,6 +698,59 @@ async fn requeues_and_redrives_are_fenced_and_write_no_delivery_state() -> TestR
         }
     );
     assert_eq!(delivery().await?, before);
+    Ok(())
+}
+
+/// Catches a failure fenced by the token or the live lease alone, which would
+/// let a controller that lost the item fail it under another's claim, or one
+/// whose lease lapsed fail it ahead of the redrive; and a failed item left
+/// leased or scheduled, or that loses its error, attempts or issuance.
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_live_lease_fails_its_target() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let rollout = rollout(&db.pool, "rolling").await?;
+    let nodes = online_nodes(&db.pool, 1).await?;
+    let node = nodes[0];
+    save_targets(&db.pool, rollout, &nodes).await?;
+    issue(&db.pool, rollout, node, 7, Some(-1.0)).await?;
+    let lapsed = lease(&db.pool, rollout, 1).await?.remove(0);
+    let forged = LeasedTarget {
+        lease_token: Uuid::now_v7(),
+        ..lapsed.clone()
+    };
+    let held = row(&db.pool, rollout, node).await?;
+    assert!(!fail_target(&db.pool, &forged, "superseded").await?);
+    assert_eq!(row(&db.pool, rollout, node).await?, held);
+    lapse(&db.pool, rollout, node).await?;
+    let held = row(&db.pool, rollout, node).await?;
+    assert!(!fail_target(&db.pool, &lapsed, "superseded").await?);
+    assert_eq!(row(&db.pool, rollout, node).await?, held);
+
+    redrive_expired(&db.pool, rollout, MAX_ATTEMPTS).await?;
+    let live = lease(&db.pool, rollout, 1).await?.remove(0);
+    assert!(fail_target(&db.pool, &live, "superseded").await?);
+    let failed = sqlx::query_as::<_, (String, i64, Option<String>, bool, Option<i64>)>(sql!(
+        "SELECT phase, attempts, last_error,
+                lease_token IS NULL AND lease_expires_at IS NULL AND next_check_at IS NULL,
+                issued_assignment_generation
+         FROM firewall_rules_rollout_items WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        failed,
+        (
+            "failed".to_owned(),
+            2,
+            Some("superseded".to_owned()),
+            true,
+            Some(7)
+        )
+    );
     Ok(())
 }
 

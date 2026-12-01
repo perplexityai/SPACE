@@ -14,10 +14,11 @@
 //! [`start_rollout`] saves a reviewed revision and the nodes it targets
 //! without adopting it.
 //!
-//! [`lease_targets`] leases a rollout's saved targets to a controller under
-//! the shared queue's rules ([`pplx_space_rollout_queue`]); [`lease_checks`]
+//! [`unfinished_rollout`] finds the rollout a controller drives.
+//! [`lease_targets`] leases its saved targets to the controller under the
+//! shared queue's rules ([`pplx_space_rollout_queue`]); [`lease_checks`]
 //! leases only their due checks, while [`rollout_has_failed`]. [`renew_lease`],
-//! [`requeue`] and [`redrive_expired`] keep or end the lease.
+//! [`requeue`], [`fail_target`] and [`redrive_expired`] keep or end the lease.
 //! [`issue_first_assignment`] issues a leased target's first assignment with
 //! its node's wakeup. [`lease_first_canary`] and [`issue_canary_and_release`]
 //! do both for a canary's one target, leaving it pending once issued;
@@ -32,7 +33,6 @@
 use std::fmt;
 
 use pplx_space_postgres_pool::{DbError, Tx};
-use pplx_space_rollout_queue::HeaderPhase;
 
 mod check;
 mod fetch;
@@ -51,10 +51,10 @@ pub use issue::{
     issue_first_assignment,
 };
 pub use lease::{
-    LeasedTarget, Requeue, Work, lease_checks, lease_first_canary, lease_targets, redrive_expired,
-    renew_lease, requeue, rollout_has_failed,
+    LeasedTarget, Requeue, Work, fail_target, lease_checks, lease_first_canary, lease_targets,
+    redrive_expired, renew_lease, requeue, rollout_has_failed, unfinished_rollout,
 };
-pub use pplx_space_rollout_queue::{MAX_LEASE, RedriveReport, clamp_lease};
+pub use pplx_space_rollout_queue::{HeaderPhase, MAX_LEASE, RedriveReport, clamp_lease};
 pub use read::{StoredStateError, read_adopted};
 pub use report::{
     Acceptance, Census, CensusGap, Failure, InvalidReport, REPORT_MAX_AGE, Report, ReportRefusal,
