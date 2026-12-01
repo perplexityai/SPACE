@@ -31,17 +31,18 @@ fn copy_source_encodes_characters_that_would_break_the_header() {
     );
 }
 
-/// The whole reason the threshold exists: every size above it must plan
-/// into parts that are each themselves copyable.
+/// The whole reason the cutover exists: every size above one part must plan
+/// into ranges of at most one part, including sizes that are not a whole
+/// number of parts.
 #[test]
-fn every_multipart_copy_part_stays_within_the_single_copy_limit() {
-    let part_size = usize::try_from(MAX_SINGLE_COPY_BYTES).unwrap();
+fn every_multipart_copy_part_stays_within_one_part() {
+    let part_size = crate::MULTIPART_PART_SIZE_MIN;
     for size in [
-        MAX_SINGLE_COPY_BYTES + 1,
+        part_size as u64 + 1,
+        20 * 1024 * 1024,
         6 * 1024 * 1024 * 1024,
-        21 * 1024 * 1024 * 1024,
     ] {
-        let ranges = multipart_part_ranges(size, part_size);
+        let ranges = download_chunk_ranges(size, part_size);
         assert!(
             ranges.len() > 1,
             "size={size} planned to {} part(s)",
@@ -51,7 +52,7 @@ fn every_multipart_copy_part_stays_within_the_single_copy_limit() {
         for range in &ranges {
             assert_eq!(range.offset, offset, "size={size} gap or overlap");
             assert!(
-                range.length <= MAX_SINGLE_COPY_BYTES,
+                range.length <= part_size as u64,
                 "size={size} part {} is {} bytes",
                 range.part_number,
                 range.length,

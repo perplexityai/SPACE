@@ -14,11 +14,12 @@
 //!   `CompleteMultipartUpload`, with the same [`AbortGuard`] the upload path
 //!   uses so a failure mid-way leaves no billable orphan upload behind.
 //!
-//! Part ranges come from [`multipart_part_ranges`], the same planner the
-//! upload path uses, so parts stay above S3's 5 MiB per-part floor. At the
-//! default 256 MiB part size the 10,000-part ceiling is 2.4 TiB — orders of
-//! magnitude above any template artifact — and the tuning floor of 8 MiB still
-//! covers 78 GiB.
+//! Part ranges come from [`download_chunk_ranges`]: whole parts plus at most
+//! one short tail, so no range exceeds one part. S3's 5 MiB per-part floor
+//! exempts the last part, and every other part is a whole one. At the default
+//! 256 MiB part size the 10,000-part ceiling is 2.4 TiB — orders of magnitude
+//! above any template artifact — and the tuning floor of 8 MiB still covers
+//! 78 GiB.
 //!
 //! Using the part size as the cutover keeps every server-side request, whether
 //! a `CopyObject` or an `UploadPartCopy`, to at most one part of data, so the
@@ -33,7 +34,7 @@ use tracing::{info, warn};
 
 use crate::{
     AbortGuard, ObjectCredentials, ObjectStoreError, ObjectTarget, S3ObjectStore, S3Operation,
-    byte_range_header, classify_terminal_s3_error, collect_completed_parts, multipart_part_ranges,
+    byte_range_header, classify_terminal_s3_error, collect_completed_parts, download_chunk_ranges,
     observe_s3_error,
 };
 
@@ -224,7 +225,7 @@ impl S3ObjectStore {
         storage_class: Option<StorageClass>,
     ) -> Result<(), ObjectStoreError> {
         let part_size = self.copy_part_size();
-        let ranges = multipart_part_ranges(size, part_size);
+        let ranges = download_chunk_ranges(size, part_size);
         let part_count = ranges.len();
         info!(
             source_bucket = source.bucket,
