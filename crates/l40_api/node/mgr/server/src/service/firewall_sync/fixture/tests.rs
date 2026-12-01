@@ -268,6 +268,10 @@ async fn refused_deliveries_neither_write_nor_apply() {
         }),
         ..delivery(12)
     };
+    let unstored_round = SyncFirewallRulesRequest {
+        question: ask(i64::MAX.cast_unsigned() + 1, 12),
+        ..delivery(12)
+    };
     let foreign_question = SyncFirewallRulesRequest {
         node_id: Uuid::from_u128(2).to_string(),
         assignment: None,
@@ -276,6 +280,7 @@ async fn refused_deliveries_neither_write_nor_apply() {
     let refused = [
         (missing, Code::InvalidArgument),
         (malformed, Code::InvalidArgument),
+        (unstored_round, Code::InvalidArgument),
         (foreign_question, Code::FailedPrecondition),
         (
             node(NODE.as_uuid().simple().to_string()),

@@ -213,7 +213,9 @@ async fn a_question_alone_reads_the_accepted_generation_once_per_round() {
 }
 
 // Catches a question observed before its assignment is accepted and applied,
-// or a complete census with a failed slot reported as anything else.
+// a complete census with a failed slot reported as anything else, or a
+// question about an acceptance that landed during the dispatch wait answered
+// beside the older delivered generation.
 #[tokio::test]
 async fn a_question_with_its_assignment_is_observed_after_acceptance() {
     let bound = bind(None, None, WAIT).await;
@@ -228,6 +230,26 @@ async fn a_question_with_its_assignment_is_observed_after_acceptance() {
     // Only the bound slot was applied.
     let observation = complete(7, 12, &[MISMATCHED, VERIFIED]);
     assert_eq!(reply.observation, Some(observation));
+
+    // 14 is accepted while the reply to 13 waits on its held apply.
+    let (entered, release) = gate(&bound.host.installed);
+    let deliver = |request| {
+        let service = bound.service.clone();
+        tokio::spawn(async move { sync(&service, request).await })
+    };
+    let delivered = deliver(SyncFirewallRulesRequest {
+        question: ask(8, 14),
+        ..delivery(13)
+    });
+    bounded(entered).await.unwrap();
+    let newer = deliver(delivery(14));
+    armed(&bound.service, 14).await;
+    release.send(()).unwrap();
+    let reply = bounded(delivered).await.unwrap().unwrap();
+    assert_eq!(reply.accepted_generation, Some(13));
+    assert_eq!(reply.observation, None);
+    assert!(!reply.unanswered.is_empty());
+    bounded(newer).await.unwrap().unwrap();
 }
 
 // Catches evidence returned for an older question beside a newer assignment,

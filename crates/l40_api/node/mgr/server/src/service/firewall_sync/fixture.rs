@@ -253,13 +253,19 @@ impl FirewallSync {
             return Ok(reply);
         };
         // Before the round is reserved, so only the accepted generation can claim it.
-        let answer = match runnable(self.assignments.current(), node_id, generation) {
-            Err(not_runnable) => Err(not_runnable.to_string()),
-            // No server-side bound: the sweep's budget or the round's eviction ends it,
-            // and a dropped call leaves the round to finish in the cache.
-            Ok(_) => match self.observe(&service.pool, generation, round) {
-                Ok(answer) => answer.await.evidence(self.fixture.manager_epoch),
-                Err(refused) => Err(refused.to_string()),
+        let answer = match reply.accepted_generation {
+            // A newer acceptance can land while a `One` reply waits for its dispatch.
+            Some(accepted) if accepted != generation => Err(format!(
+                "the question is about generation {generation}, not the delivered {accepted}"
+            )),
+            _ => match runnable(self.assignments.current(), node_id, generation) {
+                Err(not_runnable) => Err(not_runnable.to_string()),
+                // No server-side bound: the sweep's budget or the round's eviction ends it,
+                // and a dropped call leaves the round to finish in the cache.
+                Ok(_) => match self.observe(&service.pool, generation, round) {
+                    Ok(answer) => answer.await.evidence(self.fixture.manager_epoch),
+                    Err(refused) => Err(refused.to_string()),
+                },
             },
         };
         match answer {
@@ -686,6 +692,11 @@ fn dispatch(report: &Result<SlotFirewallReport, JoinError>) -> (FirewallSlotDisp
 /// The question's round and generation, both required.
 fn question(question: FirewallRulesQuestion) -> Result<(u64, u64), Status> {
     match (question.round, question.assignment_generation) {
+        // Rounds are stored as `BIGINT`, so a larger one was never issued, and
+        // admitting it would leave every later round stale.
+        (Some(round), Some(_)) if i64::try_from(round).is_err() => Err(Status::invalid_argument(
+            "a question's round is larger than any stored round",
+        )),
         (Some(round), Some(generation)) => Ok((round, generation)),
         _ => Err(Status::invalid_argument(
             "a question needs its round and assignment generation",
