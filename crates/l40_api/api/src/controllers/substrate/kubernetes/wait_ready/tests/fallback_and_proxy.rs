@@ -5,6 +5,7 @@ use std::time::Duration;
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_node_api_sim::SandboxRecord;
 use pplx_space_sbx_mgr_client::proto::{SandboxInfo, StateResponse};
+use pplx_space_sql_locator::sql;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -516,12 +517,10 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     );
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, Some((ip3, PodIpSource::Published)));
-    sqlx::query(sql!(
-        "DELETE FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(id)
-    .execute(&db.pool)
-    .await?;
+    assert!(
+        pplx_space_sandbox_store::k8s_executions::retire::finish_active(&db.pool, id, "forgotten")
+            .await?
+    );
     apply_pod(
         &writer,
         &tx,
