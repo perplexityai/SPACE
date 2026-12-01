@@ -2500,8 +2500,10 @@ message ClassedDurableArtifactSnapshotSource {
   ForkDiskStorageClass storage_class = 2;
 }
 
+// Provider-neutral storage tiers. Both are readable without a restore step;
+// COLD costs less to store and more to read.
 enum ForkDiskStorageClass {
   FORK_DISK_STORAGE_CLASS_UNSPECIFIED = 0;
-  FORK_DISK_STORAGE_CLASS_STANDARD = 1;
-  FORK_DISK_STORAGE_CLASS_GLACIER_INSTANT_RETRIEVAL = 2;
+  FORK_DISK_STORAGE_CLASS_HOT = 1;
+  FORK_DISK_STORAGE_CLASS_COLD = 2;
 }

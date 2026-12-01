@@ -369,13 +369,10 @@ async fn server_copy_publishes_only_disk_metadata_after_durable_copy() {
 
 #[tokio::test]
 async fn classed_disk_copy_never_falls_back_and_publishes_only_after_success() {
-    let standard = (ForkDiskStorageClass::Standard, CopyStorageClass::Standard);
-    let glacier = (
-        ForkDiskStorageClass::GlacierInstantRetrieval,
-        CopyStorageClass::GlacierInstantRetrieval,
-    );
+    let hot = (ForkDiskStorageClass::Hot, CopyStorageClass::Hot);
+    let cold = (ForkDiskStorageClass::Cold, CopyStorageClass::Cold);
     let success = (Some(4), CopyReply::Complete, tonic::Code::Ok);
-    let glacier_cases = [
+    let cold_cases = [
         (None, CopyReply::Complete, tonic::Code::FailedPrecondition),
         (Some(4), CopyReply::Unsupported, tonic::Code::Unimplemented),
         (Some(4), CopyReply::Failed, tonic::Code::Aborted),
@@ -385,10 +382,10 @@ async fn classed_disk_copy_never_falls_back_and_publishes_only_after_success() {
         (Some(4), CopyReply::WrongJob, tonic::Code::Internal),
         success,
     ];
-    for ((class, expected_class), (size, reply, expected)) in glacier_cases
+    for ((class, expected_class), (size, reply, expected)) in cold_cases
         .into_iter()
-        .map(|case| (glacier, case))
-        .chain([(standard, success)])
+        .map(|case| (cold, case))
+        .chain([(hot, success)])
     {
         let source = SandboxId::new();
         let mut metadata = suspended_metadata(source);
