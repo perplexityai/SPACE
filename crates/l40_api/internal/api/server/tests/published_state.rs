@@ -4116,6 +4116,8 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
             if seeded != central_lifecycle {
                 return Err(format!("sandbox {sandbox_id} was seeded {seeded}").into());
             }
+            // Stands in for the placement of the restore's pod, which stamps
+            // the placement clock on the node the row already names.
             pplx_space_sandbox_store::create::record_created_placement(
                 &db.pool, sandbox_id, node_id,
             )
@@ -5015,8 +5017,9 @@ async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild()
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
     // Registered as release registration inserts a template, at network
-    // policy generation 1.
-    let registered = templates::insert_if_absent(
+    // policy generation 1, then its policy replaced until the generation is 7,
+    // so the reported generation reads apart from the registration default.
+    templates::insert_if_absent(
         &db.pool,
         NewTemplate {
             id: TemplateId::new(),
@@ -5030,7 +5033,25 @@ async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild()
     )
     .await?
     .ok_or("a rebuilt template row already exists")?;
-    let generation = u64::try_from(registered.network_policy_generation)?;
+    let template_name = TemplateName::parse("rebuilt")?;
+    let mut template_generation = 1;
+    for policy in [
+        pplx_space_net_common::NetworkPolicyV1::allow_all(),
+        pplx_space_net_common::NetworkPolicyV1::deny_all(),
+    ]
+    .iter()
+    .cycle()
+    .take(6)
+    {
+        template_generation =
+            templates::replace_network_policy_if_present(&db.pool, &template_name, policy, None)
+                .await?
+                .ok_or("the rebuilt template is not present")?;
+    }
+    if template_generation != 7 {
+        return Err(format!("the rebuilt template is at generation {template_generation}").into());
+    }
+    let generation = u64::try_from(template_generation)?;
 
     let service = ClusterApiService::new(db.pool.clone());
     let build = |content_hash: &str, network_policy_generation: u64| PublishedTemplateState {
@@ -5078,28 +5099,22 @@ async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild()
         {
             return Ok(None);
         }
-        let [template] = templates::list_admin::<serde_json::Value>(
-            &db.pool,
-            Some(&TemplateName::parse("rebuilt")?),
-        )
-        .await?
-        .try_into()
-        .map_err(|rows: Vec<_>| format!("expected one rebuilt template: {}", rows.len()))?;
+        let [template] = templates::list_admin::<serde_json::Value>(&db.pool, Some(&template_name))
+            .await?
+            .try_into()
+            .map_err(|rows: Vec<_>| format!("expected one rebuilt template: {}", rows.len()))?;
         Ok(Some(template.observed_network_policy_generation))
     };
 
     publish(vec![build("sha256:h1", generation)]).await?;
     assert_eq!(builds().await?, ["sha256:h1"]);
-    assert_eq!(
-        policy_generation().await?,
-        Some(Some(registered.network_policy_generation))
-    );
+    assert_eq!(policy_generation().await?, Some(Some(template_generation)));
 
     publish(vec![build("sha256:h2", generation)]).await?;
     assert_eq!(builds().await?, ["sha256:h2"]);
     assert_eq!(
         policy_generation().await?,
-        Some(Some(registered.network_policy_generation)),
+        Some(Some(template_generation)),
         "a rebuild must not drop the template's network-policy row"
     );
 
@@ -5112,10 +5127,7 @@ async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild()
     );
 
     publish(vec![build("sha256:h3", generation)]).await?;
-    assert_eq!(
-        policy_generation().await?,
-        Some(Some(registered.network_policy_generation))
-    );
+    assert_eq!(policy_generation().await?, Some(Some(template_generation)));
 
     publish(Vec::new()).await?;
     assert!(builds().await?.is_empty());
