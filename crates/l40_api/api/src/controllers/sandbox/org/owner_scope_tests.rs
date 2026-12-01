@@ -3,6 +3,10 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 
 use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
+use pplx_space_accounts_store::{
+    self as accounts_store, FederatedOrganization, FederatedUser, NewOrganization, NewUser,
+    UserRole,
+};
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID as LOCAL_ORG_ID, SEED_USER_ID as LOCAL_USER_ID, TestDb, pg_test_db,
 };
@@ -43,44 +47,31 @@ async fn insert_local_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
 async fn insert_federated_sandbox(pool: &PgPool, subject_id: &str) -> TestResult<SandboxId> {
     let proposed_org_id = OrgId::new();
     let sandbox_id = SandboxId::new();
-    let (org_id,): (OrgId,) = sqlx::query_as(sql!(
-        "INSERT INTO organizations (
-             id, name, slug, owner_source, upstream_issuer, upstream_org_id
-         )
-         VALUES ($1, $2, $3, 'federated_identity', 'example-issuer', $4)
-         ON CONFLICT (upstream_issuer, upstream_org_id)
-             WHERE owner_source = 'federated_identity'
-         DO UPDATE SET name = organizations.name
-         RETURNING id"
-    ))
-    .bind(proposed_org_id)
-    .bind(format!("Federated Org {UPSTREAM_ORG_ID}"))
-    .bind(format!("federated-{proposed_org_id}"))
-    .bind(UPSTREAM_ORG_ID)
-    .fetch_one(pool)
+    let org_id = accounts_store::organizations::upsert_federated_organization(
+        pool,
+        FederatedOrganization {
+            proposed_id: proposed_org_id,
+            name: &format!("Federated Org {UPSTREAM_ORG_ID}"),
+            slug: &format!("federated-{proposed_org_id}"),
+            upstream_issuer: "example-issuer",
+            upstream_org_id: UPSTREAM_ORG_ID,
+        },
+    )
     .await?;
     let proposed_user_id = UserId::new();
-    let (user_id,): (UserId,) = sqlx::query_as(sql!(
-        "INSERT INTO users (
-             id, email, password_hash, display_name, org_id, role,
-             owner_source, upstream_issuer, upstream_subject_id
-         )
-         VALUES (
-             $1, $2, 'federated-user-no-local-password', $3, $4, 'member',
-             'federated_identity', 'example-issuer', $5
-         )
-         ON CONFLICT (org_id, upstream_issuer, upstream_subject_id)
-             WHERE owner_source = 'federated_identity'
-         DO UPDATE SET display_name = users.display_name
-         RETURNING id"
-    ))
-    .bind(proposed_user_id)
-    .bind(format!("federated-{proposed_user_id}@space.invalid"))
-    .bind(format!("Federated User {subject_id}"))
-    .bind(org_id)
-    .bind(subject_id)
-    .fetch_one(pool)
-    .await?;
+    let user_id = accounts_store::users::upsert_federated_user(
+        pool,
+        FederatedUser {
+            proposed_id: proposed_user_id,
+            proposed_email: &format!("federated-{proposed_user_id}@space.invalid"),
+            display_name: &format!("Federated User {subject_id}"),
+            org_id,
+            upstream_issuer: "example-issuer",
+            upstream_subject_id: subject_id,
+        },
+    )
+    .await?
+    .id;
     sqlx::query(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation)
          VALUES ($1, $2, $3, 1)"
@@ -113,23 +104,31 @@ fn federated_scope(subject_id: &str) -> SandboxAccessScope {
 
 async fn insert_local_sandbox_in_other_org(pool: &PgPool) -> TestResult<SandboxId> {
     let org_id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $3)"
-    ))
-    .bind(org_id)
-    .bind(format!("Other Org {org_id}"))
-    .bind(format!("other-{org_id}"))
-    .execute(pool)
+    accounts_store::organizations::create_organization(
+        pool,
+        NewOrganization {
+            id: org_id,
+            name: format!("Other Org {org_id}"),
+            slug: format!("other-{org_id}"),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
     let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'other-user-no-password', 'Other User', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("other-{user_id}@space.invalid"))
-    .bind(org_id)
-    .execute(pool)
+    accounts_store::users::create_user(
+        pool,
+        NewUser {
+            id: user_id,
+            email: format!("other-{user_id}@space.invalid"),
+            password_hash: "other-user-no-password".to_owned(),
+            display_name: "Other User".to_owned(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
     .await?;
     let sandbox_id = SandboxId::new();
     sqlx::query(sql!(

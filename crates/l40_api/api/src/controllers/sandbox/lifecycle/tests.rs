@@ -2,9 +2,16 @@ use pplx_space_accounts::NodeId;
 use pplx_space_accounts::OrgId;
 use pplx_space_sandbox_model::SandboxId;
 
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::drain_v2::finish_v2_cancel;
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db_with_max_connections, raise_sqlstate};
+use pplx_space_db_test_fixtures::{
+    SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections, raise_sqlstate,
+};
 
 use super::*;
 
@@ -12,6 +19,59 @@ use pplx_space_test_env::TestResult;
 
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
+
+/// Insert `sandbox_id` as a warm-pool adoption does, `paused` and `on_node`
+/// with `active_node_id` as its active and target node, and then, with
+/// `stamp`, end that action on it.
+async fn insert_pooled_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    managed_by: &str,
+    active_node_id: Option<NodeId>,
+    network_policy_override_json: Option<&serde_json::Value>,
+    stamp: Option<ActionStamp>,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    sandbox_store::insert_pooled(
+        &mut *tx,
+        &sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by,
+            template: "seed",
+            content_hash: "hash-seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        active_node_id,
+    )
+    .await?;
+    tx.commit().await?;
+    if let Some(stamp) = stamp
+        && !stamp_action_lifecycle(pool, sandbox_id, stamp).await?
+    {
+        return Err(format!("the paused row takes {stamp:?}").into());
+    }
+    Ok(())
+}
+
+/// `sandbox_id`'s stored lifecycle; an error when it has no row.
+async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
+    Ok(sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row exists")?
+        .lifecycle)
+}
 
 #[test]
 fn cluster_delete_miss_reason_classifies_by_substrate_error() {
@@ -241,51 +301,36 @@ async fn finalize_sandbox_db_delete_removes_live_sandbox() -> TestResult {
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
 
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by)
-         VALUES ($1, '192.0.2.111', 'worker', 'space')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    register_node(
+        &db.pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("192.0.2.111"),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: None,
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
 
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, active_node_id, target_node_id,
-             managed_by, lifecycle, placement, network_policy_override_json,
-             network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $2,
-             $2,
-             'space',
-             'started',
-             'on_node',
-             $3,
-             1
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(sqlx::types::Json(NetworkPolicyV1::default()))
-    .execute(&db.pool)
+    insert_pooled_sandbox(
+        &db.pool,
+        sandbox_id,
+        "space",
+        Some(node_id),
+        Some(&serde_json::to_value(NetworkPolicyV1::default())?),
+        Some(ActionStamp::Resume),
+    )
     .await?;
 
     let mut tx = db.pool.begin().await?;
     delete_with_dependents(&mut *tx, sandbox_id).await?;
     tx.commit().await?;
 
-    let row = sqlx::query_scalar::<_, Uuid>(sql!(
-        "SELECT id
-         FROM sandboxes
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(&db.pool)
-    .await?;
+    let row = sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .map(|record| record.id);
 
     assert_eq!(row, None);
     Ok(())
@@ -515,13 +560,24 @@ async fn a_stop_under_a_v2_drain_is_refused_before_its_requested_event() -> Test
     );
 
     // The node's drain gone, the stop goes on to the runtime.
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_engine = NULL, drain_phase = NULL, drain_status = NULL
-          WHERE id = $1"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    if !update_drain_columns(
+        &db.pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: None,
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?
+    {
+        return Err("the v2 node takes the undrain".into());
+    }
+    if !finish_v2_cancel(&db.pool, node_id, 7, None).await? {
+        return Err("the undrained v2 node finishes its cancel".into());
+    }
     let capture = SandboxEventCapture::default();
     let guard =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
@@ -610,28 +666,19 @@ async fn direct_start_restore_spends_deferred_admission_at_entry() -> TestResult
 async fn delete_fork_guard_persists_delete_intent_before_runtime_teardown() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation
-             ) VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 '00000000-0000-0000-0000-000000000001',
-                 'space', 'started', 'on_node', 1
-             )"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    insert_pooled_sandbox(
+        &db.pool,
+        sandbox_id,
+        "space",
+        None,
+        None,
+        Some(ActionStamp::Resume),
+    )
     .await?;
 
     begin_delete_against_active_fork(&db.pool, sandbox_id).await?;
 
-    let lifecycle: String =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "deleting");
     Ok(())
 }
@@ -640,20 +687,7 @@ async fn delete_fork_guard_persists_delete_intent_before_runtime_teardown() -> T
 async fn deferred_delete_restores_the_previous_lifecycle() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             network_policy_generation
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'space', 'paused', 'on_node', 1
-         )"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
 
     let previous = begin_delete_against_active_fork(&db.pool, sandbox_id).await?;
     restore_lifecycle_after_failed_delete(
@@ -663,11 +697,7 @@ async fn deferred_delete_restores_the_previous_lifecycle() -> TestResult {
     )
     .await?;
 
-    let lifecycle: String =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "paused");
     Ok(())
 }
@@ -676,29 +706,12 @@ async fn deferred_delete_restores_the_previous_lifecycle() -> TestResult {
 async fn finalize_failure_restores_the_previous_lifecycle() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             network_policy_generation
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'space', 'paused', 'on_node', 1
-         )"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
 
     let previous = begin_delete_against_active_fork(&db.pool, sandbox_id).await?;
     restore_lifecycle_after_failed_finalize_delete(&db.pool, sandbox_id, previous).await?;
 
-    let lifecycle: String =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "paused");
     Ok(())
 }
@@ -732,20 +745,14 @@ async fn persisted_delete_intent_denies_later_fork_admission() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
     let org_id = SEED_ORG_ID;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation
-             ) VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 $2,
-                 'space', 'started', 'on_node', 1
-             )"
-    ))
-    .bind(sandbox_id)
-    .bind(org_id)
-    .execute(&db.pool)
+    insert_pooled_sandbox(
+        &db.pool,
+        sandbox_id,
+        "space",
+        None,
+        None,
+        Some(ActionStamp::Resume),
+    )
     .await?;
 
     begin_delete_against_active_fork(&db.pool, sandbox_id).await?;
@@ -908,19 +915,14 @@ async fn finalize_delete_retries_bounded_lock_waits() -> TestResult {
 async fn delete_guard_contention_is_retryable_not_internal() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation
-             ) VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 '00000000-0000-0000-0000-000000000001',
-                 'space', 'started', 'on_node', 1
-             )"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    insert_pooled_sandbox(
+        &db.pool,
+        sandbox_id,
+        "space",
+        None,
+        None,
+        Some(ActionStamp::Resume),
+    )
     .await?;
 
     // Inject the abort at the guard's delete-intent UPDATE. A real
@@ -958,11 +960,7 @@ async fn delete_guard_contention_is_retryable_not_internal() -> TestResult {
     // The sandbox keeps its lifecycle: the guard's transaction rolled back, so
     // a retry sees the same starting state rather than a row stranded in
     // `deleting`.
-    let lifecycle: String =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "started");
     Ok(())
 }
@@ -986,19 +984,14 @@ async fn delete_guard_contention_is_retryable_not_internal() -> TestResult {
 async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation
-             ) VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 '00000000-0000-0000-0000-000000000001',
-                 'space', 'stopped', 'on_node', 1
-             )"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    insert_pooled_sandbox(
+        &db.pool,
+        sandbox_id,
+        "space",
+        None,
+        None,
+        Some(ActionStamp::Stop),
+    )
     .await?;
 
     sqlx::query(sql!(
@@ -1080,20 +1073,14 @@ async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
 async fn a_contended_delete_precheck_stays_retryable() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation
-             ) VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 $2,
-                 'space', 'stopped', 'on_node', 1
-             )"
-    ))
-    .bind(sandbox_id)
-    .bind(SEED_ORG_ID)
-    .execute(&db.pool)
+    insert_pooled_sandbox(
+        &db.pool,
+        sandbox_id,
+        "space",
+        None,
+        None,
+        Some(ActionStamp::Stop),
+    )
     .await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
         .await?
@@ -1176,14 +1163,27 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
         }
         .start()
         .await?;
-        sqlx::query(sql!("INSERT INTO nodes (id, address, role, managed_by, state) VALUES ($1, '127.0.0.1', 'worker', 'space', 'ready')"))
-        .bind(node).execute(&db.pool).await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-        ))
-        .bind(node)
-        .bind(worker.endpoint())
-        .execute(&db.pool)
+        register_node(
+            &db.pool,
+            node,
+            &RegistryNodeWrite {
+                address: Some("127.0.0.1"),
+                role: NodeRole::Worker,
+                managed_by: SubstrateKind::Space,
+                state: Some("ready"),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?;
+        pplx_space_direct_store::nodes::register(
+            &db.pool,
+            node,
+            &pplx_space_direct_store::nodes::NodeDirectWrite {
+                name: None,
+                node_api_endpoint: worker.endpoint(),
+                metadata: &serde_json::json!({}),
+            },
+        )
         .await?;
         sqlx::query(sql!("INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id, template_id, content_hash, network_policy_generation) VALUES ($1, '00000000-0000-0000-0000-000000000010', '00000000-0000-0000-0000-000000000001', 'space', 'paused', 'on_node', $2, 'seed', 'hash-seed', 1)"))
         .bind(id).bind(node).execute(&db.pool).await?;

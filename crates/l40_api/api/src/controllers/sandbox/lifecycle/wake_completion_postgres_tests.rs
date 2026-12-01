@@ -33,12 +33,9 @@ async fn lifecycle_and_placement(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<Option<(String, String)>> {
-    Ok(sqlx::query_as::<_, (String, String)>(sql!(
-        "SELECT lifecycle, placement FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(pool)
-    .await?)
+    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .map(|record| (record.lifecycle, record.placement)))
 }
 
 /// Every stored lifecycle against the fence each substrate's capabilities
@@ -181,6 +178,7 @@ async fn wake_completion_redrive_on_kubernetes_hydrates_before_completing() -> T
         insert_k8s_execution, substrate_with_store_and_client,
     };
     use crate::metrics::sandbox::api::WakeCompletionAction;
+    use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state;
 
     let db = pg_test_db().await?;
     let pool = &db.pool;
@@ -190,12 +188,9 @@ async fn wake_completion_redrive_on_kubernetes_hydrates_before_completing() -> T
         let pod_name = format!("space-sbx-{sandbox_id}-g1");
         insert_sandbox(pool, sandbox_id, "restoring").await?;
         insert_k8s_execution(pool, sandbox_id, 1, &pod_name, "", None, true).await?;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET state = 'creating' WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
+        if compare_and_set_active_state(pool, sandbox_id, 1, "creating", "running").await? != 1 {
+            return Err("the seeded execution is not running".into());
+        }
         let live_pod = sandbox_pod(
             &pod_name,
             "redrive-uid",

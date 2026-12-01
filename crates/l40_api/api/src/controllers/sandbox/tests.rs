@@ -370,6 +370,13 @@ mod policy_tests {
 
 mod template_release_resolution_postgres_tests {
     use pplx_space_db_test_fixtures::pg_test_db;
+    use pplx_space_net_common::NetworkPolicyV1;
+    use pplx_space_node_model::{NodeRole, SubstrateKind};
+    use pplx_space_node_registration_store::direct::registry::{self, RegistryNodeWrite};
+    use pplx_space_template_model::{TemplateDesiredState, TemplateTag, TemplateVisibility};
+    use pplx_space_template_release_store::registration;
+    use pplx_space_template_store::release_tags;
+    use pplx_space_template_store::templates::{self, NewTemplate};
     use sqlx::PgPool;
 
     use super::*;
@@ -389,38 +396,29 @@ mod template_release_resolution_postgres_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn resolves_custom_template_commit_sha_tag_to_distinct_content_hash() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
-        sqlx::query(
-            "INSERT INTO templates (id, name, description, org_id, network_policy_generation)
-             VALUES ($1, 'custom-template', NULL, NULL, 1)",
+        insert_template(
+            &db.pool,
+            "custom-template",
+            None,
+            TemplateVisibility::Generic,
         )
-        .bind(TemplateId::new().as_uuid())
-        .execute(&db.pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-             VALUES ($1, 'custom-template', 'fc', $2, NULL)",
+        let release_id =
+            insert_release(&db.pool, "custom-template", content_hash, None, None).await?;
+        insert_tag(
+            &db.pool,
+            release_id,
+            "custom-template",
+            TEMPLATE_COMMIT_SHA_TAG,
         )
-        .bind(release_id)
-        .bind(content_hash)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-             VALUES ($1, 'custom-template', $2)",
-        )
-        .bind(release_id)
-        .bind(TEMPLATE_COMMIT_SHA_TAG)
-        .execute(&db.pool)
         .await?;
 
         insert_release_with_latest_tag(
             &db.pool,
             "custom-template",
-            Uuid::now_v7(),
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             None,
         )
@@ -451,15 +449,14 @@ mod template_release_resolution_postgres_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn missing_explicit_tag_does_not_resolve_latest() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-        sqlx::query(sql!(
-            "INSERT INTO templates (id, name, description, org_id, network_policy_generation)
-             VALUES ($1, 'custom-template', NULL, NULL, 1)"
-        ))
-        .bind(TemplateId::new().as_uuid())
-        .execute(&db.pool)
+        insert_template(
+            &db.pool,
+            "custom-template",
+            None,
+            TemplateVisibility::Generic,
+        )
         .await?;
         let caller_org = OrgId::new();
         let missing = "custom-template:v123".parse::<TemplateReference>()?;
@@ -474,8 +471,8 @@ mod template_release_resolution_postgres_tests {
         .unwrap_err();
         assert_eq!(error.status(), axum::http::StatusCode::NOT_FOUND);
 
-        insert_release_with_latest_tag(&db.pool, "custom-template", release_id, content_hash, None)
-            .await?;
+        let release_id =
+            insert_release_with_latest_tag(&db.pool, "custom-template", content_hash, None).await?;
         let error = resolve_template_release(
             &db.pool,
             &missing,
@@ -529,22 +526,19 @@ mod template_release_resolution_postgres_tests {
         let db = pg_test_db().await?;
         let tenant_org_id = Uuid::parse_str(TENANT_ORG)?;
         let cross_org_caller = org(OTHER_ORG);
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:3333333333333333333333333333333333333333333333333333333333333333";
 
-        sqlx::query(
-            "INSERT INTO templates (id, name, description, org_id, network_policy_generation)
-             VALUES ($1, 'tenant-private', NULL, $2, 1)",
-        )
-        .bind(TemplateId::new().as_uuid())
-        .bind(tenant_org_id)
-        .execute(&db.pool)
-        .await?;
-        insert_release_with_latest_tag(
+        insert_template(
             &db.pool,
             "tenant-private",
-            release_id,
+            Some(tenant_org_id),
+            TemplateVisibility::Generic,
+        )
+        .await?;
+        let release_id = insert_release_with_latest_tag(
+            &db.pool,
+            "tenant-private",
             content_hash,
             Some(tenant_org_id),
         )
@@ -592,32 +586,71 @@ mod template_release_resolution_postgres_tests {
 
     use crate::controllers::test_fixtures::insert_org_specific_template;
 
+    /// A present template with the default network policy.
+    async fn insert_template(
+        pool: &PgPool,
+        name: &str,
+        owner_org: Option<Uuid>,
+        visibility: TemplateVisibility,
+    ) -> TestResult {
+        templates::insert_if_absent(
+            pool,
+            NewTemplate {
+                id: TemplateId::new(),
+                name,
+                description: None,
+                org_id: owner_org.map(OrgId::from_uuid),
+                visibility,
+                network_policy: &NetworkPolicyV1::default(),
+                desired_state: TemplateDesiredState::Present,
+            },
+        )
+        .await?
+        .ok_or("the template name is free")?;
+        Ok(())
+    }
+
+    /// A Firecracker release of `name`'s template, owned by `owner_org` or,
+    /// without one, by the template's owner.
+    async fn insert_release(
+        pool: &PgPool,
+        name: &str,
+        content_hash: &str,
+        owner_org: Option<Uuid>,
+        execution_metadata: Option<&serde_json::Value>,
+    ) -> TestResult<Uuid> {
+        let mut conn = pool.acquire().await?;
+        let release = registration::insert_release(
+            &mut *conn,
+            name,
+            "fc",
+            content_hash,
+            owner_org.map(OrgId::from_uuid),
+            execution_metadata,
+        )
+        .await?
+        .ok_or("the template exists and the release is new")?;
+        Ok(release.id)
+    }
+
+    async fn insert_tag(pool: &PgPool, release_id: Uuid, name: &str, tag: &str) -> TestResult {
+        if release_tags::insert_if_absent(pool, release_id, name, &TemplateTag::parse(tag)?).await?
+        {
+            Ok(())
+        } else {
+            Err(format!("{name} already has tag {tag}").into())
+        }
+    }
+
     async fn insert_release_with_latest_tag(
         pool: &PgPool,
         name: &str,
-        release_id: Uuid,
         content_hash: &str,
         owner_org: Option<Uuid>,
-    ) -> TestResult {
-        sqlx::query(
-            "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-             VALUES ($1, $2, 'fc', $3, $4)",
-        )
-        .bind(release_id)
-        .bind(name)
-        .bind(content_hash)
-        .bind(owner_org)
-        .execute(pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-             VALUES ($1, $2, 'latest')",
-        )
-        .bind(release_id)
-        .bind(name)
-        .execute(pool)
-        .await?;
-        Ok(())
+    ) -> TestResult<Uuid> {
+        let release_id = insert_release(pool, name, content_hash, owner_org, None).await?;
+        insert_tag(pool, release_id, name, "latest").await?;
+        Ok(release_id)
     }
 
     async fn insert_builder_observed_template(
@@ -625,39 +658,47 @@ mod template_release_resolution_postgres_tests {
         name: &str,
         content_hash: &str,
     ) -> TestResult {
-        let builder_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '10.0.0.10'::INET, 'builder', 'space', 'ready')",
+        let builder_id = NodeId::new();
+        registry::register_node(
+            pool,
+            builder_id,
+            &RegistryNodeWrite {
+                address: Some("10.0.0.10"),
+                role: NodeRole::Builder,
+                managed_by: SubstrateKind::Space,
+                state: Some("ready"),
+                stamp_heartbeat: false,
+            },
         )
-        .bind(builder_id)
-        .execute(pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO node_template_inventory (node_id, template_name, content_hash, runtime)
-             VALUES ($1, $2, $3, 'fc')",
+        let published = pplx_space_node_template_inventory_store::upsert_published_templates(
+            pool,
+            builder_id,
+            &serde_json::json!([{
+                "template_name": name,
+                "content_hash": content_hash,
+                "runtime": "fc",
+            }]),
         )
-        .bind(builder_id)
-        .bind(name)
-        .bind(content_hash)
-        .execute(pool)
         .await?;
-        Ok(())
+        if published.len() == 1 {
+            Ok(())
+        } else {
+            Err(format!("the inventory takes {name}'s build").into())
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn same_org_caller_resolves_org_specific_template() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:4444444444444444444444444444444444444444444444444444444444444444";
 
         insert_org_specific_template(&db.pool, "tenant-secret", Uuid::parse_str(TENANT_ORG)?)
             .await?;
-        insert_release_with_latest_tag(
+        let release_id = insert_release_with_latest_tag(
             &db.pool,
             "tenant-secret",
-            release_id,
             content_hash,
             Some(Uuid::parse_str(TENANT_ORG)?),
         )
@@ -680,7 +721,6 @@ mod template_release_resolution_postgres_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn cross_org_caller_gets_not_found_indistinguishable_from_absent() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:5555555555555555555555555555555555555555555555555555555555555555";
 
@@ -689,7 +729,6 @@ mod template_release_resolution_postgres_tests {
         insert_release_with_latest_tag(
             &db.pool,
             "tenant-secret",
-            release_id,
             content_hash,
             Some(Uuid::parse_str(TENANT_ORG)?),
         )
@@ -769,33 +808,13 @@ mod template_release_resolution_postgres_tests {
         let caller = Uuid::parse_str(OTHER_ORG)?;
         insert_org_specific_template(&db.pool, "own-unreleased", caller).await?;
         insert_org_specific_template(&db.pool, "own-released", caller).await?;
-        insert_release_with_latest_tag(
-            &db.pool,
-            "own-released",
-            Uuid::now_v7(),
-            released_hash,
-            Some(caller),
-        )
-        .await?;
+        insert_release_with_latest_tag(&db.pool, "own-released", released_hash, Some(caller))
+            .await?;
         // Released, but `latest` points nowhere: only a `v1` tag exists.
         insert_org_specific_template(&db.pool, "own-untagged", caller).await?;
-        let untagged_release = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-             VALUES ($1, 'own-untagged', 'fc', $2, $3)",
-        )
-        .bind(untagged_release)
-        .bind(other_hash)
-        .bind(caller)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-             VALUES ($1, 'own-untagged', 'v1')",
-        )
-        .bind(untagged_release)
-        .execute(&db.pool)
-        .await?;
+        let untagged_release =
+            insert_release(&db.pool, "own-untagged", other_hash, Some(caller), None).await?;
+        insert_tag(&db.pool, untagged_release, "own-untagged", "v1").await?;
         insert_org_specific_template(&db.pool, "foreign", Uuid::parse_str(TENANT_ORG)?).await?;
 
         for (reference, runtime, expected) in [
@@ -907,14 +926,12 @@ mod template_release_resolution_postgres_tests {
         let db = pg_test_db().await?;
         let name = "observed-tpl";
         let hash = "sha256:6666666666666666666666666666666666666666666666666666666666666666";
-        sqlx::query(sql!(
-            "INSERT INTO templates (id, name, org_id, visibility) VALUES ($1, $2, $3, $4)"
-        ))
-        .bind(TemplateId::new().as_uuid())
-        .bind(name)
-        .bind(owner.map(Uuid::parse_str).transpose()?)
-        .bind(visibility)
-        .execute(&db.pool)
+        insert_template(
+            &db.pool,
+            name,
+            owner.map(Uuid::parse_str).transpose()?,
+            TemplateVisibility::parse(visibility)?,
+        )
         .await?;
         insert_builder_observed_template(&db.pool, name, hash).await?;
 
@@ -956,14 +973,7 @@ mod template_release_resolution_postgres_tests {
             "sha256:1212121212121212121212121212121212121212121212121212121212121212";
         let newer_hash = "sha256:1313131313131313131313131313131313131313131313131313131313131313";
 
-        sqlx::query(
-            "INSERT INTO templates (id, name, description, org_id, network_policy_generation)
-             VALUES ($1, $2, NULL, NULL, 1)",
-        )
-        .bind(TemplateId::new().as_uuid())
-        .bind(template_name)
-        .execute(&db.pool)
-        .await?;
+        insert_template(&db.pool, template_name, None, TemplateVisibility::Generic).await?;
         sqlx::query(
             "INSERT INTO template_releases (id, template_name, type, hash, created_at)
              VALUES
@@ -986,14 +996,25 @@ mod template_release_resolution_postgres_tests {
         .bind(template_name)
         .execute(&db.pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO warm_pool_policies (
-                 template_name, runtime, vcpu, memory_mib, min_ready_slots,
-                 max_ready_slots, retain_releases
-             ) VALUES ($1, 'fc', 2, 1024, 1, 10, 1)",
+        pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
+            &db.pool,
+            &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
+                template_name,
+                vcpu: 2,
+                memory_mib: 1024,
+                disk_mib: None,
+                min_ready_slots: 1,
+                max_ready_slots: 10,
+                refill_per_tick: 5,
+                max_warming_slots: 10,
+                retain_releases: 1,
+                disk_io_max_operations_per_sec: None,
+                disk_io_max_bandwidth_mib_per_sec: None,
+                enabled: true,
+                reset_disk_to_template_default: false,
+                reset_disk_io_to_default: false,
+            },
         )
-        .bind(template_name)
-        .execute(&db.pool)
         .await?;
         insert_builder_observed_template(&db.pool, template_name, republished_hash).await?;
 
@@ -1050,16 +1071,14 @@ mod template_release_resolution_postgres_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn release_lookup_rechecks_visibility_in_sql() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:8888888888888888888888888888888888888888888888888888888888888888";
 
         insert_org_specific_template(&db.pool, "tenant-secret", Uuid::parse_str(TENANT_ORG)?)
             .await?;
-        insert_release_with_latest_tag(
+        let release_id = insert_release_with_latest_tag(
             &db.pool,
             "tenant-secret",
-            release_id,
             content_hash,
             Some(Uuid::parse_str(TENANT_ORG)?),
         )
@@ -1113,7 +1132,6 @@ mod template_release_resolution_postgres_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn digest_lookup_resolves_the_original_not_a_twin() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:7777777777777777777777777777777777777777777777777777777777777777";
         insert_org_specific_template(&db.pool, "tenant-twin", Uuid::parse_str(TENANT_ORG)?).await?;
@@ -1123,23 +1141,18 @@ mod template_release_resolution_postgres_tests {
         // The twins go into the heap first, so a lookup with no age order
         // would scan one of them first.
         for seed in ["a", "b", "c"] {
-            sqlx::query(
-                "INSERT INTO template_releases
-                     (id, template_name, type, hash, org_id, execution_metadata)
-                 VALUES ($1, 'tenant-twin', 'fc', $2, $3,
-                         jsonb_build_object('environment', 'sha256:' || repeat($4, 64)))",
+            insert_release(
+                &db.pool,
+                "tenant-twin",
+                content_hash,
+                Some(Uuid::parse_str(TENANT_ORG)?),
+                Some(&serde_json::json!({ "environment": format!("sha256:{}", seed.repeat(64)) })),
             )
-            .bind(Uuid::now_v7())
-            .bind(content_hash)
-            .bind(Uuid::parse_str(TENANT_ORG)?)
-            .bind(seed)
-            .execute(&db.pool)
             .await?;
         }
-        insert_release_with_latest_tag(
+        let release_id = insert_release_with_latest_tag(
             &db.pool,
             "tenant-twin",
-            release_id,
             content_hash,
             Some(Uuid::parse_str(TENANT_ORG)?),
         )
@@ -1175,45 +1188,41 @@ mod template_release_resolution_postgres_tests {
         };
 
         let db = pg_test_db().await?;
-        let original = Uuid::now_v7();
         let content_hash =
             "sha256:7171717171717171717171717171717171717171717171717171717171717171";
         let e0 = "sha256:".to_owned() + &"0".repeat(64);
         let e1 = "sha256:".to_owned() + &"1".repeat(64);
         insert_org_specific_template(&db.pool, "tenant-twin", Uuid::parse_str(TENANT_ORG)?).await?;
-        insert_release_with_latest_tag(
+        let original = insert_release_with_latest_tag(
             &db.pool,
             "tenant-twin",
-            original,
             content_hash,
             Some(Uuid::parse_str(TENANT_ORG)?),
         )
         .await?;
-        sqlx::query(
-            "UPDATE template_releases
-             SET execution_metadata = jsonb_build_object('environment', $2::TEXT)
-             WHERE id = $1",
+        let mut conn = db.pool.acquire().await?;
+        if !registration::fill_execution_metadata(
+            &mut *conn,
+            original,
+            &serde_json::json!({ "environment": e0 }),
         )
-        .bind(original)
-        .bind(&e0)
-        .execute(&db.pool)
-        .await?;
+        .await?
+        {
+            return Err("the original has no execution metadata yet".into());
+        }
+        drop(conn);
         // Twins exist only once the `(template_name, hash)` unique index is
         // dropped; the test drops it to stand in for the contract migration.
         sqlx::query("DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique")
             .execute(&db.pool)
             .await?;
-        let twin: Uuid = sqlx::query_scalar(
-            "INSERT INTO template_releases
-                 (template_name, type, hash, org_id, execution_metadata, created_at)
-             SELECT template_name, type, hash, org_id,
-                    jsonb_build_object('environment', $2::TEXT), clock_timestamp()
-             FROM template_releases WHERE id = $1
-             RETURNING id",
+        let twin = insert_release(
+            &db.pool,
+            "tenant-twin",
+            content_hash,
+            Some(Uuid::parse_str(TENANT_ORG)?),
+            Some(&serde_json::json!({ "environment": e1 })),
         )
-        .bind(original)
-        .bind(&e1)
-        .fetch_one(&db.pool)
         .await?;
         let by_tag = "tenant-twin:latest".parse::<TemplateReference>()?;
         let by_digest = format!("tenant-twin@{content_hash}").parse::<TemplateReference>()?;
@@ -1317,29 +1326,24 @@ mod template_release_resolution_postgres_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn digest_prefix_shared_by_two_releases_is_rejected() -> TestResult {
         let db = pg_test_db().await?;
-        sqlx::query(sql!(
-            "INSERT INTO templates (id, name, description, org_id, network_policy_generation)
-             VALUES ($1, 'custom-template', NULL, NULL, 1)"
-        ))
-        .bind(TemplateId::new().as_uuid())
-        .execute(&db.pool)
+        insert_template(
+            &db.pool,
+            "custom-template",
+            None,
+            TemplateVisibility::Generic,
+        )
         .await?;
         let shared = "0123456789ab";
         let first = format!("sha256:{shared}{}", "1".repeat(52));
-        let first_id = Uuid::now_v7();
-        for (id, hash) in [
-            (first_id, first.clone()),
-            (Uuid::now_v7(), format!("sha256:{shared}{}", "2".repeat(52))),
-        ] {
-            sqlx::query(sql!(
-                "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-                 VALUES ($1, 'custom-template', 'fc', $2, NULL)"
-            ))
-            .bind(id)
-            .bind(hash)
-            .execute(&db.pool)
-            .await?;
-        }
+        let first_id = insert_release(&db.pool, "custom-template", &first, None, None).await?;
+        insert_release(
+            &db.pool,
+            "custom-template",
+            &format!("sha256:{shared}{}", "2".repeat(52)),
+            None,
+            None,
+        )
+        .await?;
         let caller_org = OrgId::new();
         let ambiguous = format!("custom-template@sha256:{shared}").parse()?;
         let error = resolve_template_release(
@@ -1935,12 +1939,17 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
         crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
     ));
     let node = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'ready')"
-    ))
-    .bind(node)
-    .execute(&db.pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        node,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::SubstrateKind::Space,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     for (active_node, expected) in [
         (

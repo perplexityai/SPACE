@@ -24,24 +24,30 @@ use pplx_space_test_env::TestResult;
 async fn insert_actor(pool: &PgPool) -> TestResult<User> {
     let org_id = OrgId::new();
     let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Sandbox Update Test', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("sandbox-update-{org_id}"))
-    .execute(pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::NewOrganization {
+            id: org_id,
+            name: "Sandbox Update Test".to_string(),
+            slug: format!("sandbox-update-{org_id}"),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
-    Ok(sqlx::query_as::<_, User>(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'unused', 'Sandbox Update Test', $3, 'member')
-         RETURNING id, email, password_hash, display_name, org_id, role, owner_source,
-                   created_at, updated_at"
-    ))
-    .bind(user_id)
-    .bind(format!("sandbox-update-{user_id}@example.com"))
-    .bind(org_id)
-    .fetch_one(pool)
+    Ok(pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::NewUser {
+            id: user_id,
+            email: format!("sandbox-update-{user_id}@example.com"),
+            password_hash: "unused".to_string(),
+            display_name: "Sandbox Update Test".to_string(),
+            org_id,
+            role: pplx_space_accounts_store::UserRole::Member,
+        },
+    )
     .await?)
 }
 
@@ -118,17 +124,23 @@ async fn seed_timeout_sandbox(
     .execute(pool)
     .await?;
     if let Some((node, worker)) = running_on {
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_direct_route_identities
-             (sandbox_id, route_generation, current_node_id, substrate_kind,
-              execution_generation, activation_attempt_id)
-             VALUES ($1, 7, $2, 'space', 7, $3)"
-        ))
-        .bind(sandbox.id)
-        .bind(node)
-        .bind(uuid::Uuid::now_v7())
-        .execute(pool)
-        .await?;
+        let route = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+            sandbox.id,
+            pplx_space_sandbox_model::RouteGeneration::new(7)?,
+            node,
+            pplx_space_node_model::NodeManagedBy::Space,
+            pplx_space_sandbox_model::ExecutionGeneration::new(7)?,
+            pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(uuid::Uuid::now_v7()),
+            None,
+        )?;
+        if !pplx_space_direct_store::route_identities::accept_receipt(
+            &mut *pool.acquire().await?,
+            &route,
+        )
+        .await?
+        {
+            return Err("a sandbox with no stored route accepts its first".into());
+        }
         let id = sandbox.id.to_string();
         worker.state().ensure_default_running(&id).await?;
         worker
@@ -252,20 +264,27 @@ async fn timeout_lock_fixture() -> TestResult<TimeoutLockFixture> {
         .with_internal_api()
         .start()
         .await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', $2, 'registered')"
-    ))
-    .bind(node)
-    .bind(SubstrateKind::Space)
-    .execute(&db.pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        node,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node)
-    .bind(worker.endpoint())
-    .execute(&db.pool)
+    pplx_space_direct_store::nodes::register(
+        &db.pool,
+        node,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: None,
+            node_api_endpoint: worker.endpoint(),
+            metadata: &serde_json::json!({}),
+        },
+    )
     .await?;
     Ok(TimeoutLockFixture {
         db,

@@ -236,19 +236,27 @@ impl Fixture {
     async fn new(endpoint: &str) -> TestResult<Self> {
         let db = pg_test_db().await?;
         let node = NodeId::new();
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')"
-        ))
-        .bind(node)
-        .execute(&db.pool)
+        pplx_space_node_registration_store::direct::registry::register_node(
+            &db.pool,
+            node,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some("127.0.0.1"),
+                role: pplx_space_node_model::NodeRole::Worker,
+                managed_by: pplx_space_node_model::NodeManagedBy::Space,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
         .await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-        ))
-        .bind(node)
-        .bind(endpoint)
-        .execute(&db.pool)
+        pplx_space_direct_store::nodes::register(
+            &db.pool,
+            node,
+            &pplx_space_direct_store::nodes::NodeDirectWrite {
+                name: None,
+                node_api_endpoint: endpoint,
+                metadata: &serde_json::json!({}),
+            },
+        )
         .await?;
         let sandbox = SandboxId::new();
         sqlx::query(sql!(
@@ -276,13 +284,17 @@ impl Fixture {
     }
 
     async fn move_worker(&self, endpoint: &str) -> TestResult {
-        sqlx::query(sql!(
-            "UPDATE node_direct SET node_api_endpoint = $2 WHERE node_id = $1"
-        ))
-        .bind(self.node)
-        .bind(endpoint)
-        .execute(&self.db.pool)
-        .await?;
+        pplx_space_direct_store::nodes::update_live(
+            &self.db.pool,
+            self.node,
+            &pplx_space_direct_store::nodes::NodeDirectUpdate {
+                name: None,
+                node_api_endpoint: Some(endpoint),
+                metadata: None,
+            },
+        )
+        .await?
+        .ok_or("the fixture's node registration is live")?;
         Ok(())
     }
 
