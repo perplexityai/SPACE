@@ -25,6 +25,17 @@
 //! passes over those inputs, and [`seed`] sizes the fixture so each of the
 //! four costs above exceeds that bound on its own. It reads rows off the
 //! plan through [`pplx_space_db_test_fixtures::plan`].
+//!
+//! An index scan can also discard entries inside the index, which no row
+//! count sees. Without an index that leads with `org_id`, a plan can find
+//! the org's rows through `sandboxes_id_org_id_key`, the `(id, org_id)`
+//! key: it walks every entry in the cluster and keeps the org's, and
+//! handles no more rows than through an org index. So the test also seeds
+//! a cluster with [`SCALE`] times the small orgs and the same counted org,
+//! and bounds how many more buffers each plan touches there
+//! ([`PlanNode::blocks_touched`]) by [`MAX_GROWTH`]: a plan linear in the
+//! org's rows touches about the same pages in both clusters, and one that
+//! walks the key touches the key's pages in each.
 
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, PlanNode, explain_prepared};
@@ -41,6 +52,20 @@ use pplx_space_public_operation_store::test_support::SANDBOXES_HELD;
 /// and the hash; an in-flight operation in its index entry, its heap row,
 /// the kind filter and the anti-join.
 const PASSES: u64 = 6;
+
+/// How many times the small orgs the larger cluster has. At 2 the key gains
+/// as few as 33 pages, and at 3 a walk of it with half the small orgs'
+/// sandboxes as few as 39 buffers, under twice [`MAX_GROWTH`].
+const SCALE: i32 = 4;
+
+/// How many more buffers a plan may touch in the larger cluster than in the
+/// smaller, counted as [`PlanNode::blocks_touched`] counts them. The counted
+/// org is the same in both, so the plans touch about the same pages in each.
+/// The custom plan touches 35 to 37; the generic plan 112 to 115, most of
+/// them the index and heap pages of each in-flight create's lookup by id. A
+/// plan that walks `sandboxes_id_org_id_key` for the org's rows touches at
+/// least each page the key gains, which the test checks is more than this.
+const MAX_GROWTH: f64 = 20.0;
 
 /// The small orgs filling the cluster, each with this many sandboxes, one
 /// in-flight create, this many other in-flight operations and this much
@@ -83,13 +108,49 @@ struct Fixture {
 /// many creates in flight, so a create compared with every row costs far
 /// more than either alone, and with an operation history and a cluster
 /// in-flight set each far longer than its own in-flight set.
+///
+/// It also bounds the buffers each plan touches as the cluster grows, by
+/// [`MAX_GROWTH`]; the two clusters are seeded at once.
 #[tokio::test(flavor = "current_thread")]
 async fn the_count_reads_only_the_orgs_rows_and_in_flight_operations() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
+    let (Some(small_db), Some(large_db)) = tokio::try_join!(try_pg_test_db(), try_pg_test_db())?
+    else {
         return Ok(());
     };
-    let pool = &db.pool;
-    let fixture = seed(pool).await?;
+    let (small, large) = tokio::try_join!(
+        measure(&small_db.pool, SMALL_ORGS),
+        measure(&large_db.pool, SMALL_ORGS * SCALE),
+    )?;
+    let key_growth = large.key_pages - small.key_pages;
+    assert!(
+        key_growth > MAX_GROWTH,
+        "fixture too small: `sandboxes_id_org_id_key` gains {key_growth} pages with {SCALE} \
+         times the small orgs, within the bound of {MAX_GROWTH} more buffers"
+    );
+    for ((plan_cache_mode, small_blocks, _), (_, large_blocks, outline)) in
+        small.plans.iter().zip(&large.plans)
+    {
+        assert!(
+            large_blocks - small_blocks <= MAX_GROWTH,
+            "the count must touch no more than {MAX_GROWTH} more buffers with {SCALE} times the \
+             small orgs ({plan_cache_mode}); it touched {small_blocks}, then {large_blocks}. \
+             Rows handled by each node, per loop, in the larger cluster:{outline}",
+        );
+    }
+    Ok(())
+}
+
+/// One cluster's measurements: the pages of `sandboxes_id_org_id_key`, and
+/// each plan mode's buffers touched and outline.
+struct Measured {
+    key_pages: f64,
+    plans: Vec<(&'static str, f64, String)>,
+}
+
+/// Seeds a cluster of `small_orgs` small orgs, checks it is large enough for
+/// the row bound, and bounds the rows each plan mode handles in it.
+async fn measure(pool: &PgPool, small_orgs: i32) -> TestResult<Measured> {
+    let fixture = seed(pool, small_orgs).await?;
     let bound = PASSES * (fixture.org_rows + fixture.org_in_flight);
     let creates_without_rows = u64::try_from(ORG_CREATES - ORG_CREATES_WITH_ROWS)?;
     let org_live = u64::try_from(ORG_LIVE + ORG_CREATES_WITH_ROWS)?;
@@ -114,6 +175,13 @@ async fn the_count_reads_only_the_orgs_rows_and_in_flight_operations() -> TestRe
         );
     }
 
+    let key_pages: f64 = sqlx::query_scalar(sql!(
+        "SELECT (pg_relation_size('sandboxes_id_org_id_key')
+                 / current_setting('block_size')::BIGINT)::FLOAT8"
+    ))
+    .fetch_one(pool)
+    .await?;
+    let mut plans = Vec::new();
     for plan_cache_mode in PLAN_CACHE_MODES {
         let plan = explain_count(pool, &fixture, plan_cache_mode).await?;
         let handled = plan.rows_handled();
@@ -121,13 +189,14 @@ async fn the_count_reads_only_the_orgs_rows_and_in_flight_operations() -> TestRe
         assert!(
             handled <= bound as f64,
             "the count must handle no more rows than {PASSES} passes over the org's {} rows \
-             and its {} in-flight operations ({bound}) ({plan_cache_mode}); it handled \
-             {handled}. Rows handled by each node, per loop:{outline}",
+             and its {} in-flight operations ({bound}) ({plan_cache_mode}, {small_orgs} small \
+             orgs); it handled {handled}. Rows handled by each node, per loop:{outline}",
             fixture.org_rows,
             fixture.org_in_flight,
         );
+        plans.push((plan_cache_mode, plan.blocks_touched(), outline));
     }
-    Ok(())
+    Ok(Measured { key_pages, plans })
 }
 
 /// `EXPLAIN (ANALYZE, FORMAT JSON)` the count for the fixture's org under a
@@ -149,14 +218,14 @@ async fn explain_count(
     explain_prepared(pool, &prepare, &execute, plan_cache_mode).await
 }
 
-/// A cluster of [`SMALL_ORGS`] small orgs and the counted org, analyzed so
+/// A cluster of `small_orgs` small orgs and the counted org, analyzed so
 /// both plan modes see its statistics.
 ///
 /// The sandbox and operation inserts run with `session_replication_role =
 /// replica`, which turns off their foreign-key checks, most of the seed's
 /// cost. Every org and user they reference is inserted first, and neither
 /// table has an insert trigger that the setting would also skip.
-async fn seed(pool: &PgPool) -> TestResult<Fixture> {
+async fn seed(pool: &PgPool, small_orgs: i32) -> TestResult<Fixture> {
     let org_id = OrgId::new();
     let user_id = UserId::new();
     sqlx::query(sql!(
@@ -166,7 +235,7 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
            FROM generate_series(0, $2) g"
     ))
     .bind(org_id)
-    .bind(SMALL_ORGS)
+    .bind(small_orgs)
     .execute(pool)
     .await?;
     sqlx::query(sql!(

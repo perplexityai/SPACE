@@ -176,6 +176,10 @@ struct Plan {
     index: Option<String>,
     #[serde(rename = "Relation Name")]
     relation: Option<String>,
+    #[serde(rename = "Parent Relationship")]
+    parent: Option<String>,
+    #[serde(rename = "Filter")]
+    filter: Option<String>,
     #[serde(rename = "Actual Rows", default)]
     rows: f64,
     #[serde(rename = "Rows Removed by Filter", default)]
@@ -225,6 +229,34 @@ impl Plan {
             .iter()
             .map(Self::snapshot_bitmap_entries)
             .sum::<f64>()
+    }
+
+    /// Whether the plan scans a subquery `fenced` picks as a subquery, with
+    /// a filter. An `OFFSET 0` subquery is never pulled up, and a filter on
+    /// it from the outer query stays above it, so the planner keeps its
+    /// scan; without the `OFFSET 0` the subquery's tables join the outer
+    /// query's. A subquery scan without a filter shows nothing: when it
+    /// passes its subquery's rows through unchanged, the planner drops it.
+    fn has_filtered_subquery_scan(&self, fenced: &dyn Fn(&Plan) -> bool) -> bool {
+        (self.node_type == "Subquery Scan" && self.filter.is_some() && fenced(self))
+            || self
+                .children
+                .iter()
+                .any(|child| child.has_filtered_subquery_scan(fenced))
+    }
+
+    /// Whether a subplan computes a `Result` from an init plan, which is how
+    /// a correlated `(SELECT EXISTS (…))` is planned: the `EXISTS` is the
+    /// init plan of the scalar subquery around it. A bare `EXISTS` is a
+    /// subplan of its own.
+    fn has_scalar_exists_subplan(&self) -> bool {
+        (self.parent.as_deref() == Some("SubPlan")
+            && self.node_type == "Result"
+            && self
+                .children
+                .iter()
+                .any(|child| child.parent.as_deref() == Some("InitPlan")))
+            || self.children.iter().any(Self::has_scalar_exists_subplan)
     }
 }
 
@@ -358,23 +390,26 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
     // The cached statements' names, by `ranked`, looked up once each: a
     // session's statement keeps its name.
     let mut cached = [None, None];
+    let single = cached_single_statement(pool).await?;
     for mode in ["auto", "force_custom_plan", "force_generic_plan"] {
-        let mut conn = pool.acquire().await?;
         sqlx::query(sql!("SELECT set_config('plan_cache_mode', $1, false)"))
             .bind(mode)
-            .execute(&mut *conn)
+            .execute(pool)
             .await?;
-        let query = format!(
-            "EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) {}",
-            super::query(true, ResidencyEvidence::LifecycleOnly)
+        // EXECUTE of the store's cached single-node statement: under
+        // `force_generic_plan` its generic plan, under `auto` the plan AUTO
+        // chose for it. EXPLAIN of the statement's text with bound
+        // parameters would plan it afresh for them, a custom plan in every
+        // mode.
+        let explain = format!(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) EXECUTE {single}('{node}'::UUID, {})",
+            AGE.as_secs()
         );
         let value: serde_json::Value =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
-                .bind(node)
-                .bind(i64::try_from(AGE.as_secs())?)
-                .fetch_one(&mut *conn)
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(explain.as_str())))
+                .persistent(false)
+                .fetch_one(pool)
                 .await?;
-        drop(conn);
         let explained: Vec<Explained> = serde_json::from_value(value)?;
         assert!(
             explained
@@ -385,6 +420,15 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
                 < f64::from(UNRELATED_ROWS),
             "{mode} must not read the unrelated catalog: {:?}",
             explained.first().expect("one EXPLAIN result").plan
+        );
+        let plan = &explained.first().expect("one EXPLAIN result").plan;
+        assert!(
+            plan.snapshot_bitmap_entries() < f64::from(UNRELATED_ROWS),
+            "{mode} must not bitmap retained source history: {plan:?}"
+        );
+        assert!(
+            plan.has_scalar_exists_subplan(),
+            "{mode} must probe durability through a scalar subquery: {plan:?}"
         );
         for (ranked, expected) in &legacy {
             let ranked = *ranked;
@@ -423,6 +467,35 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
                 plan.snapshot_bitmap_entries() < f64::from(UNRELATED_ROWS),
                 "{mode} ranked={ranked} fleet must not bitmap retained source history: {plan:?}"
             );
+            // What the fences and the scalar subquery prevent shows only on
+            // tables far larger than this fixture's, so they are checked in
+            // the plan's shape instead. The fence around the uploads'
+            // sandbox lookup has no filter above it, so its scan is no
+            // evidence either way; removing it can show here as a scan of
+            // every sandbox, which this test does not bound.
+            assert!(
+                plan.has_filtered_subquery_scan(&|scan| {
+                    scan.children
+                        .iter()
+                        .any(|child| child.relation.as_deref() == Some("snapshots"))
+                }),
+                "{mode} ranked={ranked} fleet must filter in-flight snapshots before their \
+                 source node, inside the `OFFSET 0` fence: {plan:?}"
+            );
+            assert!(
+                plan.has_filtered_subquery_scan(&|scan| {
+                    scan.children
+                        .iter()
+                        .any(|child| child.relation.as_deref() == Some("sandboxes"))
+                }),
+                "{mode} ranked={ranked} fleet must look up the sandbox of each upload from \
+                 another source inside the `OFFSET 0` fence: {plan:?}"
+            );
+            assert!(
+                plan.has_scalar_exists_subplan(),
+                "{mode} ranked={ranked} fleet must probe durability through a scalar subquery: \
+                 {plan:?}"
+            );
         }
     }
     // Closed before the database is dropped, so the drop finds none of this
@@ -447,6 +520,21 @@ async fn cached_statements(pool: &PgPool, ranked: bool) -> TestResult<(String, S
               ORDER BY custom_plans + generic_plans DESC LIMIT 1)"
     ))
     .bind(if ranked { 2_i32 } else { 1 })
+    .bind(query)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The name of the session's cached single-node statement, the ranked one
+/// `occupancy_for_nodes` runs for one node with a long-runner age.
+async fn cached_single_statement(pool: &PgPool) -> TestResult<String> {
+    let query = super::query(true, ResidencyEvidence::LifecycleOnly);
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT quote_ident(name) FROM pg_prepared_statements
+         WHERE strpos(statement, $1) > 0 AND statement NOT LIKE '%EXPLAIN%'
+           AND parameter_types[1] = 'uuid'::regtype
+         ORDER BY custom_plans + generic_plans DESC LIMIT 1"
+    ))
     .bind(query)
     .fetch_one(pool)
     .await?)
