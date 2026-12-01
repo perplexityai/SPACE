@@ -28,8 +28,8 @@
 
 [pattern_ratchet.node_manager_commands]
 # The namespace runner's std::Command parameter is the bounded fork exception.
-"crates/l40_api/node/mgr/server/src/host_command.rs" = 1
-"crates/l40_api/node/mgr/server/src/host_command/spawn.rs" = 2
+"crates/l10_foundation/host/command/src/lib.rs" = 1
+"crates/l10_foundation/host/command/src/spawn.rs" = 2
 "crates/l40_api/node/mgr/server/src/net/fallback.rs" = 1
 "crates/l40_api/node/mgr/server/src/service/artifact_fs/receive.rs" = 4
 

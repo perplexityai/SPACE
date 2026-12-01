@@ -1,9 +1,9 @@
 use super::*;
-use crate::host_command::Command;
+use crate::Command;
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
-const CHILD_MODE: &str = "SPACE_TEST_STOP_SIGNAL_ROUTING";
+const CHILD_MODE: &str = "HOST_COMMAND_TEST_STOP_SIGNAL_ROUTING";
 const TEST_NAME: &str =
     "process_signals::tests::shutdown_routing_preserves_workers_children_and_cleanup";
 
@@ -42,7 +42,7 @@ fn shutdown_routing_preserves_workers_children_and_cleanup() {
         if mode == "queued" {
             nix::sys::signal::kill(nix::unistd::getpid(), Signal::SIGTERM).unwrap();
         }
-        let signals = ProcessShutdownSignals::install().unwrap();
+        let signals = ProcessShutdownSignals::install("stop-signals").unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -62,7 +62,7 @@ fn shutdown_routing_preserves_workers_children_and_cleanup() {
         assert_worker_mask(before);
 
         // Inspect exec targets directly: shells can reset their own masks.
-        let output = crate::host_command::output(
+        let output = crate::output(
             Command::new("cat").arg("/proc/self/status"),
             Duration::from_secs(2),
             &[],
@@ -70,7 +70,7 @@ fn shutdown_routing_preserves_workers_children_and_cleanup() {
         .unwrap();
         assert!(output.status.success());
         assert_child_mask(&output.stdout);
-        let output = crate::host_command::stream_in_namespace(
+        let output = crate::stream_in_namespace(
             StdCommand::new("cat").arg("/proc/self/status"),
             Duration::from_secs(2),
             Stdio::null(),
@@ -89,7 +89,7 @@ fn shutdown_routing_preserves_workers_children_and_cleanup() {
             previous,
             _thread: PhantomData,
         };
-        let output = crate::host_command::output(
+        let output = crate::output(
             Command::new("cat").arg("/proc/self/status"),
             Duration::from_secs(2),
             &[],

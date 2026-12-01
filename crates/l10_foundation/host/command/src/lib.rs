@@ -7,12 +7,12 @@ use std::os::fd::AsFd;
 use std::process::{Output, Stdio};
 
 mod spawn;
-pub(crate) use spawn::Command;
+pub use spawn::Command;
 use spawn::{Child, Input};
 use std::time::{Duration, Instant};
 
-pub(crate) const PROBE_BUDGET: Duration = Duration::from_secs(5);
-pub(crate) const MUTATION_BUDGET: Duration = Duration::from_secs(120);
+pub const PROBE_BUDGET: Duration = Duration::from_secs(5);
+pub const MUTATION_BUDGET: Duration = Duration::from_secs(120);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -52,14 +52,14 @@ fn read_available(pipe: &mut impl Read, output: &mut Vec<u8>) -> io::Result<()> 
 /// returning, so a resource owner must not wrap this blocking call in a timeout.
 /// Uninterruptible kernel work can extend the reap; that is an operator repair
 /// obligation, not permission to race the still-running command.
-pub(crate) fn output(command: &mut Command, budget: Duration, input: &[u8]) -> io::Result<Output> {
+pub fn output(command: &mut Command, budget: Duration, input: &[u8]) -> io::Result<Output> {
     let started = Instant::now();
     let child = spawn::start(command, Input::Captured)?;
     capture(child, started, budget, input, None)
 }
 
 /// Only receivers requiring child-local mount setup may use this fork path.
-pub(crate) fn stream_in_namespace(
+pub fn stream_in_namespace(
     command: &mut std::process::Command,
     budget: Duration,
     input: Stdio,
@@ -72,7 +72,7 @@ pub(crate) fn stream_in_namespace(
     capture(child, started, budget, &[], cancel)
 }
 
-pub(crate) fn status(command: &mut Command) -> io::Result<std::process::ExitStatus> {
+pub fn status(command: &mut Command) -> io::Result<std::process::ExitStatus> {
     spawn::start(command, Input::Inherit)?.wait()
 }
 
@@ -154,6 +154,9 @@ fn capture(
         std::thread::sleep(POLL_INTERVAL.min(budget.saturating_sub(started.elapsed())));
     }
 }
+
+#[cfg(target_os = "linux")]
+pub mod process_signals;
 
 #[cfg(test)]
 mod tests;

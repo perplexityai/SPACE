@@ -6418,6 +6418,20 @@ name = "pplx-space-guest-status"
 version = "0.8.2"
 
 [[package]]
+name = "pplx-space-host-command"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-host-layout"
 version = "0.8.2"
 dependencies = [
@@ -7256,6 +7270,7 @@ dependencies = [
  "pplx-space-grpc-metrics",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
+ "pplx-space-host-command",
  "pplx-space-host-layout",
  "pplx-space-host-linux",
  "pplx-space-linux-ids",

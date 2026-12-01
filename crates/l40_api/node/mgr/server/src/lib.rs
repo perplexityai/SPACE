@@ -9,7 +9,6 @@ pub mod disk_admission;
 pub mod disk_io_reservation;
 mod encrypted_volume;
 pub mod firewall;
-mod host_command;
 pub mod lifecycle_limiter;
 #[cfg(target_os = "linux")]
 pub mod loop_devices;
@@ -28,6 +27,7 @@ pub mod slot_pool;
 
 pub use run::{DEFAULT_NODE_CONFIG_PATH, NodeMgrRunConfig, RunNodeMgrError, SERVICE_NAME, run};
 
+use pplx_space_host_command as host_command;
 pub use pplx_space_node_mgr_client::{SOCKET_PATH, connect, proto};
 pub use pplx_space_node_runtime_core::{cgroup, fc_api, gateway_launch, launch, reflink_copy};
 
