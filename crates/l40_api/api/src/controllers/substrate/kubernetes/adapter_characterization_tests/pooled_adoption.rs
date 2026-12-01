@@ -471,32 +471,38 @@ async fn pooled_route_adoption_requires_a_complete_acknowledgement(
 
 /// The claimed warm-pool execution row as the pool claim binds it: generation
 /// 1, `running` on [`WORKER_NODE`], routed by `route_activation_id` (the pool
-/// slot id; `None` for a row bound before route ids were recorded).
+/// slot id). `None` seeds the same execution with no route, as a create's
+/// claim records it until an activation initializes one: the legacy route
+/// the adoption adopts.
 async fn insert_claimed_pool_execution(
     pool: &PgPool,
     claim: &PooledExecutionClaim,
     route_activation_id: Option<Uuid>,
 ) -> TestResult {
     insert_test_sandbox_row(pool, claim.sandbox_id, "started").await?;
-    insert_k8s_execution(
-        pool,
+    let Some(route_activation_id) = route_activation_id else {
+        return insert_execution(
+            pool,
+            claim.sandbox_id,
+            ExecutionSeed {
+                pod_ip: Some(&claim.pod_ip),
+                ..ExecutionSeed::running(&claim.pod_name, POOLED_POD_UID)
+            },
+        )
+        .await;
+    };
+    pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation(
+        &mut *pool.acquire().await?,
         claim.sandbox_id,
-        1,
-        &claim.pod_name,
-        POOLED_POD_UID,
-        Some(&claim.pod_ip),
-        true,
+        &pplx_space_cluster_pool::ClaimedSlotBindSource {
+            pod_name: claim.pod_name.clone(),
+            pod_namespace: "space".to_string(),
+            pod_uid: Some(POOLED_POD_UID.to_string()),
+            pod_ip: Some(claim.pod_ip.clone()),
+            k8s_node_name: Some(WORKER_NODE.to_string()),
+        },
+        route_activation_id,
     )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET k8s_node_name = $2, route_activation_id = $3
-          WHERE sandbox_id = $1 AND generation = 1"
-    ))
-    .bind(claim.sandbox_id)
-    .bind(WORKER_NODE)
-    .bind(route_activation_id)
-    .execute(pool)
     .await?;
     Ok(())
 }

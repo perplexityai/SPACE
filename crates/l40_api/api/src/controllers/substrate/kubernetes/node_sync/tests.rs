@@ -213,28 +213,40 @@ async fn sync_binds_a_registered_builder_to_its_node_uid() -> pplx_space_test_en
         nodes,
     );
 
-    // A registered builder: its node row, and its node_k8s row with no UID yet.
+    // A registered builder: its node row, and its node_k8s row with no UID
+    // yet, as an older release's node bootstrap registered it.
     let builder_id = space_k8s_node_id("builder-a", NodeRole::Builder.as_str());
-    // The Direct registry's insert, used for its column set: no Kubernetes
-    // verb writes a `nodes` row without its `node_k8s` row.
-    pplx_space_node_registration_store::direct::registry::register_node(
-        &db.pool,
-        builder_id,
-        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
-            address: Some("10.0.0.5"),
+    let mut tx = db.pool.begin().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: builder_id,
+            name: "builder-a",
+            uid: "builder-a-bootstrap-uid",
             role: NodeRole::Builder,
-            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
-            state: Some("registered"),
-            stamp_heartbeat: true,
+            address: Some("10.0.0.5"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
         },
+        |_| {},
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, 'builder-a', NULL)"
+    if !registered {
+        return Err("the node registration wrote nothing".into());
+    }
+    tx.commit().await?;
+    // Raw: today's registration always records the Node's UID.
+    let cleared = sqlx::query(sql!(
+        "UPDATE node_k8s SET k8s_node_uid = NULL WHERE node_id = $1"
     ))
     .bind(builder_id)
     .execute(&db.pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if cleared != 1 {
+        return Err("no node_k8s row to clear".into());
+    }
 
     substrate
         .sync_labeled_nodes_to_db(Duration::from_secs(600), 10)

@@ -648,18 +648,24 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
     let pod_name = "space-sbx-refusal-boundary-g1";
     let pod_uid = "space-sbx-refusal-boundary-g1-uid";
     insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip, state, active)
-         VALUES ($1, 1, $2, 'space', $3, $4::INET, 'running', TRUE)"
-    ))
-    .bind(sandbox_id)
-    .bind(pod_name)
-    .bind(pod_uid)
-    .bind(
-        (boundary == RefusalBoundary::LookupErrorAndRefusalReadyTogether).then_some("10.244.0.99"),
+    // The create recorded its pod: with an IP it is `running`, without one
+    // `created`, waiting for the IP.
+    let recorded_ip =
+        (boundary == RefusalBoundary::LookupErrorAndRefusalReadyTogether).then_some("10.244.0.99");
+    insert_execution(
+        &db.pool,
+        sandbox_id,
+        ExecutionSeed {
+            pod_ip: recorded_ip,
+            k8s_node_name: None,
+            state: if recorded_ip.is_some() {
+                "running"
+            } else {
+                "created"
+            },
+            ..ExecutionSeed::running(pod_name, pod_uid)
+        },
     )
-    .execute(&db.pool)
     .await?;
 
     let make_refusal_event = |message: &str| -> k8s_openapi::api::core::v1::Event {

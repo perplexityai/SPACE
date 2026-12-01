@@ -228,15 +228,18 @@ const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111
 async fn gated_create_fixture(pool: &PgPool) -> Result<(KubernetesSubstrate, KubeLog), BoxError> {
     super::super::tests::environment_placement::seed_template(pool).await?;
     pplx_space_template_release_store::removal::delete_releases_of_template(pool, "seed").await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('seed', 'fc', 'sha256:seed', $1)"
-    ))
-    .bind(sqlx::types::Json(
-        serde_json::json!({"environment": E1, "components": []}),
-    ))
-    .execute(pool)
-    .await?;
+    pplx_space_template_release_store::registration::insert_release(
+        &mut *pool.acquire().await?,
+        "seed",
+        "fc",
+        "sha256:seed",
+        None,
+        Some(&serde_json::to_value(
+            super::super::tests::environment_placement::execution(Some(E1))?,
+        )?),
+    )
+    .await?
+    .ok_or("the release conflicted")?;
     let (client, log) = scripted_kube_client(|request| match request.method {
         Method::POST => kube_status(StatusCode::FORBIDDEN, "Forbidden"),
         _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
@@ -286,17 +289,23 @@ async fn a_fork_requires_its_source_snapshot_environment_not_the_templates() -> 
     let source = SandboxId::new();
     insert_test_sandbox_row(&db.pool, source, "suspended").await?;
     let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id, execution_metadata)
-         VALUES ($1, $2, 'full', 'ready', NOW(), $3, $4)"
-    ))
-    .bind(snapshot_id)
-    .bind(source)
-    .bind(pplx_space_db_test_fixtures::SEED_ORG_ID)
-    .bind(sqlx::types::Json(
-        serde_json::json!({"environment": E0, "components": []}),
-    ))
-    .execute(&db.pool)
+    let source_uri = "s3://synthetic-bucket/fork-source?region=us-east-1";
+    pplx_space_snapshot_store::insert(
+        &mut *db.pool.acquire().await?,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            source,
+            pplx_space_snapshot_model::SnapshotKind::Full,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            pplx_space_artifact_model::ExactStorageUri::parse(source_uri)?,
+        )
+        .with_execution_metadata(
+            pplx_space_execution_spec::SnapshotExecutionMetadata::new(
+                super::super::tests::environment_placement::execution(Some(E0))?,
+            )?,
+        ),
+    )
     .await?;
     let sandbox_id = SandboxId::new();
     insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
@@ -309,7 +318,7 @@ async fn a_fork_requires_its_source_snapshot_environment_not_the_templates() -> 
         .create_execution(CreateExecutionRequest {
             restore_from: Some(crate::controllers::substrate::SnapshotRef {
                 snapshot_id: &snapshot_id,
-                storage_uri: Some("s3://synthetic-bucket/fork-source"),
+                storage_uri: Some(source_uri),
                 source_sandbox_id: source,
             }),
             ..inputs.create_request(sandbox_id, &template_ref)
@@ -822,6 +831,22 @@ async fn teardown_propagates_an_apiserver_fault_while_resolving_the_runtime() ->
     Ok(())
 }
 
+/// Claim a user restore of the `suspended` row, as the wake that brought up
+/// the restore pod did.
+async fn claim_user_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(
+        pool,
+        sandbox_id,
+        60,
+        Uuid::now_v7(),
+        60,
+        None,
+    )
+    .await?
+    .ok_or("the restore claim lost")?;
+    Ok(())
+}
+
 /// The shape the sweeper's lifecycle-only revert leaves with abandoned-restore
 /// retirement disabled, the default until every routing replica refuses to
 /// route to a `restoring` sandbox: the restore's execution still active. A
@@ -839,20 +864,22 @@ async fn without_retirement_the_sweeper_cleanup_keeps_a_restore_pod_that_came_up
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-late-serve-g1";
     insert_test_sandbox_row(&db.pool, sandbox_id, "suspended").await?;
-    // What the lifecycle-only revert left: the restore's execution still
-    // active and the row still placed.
+    claim_user_restore(&db.pool, sandbox_id).await?;
     insert_execution(
         &db.pool,
         sandbox_id,
         ExecutionSeed::running(pod_name, "late-serve-uid"),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET placement = 'on_node' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    // What the lifecycle-only revert leaves: the restore's execution still
+    // active and the row still placed.
+    let mut revert = db.pool.begin().await?;
+    pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
+        &mut *revert,
+        sandbox_id,
+    )
     .await?;
+    revert.commit().await?;
     // The pod bound and came up after the check: a newer resourceVersion.
     let (client, log) = scripted_kube_client(move |request| match request.method {
         Method::DELETE => kube_status(StatusCode::OK, "Success"),
@@ -903,50 +930,49 @@ async fn sweeper_revert_cleanup_deletes_a_restore_pod_that_bound_after_its_check
     let pod_name = "space-sbx-late-bind-g1";
     let source_uri = "s3://space-test/pre-restore?region=us-east-1";
     insert_test_sandbox_row(&db.pool, sandbox_id, "suspended").await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id)
-         VALUES ($1, $2, 'full', 'ready', NOW() - INTERVAL '10 minutes',
-                 '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    pplx_space_snapshot_store::insert(
+        &mut *db.pool.acquire().await?,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            pplx_space_snapshot_model::SnapshotId::new(),
+            sandbox_id,
+            pplx_space_snapshot_model::SnapshotKind::Full,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            pplx_space_artifact_model::ExactStorageUri::parse(source_uri)?,
+        ),
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         SELECT id, $2, org_id FROM snapshots WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(source_uri)
-    .execute(&db.pool)
-    .await?;
-    // What the sweeper's revert left: its execution retired as an abandoned
-    // restore, the row still reading as placed from when the pod bound, and
-    // the placement clock the bind moved past the snapshot cleared.
+    claim_user_restore(&db.pool, sandbox_id).await?;
     insert_execution(
         &db.pool,
         sandbox_id,
-        ExecutionSeed {
-            state: "replaced",
-            ..ExecutionSeed::running(pod_name, "late-bind-uid")
-        },
+        ExecutionSeed::running(pod_name, "late-bind-uid"),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
+    // What the revert leaves here: its execution retired as an abandoned
+    // restore, the row still placed (the sweeper's own retiring revert
+    // also unplaces it), and the placement clock cleared.
+    let mut revert = db.pool.begin().await?;
+    let retired =
+        pplx_space_sandbox_store::k8s_executions::transient_sweeper::retire_reverted_restore_execution(
+            &mut *revert,
+            sandbox_id,
+            pod_name,
+            Some(1),
+            None,
+            Some("late-bind-uid"),
+            None,
+        )
+        .await?;
+    if !retired {
+        return Err("no restore execution to retire".into());
+    }
+    pplx_space_sandbox_store::restore_lease::revert_restore_claim_clearing_placement_clock(
+        &mut *revert,
+        sandbox_id,
+    )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement = 'on_node',
-                placement_changed_at = NULL
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    revert.commit().await?;
     // The live pod has moved on since the candidate observed it: it bound
     // and is Running at a newer resourceVersion.
     let (client, log) = scripted_kube_client(move |request| match request.method {

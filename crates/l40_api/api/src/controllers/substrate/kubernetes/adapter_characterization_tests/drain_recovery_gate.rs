@@ -33,6 +33,137 @@ use super::super::tests::{
 };
 use super::*;
 
+/// A registered Kubernetes worker in the drain that `engine` and `phase`
+/// name (both `None`: no drain; `engine` `None` with a phase: a v1 drain),
+/// each reached through the drain's own writes: the admin `:drain` that
+/// starts it, the controller's finished report and `drained` advance, or the
+/// `:undrain` that cancels a v2 drain; a drain under an engine this build
+/// doesn't know is written raw. Each call registers its own node.
+async fn node_in_drain(
+    pool: &PgPool,
+    engine: Option<&str>,
+    phase: Option<&str>,
+) -> Result<pplx_space_accounts::NodeId, BoxError> {
+    use pplx_space_node_registration_store::drain_v2;
+    use pplx_space_node_registration_store::drain_write::{
+        DrainColumnsUpdate, update_drain_columns,
+    };
+
+    let name = format!("drain-node-{}", Uuid::now_v7().simple());
+    let node_id = pplx_space_k8s_node_id::space_k8s_node_id(&name, "worker");
+    let uid = format!("{name}-uid");
+    let mut tx = pool.begin().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &uid,
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("10.0.0.82"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    if !registered {
+        return Err("the node registration wrote nothing".into());
+    }
+    tx.commit().await?;
+    let drain = DrainColumnsUpdate {
+        phase: Some("draining"),
+        set_started_at: true,
+        clear_started_at: false,
+        terminate_decrement_capacity: None,
+        drain_mode: Some(pplx_space_node_model::NodeDrainMode::Gentle),
+    };
+    match engine {
+        None => {
+            if let Some(phase) = phase {
+                if phase != "draining" {
+                    return Err(format!("no v1 drain phase {phase}").into());
+                }
+                if !update_drain_columns(pool, node_id, drain).await? {
+                    return Err("no node to drain".into());
+                }
+            }
+        }
+        Some("v2") => {
+            let mut tx = pool.begin().await?;
+            if !update_drain_columns(&mut *tx, node_id, drain).await? {
+                return Err("no node to drain".into());
+            }
+            drain_v2::start_v2_drain(&mut *tx, node_id, 0).await?;
+            tx.commit().await?;
+            match phase {
+                Some("draining") => {}
+                Some("drained") => {
+                    let generation = drain_v2::drain_v2_columns(pool, node_id)
+                        .await?
+                        .and_then(|columns| columns.status)
+                        .ok_or("the drain wrote no status")?
+                        .generation;
+                    let generation = i64::try_from(generation)?;
+                    let finished = drain_v2::StoredV2Report::default();
+                    if !drain_v2::record_v2_report(pool, node_id, generation, &finished, &[], &[])
+                        .await?
+                        || !drain_v2::advance_v2_drained(pool, node_id, generation).await?
+                    {
+                        return Err("the drain did not advance to drained".into());
+                    }
+                }
+                None => {
+                    let undrain = DrainColumnsUpdate {
+                        phase: None,
+                        set_started_at: false,
+                        clear_started_at: true,
+                        ..drain
+                    };
+                    if !update_drain_columns(pool, node_id, undrain).await? {
+                        return Err("no node to undrain".into());
+                    }
+                }
+                Some(other) => return Err(format!("no drain phase {other}").into()),
+            }
+        }
+        // Rollback residue: a drain under an engine a newer release starts,
+        // left on the node after a rollback to this build. Readers map an
+        // engine this build doesn't know to `Unknown` (`NodeDrain::from_columns`)
+        // and node registration keeps such a drain; no verb of this build
+        // writes one.
+        Some(engine) => {
+            sqlx::query(sql!(
+                "UPDATE nodes
+                    SET drain_phase = $2, drain_started_at = NOW(), drain_engine = $3,
+                        drain_status = '{\"generation\": 1, \"deadline_at\": 0}'::JSONB
+                  WHERE id = $1"
+            ))
+            .bind(node_id)
+            .bind(phase)
+            .bind(engine)
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(node_id)
+}
+
+/// Place the sandbox on `node_id`, as tracking its pod records the pod's
+/// node.
+async fn place_on(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: pplx_space_accounts::NodeId,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(&mut *tx, sandbox_id, node_id)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// A `started` sandbox with no pod, active on a node under a v2 drain in
 /// `phase` (`None`: its cancel pending).
 async fn started_on_a_v2_node(
@@ -41,24 +172,8 @@ async fn started_on_a_v2_node(
 ) -> Result<(SandboxId, Sandbox), BoxError> {
     let sandbox_id = SandboxId::new();
     insert_test_sandbox_row(pool, sandbox_id, "started").await?;
-    let node_id = pplx_space_accounts::NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at,
-                            drain_engine, drain_status)
-         VALUES ($1, '10.0.0.82', 'worker', 'k8s', 'ready', $2, NOW(), 'v2',
-                 '{\"generation\": 1, \"deadline_at\": 0}'::JSONB)"
-    ))
-    .bind(node_id)
-    .bind(phase)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2, target_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    let node_id = node_in_drain(pool, Some("v2"), phase).await?;
+    place_on(pool, sandbox_id, node_id).await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(pool, sandbox_id)
         .await?
         .ok_or("the inserted sandbox")?;
@@ -182,28 +297,8 @@ async fn resident_with_a_lost_pod(
 > {
     let sandbox_id = SandboxId::new();
     insert_test_sandbox_row(pool, sandbox_id, lifecycle.as_str()).await?;
-    let node_id = pplx_space_accounts::NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at,
-                            drain_engine, drain_status)
-         VALUES ($1, '10.0.0.83', 'worker', 'k8s', 'ready', $2,
-                 CASE WHEN $2::TEXT IS NULL AND $3::TEXT IS NULL THEN NULL ELSE NOW() END,
-                 $3,
-                 CASE WHEN $3::TEXT IS NULL THEN NULL
-                      ELSE '{\"generation\": 1, \"deadline_at\": 0}'::JSONB END)"
-    ))
-    .bind(node_id)
-    .bind(phase)
-    .bind(engine)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2, target_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    let node_id = node_in_drain(pool, engine, phase).await?;
+    place_on(pool, sandbox_id, node_id).await?;
     let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
     insert_execution(
         pool,
@@ -234,12 +329,10 @@ async fn placement(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> Result<(String, Option<pplx_space_accounts::NodeId>), BoxError> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT placement, active_node_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let row = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?;
+    Ok((row.placement, row.active_node_id))
 }
 
 /// The node's ready, stored full suspend backup of the sandbox, which it
@@ -250,26 +343,32 @@ async fn insert_ready_suspend_backup(
     node_id: pplx_space_accounts::NodeId,
 ) -> Result<(pplx_space_snapshot_model::SnapshotId, Uuid), BoxError> {
     let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
-    let local_artifact_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, org_id,
-                                local_artifact_id, artifact_kind, artifact_origin)
-         VALUES ($1, $2, 'full', 'ready', $3, '00000000-0000-0000-0000-000000000001',
-                 $4, 'full', 'suspend')"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(local_artifact_id)
-    .execute(pool)
+    let local_artifact_id = pplx_space_snapshot_model::LocalArtifactId::new();
+    let (_, outcome) = pplx_space_snapshot_store::insert(
+        &mut *pool.acquire().await?,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            pplx_space_snapshot_model::SnapshotKind::Full,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            pplx_space_artifact_model::ExactStorageUri::parse(
+                "s3://space-test/suspend-backup?region=us-east-1",
+            )?,
+        )
+        .with_source_node_id(Some(node_id))
+        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+            Some(local_artifact_id),
+            pplx_space_snapshot_model::ArtifactKind::Full,
+            pplx_space_snapshot_model::ArtifactOrigin::Suspend,
+            None,
+        )?),
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://space-test/suspend-backup', '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(snapshot_id)
-    .execute(pool)
-    .await?;
+    if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the suspend backup was already registered".into());
+    }
+    let local_artifact_id = local_artifact_id.as_uuid();
     Ok((snapshot_id, local_artifact_id))
 }
 

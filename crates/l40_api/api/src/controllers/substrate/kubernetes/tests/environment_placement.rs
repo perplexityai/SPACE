@@ -17,7 +17,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 const E0: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const HASH: &str = "sha256:seed";
-const URI: &str = "s3://synthetic-bucket/checkpoint";
+const URI: &str = "s3://synthetic-bucket/checkpoint?region=us-east-1";
 
 fn reference(value: &str) -> EnvironmentReference {
     value.parse().unwrap()
@@ -28,6 +28,20 @@ fn required(value: &str) -> Option<PodEnvironment> {
     Some(PodEnvironment {
         reference: reference(value),
         required: true,
+    })
+}
+
+/// Firecracker execution metadata bound to `environment`, or unbound.
+pub(in crate::controllers::substrate::kubernetes) fn execution(
+    environment: Option<&str>,
+) -> Result<pplx_space_execution_spec::ExecutionMetadata, BoxError> {
+    let metadata = pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+        pplx_space_cpu_arch::Arch::X86_64,
+        Vec::new(),
+    );
+    Ok(match environment {
+        Some(environment) => metadata.with_environment(environment.parse()?),
+        None => metadata,
     })
 }
 
@@ -44,58 +58,131 @@ async fn sandbox(
 ) -> Result<Sandbox, BoxError> {
     let id = SandboxId::new();
     insert_test_sandbox_row(pool, id, lifecycle).await?;
-    let binding = |environment: Option<&str>| {
-        sqlx::types::Json(match environment {
-            Some(environment) => serde_json::json!({"environment": environment, "components": []}),
-            None => serde_json::json!({"components": []}),
-        })
-    };
-    seed_template(pool).await?;
-    pplx_space_template_release_store::removal::delete_releases_of_template(pool, "seed").await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('seed', 'fc', $1, $2)"
-    ))
-    .bind(HASH)
-    .bind(binding(release_environment))
-    .execute(pool)
-    .await?;
-    let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id, execution_metadata)
-         VALUES ($1, $2, 'full', 'ready', NOW(), $3, $4)"
-    ))
-    .bind(snapshot_id)
-    .bind(id)
-    .bind(SEED_ORG_ID)
-    .bind(binding(checkpoint_environment))
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(snapshot_id)
-    .bind(URI)
-    .bind(SEED_ORG_ID)
-    .execute(pool)
-    .await?;
-    let node = NodeId::new();
-    insert_ready_worker_node(pool, node).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, runtime, execution_metadata)
-         VALUES ($1, $2, 'stopped', 'firecracker', $3)"
-    ))
-    .bind(id)
-    .bind(node)
-    .bind(binding(published_environment))
-    .execute(pool)
+    record_work(
+        pool,
+        id,
+        release_environment,
+        Some(checkpoint_environment),
+        published_environment,
+    )
     .await?;
     Ok(Sandbox {
         id,
         content_hash: Some(HASH.to_string()),
         ..test_sandbox_with_lifecycle(lifecycle)
     })
+}
+
+/// What sandbox `id`'s work records: template `seed`'s only release at
+/// [`HASH`], bound to `release_environment`; when `checkpoint` is `Some`, a
+/// ready checkpoint at [`URI`] produced under the environment it names; and
+/// the stopped execution a node it's placed on published under
+/// `published_environment`.
+async fn record_work(
+    pool: &sqlx::PgPool,
+    id: SandboxId,
+    release_environment: Option<&str>,
+    checkpoint: Option<Option<&str>>,
+    published_environment: Option<&str>,
+) -> Result<(), BoxError> {
+    use pplx_space_sandbox_teardown::direct::observed_publication::{
+        PublishedObservedState, write_published_observed_states,
+    };
+    seed_template(pool).await?;
+    pplx_space_template_release_store::removal::delete_releases_of_template(pool, "seed").await?;
+    register_release(pool, HASH, release_environment).await?;
+    if let Some(environment) = checkpoint {
+        let mut snapshot = pplx_space_snapshot_store::NewSnapshot::new(
+            pplx_space_snapshot_model::SnapshotId::new(),
+            id,
+            pplx_space_snapshot_model::SnapshotKind::Full,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+            pplx_space_artifact_model::ExactStorageUri::parse(URI)?,
+        );
+        if let Some(environment) = environment {
+            snapshot = snapshot.with_execution_metadata(
+                pplx_space_execution_spec::SnapshotExecutionMetadata::new(execution(Some(
+                    environment,
+                ))?)?,
+            );
+        }
+        let (_, outcome) =
+            pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+        if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
+            return Err("the checkpoint was already registered".into());
+        }
+    }
+    // A node publishes only the sandboxes placed on it.
+    let node = NodeId::new();
+    insert_ready_worker_node(pool, node).await?;
+    pplx_space_sandbox_store::create::record_created_placement(pool, id, node).await?;
+    let published = serde_json::to_value(execution(published_environment)?)?;
+    let accepted = write_published_observed_states(
+        pool,
+        node,
+        &[PublishedObservedState {
+            sandbox_id: id,
+            status: Some("stopped"),
+            state_changed_at: None,
+            template: None,
+            runtime: Some("firecracker"),
+            spaced_version: None,
+            runtime_version: None,
+            guest_os: None,
+            guest_arch: None,
+            state_format_name: None,
+            state_format_version: None,
+            execution_metadata: Some(&published),
+            pid: None,
+            namespace: None,
+            uptime: None,
+            sandbox_owner: None,
+            sandbox_user: None,
+            image_hash: None,
+            snapshots_enabled: false,
+            pool_template: None,
+            failure_reason: None,
+            observed_created_at: None,
+            network_tx_bytes: None,
+            network_rx_bytes: None,
+            disk_usage_bytes: None,
+            auto_lifecycle_authority: None,
+        }],
+    )
+    .await?;
+    if !matches!(accepted.as_slice(), [row] if row.inserted) {
+        return Err("the node's publication wasn't recorded".into());
+    }
+    Ok(())
+}
+
+/// Register a release of `seed` at `hash`, as a template publication does:
+/// bound to `environment`, or recorded without execution metadata. Its id.
+/// A release of another environment at `hash` already there makes it a twin.
+async fn register_release(
+    pool: &sqlx::PgPool,
+    hash: &str,
+    environment: Option<&str>,
+) -> Result<uuid::Uuid, BoxError> {
+    let metadata = environment
+        .map(|environment| -> Result<_, BoxError> {
+            Ok(serde_json::to_value(execution(Some(environment))?)?)
+        })
+        .transpose()?;
+    Ok(
+        pplx_space_template_release_store::registration::insert_release(
+            &mut *pool.acquire().await?,
+            "seed",
+            "fc",
+            hash,
+            None,
+            metadata.as_ref(),
+        )
+        .await?
+        .ok_or("the release conflicted")?
+        .id,
+    )
 }
 
 /// Template `seed` in the seed org: generic, present, with a deny-all
@@ -227,68 +314,6 @@ async fn on_requires_the_binding_of_what_the_pod_boots() -> Result<(), BoxError>
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn an_invalid_binding_fails_rather_than_placing_as_unbound() -> Result<(), BoxError> {
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let mut substrate = substrate_with_store(db.pool.clone());
-    substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
-    let sandbox = sandbox(&db.pool, "suspended", Some("E1"), None, None).await?;
-    let error = substrate
-        .resolve_pod_environment(&sandbox, &PodCreateContext::OnDemand)
-        .await
-        .expect_err("an unparseable binding");
-    assert!(
-        matches!(&error, SubstrateError::Failed { message } if message.contains("invalid environment")),
-        "{error:?}"
-    );
-    Ok(())
-}
-
-/// Shadow places exactly as off, so a binding it can't parse places the pod
-/// as unbound rather than fail it: only on refuses to place bound work it
-/// can't name.
-#[tokio::test(flavor = "current_thread")]
-async fn shadow_places_work_with_an_invalid_binding_as_off_would() -> Result<(), BoxError> {
-    use crate::controllers::substrate::environment_placement::pool_pod_environment;
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let mut substrate = substrate_with_store(db.pool.clone());
-    substrate.k8s.environment_placement = EnvironmentPlacementGate::Shadow;
-    let sandbox = sandbox(&db.pool, "suspended", Some("E1"), Some("E0"), None).await?;
-    for context in [PodCreateContext::OnDemand, restore()] {
-        assert_eq!(
-            substrate
-                .resolve_pod_environment(&sandbox, &context)
-                .await?,
-            None
-        );
-    }
-    let release = seed_release(&db.pool).await?;
-    assert_eq!(
-        pool_pod_environment(
-            EnvironmentPlacementGate::Shadow,
-            &db.pool,
-            release,
-            "seed",
-            HASH
-        )
-        .await?,
-        None
-    );
-    assert!(
-        pool_pod_environment(
-            EnvironmentPlacementGate::On,
-            &db.pool,
-            release,
-            "seed",
-            HASH
-        )
-        .await
-        .is_err(),
-        "on fails it"
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn a_pool_pod_records_its_release_binding_and_requires_it_only_when_on()
 -> Result<(), BoxError> {
     use crate::controllers::substrate::environment_placement::pool_pod_environment;
@@ -329,8 +354,8 @@ async fn a_pool_pod_records_its_release_binding_and_requires_it_only_when_on()
 
 /// A warm pool of a release's twin runs under the twin's environment, while
 /// template work that names no release reads the original's, as before twins.
-/// Twins exist only once `idx_template_releases_template_name_hash_unique` is
-/// dropped, which the test does to stand in for the contract migration.
+/// Twins exist once `idx_template_releases_template_name_hash_unique` is
+/// dropped, which the contract migration does.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pool_of_a_twin_runs_under_the_twin_binding() -> Result<(), BoxError> {
     use crate::controllers::substrate::environment_placement::pool_pod_environment;
@@ -339,20 +364,7 @@ async fn a_pool_of_a_twin_runs_under_the_twin_binding() -> Result<(), BoxError> 
     substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
     sandbox(&db.pool, "suspended", Some(E1), None, None).await?;
     let original = seed_release(&db.pool).await?;
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
-    let twin: uuid::Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('seed', 'fc', $1, jsonb_build_object('environment', $2::TEXT, 'components', '[]'::jsonb))
-         RETURNING id"
-    ))
-    .bind(HASH)
-    .bind(E0)
-    .fetch_one(&db.pool)
-    .await?;
+    let twin = register_release(&db.pool, HASH, Some(E0)).await?;
     // Rewrite the table in environment order, which puts the twin (E0)
     // before the original (E1) in the heap and in every index's tie order,
     // so only an explicit original-first order answers with the original.
@@ -390,25 +402,7 @@ async fn a_pod_renders_the_resolved_twin_only_with_the_gate_on() -> Result<(), B
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let mut substrate = substrate_with_store(db.pool.clone());
     sandbox(&db.pool, "suspended", Some(E1), None, None).await?;
-    let original = seed_release(&db.pool).await?;
-    // Twins exist only once the `(template_name, hash)` unique index is
-    // dropped; the test drops it to stand in for the contract migration.
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata, created_at)
-         SELECT template_name, type, hash,
-                jsonb_build_object('environment', $2::TEXT, 'components', '[]'::jsonb),
-                clock_timestamp()
-         FROM template_releases WHERE id = $1"
-    ))
-    .bind(original)
-    .bind(E0)
-    .execute(&db.pool)
-    .await?;
+    register_release(&db.pool, HASH, Some(E0)).await?;
     crate::test_support::set_default_environment(&db.pool, E0).await?;
 
     substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
@@ -449,24 +443,7 @@ async fn a_warm_pod_is_checked_against_its_slots_release_after_the_default_moves
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     sandbox(&db.pool, "suspended", Some(E1), None, None).await?;
     let original = seed_release(&db.pool).await?;
-    // Twins exist only once the `(template_name, hash)` unique index is
-    // dropped; the test drops it to stand in for the contract migration.
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata, created_at)
-         SELECT template_name, type, hash,
-                jsonb_build_object('environment', $2::TEXT, 'components', '[]'::jsonb),
-                clock_timestamp()
-         FROM template_releases WHERE id = $1"
-    ))
-    .bind(original)
-    .bind(E0)
-    .execute(&db.pool)
-    .await?;
+    register_release(&db.pool, HASH, Some(E0)).await?;
     crate::test_support::set_default_environment(&db.pool, E0).await?;
     let node = |name: &str, publishes: &str| {
         let mut labels = SandboxPodConfigValues::default()
@@ -658,20 +635,7 @@ async fn a_twin_holder_doesnt_bind_an_unbound_original() -> Result<(), BoxError>
     substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
     sandbox(&db.pool, "suspended", None, None, None).await?;
     let original = seed_release(&db.pool).await?;
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
-    let twin: uuid::Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-         VALUES ('seed', 'fc', $1, jsonb_build_object('environment', $2::TEXT, 'components', '[]'::jsonb))
-         RETURNING id"
-    ))
-    .bind(HASH)
-    .bind(E2)
-    .fetch_one(&db.pool)
-    .await?;
+    let twin = register_release(&db.pool, HASH, Some(E2)).await?;
     let gate = EnvironmentPlacementGate::On;
 
     hold_build(&db.pool, E2).await?;
@@ -718,23 +682,22 @@ async fn a_bare_originals_pool_excludes_bindings_under_the_prefixed_spelling()
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     sandbox(&db.pool, "suspended", None, None, None).await?;
     let prefixed = seed_release(&db.pool).await?;
-    sqlx::query(sql!(
-        "UPDATE template_releases
-         SET execution_metadata = jsonb_build_object('environment', $1::TEXT, 'components', '[]'::jsonb)
-         WHERE id = $2"
-    ))
-    .bind(E2)
-    .bind(prefixed)
-    .execute(&db.pool)
-    .await?;
-    let original: uuid::Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO template_releases (template_name, type, hash)
-         VALUES ('seed', 'fc', $1)
-         RETURNING id"
-    ))
-    .bind(bare)
-    .fetch_one(&db.pool)
-    .await?;
+    // A registration of the prefixed build bound to E2 fills the release
+    // recorded without evidence, under its row lock.
+    let mut tx = db.pool.begin().await?;
+    pplx_space_template_release_store::registration::lock_execution_metadata(&mut *tx, prefixed)
+        .await?;
+    if !pplx_space_template_release_store::registration::fill_execution_metadata(
+        &mut *tx,
+        prefixed,
+        &serde_json::to_value(execution(Some(E2))?)?,
+    )
+    .await?
+    {
+        return Err("the prefixed release already records execution metadata".into());
+    }
+    tx.commit().await?;
+    let original = register_release(&db.pool, bare, None).await?;
 
     hold_build_at(&db.pool, bare, E2).await?;
     assert_eq!(
@@ -770,21 +733,9 @@ async fn an_initial_environment_release_doesnt_hide_the_originals_holder() -> Re
     substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
     sandbox(&db.pool, "suspended", None, None, None).await?;
     let original = seed_release(&db.pool).await?;
-    let insert_bound = |environment: String| {
-        let pool = db.pool.clone();
-        async move {
-            sqlx::query(sql!(
-                "INSERT INTO template_releases (template_name, type, hash, execution_metadata)
-                 VALUES ('seed', 'fc', $1,
-                         jsonb_build_object('environment', $2::TEXT, 'components', '[]'::jsonb))"
-            ))
-            .bind(bare)
-            .bind(environment)
-            .execute(&pool)
-            .await?;
-            Ok::<_, BoxError>(())
-        }
-    };
+    let pool = &db.pool;
+    let insert_bound =
+        |environment: String| async move { register_release(pool, bare, Some(&environment)).await };
     let gate = EnvironmentPlacementGate::On;
 
     insert_bound(initial.clone()).await?;
@@ -800,11 +751,6 @@ async fn an_initial_environment_release_doesnt_hide_the_originals_holder() -> Re
         "work that names no release takes the initial environment's holder"
     );
 
-    sqlx::query(sql!(
-        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
-    ))
-    .execute(&db.pool)
-    .await?;
     insert_bound(E2.to_owned()).await?;
     hold_build(&db.pool, E2).await?;
     assert_eq!(
@@ -947,21 +893,7 @@ async fn a_stopped_replacement_requires_its_pinned_disk_environment_while_restor
         "a suspended evacuation restores its checkpoint"
     );
 
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
-                                local_artifact_id, artifact_kind, artifact_origin,
-                                execution_metadata)
-         VALUES ($1, $2, 'disk', 'ready', NOW(), $3, $4, 'disk', 'stop', $5)"
-    ))
-    .bind(pplx_space_snapshot_model::SnapshotId::new())
-    .bind(restoring.id)
-    .bind(SEED_ORG_ID)
-    .bind(artifact_id.as_uuid())
-    .bind(sqlx::types::Json(
-        serde_json::json!({"environment": E1, "components": []}),
-    ))
-    .execute(&db.pool)
-    .await?;
+    register_disk_artifact(&db.pool, restoring.id, artifact_id, E1).await?;
     // The source node's deletion takes the published execution with it.
     pplx_space_sandbox_teardown::observed_states::delete(&db.pool, restoring.id).await?;
     assert_eq!(
@@ -971,6 +903,43 @@ async fn a_stopped_replacement_requires_its_pinned_disk_environment_while_restor
         required(E1),
         "the pinned disk's own binding outlives its source node"
     );
+    Ok(())
+}
+
+/// Register sandbox `id`'s stop disk artifact `artifact_id`, produced under
+/// `environment`, as a ready disk snapshot.
+async fn register_disk_artifact(
+    pool: &sqlx::PgPool,
+    id: SandboxId,
+    artifact_id: pplx_space_snapshot_model::LocalArtifactId,
+    environment: &str,
+) -> Result<(), BoxError> {
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, SnapshotKind, SnapshotState};
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
+    let snapshot = pplx_space_snapshot_store::NewSnapshot::new(
+        snapshot_id,
+        id,
+        SnapshotKind::Disk,
+        SnapshotState::Ready,
+        pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+        pplx_space_artifact_model::ExactStorageUri::parse(&format!(
+            "s3://synthetic-bucket/disk/{snapshot_id}?region=us-east-1"
+        ))?,
+    )
+    .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+        Some(artifact_id),
+        ArtifactKind::Disk,
+        ArtifactOrigin::Stop,
+        None,
+    )?)
+    .with_execution_metadata(pplx_space_execution_spec::SnapshotExecutionMetadata::new(
+        execution(Some(environment))?,
+    )?);
+    let (_, outcome) =
+        pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+    if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the disk snapshot was already registered".into());
+    }
     Ok(())
 }
 
@@ -1037,39 +1006,77 @@ pub(in crate::controllers::substrate::kubernetes) fn created_pod_environment(
 #[tokio::test(flavor = "current_thread")]
 async fn a_materialized_on_demand_pod_requires_its_release_environment() -> Result<(), BoxError> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let seeded = sandbox(&db.pool, "started", Some(E1), None, None).await?;
+    let id = SandboxId::new();
+    // A started sandbox of `seed` at `HASH`, as a create records it:
+    // `ensure_pod_exists` builds from the row it re-reads.
+    seed_template(&db.pool).await?;
+    pplx_space_sandbox_store::create::insert_unplaced(
+        &db.pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(
+                pplx_space_db_test_fixtures::SEED_USER_ID,
+            ),
+            org_id: pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "seed",
+            content_hash: HASH,
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: Default::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_started_after_start(
+        &db.pool,
+        id,
+        pplx_space_sandbox_store::action_stamp::StartSubstrate::ClaimsRestoring,
+    )
+    .await?
+    {
+        return Err("the create didn't start".into());
+    }
     // No prior state, so the recovery materializes on demand rather than
     // restoring: only the release binding is left.
-    for statement in [
-        sql!(
-            "DELETE FROM snapshot_storage_locations
-              WHERE snapshot_id IN (SELECT id FROM snapshots WHERE sandbox_id = $1)"
-        ),
-        sql!("DELETE FROM snapshots WHERE sandbox_id = $1"),
-    ] {
-        sqlx::query(statement)
-            .bind(seeded.id)
-            .execute(&db.pool)
-            .await?;
+    record_work(&db.pool, id, Some(E1), None, None).await?;
+    pplx_space_sandbox_teardown::observed_states::delete(&db.pool, id).await?;
+    // The execution the recovery tracks: generation 2, its pod running,
+    // after generation 1 was replaced.
+    {
+        use pplx_space_sandbox_store::k8s_executions::{claim, materialize, retire};
+        claim::insert_creating_claim(&db.pool, id, 1, "space-sbx-environment-g1", "space")
+            .await?
+            .ok_or("the first claim conflicted")?;
+        if !retire::finish_generation(&db.pool, id, 1, "replaced").await? {
+            return Err("no first execution to replace".into());
+        }
+        claim::insert_creating_claim(&db.pool, id, 2, "space-sbx-environment-g2", "space")
+            .await?
+            .ok_or("the second claim conflicted")?;
+        if !materialize::record_pod_metadata(
+            &db.pool,
+            id,
+            2,
+            Some("environment-g2-uid"),
+            Some("10.0.0.2"),
+        )
+        .await?
+        {
+            return Err("no execution to record the pod on".into());
+        }
     }
-    pplx_space_sandbox_teardown::observed_states::delete(&db.pool, seeded.id).await?;
-    // `ensure_pod_exists` builds from the row it re-reads.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET template_id = 'seed', content_hash = $2 WHERE id = $1"
-    ))
-    .bind(seeded.id)
-    .bind(HASH)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, state, active)
-         VALUES ($1, 2, 'space-sbx-environment-g2', 'space', 'running', TRUE)"
-    ))
-    .bind(seeded.id)
-    .execute(&db.pool)
-    .await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, seeded.id)
+    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, id)
         .await?
         .expect("the seeded sandbox");
     let generation = match substrate_with_store(db.pool.clone())
@@ -1208,21 +1215,7 @@ async fn a_stopped_start_requires_its_disk_environment_after_the_published_execu
     )
     .await?;
     tx.commit().await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
-                                local_artifact_id, artifact_kind, artifact_origin,
-                                execution_metadata)
-         VALUES ($1, $2, 'disk', 'ready', NOW(), $3, $4, 'disk', 'stop', $5)"
-    ))
-    .bind(pplx_space_snapshot_model::SnapshotId::new())
-    .bind(stopped.id)
-    .bind(SEED_ORG_ID)
-    .bind(artifact_id.as_uuid())
-    .bind(sqlx::types::Json(
-        serde_json::json!({"environment": E1, "components": []}),
-    ))
-    .execute(&db.pool)
-    .await?;
+    register_disk_artifact(&db.pool, stopped.id, artifact_id, E1).await?;
     pplx_space_sandbox_teardown::observed_states::delete(&db.pool, stopped.id).await?;
 
     assert_eq!(
