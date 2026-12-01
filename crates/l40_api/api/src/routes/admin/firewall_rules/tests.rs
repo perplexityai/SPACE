@@ -8,6 +8,7 @@ use axum::http::Method;
 use pplx_space_accounts::NodeId;
 use pplx_space_firewall_rules_model::{FirewallRuleRevision, diff};
 use pplx_space_firewall_rules_store::RolloutId;
+use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -43,6 +44,22 @@ fn stale(adopted: AdoptedRevision) -> Value {
     })
 }
 
+/// Store an empty revision and adopt it.
+async fn adopt_empty(h: &AdminRouterHarness) -> TestResult<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query(sql!(
+        "WITH revision AS (
+             INSERT INTO firewall_rules_revisions (id, ruleset_format_version, ruleset)
+             VALUES ($1, 1, '[]') RETURNING id)
+         UPDATE firewall_rules_control
+         SET enrollment_default_revision_id = (SELECT id FROM revision)"
+    ))
+    .bind(id)
+    .execute(&h.db.pool)
+    .await?;
+    Ok(id)
+}
+
 /// Catches a route mounted outside the managing-organization admin gate.
 #[tokio::test(flavor = "current_thread")]
 async fn only_managing_organization_admins_reach_the_firewall_routes() -> TestResult {
@@ -57,9 +74,9 @@ async fn only_managing_organization_admins_reach_the_firewall_routes() -> TestRe
     Ok(())
 }
 
-/// Catches an absent revision answered without explicit nulls. Nothing in
-/// production adopts a revision or removes the control row yet, so the
-/// adopted document and the missing-row fault have no route test.
+/// Catches an absent revision answered without explicit nulls, a document
+/// embedded as anything but the revision object, and a store fault answered
+/// as a first push or with its detail.
 #[tokio::test(flavor = "current_thread")]
 async fn the_preview_base_is_the_adopted_document_or_explicit_nulls() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
@@ -70,6 +87,25 @@ async fn the_preview_base_is_the_adopted_document_or_explicit_nulls() -> TestRes
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"adopted_revision_id": null, "revision": null}));
+
+    let adopted = adopt_empty(&h).await?;
+    let (status, body) = h
+        .as_operator(Method::GET, "/firewall-rules", &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"adopted_revision_id": adopted, "revision": {"schema_version": 1, "rules": []}})
+    );
+
+    sqlx::query(sql!("DELETE FROM firewall_rules_control"))
+        .execute(&h.db.pool)
+        .await?;
+    let (status, body) = h
+        .as_operator(Method::GET, "/firewall-rules", &[], None)
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body, json!({"error": "Internal server error"}));
     Ok(())
 }
 
