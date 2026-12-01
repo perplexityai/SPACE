@@ -495,5 +495,14 @@ async fn gone_node_stopped_resident_spared_ages_out_null_source_creating_disk() 
         sqlx::query(q_fail).bind(older_id).execute(pool).await?;
         assert!(!eval(60).await?);
     }
+    let q_archive = sql!(
+        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, artifact_kind, artifact_origin) VALUES ($1, $2, 'disk', 'creating', NOW(), 'disk', 'archive')"
+    );
+    sqlx::query(q_archive)
+        .bind(SnapshotId::new())
+        .bind(sbx)
+        .execute(pool)
+        .await?;
+    assert!(!eval(60).await?, "a creating archive copy is not an upload");
     Ok(())
 }

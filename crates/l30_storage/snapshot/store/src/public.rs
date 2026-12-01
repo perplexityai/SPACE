@@ -1,7 +1,7 @@
 //! The snapshots the public API advertises for a sandbox an organization
-//! owns: fork copies are internal, and `deleting` rows are claimed for prune
-//! and read as gone. Text columns such as `type` and `state` are left for the
-//! caller to parse against its wire enums.
+//! owns: fork and archive copies are internal, and `deleting` rows are claimed
+//! for prune and read as gone. Text columns such as `type` and `state` are
+//! left for the caller to parse against its wire enums.
 
 use pplx_space_accounts::OrgId;
 use pplx_space_postgres_pool::{DbError, Executor};
@@ -62,7 +62,7 @@ pub async fn page(
          JOIN sandboxes s ON s.id = sn.sandbox_id
          WHERE sn.sandbox_id = $1
            AND s.org_id = $2
-           AND sn.artifact_origin IS DISTINCT FROM 'fork'
+           AND COALESCE(sn.artifact_origin, '') NOT IN ('fork', 'archive')
            AND sn.state <> 'deleting'
            AND (
                $3::TIMESTAMPTZ IS NULL
@@ -81,8 +81,8 @@ pub async fn page(
 }
 
 /// Advertised snapshot `snapshot_id` of `sandbox_id`, which `org_id` owns;
-/// `None` when there's no such snapshot, or it is a fork copy or claimed for
-/// prune.
+/// `None` when there's no such snapshot, or it is a fork or archive
+/// copy or claimed for prune.
 pub async fn get(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -110,7 +110,7 @@ pub async fn get(
          WHERE sn.sandbox_id = $1
            AND sn.id = $2
            AND s.org_id = $3
-           AND sn.artifact_origin IS DISTINCT FROM 'fork'
+           AND COALESCE(sn.artifact_origin, '') NOT IN ('fork', 'archive')
            AND sn.state <> 'deleting'"
     ))
     .bind(sandbox_id.as_uuid())

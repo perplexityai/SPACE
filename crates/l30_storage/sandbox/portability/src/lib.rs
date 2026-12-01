@@ -1952,7 +1952,8 @@ pub fn any_durable_snapshot_exists(sandbox_alias: &str) -> String {
 /// `stopped` resident `sandbox_alias` must be spared by a gone-node resident
 /// give-up on `node_placeholder` ([`any_durable_snapshot_exists`] holds, so
 /// older durable `full` or `disk` bytes park for an operator just like
-/// superseded-pin `suspended` rows, or a non-fork `full` / `disk` upload is
+/// superseded-pin `suspended` rows, or a `full` / `disk` upload that is not
+/// a fork or archive copy is
 /// `creating` within `settle_param` seconds or current-placement `creating`
 /// from another node).
 pub fn gone_node_stopped_resident_spared(
@@ -1969,7 +1970,7 @@ pub fn gone_node_stopped_resident_spared(
                OR EXISTS (SELECT 1 FROM snapshots sn \
                            WHERE sn.sandbox_id = {sandbox_alias}.id \
                              AND sn.type IN ('full', 'disk') AND sn.state = 'creating' \
-                             AND sn.artifact_origin IS DISTINCT FROM 'fork' \
+                             AND COALESCE(sn.artifact_origin, '') NOT IN ('fork', 'archive') \
                              AND (COALESCE(sn.last_attempt_at, sn.timestamp) \
                                       >= NOW() - make_interval(secs => {settle_param}::BIGINT) \
                                   OR (sn.source_node_id IS NOT NULL \

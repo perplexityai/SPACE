@@ -33,8 +33,8 @@ async fn insert_snapshot_with_state(
 }
 
 /// An upload is in flight when the sandbox has a `creating` snapshot that is
-/// not a fork copy: not when it has no snapshots, only `ready` ones, or only a
-/// `creating` fork copy.
+/// not a fork or archive copy: not when it has no snapshots, only `ready`
+/// ones, or only `creating` copies.
 #[tokio::test(flavor = "current_thread")]
 async fn in_flight_idle_for_classifies_states() -> TestResult {
     let db = pg_test_db().await?;
@@ -67,9 +67,17 @@ async fn in_flight_idle_for_classifies_states() -> TestResult {
         OrgId::from_uuid(SEED_ORG_ID),
     )
     .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (id, sandbox_id, type, state, artifact_kind, artifact_origin)
+         VALUES ($1, $2, 'disk', 'creating', 'disk', 'archive')"
+    ))
+    .bind(SnapshotId::new())
+    .bind(sandbox_id)
+    .execute(&db.pool)
+    .await?;
     assert!(
         in_flight_idle_for(&db.pool, sandbox_id).await?.is_none(),
-        "only a 'creating' fork copy → not in flight"
+        "only 'creating' fork and archive copies → not in flight"
     );
 
     insert_snapshot_with_state(&db.pool, sandbox_id, "creating").await?;

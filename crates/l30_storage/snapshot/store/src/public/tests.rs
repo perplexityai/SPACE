@@ -24,13 +24,18 @@ async fn insert_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn public_snapshot_queries_hide_fork_origin_rows() -> TestResult {
+async fn public_snapshot_queries_hide_copy_origin_rows() -> TestResult {
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
     let sandbox_id = insert_sandbox(&db.pool).await?;
     let public_snapshot_id = SnapshotId::new();
     let fork_snapshot_id = SnapshotId::new();
-    for (id, origin) in [(public_snapshot_id, "snapshot"), (fork_snapshot_id, "fork")] {
+    let archive_snapshot_id = SnapshotId::new();
+    for (id, origin) in [
+        (public_snapshot_id, "snapshot"),
+        (fork_snapshot_id, "fork"),
+        (archive_snapshot_id, "archive"),
+    ] {
         sqlx::query(sql!(
             "INSERT INTO snapshots (
                  id, sandbox_id, type, state, local_artifact_id,
@@ -50,11 +55,9 @@ async fn public_snapshot_queries_hide_fork_origin_rows() -> TestResult {
     let listed = page(&db.pool, org_id, sandbox_id, None, 101).await?;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, public_snapshot_id);
-    assert!(
-        get(&db.pool, org_id, sandbox_id, fork_snapshot_id)
-            .await?
-            .is_none()
-    );
+    for copy in [fork_snapshot_id, archive_snapshot_id] {
+        assert!(get(&db.pool, org_id, sandbox_id, copy).await?.is_none());
+    }
     Ok(())
 }
 

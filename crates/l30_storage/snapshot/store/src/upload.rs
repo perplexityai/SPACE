@@ -11,8 +11,8 @@ use sqlx::FromRow;
 
 /// How long the stalest `creating` snapshot of `sandbox_id` has gone without
 /// upload activity, by the database clock, or `None` when none is in flight.
-/// Fork snapshots don't count; suspend, stop, and named-snapshot backups all
-/// do.
+/// Fork and archive copies don't count; suspend, stop, and named-snapshot
+/// backups all do.
 ///
 /// Activity is `COALESCE(last_attempt_at, "timestamp")`, the anchor the
 /// stuck-snapshot reaper ages on. The upload worker reuses one row across
@@ -35,7 +35,7 @@ pub async fn in_flight_idle_for(
          FROM snapshots
          WHERE sandbox_id = $1
            AND state = 'creating'
-           AND artifact_origin IS DISTINCT FROM 'fork'"
+           AND COALESCE(artifact_origin, '') NOT IN ('fork', 'archive')"
     ))
     .bind(sandbox_id)
     .fetch_one(executor.into_sqlx())

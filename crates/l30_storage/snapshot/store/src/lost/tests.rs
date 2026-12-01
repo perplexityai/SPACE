@@ -247,8 +247,8 @@ async fn lock_and_fail_quiet_disk_uploads_from_node_act_only_on_the_nodes_dead_d
         disk(bystander, gone, QUIET, None).await?,
     ];
     let of = insert_snapshot(pool, lost, live, SnapshotKind::Full, cr, QUIET, None).await?;
-    let (nq, fk) = (SnapshotId::new(), SnapshotId::new());
-    sqlx::query(sql!("INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, source_node_id, local_artifact_id, artifact_kind, artifact_origin) VALUES ($1, $3, 'disk', 'creating', NOW() - make_interval(secs => $4), NULL, NULL, NULL, NULL), ($2, $3, 'disk', 'creating', NOW() - make_interval(secs => $4), NULL, space_uuid_v7(), 'disk', 'fork')")).bind(nq).bind(fk).bind(lost).bind(QUIET.as_secs_f64()).execute(pool).await?;
+    let (nq, fk, ar) = (SnapshotId::new(), SnapshotId::new(), SnapshotId::new());
+    sqlx::query(sql!("INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, source_node_id, local_artifact_id, artifact_kind, artifact_origin) VALUES ($1, $3, 'disk', 'creating', NOW() - make_interval(secs => $4), NULL, NULL, NULL, NULL), ($2, $3, 'disk', 'creating', NOW() - make_interval(secs => $4), NULL, space_uuid_v7(), 'disk', 'fork'), ($5, $3, 'disk', 'creating', NOW() - make_interval(secs => $4), NULL, NULL, 'disk', 'archive')")).bind(nq).bind(fk).bind(lost).bind(QUIET.as_secs_f64()).bind(ar).execute(pool).await?;
     let mut exp_locked = vec![qf.unwrap(), qd.unwrap(), fresh, hb, stale_hb, on, of, nq];
     exp_locked.sort_by_key(|id| id.as_uuid());
 
@@ -262,7 +262,7 @@ async fn lock_and_fail_quiet_disk_uploads_from_node_act_only_on_the_nodes_dead_d
     for (id, exp) in sweep
         .into_iter()
         .chain([(stale_hb, "failed"), (nq, "failed")])
-        .chain([fresh, hb, on, of, os, fk].map(|i| (i, "creating")))
+        .chain([fresh, hb, on, of, os, fk, ar].map(|i| (i, "creating")))
     {
         assert_eq!(snapshot_state(pool, id).await?, exp, "{id}");
     }
@@ -272,7 +272,7 @@ async fn lock_and_fail_quiet_disk_uploads_from_node_act_only_on_the_nodes_dead_d
     for (id, exp) in [qf.unwrap(), on, of]
         .map(|i| (i, "failed"))
         .into_iter()
-        .chain([fresh, hb, os, fk].map(|i| (i, "creating")))
+        .chain([fresh, hb, os, fk, ar].map(|i| (i, "creating")))
     {
         assert_eq!(snapshot_state(pool, id).await?, exp, "{id}");
     }

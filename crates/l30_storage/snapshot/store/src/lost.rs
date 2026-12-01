@@ -74,8 +74,9 @@ where
     .await?)
 }
 
-/// Lock, `FOR UPDATE` in id order, every non-fork `creating` `full` or `disk`
-/// upload of `ids` from any node until the caller's open transaction ends.
+/// Lock, `FOR UPDATE` in id order, every `creating` `full` or `disk` upload of
+/// `ids` from any node, other than fork and archive copies, until the caller's
+/// open transaction ends.
 pub async fn lock_creating_non_fork_uploads<C>(
     tx: &mut C,
     ids: &[SandboxId],
@@ -88,7 +89,7 @@ where
           WHERE sandbox_id = ANY($1)
             AND type IN ('full', 'disk')
             AND state = 'creating'
-            AND artifact_origin IS DISTINCT FROM 'fork'
+            AND COALESCE(artifact_origin, '') NOT IN ('fork', 'archive')
           ORDER BY id FOR UPDATE"
     ))
     .bind(ids)
@@ -134,8 +135,9 @@ where
     Ok(())
 }
 
-/// Finalize `failed` dead non-fork `disk` uploads `node_id` (or no recorded
-/// source node) left for `ids` quiet past `dead_upload_settle`. Open tx required.
+/// Finalize `failed` dead `disk` uploads `node_id` (or no recorded source node)
+/// left for `ids` quiet past `dead_upload_settle`, other than fork and archive
+/// copies. Open tx required.
 pub async fn fail_quiet_disk_uploads_from_node<C>(
     tx: &mut C,
     node_id: NodeId,
@@ -149,7 +151,7 @@ where
         "UPDATE snapshots
             SET state = 'failed'
           WHERE sandbox_id = ANY($1) AND type = 'disk' AND state = 'creating'
-            AND artifact_origin IS DISTINCT FROM 'fork'
+            AND COALESCE(artifact_origin, '') NOT IN ('fork', 'archive')
             AND (source_node_id = $2 OR source_node_id IS NULL)
             AND COALESCE(last_attempt_at, timestamp)
                 < NOW() - make_interval(secs => $3::BIGINT)"
@@ -162,8 +164,9 @@ where
     Ok(())
 }
 
-/// Finalize `failed` non-fork `creating` `full` or `disk` uploads of `ids`
-/// quiet past `dead_upload_settle` from any node. Open tx required.
+/// Finalize `failed` `creating` `full` or `disk` uploads of `ids` quiet past
+/// `dead_upload_settle` from any node, other than fork and archive copies.
+/// Open tx required.
 pub async fn fail_quiet_non_fork_uploads<C>(
     tx: &mut C,
     ids: &[SandboxId],
@@ -177,7 +180,7 @@ where
             SET state = 'failed'
           WHERE sandbox_id = ANY($1)
             AND type IN ('full', 'disk') AND state = 'creating'
-            AND artifact_origin IS DISTINCT FROM 'fork'
+            AND COALESCE(artifact_origin, '') NOT IN ('fork', 'archive')
             AND COALESCE(last_attempt_at, timestamp)
                 < NOW() - make_interval(secs => $2::BIGINT)"
     ))
