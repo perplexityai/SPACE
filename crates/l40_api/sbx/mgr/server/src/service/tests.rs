@@ -2553,6 +2553,62 @@ pub(crate) mod service_tests {
     }
 
     #[tokio::test]
+    async fn persisted_route_fence_refuses_another_attempts_identity() {
+        // A start's episode owns only the route its own attempt installs: an
+        // identity from a later attempt, with the same generation and episode,
+        // gets no replacement authority from it.
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+        let route_a = SandboxActivationAttemptId::new();
+        let route_b = SandboxActivationAttemptId::new_after(route_a).unwrap();
+        let generation = ExecutionGeneration::new(7).unwrap();
+        let identity = |attempt| SpaceApiRouteIdentity {
+            sandbox_id: Some(sandbox_id),
+            route_generation: Some(RouteGeneration::new(7).unwrap()),
+            execution_generation: Some(generation),
+            current_node_id: Some(NodeId::new()),
+            substrate_kind: Some(NodeManagedBy::Kubernetes),
+            activation_attempt_id: Some(attempt),
+            pod_uid: Some("pod-proof".parse().unwrap()),
+        };
+        let episode = crate::db::begin_activation(
+            &conn,
+            &id,
+            SandboxState::Stopped,
+            crate::db::ActivationKind::ColdStart,
+            Some(generation),
+            Some(route_a),
+        )
+        .unwrap()
+        .unwrap();
+        let incoming = |attempt| {
+            RouteStreamEpochIdentity::from_runtime_update(sandbox_id, identity(attempt))
+                .unwrap()
+                .unwrap()
+        };
+        assert!(
+            persisted_activation_owns_route_identity(
+                &conn,
+                sandbox_id,
+                episode.id,
+                &incoming(route_a)
+            )
+            .unwrap()
+        );
+        assert!(
+            !persisted_activation_owns_route_identity(
+                &conn,
+                sandbox_id,
+                episode.id,
+                &incoming(route_b)
+            )
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn open_activation_survives_startup_recovery() {
         let (service, sandbox_id, identity) = service_with_base_snapshot_create_route_evidence();
         crate::db::recover_interrupted_startup_states(&service.db.lock().unwrap())
