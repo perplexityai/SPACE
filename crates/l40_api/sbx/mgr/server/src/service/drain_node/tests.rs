@@ -1838,9 +1838,10 @@ async fn a_pending_entry_says_whether_it_is_a_warm_pool_member() {
 
 /// A `restoring` row a failed restore from a remote copy left, which nothing
 /// owns and the node holds no file of, holds no drain: the node has nothing
-/// of it to keep. While a file of it is in the cache, while an operation
-/// holds its staging lock, or while the cache can't be listed, it is pending
-/// as before.
+/// of it to keep. While its cache root is on the cache, or the cache can't
+/// be listed or isn't mounted, it is pending as before. The row's other
+/// evidence is in
+/// `only_a_zero_byte_abandoned_remote_restore_is_finished_and_none_is_deleted_by_default`.
 #[tokio::test]
 async fn an_abandoned_remote_restore_holds_no_drain() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1859,21 +1860,10 @@ async fn an_abandoned_remote_restore_holds_no_drain() {
     let done = report();
     assert!(finished(&done), "{done:?}");
 
-    let staging = service
-        .auto_lifecycle
-        .try_staging_guard(&abandoned)
-        .unwrap();
-    assert_eq!(kinds(&report().pending), restoring, "staging lock held");
-    drop(staging);
-
-    for held in [
-        cache.join(&abandoned),
-        cache.join(format!(".{abandoned}.restore-metadata")),
-    ] {
-        std::fs::create_dir(&held).unwrap();
-        assert_eq!(kinds(&report().pending), restoring, "{}", held.display());
-        std::fs::remove_dir(&held).unwrap();
-    }
+    let own = cache.join(&abandoned);
+    std::fs::create_dir(&own).unwrap();
+    assert_eq!(kinds(&report().pending), restoring, "its cache root");
+    std::fs::remove_dir(&own).unwrap();
 
     std::fs::remove_dir(&cache).unwrap();
     assert_eq!(kinds(&report().pending), restoring, "cache unlisted");
@@ -1890,6 +1880,127 @@ async fn an_abandoned_remote_restore_holds_no_drain() {
     service.cache_mountinfo = Some(mountinfo);
     let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
     assert_eq!(kinds(&report.pending), restoring, "cache unmounted");
+}
+
+/// With the cleanup switch at its default, off, inventory deletes no
+/// `restoring` row, and the planner finishes only a truly zero-byte
+/// abandoned remote restore: one that holds a local artifact row, a restore
+/// of a local copy, one with runtime fields, one with staging on disk, and
+/// one whose staging lock is held each stay pending as a restore that hasn't
+/// settled.
+#[tokio::test]
+async fn only_a_zero_byte_abandoned_remote_restore_is_finished_and_none_is_deleted_by_default() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        ZeroBytes,
+        LocalArtifact,
+        LocalOrigin,
+        RuntimeFields,
+        StagingOnDisk,
+        StagingLockHeld,
+    }
+    for case in [
+        Case::ZeroBytes,
+        Case::LocalArtifact,
+        Case::LocalOrigin,
+        Case::RuntimeFields,
+        Case::StagingOnDisk,
+        Case::StagingLockHeld,
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = scratch.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let conn = crate::db::test_conn();
+        let id = match case {
+            Case::LocalOrigin => {
+                let id = pplx_space_sandbox_model::SandboxId::new().to_string();
+                crate::service::tests::service_tests::insert_test_sandbox(
+                    &conn,
+                    &id,
+                    SandboxState::Restoring,
+                );
+                conn.execute(
+                    "UPDATE sandboxes SET failure_reason = 'synthetic' WHERE id = ?1",
+                    crate::db::fixture::params![id],
+                )
+                .unwrap();
+                id
+            }
+            _ => crate::db::fixture::insert_abandoned_remote_restore(&conn),
+        };
+        match case {
+            Case::LocalArtifact => {
+                conn.execute(
+                    "INSERT INTO local_artifacts (local_artifact_id, sandbox_id, artifact_kind,
+                                                  artifact_origin, local_path, created_at)
+                     VALUES (?1, ?2, 'full', 'suspend', '/synthetic/snapshot', '0')",
+                    crate::db::fixture::params![FULL_ARTIFACT, id],
+                )
+                .unwrap();
+            }
+            Case::RuntimeFields => {
+                conn.execute(
+                    "UPDATE sandboxes SET slot = 7 WHERE id = ?1",
+                    crate::db::fixture::params![id],
+                )
+                .unwrap();
+            }
+            Case::StagingOnDisk => {
+                std::fs::create_dir(cache.join(format!(".{id}.restore-metadata"))).unwrap();
+            }
+            Case::ZeroBytes | Case::LocalOrigin | Case::StagingLockHeld => {}
+        }
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions::for_test_in(scratch.path()),
+        );
+        assert!(
+            !service.abandoned_restore_cleanup_enabled(),
+            "off by default"
+        );
+        let staging = matches!(case, Case::StagingLockHeld)
+            .then(|| service.auto_lifecycle.try_staging_guard(&id).unwrap());
+        let first = service.begin_drain(7, EVACUATE).unwrap();
+
+        // A local artifact without a durable copy is also pending as an
+        // upload of the drain's.
+        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        let settling = kinds(&report.pending).contains(&kind(&id, WireWait::External, false));
+        match case {
+            Case::ZeroBytes => assert!(finished(&report), "{case:?}: {report:?}"),
+            _ => assert!(settling, "{case:?}: {report:?}"),
+        }
+        drop(staging);
+        service.drain_actions.wait_idle().await;
+
+        let paths = service.inventory_paths();
+        crate::service::cache_cleanup::reconcile_sandbox_inventory_ids(
+            &service.db,
+            paths,
+            crate::service::cache_cleanup::list_sandbox_dirs_in(service.cache_root()),
+            Vec::new(),
+            Vec::new(),
+            crate::service::cache_cleanup::ReconcileSource::Test,
+            crate::service::cache_cleanup::InventoryOwnershipGuards::new(
+                crate::service::cache_cleanup::inventory_cleanup_guard_for_test,
+                |sandbox_id: pplx_space_sandbox_model::SandboxId| {
+                    service
+                        .auto_lifecycle
+                        .try_staging_guard(&sandbox_id.to_string())
+                },
+                &crate::service::cache_cleanup::inventory_execution_for_test,
+            )
+            .with_abandoned_restore_cleanup(service.abandoned_restore_cleanup_enabled()),
+        )
+        .unwrap();
+        let kept = crate::db::read::sandbox_view(&service.db_conn().unwrap(), &id)
+            .exists()
+            .unwrap();
+        assert!(
+            kept,
+            "{case:?}: inventory with the switch off deletes nothing"
+        );
+    }
 }
 
 /// An empty node sealed under the call's generation is finished; a scan's
