@@ -50,7 +50,7 @@ use pplx_space_sandbox_store::create::{
     SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
 };
 use pplx_space_sandbox_store::debug_reads::record;
-use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
+use pplx_space_sandbox_store::delete::mark_deleting;
 use pplx_space_sandbox_store::ingest::advance_published_activity;
 use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
 use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
@@ -68,7 +68,7 @@ use sqlx::PgPool;
 
 use super::store::RepairDbStore;
 use super::*;
-use crate::lifecycle_writer_test_support::relabel_keeping_lifecycle_age;
+use crate::lifecycle_writer_test_support::{relabel, relabel_keeping_lifecycle_age};
 
 use pplx_space_test_env::TestResult;
 
@@ -198,10 +198,7 @@ async fn insert_failed_sandbox(pool: &PgPool, spec: &FailedSandboxSpec) -> TestR
         ArtifactOrigin::Suspend,
     )
     .await?;
-    mark_deleting(&mut *pool.acquire().await?, sandbox_id).await?;
-    if !restore_lifecycle_from_deleting(pool, sandbox_id, spec.lifecycle.parse()?).await? {
-        return Err("the lifecycle put back matched no row".into());
-    }
+    relabel(pool, sandbox_id, spec.lifecycle.parse()?).await?;
     // Both clocks postdate the canonical snapshot (inserted below, 60s older).
     sqlx::query(
         "UPDATE sandboxes

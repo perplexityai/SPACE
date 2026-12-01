@@ -573,6 +573,7 @@ fn t14_terminal_pod_validation_requires_safe_succeeded_status() {
 mod postgres_backed {
 
     use super::*;
+    use crate::lifecycle_writer_test_support::relabel;
     use crate::suspended_execution_reaper::store::ExecutionDbStore;
     use pplx_space_accounts::{NodeId, OrgId, UserId};
     use pplx_space_artifact_model::ExactStorageUri;
@@ -587,7 +588,6 @@ mod postgres_backed {
         SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
     };
     use pplx_space_sandbox_store::debug_reads::{ExecutionRow, executions, record};
-    use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
     use pplx_space_sandbox_store::ingest::advance_published_activity;
     use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
     use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
@@ -722,10 +722,7 @@ mod postgres_backed {
             record_pod_node_placement(&mut *pool.acquire().await?, sandbox_id, target_node_id)
                 .await?;
         }
-        mark_deleting(&mut *pool.acquire().await?, sandbox_id).await?;
-        if !restore_lifecycle_from_deleting(pool, sandbox_id, spec.lifecycle.parse()?).await? {
-            return Err("the lifecycle put back matched no row".into());
-        }
+        relabel(pool, sandbox_id, spec.lifecycle.parse()?).await?;
         // Backdate the suspend. A direct write survives the
         // `sandboxes_touch_lifecycle_changed_at` trigger because the
         // lifecycle column itself does not change in this UPDATE.

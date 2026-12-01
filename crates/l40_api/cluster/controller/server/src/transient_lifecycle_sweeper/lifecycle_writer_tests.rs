@@ -52,7 +52,6 @@ use pplx_space_sandbox_store::create::{
     SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
 };
 use pplx_space_sandbox_store::debug_reads::{executions, record};
-use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
 use pplx_space_sandbox_store::ingest::prune_census_absent_sandboxes;
 use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
 use pplx_space_sandbox_store::restore_lease::{
@@ -64,14 +63,14 @@ use pplx_space_sandbox_store::wake::record_pod_node_placement;
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{FailGuard, SWEEPABLE_LIFECYCLES, SubstrateSweepSink, SweepSink};
 use crate::lifecycle_writer_test_support::{
     ExecutionSeed, SandboxSeed, bounded, insert_execution, insert_sandbox, insert_snapshot,
-    kubernetes_substrate, pin_local_artifact, pod_name, pod_uid, single_backend_pool,
-    wait_until_blocked,
+    kubernetes_substrate, pin_local_artifact, pod_name, pod_uid, relabel, relabel_on,
+    single_backend_pool, wait_until_blocked,
 };
 
 pub(super) fn age() -> PositiveDuration {
@@ -296,30 +295,6 @@ async fn finish_create(pool: &PgPool, sandbox_id: SandboxId, pending: bool) -> T
     .await?
     {
         return Err("the create's finalize was refused".into());
-    }
-    Ok(())
-}
-
-/// Move the row to `lifecycle` as a failed delete's compensation does: the
-/// delete marks it `deleting`, then puts `lifecycle` back.
-pub(super) async fn relabel(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    lifecycle: SandboxLifecycle,
-) -> TestResult {
-    let mut conn = pool.acquire().await?;
-    relabel_on(&mut conn, sandbox_id, lifecycle).await
-}
-
-/// [`relabel`] on `conn`, such as a writer's open transaction.
-async fn relabel_on(
-    conn: &mut PgConnection,
-    sandbox_id: SandboxId,
-    lifecycle: SandboxLifecycle,
-) -> TestResult {
-    mark_deleting(&mut *conn, sandbox_id).await?;
-    if !restore_lifecycle_from_deleting(&mut *conn, sandbox_id, lifecycle).await? {
-        return Err("the lifecycle put back matched no row".into());
     }
     Ok(())
 }

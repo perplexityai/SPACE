@@ -561,7 +561,6 @@ mod postgres_backed {
         SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
     };
     use pplx_space_sandbox_store::debug_reads::{executions, record};
-    use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
     use pplx_space_sandbox_store::ingest::advance_published_activity;
     use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
     use pplx_space_sandbox_store::k8s_executions::materialize::{
@@ -585,6 +584,7 @@ mod postgres_backed {
     use uuid::Uuid;
 
     use super::*;
+    use crate::lifecycle_writer_test_support::relabel;
     use crate::lost_started_sandboxes::store::LostStartedDbStore;
 
     const NODE_NAME: &str = "ip-10-9-8-7.ec2.internal";
@@ -635,19 +635,6 @@ mod postgres_backed {
         started_recovery::claim(pool, sandbox_id, generation, false, 0)
             .await?
             .ok_or("the recovery claim was refused")?;
-        Ok(())
-    }
-
-    /// Move the row to `lifecycle` as a failed delete's compensation does.
-    async fn relabel(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        lifecycle: SandboxLifecycle,
-    ) -> TestResult {
-        mark_deleting(&mut *pool.acquire().await?, sandbox_id).await?;
-        if !restore_lifecycle_from_deleting(pool, sandbox_id, lifecycle).await? {
-            return Err("the lifecycle put back matched no row".into());
-        }
         Ok(())
     }
 

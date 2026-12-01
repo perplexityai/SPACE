@@ -2880,9 +2880,10 @@ mod shutdown_cancel;
 
 mod postgres_backed {
 
-    use super::super::lifecycle_writer_tests::{insert_created, place_on, relabel};
+    use super::super::lifecycle_writer_tests::{insert_created, place_on};
     use super::super::store::failed_active_execution_scope;
     use super::*;
+    use crate::lifecycle_writer_test_support::relabel;
     use pplx_space_accounts::{NodeId, OrgId};
     use pplx_space_artifact_model::ExactStorageUri;
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
