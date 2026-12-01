@@ -267,7 +267,7 @@ func run(args []string) error {
 	mux.Handle("POST /", fake)
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           mux,
+		Handler:           fake.withNodeGroups(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -283,6 +283,8 @@ type node struct {
 	Metadata struct {
 		Name string `json:"name"`
 		UID  string `json:"uid"`
+		// Labels names the Node's node group (eks.go).
+		Labels nodeLabels `json:"labels"`
 	} `json:"metadata"`
 	Spec struct {
 		ProviderID string `json:"providerID"`
@@ -508,6 +510,9 @@ func (f *fakeEC2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "instance-id":
 			f.describeByInstanceID(w, r, form, reqID, entry, fail)
 		default:
+			if form.Get("Filter.1.Name") == "" && f.describeByInstanceIDs(w, r, form, reqID, entry, fail) {
+				return
+			}
 			fail(http.StatusBadRequest, "InvalidParameterValue", "this fake answers only a private-dns-name or instance-id filter")
 		}
 	default:
@@ -536,6 +541,9 @@ func (f *fakeEC2) serveAutoScaling(w http.ResponseWriter, r *http.Request, form 
 	}
 	if form.Get("Action") == "DescribeAutoScalingInstances" {
 		f.describeAutoScalingInstance(w, r, form, reqID, fail)
+		return
+	}
+	if form.Get("Action") == "DescribeAutoScalingGroups" && f.describeAutoScalingGroups(w, r, form, reqID, entry, fail) {
 		return
 	}
 	if form.Get("Action") != "TerminateInstanceInAutoScalingGroup" {

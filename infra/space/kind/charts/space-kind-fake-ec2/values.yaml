@@ -10,6 +10,10 @@
 # test control
 # (`kubectl exec ... -- space-kind-fake-ec2 terminate <id>`) named is
 # terminated.
+# While a scenario or rehearsal sets a group model, it also answers the EKS,
+# Auto Scaling and EC2 node group calls of scripts/space-rollout-mng.py
+# (fake-ec2/eks.go; "Rehearse on Kind" in
+# infra/space/aws/eks/modules/rollout-mng/README.md).
 
 image:
   repository: space-kind-fake-ec2
