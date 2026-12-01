@@ -51,20 +51,82 @@ async fn insert_actor(pool: &PgPool) -> TestResult<User> {
     .await?)
 }
 
-/// Seed a sandbox and return it as the controller sees it.
-async fn seed_sandbox(pool: &PgPool, actor: &User) -> TestResult<Sandbox> {
+/// The update path's sandbox, `update-path` with 2 vCPU and 512 MiB unless
+/// `resources` says otherwise, owned by `actor`.
+fn update_path_create<'a>(
+    id: SandboxId,
+    actor: &User,
+    managed_by: &'a str,
+    resources: (i32, i32),
+    policy: &'a AutoLifecyclePolicy,
+) -> sandbox_store::SandboxCreate<'a> {
+    static ENV: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    static METADATA: SandboxMetadata = SandboxMetadata::new();
+    let (vcpu, memory_mib) = resources;
+    sandbox_store::SandboxCreate {
+        id,
+        name: Some("update-path"),
+        user_id: actor.id,
+        org_id: actor.org_id,
+        managed_by,
+        template: "seed",
+        content_hash: "hash-seed",
+        vcpu: Some(vcpu),
+        memory_mib: Some(memory_mib),
+        disk_mib: None,
+        disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+        env: &ENV,
+        metadata: &METADATA,
+        auto_lifecycle: policy,
+        network_policy_override_json: None,
+        egress_profiles: &[],
+        activating_client_id: None,
+    }
+}
+
+/// Insert the update path's Kubernetes sandbox as a warm-pool adoption does,
+/// `paused` and `on_node` with `node` (if any) as its active and target node,
+/// and resume it to `started`.
+async fn seed_started(
+    pool: &PgPool,
+    actor: &User,
+    node: Option<pplx_space_accounts::NodeId>,
+    resources: (i32, i32),
+) -> TestResult<SandboxId> {
     let id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes
-             (id, name, user_id, org_id, managed_by, lifecycle, placement,
-              vcpu, memory_mib, network_policy_generation)
-         VALUES ($1, 'update-path', $2, $3, 'k8s', 'started', 'unplaced', 2, 512, 1)"
-    ))
-    .bind(id)
-    .bind(actor.id)
-    .bind(actor.org_id)
-    .execute(pool)
+    sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &update_path_create(
+            id,
+            actor,
+            "k8s",
+            resources,
+            &AutoLifecyclePolicy::disabled(),
+        ),
+        node,
+    )
     .await?;
+    if !sandbox_store::action_stamp::stamp_action_lifecycle(
+        pool,
+        id,
+        sandbox_store::action_stamp::ActionStamp::Resume,
+    )
+    .await?
+    {
+        return Err("the paused row takes the resume stamp".into());
+    }
+    Ok(id)
+}
+
+/// Seed a `started` Kubernetes sandbox whose pod was torn down, so it is
+/// unplaced, and return it as the controller sees it.
+async fn seed_sandbox(pool: &PgPool, actor: &User) -> TestResult<Sandbox> {
+    let id = seed_started(pool, actor, None, (2, 512)).await?;
+    if !sandbox_store::pod_tracking::unplace_after_pod_teardown(&mut *pool.acquire().await?, id)
+        .await?
+    {
+        return Err("the started row is unplaced after its pod teardown".into());
+    }
     Ok(fetch_sandbox(pool, id)
         .await?
         .expect("seeded sandbox must be readable"))
@@ -93,8 +155,11 @@ fn direct_sandbox_controller(pool: &PgPool) -> SandboxController {
 
 /// Seeds a sandbox in `lifecycle` with `policy` stored. With a worker, the row
 /// is a placed Direct sandbox with route identity and execution generation 7,
-/// running on that simulated worker. Without one, it is `seed_sandbox`'s
-/// evidence-free unplaced row on `managed_by`.
+/// running on that simulated worker. Without one, a Direct row `started`,
+/// `paused` or `stopped` is adopted onto a Direct node of its own (no
+/// Direct writer leaves those lifecycles with no node: a start or resume
+/// places the row, and a stop keeps its node), and any other row is an
+/// unplaced row on `managed_by`, inserted `creating` as a create does.
 async fn seed_timeout_sandbox(
     pool: &PgPool,
     actor: &User,
@@ -106,23 +171,72 @@ async fn seed_timeout_sandbox(
         &pplx_space_node_api_sim::SimWorkerHarness,
     )>,
 ) -> TestResult<Sandbox> {
-    let sandbox = seed_sandbox(pool, actor).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = $2, auto_lifecycle_json = $3,
-            active_node_id = $4, placement = $5, managed_by = $6 WHERE id = $1"
-    ))
-    .bind(sandbox.id)
-    .bind(lifecycle)
-    .bind(sqlx::types::Json(policy))
-    .bind(running_on.map(|(node, _)| node))
-    .bind(if running_on.is_some() {
-        "on_node"
+    let id = SandboxId::new();
+    let create = update_path_create(id, actor, managed_by.as_str(), (2, 512), policy);
+    let direct_on_node = managed_by == pplx_space_node_model::SubstrateKind::Space
+        && matches!(lifecycle, "started" | "paused" | "stopped");
+    let seeded = if let Some((node, _)) = running_on {
+        sandbox_store::insert_pooled(&mut *pool.acquire().await?, &create, Some(node)).await?;
+        "paused"
+    } else if direct_on_node {
+        let node = pplx_space_accounts::NodeId::new();
+        pplx_space_node_registration_store::direct::registry::register_node(
+            pool,
+            node,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some("10.0.0.2"),
+                role: pplx_space_node_model::NodeRole::Worker,
+                managed_by: pplx_space_node_model::NodeManagedBy::Space,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?;
+        sandbox_store::insert_pooled(&mut *pool.acquire().await?, &create, Some(node)).await?;
+        "paused"
     } else {
-        "unplaced"
-    })
-    .bind(managed_by)
-    .execute(pool)
-    .await?;
+        sandbox_store::insert_unplaced(pool, &create, false, None, 0).await?;
+        "creating"
+    };
+    use sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    let stamp = |stamp| stamp_action_lifecycle(pool, id, stamp);
+    let moved = match (seeded, lifecycle) {
+        (_, lifecycle) if lifecycle == seeded => true,
+        ("creating", "created") => {
+            sandbox_store::create::finalize_created(
+                pool, id, "created", "unplaced", None, true, None,
+            )
+            .await?
+        }
+        ("creating" | "paused", "started") => stamp(ActionStamp::Resume).await?,
+        ("paused", "stopped") => stamp(ActionStamp::Stop).await?,
+        ("creating", "paused") => stamp(ActionStamp::Pause).await?,
+        ("creating", "stopped") => stamp(ActionStamp::Stop).await?,
+        ("creating", "suspended") if managed_by == pplx_space_node_model::SubstrateKind::Space => {
+            stamp(ActionStamp::Suspend).await?
+        }
+        ("creating", "deleting") => {
+            sandbox_store::delete::mark_deleting(&mut *pool.acquire().await?, id).await?;
+            true
+        }
+        _ => {
+            // Values no verb chain reaches on this row (transient values,
+            // claims and give-ups whose writers also write leases, markers or
+            // executions, and the tombstone) keep one raw lifecycle write.
+            sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+                .bind(id)
+                .bind(lifecycle)
+                .execute(pool)
+                .await?;
+            true
+        }
+    };
+    if !moved {
+        return Err(format!("the seeded {seeded} row moves to {lifecycle}").into());
+    }
+    let sandbox = fetch_sandbox(pool, id)
+        .await?
+        .ok_or("seeded sandbox must be readable")?;
     if let Some((node, worker)) = running_on {
         let route = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
             sandbox.id,
@@ -153,6 +267,18 @@ async fn seed_timeout_sandbox(
             .await?;
     }
     Ok(sandbox)
+}
+
+/// The sandbox's response row. A write to any `sandboxes` column bumps
+/// `updated_at` (the `sandboxes_set_updated_at` trigger), except one that
+/// changes only the idle-tracking columns it ignores, and the response row
+/// carries `updated_at` and each of those.
+async fn row_snapshot(pool: &PgPool, id: SandboxId) -> TestResult<serde_json::Value> {
+    Ok(serde_json::to_value(
+        fetch_sandbox(pool, id)
+            .await?
+            .ok_or("seeded sandbox missing")?,
+    )?)
 }
 
 /// Runs one timeout update while another transaction holds the sandbox row
@@ -332,11 +458,7 @@ async fn unchanged_timeout_does_not_wait_for_an_unrelated_row_lock(
         started.then_some((node, &worker)),
     )
     .await?;
-    let before: serde_json::Value =
-        sqlx::query_scalar(sql!("SELECT to_jsonb(s) FROM sandboxes s WHERE id = $1"))
-            .bind(sandbox.id)
-            .fetch_one(&db.pool)
-            .await?;
+    let before = row_snapshot(&db.pool, sandbox.id).await?;
     // Runtime requests encode whole seconds; keep their budget above one
     // second while the stored-only lock check uses 500ms.
     let budget = if started {
@@ -355,11 +477,7 @@ async fn unchanged_timeout_does_not_wait_for_an_unrelated_row_lock(
         matches!(result?, AccessIdleTimeoutOutcome::Applied),
         started
     );
-    let after: serde_json::Value =
-        sqlx::query_scalar(sql!("SELECT to_jsonb(s) FROM sandboxes s WHERE id = $1"))
-            .bind(sandbox.id)
-            .fetch_one(&db.pool)
-            .await?;
+    let after = row_snapshot(&db.pool, sandbox.id).await?;
     assert_eq!(after, before);
     if started {
         let record = worker.state().get(&sandbox.id.to_string()).await?;

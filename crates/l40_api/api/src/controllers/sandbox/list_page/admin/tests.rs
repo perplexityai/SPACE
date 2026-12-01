@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_accounts_store::{NewOrganization, NewUser, UserRole, organizations, users};
-use pplx_space_db_test_fixtures::{
-    TestDbResult, insert_pool_slot_receipt, insert_ready_worker_node, pg_test_db,
-};
+use pplx_space_db_test_fixtures::{TestDbResult, insert_pool_slot_receipt, pg_test_db};
 use pplx_space_direct_store::route_identities;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::{NodeManagedBy, SubstrateKind};
@@ -76,6 +74,8 @@ pub(crate) struct SeedSandbox {
     pub(crate) template: Option<&'static str>,
     pub(crate) active_node_id: Option<NodeId>,
     pub(crate) created_at: Option<OffsetDateTime>,
+    /// Kubernetes unless set.
+    pub(crate) managed_by: Option<SubstrateKind>,
 }
 
 pub(crate) async fn seed_sandbox(
@@ -96,7 +96,7 @@ pub(crate) async fn seed_sandbox(
     .bind(seed.name)
     .bind(owner.user_id)
     .bind(owner.org_id)
-    .bind(SubstrateKind::Kubernetes)
+    .bind(seed.managed_by.unwrap_or(SubstrateKind::Kubernetes))
     .bind(seed.lifecycle)
     .bind(seed.template)
     .bind(seed.active_node_id)
@@ -137,6 +137,32 @@ pub(crate) async fn seed_observation(
     .bind(seed.spaced_version)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// Register `node_id` as a `ready` Kubernetes worker at `127.0.0.1`, as the
+/// node inventory does, with its `node_k8s` mapping.
+async fn register_worker_node(pool: &PgPool, node_id: NodeId) -> TestDbResult<()> {
+    let name = format!("node-{node_id}");
+    let uid = format!("uid-{node_id}");
+    if !pplx_space_node_registration_store::register_k8s_node(
+        &mut *pool.acquire().await?,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &uid,
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?
+    {
+        return Err(format!("node {node_id} registers").into());
+    }
     Ok(())
 }
 
@@ -259,33 +285,34 @@ async fn the_first_page_is_the_list_from_before_paging() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let first = seed_owner(&db.pool).await?;
     let second = seed_owner(&db.pool).await?;
+    let mut seeded = Vec::new();
     for (index, owner) in [first, second, first, second, first]
         .into_iter()
         .enumerate()
     {
-        seed_sandbox(
+        let created_at = base_time() - Duration::seconds(index as i64 / 2);
+        let id = seed_sandbox(
             &db.pool,
             owner,
             SeedSandbox {
-                created_at: Some(base_time() - Duration::seconds(index as i64 / 2)),
+                created_at: Some(created_at),
                 ..SeedSandbox::default()
             },
         )
         .await?;
+        seeded.push((created_at, id.as_uuid(), owner.org_id));
     }
+    // The route's statement before paging: the org's rows (every row without
+    // one), newest `created_at` first and then the highest id, up to `limit`.
+    seeded.sort_unstable_by_key(|(created_at, id, _)| std::cmp::Reverse((*created_at, *id)));
     for org_id in [None, Some(first.org_id), Some(second.org_id)] {
         for limit in [1, 3, 1000] {
-            let legacy: Vec<SandboxId> = sqlx::query_scalar(sql!(
-                "SELECT s.id
-                 FROM sandboxes s
-                 WHERE ($2::uuid IS NULL OR s.org_id = $2)
-                 ORDER BY s.created_at DESC, s.id DESC
-                 LIMIT $1"
-            ))
-            .bind(i64::from(limit))
-            .bind(org_id)
-            .fetch_all(&db.pool)
-            .await?;
+            let legacy: Vec<SandboxId> = seeded
+                .iter()
+                .filter(|(_, _, row_org)| org_id.is_none_or(|org_id| org_id == *row_org))
+                .take(limit as usize)
+                .map(|(_, id, _)| SandboxId::from_uuid(*id))
+                .collect();
             let filter = AdminSandboxFilter {
                 org_id,
                 ..AdminSandboxFilter::default()
@@ -329,6 +356,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 template: Some("py"),
                 active_node_id: Some(node_one),
                 created_at: Some(at(0)),
+                managed_by: None,
             },
         ),
         (
@@ -340,6 +368,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 template: Some("py"),
                 active_node_id: Some(node_one),
                 created_at: Some(at(1)),
+                managed_by: None,
             },
         ),
         (
@@ -351,6 +380,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 template: Some("node"),
                 active_node_id: None,
                 created_at: Some(at(2)),
+                managed_by: None,
             },
         ),
         (
@@ -362,6 +392,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 template: Some("py"),
                 active_node_id: None,
                 created_at: Some(at(3)),
+                managed_by: None,
             },
         ),
         (
@@ -373,6 +404,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 template: None,
                 active_node_id: Some(node_one),
                 created_at: Some(at(4)),
+                managed_by: None,
             },
         ),
         (
@@ -384,6 +416,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 template: Some("node"),
                 active_node_id: Some(node_two),
                 created_at: Some(at(5)),
+                managed_by: None,
             },
         ),
     ];
@@ -760,15 +793,11 @@ async fn the_node_filters_match_the_node_the_response_reports() -> TestDbResult<
                 ))),
                 active_node_id,
                 created_at: Some(at(minutes)),
+                managed_by: Some(substrate),
                 ..SeedSandbox::default()
             },
         )
         .await?;
-        sqlx::query(sql!("UPDATE sandboxes SET managed_by = $2 WHERE id = $1"))
-            .bind(sandbox_id)
-            .bind(substrate)
-            .execute(&db.pool)
-            .await?;
         if let Some(route_node) = route {
             seed_route(&db.pool, sandbox_id, route_node).await?;
         }
@@ -1152,7 +1181,7 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
     let owner = seed_owner(&db.pool).await?;
     let other = seed_owner(&db.pool).await?;
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_worker_node(&db.pool, node_id).await?;
     templates::insert_if_absent(
         &db.pool,
         NewTemplate {
@@ -1283,12 +1312,18 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
     )
     .await?;
     insert_pool_slot_receipt(&db.pool, k8s_slot, "ready").await?;
-    let k8s_pool: Uuid = sqlx::query_scalar(sql!(
-        "SELECT config_id FROM kubernetes_pool_slots WHERE reserved_sandbox_id = $1"
+    // The receipt's slot belongs to the pool config the fixture made for it,
+    // the only one of its template.
+    let receipt_template = format!("pool-receipt-{}", k8s_slot.as_uuid().simple());
+    let k8s_pool = pplx_space_cluster_pool::WarmPoolStore::new(pplx_space_postgres_pool::Db::from(
+        db.pool.clone(),
     ))
-    .bind(k8s_slot)
-    .fetch_one(&db.pool)
-    .await?;
+    .list_configs_with_counts()
+    .await?
+    .into_iter()
+    .find(|config| config.template_name == receipt_template)
+    .ok_or("the receipt's pool config exists")?
+    .id;
 
     let controller = controller(&db.pool);
     for org_id in [None, Some(owner.org_id), Some(other.org_id)] {

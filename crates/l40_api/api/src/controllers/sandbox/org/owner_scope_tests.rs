@@ -1,6 +1,5 @@
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
 
 use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
 use pplx_space_accounts_store::{
@@ -30,23 +29,109 @@ async fn scope_fixture() -> TestResult<ScopeFixture> {
     Ok(ScopeFixture { controller, db })
 }
 
-async fn insert_local_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
-    let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation)
-         VALUES ($1, $2, $3, 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(LOCAL_USER_ID)
-    .bind(LOCAL_ORG_ID)
-    .execute(pool)
-    .await?;
+/// A seeded row's owner.
+#[derive(Clone, Copy)]
+struct Owner {
+    user_id: UserId,
+    org_id: OrgId,
+}
+
+fn local_owner() -> Owner {
+    Owner {
+        user_id: UserId::from_uuid(LOCAL_USER_ID),
+        org_id: OrgId::from_uuid(LOCAL_ORG_ID),
+    }
+}
+
+/// What a seeded row holds beyond its owner: its env and metadata, and the
+/// lifecycle it reaches on [`Listed::on_node`].
+#[derive(Default)]
+struct Listed {
+    env: std::collections::BTreeMap<String, String>,
+    metadata: pplx_space_sandbox_store::SandboxMetadata,
+    /// `None` for an unplaced `creating` row as a create inserts it.
+    on_node: Option<(pplx_space_accounts::NodeId, &'static str)>,
+}
+
+/// Insert a sandbox of `owner` holding `listed`'s env and metadata, which the
+/// store takes at any size, as rows ECW created without size limits hold.
+/// On a node it is adopted from a warm pool (`paused`) and then moved to the
+/// named lifecycle: `started` by a resume, `suspended` by a suspend, or the
+/// `deleted` tombstone by a complete census of the node that omits it.
+async fn insert_owned_sandbox(
+    pool: &PgPool,
+    owner: Owner,
+    listed: &Listed,
+) -> TestResult<SandboxId> {
+    insert_owned_sandbox_as(pool, SandboxId::new(), owner, listed).await
+}
+
+/// [`insert_owned_sandbox`] under `sandbox_id`, minted earlier, as a create
+/// does whose accepted operation published its sandbox's id before the row
+/// was inserted.
+async fn insert_owned_sandbox_as(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    owner: Owner,
+    listed: &Listed,
+) -> TestResult<SandboxId> {
+    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    let create = pplx_space_sandbox_store::SandboxCreate {
+        id: sandbox_id,
+        name: None,
+        user_id: owner.user_id,
+        org_id: owner.org_id,
+        managed_by: "space",
+        template: "seed",
+        content_hash: "hash-seed",
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+        env: &listed.env,
+        metadata: &listed.metadata,
+        auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+        network_policy_override_json: None,
+        egress_profiles: &[],
+        activating_client_id: None,
+    };
+    let Some((node_id, lifecycle)) = listed.on_node else {
+        pplx_space_sandbox_store::insert_unplaced(pool, &create, false, None, 0).await?;
+        return Ok(sandbox_id);
+    };
+    pplx_space_sandbox_store::insert_pooled(&mut *pool.acquire().await?, &create, Some(node_id))
+        .await?;
+    let moved = match lifecycle {
+        "paused" => true,
+        "started" => stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Resume).await?,
+        "suspended" => stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await?,
+        "deleted" => {
+            pplx_space_sandbox_store::ingest::prune_census_absent_sandboxes(
+                &mut *pool.acquire().await?,
+                node_id,
+                &[sandbox_id],
+                pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+            )
+            .await?;
+            pplx_space_sandbox_store::get(pool, sandbox_id)
+                .await?
+                .is_some_and(|record| record.lifecycle == "deleted")
+        }
+        other => return Err(format!("no seed reaches {other}").into()),
+    };
+    if !moved {
+        return Err(format!("the seeded row moves to {lifecycle}").into());
+    }
     Ok(sandbox_id)
 }
 
-async fn insert_federated_sandbox(pool: &PgPool, subject_id: &str) -> TestResult<SandboxId> {
+async fn insert_local_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
+    insert_owned_sandbox(pool, local_owner(), &Listed::default()).await
+}
+
+/// The federated subject `subject_id`'s local owner rows.
+async fn federated_owner(pool: &PgPool, subject_id: &str) -> TestResult<Owner> {
     let proposed_org_id = OrgId::new();
-    let sandbox_id = SandboxId::new();
     let org_id = accounts_store::organizations::upsert_federated_organization(
         pool,
         FederatedOrganization {
@@ -72,16 +157,12 @@ async fn insert_federated_sandbox(pool: &PgPool, subject_id: &str) -> TestResult
     )
     .await?
     .id;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation)
-         VALUES ($1, $2, $3, 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
-    .await?;
-    Ok(sandbox_id)
+    Ok(Owner { user_id, org_id })
+}
+
+async fn insert_federated_sandbox(pool: &PgPool, subject_id: &str) -> TestResult<SandboxId> {
+    let owner = federated_owner(pool, subject_id).await?;
+    insert_owned_sandbox(pool, owner, &Listed::default()).await
 }
 
 fn local_scope() -> SandboxAccessScope {
@@ -130,17 +211,7 @@ async fn insert_local_sandbox_in_other_org(pool: &PgPool) -> TestResult<SandboxI
         },
     )
     .await?;
-    let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation)
-         VALUES ($1, $2, $3, 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
-    .await?;
-    Ok(sandbox_id)
+    insert_owned_sandbox(pool, Owner { user_id, org_id }, &Listed::default()).await
 }
 
 #[tokio::test]
@@ -282,36 +353,30 @@ async fn scoped_sandbox_page_filters_by_owner() -> TestResult {
     Ok(())
 }
 
-/// Moves a seeded row to `created_at` and gives it `bytes` of metadata or,
-/// with `in_env`, of env, as rows ECW created without size limits can hold.
-async fn set_listed_row(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    created_at: time::OffsetDateTime,
-    bytes: usize,
-    in_env: bool,
-) -> TestResult {
-    let (metadata, env) = if in_env {
-        (
-            serde_json::json!({}),
-            serde_json::json!({ "LEGACY": "e".repeat(bytes) }),
-        )
+/// `bytes` of metadata or, with `in_env`, of env.
+fn listed_bytes(bytes: usize, in_env: bool) -> Listed {
+    let mut listed = Listed::default();
+    if in_env {
+        listed.env.insert("LEGACY".to_owned(), "e".repeat(bytes));
     } else {
-        (
-            serde_json::json!({ "legacy": "m".repeat(bytes) }),
-            serde_json::json!({}),
-        )
-    };
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET created_at = $2, metadata = $3, env = $4 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(created_at)
-    .bind(sqlx::types::Json(metadata))
-    .bind(sqlx::types::Json(env))
-    .execute(pool)
-    .await?;
-    Ok(())
+        listed.metadata.insert(
+            "legacy".to_owned(),
+            pplx_space_sandbox_store::SandboxMetadataValue::String("m".repeat(bytes)),
+        );
+    }
+    listed
+}
+
+/// `count` sandbox ids, smallest first, for rows listed newest first at
+/// these offsets. The tests insert the rows oldest first, so `created_at`
+/// orders them newest first while their ids run the other way: the newest
+/// row has the smallest id, as when creates whose operations published
+/// their ids earlier insert their rows later. Only a cursor on
+/// `(created_at, id)`, not on the id alone, walks such rows in order.
+fn discordant_ids(count: usize) -> Vec<SandboxId> {
+    let mut ids: Vec<SandboxId> = (0..count).map(|_| SandboxId::new()).collect();
+    ids.sort_unstable_by_key(|id| id.as_uuid());
+    ids
 }
 
 /// Follows an ECW list of `limit`-row pages from the first page to the last,
@@ -363,34 +428,34 @@ async fn scoped_sandbox_page_bounds_the_bytes_it_returns() -> TestResult {
     const UNIT: usize = TEST_SANDBOX_LIST_PAGE_BYTES as usize / 8;
     let mut fixture = scope_fixture().await?;
     fixture.controller.list_page_max_bytes = TEST_SANDBOX_LIST_PAGE_BYTES;
-    let newest = time::OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
     // Newest first: one row over the whole budget, twelve one-unit rows, then
     // three small ones, alternating between a legacy local row and the
     // federated subject's own row so the federated walk crosses both arms.
     // The federated rows carry their bytes in env, which the page holds too.
-    let sizes = std::iter::once(9 * UNIT)
+    let sizes: Vec<usize> = std::iter::once(9 * UNIT)
         .chain(std::iter::repeat_n(UNIT, 12))
-        .chain(std::iter::repeat_n(16, 3));
+        .chain(std::iter::repeat_n(16, 3))
+        .collect();
+    let ids = discordant_ids(sizes.len());
     let mut all = Vec::new();
     let mut local = Vec::new();
-    for (offset, size) in sizes.enumerate() {
-        let sandbox_id = if offset % 2 == 0 {
-            let sandbox_id = insert_local_sandbox(&fixture.db.pool).await?;
-            local.push(sandbox_id);
-            sandbox_id
+    for (offset, size) in sizes.into_iter().enumerate().rev() {
+        let owner = if offset % 2 == 0 {
+            local_owner()
         } else {
-            insert_federated_sandbox(&fixture.db.pool, UPSTREAM_SUBJECT_ID).await?
+            federated_owner(&fixture.db.pool, UPSTREAM_SUBJECT_ID).await?
         };
-        let created_at = newest - time::Duration::seconds(offset as i64);
-        set_listed_row(
+        let sandbox_id = insert_owned_sandbox_as(
             &fixture.db.pool,
-            sandbox_id,
-            created_at,
-            size,
-            offset % 2 == 1,
+            ids[offset],
+            owner,
+            &listed_bytes(size, offset % 2 == 1),
         )
         .await?;
-        all.push(sandbox_id);
+        if offset % 2 == 0 {
+            local.insert(0, sandbox_id);
+        }
+        all.insert(0, sandbox_id);
     }
 
     // The oversized row comes back alone; one-unit rows fit seven to a page.
@@ -418,7 +483,19 @@ async fn scoped_sandbox_page_bounds_the_bytes_it_returns() -> TestResult {
 #[tokio::test]
 async fn scoped_sandbox_pages_leave_out_tombstones() -> TestResult {
     let fixture = scope_fixture().await?;
-    let newest = time::OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
+    let node_id = pplx_space_accounts::NodeId::new();
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &fixture.db.pool,
+        node_id,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("10.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
     // Newest first, alternating between a legacy local row and the federated
     // subject's own row.
     let lifecycles = [
@@ -435,27 +512,26 @@ async fn scoped_sandbox_pages_leave_out_tombstones() -> TestResult {
         "deleted",
         "started",
     ];
+    let ids = discordant_ids(lifecycles.len());
     let mut live = Vec::new();
     let mut local_live = Vec::new();
-    for (offset, lifecycle) in lifecycles.into_iter().enumerate() {
+    for (offset, lifecycle) in lifecycles.into_iter().enumerate().rev() {
         let local = offset % 2 == 0;
-        let sandbox_id = if local {
-            insert_local_sandbox(&fixture.db.pool).await?
+        let owner = if local {
+            local_owner()
         } else {
-            insert_federated_sandbox(&fixture.db.pool, UPSTREAM_SUBJECT_ID).await?
+            federated_owner(&fixture.db.pool, UPSTREAM_SUBJECT_ID).await?
         };
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET created_at = $2, lifecycle = $3 WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(newest - time::Duration::seconds(offset as i64))
-        .bind(lifecycle)
-        .execute(&fixture.db.pool)
-        .await?;
+        let listed = Listed {
+            on_node: Some((node_id, lifecycle)),
+            ..Listed::default()
+        };
+        let sandbox_id =
+            insert_owned_sandbox_as(&fixture.db.pool, ids[offset], owner, &listed).await?;
         if !crate::models::is_tombstone(lifecycle) {
-            live.push(sandbox_id);
+            live.insert(0, sandbox_id);
             if local {
-                local_live.push(sandbox_id);
+                local_live.insert(0, sandbox_id);
             }
         }
     }

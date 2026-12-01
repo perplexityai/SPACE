@@ -1,7 +1,6 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
 
-use pplx_space_sql_locator::sql;
 use std::{
     convert::Infallible,
     future::{Ready, ready},
@@ -122,36 +121,42 @@ async fn insert_direct_sandbox_on_node(
         },
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id,
-             user_id,
-             org_id,
-             managed_by,
-             lifecycle,
-             placement,
-             active_node_id,
-             template_id,
-             content_hash,
-             network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'space',
-             'started',
-             'on_node',
-             $2,
-             'seed',
-             'fake-content-hash',
-             1
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
+    // Adopted from a warm pool on the node, then woken.
+    pplx_space_sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(
+                pplx_space_db_test_fixtures::SEED_USER_ID,
+            ),
+            org_id: pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: "space",
+            template: "seed",
+            content_hash: "fake-content-hash",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        Some(node_id),
+    )
     .await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        pool,
+        sandbox_id,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Resume,
+    )
+    .await?
+    {
+        return Err("the paused row takes the resume stamp".into());
+    }
 
     fetch_sandbox(pool, sandbox_id)
         .await?

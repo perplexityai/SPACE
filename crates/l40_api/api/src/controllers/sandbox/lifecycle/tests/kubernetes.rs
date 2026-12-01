@@ -9,6 +9,10 @@ use crate::test_support::kubernetes::{
 };
 
 use super::*;
+use pplx_space_node_registration_store::drain_v2::{
+    drain_v2_columns, finish_v2_cancel, start_v2_drain,
+};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 
 async fn insert_stopped_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     insert_pooled_sandbox(pool, sandbox_id, "k8s", None, None, Some(ActionStamp::Stop)).await
@@ -164,8 +168,7 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
         }
         .start()
         .await?;
-        sqlx::query(sql!("INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id, template_id, content_hash, network_policy_generation) VALUES ($1, '00000000-0000-0000-0000-000000000010', '00000000-0000-0000-0000-000000000001', 'k8s', 'paused', 'on_node', $2, 'seed', 'hash-seed', 1)"))
-        .bind(id).bind(node).execute(&db.pool).await?;
+        insert_pooled_sandbox(&db.pool, id, "k8s", Some(node), None, None).await?;
         let pod = insert_live_execution(&db.pool, id, RouteIdentity::Published)
             .await?
             .pod;
@@ -352,5 +355,185 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
     cap.precheck(&alpha, SandboxId::new())
         .await
         .expect("the rolled-back create no longer counts");
+    Ok(())
+}
+
+/// No direct twin: the v2 admin route drains only Kubernetes nodes. A stop
+/// or kill of a sandbox whose node has a v2 drain recorded is refused at the
+/// action's entry, with the drain's retryable 503 and `Retry-After`,
+/// before its `*_requested` event, so an operation retrying the refused stop
+/// leaves no orphaned event. A rollback without restart is refused the same
+/// way, before any runtime call. The gate follows the node's persisted drain:
+/// this controller reads no drain v2 switch. Once the node has no drain, the
+/// stop goes on to its runtime as before, emitting its requested event.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_under_a_v2_drain_is_refused_before_its_requested_event() -> TestResult {
+    use axum::response::IntoResponse as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let db = pg_test_db_with_max_connections(3).await?;
+    let node_id = pplx_space_accounts::NodeId::new();
+    let node_uid = format!("uid-{node_id}");
+    if !pplx_space_node_registration_store::register_k8s_node(
+        &mut *db.pool.acquire().await?,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &format!("node-{node_id}"),
+            uid: &node_uid,
+            role: NodeRole::Worker,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?
+    {
+        return Err("the Kubernetes node registers".into());
+    }
+    // A v2 drain as the admin route starts one: `draining` with its start
+    // stamped, then the v2 columns, holding for no time.
+    if !update_drain_columns(
+        &db.pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?
+    {
+        return Err("the registered node takes the drain".into());
+    }
+    start_v2_drain(&mut *db.pool.acquire().await?, node_id, 0).await?;
+    let generation = drain_v2_columns(&db.pool, node_id)
+        .await?
+        .and_then(|columns| columns.status)
+        .ok_or("the v2 drain records its status")?
+        .generation;
+    let sandbox_id = SandboxId::new();
+    let network_policy = serde_json::to_value(NetworkPolicyV1::default())?;
+    insert_pooled_sandbox(
+        &db.pool,
+        sandbox_id,
+        "k8s",
+        Some(node_id),
+        Some(&network_policy),
+        Some(ActionStamp::Resume),
+    )
+    .await?;
+    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .expect("sandbox row exists");
+    let controller = SandboxController::new(kubernetes(
+        crate::controllers::substrate::kubernetes::tests::substrate_with_store(db.pool.clone()),
+    ));
+    let act = |action: SandboxAction| {
+        controller.action(
+            &db.pool,
+            sandbox_id,
+            Some(&sandbox),
+            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native(action.as_str()),
+            action,
+            None,
+            crate::controllers::substrate::ActivationClient::Native,
+        )
+    };
+
+    for (action, requested) in [
+        (SandboxAction::Stop, "stop_requested"),
+        (SandboxAction::Kill, "kill_requested"),
+    ] {
+        let capture = SandboxEventCapture::default();
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let refused = act(action)
+            .await
+            .expect_err("a stop under a v2 drain is refused");
+        drop(guard);
+        assert!(
+            refused.to_string().contains("under a v2 node drain"),
+            "{action}: {refused}"
+        );
+        let response = refused.into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{action}"
+        );
+        assert!(
+            response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            "{action}"
+        );
+        let emitted = capture.types.lock().unwrap().clone();
+        assert!(
+            !emitted.iter().any(|event_type| event_type == requested),
+            "{action}: a refused stop emits no {requested}; saw {emitted:?}"
+        );
+    }
+
+    let refused = controller
+        .rollback(&db.pool, &sandbox, sandbox_id, "d-snap".to_owned(), false)
+        .await
+        .expect_err("a rollback without restart under a v2 drain is refused");
+    assert!(
+        refused.to_string().contains("under a v2 node drain"),
+        "{refused}"
+    );
+    assert_eq!(
+        refused.into_response().status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // The node's drain gone, the stop goes on to the runtime.
+    if !update_drain_columns(
+        &db.pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: None,
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?
+    {
+        return Err("the v2 node takes the undrain".into());
+    }
+    if !finish_v2_cancel(
+        &db.pool,
+        node_id,
+        i64::try_from(generation)?,
+        Some(&node_uid),
+    )
+    .await?
+    {
+        return Err("the undrained v2 node finishes its cancel".into());
+    }
+    let capture = SandboxEventCapture::default();
+    let guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let answer = act(SandboxAction::Stop).await;
+    drop(guard);
+    if let Err(err) = &answer {
+        assert!(
+            !err.to_string().contains("node drain"),
+            "an undrained node's stop isn't refused by a drain: {err}"
+        );
+    }
+    let emitted = capture.types.lock().unwrap().clone();
+    assert!(
+        emitted
+            .iter()
+            .any(|event_type| event_type == "stop_requested"),
+        "{emitted:?}"
+    );
     Ok(())
 }

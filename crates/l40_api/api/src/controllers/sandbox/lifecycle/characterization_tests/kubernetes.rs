@@ -298,7 +298,7 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission(
     for (lifecycle, refusal) in stored {
         let case = format!("{action:?} on {lifecycle}");
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, lifecycle, "k8s").await?;
+        seed_sandbox(pool, sandbox_id, "k8s", lifecycle, Placed::Nowhere).await?;
         let sandbox = tracked(pool, sandbox_id).await?;
 
         let error = bounded(
@@ -431,7 +431,7 @@ async fn unreachable_runtime_fails_actions_without_writing_lifecycle() -> TestRe
         ),
     ] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, lifecycle, "k8s").await?;
+        seed_sandbox(pool, sandbox_id, "k8s", lifecycle, Placed::Nowhere).await?;
         let sandbox = tracked(pool, sandbox_id).await?;
         let creates_before = pod_creates(&log);
 
@@ -495,8 +495,7 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
         Some("failed"),
     ] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, "paused", "k8s").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(pool, sandbox_id, "k8s", "paused", Placed::OnNode(node_id)).await?;
         let LiveExecution {
             pod,
             route_activation_id,
@@ -509,7 +508,7 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
             if after_node_wake {
                 write_lifecycle_on_route_publication(pool, sandbox_id, lifecycle).await?;
             } else {
-                set_lifecycle(pool, sandbox_id, lifecycle).await?;
+                land_lifecycle(pool, sandbox_id, node_id, lifecycle).await?;
             }
         }
 
@@ -762,9 +761,7 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
     for landed in [None].into_iter().chain(landings) {
         let case = format!("{action:?} with {landed:?} landed {landing:?}");
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, prior, "k8s").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
-        set_placement(pool, sandbox_id, "unplaced").await?;
+        seed_sandbox(pool, sandbox_id, "k8s", prior, Placed::Recorded(node_id)).await?;
         let LiveExecution {
             pod,
             route_activation_id,
@@ -775,7 +772,9 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
         let sandbox = tracked(pool, sandbox_id).await?;
         if let Some(lifecycle) = landed {
             match landing {
-                Landing::BeforeAction => set_lifecycle(pool, sandbox_id, lifecycle).await?,
+                Landing::BeforeAction => {
+                    land_lifecycle(pool, sandbox_id, node_id, lifecycle).await?
+                }
                 Landing::AfterWakeAck => {
                     write_lifecycle_on_route_publication(pool, sandbox_id, lifecycle).await?;
                 }
@@ -874,9 +873,14 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
     let pool = &db.pool;
     let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(pool, sandbox_id, "created", "k8s").await?;
-    place_on_node(pool, sandbox_id, node_id).await?;
-    set_placement(pool, sandbox_id, "unplaced").await?;
+    seed_sandbox(
+        pool,
+        sandbox_id,
+        "k8s",
+        "created",
+        Placed::Recorded(node_id),
+    )
+    .await?;
     let LiveExecution {
         pod,
         route_activation_id,
@@ -1097,9 +1101,12 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             _ => ("on_node", "on_node"),
         };
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, prior, "k8s").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
-        set_placement(pool, sandbox_id, placement).await?;
+        let placed = if placement == "unplaced" {
+            Placed::Recorded(node_id)
+        } else {
+            Placed::OnNode(node_id)
+        };
+        seed_sandbox(pool, sandbox_id, "k8s", prior, placed).await?;
         let LiveExecution {
             pod,
             route_activation_id,
@@ -1217,13 +1224,12 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
 
 /// `(state, active)` of the sandbox's generation-1 execution.
 async fn generation_one(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<(String, bool)> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT state, active FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = 1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 1)
+        .map(|execution| (execution.state, execution.active))
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no generation-1 execution").into())
 }
 
 /// Same outcome as on direct: stop and kill are not drain-gated, and on a
@@ -1246,8 +1252,7 @@ async fn stop_and_kill_on_a_draining_node_still_reach_the_worker() -> TestResult
 
     for action in [SandboxAction::Stop, SandboxAction::Kill] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, "started", "k8s").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(pool, sandbox_id, "k8s", "started", Placed::OnNode(node_id)).await?;
         let LiveExecution {
             pod,
             route_activation_id,
@@ -1275,8 +1280,7 @@ async fn stop_and_kill_on_a_draining_node_still_reach_the_worker() -> TestResult
         );
 
         let gone = SandboxId::new();
-        insert_sandbox(pool, gone, "started", "k8s").await?;
-        place_on_node(pool, gone, node_id).await?;
+        seed_sandbox(pool, gone, "k8s", "started", Placed::OnNode(node_id)).await?;
         let gone_execution = insert_live_execution(pool, gone, RouteIdentity::Published).await?;
         insert_kubernetes_resident(
             worker.state(),
@@ -1467,8 +1471,7 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
     ] {
         let case = format!("{action:?} on {prior}");
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, prior, "k8s").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(pool, sandbox_id, "k8s", prior, Placed::OnNode(node_id)).await?;
         let LiveExecution {
             pod,
             route_activation_id,
@@ -1579,17 +1582,17 @@ async fn redrive_completes_only_a_restoring_row() -> TestResult {
     for lifecycle in StoredSandboxLifecycle::all_as_str() {
         for routable in [true, false] {
             let sandbox_id = SandboxId::new();
-            insert_sandbox(pool, sandbox_id, lifecycle, "k8s").await?;
-            insert_live_execution(pool, sandbox_id, RouteIdentity::Published).await?;
-            if !routable {
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions
-                        SET state = 'creating', pod_ip = NULL, pod_uid = ''
-                      WHERE sandbox_id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(pool)
-                .await?;
+            seed_sandbox(pool, sandbox_id, "k8s", lifecycle, Placed::Nowhere).await?;
+            if routable {
+                insert_live_execution(pool, sandbox_id, RouteIdentity::Published).await?;
+            } else {
+                // A claim whose pod has no UID or IP yet.
+                let pod_name = format!("space-sbx-{sandbox_id}-g1");
+                pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
+                    pool, sandbox_id, 1, &pod_name, "space",
+                )
+                .await?
+                .ok_or("the sandbox takes its first execution claim")?;
             }
             let (client, _) = unavailable_apiserver();
             let substrate = kubernetes(substrate_with_store_and_client(pool.clone(), client));
