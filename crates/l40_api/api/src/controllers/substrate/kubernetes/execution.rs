@@ -429,7 +429,9 @@ impl KubernetesSubstrate {
         }
     }
 
-    async fn publish_started_recovery_result<T>(
+    pub(in crate::controllers::substrate::kubernetes) async fn publish_started_recovery_result<
+        T,
+    >(
         &self,
         sandbox_id: SandboxId,
         generation: Option<i64>,
@@ -2607,6 +2609,10 @@ pub(super) fn started_recovery_completion_for_result<T>(
             | SubstrateError::SuspendInFlight { .. }
             | SubstrateError::ActivationInFlight { .. },
         ) => None,
+        // `RestoreUploadSettling` is retryable for the client but still
+        // completes the attempt as failed, like the 412 it replaces:
+        // nothing reaps an abandoned `recovering` execution, and the
+        // next wake re-claims a failed one.
         Err(_) => Some(StartedRecoveryCompletion::Failed),
     }
 }
@@ -2676,6 +2682,7 @@ pub(super) fn wake_failure_should_release_restore_lease(
             SubstrateError::Timeout { .. }
                 | SubstrateError::RestoreInFlight { .. }
                 | SubstrateError::RestoreSourcePending { .. }
+                | SubstrateError::RestoreUploadSettling { .. }
                 | SubstrateError::SuspendInFlight { .. }
                 | SubstrateError::ActivationInFlight { .. }
                 | SubstrateError::LockContention { .. }
