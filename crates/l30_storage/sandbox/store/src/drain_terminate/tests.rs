@@ -453,11 +453,17 @@ async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
     for name in [Some(NODE_NAME), Some("mismatched-worker"), None] {
         let preview = preview_node_references(&mut *tx, node, name, TTL_SECS, 100).await?;
         let refs = node_references(&mut *tx, node, name, 100).await?;
-        let mut expected = refs.active;
-        expected.extend(refs.target);
-        expected.extend(refs.executions);
+        let mut expected = vec![stopped, target];
+        if name == Some(NODE_NAME) {
+            expected.extend([terminal, execution_only]);
+        }
         expected.sort();
-        expected.dedup();
+        let mut terminate_ids = refs.active;
+        terminate_ids.extend(refs.target);
+        terminate_ids.extend(refs.executions);
+        terminate_ids.sort();
+        terminate_ids.dedup();
+        assert_eq!(terminate_ids, expected);
         assert_eq!(
             preview
                 .rows

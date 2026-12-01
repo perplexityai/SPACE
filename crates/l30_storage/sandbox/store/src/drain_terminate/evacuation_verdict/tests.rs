@@ -497,6 +497,7 @@ async fn batch_verdicts_preserve_missing_duplicate_and_mismatched_reports() -> T
     .execute(&mut *tx)
     .await?;
     let batch = evacuation_verdicts(&mut *tx, node, &reports).await?;
+    assert_eq!(batch.len(), reports.len());
     assert_eq!(
         batch[0],
         EvacuationVerdict::Released(ReleaseReason::Durable)
