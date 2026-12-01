@@ -64,6 +64,8 @@ assert_needed true .github/workflows/pull-ci.yml
 # The spaced transport and protocol crates run in every sandbox.
 assert_needed true crates/l40_api/spaced/client/src/retry_policy.rs
 assert_needed true crates/l20_domain/spaced/protocol/src/lib.rs
+# So does the guest's O_DIRECT upload writer, outside the spaced paths.
+assert_needed true crates/l10_foundation/upload/writer/src/lib.rs
 assert_needed false crates/l40_api/internal/api/server/src/template_x/nested.rs
 assert_needed false shim/telemetry/nested.go
 assert_needed false scripts/tests/smoke-kind-x/nested.sh

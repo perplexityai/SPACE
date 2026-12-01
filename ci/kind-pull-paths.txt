@@ -103,7 +103,9 @@ crates/l40_api/api/src/public_sandbox_projection.rs
 crates/l40_api/data/plane/**
 crates/l50_app/data/plane/svc/**
 
-# Guest execution and shared gRPC admission run in every sandbox.
+# Guest execution, its O_DIRECT upload writer and shared gRPC admission
+# run in every sandbox.
+crates/l10_foundation/upload/writer/**
 crates/l10_foundation/spaced/**
 crates/l20_domain/spaced/**
 crates/l40_api/spaced/client/**
