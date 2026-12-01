@@ -40,8 +40,9 @@ pub(crate) fn internal_error(message: &'static str, error: impl fmt::Display) ->
 ///
 /// Strictly, then, *every* statement can block: a plain `SELECT` blocks when
 /// DDL holds `ACCESS EXCLUSIVE` on its table. The call sites that produce a
-/// [`ControllerError`] are converted accordingly, so the plain constructors
-/// here are left for the errors that are not database errors at all — a `tonic::Status`
+/// [`ControllerError`] are converted accordingly, so its plain constructors
+/// (in `pplx_space_substrate::controller_error`) are left for the errors that
+/// are not database errors at all — a `tonic::Status`
 /// from a node RPC, a malformed stored id, a failed parse, an out-of-range
 /// integer.
 ///
@@ -194,10 +195,10 @@ impl DrainV2Switch {
 
 pub(crate) use pplx_space_public_api_http::retry_after_header_value;
 
-impl From<crate::federated_identity::MaterializeOwnerError> for ControllerError {
-    fn from(error: crate::federated_identity::MaterializeOwnerError) -> Self {
-        db_contention_error(error.context(), error.database_error())
-    }
+pub(crate) fn materialize_owner_error(
+    error: crate::federated_identity::MaterializeOwnerError,
+) -> ControllerError {
+    db_contention_error(error.context(), error.database_error())
 }
 
 #[cfg(test)]

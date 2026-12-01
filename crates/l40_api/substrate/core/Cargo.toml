@@ -29,13 +29,11 @@ serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["serde-human-readable"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-tokio-util = { workspace = true, features = ["io", "io-util"] }
 tonic = { workspace = true }
 tonic-health = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v5", "v7", "serde"] }
 pplx-space-accounts = { workspace = true, features = ["serde"] }
-pplx-space-api-route = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
 pplx-space-bearer-token = { workspace = true }
 pplx-space-cluster-pool = { workspace = true }

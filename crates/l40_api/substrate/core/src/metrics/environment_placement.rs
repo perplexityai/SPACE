@@ -1,13 +1,11 @@
-//! The environment placement gate's signals, in every service that places
-//! sandboxes (`space-api` and `space-cluster-controller`).
+//! The environment placement gate's `would_refuse` signal, in every service
+//! that places sandboxes (`space-api` and `space-cluster-controller`).
 //!
 //! On Direct, `would_refuse` is emitted only while
 //! `SPACE_ENVIRONMENT_PLACEMENT_GATE` is `shadow`: each increment is the
 //! candidate nodes one placement statement returned that the gate, on, would
 //! have left out. Zero across a soak is the signal that turning it on refuses
-//! nothing today's placement uses. On Kubernetes, the cluster controller's
-//! census emits `running_pods` and `pending_pods` while the gate is shadow or
-//! on.
+//! nothing today's placement uses.
 
 use pplx_space_metrics_emit::{counter, metric_vocabulary, tag};
 

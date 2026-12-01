@@ -332,7 +332,9 @@ fn parse_fork_source_sandbox_id(value: &str) -> Result<SandboxId, E2bApiError> {
 /// Identity storage failures belong to the API, not the sandbox fleet.
 fn fork_owner_error(error: crate::federated_identity::MaterializeOwnerError) -> E2bApiError {
     if error.is_lock_contention() {
-        return super::translate::controller_error(error.into());
+        return super::translate::controller_error(crate::controllers::materialize_owner_error(
+            error,
+        ));
     }
     fork_internal_error("materialize federated fork owner", error)
 }
