@@ -239,6 +239,10 @@ mod not_running {
     /// it `created` and unplaced, a create whose pod failed finalizes
     /// `failed`, and a suspend claims `suspending` from the running pod (a
     /// process that dies before the suspend's finalize leaves it there).
+    /// `suspended unplaced` is a Kubernetes `suspended` row as that suspend
+    /// leaves it when it completes: its pod placed on a registered node, the
+    /// artifact committed and the pod retired, the row unplaced with no
+    /// active node and the pod's node kept as its target.
     async fn sandbox(
         fixture: &Fixture,
         lifecycle: &str,
@@ -254,7 +258,10 @@ mod not_running {
                 name: None,
                 user_id: UserId::from_uuid(SEED_USER_ID),
                 org_id: OrgId::from_uuid(SEED_ORG_ID),
-                managed_by: if matches!(lifecycle, "created" | "failed" | "suspending") {
+                managed_by: if matches!(
+                    lifecycle,
+                    "created" | "failed" | "suspending" | "suspended unplaced"
+                ) {
                     "k8s"
                 } else {
                     "space"
@@ -328,9 +335,12 @@ mod not_running {
                 )
                 .await?
             }
-            "suspending" => {
-                // The create finishes on a pod no database node row names,
-                // and the suspend claims its running execution.
+            "suspending" | "suspended unplaced" => {
+                // The create finishes on a pod no database node row names
+                // yet, and the suspend claims its running execution. A
+                // suspend that goes on to commit has the pod's node recorded
+                // first, since its node call goes to the node the execution
+                // names.
                 let pod_uid = format!("pod-{id}");
                 pplx_space_sandbox_store::create::finalize_created(
                     pool, id, "started", "on_node", None, true, None,
@@ -353,6 +363,7 @@ mod not_running {
                         Some("127.0.0.2"),
                     )
                     .await?
+                    && (lifecycle == "suspending" || place_pod(pool, id).await?)
                     && pplx_space_sandbox_store::suspend::claim(
                         pool,
                         id,
@@ -361,6 +372,7 @@ mod not_running {
                         pplx_space_sandbox_model::SandboxLifecycle::Started,
                     )
                     .await?
+                    && (lifecycle == "suspending" || finalize_suspend(pool, id, &pod_uid).await?)
             }
             other => {
                 // Started on a Direct node, then stamped with the action
@@ -397,6 +409,103 @@ mod not_running {
             );
         }
         Ok(sandbox_id)
+    }
+
+    /// Record that `id`'s pod runs on a registered Kubernetes node, as the
+    /// pod's placement does: the node's name on the active execution, then
+    /// the row's active and target node. Returns whether the sandbox had an
+    /// active execution to record it on.
+    async fn place_pod(
+        pool: &sqlx::PgPool,
+        id: pplx_space_sandbox_model::SandboxId,
+    ) -> TestDbResult<bool> {
+        let node = pplx_space_accounts::NodeId::new();
+        let name = format!("node-{node}");
+        pplx_space_node_registration_store::register_k8s_node(
+            &mut *pool.acquire().await?,
+            pplx_space_node_registration_store::K8sNodeRegistration {
+                node_id: node,
+                name: &name,
+                uid: &format!("uid-{node}"),
+                role: pplx_space_node_model::NodeRole::Worker,
+                address: Some("127.0.0.1"),
+                state: "ready",
+                manage_state: false,
+                instance_id: None,
+            },
+            |_| {},
+        )
+        .await?;
+        let mut tx = pool.begin().await?;
+        let active = pplx_space_sandbox_store::row_locks::lock_id(&mut *tx, id)
+            .await?
+            .is_some()
+            && pplx_space_sandbox_store::k8s_executions::materialize::record_node_name(
+                &mut *tx, id, &name,
+            )
+            .await?;
+        if !active {
+            return Ok(false);
+        }
+        pplx_space_sandbox_store::wake::record_pod_node_placement(&mut *tx, id, node).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Commit and finalize the Kubernetes suspend claimed on `id`'s
+    /// generation 1 pod `pod_uid`, as the suspend's commit and its pod
+    /// retirement do: the execution suspend-committed and the artifact
+    /// recorded, then the execution retired and the row `suspended`,
+    /// unplaced and without an active node. Returns whether each step
+    /// matched.
+    async fn finalize_suspend(
+        pool: &sqlx::PgPool,
+        id: pplx_space_sandbox_model::SandboxId,
+        pod_uid: &str,
+    ) -> TestDbResult<bool> {
+        use pplx_space_sandbox_store::{k8s_executions, row_locks, suspend};
+        let artifact_id = pplx_space_snapshot_model::LocalArtifactId::from_uuid(Uuid::now_v7());
+        let artifact_kind = pplx_space_snapshot_model::ArtifactKind::Full;
+        let mut commit = pool.begin().await?;
+        let committed = row_locks::lock_id(&mut *commit, id).await?.is_some()
+            && k8s_executions::suspend::mark_committed(
+                &mut *commit,
+                id,
+                1,
+                pod_uid,
+                "suspended",
+                "running",
+            )
+            .await?
+                == 1
+            && suspend::record_committed_artifact(&mut *commit, id, artifact_id, artifact_kind)
+                .await?;
+        if !committed {
+            return Ok(false);
+        }
+        commit.commit().await?;
+        let mut finalize = pool.begin().await?;
+        let pending =
+            suspend::lock_committed_artifact(&mut *finalize, id, artifact_id, artifact_kind)
+                .await?
+                .as_deref()
+                == Some("suspending")
+                && k8s_executions::suspend::lock_suspended_execution(
+                    &mut *finalize,
+                    id,
+                    1,
+                    pod_uid,
+                    "suspended",
+                )
+                .await?
+                    == Some(true);
+        if !pending {
+            return Ok(false);
+        }
+        suspend::finalize_with_committed_artifact(&mut *finalize, id, artifact_id, artifact_kind)
+            .await?;
+        finalize.commit().await?;
+        Ok(true)
     }
 
     /// Stamp the result of the lifecycle action that leaves `lifecycle`
@@ -494,6 +603,7 @@ mod not_running {
         let fixture = fixture().await?;
         for (lifecycle, wake_on, state, action) in [
             ("suspended", &[][..], "suspended", Some("wake")),
+            ("suspended unplaced", &[], "suspended", Some("wake")),
             ("paused", &[], "paused", Some("wake")),
             ("suspending", &[], "suspending", Some("wake")),
             ("stopped", &[], "stopped", Some("start")),
@@ -523,6 +633,7 @@ mod not_running {
         let fixture = fixture().await?;
         for (lifecycle, wake_on) in [
             ("suspended", &["access"][..]),
+            ("suspended unplaced", &["access"]),
             ("paused", &["command"]),
             ("suspending", &["access"]),
             ("created", &["command"]),
@@ -1255,13 +1366,30 @@ mod not_running {
         for (lifecycle, wake_on, activity, queued, recorded) in [
             ("suspended", &["access"][..], Access, true, for_access),
             ("suspended", &["access"], Command, true, for_command),
+            ("suspended unplaced", &["access"], Access, true, for_access),
+            (
+                "suspended unplaced",
+                &["access"],
+                Command,
+                true,
+                for_command,
+            ),
             ("suspended", &["command"], Command, true, for_command),
+            (
+                "suspended unplaced",
+                &["command"],
+                Command,
+                true,
+                for_command,
+            ),
             // A reattach to a process that already started, or a file watch,
             // is access, which a `command` policy does not wake for.
             ("suspended", &["command"], Access, false, None),
+            ("suspended unplaced", &["command"], Access, false, None),
             ("paused", &["command"], Access, false, None),
             ("paused", &["command"], Command, true, for_command),
             ("suspended", &[], Command, false, None),
+            ("suspended unplaced", &[], Command, false, None),
             ("stopped", &["command"], Command, false, None),
             // Running or heading there since the resolver looked: no wake,
             // but the attach keeps waiting.
