@@ -110,7 +110,7 @@ because disabling it by mistake would leave every create queued forever.
 | `SPACE_ALLOW_SANDBOX_PLACEMENT` | off | |
 | `SPACE_SANDBOX_NODE_GROUP_PLACEMENT` | off | |
 | `SPACE_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN` | off | Pin a restore to the snapshot's source node with a required node-affinity term. |
-| `SPACE_SANDBOX_NODE_SERVICES_READY_AFFINITY` | off | Prefer nodes whose node-local services are ready; useful only where `SPACE_NODE_SERVICE_READINESS_ENABLED` is on. |
+| `SPACE_SANDBOX_NODE_SERVICES_READY_AFFINITY` | off | Prefer nodes whose node-local services are ready for on-demand and restore pods, require `space.pplx.net/node-services-ready` not to be `false` on warm-pool slot pods, and evict unclaimed warm-pool slots off `NotReady` workers (kubelet `Ready != True` or `node-services-ready=false`), failing open when more than half of the eligible worker fleet or a pool config's candidate worker set reads not-ready; useful only where `SPACE_NODE_SERVICE_READINESS_ENABLED` is on. Turn this off before disabling `SPACE_NODE_SERVICE_READINESS_ENABLED`, since disabling the publisher leaves existing Node labels in place. |
 | `SPACE_SANDBOX_NODE_SELECTOR_KEY`, `SPACE_SANDBOX_NODE_SELECTOR_VALUE` | `node.kubernetes.io/space-enabled`, `true` | Base node selector for sandbox pods and for the node-sync, node-group mirror and warm-pool loops; set both together. |
 | `SPACE_SANDBOX_NODE_SELECTOR_LABELS` | empty | |
 | `SPACE_SANDBOX_NAMESPACE` | `POD_NAMESPACE`, then `default` | Namespace of the sandbox pods. When it is not the node services' namespace, also set `SPACE_NODE_API_NAMESPACE`: without it and `POD_NAMESPACE`, the API looks for node-api pods here. |

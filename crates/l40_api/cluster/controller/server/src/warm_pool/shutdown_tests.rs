@@ -353,7 +353,7 @@ async fn create_warming_slot_cleans_up_db_row_and_pod_when_sigterm_interrupts_po
                     let config = seeded_pool_config(store, config_id).await;
                     let pods: Api<Pod> = Api::namespaced(kube, "space");
                     let err = reconciler
-                        .create_warming_slot(&config, &pods, None, None)
+                        .create_warming_slot(&config, &pods, &reconciler.pod_config, None, None)
                         .await
                         .expect_err("create should abort on shutdown");
 
@@ -462,7 +462,7 @@ async fn create_warming_slot_cleans_up_db_row_and_pod_when_sigterm_interrupts_po
     let pods: Api<Pod> = Api::namespaced(kube, "space");
     let create_task = tokio::spawn(async move {
         reconciler
-            .create_warming_slot(&config, &pods, None, None)
+            .create_warming_slot(&config, &pods, &reconciler.pod_config, None, None)
             .await
     });
     wait_for_pool_slot_lock_waiter(&db.pool, &create_task).await?;

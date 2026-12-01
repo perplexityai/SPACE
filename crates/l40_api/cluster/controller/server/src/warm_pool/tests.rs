@@ -2,7 +2,7 @@ use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_sql_locator::sql;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::IpAddr;
@@ -52,6 +52,9 @@ use tonic::{
 };
 use tower::Service;
 
+use super::node_health::{
+    NodeEvictionScope, NodeHealthSnapshot, UnhealthyNodeReason, node_is_cordoned,
+};
 use super::probe::{
     ClaimableSlotMetadata, WARM_SLOT_STARTED_PROBE_TIMEOUT, WarmSlotProbeAttemptError,
     WarmSlotProbeError, WarmSlotProbeResult, WarmSlotReadyProbe, WarmSlotRuntimeEndpointError,
@@ -77,15 +80,19 @@ const POD_CONFIG_ENV_VARS: &[&str] = &[
     SANDBOX_INTERNAL_SECRET_NAME_ENV,
 ];
 
-const SPACED_WAIT_READY: &str = "/space.node.api.v1.WorkerApi/SpacedWaitReady";
+pub(super) const SPACED_WAIT_READY: &str = "/space.node.api.v1.WorkerApi/SpacedWaitReady";
 
-struct TestWorkerApi {
+pub(super) struct TestWorkerApi {
     port: u16,
     state: Arc<Mutex<FaultState>>,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
 impl TestWorkerApi {
+    pub(super) async fn spawn_ready() -> Self {
+        Self::spawn(Vec::new()).await
+    }
+
     async fn spawn(faults: Vec<Fault>) -> Self {
         Self::spawn_with_barrier(faults, None).await
     }
@@ -128,11 +135,11 @@ impl TestWorkerApi {
         }
     }
 
-    fn port(&self) -> u16 {
+    pub(super) fn port(&self) -> u16 {
         self.port
     }
 
-    fn calls(&self, path: &str) -> usize {
+    pub(super) fn calls(&self, path: &str) -> usize {
         assert_eq!(path, SPACED_WAIT_READY);
         self.state.lock().unwrap().calls
     }
@@ -458,7 +465,7 @@ async fn insert_template(
 }
 
 /// Record `execution` as the execution metadata of a release recording none.
-async fn fill_execution_metadata(
+pub(super) async fn fill_execution_metadata(
     pool: &sqlx::PgPool,
     release: Uuid,
     execution: &serde_json::Value,
@@ -1049,7 +1056,10 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         .expect("seeded pool config is reconcilable");
 
     // act
-    let summary = reconciler.observe_warming_slots(&config).await?;
+    let empty = NodeHealthSnapshot::empty();
+    let summary = reconciler
+        .observe_warming_slots(&config, NodeEvictionScope::unobserved(&empty))
+        .await?;
 
     // assert
     assert_eq!(summary.marked_ready_slots, 1);
@@ -1187,7 +1197,10 @@ async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -
         .find(|config| config.id == config_id)
         .expect("seeded pool config is reconcilable");
 
-    let summary = reconciler.observe_warming_slots(&config).await?;
+    let empty = NodeHealthSnapshot::empty();
+    let summary = reconciler
+        .observe_warming_slots(&config, NodeEvictionScope::unobserved(&empty))
+        .await?;
 
     assert_eq!(summary.marked_ready_slots, SLOT_COUNT);
     assert_eq!(worker.calls(SPACED_WAIT_READY), SLOT_COUNT);
@@ -1275,7 +1288,10 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         .find(|config| config.id == config_id)
         .expect("seeded pool config is reconcilable");
 
-    let summary = reconciler.observe_warming_slots(&config).await?;
+    let empty = NodeHealthSnapshot::empty();
+    let summary = reconciler
+        .observe_warming_slots(&config, NodeEvictionScope::unobserved(&empty))
+        .await?;
 
     assert_eq!(summary.deleted_missing_pods, 0);
     assert_eq!(store.slot_counts(config_id).await?.warming, 1);
@@ -1324,7 +1340,7 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
     config.target_ready_slots = 2;
 
     let summary = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await?;
 
     assert!(
@@ -1403,7 +1419,7 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
     );
 
     let summary = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await
         .expect("a refused candidate set must not abort the config's tick");
 
@@ -1443,7 +1459,7 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
     }
 
     let still_refused = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await
         .expect("a refused candidate set must not abort the config's tick");
 
@@ -1468,7 +1484,7 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
     .await?;
 
     let resolvable = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await
         .expect("a resolvable config reconciles");
 
@@ -1512,7 +1528,7 @@ async fn reconcile_config_does_not_refill_when_slot_counts_fail() -> TestResult 
     );
 
     let err = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await
         .expect_err("slot_counts failure must abort refill");
 
@@ -1863,6 +1879,7 @@ fn summary_delete_counts_maps_every_delete_field_to_its_reason() {
         deleted_orphaned_receipts: 23,
         deleted_cleanup_pending_slots: 17,
         deleted_cordoned_slots: 19,
+        deleted_unhealthy_node_slots: 29,
         ..Default::default()
     };
 
@@ -1878,11 +1895,12 @@ fn summary_delete_counts_maps_every_delete_field_to_its_reason() {
             (SlotDeleteReason::OrphanedReceipt, 23),
             (SlotDeleteReason::CleanupPending, 17),
             (SlotDeleteReason::Cordoned, 19),
+            (SlotDeleteReason::UnhealthyNode, 29),
         ]
     );
     assert_eq!(
         summary.deleted_slots(),
-        2 + 3 + 5 + 7 + 11 + 13 + 17 + 19 + 23
+        2 + 3 + 5 + 7 + 11 + 13 + 17 + 19 + 23 + 29
     );
 }
 
@@ -2282,9 +2300,15 @@ fn cached_cordoned_node_names_filters_reflector_state() {
     )));
     node_writer.apply_watcher_event(&Event::InitDone);
 
-    let names = cached_cordoned_node_names(&node_store);
-
-    assert_eq!(names, HashSet::from(["cordoned-worker".to_string()]));
+    let cfg = pool_pod_config();
+    let snap = NodeHealthSnapshot::capture(&node_store, &cfg);
+    let reason = |n| snap.eviction_reason(n, &cfg, false, None, None);
+    assert_eq!(
+        reason("cordoned-worker"),
+        Some(UnhealthyNodeReason::Cordoned)
+    );
+    assert_eq!(reason("schedulable-worker"), None);
+    assert_eq!(reason("unset-worker"), None);
 }
 
 #[test]
@@ -2593,7 +2617,7 @@ fn pod_with_phase(phase: &str) -> Pod {
     }
 }
 
-fn running_ready_pod(uid: &str, pod_ip: &str, node_name: &str) -> Pod {
+pub(super) fn running_ready_pod(uid: &str, pod_ip: &str, node_name: &str) -> Pod {
     Pod {
         metadata: ObjectMeta {
             uid: Some(uid.to_string()),
@@ -2658,20 +2682,16 @@ fn node_with_name_and_unschedulable(name: &str, unschedulable: Option<bool>) -> 
 
 #[test]
 fn node_is_cordoned_true_only_when_unschedulable_set() {
-    assert!(super::node_is_cordoned(&node_with_unschedulable(Some(
-        true
-    ))));
+    assert!(node_is_cordoned(&node_with_unschedulable(Some(true))));
 }
 
 #[test]
 fn node_is_cordoned_false_when_schedulable_unset_or_no_spec() {
     // Explicit `false`, absent field, and a missing spec entirely all
     // mean schedulable — warm capacity must NOT be evicted off them.
-    assert!(!super::node_is_cordoned(&node_with_unschedulable(Some(
-        false
-    ))));
-    assert!(!super::node_is_cordoned(&node_with_unschedulable(None)));
-    assert!(!super::node_is_cordoned(&Node::default()));
+    assert!(!node_is_cordoned(&node_with_unschedulable(Some(false))));
+    assert!(!node_is_cordoned(&node_with_unschedulable(None)));
+    assert!(!node_is_cordoned(&Node::default()));
 }
 
 #[tokio::test]
@@ -2976,7 +2996,7 @@ async fn refill_creates_pool_pods_that_require_the_release_environment() -> Test
     let config = seeded_pool_config(&store, config_id).await;
 
     let summary = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await?;
 
     assert_eq!(summary.created_slots, 1);
@@ -3113,7 +3133,7 @@ async fn refill_requires_the_environment_a_holder_reported_during_the_tick() -> 
     let config = seeded_pool_config(&store, config_id).await;
 
     let summary = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await?;
 
     assert_eq!(summary.created_slots, 1);
@@ -3211,7 +3231,7 @@ async fn stalled_environment_read_tick(
 
     let summary = tokio::time::timeout(
         Duration::from_secs(30),
-        reconciler.reconcile_config(&config, &HashSet::new()),
+        reconciler.reconcile_config(&config, &NodeHealthSnapshot::empty()),
     )
     .await
     .expect("the stalled environment read is bounded")?;
@@ -3273,7 +3293,7 @@ async fn refill_books_a_failed_environment_read_when_the_gate_is_on() -> TestRes
     let config = seeded_pool_config(&store, config_id).await;
 
     let summary = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await?;
 
     assert_eq!(summary.created_slots, 0);

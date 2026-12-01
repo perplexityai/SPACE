@@ -1,3 +1,4 @@
+mod node_health;
 mod pass;
 mod probe;
 mod slot_lifecycle;
@@ -42,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
+use self::node_health::{NodeEvictionScope, NodeHealthSnapshot};
 use self::pass::{AutoscaleOutcome, ConfigStage, PassReport};
 use self::probe::SbxManagerWarmSlotReadyProbe;
 #[cfg(test)]
@@ -260,6 +262,7 @@ async fn run_pass(reconciler: &Reconciler) {
                 deleted_orphaned_receipts = summary.deleted_orphaned_receipts,
                 deleted_cleanup_pending_slots = summary.deleted_cleanup_pending_slots,
                 deleted_cordoned_slots = summary.deleted_cordoned_slots,
+                deleted_unhealthy_node_slots = summary.deleted_unhealthy_node_slots,
                 "warm pool reconcile completed"
             );
         }
@@ -518,6 +521,7 @@ pub struct ReconcileSummary {
     pub deleted_orphaned_receipts: usize,
     pub deleted_cleanup_pending_slots: usize,
     pub deleted_cordoned_slots: usize,
+    pub deleted_unhealthy_node_slots: usize,
     reconciled_slot_counts: Option<PoolSlotCounts>,
     failed_required_operations: usize,
 }
@@ -774,15 +778,13 @@ impl Reconciler {
         summary += self.delete_stale_claimed_slots().await?;
         summary += self.sweep_receipt_backstops().await?;
 
-        // Build the cordoned-node set once per tick from the shared Node
-        // reflector. Missing or stale observations are tolerated by retrying
-        // next tick, matching the old LIST-failure fallback of treating the
-        // cluster as having no cordoned nodes for this pass.
-        let cordoned = self.cordoned_node_names();
+        // Snapshot worker-node health once per tick from the shared Node
+        // reflector so concurrent per-config workers share a consistent view.
+        let node_health = NodeHealthSnapshot::capture(&self.node_store, &self.pod_config);
 
         let config_results = reconcile_configs(configs, self.max_concurrent_configs, |config| {
-            let cordoned = &cordoned;
-            async move { self.reconcile_config(&config, cordoned).await }
+            let node_health = &node_health;
+            async move { self.reconcile_config(&config, node_health).await }
         })
         .await;
         if self.shutdown_token.is_cancelled()
@@ -999,7 +1001,7 @@ impl Reconciler {
     async fn reconcile_config(
         &self,
         config: &PoolConfig,
-        cordoned: &HashSet<String>,
+        node_health: &NodeHealthSnapshot,
     ) -> Result<ReconcileSummary, WarmPoolError> {
         if self.shutdown_token.is_cancelled() {
             return Err(WarmPoolError::Shutdown);
@@ -1021,7 +1023,7 @@ impl Reconciler {
         // deliberately does not abort the tick: those stages are each
         // error-isolated (`reconcile_config_stage_or_continue`) because a
         // config that cannot grow still has to be able to shrink. Propagating
-        // here would take out `evict_slots_on_cordoned_nodes` — which node
+        // here would take out `evict_slots_on_unhealthy_nodes` — which node
         // drain waits on — and `delete_excess_open_slots`, which is how an
         // operator drains a config to zero by disabling it. A template row that
         // is absent or org-specific is a standing condition, so that would be a
@@ -1080,11 +1082,7 @@ impl Reconciler {
         let node_group_placement = match placement {
             Ok(resolved) => {
                 let read = if self.substrate.environment_placement().refuses() {
-                    let read = self.pool_environment(config).await;
-                    if matches!(&read, Err(TimedIoError::Shutdown)) {
-                        return Err(WarmPoolError::Shutdown);
-                    }
-                    Some(read)
+                    Some(self.pool_environment(config).await?)
                 } else {
                     None
                 };
@@ -1169,6 +1167,54 @@ impl Reconciler {
                 self.delete_mismatched_open_slots(config),
             )
             .await?;
+        let placement_ref = node_group_placement
+            .as_ref()
+            .and_then(ResolvedPlacement::placement);
+        // Re-read the build's environment after annotations for NotReady eviction;
+        // refill reads again immediately before creating pods so bindings reported
+        // during observation/count I/O are never missed.
+        let eviction_environment = if node_group_placement.is_some()
+            && self.substrate.environment_placement().refuses()
+            && node_health.has_not_ready_eviction_candidates(&self.pod_config)
+        {
+            let read = self.pool_environment(config).await?;
+            if let Err(error) = &read
+                && !environment_read_warned
+            {
+                environment_read_warned = true;
+                tracing::warn!(
+                    pool_config_id = %config.id,
+                    template_release_id = %config.template_release_id,
+                    %error,
+                    "warm pool: the template build's environment could not be read; \
+                     skipping NotReady slot eviction for this config this tick"
+                );
+            }
+            Some(read)
+        } else {
+            None
+        };
+        let allow_not_ready_eviction =
+            node_group_placement.is_some() && !matches!(eviction_environment, Some(Err(_)));
+        let eviction_required_env = eviction_environment
+            .as_ref()
+            .and_then(|read| read.as_ref().ok().copied().flatten())
+            .filter(|env| env.required)
+            .map(|env| env.reference);
+        let eviction_scope = NodeEvictionScope {
+            node_health,
+            allow_not_ready_eviction,
+            placement: placement_ref,
+            required_environment: eviction_required_env.as_ref(),
+        };
+        // Evict unclaimed slots on cordoned/unhealthy workers before probing or refill.
+        summary += self
+            .reconcile_config_stage_or_continue(
+                config,
+                ConfigStage::EvictSlotsOnCordonedNodes,
+                self.evict_slots_on_unhealthy_nodes(config, eviction_scope),
+            )
+            .await?;
         summary += self
             .reconcile_config_stage_or_continue(
                 config,
@@ -1180,17 +1226,7 @@ impl Reconciler {
             .reconcile_config_stage_or_continue(
                 config,
                 ConfigStage::ObserveWarmingSlots,
-                self.observe_warming_slots(config),
-            )
-            .await?;
-        // Evict unclaimed slots whose pod is on a cordoned node before the
-        // refill math runs, so the freed deficit is rebuilt on a schedulable
-        // node within the same tick.
-        summary += self
-            .reconcile_config_stage_or_continue(
-                config,
-                ConfigStage::EvictSlotsOnCordonedNodes,
-                self.evict_slots_on_cordoned_nodes(config, cordoned),
+                self.observe_warming_slots(config, eviction_scope),
             )
             .await?;
         summary += self
@@ -1227,10 +1263,7 @@ impl Reconciler {
         let environment = if wanted == 0 {
             Ok(None)
         } else {
-            let read = self.pool_environment(config).await;
-            if matches!(&read, Err(TimedIoError::Shutdown)) {
-                return Err(WarmPoolError::Shutdown);
-            }
+            let read = self.pool_environment(config).await?;
             read.inspect_err(|error| {
                 if environment_read_warned {
                     tracing::debug!(
@@ -1259,6 +1292,14 @@ impl Reconciler {
             }
         };
         let environment = environment.ok().flatten();
+        let required_environment = environment
+            .filter(|env| env.required)
+            .map(|env| env.reference);
+        let effective_pod_config = node_health.effective_pool_pod_config(
+            &self.pod_config,
+            placement_ref,
+            required_environment.as_ref(),
+        );
 
         // Fan the per-tick refill out concurrently instead of awaiting each
         // create serially. `create_count` already bounds the work to the
@@ -1274,9 +1315,8 @@ impl Reconciler {
             self.create_warming_slot(
                 config,
                 &pods,
-                node_group_placement
-                    .as_ref()
-                    .and_then(ResolvedPlacement::placement),
+                &effective_pod_config,
+                placement_ref,
                 environment,
             )
         })
@@ -1315,14 +1355,6 @@ impl Reconciler {
         }
     }
 
-    /// Names of all Nodes currently cordoned (`spec.unschedulable == true`).
-    /// The SPACE node-drain path cordons a node as the first step of draining
-    /// it, so this set is exactly "nodes we should pull unclaimed warm
-    /// capacity off of."
-    fn cordoned_node_names(&self) -> HashSet<String> {
-        cached_cordoned_node_names(&self.node_store)
-    }
-
     /// The environment the config's pods run under
     /// ([`pool_pod_environment`]): the template build's binding, while the
     /// environment placement gate evaluates. Bounded by the Postgres I/O
@@ -1330,7 +1362,10 @@ impl Reconciler {
     /// teardown stages, which a stalled query must not hold up, and a timeout
     /// is a failed read. In shadow a timeout reads as unbound, as the
     /// resolver's own read failures do there, so shadow places as off would.
-    async fn pool_environment(&self, config: &PoolConfig) -> PoolEnvironmentRead {
+    async fn pool_environment(
+        &self,
+        config: &PoolConfig,
+    ) -> Result<PoolEnvironmentRead, WarmPoolError> {
         let gate = self.substrate.environment_placement();
         let read = timed_io_cancellable(
             "read-pool-environment",
@@ -1346,6 +1381,7 @@ impl Reconciler {
         )
         .await;
         match read {
+            Err(TimedIoError::Shutdown) => Err(WarmPoolError::Shutdown),
             Err(TimedIoError::Timeout(timeout)) if !gate.refuses() => {
                 tracing::warn!(
                     pool_config_id = %config.id,
@@ -1354,9 +1390,9 @@ impl Reconciler {
                     "warm pool: the template build's environment read timed out; \
                      shadow places as off"
                 );
-                Ok(None)
+                Ok(Ok(None))
             }
-            read => read,
+            read => Ok(read),
         }
     }
 }
@@ -1465,25 +1501,6 @@ fn is_not_found_error(err: &TimedIoError<KubeError>) -> bool {
     matches!(err, TimedIoError::Operation(error) if is_not_found(error))
 }
 
-fn cached_cordoned_node_names(node_store: &Store<Node>) -> HashSet<String> {
-    node_store
-        .state()
-        .into_iter()
-        .filter(|node| node_is_cordoned(node.as_ref()))
-        .filter_map(|node| node.metadata.name.clone())
-        .collect()
-}
-
-/// A Node counts as cordoned when `spec.unschedulable` is explicitly `true`.
-/// A missing `spec` or absent/`false` `unschedulable` field means
-/// schedulable — never evict warm capacity off it.
-fn node_is_cordoned(node: &Node) -> bool {
-    node.spec
-        .as_ref()
-        .and_then(|spec| spec.unschedulable)
-        .unwrap_or(false)
-}
-
 fn should_delete_unready_warming_pod(
     pod: &SandboxPodView,
     slot: &PoolSlot,
@@ -1504,6 +1521,8 @@ fn warming_slot_timed_out(created_at: OffsetDateTime, timeout: Duration) -> bool
     created_at + timeout <= OffsetDateTime::now_utc()
 }
 
+#[cfg(test)]
+mod readiness_tests;
 #[cfg(test)]
 mod shutdown_tests;
 #[cfg(test)]

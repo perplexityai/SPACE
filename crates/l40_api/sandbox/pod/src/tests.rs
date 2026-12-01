@@ -808,6 +808,65 @@ fn build_sandbox_pod_omits_node_services_bias_by_default() {
 }
 
 #[test]
+fn pooled_pod_requires_node_services_ready_when_affinity_enabled() {
+    let env = BTreeMap::new();
+    let render = |node_services_ready_affinity| {
+        let common = SandboxPodCommon {
+            pod_name: "space-sbx-pool-ready-g1",
+            sandbox_id: TEST_POOL_SANDBOX_ID,
+            execution_generation: 1,
+            template: "seed",
+            content_hash: Some(TEST_CONTENT_HASH),
+            env: &env,
+            traceparent: None,
+            activation_attempt_id: None,
+            environment: None,
+        };
+        let pool = SandboxPoolPodMetadata {
+            slot_id: TEST_POOL_SLOT_ID,
+            config_id: TEST_POOL_CONFIG_ID,
+            vcpu: VcpuCount::try_from_u32(2).unwrap(),
+            memory: MemorySize::mib(2048).unwrap(),
+            disk_mib: None,
+            disk_io_limits: Default::default(),
+        };
+        let cfg = SandboxPodConfig {
+            node_services_ready_affinity,
+            ..test_pod_config()
+        };
+        build_sandbox_pod(
+            &cfg,
+            SandboxPodRequest::Pooled {
+                common,
+                pool,
+                node_group_placement: None,
+            },
+        )
+    };
+
+    let disabled = render(false);
+    let req_exprs = |pod: &Pod| -> Vec<_> {
+        required_node_selector_terms(pod)
+            .iter()
+            .flat_map(|t| t.match_expressions.as_deref().unwrap_or_default())
+            .filter(|e| e.key == NODE_SERVICES_READY_LABEL)
+            .cloned()
+            .collect()
+    };
+    assert!(req_exprs(&disabled).is_empty());
+
+    let enabled = render(true);
+    let ready_exprs = req_exprs(&enabled);
+    assert_eq!(ready_exprs.len(), 1);
+    assert_eq!(ready_exprs[0].operator, "NotIn");
+    assert_eq!(
+        ready_exprs[0].values.as_deref(),
+        Some([NODE_SERVICES_NOT_READY_VALUE.into()].as_slice())
+    );
+    assert!(node_services_ready_terms(&enabled).is_empty());
+}
+
+#[test]
 fn build_sandbox_pod_source_pinned_restore_skips_node_services_bias() {
     let env = BTreeMap::new();
     let auto_lifecycle_json = test_auto_lifecycle_json();

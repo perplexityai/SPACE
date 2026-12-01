@@ -1,6 +1,5 @@
-//! Stale-claim, receipt-backstop, cleanup-pending, cordoned-node, and excess-slot sweeps.
+//! Stale-claim, receipt-backstop, cleanup-pending, unhealthy-node, and excess-slot sweeps.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -12,9 +11,11 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 use uuid::Uuid;
 
+use super::node_health::{NodeEvictionScope, UnhealthyNodeReason};
 use super::{
     FINALIZE_AFTER_K8S_MUTATION_TIMEOUT, ReconcileSummary, Reconciler, WarmPoolError,
-    is_not_found_error, slot_matches_config, target_open_slots, timed_io_uncancelled,
+    cached_warm_pods_by_name, is_not_found_error, slot_matches_config, target_open_slots,
+    timed_io_uncancelled,
 };
 
 const STALE_CLAIMED_SLOT_SWEEP_LIMIT: i64 = 100;
@@ -328,48 +329,49 @@ impl Reconciler {
         }
     }
 
-    /// Evict this config's unclaimed (`warming`/`ready`) slots whose pod is
-    /// known to be on a cordoned node, deleting the pod and freeing the
-    /// slot. The slot's `k8s_node_name` is recorded when the slot is marked
-    /// ready, so this catches every `ready` slot — the unclaimed warm
-    /// capacity that matters. A `warming` slot has no recorded node yet;
-    /// since a cordoned node still runs its already-scheduled pods, the
-    /// warming pod can still go ready, and is then evicted on the following
-    /// tick. `delete_slot_pod` takes the open-slot delete lock, so a slot
-    /// that is claimed concurrently (between this listing and the lock) is
-    /// left untouched — we never evict a slot a caller just took.
-    pub(super) async fn evict_slots_on_cordoned_nodes(
+    /// Evict unclaimed (`warming`/`ready`) slots on cordoned or unhealthy nodes before
+    /// probing or refill. Inspects cached `pod.spec.node_name` for `warming` slots only
+    /// when `node_services_ready_affinity` is enabled and the pod reflector is ready.
+    pub(super) async fn evict_slots_on_unhealthy_nodes(
         &self,
         config: &PoolConfig,
-        cordoned: &HashSet<String>,
+        eviction_scope: NodeEvictionScope<'_>,
     ) -> Result<ReconcileSummary, WarmPoolError> {
         let mut summary = ReconcileSummary::default();
-        if cordoned.is_empty() {
+        if !eviction_scope.has_evictable_nodes(&self.pod_config) {
             return Ok(summary);
         }
 
-        for slot in self
-            .timed_postgres("cordoned-open-slots", self.store.open_slots(config.id))
-            .await?
-        {
+        let open_slots = self
+            .timed_postgres(
+                "unhealthy-node-open-slots",
+                self.store.open_slots(config.id),
+            )
+            .await?;
+        if open_slots.is_empty() {
+            return Ok(summary);
+        }
+
+        let warm_pods = (self.pod_config.node_services_ready_affinity
+            && self.pod_cache.ready.is_ready())
+        .then(|| cached_warm_pods_by_name(&self.pod_cache.store, config));
+
+        for slot in open_slots {
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
             }
-            let Some(node) = slot.k8s_node_name.as_deref() else {
+            let cached_node = warm_pods
+                .as_ref()
+                .and_then(|pods| pods.get(&slot.pod_name))
+                .and_then(|pod| pod.node_name());
+            let Some(node) = slot.k8s_node_name.as_deref().or(cached_node) else {
                 continue;
             };
-            if !cordoned.contains(node) {
+            let Some(reason) = eviction_scope.reason(node, &self.pod_config) else {
                 continue;
-            }
+            };
             if self.delete_slot_pod(&slot).await? {
-                summary.deleted_cordoned_slots += 1;
-                tracing::info!(
-                    slot_id = %slot.id,
-                    pod = %slot.pod_name,
-                    node = %node,
-                    reason = "warm_pool_evict_cordoned",
-                    "warm pool: evicted unclaimed slot from cordoned node"
-                );
+                record_unhealthy_slot_eviction(&mut summary, &slot, node, reason);
             }
         }
 
@@ -617,4 +619,36 @@ impl Reconciler {
 
         Ok(true)
     }
+}
+
+pub(super) fn record_unhealthy_slot_eviction(
+    summary: &mut ReconcileSummary,
+    slot: &PoolSlot,
+    node: &str,
+    reason: UnhealthyNodeReason,
+) {
+    let (log_reason, message) = match reason {
+        UnhealthyNodeReason::Cordoned => {
+            summary.deleted_cordoned_slots += 1;
+            (
+                "warm_pool_evict_cordoned",
+                "warm pool: evicted unclaimed slot from cordoned node",
+            )
+        }
+        UnhealthyNodeReason::NotReady => {
+            summary.deleted_unhealthy_node_slots += 1;
+            (
+                "warm_pool_evict_unhealthy_node",
+                "warm pool: evicted unclaimed slot from unhealthy node",
+            )
+        }
+    };
+    tracing::info!(
+        slot_id = %slot.id,
+        pod = %slot.pod_name,
+        node = %node,
+        slot_state = ?slot.state,
+        reason = log_reason,
+        "{message}"
+    );
 }
