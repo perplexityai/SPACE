@@ -19,6 +19,7 @@ struct BaseReleaseFixture {
     owner: Uuid,
     hash_a: String,
     hash_b: String,
+    release_b: Uuid,
 }
 
 #[fixture]
@@ -28,17 +29,15 @@ async fn base_release_fixture() -> TestDbResult<BaseReleaseFixture> {
     let hash_a = format!("sha256:{}", "a".repeat(64));
     let hash_b = format!("sha256:{}", "b".repeat(64));
     insert_org_specific_template(&db.pool, "private-base", owner).await?;
-    for hash in [&hash_a, &hash_b] {
-        sqlx::query(sql!("INSERT INTO template_releases (template_name, type, hash) VALUES ('private-base', 'fc', $1)"))
-            .bind(hash).execute(&db.pool).await?;
-    }
-    sqlx::query(sql!("INSERT INTO template_release_tags (template_name, template_release_id, tag) SELECT template_name, id, 'stable' FROM template_releases WHERE hash = $1"))
-        .bind(&hash_a).execute(&db.pool).await?;
+    let release_a = crate::test_support::insert_release(&db.pool, "private-base", &hash_a).await?;
+    let release_b = crate::test_support::insert_release(&db.pool, "private-base", &hash_b).await?;
+    crate::test_support::insert_tag(&db.pool, "private-base", release_a, "stable").await?;
     Ok(BaseReleaseFixture {
         db,
         owner,
         hash_a,
         hash_b,
+        release_b,
     })
 }
 
@@ -103,6 +102,8 @@ async fn build_admission_accepts_owner_digest(
         db, owner, hash_a, ..
     } = base_release_fixture.await?;
     if unprefixed {
+        // A release an older registration recorded without the `sha256:`
+        // prefix.
         sqlx::query(sql!("UPDATE template_releases SET hash = $1 WHERE template_name = 'private-base' AND hash = $2"))
             .bind(hash_a.strip_prefix("sha256:").unwrap())
             .bind(&hash_a)
@@ -166,6 +167,7 @@ async fn build_admission_authorizes_and_pins_the_base_release(
         owner,
         hash_a,
         hash_b,
+        release_b,
     } = base_release_fixture.await?;
     let stranger = pplx_space_db_test_fixtures::SEED_ORG_ID;
 
@@ -184,8 +186,16 @@ async fn build_admission_authorizes_and_pins_the_base_release(
     }
     let mut accepted = base_submission("private-base:stable".into(), OrgId::from_uuid(owner));
     accepted.authorize_base(&db.pool).await?;
-    sqlx::query(sql!("UPDATE template_release_tags SET template_release_id = (SELECT id FROM template_releases WHERE hash = $1) WHERE template_name = 'private-base' AND tag = 'stable'"))
-        .bind(&hash_b).execute(&db.pool).await?;
+    if !pplx_space_template_store::release_tags::retarget(
+        &db.pool,
+        release_b,
+        "private-base",
+        &pplx_space_template_model::TemplateTag::parse("stable")?,
+    )
+    .await?
+    {
+        return Err("the stable tag exists".into());
+    }
     let request = accepted.into_start_build_request(None);
     let Some(recipe) = request.recipe else {
         panic!("inline recipe")
@@ -256,20 +266,23 @@ async fn build_submission_grants_the_base_before_dispatch(
     let store = TemplateBuildJobsStore::new(db.pool.clone());
     let child = TemplateName::parse("child").unwrap();
     let base = TemplateName::parse("private-base").unwrap();
+    let stale_grant = Uuid::now_v7();
+    pplx_space_template_store::build_base_grants::insert(
+        &db.pool,
+        stale_grant,
+        &TemplateName::parse("stale-child").unwrap(),
+        &base,
+        OrgId::from_uuid(owner),
+    )
+    .await?;
+    // Backdated: only time passing ages a grant.
     sqlx::query(sql!(
         "UPDATE template_build_base_grants
-         SET granted_at = NOW() - INTERVAL '2 hours'
-         WHERE template_id = 'child'"
+         SET granted_at = NOW() - CASE WHEN id = $1 THEN INTERVAL '8 days'
+                                       ELSE INTERVAL '2 hours' END
+         WHERE template_id = 'child' OR id = $1"
     ))
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_build_base_grants
-             (id, template_id, base_template_name, org_id, granted_at)
-         VALUES ($1, 'stale-child', 'private-base', $2, NOW() - INTERVAL '8 days')"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(owner)
+    .bind(stale_grant)
     .execute(&db.pool)
     .await?;
     let second = store
@@ -312,7 +325,7 @@ async fn accepted_build_pins_only_its_own_base_grant(
     let pool = &fixture._db.pool;
     insert_org_specific_template(pool, "private-base", TEST_ORG.as_uuid()).await?;
     let other_builder = NodeId::new();
-    register_k8s_builder(pool, other_builder, "10.0.0.2").await?;
+    crate::test_support::register_k8s_builder(pool, other_builder, "10.0.0.2").await?;
     let child = TemplateName::parse("code-runtime").unwrap();
     let base = TemplateName::parse("private-base").unwrap();
     async fn pinned_builder(
@@ -411,28 +424,6 @@ async fn accepted_build_pins_only_its_own_base_grant(
     Ok(())
 }
 
-/// Insert `node_id`'s `nodes` row as a `ready` Kubernetes builder at
-/// `address`, with no heartbeat.
-async fn register_k8s_builder(
-    pool: &sqlx::PgPool,
-    node_id: NodeId,
-    address: &str,
-) -> TestDbResult<()> {
-    pplx_space_node_registration_store::direct::registry::register_node(
-        pool,
-        node_id,
-        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
-            address: Some(address),
-            role: pplx_space_node_model::NodeRole::Builder,
-            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
-            state: Some("ready"),
-            stamp_heartbeat: false,
-        },
-    )
-    .await?;
-    Ok(())
-}
-
 struct TemplateControllerFixture {
     controller: TemplateController,
     store: TemplateBuildJobsStore,
@@ -444,7 +435,7 @@ struct TemplateControllerFixture {
 async fn template_controller_fixture() -> TestDbResult<TemplateControllerFixture> {
     let db = pg_test_db().await?;
     let builder_node_id = NodeId::new();
-    register_k8s_builder(&db.pool, builder_node_id, "10.0.0.1").await?;
+    crate::test_support::register_k8s_builder(&db.pool, builder_node_id, "10.0.0.1").await?;
     let store = TemplateBuildJobsStore::new(db.pool.clone());
     // Direct is only a placeholder: the tests using this fixture never reach the substrate.
     let substrate = Substrate::from_direct(
@@ -809,13 +800,24 @@ async fn system_build_withdraws_its_publication_grant_when_dispatch_fails() -> T
         crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
     );
     let controller = TemplateController::new(substrate, db.pool.clone());
-    let insert_stale_grant = || {
+    let insert_stale_grant = || async {
+        let grant = SystemPublicationGrantId::new();
+        pplx_space_template_store::publication_grants::insert_system(
+            &db.pool,
+            grant,
+            &TemplateName::parse("seed").unwrap(),
+        )
+        .await?;
+        // Backdated past the longest validity: only time passing ages a grant.
         sqlx::query(sql!(
-            "INSERT INTO template_system_publication_grants (id, template_name, granted_at)
-             VALUES ($1, 'seed', NOW() - INTERVAL '8 days')"
+            "UPDATE template_system_publication_grants
+             SET granted_at = NOW() - INTERVAL '8 days'
+             WHERE id = $1"
         ))
-        .bind(Uuid::now_v7())
+        .bind(grant.as_uuid())
         .execute(&db.pool)
+        .await?;
+        TestDbResult::Ok(())
     };
     let grants = || {
         sqlx::query_scalar::<_, i64>(sql!(
@@ -841,19 +843,21 @@ async fn system_build_withdraws_its_publication_grant_when_dispatch_fails() -> T
         .fetch_one(&db.pool)
     };
     insert_stale_grant().await?;
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, slug, name) VALUES ($1, 'grant-test', 'grant-test')
-         ON CONFLICT (id) DO NOTHING"
-    ))
-    .bind(TEST_ORG.as_uuid())
-    .execute(&db.pool)
+    // `TEST_ORG` is the database's seeded org.
+    let tenant_grant = TenantPublicationGrantId::new();
+    pplx_space_template_store::publication_grants::insert_tenant(
+        &db.pool,
+        tenant_grant,
+        &TemplateName::parse("tenant-output").unwrap(),
+        TEST_ORG,
+    )
     .await?;
     sqlx::query(sql!(
-        "INSERT INTO template_tenant_publication_grants (id, template_name, org_id, granted_at)
-         VALUES ($1, 'tenant-output', $2, NOW() - INTERVAL '8 days')"
+        "UPDATE template_tenant_publication_grants
+         SET granted_at = NOW() - INTERVAL '8 days'
+         WHERE id = $1"
     ))
-    .bind(Uuid::now_v7())
-    .bind(TEST_ORG.as_uuid())
+    .bind(tenant_grant.as_uuid())
     .execute(&db.pool)
     .await?;
     controller
@@ -961,11 +965,13 @@ async fn failed_acceptance_revokes_only_its_publication_grant(
             sqlx::query(trigger).execute(pool).await?;
         }
         AcceptanceFailure::DeletedBuilder => {
-            // The builder has no `node_k8s` row, drain or sandboxes: an orphan.
+            // The builder has no drain or sandboxes: an orphan.
             if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
                 pool,
                 fixture.builder_node_id,
-                None,
+                Some(&crate::test_support::k8s_builder_uid(
+                    fixture.builder_node_id,
+                )),
             )
             .await?
             {

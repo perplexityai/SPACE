@@ -850,14 +850,25 @@ async fn admission_claims_a_new_operation_only_on_an_otherwise_idle_sandbox(
         .expect_created();
         match ahead {
             SandboxAhead::QueuedInBackoff => {
-                sqlx::query(sql!(
-                    "UPDATE public_operations
-                     SET next_attempt_at = NOW() + INTERVAL '5 minutes'
-                     WHERE operation_id = $1"
-                ))
-                .bind(earlier.as_uuid())
-                .execute(&db.pool)
-                .await?;
+                let claim = claim_wakes(&store).await?;
+                if claim.operations.len() != 1 {
+                    return Err("the earlier wake was not claimed".into());
+                }
+                if !pplx_space_public_operation_store::operations::requeue_claimed(
+                    &db.pool,
+                    earlier,
+                    &claim.claim_token,
+                    pplx_space_public_operation_store::operations::Requeue {
+                        progress_message: "waiting for an earlier operation on the same sandbox",
+                        retry_after_secs: 300.0,
+                        count_attempt: false,
+                        undo_first_start: true,
+                    },
+                )
+                .await?
+                {
+                    return Err("the wake's claim was lost".into());
+                }
             }
             SandboxAhead::Finished | SandboxAhead::LiveClaim | SandboxAhead::StaleClaim => {
                 let claim = claim_wakes(&store).await?;
@@ -2008,21 +2019,19 @@ async fn gc_expired_removes_terminal_operations_and_idempotency_records() -> Tes
         .await?
         .expect_created();
 
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET state = $2, gc_after = NOW() - INTERVAL '1 second'
-         WHERE operation_id = $1"
-    ))
-    .bind(terminal_operation.as_uuid())
-    .bind(OperationState::Succeeded.as_str())
-    .execute(&db.pool)
+    crate::test_support::claim_and_finish(
+        &db.pool,
+        terminal_operation,
+        crate::test_support::Finish::Succeeded(serde_json::json!({})),
+    )
     .await?;
-
+    // Backdated: only time passing brings an operation's retention to its end.
     sqlx::query(sql!(
         "UPDATE public_operations
          SET gc_after = NOW() - INTERVAL '1 second'
-         WHERE operation_id IN ($1, $2)"
+         WHERE operation_id IN ($1, $2, $3)"
     ))
+    .bind(terminal_operation.as_uuid())
     .bind(queued_operation.as_uuid())
     .bind(idempotent_operation.as_uuid())
     .execute(&db.pool)
@@ -2114,13 +2123,19 @@ async fn gc_expired_removes_live_idempotency_references_before_operations() -> T
         .await?
         .expect_created();
 
+    crate::test_support::claim_and_finish(
+        &db.pool,
+        operation_id,
+        crate::test_support::Finish::Succeeded(serde_json::json!({})),
+    )
+    .await?;
+    // Backdated: only time passing brings an operation's retention to its end.
     sqlx::query(sql!(
         "UPDATE public_operations
-         SET state = $2, gc_after = NOW() - INTERVAL '1 second'
+         SET gc_after = NOW() - INTERVAL '1 second'
          WHERE operation_id = $1"
     ))
     .bind(operation_id.as_uuid())
-    .bind(OperationState::Succeeded.as_str())
     .execute(&db.pool)
     .await?;
 
@@ -2222,8 +2237,11 @@ async fn create_idempotent_test_operation(
         .await
 }
 
+/// A fork that ended without succeeding reads as failed, not pending. No
+/// writer cancels a fork, so the fork here failed; a canceled or expired one
+/// reads the same way.
 #[tokio::test]
-async fn canceled_fork_operation_is_terminal() -> TestResult {
+async fn failed_fork_operation_is_terminal() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -2231,14 +2249,17 @@ async fn canceled_fork_operation_is_terminal() -> TestResult {
     let actor_id = seed_user(&db.pool, OrgId::from_uuid(org_id)).await?;
     let operation_id = create_fork_operation(&db.pool, OrgId::from_uuid(org_id), actor_id).await?;
 
-    sqlx::query(sql!(
-        "UPDATE public_operations
-             SET state = 'canceled',
-                 terminal_error_json = '{\"message\":\"canceled\"}'::jsonb
-             WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .execute(&db.pool)
+    crate::test_support::claim_and_finish(
+        &db.pool,
+        operation_id,
+        crate::test_support::Finish::Failed(
+            pplx_space_public_operation_store::operations::TerminalError {
+                progress_message: "fork failed",
+                code: "internal",
+                error: serde_json::json!({"message": "fork failed"}),
+            },
+        ),
+    )
     .await?;
 
     let outcome = PublicOperationStore::new(db.pool.clone())
@@ -2247,7 +2268,7 @@ async fn canceled_fork_operation_is_terminal() -> TestResult {
         .ok_or("fork operation was not found")?;
     assert!(
         matches!(outcome, ForkOperationOutcome::Failed { .. }),
-        "canceled fork operations must not remain pending"
+        "failed fork operations must not remain pending"
     );
     Ok(())
 }
@@ -2261,15 +2282,14 @@ async fn completed_fork_result_uses_the_public_operation_contract() -> TestResul
     let actor_id = seed_user(&db.pool, OrgId::from_uuid(org_id)).await?;
     let operation_id = create_fork_operation(&db.pool, OrgId::from_uuid(org_id), actor_id).await?;
 
-    sqlx::query(sql!(
-            "UPDATE public_operations
-             SET state = 'succeeded',
-                 result_json = '{\"type\":\"fork\",\"results\":[{\"sandboxID\":\"sbx_123\"}]}'::jsonb
-             WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .execute(&db.pool)
-        .await?;
+    crate::test_support::claim_and_finish(
+        &db.pool,
+        operation_id,
+        crate::test_support::Finish::Succeeded(
+            serde_json::json!({"type": "fork", "results": [{"sandboxID": "sbx_123"}]}),
+        ),
+    )
+    .await?;
 
     let store = PublicOperationStore::new(db.pool.clone());
     let operation = store
@@ -2303,14 +2323,12 @@ async fn completed_fork_result_accepts_the_legacy_array_shape() -> TestResult {
     let actor_id = seed_user(&db.pool, OrgId::from_uuid(org_id)).await?;
     let operation_id = create_fork_operation(&db.pool, OrgId::from_uuid(org_id), actor_id).await?;
 
-    sqlx::query(sql!(
-        "UPDATE public_operations
-             SET state = 'succeeded',
-                 result_json = '[{\"sandboxID\":\"sbx_legacy\"}]'::jsonb
-             WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .execute(&db.pool)
+    // The prior executor completed a fork with the bare array.
+    crate::test_support::claim_and_finish(
+        &db.pool,
+        operation_id,
+        crate::test_support::Finish::Succeeded(serde_json::json!([{"sandboxID": "sbx_legacy"}])),
+    )
     .await?;
 
     let outcome = PublicOperationStore::new(db.pool.clone())
@@ -2604,30 +2622,44 @@ async fn terminal_fork_failure_scrubs_the_claimed_federated_grant() -> TestResul
 }
 
 #[tokio::test]
-async fn gc_scrubs_canceled_fork_credentials_before_row_retention_expires() -> TestResult {
+async fn gc_scrubs_failed_fork_credentials_before_row_retention_expires() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let org_id = seed_org(&db.pool).await?;
     let actor_id = seed_user(&db.pool, OrgId::from_uuid(org_id)).await?;
     let operation_id = create_fork_operation(&db.pool, OrgId::from_uuid(org_id), actor_id).await?;
-    sqlx::query(sql!(
-        "UPDATE public_operations
-             SET state = 'canceled',
-                 gc_after = NOW() + INTERVAL '1 day',
-                 payload_json = '{
-                   \"version\": \"1\",
-                   \"payload\": {
-                     \"federated_create\": {
-                       \"owner\": {\"issuer\": \"example-issuer\"},
-                       \"service_grant_base64\": \"sensitive-grant\"
-                     }
-                   }
-                 }'::jsonb
-             WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .execute(&db.pool)
+    // No writer cancels a fork. A failed fork is terminal and keeps its
+    // grant, since a failure drops only a create's grant.
+    if !pplx_space_public_operation_store::operations::set_active_fork_payload(
+        &db.pool,
+        OrgId::from_uuid(org_id),
+        operation_id,
+        serde_json::json!({
+            "version": "1",
+            "payload": {
+                "federated_create": {
+                    "owner": {"issuer": "example-issuer"},
+                    "service_grant_base64": "sensitive-grant"
+                }
+            }
+        }),
+    )
+    .await?
+    {
+        return Err("the fork operation is queued".into());
+    }
+    crate::test_support::claim_and_finish(
+        &db.pool,
+        operation_id,
+        crate::test_support::Finish::Failed(
+            pplx_space_public_operation_store::operations::TerminalError {
+                progress_message: "fork failed",
+                code: "internal",
+                error: serde_json::json!({"message": "fork failed"}),
+            },
+        ),
+    )
     .await?;
 
     PublicOperationStore::new(db.pool.clone())
@@ -2710,17 +2742,14 @@ async fn seed_sandbox(
     user_id: UserId,
     org_id: OrgId,
     lifecycle: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes
-             (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
-         VALUES ($1, $2, $3, 'k8s', $4, 1)"
-    ))
-    .bind(id)
-    .bind(user_id)
-    .bind(org_id)
-    .bind(lifecycle)
-    .execute(pool)
+) -> TestResult {
+    crate::test_support::seed_sandbox(
+        pool,
+        crate::test_support::SandboxSeed {
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            ..crate::test_support::SandboxSeed::new(id, user_id, org_id, lifecycle.parse()?)
+        },
+    )
     .await?;
     Ok(())
 }
@@ -2857,12 +2886,8 @@ async fn a_response_reservation_answers_replays_without_repeating_work() -> Test
 
     // A reservation whose work may have happened keeps the key for good,
     // and its replays report the outcome unknown at once, with what it noted.
-    sqlx::query(sql!(
-        "DELETE FROM public_idempotency_records WHERE org_id = $1"
-    ))
-    .bind(org_id)
-    .execute(&db.pool)
-    .await?;
+    // Its retention ends, and the next reservation clears the record.
+    expire_keys(&db.pool, org_id, &[key.as_str()]).await?;
     let ResponseReservation::Reserved(third) = reserve(&same).await? else {
         panic!("an unused key is reserved");
     };
@@ -2989,8 +3014,9 @@ async fn a_renewed_key_binding_survives_a_sweep_that_deletes_by_id() -> TestResu
     Ok(())
 }
 
-/// The sweep rechecks expiry on the row it deletes, so a record that a
-/// writer extends in place while the sweep waits on it is kept.
+/// A binding renewed while the current retention sweep waits on it is kept:
+/// the renewal gives the record a new id, so the waiting delete no longer
+/// matches it.
 #[tokio::test]
 async fn the_retention_sweep_keeps_a_record_renewed_while_it_waits() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(3).await? else {
@@ -3011,16 +3037,22 @@ async fn the_retention_sweep_keeps_a_record_renewed_while_it_waits() -> TestResu
         &db,
         |conn, org_id| {
             Box::pin(async move {
-                sqlx::query(sql!(
-                    "UPDATE public_idempotency_records
-                     SET request_fingerprint = $2,
-                         expires_at = NOW() + INTERVAL '10 minutes'
-                     WHERE org_id = $1 AND idempotency_key = 'key'"
-                ))
-                .bind(org_id)
-                .bind("b".repeat(64))
-                .execute(conn)
+                let key = IdempotencyKey::parse("key").expect("valid key");
+                let fingerprint = RequestFingerprint::parse("b".repeat(64)).expect("valid");
+                let bound = bind_idempotency_key(
+                    conn,
+                    org_id,
+                    &CreatePublicOperationIdempotency {
+                        method: HttpOperationMethod::Post,
+                        path_template: OperationPathTemplate::new(FILE_WRITE),
+                        key: &key,
+                        request_fingerprint: &fingerprint,
+                    },
+                )
                 .await?;
+                if !bound {
+                    return Err(sqlx::Error::Protocol("the renewal did not bind".into()));
+                }
                 Ok(())
             })
         },

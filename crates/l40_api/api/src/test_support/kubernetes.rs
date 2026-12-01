@@ -16,7 +16,6 @@ use pplx_space_accounts::NodeId;
 use pplx_space_node_api_sim::{SandboxRecord, SimState, SimWorkerHarness};
 use pplx_space_node_model::NodeManagedBy;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -244,19 +243,17 @@ pub(crate) async fn insert_live_execution(
     route: RouteIdentity,
 ) -> TestResult<LiveExecution> {
     let route_activation_id = (route == RouteIdentity::Published).then(Uuid::now_v7);
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-              k8s_node_name, state, active, route_activation_id)
-         VALUES ($1, 1, $2, 'space', $3, $4::INET, $5, 'running', TRUE, $6)"
-    ))
-    .bind(sandbox_id)
-    .bind(pod_name(sandbox_id))
-    .bind(pod_uid(sandbox_id))
-    .bind(POD_IP)
-    .bind(WORKER_NODE)
-    .bind(route_activation_id)
-    .execute(pool)
+    seed_running_execution(
+        pool,
+        ExecutionSeed {
+            sandbox_id,
+            generation: 1,
+            pod_name: &pod_name(sandbox_id),
+            pod_uid: Some(&pod_uid(sandbox_id)),
+            k8s_node_name: Some(WORKER_NODE),
+            route_activation_id,
+        },
+    )
     .await?;
     let pod = sandbox_pod(
         &pod_name(sandbox_id),
@@ -270,6 +267,80 @@ pub(crate) async fn insert_live_execution(
         pod,
         route_activation_id,
     })
+}
+
+/// An active execution for [`seed_running_execution`] to record, in the
+/// `space` namespace.
+pub(crate) struct ExecutionSeed<'a> {
+    pub(crate) sandbox_id: SandboxId,
+    pub(crate) generation: i64,
+    pub(crate) pod_name: &'a str,
+    pub(crate) pod_uid: Option<&'a str>,
+    pub(crate) k8s_node_name: Option<&'a str>,
+    /// The attempt whose activation published the execution's route; `None`
+    /// leaves it unpublished.
+    pub(crate) route_activation_id: Option<Uuid>,
+}
+
+/// Record `seed`'s execution as the substrate leaves a running one: claimed
+/// `creating`, its route published by an activation attempt that has since
+/// finished, then running at [`POD_IP`] on its node.
+pub(crate) async fn seed_running_execution(pool: &PgPool, seed: ExecutionSeed<'_>) -> TestResult {
+    use pplx_space_sandbox_store::k8s_executions::{activation_fence, claim, materialize};
+
+    let mut tx = pool.begin().await?;
+    claim::insert_creating_claim(
+        &mut *tx,
+        seed.sandbox_id,
+        seed.generation,
+        seed.pod_name,
+        "space",
+    )
+    .await?
+    .ok_or("the sandbox already has an active execution")?;
+    if let Some(route_activation_id) = seed.route_activation_id {
+        let attempt =
+            pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(route_activation_id);
+        activation_fence::claim_attempt_initializing_route(
+            &mut *tx,
+            seed.sandbox_id,
+            seed.generation,
+            attempt,
+            "started",
+            60,
+        )
+        .await?
+        .ok_or("the activation did not claim the execution")?;
+        if activation_fence::release_finished_attempt(
+            &mut *tx,
+            seed.sandbox_id,
+            seed.generation,
+            attempt,
+        )
+        .await?
+            != 1
+        {
+            return Err("the activation's fence was not released".into());
+        }
+    }
+    if !materialize::record_pod_metadata(
+        &mut *tx,
+        seed.sandbox_id,
+        seed.generation,
+        seed.pod_uid,
+        Some(POD_IP),
+    )
+    .await?
+    {
+        return Err("the pod's metadata was not recorded".into());
+    }
+    if let Some(node_name) = seed.k8s_node_name
+        && !materialize::record_node_name(&mut *tx, seed.sandbox_id, node_name).await?
+    {
+        return Err("the execution's node was not recorded".into());
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The worker node's ready node-api pod, on the simulator's address.
@@ -307,25 +378,23 @@ pub(crate) fn substrate_over_pods(
 /// its id.
 pub(crate) async fn insert_kubernetes_worker_node(pool: &PgPool) -> TestResult<NodeId> {
     let node_id = pplx_space_k8s_node_id::space_k8s_node_id(WORKER_NODE, "worker");
-    pplx_space_node_registration_store::direct::registry::register_node(
-        pool,
-        node_id,
-        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
-            address: Some(POD_IP),
+    let mut tx = pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: WORKER_NODE,
+            uid: &format!("{WORKER_NODE}-uid"),
             role: pplx_space_node_model::NodeRole::Worker,
-            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
-            state: Some("ready"),
-            stamp_heartbeat: false,
+            address: Some(POD_IP),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
         },
+        |_| {},
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(WORKER_NODE)
-    .execute(pool)
-    .await?;
+    tx.commit().await?;
     Ok(node_id)
 }
 

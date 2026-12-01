@@ -31,13 +31,14 @@ async fn create_executor_retries_unpinned_transient_substrate_failure() {
     assert!(pod_creates(&log) > 0, "{result:?}");
 }
 
-/// Seeds the reserved warm-pool slot behind an admitted create, in `state`.
+/// Seeds the warm-pool slot an admitted create claimed for `sandbox_id`, as
+/// the pool leaves it: warmed, ready, then claimed under `claim_id`. Returns
+/// the create's claim.
 async fn insert_reserved_pool_slot(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    claim: CreateSandboxPoolClaim,
-    state: &str,
-) -> TestResult {
+    claim_id: Uuid,
+) -> TestResult<CreateSandboxPoolClaim> {
     // A `seed` template already registered is kept.
     pplx_space_template_store::templates::insert_if_absent(
         pool,
@@ -52,8 +53,11 @@ async fn insert_reserved_pool_slot(
         },
     )
     .await?;
+    let content_hash = pplx_space_content_digest::ContentHash::new(
+        pplx_space_content_digest::Digest::sha256([0xad; 32]),
+    );
     let release_id =
-        crate::test_support::insert_release(pool, "seed", "sha256:admitted-pool").await?;
+        crate::test_support::insert_release(pool, "seed", &content_hash.to_string()).await?;
     let mut tx = pool.begin().await?;
     let config_id = pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
         &mut *tx,
@@ -72,28 +76,41 @@ async fn insert_reserved_pool_slot(
         },
     )
     .await?;
-    tx.commit().await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_slots (
-             id, config_id, template_release_id, reserved_sandbox_id, template_name,
-             content_hash, vcpu, memory_mib, pod_name, pod_namespace, pod_uid,
-             pod_ip, k8s_node_name, state, claim_id, ready_at, claimed_at
-         )
-         VALUES (
-             $1, $2, $3, $4, 'seed', 'sha256:admitted-pool', 4, 2048,
-             'space-sbx-admitted-g1', 'space', 'admitted-pod-uid',
-             '192.0.2.1'::inet, 'worker-1', $5, $6, NOW(), NOW()
-         )"
-    ))
-    .bind(claim.pool_slot_id)
-    .bind(config_id)
-    .bind(release_id)
-    .bind(sandbox_id)
-    .bind(state)
-    .bind(claim.claim_id)
-    .execute(pool)
+    let store = pplx_space_cluster_pool::WarmPoolStore::new(pplx_space_postgres_pool::Db::from(
+        pool.clone(),
+    ));
+    let vcpu = pplx_space_execution_spec::VcpuCount::try_from_u32(4)?;
+    let memory = pplx_space_byte_size::MemorySize::mib(2048)?;
+    let slot = pplx_space_cluster_pool::WarmPoolStore::insert_warming_slot_tx(
+        &mut *tx,
+        pplx_space_cluster_pool::NewPoolSlot {
+            config_id,
+            template_release_id: release_id,
+            reserved_sandbox_id: sandbox_id,
+            template_name: &pplx_space_template_model::TemplateName::parse("seed")?,
+            content_hash,
+            vcpu,
+            memory,
+            pod_name: "space-sbx-admitted-g1",
+            pod_namespace: "space",
+        },
+    )
     .await?;
-    Ok(())
+    tx.commit().await?;
+    store
+        .mark_slot_ready(slot.id, "admitted-pod-uid", "192.0.2.1", "worker-1")
+        .await?;
+    let mut tx = pool.begin().await?;
+    let claimed = pplx_space_cluster_pool::WarmPoolStore::claim_ready_slot(
+        &mut *tx, release_id, vcpu, memory, "space", claim_id, false,
+    )
+    .await?
+    .ok_or("the ready slot was not claimed")?;
+    tx.commit().await?;
+    Ok(CreateSandboxPoolClaim {
+        claim_id,
+        pool_slot_id: claimed.id,
+    })
 }
 
 /// With the reserved slot still `claimed`, the outcome is the same as on
@@ -123,8 +140,8 @@ async fn admitted_create_re_execution_after_success_does_not_create_again() -> T
         },
     )
     .await?;
-    let claim = admitted_pool_claim();
-    insert_reserved_pool_slot(&db.pool, sandbox_id, claim, "claimed").await?;
+    let claim =
+        insert_reserved_pool_slot(&db.pool, sandbox_id, admitted_pool_claim().claim_id).await?;
     let executor = CreateSandboxOperationExecutor::new(
         db.pool.clone(),
         SandboxController::new(kubernetes(substrate_with_store(db.pool.clone()))),

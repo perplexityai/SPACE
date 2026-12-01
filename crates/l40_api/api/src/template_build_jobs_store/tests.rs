@@ -18,16 +18,10 @@ async fn store_fixture() -> TestDbResult<StoreFixture> {
     let store = TemplateBuildJobsStore::new(db.pool.clone());
     let builder_nodes = [NodeId::new(), NodeId::new()];
     for (index, node_id) in builder_nodes.iter().enumerate() {
-        pplx_space_node_registration_store::direct::registry::register_node(
+        crate::test_support::register_k8s_builder(
             &db.pool,
             *node_id,
-            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
-                address: Some(&format!("10.0.0.{}", index + 1)),
-                role: pplx_space_node_model::NodeRole::Builder,
-                managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
-                state: Some("ready"),
-                stamp_heartbeat: false,
-            },
+            &format!("10.0.0.{}", index + 1),
         )
         .await?;
     }
@@ -192,11 +186,13 @@ async fn deleting_builder_node_keeps_job_for_unpinned_fallback(
         )
         .await?;
 
-    // The builder has no `node_k8s` row, drain or sandboxes: an orphan.
+    // The builder has no drain or sandboxes: an orphan.
     if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
         &fixture.db.pool,
         fixture.builder_nodes[0],
-        None,
+        Some(&crate::test_support::k8s_builder_uid(
+            fixture.builder_nodes[0],
+        )),
     )
     .await?
     {
@@ -225,6 +221,7 @@ async fn job_writes_preserve_owner_and_legacy_nulls(
         .store
         .record_build_spec(TEST_ORG, &name, "owned", BuildSpec::default())
         .await?;
+    // A build an older release recorded before jobs carried an owner.
     sqlx::query(sql!(
         "INSERT INTO template_build_jobs (template_id, build_id) VALUES ($1, 'legacy')"
     ))
@@ -328,15 +325,45 @@ async fn build_reads_enforce_known_owners_and_preserve_legacy_builds(
     let fixture = store_fixture.await?;
     let name = template_name();
     let job = BuildRunId::new();
-    sqlx::query(sql!(
-        "INSERT INTO template_build_jobs (template_id, build_id, daemon_job_id, cpu_count, org_id)
-         VALUES ($1, 'build', $2, 4, $3)"
-    ))
-    .bind(name.as_str())
-    .bind(job.to_string())
-    .bind(owner.map(uuid::Uuid::from_u128))
-    .execute(&fixture.db.pool)
-    .await?;
+    match owner {
+        Some(owner) => {
+            let owner = OrgId::from_uuid(uuid::Uuid::from_u128(owner));
+            fixture
+                .store
+                .record_build_spec(
+                    owner,
+                    &name,
+                    "build",
+                    BuildSpec {
+                        cpu_count: Some(4),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            fixture
+                .store
+                .record_accepted_build(
+                    owner,
+                    &name,
+                    Some("build"),
+                    job,
+                    None,
+                    BuilderPinnedGrants::default(),
+                )
+                .await?;
+        }
+        // A build an older release recorded before jobs carried an owner.
+        None => {
+            sqlx::query(sql!(
+                "INSERT INTO template_build_jobs (template_id, build_id, daemon_job_id, cpu_count)
+                 VALUES ($1, 'build', $2, 4)"
+            ))
+            .bind(name.as_str())
+            .bind(job.to_string())
+            .execute(&fixture.db.pool)
+            .await?;
+        }
+    }
     let caller = OrgId::from_uuid(uuid::Uuid::from_u128(caller));
 
     let read_job = fixture.store.lookup_build(caller, &name, "build").await?;
@@ -373,13 +400,14 @@ async fn new_create_old_submit_new_poll_preserves_in_flight_build(
             },
         )
         .await?;
-    let old_spec: Option<i32> = sqlx::query_scalar(sql!(
-        "SELECT cpu_count FROM template_build_jobs WHERE template_id = $1 AND build_id = 'build'"
-    ))
-    .bind(name.as_str())
-    .fetch_one(&fixture.db.pool)
-    .await?;
+    let old_spec = fixture
+        .store
+        .lookup_build_spec(TEST_ORG, &name, "build")
+        .await?
+        .ok_or("the build's spec is recorded")?
+        .cpu_count;
 
+    // The submit of a release from before jobs carried an owner.
     sqlx::query(sql!(
         "INSERT INTO template_build_jobs (template_id, build_id, daemon_job_id)
          VALUES ($1, 'build', $2)
@@ -412,6 +440,7 @@ async fn legacy_build_reads_respect_a_registered_template_owner(
     let fixture = store_fixture.await?;
     let name = template_name();
     insert_owned_template(&fixture.db.pool, &name).await?;
+    // A build an older release recorded before jobs carried an owner.
     sqlx::query(sql!(
         "INSERT INTO template_build_jobs (template_id, build_id, daemon_job_id) VALUES ($1, 'legacy', $2)"
     )).bind(name.as_str()).bind(BuildRunId::new().to_string()).execute(&fixture.db.pool).await?;
@@ -446,11 +475,15 @@ async fn system_publication_grants_are_per_submission_and_swept_when_stale(
     let fixture = store_fixture.await?;
     let pool = &fixture.db.pool;
     let seed = TemplateName::parse("seed").unwrap();
+    let stale = pplx_space_accounts::SystemPublicationGrantId::new();
+    pplx_space_template_store::publication_grants::insert_system(pool, stale, &seed).await?;
+    // Backdated past the longest validity: only time passing ages a grant.
     sqlx::query(sql!(
-        "INSERT INTO template_system_publication_grants (id, template_name, granted_at)
-         VALUES ($1, 'seed', NOW() - INTERVAL '8 days')"
+        "UPDATE template_system_publication_grants
+         SET granted_at = NOW() - INTERVAL '8 days'
+         WHERE id = $1"
     ))
-    .bind(uuid::Uuid::now_v7())
+    .bind(stale.as_uuid())
     .execute(pool)
     .await?;
 
@@ -490,20 +523,17 @@ async fn tenant_publication_grants_are_per_submission_and_pinned_to_their_builde
     let fixture = store_fixture.await?;
     let pool = &fixture.db.pool;
     let name = template_name();
+    // `TEST_ORG` is the database's seeded org.
+    let stale = pplx_space_accounts::TenantPublicationGrantId::new();
+    pplx_space_template_store::publication_grants::insert_tenant(pool, stale, &name, TEST_ORG)
+        .await?;
+    // Backdated past the longest validity: only time passing ages a grant.
     sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, 'grant-org', 'grant-org')
-         ON CONFLICT (id) DO NOTHING"
+        "UPDATE template_tenant_publication_grants
+         SET granted_at = NOW() - INTERVAL '8 days'
+         WHERE id = $1"
     ))
-    .bind(TEST_ORG.as_uuid())
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_tenant_publication_grants (id, template_name, org_id, granted_at)
-         VALUES ($1, $2, $3, NOW() - INTERVAL '8 days')"
-    ))
-    .bind(uuid::Uuid::now_v7())
-    .bind(name.as_str())
-    .bind(TEST_ORG.as_uuid())
+    .bind(stale.as_uuid())
     .execute(pool)
     .await?;
 
