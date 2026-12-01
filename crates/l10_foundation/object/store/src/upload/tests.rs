@@ -532,12 +532,14 @@ async fn prefetch_keeps_producer_running_without_exceeding_upload_concurrency() 
         read: read.clone(),
     };
     let task_budget = budget.clone();
+    let source = UploadSource::new(reader, async { Ok(()) }, CancellationToken::new());
+    let slots = source.slots.clone();
     let job = tokio::spawn(async move {
         store()
             .put_stream(
                 &credentials(),
                 target(&endpoint),
-                UploadSource::new(reader, async { Ok(()) }, CancellationToken::new()),
+                source,
                 task_budget,
                 StreamingUploadOptions::new(PART, 1, (3 * PART) as u64).unwrap(),
             )
@@ -551,11 +553,23 @@ async fn prefetch_keeps_producer_running_without_exceeding_upload_concurrency() 
     })
     .await
     .expect("the next part must fill while the first request is blocked");
+    // The second request would reach the server only after the client hashes
+    // and sends it, so wait for the uploader to decide on the filled part:
+    // either it waits for the busy slot or it starts a second request.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while slots.waits.load(Ordering::SeqCst) == 0 && slots.peak.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the filled part must wait for a slot or start a request");
     assert_eq!(
-        server.recorded.lock().unwrap().requests.len(),
+        slots.peak.load(Ordering::SeqCst),
         1,
         "prefetch must not increase request concurrency"
     );
+    assert_eq!(slots.waits.load(Ordering::SeqCst), 1);
+    assert_eq!(server.recorded.lock().unwrap().requests.len(), 1);
     assert_eq!(read.load(Ordering::SeqCst), 2 * PART);
     assert_eq!(budget.permits.available_permits(), 0);
     server.release.add_permits(3);

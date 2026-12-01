@@ -8,6 +8,8 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
@@ -152,6 +154,19 @@ pub struct UploadSource {
     joined: bool,
     cancel: CancellationToken,
     _cancel_on_drop: DropGuard,
+    #[cfg(test)]
+    slots: Arc<RequestSlots>,
+}
+
+/// What the multipart loop did with its request slots, so a test can assert
+/// on the uploader's own concurrency rather than on what reached a server.
+#[cfg(test)]
+#[derive(Default)]
+struct RequestSlots {
+    /// Most part requests in flight at once.
+    peak: AtomicUsize,
+    /// Filled parts that waited for a request slot before starting.
+    waits: AtomicUsize,
 }
 
 impl UploadSource {
@@ -166,6 +181,8 @@ impl UploadSource {
             joined: false,
             _cancel_on_drop: cancel.clone().drop_guard(),
             cancel,
+            #[cfg(test)]
+            slots: Arc::default(),
         }
     }
 
@@ -420,6 +437,10 @@ impl S3ObjectStore {
         let mut next_number = 2;
         let mut completed = Vec::new();
         in_flight.push(self.upload_stream_part(creds, target, upload_id, 1, first));
+        #[cfg(test)]
+        let slots = Arc::clone(&source.slots);
+        #[cfg(test)]
+        slots.peak.fetch_max(in_flight.len(), Ordering::SeqCst);
         while !eof {
             // Fill the next budgeted part while existing requests run. Waiting
             // for an upload slot before reading would unnecessarily stop the
@@ -439,6 +460,8 @@ impl S3ObjectStore {
             eof = part.eof;
             if !part.body.is_empty() {
                 if in_flight.len() >= options.concurrency {
+                    #[cfg(test)]
+                    slots.waits.fetch_add(1, Ordering::SeqCst);
                     completed.push(in_flight.next().await.expect("in-flight part")?);
                 }
                 total += part.body.len() as u64;
@@ -449,6 +472,8 @@ impl S3ObjectStore {
                     next_number,
                     part,
                 ));
+                #[cfg(test)]
+                slots.peak.fetch_max(in_flight.len(), Ordering::SeqCst);
                 next_number += 1;
             }
         }
