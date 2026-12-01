@@ -189,7 +189,7 @@ fn regular_file(parent: &File, name: &str) -> io::Result<File> {
 
 fn copy_file(source: &File, parent: &File, name: &str, gid: u32) -> io::Result<()> {
     let output = new_file(parent, name)?;
-    crate::contained_copy::copy_on_descriptors(source, &output, source.metadata()?.len())?;
+    pplx_space_file_io::reflink::copy_on_descriptors(source, &output, source.metadata()?.len())?;
     permissions(&output, gid, 0o660)?;
     output.sync_all()
 }

@@ -7301,6 +7301,7 @@ dependencies = [
  "pplx-space-node-mgr-store",
  "pplx-space-node-runtime-core",
  "pplx-space-node-status-store",
+ "pplx-space-nofollow-fs",
  "pplx-space-observability",
  "pplx-space-postgres-pool",
  "pplx-space-rpc-auth",
@@ -7715,6 +7716,19 @@ dependencies = [
  "sqlx",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-nofollow-fs"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "pplx-space-file-io",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
 ]
 
 [[package]]
