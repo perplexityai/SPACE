@@ -26,34 +26,46 @@ use pplx_space_internal_api_server::{
     publish_sandbox_states, publish_sandbox_states_with_retirement,
 };
 use pplx_space_net_common::proto::NetworkPolicySource;
-use pplx_space_node_model::NodeRole;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
 use pplx_space_node_registration_store::K8sNodeRegistration;
 use pplx_space_node_template_inventory_store::node_template_builds;
 use pplx_space_policy_authority::PolicyAuthority;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{
-    AbandonedRestoreRetirement, AutoLifecycleDeleteReceiptId, SandboxActivationAttemptId,
-    SandboxId, SandboxLifecycle, SandboxQuarantineHistoryAction, SandboxQuarantineNextAction,
-    SandboxQuarantineReasonCode, SandboxQuarantineSource,
+    AbandonedRestoreRetirement, AutoLifecycleDeleteReceiptId, ExecutionGeneration, RouteGeneration,
+    SandboxActivationAttemptId, SandboxId, SandboxLifecycle, SandboxQuarantineHistoryAction,
+    SandboxQuarantineNextAction, SandboxQuarantineReasonCode, SandboxQuarantineSource,
+    SandboxRouteIdentity,
 };
-use pplx_space_sandbox_quarantine_store::{active_quarantine, quarantine_history};
+use pplx_space_sandbox_quarantine_store::{
+    active_quarantine, published_quarantine, quarantine_history,
+};
 use pplx_space_sandbox_store::debug_reads::{self, ExecutionRow, SandboxDebugRecord};
 use pplx_space_sandbox_store::k8s_executions::activation_fence::{
     AttemptOwner, claim_attempt_adopting_legacy_route, claim_attempt_with_published_route,
     lock_attempt_owner, publish_acknowledged_legacy_route,
 };
+use pplx_space_sandbox_store::port_exposures::ApplyStateReport;
+use pplx_space_sandbox_teardown::direct::observed_publication::{
+    PublishedObservedState, write_published_observed_states,
+};
 use pplx_space_sandbox_teardown::direct::observed_reads;
 use pplx_space_sandbox_teardown::observed_states::{self, ObservedStateWithNode};
+use pplx_space_sandbox_teardown::observed_status::{self, ObservedStatusKey};
 use pplx_space_snapshot_model::{
     ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
 };
-use pplx_space_snapshot_store::NewSnapshot;
+use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
 use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{
     FACET_NETWORK_POLICY, FACET_SANDBOX_DESIRED_STATE, NetworkPolicyTarget,
     SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY, SANDBOX_FAILURE_EPISODE_KEY,
     SANDBOX_FAILURE_EXECUTION_GENERATION_KEY, SANDBOX_LOCAL_SUSPEND_KEY,
 };
+use pplx_space_template_model::{
+    TemplateDesiredState, TemplateId, TemplateName, TemplateVisibility,
+};
+use pplx_space_template_store::templates::{self, NewTemplate};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use tonic::Request;
@@ -106,6 +118,40 @@ async fn insert_ready_legacy_suspend_snapshot(
             ExactStorageUri::parse(LEGACY_SUSPEND_SNAPSHOT_URI)?,
         )
         .with_source_node_id(Some(node_id)),
+    )
+    .await?;
+    Ok(snapshot_id)
+}
+
+/// Register a full suspend snapshot of `local_artifact_id` in `failed`,
+/// stamped now: the row a failed upload of that artifact leaves (a node's
+/// backup registers it `creating` and finalizes it `failed`).
+async fn insert_failed_suspend_snapshot(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    local_artifact_id: LocalArtifactId,
+) -> TestResult<SnapshotId> {
+    let snapshot_id = SnapshotId::new();
+    register_snapshot(
+        pool,
+        NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            SnapshotKind::Full,
+            SnapshotState::Failed,
+            OrgId::from_uuid(TEST_ORG_ID),
+            ExactStorageUri::parse(&format!(
+                "s3://space-test/failed-{snapshot_id}?region=us-east-1"
+            ))?,
+        )
+        .with_source_node_id(Some(node_id))
+        .with_artifact(SnapshotArtifact::new(
+            Some(local_artifact_id),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+            None,
+        )?),
     )
     .await?;
     Ok(snapshot_id)
@@ -383,14 +429,14 @@ async fn sandbox_activity_at(
     Option<time::OffsetDateTime>,
     Option<time::OffsetDateTime>,
 )> {
-    Ok(sqlx::query_as(
-        "SELECT last_used_at, last_access_at, last_command_at
-         FROM sandboxes
-         WHERE id = $1",
-    )
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let sandbox = pplx_space_sandbox_store::direct::sandbox_listing::by_id(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?;
+    Ok((
+        sandbox.last_used_at,
+        sandbox.last_access_at,
+        sandbox.last_command_at,
+    ))
 }
 
 async fn sandbox_updated_at(
@@ -405,12 +451,6 @@ async fn observed_state(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Obse
     Ok(observed_states::get_with_node(pool, sandbox_id)
         .await?
         .ok_or_else(|| format!("sandbox {sandbox_id} has no observed state"))?)
-}
-
-/// Whether `at` falls in the second `'2026-01-01 00:00:00+00'`, the
-/// `updated_at` these tests freeze an observed row at before republishing.
-fn at_frozen_observed_second(at: time::OffsetDateTime) -> bool {
-    at.unix_timestamp() == 1_767_225_600
 }
 
 /// The spaced version the sandbox's observed state stores; a missing state
@@ -436,38 +476,131 @@ async fn network_policy_facet_count(
     node_id: NodeId,
     sandbox_id: SandboxId,
 ) -> TestResult<i64> {
+    observed_status_rows(
+        pool,
+        node_id,
+        FACET_NETWORK_POLICY,
+        &NetworkPolicyTarget::sandbox(sandbox_id).as_element_string(),
+    )
+    .await
+}
+
+/// How many `node_facet_observed_status` rows `node_id` has for `facet` and
+/// `element`: the keys of that node's facet up to `element`, through the
+/// observed-status sweep's key scan, counted where the whole key matches.
+async fn observed_status_rows(
+    pool: &PgPool,
+    node_id: NodeId,
+    facet: &str,
+    element: &str,
+) -> TestResult<i64> {
+    const LIMIT: i64 = 1_000;
+    let key = |element: &str| ObservedStatusKey {
+        node_id,
+        facet: facet.to_owned(),
+        element: element.to_owned(),
+    };
+    let target = key(element);
+    let keys = observed_status::keys_in_window(pool, &key(""), &target, LIMIT).await?;
+    if keys.len() as i64 >= LIMIT {
+        return Err(format!("node {node_id} has {LIMIT} or more {facet} keys").into());
+    }
+    Ok(keys
+        .iter()
+        .filter(|candidate| **candidate == target)
+        .count() as i64)
+}
+
+/// When `node_id`'s `facet` row for `element` was last written; a missing
+/// row is a fixture error.
+async fn facet_updated_at(
+    pool: &PgPool,
+    node_id: NodeId,
+    facet: &str,
+    element: &str,
+) -> TestResult<time::OffsetDateTime> {
     Ok(sqlx::query_scalar(
-        "SELECT COUNT(*)
+        "SELECT updated_at
          FROM node_facet_observed_status
          WHERE node_id = $1
            AND facet = $2
            AND element = $3",
     )
     .bind(node_id)
-    .bind(FACET_NETWORK_POLICY)
-    .bind(NetworkPolicyTarget::sandbox(sandbox_id).as_element_string())
+    .bind(facet)
+    .bind(element)
     .fetch_one(pool)
     .await?)
 }
 
-async fn set_sandbox_updated_at_for_test(
+/// Re-open the sandbox's quarantine episode under the same quarantine id with
+/// `reason_code`, through the published-state writer's episode upsert, which
+/// also re-stamps `entered_at` and resets its schedule, attempts and claim;
+/// fail unless the episode now carries the reason.
+async fn set_quarantine_reason(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    updated_at: time::OffsetDateTime,
+    reason_code: &str,
 ) -> TestResult {
-    let mut tx = pool.begin().await?;
-    sqlx::query("ALTER TABLE sandboxes DISABLE TRIGGER sandboxes_set_updated_at")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE sandboxes SET updated_at = $2 WHERE id = $1")
-        .bind(sandbox_id)
-        .bind(updated_at)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("ALTER TABLE sandboxes ENABLE TRIGGER sandboxes_set_updated_at")
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    let episode = active_quarantine(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no quarantine episode"))?;
+    let node_id = episode
+        .last_observed_node_id
+        .ok_or_else(|| format!("sandbox {sandbox_id}'s episode names no node"))?;
+    published_quarantine::upsert_states(
+        pool,
+        node_id,
+        episode.next_action.parse::<SandboxQuarantineNextAction>()?,
+        serde_json::json!([{
+            "sandbox_id": sandbox_id,
+            "from_lifecycle": episode.entered_from_lifecycle,
+            "failure_reason": episode.reason_message,
+            "source": episode.source,
+            "reason_code": reason_code,
+            "quarantine_id": episode.quarantine_id,
+        }]),
+    )
+    .await?;
+    let stored = active_quarantine(pool, sandbox_id)
+        .await?
+        .map(|episode| episode.reason_code);
+    if stored.as_deref() != Some(reason_code) {
+        return Err(format!("sandbox {sandbox_id}'s episode reads {stored:?}").into());
+    }
+    Ok(())
+}
+
+/// Record, as `node_id`'s publication does, a command run on the sandbox a
+/// second after `snapshot_id` was taken; fail unless the row now carries it.
+async fn record_command_after_snapshot(
+    pool: &PgPool,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+    snapshot_id: SnapshotId,
+) -> TestResult {
+    let snapshot = pplx_space_snapshot_store::get(pool, snapshot_id)
+        .await?
+        .ok_or_else(|| format!("snapshot {snapshot_id} has no row"))?;
+    let commanded_at = time::OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(snapshot.timestamp().as_microsecond()) * 1_000,
+    )? + time::Duration::seconds(1);
+    pplx_space_sandbox_store::ingest::advance_published_activity(
+        pool,
+        node_id,
+        serde_json::json!([{
+            "sandbox_id": sandbox_id,
+            "last_command_at": commanded_at
+                .format(&time::format_description::well_known::Rfc3339)?,
+        }]),
+    )
+    .await?;
+    let (_, _, last_command_at) = sandbox_activity_at(pool, sandbox_id).await?;
+    if last_command_at != Some(commanded_at) {
+        return Err(
+            format!("sandbox {sandbox_id} records a command at {last_command_at:?}").into(),
+        );
+    }
     Ok(())
 }
 
@@ -531,6 +664,34 @@ async fn claim_legacy_resident_attempt(
     Ok(())
 }
 
+/// Claim the active execution at `generation`, which already carries a
+/// published route, for `attempt` toward `started`, leased for `lease_secs`
+/// from now (a negative lease has already run out), as a later activation
+/// does; fail unless the claim took.
+async fn claim_published_route_attempt(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    generation: i64,
+    attempt: Uuid,
+    lease_secs: i64,
+) -> TestResult {
+    let mut tx = Db::from(pool.clone()).begin().await?;
+    let claimed = claim_attempt_with_published_route(
+        &mut tx,
+        sandbox_id,
+        generation,
+        SandboxActivationAttemptId::from_uuid(attempt),
+        "started",
+        lease_secs,
+    )
+    .await?;
+    tx.commit().await?;
+    if claimed != Some(attempt) {
+        return Err(format!("attempt {attempt} did not claim sandbox {sandbox_id}").into());
+    }
+    Ok(())
+}
+
 /// Publish `attempt` as the route of the legacy resident it claimed, as the
 /// API does once the node acknowledged the Wake; fail unless it published.
 /// The resident's pod is the one [`insert_k8s_execution`] records.
@@ -551,6 +712,169 @@ async fn publish_legacy_resident_route(
     if published != Some(attempt) {
         return Err(format!("attempt {attempt} published no route for {sandbox_id}").into());
     }
+    Ok(())
+}
+
+/// Store a Direct route for `sandbox_id` on `node_id`, at route generation 1
+/// and `execution_generation`, as a Direct activation does; fail unless it
+/// was stored.
+async fn store_direct_route(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    execution_generation: i64,
+    activation_attempt_id: SandboxActivationAttemptId,
+) -> TestResult {
+    let identity = SandboxRouteIdentity::try_new(
+        sandbox_id,
+        RouteGeneration::new(1)?,
+        node_id,
+        NodeManagedBy::Space,
+        ExecutionGeneration::new(execution_generation)?,
+        activation_attempt_id,
+        None,
+    )?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
+    let stored =
+        pplx_space_direct_store::route_identities::store_unless_newer(&mut tx, &identity).await?;
+    tx.commit().await?;
+    if !stored {
+        return Err(format!("sandbox {sandbox_id} kept a newer route").into());
+    }
+    Ok(())
+}
+
+/// Move a `started` sandbox on `node_id` to an evacuation's `restoring`,
+/// marked to come back `started`, as a forced drain of the node does: the
+/// drain claims and commits its suspend and claims the restore. The node is
+/// undrained again afterwards, so only the marker remains.
+async fn restore_as_evacuation(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    use pplx_space_node_registration_store::drain_write::{
+        DrainColumnsUpdate, update_drain_columns,
+    };
+    let drain = |phase, drain_mode| DrainColumnsUpdate {
+        phase,
+        set_started_at: phase.is_some(),
+        clear_started_at: phase.is_none(),
+        terminate_decrement_capacity: None,
+        drain_mode,
+    };
+    if !update_drain_columns(
+        pool,
+        node_id,
+        drain(
+            Some("draining"),
+            Some(pplx_space_node_model::NodeDrainMode::Forced),
+        ),
+    )
+    .await?
+    {
+        return Err(format!("node {node_id} has no row to drain").into());
+    }
+    if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
+        pool,
+        sandbox_id,
+        node_id,
+        SandboxLifecycle::Started,
+    )
+    .await?
+    {
+        return Err(format!("the drain did not claim sandbox {sandbox_id}").into());
+    }
+    pplx_space_sandbox_store::drain::commit_evacuation_suspend(pool, sandbox_id).await?;
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
+        pool,
+        sandbox_id,
+        ACTIVATION_ATTEMPT_LEASE_SECS,
+        ACTIVATION_ATTEMPT_LEASE_SECS,
+        Some(SandboxLifecycle::Started),
+    )
+    .await?
+    .ok_or_else(|| format!("the drain did not claim sandbox {sandbox_id}'s restore"))?;
+    if !update_drain_columns(pool, node_id, drain(None, None)).await? {
+        return Err(format!("node {node_id} has no row to undrain").into());
+    }
+    Ok(())
+}
+
+/// Seed `sandbox_id` `started` on `handoff_node_id` with a running execution
+/// at generation 7, record the local suspend handoff that node publishes for
+/// it, and move it to `restoring` through a forced drain's evacuation, its
+/// restore's pod placed on `restore_node_id`. Returns the handoff member the
+/// node's desired-state row holds.
+async fn restore_after_local_suspend_handoff(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    handoff_node_id: NodeId,
+    restore_node_id: NodeId,
+) -> TestResult<serde_json::Value> {
+    insert_active_sandbox(pool, sandbox_id, handoff_node_id, "started").await?;
+    insert_k8s_execution(pool, sandbox_id, 7, "running", Some("100.64.0.7")).await?;
+    let local_artifact_id = LocalArtifactId::new();
+    observed_status::record_local_suspend_handoffs(
+        pool,
+        handoff_node_id,
+        &serde_json::json!([{
+            "sandbox_id": sandbox_id,
+            "status": "suspended",
+            "published_lifecycle": "suspended",
+            "execution_generation": 7,
+            "pod_uid": "pod-uid-7",
+            "current_local_artifact_id": local_artifact_id,
+            "current_local_artifact_kind": "full",
+            "current_local_artifact_origin": "suspend",
+        }]),
+        FACET_SANDBOX_DESIRED_STATE,
+        SANDBOX_LOCAL_SUSPEND_KEY,
+    )
+    .await?;
+    restore_as_evacuation(pool, sandbox_id, handoff_node_id).await?;
+    if restore_node_id != handoff_node_id {
+        let mut tx = Db::from(pool.clone()).begin().await?;
+        pplx_space_sandbox_store::wake::record_pod_node_placement(
+            &mut tx,
+            sandbox_id,
+            restore_node_id,
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    if observed_status_rows(
+        pool,
+        handoff_node_id,
+        FACET_SANDBOX_DESIRED_STATE,
+        &sandbox_id.to_string(),
+    )
+    .await?
+        != 1
+    {
+        return Err(format!("node {handoff_node_id} recorded no handoff for {sandbox_id}").into());
+    }
+    Ok(serde_json::json!({
+        "execution_generation": 7,
+        "pod_uid": "pod-uid-7",
+        "local_artifact_id": local_artifact_id,
+    }))
+}
+
+/// Move a `suspended` sandbox to `restoring` under a user restore's lease,
+/// with no execution-ownership window, so an execution created just before
+/// doesn't block the claim as it would a wake's; fail unless the claim took.
+async fn claim_user_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(
+        pool,
+        sandbox_id,
+        ACTIVATION_ATTEMPT_LEASE_SECS,
+        Uuid::now_v7(),
+        0,
+        None,
+    )
+    .await?
+    .ok_or_else(|| format!("sandbox {sandbox_id}'s restore was not claimed"))?;
     Ok(())
 }
 
@@ -689,36 +1013,37 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     .await?;
     assert!(!has_episode);
 
+    // A Direct sandbox whose route names the publishing node while its row
+    // still names the node it ran on before.
     let stale_sandbox_node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, stale_sandbox_node_id).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET managed_by = 'space', active_node_id = $2
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(stale_sandbox_node_id)
-    .execute(&db.pool)
+    let direct_sandbox_id = SandboxId::new();
+    insert_active_sandbox_with_managed_by(
+        &db.pool,
+        direct_sandbox_id,
+        stale_sandbox_node_id,
+        "failed",
+        "space",
+    )
     .await?;
     let direct_attempt_id = SandboxActivationAttemptId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id, route_generation, current_node_id, substrate_kind,
-             execution_generation, activation_attempt_id
-         ) VALUES ($1, 1, $2, 'space', 9, $3)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(direct_attempt_id.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    store_direct_route(&db.pool, direct_sandbox_id, node_id, 9, direct_attempt_id).await?;
 
-    let mut direct_failed = published_sandbox_state(sandbox_id, "failed");
+    let mut direct_failed = published_sandbox_state(direct_sandbox_id, "failed");
     direct_failed.execution_generation = Some(9);
     direct_failed.activation_attempt_id = Some(direct_attempt_id.to_string());
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(&mut tx, node_id, &[direct_failed.clone()]).await?;
     tx.commit().await?;
+    // Recover and fail again, so the episode read below is recorded into the
+    // desired-state row the first failure created and the recovery kept.
+    let mut direct_recovered = direct_failed.clone();
+    direct_recovered.status = Some("started".to_string());
+    for state in [direct_recovered, direct_failed.clone()] {
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[state]).await?;
+        tx.commit().await?;
+    }
 
     let (direct_generation, observed_attempt): (Option<i64>, Option<String>) =
         sqlx::query_as(sql!(
@@ -729,7 +1054,7 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
         ))
         .bind(node_id)
         .bind(FACET_SANDBOX_DESIRED_STATE)
-        .bind(sandbox_id.to_string())
+        .bind(direct_sandbox_id.to_string())
         .bind(SANDBOX_FAILURE_EPISODE_KEY)
         .bind(SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
         .bind(SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY)
@@ -737,7 +1062,7 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
         .await?;
     assert_eq!(direct_generation, Some(9));
     assert_eq!(observed_attempt, Some(direct_attempt_id.to_string()));
-    let direct_status = observed_state(&db.pool, sandbox_id).await?.status;
+    let direct_status = observed_state(&db.pool, direct_sandbox_id).await?.status;
     assert_eq!(direct_status.as_deref(), Some("failed"));
 
     direct_failed.status = Some("started".to_string());
@@ -752,7 +1077,7 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     ))
     .bind(node_id)
     .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
+    .bind(direct_sandbox_id.to_string())
     .bind(SANDBOX_FAILURE_EPISODE_KEY)
     .fetch_one(&db.pool)
     .await?;
@@ -769,19 +1094,10 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     let sandbox_id = SandboxId::new();
     let local_quarantine_id = Uuid::now_v7();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
-    sqlx::query(
-        "INSERT INTO node_facet_observed_status (
-             node_id, facet, element, observed_generation, observed_payload,
-             observed_at, updated_at
-         )
-         VALUES ($1, $2, $3, 42, '{\"other\": {\"value\": 1}}'::JSONB, NOW(), NOW())",
-    )
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .execute(&db.pool)
-    .await?;
+    // The node's desired-state row already holds a local suspend handoff
+    // from before the restore.
+    let handoff =
+        restore_after_local_suspend_handoff(&db.pool, sandbox_id, node_id, node_id).await?;
 
     let mut state = published_sandbox_state(sandbox_id, "restoring");
     let local_artifact_id = LocalArtifactId::new();
@@ -807,13 +1123,12 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
     tx.commit().await?;
 
-    let (payload, observed_generation, first_observed_at, first_updated_at): (
+    let (payload, first_observed_at, first_updated_at): (
         serde_json::Value,
-        Option<i64>,
         time::OffsetDateTime,
         time::OffsetDateTime,
     ) = sqlx::query_as(
-        "SELECT observed_payload, observed_generation, observed_at, updated_at
+        "SELECT observed_payload, observed_at, updated_at
            FROM node_facet_observed_status
           WHERE node_id = $1
             AND facet = $2
@@ -834,8 +1149,7 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     assert_eq!(observed["attempt_count"], 3);
     assert_eq!(observed["next_attempt_at"], "2026-08-15T13:20:00Z");
     assert!(observed.get("observed_at").is_none());
-    assert_eq!(payload["other"]["value"], 1);
-    assert_eq!(observed_generation, Some(42));
+    assert_eq!(payload[SANDBOX_LOCAL_SUSPEND_KEY], handoff);
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
@@ -938,25 +1252,23 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
     tx.commit().await?;
-    let (preserved_after_degraded_worker_pass, updated_network_tx_bytes): (
-        Option<String>,
-        Option<i64>,
-    ) = sqlx::query_as(
-        "SELECT nfos.observed_payload #>> '{quarantine_recovery,local_quarantine_id}',
-                sos.network_tx_bytes
-           FROM node_facet_observed_status nfos
-           JOIN sandbox_observed_states sos
-             ON sos.sandbox_id = $3::UUID
-            AND sos.node_id = nfos.node_id
-          WHERE nfos.node_id = $1
-            AND nfos.facet = $2
-            AND nfos.element = $3",
+    let preserved_after_degraded_worker_pass: Option<String> = sqlx::query_scalar(
+        "SELECT observed_payload #>> '{quarantine_recovery,local_quarantine_id}'
+           FROM node_facet_observed_status
+          WHERE node_id = $1
+            AND facet = $2
+            AND element = $3",
     )
     .bind(node_id)
     .bind(FACET_SANDBOX_DESIRED_STATE)
     .bind(sandbox_id.to_string())
     .fetch_one(&db.pool)
     .await?;
+    let observed = observed_state(&db.pool, sandbox_id).await?;
+    if observed.node_id != Some(node_id) {
+        return Err(format!("sandbox {sandbox_id} is observed on {:?}", observed.node_id).into());
+    }
+    let updated_network_tx_bytes = observed.network_tx_bytes;
     assert_eq!(
         preserved_after_degraded_worker_pass,
         Some(local_quarantine_id.to_string())
@@ -994,18 +1306,14 @@ async fn quarantine_recovery_observation_is_node_scoped_not_canonical_state() ->
     let local_quarantine_id = Uuid::now_v7();
     insert_ready_worker_node(&db.pool, publishing_node_id).await?;
     insert_ready_worker_node(&db.pool, active_node_id).await?;
-    insert_active_sandbox(&db.pool, sandbox_id, active_node_id, "restoring").await?;
-    sqlx::query(
-        "INSERT INTO node_facet_observed_status (
-             node_id, facet, element, observed_generation, observed_payload,
-             observed_at, updated_at
-         )
-         VALUES ($1, $2, $3, 42, '{\"other\": {\"value\": 1}}'::JSONB, NOW(), NOW())",
+    // The publishing node recorded a local suspend handoff before the
+    // sandbox was restored onto the active node.
+    let handoff = restore_after_local_suspend_handoff(
+        &db.pool,
+        sandbox_id,
+        publishing_node_id,
+        active_node_id,
     )
-    .bind(publishing_node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .execute(&db.pool)
     .await?;
 
     let mut state = published_sandbox_state(sandbox_id, "restoring");
@@ -1054,8 +1362,8 @@ async fn quarantine_recovery_observation_is_node_scoped_not_canonical_state() ->
     .await?;
     tx.commit().await?;
 
-    let (payload, observed_generation): (serde_json::Value, Option<i64>) = sqlx::query_as(
-        "SELECT observed_payload, observed_generation
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT observed_payload
            FROM node_facet_observed_status
           WHERE node_id = $1
             AND facet = $2
@@ -1072,8 +1380,7 @@ async fn quarantine_recovery_observation_is_node_scoped_not_canonical_state() ->
             .unwrap()
             .contains_key("quarantine_recovery")
     );
-    assert_eq!(payload["other"]["value"], 1);
-    assert_eq!(observed_generation, Some(42));
+    assert_eq!(payload[SANDBOX_LOCAL_SUSPEND_KEY], handoff);
     Ok(())
 }
 
@@ -1143,7 +1450,7 @@ async fn quarantine_recovery_observation_persists_and_clears_without_central_san
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn publish_updates_observed_state_without_writing_component_rows() -> TestResult {
+async fn publish_updates_observed_state_with_its_execution() -> TestResult {
     use pplx_space_content_digest::Digest;
     use pplx_space_execution_spec::{ArtifactComponentKind, ArtifactComponentMetadata};
     use pplx_space_execution_spec::{ArtifactComponentRole, ArtifactFormat, ArtifactVersion};
@@ -1182,38 +1489,18 @@ async fn publish_updates_observed_state_without_writing_component_rows() -> Test
     tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
 
-    let (status, guest_arch, execution_metadata): (String, String, serde_json::Value) =
-        sqlx::query_as(
-            "SELECT status, guest_arch, execution_metadata
-             FROM sandbox_observed_states
-             WHERE sandbox_id = $1",
-        )
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(status, "suspended");
-    assert_eq!(guest_arch, "aarch64");
-    assert_ne!(execution_metadata, serde_json::Value::Null);
-
-    // The retired per-component projection must stay unwritten even when the
-    // publish payload carries execution components; component facts travel in
-    // execution_metadata (and on snapshots) instead. The existence check keeps
-    // the assertion valid across the table's separate drop migration, and
-    // after the drop it guards against the projection being reintroduced with
-    // a writer.
-    let component_table_exists: bool =
-        sqlx::query_scalar("SELECT to_regclass('sandbox_observed_components') IS NOT NULL")
+    let status = observed_state(&db.pool, sandbox_id).await?.status;
+    let guest_arch: String =
+        sqlx::query_scalar("SELECT guest_arch FROM sandbox_observed_states WHERE sandbox_id = $1")
+            .bind(sandbox_id)
             .fetch_one(&db.pool)
             .await?;
-    if component_table_exists {
-        let component_rows: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sandbox_observed_components WHERE sandbox_id = $1",
-        )
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
-        assert_eq!(component_rows, 0);
-    }
+    let execution_metadata = observed_states::last_published_execution(&db.pool, sandbox_id)
+        .await?
+        .and_then(|execution| execution.execution_metadata);
+    assert_eq!(status.as_deref(), Some("suspended"));
+    assert_eq!(guest_arch, "aarch64");
+    assert!(execution_metadata.is_some_and(|metadata| !metadata.is_null()));
     Ok(())
 }
 
@@ -1376,14 +1663,7 @@ async fn repeated_sandbox_publish_does_not_rewrite_observed_state() -> TestResul
     assert_eq!(accepted.accepted, 1);
     assert_eq!(accepted.post_commit_state_convergence.len(), 1);
 
-    sqlx::query(
-        "UPDATE sandbox_observed_states
-         SET updated_at = '2026-01-01 00:00:00+00'::timestamptz
-         WHERE sandbox_id = $1",
-    )
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    let published_at = observed_state(&db.pool, sandbox_id).await?.updated_at;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(&mut tx, node_id, &[state]).await?;
@@ -1392,8 +1672,8 @@ async fn repeated_sandbox_publish_does_not_rewrite_observed_state() -> TestResul
     assert!(accepted.post_commit_state_convergence.is_empty());
 
     let updated_at = observed_state(&db.pool, sandbox_id).await?.updated_at;
-    assert!(
-        at_frozen_observed_second(updated_at),
+    assert_eq!(
+        updated_at, published_at,
         "unchanged publish should not touch updated_at, got {updated_at}"
     );
     Ok(())
@@ -1415,14 +1695,7 @@ async fn sandbox_publish_without_disk_usage_preserves_last_measurement() -> Test
     publish_sandbox_states(&mut tx, node_id, &[measured]).await?;
     tx.commit().await?;
 
-    sqlx::query(
-        "UPDATE sandbox_observed_states
-         SET updated_at = '2026-01-01 00:00:00+00'::timestamptz
-         WHERE sandbox_id = $1",
-    )
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    let published_at = observed_state(&db.pool, sandbox_id).await?.updated_at;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
@@ -1435,7 +1708,7 @@ async fn sandbox_publish_without_disk_usage_preserves_last_measurement() -> Test
 
     let unchanged = observed_state(&db.pool, sandbox_id).await?;
     assert_eq!(unchanged.disk_usage_bytes, Some(42));
-    assert!(at_frozen_observed_second(unchanged.updated_at));
+    assert_eq!(unchanged.updated_at, published_at);
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
@@ -1505,18 +1778,7 @@ async fn inventory_publish_preserves_existing_network_policy_projection() -> Tes
     .await?;
     tx.commit().await?;
 
-    sqlx::query(
-        "UPDATE node_facet_observed_status
-         SET updated_at = '2026-01-01 00:00:00+00'::timestamptz
-         WHERE node_id = $1
-           AND facet = $2
-           AND element = $3",
-    )
-    .bind(node_id)
-    .bind(FACET_NETWORK_POLICY)
-    .bind(&element)
-    .execute(&db.pool)
-    .await?;
+    let published_at = facet_updated_at(&db.pool, node_id, FACET_NETWORK_POLICY, &element).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
@@ -1527,26 +1789,20 @@ async fn inventory_publish_preserves_existing_network_policy_projection() -> Tes
     .await?;
     tx.commit().await?;
 
-    let (generation, updated_at, observed_authority): (Option<i64>, String, Option<String>) =
-        sqlx::query_as(
-            "SELECT nfos.observed_generation,
-                    nfos.updated_at::TEXT,
-                    sos.network_policy_authority
-             FROM node_facet_observed_status nfos
-             JOIN sandbox_observed_states sos ON sos.sandbox_id = $4
-             WHERE nfos.node_id = $1
-               AND nfos.facet = $2
-               AND nfos.element = $3",
-        )
-        .bind(node_id)
-        .bind(FACET_NETWORK_POLICY)
-        .bind(&element)
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(generation, Some(7));
-    assert!(
-        updated_at.starts_with("2026-01-01 00:00:00"),
+    let [observed] = observed_reads::observed_states(&db.pool, &[sandbox_id], FACET_NETWORK_POLICY)
+        .await?
+        .try_into()
+        .map_err(|rows: Vec<_>| format!("expected one observed state: {rows:?}"))?;
+    if observed.node_id != Some(node_id) {
+        return Err(format!("sandbox {sandbox_id} is observed on {:?}", observed.node_id).into());
+    }
+    let updated_at = facet_updated_at(&db.pool, node_id, FACET_NETWORK_POLICY, &element).await?;
+    let observed_authority = observed_state(&db.pool, sandbox_id)
+        .await?
+        .network_policy_authority;
+    assert_eq!(observed.observed_network_policy_generation, Some(7));
+    assert_eq!(
+        updated_at, published_at,
         "inventory publish should not rewrite policy facet updated_at, got {updated_at}"
     );
     assert_eq!(observed_authority.as_deref(), Some("cluster"));
@@ -1603,14 +1859,7 @@ async fn changed_sandbox_publish_updates_observed_state() -> TestResult {
     tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
 
-    sqlx::query(
-        "UPDATE sandbox_observed_states
-         SET updated_at = '2026-01-01 00:00:00+00'::timestamptz
-         WHERE sandbox_id = $1",
-    )
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    let published_at = observed_state(&db.pool, sandbox_id).await?.updated_at;
 
     let mut changed = published_sandbox_state(sandbox_id, "started");
     changed.content_hash = Some("sha256:changed".to_string());
@@ -1622,7 +1871,7 @@ async fn changed_sandbox_publish_updates_observed_state() -> TestResult {
     let observed = observed_state(&db.pool, sandbox_id).await?;
     assert_eq!(observed.image_hash.as_deref(), Some("sha256:changed"));
     assert!(
-        !at_frozen_observed_second(observed.updated_at),
+        observed.updated_at > published_at,
         "changed publish should touch updated_at"
     );
     Ok(())
@@ -1638,15 +1887,48 @@ async fn sandbox_publish_claims_observed_row_from_previous_node() -> TestResult 
     let sandbox_id = SandboxId::new();
     insert_ready_worker_node(&db.pool, previous_node_id).await?;
     insert_ready_worker_node(&db.pool, active_node_id).await?;
-    insert_active_sandbox(&db.pool, sandbox_id, active_node_id, "started").await?;
-    sqlx::query(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, image_hash)
-         VALUES ($1, $2, 'started', 'sha256:old')",
+    // The previous node published the sandbox before the control plane wrote
+    // its row on the active node; the writer accepts a sandbox it has no row
+    // for.
+    let accepted = write_published_observed_states(
+        &db.pool,
+        previous_node_id,
+        &[PublishedObservedState {
+            sandbox_id,
+            status: Some("started"),
+            state_changed_at: None,
+            template: None,
+            runtime: None,
+            spaced_version: None,
+            runtime_version: None,
+            guest_os: None,
+            guest_arch: None,
+            state_format_name: None,
+            state_format_version: None,
+            execution_metadata: None,
+            pid: None,
+            namespace: None,
+            uptime: None,
+            sandbox_owner: None,
+            sandbox_user: None,
+            image_hash: Some("sha256:old"),
+            snapshots_enabled: false,
+            pool_template: None,
+            failure_reason: None,
+            observed_created_at: None,
+            network_tx_bytes: None,
+            network_rx_bytes: None,
+            disk_usage_bytes: None,
+            auto_lifecycle_authority: None,
+        }],
     )
-    .bind(sandbox_id)
-    .bind(previous_node_id)
-    .execute(&db.pool)
     .await?;
+    if accepted.len() != 1 {
+        return Err(
+            format!("the previous node's observation was not written: {accepted:?}").into(),
+        );
+    }
+    insert_active_sandbox(&db.pool, sandbox_id, active_node_id, "started").await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
@@ -1819,22 +2101,39 @@ async fn publishing_owned_suspended_sandbox_with_current_durable_snapshot_projec
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.2")).await?;
-    sqlx::query(
-        "INSERT INTO sandbox_port_exposures (
-             sandbox_id, protocol, guest_port, visibility, source,
-             desired_state, apply_state, last_applied_node_id, last_error,
-             last_bridge_status, last_applied_bridge_generation, last_observed_at
-         )
-         VALUES (
-             $1, 'tcp', 9014, 'private', 'api',
-             'open', 'applied', $2, 'stale error',
-             'loopback_forwarded', 'bridge-generation-1', NOW()
-         )",
+    // An open exposure the node applied and then reported failing, so it
+    // carries both an applied node and an error.
+    pplx_space_sandbox_store::port_exposures::upsert_open(
+        &db.pool, sandbox_id, "tcp", 9014, "private", "api",
     )
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&db.pool)
     .await?;
+    for (apply_state, error, bridge_status, service_generation) in [
+        (
+            "applied",
+            None,
+            Some("loopback_forwarded"),
+            Some("bridge-generation-1"),
+        ),
+        ("failed", Some("stale error"), None, None),
+    ] {
+        let missed = pplx_space_sandbox_store::port_exposures::record_apply_states(
+            &db.pool,
+            node_id,
+            &[ApplyStateReport {
+                sandbox_id,
+                protocol: "tcp",
+                guest_port: 9014,
+                apply_state,
+                error,
+                bridge_status,
+                service_generation,
+            }],
+        )
+        .await?;
+        if !missed.is_empty() {
+            return Err(format!("the {apply_state} report matched no exposure").into());
+        }
+    }
     insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -2013,20 +2312,34 @@ async fn publishing_suspended_node_state_accepts_a_ready_copy_of_a_deleting_arti
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.30")).await?;
     let ready_snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
     let local_artifact_id = snapshot_local_artifact_id(&db.pool, ready_snapshot_id).await?;
-    sqlx::query(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, source_node_id, org_id,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         SELECT $2, sandbox_id, type, 'deleting', source_node_id, org_id,
-                local_artifact_id, artifact_kind, artifact_origin
-           FROM snapshots
-          WHERE id = $1",
+    // A second snapshot of the same artifact, claimed for deletion.
+    let deleting_snapshot_id = SnapshotId::new();
+    register_snapshot(
+        &db.pool,
+        NewSnapshot::new(
+            deleting_snapshot_id,
+            sandbox_id,
+            SnapshotKind::Full,
+            SnapshotState::Ready,
+            OrgId::from_uuid(TEST_ORG_ID),
+            ExactStorageUri::parse("s3://space-test/deleting-copy?region=us-east-1")?,
+        )
+        .with_source_node_id(Some(node_id))
+        .with_artifact(SnapshotArtifact::new(
+            Some(LocalArtifactId::from_uuid(local_artifact_id)),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+            None,
+        )?),
     )
-    .bind(ready_snapshot_id)
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
     .await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let claimed =
+        pplx_space_snapshot_store::retention::claim(&mut tx, deleting_snapshot_id).await?;
+    tx.commit().await?;
+    if !claimed {
+        return Err(format!("snapshot {deleting_snapshot_id} was not claimed for deletion").into());
+    }
     let mut published = published_sandbox_state(sandbox_id, "suspended");
     published.execution_generation = Some(1);
     published.pod_uid = Some("pod-uid-1".to_string());
@@ -2188,14 +2501,18 @@ async fn publishing_exact_suspend_recovers_execution_with_cleared_pod_uid() -> T
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.33")).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET pod_uid = NULL
-          WHERE sandbox_id = $1 AND generation = 1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    // The pod watch reports the running pod without its UID.
+    if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+        &db.pool,
+        sandbox_id,
+        1,
+        None,
+        Some("100.64.0.33"),
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id} kept its pod UID").into());
+    }
     let snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
     let local_artifact_id = snapshot_local_artifact_id(&db.pool, snapshot_id).await?;
     let mut published = published_sandbox_state(sandbox_id, "suspended");
@@ -2490,10 +2807,9 @@ async fn publish_sandbox_state_updates_central_last_used_at() -> TestResult {
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    let original_updated_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_000)?;
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
-    set_sandbox_updated_at_for_test(&db.pool, sandbox_id, original_updated_at).await?;
+    let original_updated_at = sandbox_updated_at(&db.pool, sandbox_id).await?;
 
     let mut state = published_sandbox_state(sandbox_id, "started");
     state.last_used_at = Some(timestamp(1_800_000_000));
@@ -2508,8 +2824,7 @@ async fn publish_sandbox_state_updates_central_last_used_at() -> TestResult {
     assert_eq!(last_used_at.unix_timestamp(), 1_800_000_000);
     let updated_at = sandbox_updated_at(&db.pool, sandbox_id).await?;
     assert_eq!(
-        updated_at.unix_timestamp(),
-        original_updated_at.unix_timestamp(),
+        updated_at, original_updated_at,
         "publishing access-only last_used_at must not make the sandbox look structurally updated"
     );
     Ok(())
@@ -2522,10 +2837,9 @@ async fn publish_sandbox_state_updates_activity_clocks_without_touching_updated_
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    let original_updated_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_000)?;
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
-    set_sandbox_updated_at_for_test(&db.pool, sandbox_id, original_updated_at).await?;
+    let original_updated_at = sandbox_updated_at(&db.pool, sandbox_id).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
@@ -2586,8 +2900,7 @@ async fn publish_sandbox_state_updates_activity_clocks_without_touching_updated_
 
     let updated_at = sandbox_updated_at(&db.pool, sandbox_id).await?;
     assert_eq!(
-        updated_at.unix_timestamp(),
-        original_updated_at.unix_timestamp(),
+        updated_at, original_updated_at,
         "publishing activity clocks must not make the sandbox look structurally updated"
     );
     Ok(())
@@ -2609,10 +2922,9 @@ async fn publish_sandbox_state_records_the_idle_deadline_without_touching_update
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    let original_updated_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_000)?;
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
-    set_sandbox_updated_at_for_test(&db.pool, sandbox_id, original_updated_at).await?;
+    let original_updated_at = sandbox_updated_at(&db.pool, sandbox_id).await?;
 
     for (published, recorded, reason) in [
         (
@@ -2663,10 +2975,8 @@ async fn publish_sandbox_state_records_the_idle_deadline_without_touching_update
     );
 
     assert_eq!(
-        sandbox_updated_at(&db.pool, sandbox_id)
-            .await?
-            .unix_timestamp(),
-        original_updated_at.unix_timestamp(),
+        sandbox_updated_at(&db.pool, sandbox_id).await?,
+        original_updated_at,
         "publishing an idle deadline must not make the sandbox look updated"
     );
     Ok(())
@@ -2938,6 +3248,12 @@ async fn node_inventory_only_recovers_sbx_manager_pause_failed_quarantines() -> 
         let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_sandbox_states(&mut tx, owner_node_id, &[quarantined]).await?;
         tx.commit().await?;
+        // The `node_state_publish` case is the only test of the `qs.source`
+        // filter in `lock_pause_failed_recovery_candidates`
+        // (crates/l30_storage/sandbox/store/src/quarantine_publication.rs:71).
+        // No writer is known to store a `pause_failed` episode with that
+        // source, so it stays a raw UPDATE; for the other cases it rewrites
+        // the source the publication already wrote.
         sqlx::query(sql!(
             "UPDATE sandbox_quarantine_state
                 SET source = $2
@@ -3152,32 +3468,11 @@ async fn recovery_plan_binds_node_episode_generation_and_exact_artifact() -> Tes
     assert_eq!(source.snapshot_id, snapshot_id.to_string());
     assert_eq!(source.local_artifact_id, local_artifact_id.to_string());
 
-    sqlx::query(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = NULL,
-                current_local_artifact_kind = NULL,
-                current_local_artifact_origin = NULL,
-                last_command_at = NOW()
-          WHERE id = $1",
-    )
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    // Without the marker the orphan reason falls back to the snapshot taken
+    // before the quarantine, while no activity is newer than it.
+    set_local_artifact(&db.pool, sandbox_id, None, ArtifactOrigin::Suspend).await?;
     let orphan_reason = SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
-    sqlx::query("UPDATE sandbox_quarantine_state SET reason_code = $1 WHERE sandbox_id = $2")
-        .bind(orphan_reason.as_str())
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
-    let stale = service
-        .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
-        .await
-        .expect_err("fallback must not rewind activity newer than the snapshot");
-    assert_eq!(stale.code(), tonic::Code::FailedPrecondition);
-    sqlx::query("UPDATE sandboxes SET last_command_at = NULL WHERE id = $1")
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
+    set_quarantine_reason(&db.pool, sandbox_id, orphan_reason.as_str()).await?;
     let fallback = service
         .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
         .await?
@@ -3190,6 +3485,13 @@ async fn recovery_plan_binds_node_episode_generation_and_exact_artifact() -> Tes
         fallback_source.local_artifact_id,
         local_artifact_id.to_string()
     );
+
+    record_command_after_snapshot(&db.pool, node_id, sandbox_id, snapshot_id).await?;
+    let stale = service
+        .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
+        .await
+        .expect_err("fallback must not rewind activity newer than the snapshot");
+    assert_eq!(stale.code(), tonic::Code::FailedPrecondition);
     Ok(())
 }
 
@@ -3227,29 +3529,11 @@ async fn recovery_plan_preserves_known_rejection_distinctions() -> TestResult {
     publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
     tx.commit().await?;
 
-    sqlx::query("UPDATE sandboxes SET active_node_id = NULL WHERE id = $1")
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
-    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-    let no_active_node = service
-        .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
-        .await
-        .expect_err("an unplaced sandbox must not receive recovery authority");
-    assert_eq!(no_active_node.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(
-        no_active_node.message(),
-        no_quarantine.message(),
-        "an unplaced sandbox must be indistinguishable on the wire from one with no \
-         quarantine at all; only the rejection-cause counter may tell them apart"
-    );
-    assert_quarantine_recovery_rejection_cause(counters.finish(), "no_active_node");
-    sqlx::query("UPDATE sandboxes SET active_node_id = $1 WHERE id = $2")
-        .bind(node_id)
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
-
+    // Each call below fails the first plan check its state breaks. The
+    // reason and artifact cases run in the plan's order, each removing the
+    // previous case's defect and adding its own. The no-execution and
+    // unplaced cases come last and add their defect to the artifact one,
+    // because the plan checks them before all of those.
     let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     let wrong_node = service
         .get_quarantine_recovery_plan(quarantine_recovery_plan_request(other_node_id, sandbox_id))
@@ -3265,10 +3549,74 @@ async fn recovery_plan_preserves_known_rejection_distinctions() -> TestResult {
     );
     assert_quarantine_recovery_rejection_cause(counters.finish(), "wrong_node");
 
-    sqlx::query("UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1")
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
+    // A reason a newer release wrote, left by a rollback.
+    set_quarantine_reason(&db.pool, sandbox_id, "future_reason").await?;
+    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    let unsupported_reason = service
+        .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
+        .await
+        .expect_err("unknown quarantine reasons must not receive recovery authority");
+    assert_eq!(unsupported_reason.code(), tonic::Code::FailedPrecondition);
+    assert_quarantine_recovery_rejection_cause(counters.finish(), "unsupported_reason");
+
+    set_quarantine_reason(
+        &db.pool,
+        sandbox_id,
+        SandboxQuarantineReasonCode::PauseFailed.as_str(),
+    )
+    .await?;
+    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    let not_recoverable = service
+        .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
+        .await
+        .expect_err("non-recoverable reasons must not receive recovery authority");
+    assert_eq!(not_recoverable.code(), tonic::Code::FailedPrecondition);
+    assert_quarantine_recovery_rejection_cause(counters.finish(), "not_automatically_recoverable");
+
+    set_quarantine_reason(
+        &db.pool,
+        sandbox_id,
+        SandboxQuarantineReasonCode::RestorePrepareFailed.as_str(),
+    )
+    .await?;
+    set_local_artifact(&db.pool, sandbox_id, None, ArtifactOrigin::Suspend).await?;
+    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    let no_exact_artifact = service
+        .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
+        .await
+        .expect_err("exact-artifact policy requires an exact local identity");
+    assert_eq!(no_exact_artifact.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        no_exact_artifact
+            .message()
+            .contains("has no exact suspend artifact identity")
+    );
+    assert_quarantine_recovery_rejection_cause(counters.finish(), "no_exact_suspend_artifact");
+
+    // The marker names an artifact the control plane registered no snapshot
+    // of, so nothing locates its bytes.
+    set_local_artifact(
+        &db.pool,
+        sandbox_id,
+        Some((LocalArtifactId::new(), ArtifactKind::Full)),
+        ArtifactOrigin::Suspend,
+    )
+    .await?;
+    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    let no_snapshot = service
+        .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
+        .await
+        .expect_err("an exact artifact no snapshot was registered for is not recoverable");
+    assert_eq!(no_snapshot.code(), tonic::Code::FailedPrecondition);
+    assert_quarantine_recovery_rejection_cause(counters.finish(), "no_compatible_snapshot");
+
+    if !pplx_space_sandbox_store::k8s_executions::retire::finish_active(
+        &db.pool, sandbox_id, "failed",
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id} had no active execution to retire").into());
+    }
     let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     let no_execution = service
         .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
@@ -3295,68 +3643,28 @@ async fn recovery_plan_preserves_known_rejection_distinctions() -> TestResult {
     );
     assert_quarantine_recovery_rejection_cause(counters.finish(), "wrong_node");
 
-    sqlx::query("UPDATE sandbox_k8s_executions SET active = TRUE WHERE sandbox_id = $1")
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
-    sqlx::query(
-        "UPDATE sandbox_quarantine_state SET reason_code = 'future_reason' WHERE sandbox_id = $1",
-    )
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    // The pod teardown that retired the execution unplaces the row.
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let unplaced =
+        pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown(&mut tx, sandbox_id)
+            .await?;
+    tx.commit().await?;
+    if !unplaced {
+        return Err(format!("sandbox {sandbox_id} was not unplaced").into());
+    }
     let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-    let unsupported_reason = service
+    let no_active_node = service
         .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
         .await
-        .expect_err("unknown quarantine reasons must not receive recovery authority");
-    assert_eq!(unsupported_reason.code(), tonic::Code::FailedPrecondition);
-    assert_quarantine_recovery_rejection_cause(counters.finish(), "unsupported_reason");
-
-    sqlx::query("UPDATE sandbox_quarantine_state SET reason_code = $1 WHERE sandbox_id = $2")
-        .bind(SandboxQuarantineReasonCode::PauseFailed.as_str())
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
-    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-    let not_recoverable = service
-        .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
-        .await
-        .expect_err("non-recoverable reasons must not receive recovery authority");
-    assert_eq!(not_recoverable.code(), tonic::Code::FailedPrecondition);
-    assert_quarantine_recovery_rejection_cause(counters.finish(), "not_automatically_recoverable");
-
-    sqlx::query("UPDATE sandbox_quarantine_state SET reason_code = $1 WHERE sandbox_id = $2")
-        .bind(SandboxQuarantineReasonCode::RestorePrepareFailed.as_str())
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
-    set_local_artifact(&db.pool, sandbox_id, None, ArtifactOrigin::Suspend).await?;
-    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-    let no_exact_artifact = service
-        .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
-        .await
-        .expect_err("exact-artifact policy requires an exact local identity");
-    assert_eq!(no_exact_artifact.code(), tonic::Code::FailedPrecondition);
-    assert!(
-        no_exact_artifact
-            .message()
-            .contains("has no exact suspend artifact identity")
+        .expect_err("an unplaced sandbox must not receive recovery authority");
+    assert_eq!(no_active_node.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        no_active_node.message(),
+        no_quarantine.message(),
+        "an unplaced sandbox must be indistinguishable on the wire from one with no \
+         quarantine at all; only the rejection-cause counter may tell them apart"
     );
-    assert_quarantine_recovery_rejection_cause(counters.finish(), "no_exact_suspend_artifact");
-
-    pin_suspend_snapshot_artifact(&db.pool, sandbox_id, snapshot_id).await?;
-    sqlx::query("DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1")
-        .bind(snapshot_id)
-        .execute(&db.pool)
-        .await?;
-    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-    let no_snapshot = service
-        .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
-        .await
-        .expect_err("an exact artifact without a registered location is not recoverable");
-    assert_eq!(no_snapshot.code(), tonic::Code::FailedPrecondition);
-    assert_quarantine_recovery_rejection_cause(counters.finish(), "no_compatible_snapshot");
+    assert_quarantine_recovery_rejection_cause(counters.finish(), "no_active_node");
     Ok(())
 }
 
@@ -3370,22 +3678,13 @@ async fn pre_quarantine_recovery_ignores_only_failed_retry_of_same_artifact() ->
     insert_k8s_execution(&db.pool, sandbox_id, 12, "running", Some("100.64.0.12")).await?;
     let ready_snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
     let local_artifact_id = snapshot_local_artifact_id(&db.pool, ready_snapshot_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, source_node_id, org_id, timestamp,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         VALUES (
-             $1, $2, 'full', 'failed', $3,
-             '00000000-0000-0000-0000-000000000001',
-             NOW() + INTERVAL '1 second', $4, 'full', 'suspend'
-         )",
-    ))
-    .bind(Uuid::now_v7())
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(local_artifact_id)
-    .execute(&db.pool)
+    // A failed retry of the same artifact, after the ready snapshot.
+    insert_failed_suspend_snapshot(
+        &db.pool,
+        sandbox_id,
+        node_id,
+        LocalArtifactId::from_uuid(local_artifact_id),
+    )
     .await?;
 
     let reason_code = SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
@@ -3407,23 +3706,8 @@ async fn pre_quarantine_recovery_ignores_only_failed_retry_of_same_artifact() ->
         ready_snapshot_id.to_string()
     );
 
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, source_node_id, org_id, timestamp,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         VALUES (
-             $1, $2, 'full', 'failed', $3,
-             '00000000-0000-0000-0000-000000000001',
-             NOW() + INTERVAL '2 seconds', $4, 'full', 'suspend'
-         )",
-    ))
-    .bind(Uuid::now_v7())
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    // A newer failed snapshot of different bytes.
+    insert_failed_suspend_snapshot(&db.pool, sandbox_id, node_id, LocalArtifactId::new()).await?;
 
     let error = service
         .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
@@ -3463,10 +3747,7 @@ async fn recovery_plan_supports_current_legacy_snapshot_without_artifact_identit
     assert_eq!(source.local_artifact_id, "");
     assert_eq!(source.storage_uri, LEGACY_SUSPEND_SNAPSHOT_URI);
 
-    sqlx::query("UPDATE sandboxes SET last_command_at = NOW() WHERE id = $1")
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
+    record_command_after_snapshot(&db.pool, node_id, sandbox_id, snapshot_id).await?;
     let stale = service
         .get_quarantine_recovery_plan(quarantine_recovery_plan_request(node_id, sandbox_id))
         .await
@@ -3632,15 +3913,7 @@ async fn forward_compatible_transition_reason_does_not_wedge_rollback_or_healthy
     insert_k8s_execution(&db.pool, malformed_id, 7, "creating", None).await?;
 
     let activation_attempt_id = Uuid::now_v7();
-    sqlx::query(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2
-          WHERE sandbox_id = $1 AND generation = 7",
-    )
-    .bind(malformed_id)
-    .bind(activation_attempt_id)
-    .execute(&db.pool)
-    .await?;
+    claim_legacy_resident_attempt(&db.pool, malformed_id, 7, activation_attempt_id).await?;
     let mut malformed = activation_rollback_state(
         malformed_id,
         Uuid::now_v7(),
@@ -3824,28 +4097,51 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
         ),
     ] {
         let sandbox_id = SandboxId::new();
-        insert_active_sandbox(&db.pool, sandbox_id, node_id, central_lifecycle).await?;
-        if source != Source::Missing {
+        if source == Source::Missing {
+            insert_active_sandbox(&db.pool, sandbox_id, node_id, central_lifecycle).await?;
+            insert_k8s_execution(&db.pool, sandbox_id, 7, "creating", Some("100.64.0.7")).await?;
+        } else {
+            // In this order: the durable snapshot, the restore's transition, a
+            // stamp of the placement clock, then the execution the restore
+            // creates (a reused one is created before the claim).
+            let pre_restore = if source == Source::DurableEvacuation {
+                "started"
+            } else {
+                "suspended"
+            };
+            insert_active_sandbox(&db.pool, sandbox_id, node_id, pre_restore).await?;
             let snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
-            sqlx::query(
-                "UPDATE snapshots
-                SET timestamp = NOW() - INTERVAL '1 minute'
-              WHERE id = $1",
+            match source {
+                Source::DurableEvacuation => {
+                    restore_as_evacuation(&db.pool, sandbox_id, node_id).await?;
+                }
+                Source::DurableReusedExecution => {
+                    insert_k8s_execution(&db.pool, sandbox_id, 7, "creating", Some("100.64.0.7"))
+                        .await?;
+                    claim_user_restore(&db.pool, sandbox_id).await?;
+                }
+                _ => {
+                    claim_user_restore(&db.pool, sandbox_id).await?;
+                    if central_lifecycle == "suspended" {
+                        // Another writer took the row back off `restoring`.
+                        let mut tx = Db::from(db.pool.clone()).begin().await?;
+                        pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
+                            &mut tx, sandbox_id,
+                        )
+                        .await?;
+                        tx.commit().await?;
+                    }
+                }
+            }
+            let seeded = sandbox_lifecycle(&db.pool, sandbox_id).await?;
+            if seeded != central_lifecycle {
+                return Err(format!("sandbox {sandbox_id} was seeded {seeded}").into());
+            }
+            // Stands in for the placement of the restore's pod, which stamps
+            // the placement clock on the node the row already names.
+            pplx_space_sandbox_store::create::record_created_placement(
+                &db.pool, sandbox_id, node_id,
             )
-            .bind(snapshot_id)
-            .execute(&db.pool)
-            .await?;
-            // The restore's transition, then the placement of its pod.
-            sqlx::query(
-                "UPDATE sandboxes
-                    SET lifecycle_changed_at = NOW() - INTERVAL '30 seconds',
-                        placement_changed_at = NOW() - INTERVAL '20 seconds',
-                        evacuation_restore_target = CASE WHEN $2 THEN 'started' END
-                  WHERE id = $1",
-            )
-            .bind(sandbox_id)
-            .bind(source == Source::DurableEvacuation)
-            .execute(&db.pool)
             .await?;
             let marker = match source {
                 Source::DurableMarked => {
@@ -3863,30 +4159,14 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
                 )
                 .await?;
             }
-        }
-        insert_k8s_execution(&db.pool, sandbox_id, 7, "creating", Some("100.64.0.7")).await?;
-        if source == Source::DurableReusedExecution {
-            // The execution predates the restore that reused it.
-            sqlx::query(
-                "UPDATE sandbox_k8s_executions
-                    SET created_at = NOW() - INTERVAL '1 hour'
-                  WHERE sandbox_id = $1 AND generation = 7",
-            )
-            .bind(sandbox_id)
-            .execute(&db.pool)
-            .await?;
+            if source != Source::DurableReusedExecution {
+                insert_k8s_execution(&db.pool, sandbox_id, 7, "creating", Some("100.64.0.7"))
+                    .await?;
+            }
         }
 
         let activation_attempt_id = Uuid::now_v7();
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2
-          WHERE sandbox_id = $1 AND generation = 7",
-        )
-        .bind(sandbox_id)
-        .bind(activation_attempt_id)
-        .execute(&db.pool)
-        .await?;
+        claim_legacy_resident_attempt(&db.pool, sandbox_id, 7, activation_attempt_id).await?;
         let receipt = activation_rollback_state(
             sandbox_id,
             Uuid::now_v7(),
@@ -3947,15 +4227,7 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
     insert_active_sandbox(&db.pool, stale_id, node_id, "stopped").await?;
     insert_k8s_execution(&db.pool, stale_id, 7, "creating", None).await?;
     let current_attempt_id = Uuid::now_v7();
-    sqlx::query(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2
-          WHERE sandbox_id = $1 AND generation = 7",
-    )
-    .bind(stale_id)
-    .bind(current_attempt_id)
-    .execute(&db.pool)
-    .await?;
+    claim_legacy_resident_attempt(&db.pool, stale_id, 7, current_attempt_id).await?;
     let stale_receipt = activation_rollback_state(
         stale_id,
         Uuid::now_v7(),
@@ -4012,19 +4284,27 @@ async fn node_publish_applies_completion_after_same_transaction_lifecycle_projec
         return Err(format!("sandbox {sandbox_id} took no auto-lifecycle policy").into());
     }
     insert_k8s_execution(&db.pool, sandbox_id, 7, "creating", Some("100.64.0.7")).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2,
-                route_activation_id = $3,
-                k8s_node_name = $4
-          WHERE sandbox_id = $1 AND generation = 7"
-    ))
-    .bind(sandbox_id)
-    .bind(activation_attempt_id)
-    .bind(route_activation_id)
-    .bind(format!("node-{node_id}"))
-    .execute(&db.pool)
+    // The route a legacy Wake published, then a later attempt holding the
+    // fence, on the pod's Kubernetes node.
+    claim_legacy_resident_attempt(&db.pool, sandbox_id, 7, route_activation_id).await?;
+    publish_legacy_resident_route(&db.pool, sandbox_id, 7, route_activation_id).await?;
+    claim_published_route_attempt(
+        &db.pool,
+        sandbox_id,
+        7,
+        activation_attempt_id,
+        ACTIVATION_ATTEMPT_LEASE_SECS,
+    )
     .await?;
+    if !pplx_space_sandbox_store::k8s_executions::materialize::record_node_name(
+        &db.pool,
+        sandbox_id,
+        &format!("node-{node_id}"),
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id} has no active execution").into());
+    }
     insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
 
     let projected_state = activation_rollback_state(
@@ -4178,14 +4458,14 @@ async fn node_publish_refuses_a_name_registered_under_another_role() -> TestResu
         .expect_err("a name registered under another role must not resolve");
 
     assert_eq!(status.code(), tonic::Code::NotFound);
-    let rows_for_name: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM nodes n
-         JOIN node_k8s nk ON nk.node_id = n.id
-         WHERE nk.k8s_node_name = $1"
-    ))
-    .bind(&k8s_node_name)
-    .fetch_one(&db.pool)
-    .await?;
+    // Every registered Kubernetes node, deleted and tombstoned ones included.
+    let rows_for_name = pplx_space_node_registration_store::inventory::list_kubernetes_nodes(
+        &db.pool, None, true, "0", "",
+    )
+    .await?
+    .into_iter()
+    .filter(|node| node.name.as_deref() == Some(k8s_node_name.as_str()))
+    .count();
     assert_eq!(
         rows_for_name, 1,
         "the publication must not register a second row for the name"
@@ -4204,18 +4484,11 @@ async fn split_operation_receipt_expiry_does_not_converge_proof() -> TestResult 
         let operation_b = Uuid::now_v7();
         insert_active_sandbox(&db.pool, sandbox_id, node_id, "stopped").await?;
         insert_k8s_execution(&db.pool, sandbox_id, 7, "running", Some("100.64.0.7")).await?;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET route_activation_id = $2, activation_attempt_id = $3,
-                    activation_attempt_expires_at = NOW() - INTERVAL '1 hour',
-                    activation_attempt_target_state = 'started'
-              WHERE sandbox_id = $1 AND generation = 7"
-        ))
-        .bind(sandbox_id)
-        .bind(route_a)
-        .bind(operation_b)
-        .execute(&db.pool)
-        .await?;
+        // Route A published, then attempt B's claim, whose lease ran out an
+        // hour ago.
+        claim_legacy_resident_attempt(&db.pool, sandbox_id, 7, route_a).await?;
+        publish_legacy_resident_route(&db.pool, sandbox_id, 7, route_a).await?;
+        claim_published_route_attempt(&db.pool, sandbox_id, 7, operation_b, -3_600).await?;
         let receipt = |attempt| {
             if rollback {
                 activation_rollback_state(
@@ -4293,14 +4566,18 @@ async fn activation_completion_receipt_converges_and_releases_only_its_attempt()
         .and_then(|owner| owner.activation_attempt_id);
     assert_eq!(still_owned, Some(attempt_a));
 
-    sqlx::query(
-        "UPDATE sandbox_k8s_executions
-            SET state = 'running', pod_ip = '100.64.0.7'
-          WHERE sandbox_id = $1 AND generation = 7",
+    // The pod watch reports the attempt's pod running.
+    if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+        &db.pool,
+        sandbox_id,
+        7,
+        Some("pod-uid-7"),
+        Some("100.64.0.7"),
     )
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id}'s execution did not start running").into());
+    }
     let execution = execution_at(&db.pool, sandbox_id, 7).await?;
     let owner = attempt_owner(&db.pool, sandbox_id, 7).await?;
     let fenced_ready = (
@@ -4625,11 +4902,11 @@ async fn publishing_started_sandbox_spares_evacuation_marked_restoring_row() -> 
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
-    sqlx::query("UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1")
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
+    insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
+    restore_as_evacuation(&db.pool, sandbox_id, node_id).await?;
+    // The restore's pod runs, so only the evacuation marker keeps the
+    // publish-side convergence off the row.
+    insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.40")).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
@@ -4700,33 +4977,23 @@ async fn only_a_pruned_inventory_stamps_the_census_timestamp() -> TestResult {
         .await
     };
 
-    // A complete inventory the server can parse prunes, so it stamps.
+    // A complete inventory the server can parse prunes, so it stamps. Each
+    // later transaction's clock is past this one, so "preserved" and
+    // "re-stamped" read apart.
     publish(true, vec![present(sandbox_id.to_string())]).await?;
+    let stamped = pruned_at().await?;
     assert!(
-        pruned_at().await?.is_some(),
+        stamped.is_some(),
         "an accepted complete inventory must record when the census was pruned"
     );
-
-    // Back-date it so "preserved" and "re-stamped" cannot be confused: two
-    // consecutive transactions differ only by microseconds otherwise.
-    sqlx::query(sql!(
-        "UPDATE node_status_snapshots
-            SET sandbox_inventory_pruned_at = NOW() - make_interval(hours => 1)
-          WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
-    let backdated = pruned_at()
-        .await?
-        .expect("the back-dated timestamp must still be set");
+    let first_stamp = stamped.expect("the first stamp must still be set");
 
     // The status, network-policy, and template facets all publish with the flag
     // false, on the same cadence as the census. They must leave it alone.
     publish(false, Vec::new()).await?;
     assert_eq!(
         pruned_at().await?,
-        Some(backdated),
+        Some(first_stamp),
         "a facet publishing no complete inventory must neither stamp nor blank \
          the census timestamp"
     );
@@ -4744,7 +5011,7 @@ async fn only_a_pruned_inventory_stamps_the_census_timestamp() -> TestResult {
     .await?;
     assert_eq!(
         pruned_at().await?,
-        Some(backdated),
+        Some(first_stamp),
         "an inventory the server refused to prune against must not stamp the \
          timestamp its own completeness flag claims"
     );
@@ -4754,9 +5021,9 @@ async fn only_a_pruned_inventory_stamps_the_census_timestamp() -> TestResult {
     publish(true, vec![present(sandbox_id.to_string())]).await?;
     let advanced = pruned_at().await?.expect("a pruned census must stamp");
     assert!(
-        advanced > backdated,
+        advanced > first_stamp,
         "a later accepted inventory must advance the timestamp: \
-         {advanced} is not after {backdated}"
+         {advanced} is not after {first_stamp}"
     );
     Ok(())
 }
@@ -4770,12 +5037,42 @@ async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild()
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, network_policy_generation)
-         VALUES (space_uuid_v7(), 'rebuilt', 7)"
-    ))
-    .execute(&db.pool)
-    .await?;
+    // Registered as release registration inserts a template, at network
+    // policy generation 1, then its policy replaced until the generation is 7,
+    // so the reported generation reads apart from the registration default.
+    templates::insert_if_absent(
+        &db.pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name: "rebuilt",
+            description: None,
+            org_id: None,
+            visibility: TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("a rebuilt template row already exists")?;
+    let template_name = TemplateName::parse("rebuilt")?;
+    let mut template_generation = 1;
+    for policy in [
+        pplx_space_net_common::NetworkPolicyV1::allow_all(),
+        pplx_space_net_common::NetworkPolicyV1::deny_all(),
+    ]
+    .iter()
+    .cycle()
+    .take(6)
+    {
+        template_generation =
+            templates::replace_network_policy_if_present(&db.pool, &template_name, policy, None)
+                .await?
+                .ok_or("the rebuilt template is not present")?;
+    }
+    if template_generation != 7 {
+        return Err(format!("the rebuilt template is at generation {template_generation}").into());
+    }
+    let generation = u64::try_from(template_generation)?;
 
     let service = ClusterApiService::new(db.pool.clone());
     let build = |content_hash: &str, network_policy_generation: u64| PublishedTemplateState {
@@ -4814,26 +5111,31 @@ async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild()
             })
             .collect()
     };
-    let policy_generation = async || {
-        sqlx::query_scalar::<_, Option<i64>>(sql!(
-            "SELECT observed_generation FROM node_facet_observed_status
-             WHERE node_id = $1 AND facet = $2 AND element = 'template:rebuilt'"
-        ))
-        .bind(node_id)
-        .bind(FACET_NETWORK_POLICY)
-        .fetch_optional(&db.pool)
-        .await
+    // The node's row for the template, through the observed-status key scan,
+    // and its generation as the admin template listing reads it; the node is
+    // the only one that publishes.
+    let policy_generation = async || -> TestResult<Option<Option<i64>>> {
+        if observed_status_rows(&db.pool, node_id, FACET_NETWORK_POLICY, "template:rebuilt").await?
+            == 0
+        {
+            return Ok(None);
+        }
+        let [template] = templates::list_admin::<serde_json::Value>(&db.pool, Some(&template_name))
+            .await?
+            .try_into()
+            .map_err(|rows: Vec<_>| format!("expected one rebuilt template: {}", rows.len()))?;
+        Ok(Some(template.observed_network_policy_generation))
     };
 
-    publish(vec![build("sha256:h1", 7)]).await?;
+    publish(vec![build("sha256:h1", generation)]).await?;
     assert_eq!(builds().await?, ["sha256:h1"]);
-    assert_eq!(policy_generation().await?, Some(Some(7)));
+    assert_eq!(policy_generation().await?, Some(Some(template_generation)));
 
-    publish(vec![build("sha256:h2", 7)]).await?;
+    publish(vec![build("sha256:h2", generation)]).await?;
     assert_eq!(builds().await?, ["sha256:h2"]);
     assert_eq!(
         policy_generation().await?,
-        Some(Some(7)),
+        Some(Some(template_generation)),
         "a rebuild must not drop the template's network-policy row"
     );
 
@@ -4845,8 +5147,8 @@ async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild()
         "a rebuild reported with no generation must not keep the old one"
     );
 
-    publish(vec![build("sha256:h3", 7)]).await?;
-    assert_eq!(policy_generation().await?, Some(Some(7)));
+    publish(vec![build("sha256:h3", generation)]).await?;
+    assert_eq!(policy_generation().await?, Some(Some(template_generation)));
 
     publish(Vec::new()).await?;
     assert!(builds().await?.is_empty());
