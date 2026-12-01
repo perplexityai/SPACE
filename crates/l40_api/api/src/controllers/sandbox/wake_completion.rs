@@ -41,9 +41,9 @@ use futures_util::future::BoxFuture;
 use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store as sandbox_store;
-use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
 use crate::controllers::substrate::{Substrate, SubstrateAdapter, SubstrateCapabilities};
@@ -228,7 +228,7 @@ impl Drop for WakeCompletionGuard {
 /// fenced completion CAS ([`sandbox_store::wake::complete_redriven_wake`]).
 /// Bounded by `budget`.
 pub(super) fn wake_completion_redrive(
-    pool: PgPool,
+    db: Db,
     substrate: Substrate,
     sandbox_id: SandboxId,
     action: WakeCompletionAction,
@@ -245,7 +245,7 @@ pub(super) fn wake_completion_redrive(
             }
         };
         let outcome = redrive_wake_completion(
-            &pool,
+            &db,
             sandbox_id,
             action,
             budget,
@@ -300,9 +300,8 @@ const fn completed_event_for(action: WakeCompletionAction) -> SandboxEventType {
 /// exposure (the per-exposure path enqueues the identical desired-state
 /// ref). Best-effort: on failure the per-node exposure reconciler's periodic
 /// tick remains the backstop.
-async fn enqueue_open_port_exposure_reconcile(pool: &PgPool, sandbox_id: SandboxId) {
-    let has_open = match pplx_space_sandbox_store::port_exposures::any_open(pool, sandbox_id).await
-    {
+async fn enqueue_open_port_exposure_reconcile(db: &Db, sandbox_id: SandboxId) {
+    let has_open = match pplx_space_sandbox_store::port_exposures::any_open(db, sandbox_id).await {
         Ok(has_open) => has_open,
         Err(err) => {
             tracing::warn!(
@@ -317,7 +316,7 @@ async fn enqueue_open_port_exposure_reconcile(pool: &PgPool, sandbox_id: Sandbox
         return;
     }
     match crate::reconcile_queue::enqueue_sandbox_reconcile_and_trigger(
-        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        db,
         sandbox_id,
         &[crate::reconcile_queue::ReconcileRef::sandbox_desired_state(
             sandbox_id,
@@ -359,7 +358,7 @@ async fn enqueue_open_port_exposure_reconcile(pool: &PgPool, sandbox_id: Sandbox
 /// the caller's own `hydrate` is bounded by (production: the per-attempt
 /// [`REDRIVE_HYDRATE_BUDGET`] the Kubernetes probe is given).
 pub(super) async fn redrive_wake_completion<H, Fut>(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     action: WakeCompletionAction,
     budget: Duration,
@@ -377,21 +376,20 @@ where
     // await is genuinely stuck.
     let hard_deadline = deadline + hydrate_grace + poll_interval;
     let run = async {
-        let outcome =
-            redrive_loop(pool, sandbox_id, action, deadline, poll_interval, hydrate).await;
+        let outcome = redrive_loop(db, sandbox_id, action, deadline, poll_interval, hydrate).await;
         match outcome {
             WakeCompletionRedriveOutcome::Completed => {
-                enqueue_open_port_exposure_reconcile(pool, sandbox_id).await;
+                enqueue_open_port_exposure_reconcile(db, sandbox_id).await;
             }
             WakeCompletionRedriveOutcome::AlreadyResolved => {
                 // The converging actor (published-state convergence, a client
                 // retry that itself was cancelled, the sweeper) does not
                 // re-enqueue exposures; if the row landed on `started`, own
                 // that follow-up here.
-                if let Ok(Some(record)) = sandbox_store::get(pool, sandbox_id).await
+                if let Ok(Some(record)) = sandbox_store::get(db, sandbox_id).await
                     && record.lifecycle == SandboxLifecycle::Started.as_str()
                 {
-                    enqueue_open_port_exposure_reconcile(pool, sandbox_id).await;
+                    enqueue_open_port_exposure_reconcile(db, sandbox_id).await;
                 }
             }
             _ => {}
@@ -413,7 +411,7 @@ where
 }
 
 async fn redrive_loop<H, Fut>(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     action: WakeCompletionAction,
     deadline: tokio::time::Instant,
@@ -425,7 +423,7 @@ where
     Fut: std::future::Future<Output = Result<bool, String>>,
 {
     loop {
-        match sandbox_store::get(pool, sandbox_id)
+        match sandbox_store::get(db, sandbox_id)
             .await
             .map(|record| record.map(|record| record.lifecycle))
         {
@@ -450,7 +448,7 @@ where
             }
             Ok(Some(_)) => match hydrate().await {
                 Ok(true) => {
-                    match sandbox_store::wake::complete_redriven_wake(pool, sandbox_id).await {
+                    match sandbox_store::wake::complete_redriven_wake(db, sandbox_id).await {
                         Ok(true) => {
                             SandboxEvent::new(
                                 sandbox_id,

@@ -65,7 +65,7 @@ async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
     );
     let controller = SandboxController::with_cluster_admission(make_substrate(), admission);
     let error = controller
-        .delete_control_plane(&db.pool, sandbox_id, Some(&sandbox))
+        .delete_control_plane(&Db::from(db.pool.clone()), sandbox_id, Some(&sandbox))
         .await
         .expect_err("every finalize attempt must fail");
 
@@ -116,7 +116,7 @@ async fn a_contended_delete_precheck_stays_retryable() -> TestResult {
 
     let controller = SandboxController::new(kubernetes(substrate_with_store(bounded.clone())));
     let error = controller
-        .delete_control_plane(&bounded, sandbox_id, Some(&sandbox))
+        .delete_control_plane(&Db::from(bounded.clone()), sandbox_id, Some(&sandbox))
         .await
         .expect_err("the pre-check cannot read snapshots while DDL holds the table");
 
@@ -133,7 +133,7 @@ async fn a_contended_delete_precheck_stays_retryable() -> TestResult {
     );
 
     controller
-        .delete_control_plane(&bounded, sandbox_id, Some(&sandbox))
+        .delete_control_plane(&Db::from(bounded.clone()), sandbox_id, Some(&sandbox))
         .await
         .map_err(|error| format!("the retry must clear the pre-check and delete: {error}"))?;
     assert!(
@@ -194,7 +194,7 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
             .await?;
         let request = controller
             .resume_request_with_current_policy(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 id,
                 &mut client,
                 crate::controllers::substrate::ActivationOptions {
@@ -351,7 +351,9 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
         .await
         .expect_err("the created sandbox counts");
 
-    controller.rollback_created_sandbox(&pool, created).await;
+    controller
+        .rollback_created_sandbox(&Db::from(pool.clone()), created)
+        .await;
     cap.precheck(&alpha, SandboxId::new())
         .await
         .expect("the rolled-back create no longer counts");
@@ -432,9 +434,10 @@ async fn a_stop_under_a_v2_drain_is_refused_before_its_requested_event() -> Test
     let controller = SandboxController::new(kubernetes(
         crate::controllers::substrate::kubernetes::tests::substrate_with_store(db.pool.clone()),
     ));
+    let pool_db = Db::from(db.pool.clone());
     let act = |action: SandboxAction| {
         controller.action(
-            &db.pool,
+            &pool_db,
             sandbox_id,
             Some(&sandbox),
             crate::metrics::sandbox::api::SandboxApiMetricIdentity::native(action.as_str()),
@@ -479,7 +482,13 @@ async fn a_stop_under_a_v2_drain_is_refused_before_its_requested_event() -> Test
     }
 
     let refused = controller
-        .rollback(&db.pool, &sandbox, sandbox_id, "d-snap".to_owned(), false)
+        .rollback(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox_id,
+            "d-snap".to_owned(),
+            false,
+        )
         .await
         .expect_err("a rollback without restart under a v2 drain is refused");
     assert!(

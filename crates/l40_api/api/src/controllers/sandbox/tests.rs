@@ -433,7 +433,7 @@ mod template_release_resolution_postgres_tests {
         assert_eq!(template.artifact_digest(), None);
 
         let resolved = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &template,
             RuntimeKind::Firecracker,
             OrgId::new(),
@@ -460,7 +460,7 @@ mod template_release_resolution_postgres_tests {
         let caller_org = OrgId::new();
         let missing = "custom-template:v123".parse::<TemplateReference>()?;
         let error = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &missing,
             RuntimeKind::Firecracker,
             caller_org,
@@ -473,7 +473,7 @@ mod template_release_resolution_postgres_tests {
         let release_id =
             insert_release_with_latest_tag(&db.pool, "custom-template", content_hash, None).await?;
         let error = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &missing,
             RuntimeKind::Firecracker,
             caller_org,
@@ -492,7 +492,7 @@ mod template_release_resolution_postgres_tests {
             let template = reference.parse::<TemplateReference>()?;
 
             let resolved = resolve_template_release(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &template,
                 RuntimeKind::Firecracker,
                 caller_org,
@@ -505,7 +505,7 @@ mod template_release_resolution_postgres_tests {
         let missing_digest = "custom-template@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             .parse::<TemplateReference>()?;
         let error = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &missing_digest,
             RuntimeKind::Firecracker,
             caller_org,
@@ -547,7 +547,7 @@ mod template_release_resolution_postgres_tests {
             .parse::<TemplateReference>()
             .unwrap();
         let resolved_tag = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &tagged_template,
             RuntimeKind::Firecracker,
             cross_org_caller,
@@ -560,7 +560,7 @@ mod template_release_resolution_postgres_tests {
             .parse::<TemplateReference>()
             .unwrap();
         let resolved_digest = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &digest_template,
             RuntimeKind::Firecracker,
             cross_org_caller,
@@ -570,7 +570,7 @@ mod template_release_resolution_postgres_tests {
         assert_eq!(resolved_digest, (release_id, content_hash.to_string()));
 
         let wrong_runtime = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &digest_template,
             RuntimeKind::CloudHypervisor,
             cross_org_caller,
@@ -705,7 +705,7 @@ mod template_release_resolution_postgres_tests {
 
         let template = "tenant-secret:latest".parse::<TemplateReference>().unwrap();
         let resolved = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &template,
             RuntimeKind::Firecracker,
             org(TENANT_ORG),
@@ -735,7 +735,7 @@ mod template_release_resolution_postgres_tests {
 
         let denied_template = "tenant-secret:latest".parse::<TemplateReference>().unwrap();
         let denied = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &denied_template,
             RuntimeKind::Firecracker,
             org(OTHER_ORG),
@@ -750,7 +750,7 @@ mod template_release_resolution_postgres_tests {
         // exist in other orgs.
         let absent_template = "tenant-absent:latest".parse::<TemplateReference>().unwrap();
         let absent = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &absent_template,
             RuntimeKind::Firecracker,
             org(OTHER_ORG),
@@ -772,7 +772,7 @@ mod template_release_resolution_postgres_tests {
             .parse::<TemplateReference>()
             .unwrap();
         let denied_digest = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &denied_digest_template,
             RuntimeKind::Firecracker,
             org(OTHER_ORG),
@@ -863,7 +863,7 @@ mod template_release_resolution_postgres_tests {
         ] {
             let template = reference.parse::<TemplateReference>().unwrap();
             let error = resolve_template_release(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &template,
                 runtime,
                 org(OTHER_ORG),
@@ -885,7 +885,7 @@ mod template_release_resolution_postgres_tests {
             // The auto-lifecycle update resolves with a runtime that may not
             // be the sandbox's, so it keeps the plain not-found.
             let unclassified = resolve_template_release(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &template,
                 runtime,
                 org(OTHER_ORG),
@@ -940,7 +940,7 @@ mod template_release_resolution_postgres_tests {
             format!("{name}@{hash}"),
         ] {
             let error = resolve_template_release(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &reference.parse()?,
                 RuntimeKind::Firecracker,
                 org(caller),
@@ -1020,7 +1020,7 @@ mod template_release_resolution_postgres_tests {
         .fetch_one(&db.pool)
         .await?;
         let resolved = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &format!("{template_name}:latest").parse()?,
             RuntimeKind::Firecracker,
             org(OTHER_ORG),
@@ -1077,7 +1077,7 @@ mod template_release_resolution_postgres_tests {
         .await?;
 
         let cross_org = resolve_template_release_by_tag(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &TemplateName::parse("tenant-secret")?,
             &TemplateTag::latest(),
             RuntimeKind::Firecracker,
@@ -1087,7 +1087,7 @@ mod template_release_resolution_postgres_tests {
         assert_eq!(cross_org, None, "cross-org caller must not see the release");
 
         let same_org = resolve_template_release_by_tag(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &TemplateName::parse("tenant-secret")?,
             &TemplateTag::latest(),
             RuntimeKind::Firecracker,
@@ -1222,7 +1222,7 @@ mod template_release_resolution_postgres_tests {
             let pool = db.pool.clone();
             async move {
                 resolve_template_release(
-                    &pool,
+                    &Db::from(pool.clone()),
                     &template,
                     RuntimeKind::Firecracker,
                     org(TENANT_ORG),
@@ -1281,7 +1281,7 @@ mod template_release_resolution_postgres_tests {
         ] {
             assert_eq!(
                 resolve_create_release(
-                    &db.pool,
+                    &Db::from(db.pool.clone()),
                     &template,
                     RuntimeKind::Firecracker,
                     org(TENANT_ORG),
@@ -1339,7 +1339,7 @@ mod template_release_resolution_postgres_tests {
         let caller_org = OrgId::new();
         let ambiguous = format!("custom-template@sha256:{shared}").parse()?;
         let error = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &ambiguous,
             RuntimeKind::Firecracker,
             caller_org,
@@ -1355,7 +1355,7 @@ mod template_release_resolution_postgres_tests {
 
         let longer = format!("custom-template@sha256:{shared}1").parse()?;
         let resolved = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &longer,
             RuntimeKind::Firecracker,
             caller_org,
@@ -1539,7 +1539,7 @@ mod template_release_resolution_postgres_tests {
         ];
         for (reference, runtime, caller, expected) in cases {
             let resolved = resolve_template_release(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &reference.parse()?,
                 runtime,
                 OrgId::from_uuid(caller),
@@ -2020,7 +2020,12 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
         let sandbox = fetch_sandbox(&db.pool, id).await?.ok_or("seeded sandbox")?;
 
         let opened = controller
-            .ensure_sandbox_port_exposure_applied(&db.pool, &sandbox, 3000, "native")
+            .ensure_sandbox_port_exposure_applied(
+                &Db::from(db.pool.clone()),
+                &sandbox,
+                3000,
+                "native",
+            )
             .await;
 
         assert!(

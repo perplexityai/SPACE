@@ -61,7 +61,7 @@ pub async fn stat_file(
     let response = state
         .sandbox_controller
         .spaced_stat(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("files_stat"),
             sandbox.id,
@@ -91,7 +91,7 @@ pub async fn list_files(
     let mut stream = state
         .sandbox_controller
         .spaced_list(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("files_list"),
             sandbox.id,
@@ -129,7 +129,7 @@ pub async fn read_file(
     let stream = state
         .sandbox_controller
         .spaced_read(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("files_read"),
             pplx_space_native_files::read_request(
@@ -210,7 +210,7 @@ pub async fn write_file(
         let response = state
             .sandbox_controller
             .spaced_write(
-                &state.pool,
+                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
                 &sandbox,
                 metric,
                 stream::iter(spaced_write_requests(
@@ -225,9 +225,10 @@ pub async fn write_file(
     }
     // Kept for a second attempt; each attempt copies one chunk at a time.
     let chunks: Arc<[Vec<u8>]> = chunks.into();
+    let db = pplx_space_postgres_pool::Db::from(state.pool.clone());
     let attempt = |key: IdempotencyKey| {
         state.sandbox_controller.spaced_write(
-            &state.pool,
+            &db,
             &sandbox,
             metric,
             stream::iter(shared_spaced_write_requests(
@@ -287,9 +288,10 @@ pub async fn write_file_batch(
         &fingerprint,
     )
     .await?;
+    let db = pplx_space_postgres_pool::Db::from(state.pool.clone());
     let attempt = |entries: Vec<SpacedWriteBatchEntry>, key: &IdempotencyKey| {
         state.sandbox_controller.spaced_write_batch(
-            &state.pool,
+            &db,
             &sandbox,
             SandboxApiMetricIdentity::native("files_write_batch"),
             pplx_space_native_files::write_batch_request(sandbox.id, entries, key, user.as_ref()),
@@ -340,7 +342,7 @@ pub async fn mkdir_file(
     state
         .sandbox_controller
         .spaced_mkdir(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("files_mkdir"),
             pplx_space_native_files::spaced_mkdir_request(
@@ -378,7 +380,7 @@ pub async fn remove_file(
     state
         .sandbox_controller
         .spaced_remove(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("files_remove"),
             pplx_space_native_files::remove_request(
@@ -420,7 +422,7 @@ pub async fn rename_file(
     state
         .sandbox_controller
         .spaced_rename(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("files_rename"),
             pplx_space_native_files::rename_request(
@@ -457,7 +459,7 @@ pub async fn enable_file_change_tracking(
     let response = state
         .sandbox_controller
         .spaced_enable_file_changes(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("files_changes_enable"),
             pplx_space_native_files::enable_file_changes_request(
@@ -494,7 +496,7 @@ pub async fn disable_file_change_tracking(
     state
         .sandbox_controller
         .spaced_disable_file_changes(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("files_changes_disable"),
             pplx_space_native_files::disable_file_changes_request(sandbox.id, user.as_ref()),
@@ -517,7 +519,7 @@ pub async fn modified_files(
     let response = state
         .sandbox_controller
         .spaced_get_modified_files(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("files_modified"),
             pplx_space_native_files::modified_files_request(
@@ -553,7 +555,7 @@ async fn mkdir_parent(
     state
         .sandbox_controller
         .spaced_mkdir(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             sandbox,
             SandboxApiMetricIdentity::native("files_write_parents"),
             request,

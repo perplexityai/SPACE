@@ -3431,7 +3431,7 @@ impl DirectCreateFixture {
     ) -> Result<crate::models::SandboxResponse, ControllerError> {
         self.controller
             .create(
-                &self.postgres.pool,
+                &Db::from(self.postgres.pool.clone()),
                 &self.actor,
                 request,
                 crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
@@ -3608,7 +3608,7 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
             .expect("sandbox row");
         controller
             .update(
-                &fixture.pool,
+                &Db::from(fixture.pool.clone()),
                 &sandbox,
                 sandbox_id,
                 crate::models::UpdateSandboxRequest {

@@ -3869,7 +3869,7 @@ mod kubernetes_tests {
 
         let start_before_connect = match controller
             .spaced_start_process(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 &sandbox,
                 SandboxApiMetricIdentity::ecw("spaced"),
                 start_process_request(sandbox_id),
@@ -3901,7 +3901,7 @@ mod kubernetes_tests {
 
         controller
             .action(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 sandbox_id,
                 Some(&sandbox),
                 SandboxApiMetricIdentity::ecw("connect"),
@@ -3934,7 +3934,7 @@ mod kubernetes_tests {
             .expect("woken sandbox must remain visible");
         let mut start_stream = controller
             .spaced_start_process(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 &sandbox,
                 SandboxApiMetricIdentity::ecw("spaced"),
                 start_process_request(sandbox_id),
@@ -7274,7 +7274,7 @@ mod kubernetes_tests {
         let follower = tokio::spawn(async move {
             controller
                 .action(
-                    &follower_pool,
+                    &pplx_space_postgres_pool::Db::from(follower_pool.clone()),
                     sandbox_id,
                     Some(&follower_sandbox),
                     SandboxApiMetricIdentity::ecw("restore"),
@@ -7481,7 +7481,7 @@ mod kubernetes_tests {
         let restore = tokio::spawn(async move {
             controller
                 .action(
-                    &restore_pool,
+                    &pplx_space_postgres_pool::Db::from(restore_pool.clone()),
                     sandbox_id,
                     Some(&restore_sandbox),
                     SandboxApiMetricIdentity::ecw("restore"),
@@ -7601,7 +7601,7 @@ mod kubernetes_tests {
         // Act.
         let error = controller
             .action(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 sandbox_id,
                 Some(&stale_sandbox),
                 SandboxApiMetricIdentity::native("start"),
@@ -7645,7 +7645,7 @@ mod kubernetes_tests {
         // Act.
         let error = controller
             .action(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 sandbox_id,
                 Some(&sandbox),
                 SandboxApiMetricIdentity::native("start"),
@@ -7706,7 +7706,7 @@ mod kubernetes_tests {
         // Act.
         let response = controller
             .action(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 sandbox_id,
                 Some(&sandbox),
                 SandboxApiMetricIdentity::ecw("connect"),
@@ -7766,7 +7766,7 @@ mod kubernetes_tests {
         // Act.
         let err = controller
             .action(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 sandbox_id,
                 Some(&sandbox),
                 SandboxApiMetricIdentity::ecw("connect"),
@@ -7830,7 +7830,7 @@ mod kubernetes_tests {
         // Act.
         let err = controller
             .action(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 sandbox_id,
                 Some(&sandbox),
                 SandboxApiMetricIdentity::ecw("connect"),
@@ -8386,7 +8386,7 @@ mod kubernetes_tests {
 
         let start = match controller
             .spaced_start_process(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 &sandbox,
                 SandboxApiMetricIdentity::ecw("spaced"),
                 start_process_request(sandbox_id),
@@ -11715,7 +11715,7 @@ mod kubernetes_tests {
             &substrate,
             Some(&admission),
             true,
-            &pool,
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::ecw("spaced"),
             None, // no-activity branch → plain runtime_client recovery
@@ -11774,7 +11774,7 @@ mod kubernetes_tests {
 
         let result = controller
             .control_runtime_client(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 &sandbox,
                 crate::controllers::sandbox::lifecycle::SandboxAction::Update,
             )

@@ -218,12 +218,24 @@ mod postgres_tests {
                     .map(|_| ())
                     .ok_or_else(|| "sandbox has no placement".to_owned()),
                     PortOperation::Open => controller
-                        .open_sandbox_port(pool, &sandbox, 8080, None, None, "api")
+                        .open_sandbox_port(
+                            &pplx_space_postgres_pool::Db::from(pool.clone()),
+                            &sandbox,
+                            8080,
+                            None,
+                            None,
+                            "api",
+                        )
                         .await
                         .map(|_| ())
                         .map_err(|error| format!("{error:?}")),
                     PortOperation::Close => controller
-                        .close_sandbox_port(pool, &sandbox, 8080, None)
+                        .close_sandbox_port(
+                            &pplx_space_postgres_pool::Db::from(pool.clone()),
+                            &sandbox,
+                            8080,
+                            None,
+                        )
                         .await
                         .map(|_| ())
                         .map_err(|error| format!("{error:?}")),

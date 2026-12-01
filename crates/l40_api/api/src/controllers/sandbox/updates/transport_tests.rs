@@ -14,6 +14,7 @@ use pplx_space_sbx_mgr_client::proto::{
     AutoLifecycleStatus, SandboxInfo, SandboxLifecycleState, StateResponse,
 };
 use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;

@@ -13,6 +13,7 @@
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::{SandboxMetadata, SandboxMetadataValue};
+use sqlx::PgPool;
 
 use super::*;
 use crate::models::User;
@@ -313,7 +314,7 @@ async fn timeout_update_under_row_lock(
         async {
             let result = controller
                 .set_access_idle_timeout(
-                    pool,
+                    &Db::from(pool.clone()),
                     sandbox,
                     timeout_secs,
                     prost_types::Timestamp {
@@ -652,7 +653,7 @@ async fn update_persists_metadata_and_reads_it_back() -> TestResult {
 
     let generation = controller
         .update(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &sandbox,
             sandbox.id,
             metadata_request(Some(metadata.clone())),
@@ -684,7 +685,13 @@ async fn update_with_no_fields_leaves_the_row_alone() -> TestResult {
 
     let before = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
     controller
-        .update(&db.pool, &sandbox, sandbox.id, metadata_request(None), None)
+        .update(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox.id,
+            metadata_request(None),
+            None,
+        )
         .await?;
 
     let after = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
@@ -719,7 +726,7 @@ async fn update_metadata_bumps_updated_at_only_on_a_real_change() -> TestResult 
 
     controller
         .update(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &sandbox,
             sandbox.id,
             metadata_request(Some(metadata.clone())),
@@ -731,7 +738,7 @@ async fn update_metadata_bumps_updated_at_only_on_a_real_change() -> TestResult 
     // Same document again.
     controller
         .update(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &sandbox,
             sandbox.id,
             metadata_request(Some(metadata)),
@@ -753,7 +760,7 @@ async fn update_metadata_bumps_updated_at_only_on_a_real_change() -> TestResult 
     .collect();
     controller
         .update(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &sandbox,
             sandbox.id,
             metadata_request(Some(changed)),
@@ -791,7 +798,7 @@ async fn update_metadata_replaces_the_whole_document() -> TestResult {
     .collect();
     controller
         .update(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &sandbox,
             sandbox.id,
             metadata_request(Some(seeded)),
@@ -807,7 +814,7 @@ async fn update_metadata_replaces_the_whole_document() -> TestResult {
     .collect();
     controller
         .update(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &sandbox,
             sandbox.id,
             metadata_request(Some(replacement.clone())),
@@ -822,7 +829,7 @@ async fn update_metadata_replaces_the_whole_document() -> TestResult {
 
     controller
         .update(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &sandbox,
             sandbox.id,
             metadata_request(Some(SandboxMetadata::new())),

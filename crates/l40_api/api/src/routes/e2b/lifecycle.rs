@@ -262,7 +262,12 @@ pub(super) async fn persist_request_grant(
     ) {
         state
             .sandbox_controller
-            .upsert_federated_service_grant(&state.pool, sandbox.id, owner, grant)
+            .upsert_federated_service_grant(
+                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                sandbox.id,
+                owner,
+                grant,
+            )
             .await?;
     }
     Ok(())
@@ -394,7 +399,7 @@ pub(super) async fn create_sandbox(
             state
                 .sandbox_controller
                 .create(
-                    &state.pool,
+                    &pplx_space_postgres_pool::Db::from(state.pool.clone()),
                     &actor,
                     &request,
                     SandboxApiMetricIdentity::ecw("create"),
@@ -534,7 +539,10 @@ pub(super) async fn get_sandbox(
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
     let native = match state
         .sandbox_controller
-        .tracked_response(&state.pool, sandbox.clone())
+        .tracked_response(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            sandbox.clone(),
+        )
         .await
     {
         Ok(native) => native,
@@ -920,7 +928,10 @@ pub(super) async fn connect_sandbox_inner(
     }
     let native = match state
         .sandbox_controller
-        .tracked_response(&state.pool, sandbox.clone())
+        .tracked_response(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            sandbox.clone(),
+        )
         .await
     {
         Ok(native) => native,
@@ -969,7 +980,7 @@ pub(super) async fn connect_sandbox_inner(
         match state
             .sandbox_controller
             .action(
-                &state.pool,
+                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
                 sandbox.id,
                 Some(&sandbox),
                 reconnect_identity,
@@ -1024,7 +1035,10 @@ pub(super) async fn connect_sandbox_inner(
             }
             let native = match state
                 .sandbox_controller
-                .tracked_response(&state.pool, sandbox.clone())
+                .tracked_response(
+                    &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                    sandbox.clone(),
+                )
                 .await
             {
                 Ok(native) => native,
@@ -1037,7 +1051,7 @@ pub(super) async fn connect_sandbox_inner(
                     state
                         .sandbox_controller
                         .action(
-                            &state.pool,
+                            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
                             sandbox.id,
                             Some(&sandbox),
                             reconnect_identity,
@@ -1090,7 +1104,10 @@ pub(super) async fn connect_sandbox_inner(
             let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
             let native = match state
                 .sandbox_controller
-                .tracked_response(&state.pool, sandbox.clone())
+                .tracked_response(
+                    &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                    sandbox.clone(),
+                )
                 .await
             {
                 Ok(native) => native,
@@ -1342,7 +1359,11 @@ async fn update_resuming_sandbox_policy(
     {
         state
             .sandbox_controller
-            .set_auto_lifecycle_policy(&state.pool, &sandbox, policy)
+            .set_auto_lifecycle_policy(
+                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                &sandbox,
+                policy,
+            )
             .await
             .map_err(controller_error)?;
     }
@@ -1378,7 +1399,7 @@ pub(super) async fn action_sandbox_e2b(
     match state
         .sandbox_controller
         .action(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             sandbox.id,
             Some(&sandbox),
             metric_identity,
@@ -1396,7 +1417,10 @@ pub(super) async fn action_sandbox_e2b(
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
     let native = match state
         .sandbox_controller
-        .tracked_response(&state.pool, sandbox.clone())
+        .tracked_response(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            sandbox.clone(),
+        )
         .await
     {
         Ok(native) => native,
@@ -1428,7 +1452,10 @@ pub(super) async fn timeout_sandbox(
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
     let native = state
         .sandbox_controller
-        .tracked_response(&state.pool, sandbox.clone())
+        .tracked_response(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            sandbox.clone(),
+        )
         .await
         .map_err(controller_error)?;
     if translate_sandbox_state(&native).is_none() {
@@ -1439,7 +1466,7 @@ pub(super) async fn timeout_sandbox(
     state
         .sandbox_controller
         .set_access_idle_timeout(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             request.timeout,
             observed_at,
@@ -1466,7 +1493,10 @@ pub(super) async fn refresh_sandbox(
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
     let native = state
         .sandbox_controller
-        .tracked_response(&state.pool, sandbox.clone())
+        .tracked_response(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            sandbox.clone(),
+        )
         .await
         .map_err(controller_error)?;
     if translate_sandbox_state(&native).is_none() {

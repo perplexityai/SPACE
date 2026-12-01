@@ -1,5 +1,6 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use std::sync::Arc;
@@ -325,7 +326,7 @@ async fn redrive_waits_for_routability_then_completes() -> TestResult {
     };
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(10),
@@ -364,7 +365,7 @@ async fn redrive_cas_refuses_unroutable_execution_at_flip_time() -> TestResult {
         // A hydration stub that lies (stale answer): claims routable while
         // the DB execution stays creating/no-IP.
         let outcome = redrive_wake_completion(
-            pool,
+            &Db::from(pool.clone()),
             sandbox_id,
             WakeCompletionAction::Wake,
             Duration::from_millis(200),
@@ -421,7 +422,7 @@ async fn redrive_cas_refuses_a_row_that_left_restoring_during_hydration() -> Tes
     };
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(30),
@@ -490,7 +491,7 @@ async fn redrive_completes_a_restoring_row_with_no_restore_lease() -> TestResult
     insert_running_execution(pool, sandbox_id, "10.90.0.24").await?;
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(5),
@@ -532,7 +533,7 @@ async fn redrive_cas_respects_unexpired_restore_lease() -> TestResult {
     .ok_or("the restoring row, its lease run out, takes the lease")?;
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_millis(200),
@@ -557,7 +558,7 @@ async fn redrive_cas_respects_unexpired_restore_lease() -> TestResult {
     )
     .await?;
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(5),
@@ -584,7 +585,7 @@ async fn redrive_backs_off_when_row_already_resolved() -> TestResult {
     insert_running_execution(pool, sandbox_id, "10.90.0.21").await?;
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(5),
@@ -623,7 +624,7 @@ async fn redrive_hard_bounds_a_never_resolving_hydration() -> TestResult {
     let outcome = tokio::time::timeout(
         Duration::from_secs(30),
         redrive_wake_completion(
-            pool,
+            &Db::from(pool.clone()),
             sandbox_id,
             WakeCompletionAction::Wake,
             Duration::from_millis(200),
@@ -668,7 +669,7 @@ async fn redrive_completion_enqueues_pending_open_port_exposures() -> TestResult
     .await?;
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(5),
@@ -706,7 +707,7 @@ async fn redrive_observed_started_enqueues_pending_open_port_exposures() -> Test
     .await?;
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(5),
@@ -740,7 +741,7 @@ async fn redrive_terminates_immediately_when_row_is_deleted() -> TestResult {
 
     let started = std::time::Instant::now();
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(30),

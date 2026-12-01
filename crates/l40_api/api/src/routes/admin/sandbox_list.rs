@@ -348,7 +348,7 @@ pub async fn list_sandboxes(
     let page = match state
         .sandbox_controller
         .admin_sandbox_page(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &request.filter,
             request.paging.after(),
             request.limit,
@@ -386,7 +386,11 @@ pub async fn list_sandboxes(
         !matches!(request.paging, Paging::After(_)) && request.filter.is_unfiltered();
     match state
         .sandbox_controller
-        .list_responses(&state.pool, &sandboxes, include_observed_only)
+        .list_responses(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &sandboxes,
+            include_observed_only,
+        )
         .await
     {
         Ok(sandboxes) if !request.paging.is_paged() => Json(sandboxes).into_response(),
@@ -434,7 +438,10 @@ pub async fn count_spaced_versions(
     };
     match state
         .sandbox_controller
-        .admin_spaced_version_counts(&state.pool, query.org_id)
+        .admin_spaced_version_counts(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            query.org_id,
+        )
         .await
     {
         Ok(counts) => Json(SpacedVersionCounts { counts }).into_response(),

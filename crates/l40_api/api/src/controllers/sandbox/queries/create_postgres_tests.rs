@@ -329,7 +329,7 @@ async fn create_finalization_finalizes_only_the_lifecycle_its_create_owns() -> T
             .await?;
 
             let finalized = finalize_created_sandbox(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 sandbox_id,
                 "started",
                 "on_node",
@@ -362,7 +362,7 @@ async fn create_finalization_accepts_receipt_converged_started_state() -> TestRe
     insert_receipt_converged_create(&db.pool, &actor, sandbox_id, node_id).await?;
 
     let finalized = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
@@ -397,7 +397,7 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
     insert_restoring_create(&db.pool, &actor, sandbox_id, restore_lease_token.as_uuid()).await?;
 
     let wrong_owner_finalized = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
@@ -412,7 +412,7 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
     );
 
     let finalized = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
@@ -500,7 +500,7 @@ async fn restore_finalization_requires_the_receipt_converged_node_binding() -> T
     let other_node_id = NodeId::new();
     insert_node(&db.pool, other_node_id).await?;
     let mismatched = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
@@ -519,7 +519,7 @@ async fn restore_finalization_requires_the_receipt_converged_node_binding() -> T
     );
 
     let finalized = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
@@ -550,7 +550,7 @@ async fn create_finalization_records_operation_leased_restore_failure() -> TestR
     insert_restoring_create(&db.pool, &actor, sandbox_id, restore_operation_id.as_uuid()).await?;
 
     let finalized = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "failed",
         "unplaced",
@@ -893,7 +893,7 @@ fn pooled_create_request(
 }
 
 fn pooled_create_input<'a>(
-    pool: &'a PgPool,
+    db: &'a Db,
     req: &'a CreateSandboxRequest,
     requested_template: &'a TemplateReference,
     auto_lifecycle: &'a AutoLifecyclePolicy,
@@ -902,7 +902,7 @@ fn pooled_create_input<'a>(
 ) -> PooledCreateInput<'a> {
     PooledCreateInput {
         federated_grant_audience: DEFAULT_FEDERATED_GRANT_AUDIENCE.parse().unwrap(),
-        pool,
+        db,
         req,
         env: &req.env,
         metric_identity: SandboxApiMetricIdentity::native("create"),
@@ -1782,8 +1782,9 @@ async fn postgres_insert_pooled_sandbox_writes_api_row() -> TestResult {
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -1793,7 +1794,7 @@ async fn postgres_insert_pooled_sandbox_writes_api_row() -> TestResult {
     let mut claim = pooled_claim(sandbox_id, node_id);
     claim.disk_mib = Some(32768);
     claim.disk_io_limits = pplx_space_execution_spec::DiskIoLimits::try_new(5_000, 200).unwrap();
-    let mut tx = db.pool.begin().await?;
+    let mut tx = pool_db.begin().await?;
 
     let inserted_id =
         insert_pooled_sandbox(&mut tx, &input, &create_owner, &claim, "space").await?;
@@ -1857,9 +1858,10 @@ async fn postgres_insert_pooled_sandbox_can_write_federated_owner_row() -> TestR
         subject_id: UpstreamSubjectId::parse("123")?,
     };
     let create_owner = mapped_federated_owner(&db.pool, &federated_owner).await?;
-    let mut tx = db.pool.begin().await?;
+    let pool_db = Db::from(db.pool.clone());
+    let mut tx = pool_db.begin().await?;
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -1936,9 +1938,10 @@ async fn postgres_pooled_federated_sandbox_persists_service_grant() -> TestResul
     };
     let federated_service_grant = test_service_grant()?;
     let create_owner = mapped_federated_owner(&db.pool, &federated_owner).await?;
-    let mut tx = db.pool.begin().await?;
+    let pool_db = Db::from(db.pool.clone());
+    let mut tx = pool_db.begin().await?;
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -1998,7 +2001,7 @@ async fn postgres_cold_create_on_a_full_cluster_is_refused_before_its_row() -> T
 
     let error = controller
         .create(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("create"),
@@ -2033,7 +2036,7 @@ async fn postgres_cold_create_on_a_full_cluster_is_refused_before_its_row() -> T
 
     let backlog_error = backlog_controller
         .create(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &backlog_req,
             SandboxApiMetricIdentity::native("create"),
@@ -2086,7 +2089,7 @@ async fn postgres_cold_federated_create_is_atomic_with_grant_upsert() -> TestRes
 
     let result = controller
         .create(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("create"),
@@ -2127,7 +2130,7 @@ async fn postgres_federated_create_denies_api_key_org_specific_template() -> Tes
 
     let result = controller
         .create(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("create"),
@@ -2177,7 +2180,7 @@ async fn postgres_federated_create_allows_mapped_org_specific_template() -> Test
 
     let result = controller
         .create(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("create"),
@@ -2230,10 +2233,13 @@ async fn postgres_pool_configured_resources_uses_enabled_release_shape() -> Test
     )
     .await?;
 
-    let resources =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id)
-            .await?
-            .expect("enabled pool config should provide resources");
+    let resources = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await?
+    .expect("enabled pool config should provide resources");
 
     assert_eq!(resources.resources.vcpu, Some(2));
     assert_eq!(resources.resources.memory_mib, Some(8192));
@@ -2248,8 +2254,12 @@ async fn postgres_pool_configured_resources_uses_enabled_release_shape() -> Test
         pool_config_spec(2, 8192, Some(131073), 200, true),
     )
     .await?;
-    let Err(error) =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id).await
+    let Err(error) = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await
     else {
         panic!("unsupported inherited configuration must not become a client size error");
     };
@@ -2331,9 +2341,10 @@ async fn postgres_kubernetes_create_fills_unset_resources_from_the_template_shap
     let template = TemplateName::parse("app-runtime").unwrap();
     let k8s = SubstrateCapabilities::KUBERNETES;
     let space = SubstrateCapabilities::DIRECT;
+    let pool_db = Db::from(db.pool.clone());
     let resolve_with = |substrate, boot_mode, requested, restoring| {
         resolve_cold_create_resources(
-            &db.pool,
+            &pool_db,
             ColdCreateShapeInput {
                 capabilities: substrate,
                 runtime: RuntimeKind::Firecracker,
@@ -2416,7 +2427,7 @@ async fn postgres_kubernetes_create_fills_unset_resources_from_the_template_shap
 
     // A release with no build shape leaves the unset fields to the node.
     let (resources, _, source) = resolve_cold_create_resources(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         ColdCreateShapeInput {
             capabilities: k8s,
             runtime: RuntimeKind::Firecracker,
@@ -2463,7 +2474,8 @@ async fn postgres_a_twin_without_a_pool_config_takes_its_originals() -> TestResu
             pool_config_spec(vcpu, 4096, Some(16384), 1, enabled),
         )
     };
-    let resolve = || resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", twin);
+    let pool_db = Db::from(db.pool.clone());
+    let resolve = || resolve_kubernetes_pool_configured_resources(&pool_db, "app-runtime", twin);
     pool_config_with_disk_io(&db.pool, original, shape(2), (1_234, 56)).await?;
 
     let assignment = resolve()
@@ -2576,9 +2588,13 @@ async fn postgres_a_twin_under_the_other_spelling_takes_the_bare_originals_confi
     let pool = &db.pool;
     let shape = |release: Uuid| async move {
         Ok::<_, ControllerError>(
-            resolve_kubernetes_pool_configured_resources(pool, "app-runtime", release)
-                .await?
-                .map(|assignment| (assignment.source, assignment.resources.vcpu)),
+            resolve_kubernetes_pool_configured_resources(
+                &Db::from(pool.clone()),
+                "app-runtime",
+                release,
+            )
+            .await?
+            .map(|assignment| (assignment.source, assignment.resources.vcpu)),
         )
     };
     assert_eq!(
@@ -2622,7 +2638,7 @@ async fn postgres_shaped_default_create_miss_boots_cold_at_the_requested_shape()
     // The miss path resolves with the create's own mode, not the pool
     // attempt's, so the configured pool shape does not replace the request.
     let (resources, _, source) = resolve_cold_create_resources(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         ColdCreateShapeInput {
             capabilities: SubstrateCapabilities::KUBERNETES,
             runtime: RuntimeKind::Firecracker,
@@ -2654,10 +2670,13 @@ async fn postgres_pool_miss_can_retain_rolling_policy_shape_before_materializati
     )
     .await?;
 
-    let assignment =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id)
-            .await?
-            .expect("enabled policy should retain its shape before config materialization");
+    let assignment = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await?
+    .expect("enabled policy should retain its shape before config materialization");
 
     assert_eq!(assignment.resources.vcpu, Some(4));
     assert_eq!(assignment.resources.memory_mib, Some(8192));
@@ -2672,8 +2691,12 @@ async fn postgres_pool_miss_can_retain_rolling_policy_shape_before_materializati
         &app_runtime_policy(4, 8192, Some(131073), 1, 4, (2000, 200), true),
     )
     .await?;
-    let Err(error) =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id).await
+    let Err(error) = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await
     else {
         panic!("unsupported retained policy must require operator repair");
     };
@@ -2695,10 +2718,13 @@ async fn postgres_pool_miss_retains_policy_shape_without_legacy_opt_in() -> Test
     )
     .await?;
 
-    let assignment =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id)
-            .await?
-            .expect("an enabled policy supplies the cold-miss shape without the legacy flag");
+    let assignment = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await?
+    .expect("an enabled policy supplies the cold-miss shape without the legacy flag");
     assert_eq!(assignment.resources.vcpu, Some(4));
     assert_eq!(assignment.resources.memory_mib, Some(8192));
     assert_eq!(
@@ -2712,9 +2738,13 @@ async fn postgres_pool_miss_retains_policy_shape_without_legacy_opt_in() -> Test
     )
     .await?;
     assert!(
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id)
-            .await?
-            .is_none(),
+        resolve_kubernetes_pool_configured_resources(
+            &Db::from(db.pool.clone()),
+            "app-runtime",
+            release_id
+        )
+        .await?
+        .is_none(),
         "a disabled policy does not supply a cold-miss shape"
     );
     Ok(())
@@ -2735,10 +2765,13 @@ async fn postgres_pool_miss_retains_shape_for_release_outside_warming_window() -
     )
     .await?;
 
-    let old_assignment =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", old_release_id)
-            .await?
-            .expect("cold misses retain policy shape outside the warming window");
+    let old_assignment = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        old_release_id,
+    )
+    .await?
+    .expect("cold misses retain policy shape outside the warming window");
     assert_eq!(old_assignment.resources.vcpu, Some(4));
     assert_eq!(old_assignment.resources.memory_mib, Some(8192));
     assert_eq!(
@@ -2746,9 +2779,13 @@ async fn postgres_pool_miss_retains_shape_for_release_outside_warming_window() -
         DiskIoLimits::try_new(2_000, 200).unwrap()
     );
     assert!(
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", new_release_id)
-            .await?
-            .is_some()
+        resolve_kubernetes_pool_configured_resources(
+            &Db::from(db.pool.clone()),
+            "app-runtime",
+            new_release_id
+        )
+        .await?
+        .is_some()
     );
     Ok(())
 }
@@ -2766,10 +2803,13 @@ async fn postgres_pool_miss_uses_same_policy_priority_as_zero_demand_materializa
         upsert_fc_warm_pool_policy(&db.pool, &policy).await?;
     }
 
-    let assignment =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id)
-            .await?
-            .expect("an enabled policy should provide the cold-miss assignment");
+    let assignment = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await?
+    .expect("an enabled policy should provide the cold-miss assignment");
 
     assert_eq!(assignment.resources.vcpu, Some(8));
     assert_eq!(assignment.resources.memory_mib, Some(16384));
@@ -2791,8 +2831,9 @@ async fn postgres_failed_pooled_create_finalizes_after_claim_cleanup() -> TestRe
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -2800,13 +2841,17 @@ async fn postgres_failed_pooled_create_finalizes_after_claim_cleanup() -> TestRe
         &create_owner,
     );
     let claim = pooled_claim(sandbox_id, node_id);
-    let mut tx = db.pool.begin().await?;
+    let mut tx = pool_db.begin().await?;
     insert_pooled_sandbox(&mut tx, &input, &create_owner, &claim, "space").await?;
     tx.commit().await?;
     let substrate = crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone());
 
-    SandboxController::rollback_failed_pooled_create_with_substrate(&substrate, &db.pool, &claim)
-        .await?;
+    SandboxController::rollback_failed_pooled_create_with_substrate(
+        &substrate,
+        &Db::from(db.pool.clone()),
+        &claim,
+    )
+    .await?;
 
     let sandbox_exists = sandbox_exists(&db.pool, claim.sandbox_id).await?;
 
@@ -2827,8 +2872,9 @@ async fn postgres_pooled_create_retries_prepare_in_place_before_reclaiming() -> 
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -2910,8 +2956,9 @@ async fn postgres_terminal_pooled_prepare_failure_transfers_claim_to_cleanup() -
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -2978,8 +3025,9 @@ async fn postgres_byok_org_bypasses_warm_pool_and_cold_creates() -> TestResult {
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -3049,8 +3097,9 @@ async fn postgres_pinned_sandbox_id_bypasses_warm_pool_and_cold_creates() -> Tes
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -3169,8 +3218,9 @@ impl AdmittedCreateFixture {
         volume_encryption: bool,
     ) -> Result<PoolCreateResult, ControllerError> {
         let create_owner = SandboxCreateOwner::local(&self.actor);
+        let pool_db = Db::from(self.db.pool.clone());
         let mut input = pooled_create_input(
-            &self.db.pool,
+            &pool_db,
             &self.req,
             &self.requested_template,
             &self.auto_lifecycle,
@@ -3467,8 +3517,9 @@ async fn postgres_pooled_create_reclaims_after_prepare_retry_budget_exhaustion()
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -3589,7 +3640,7 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
     let source_sandbox_id = SandboxId::new();
     let error = controller
         .restore_fork_disk_as_new(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("fork"),
@@ -3680,7 +3731,7 @@ async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestR
     let grant = test_service_grant()?;
     let error = controller
         .restore_fork_disk_as_new(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("fork"),
@@ -3723,8 +3774,9 @@ async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() ->
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -3732,7 +3784,7 @@ async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() ->
         &create_owner,
     );
     let claim = pooled_claim(sandbox_id, node_id);
-    let mut tx = db.pool.begin().await?;
+    let mut tx = pool_db.begin().await?;
 
     insert_pooled_sandbox(&mut tx, &input, &create_owner, &claim, "space").await?;
     enqueue_pooled_network_policy_reconcile_if_needed(
@@ -3798,9 +3850,10 @@ async fn postgres_strict_pool_placement_refusal_is_a_conflict_not_unavailable() 
 
     let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
+    let pool_db = Db::from(db.pool.clone());
     let refused_input = {
         let mut input = pooled_create_input(
-            &db.pool,
+            &pool_db,
             &req,
             &requested_template,
             &auto_lifecycle,
@@ -3849,7 +3902,7 @@ async fn postgres_strict_pool_placement_refusal_is_a_conflict_not_unavailable() 
     // shows the 409 above came from the refusal and not from the boot mode.
     let plain_input = {
         let mut input = pooled_create_input(
-            &db.pool,
+            &pool_db,
             &req,
             &requested_template,
             &auto_lifecycle,
@@ -3881,7 +3934,7 @@ async fn postgres_strict_pool_placement_refusal_is_a_conflict_not_unavailable() 
     // steady state, so that is not a corner.
     let fallthrough_input = {
         let mut input = pooled_create_input(
-            &db.pool,
+            &pool_db,
             &req,
             &requested_template,
             &auto_lifecycle,
@@ -3919,7 +3972,7 @@ async fn postgres_strict_pool_placement_refusal_is_a_conflict_not_unavailable() 
     // operator can fix.
     let unresolvable_input = {
         let mut input = pooled_create_input(
-            &db.pool,
+            &pool_db,
             &req,
             &requested_template,
             &auto_lifecycle,
@@ -4084,8 +4137,9 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
         .expect("native creates carry the default policy");
     let template_network_policy = NetworkPolicyV1::deny_all();
     let content_hash = fixture.content_hash.to_string();
+    let pool_db = Db::from(fixture.db.pool.clone());
     let mut input = pooled_create_input(
-        &fixture.db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -4180,8 +4234,9 @@ async fn pooled_create_with_label(
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
     let adopter = ClientId::parse("adopter").expect("test client id");
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,

@@ -860,18 +860,24 @@ async fn fetch_admin_sandbox_response(
 ) -> Result<Option<SandboxResponse>, crate::controllers::ControllerError> {
     if let Some(sandbox) = state
         .sandbox_controller
-        .sandbox(pool, target.domain_id)
+        .sandbox(
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            target.domain_id,
+        )
         .await?
     {
         return state
             .sandbox_controller
-            .tracked_response(pool, sandbox)
+            .tracked_response(&pplx_space_postgres_pool::Db::from(pool.clone()), sandbox)
             .await
             .map(Some);
     }
     state
         .sandbox_controller
-        .untracked_response(pool, target.domain_id)
+        .untracked_response(
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            target.domain_id,
+        )
         .await
 }
 

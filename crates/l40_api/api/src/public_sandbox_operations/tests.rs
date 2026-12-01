@@ -276,7 +276,12 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
                     .await?
                     .expect("created sandbox");
                 updated_controller
-                    .set_network_policy(&db.pool, &sandbox, patch, None)
+                    .set_network_policy(
+                        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                        &sandbox,
+                        patch,
+                        None,
+                    )
                     .await?;
                 let updated = fetch_sandbox(&db.pool, sandbox_id)
                     .await?
@@ -297,7 +302,7 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
                     .clone()
                     .with_egress_profiles(Default::default())
                     .set_network_policy(
-                        &db.pool,
+                        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
                         &sandbox,
                         ControllerSandboxNetworkPolicyPatch::Set {
                             policy: NetworkPolicyV1::deny_all(),
@@ -517,7 +522,12 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
         )?
         .with_issued_at_unix(now - 600)?;
         controller
-            .upsert_federated_service_grant(&db.pool, sandbox_id, &owner, &stored)
+            .upsert_federated_service_grant(
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                sandbox_id,
+                &owner,
+                &stored,
+            )
             .await?;
         let renewed = crate::federated_identity::FederatedServiceGrant::new(
             b"renewed-grant".to_vec(),

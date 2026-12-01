@@ -1,5 +1,6 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
+use sqlx::PgPool;
 
 use std::{
     convert::Infallible,
@@ -281,7 +282,7 @@ async fn reconnect_node_api_is_blocked_by_access_drain_gate() -> TestResult {
     let mut spaced_client = SpacedSandboxClient {
         client,
         substrate,
-        pool: db.pool.clone(),
+        db: Db::from(db.pool.clone()),
         sandbox,
         space_api_route_token: None,
         route_ed25519_authority: None,
@@ -373,7 +374,7 @@ async fn a_runtime_grant_to_a_suspended_sandbox_admits_the_wake_its_activity_imp
 
         let granted = controller
             .spaced_runtime_grant(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &sandbox,
                 SandboxApiMetricIdentity::native("test"),
                 activity,

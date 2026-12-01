@@ -52,7 +52,10 @@ pub async fn list_ports(
     let sandbox = ensure_sandbox_owner(authorized, &state, org.id, &sandbox_id).await?;
     let exposures = state
         .sandbox_controller
-        .list_sandbox_port_exposures(&state.pool, &sandbox)
+        .list_sandbox_port_exposures(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &sandbox,
+        )
         .await
         .map_err(controller_error)?
         .into_iter()
@@ -147,7 +150,7 @@ async fn apply_port_action(
             state
                 .sandbox_controller
                 .open_sandbox_port(
-                    &state.pool,
+                    &pplx_space_postgres_pool::Db::from(state.pool.clone()),
                     &sandbox,
                     port,
                     request.protocol.map(controller_port_protocol),
@@ -160,7 +163,7 @@ async fn apply_port_action(
             state
                 .sandbox_controller
                 .close_sandbox_port(
-                    &state.pool,
+                    &pplx_space_postgres_pool::Db::from(state.pool.clone()),
                     &sandbox,
                     port,
                     request.protocol.map(controller_port_protocol),

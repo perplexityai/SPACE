@@ -1553,7 +1553,11 @@ async fn observed_only_delete_removes_the_resident_on_the_observing_node() -> Te
     insert_kubernetes_resident(worker.state(), bystander, "running", None).await?;
     insert_observed_state(pool, sandbox_id, node_id).await?;
 
-    bounded("delete", controller.delete(pool, sandbox_id, None)).await??;
+    bounded(
+        "delete",
+        controller.delete(&Db::from(pool.clone()), sandbox_id, None),
+    )
+    .await??;
 
     assert!(
         worker.state().get(&sandbox_id.to_string()).await.is_err(),
@@ -1604,7 +1608,7 @@ async fn redrive_completes_only_a_restoring_row() -> TestResult {
             bounded(
                 lifecycle,
                 wake_completion_redrive(
-                    pool.clone(),
+                    Db::from(pool.clone()),
                     substrate,
                     sandbox_id,
                     WakeCompletionAction::Wake,

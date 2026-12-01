@@ -77,7 +77,10 @@ pub(super) async fn set_timeout(
     }
     let tracked = state
         .sandbox_controller
-        .tracked_response(&state.pool, sandbox.clone())
+        .tracked_response(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            sandbox.clone(),
+        )
         .await
         .map_err(controller_error)?;
     if crate::routes::e2b::translate_sandbox_state(&tracked).is_none() {
@@ -108,7 +111,7 @@ pub(super) async fn set_timeout(
     let outcome = state
         .sandbox_controller
         .set_access_idle_timeout(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             timeout_secs,
             prost_types::Timestamp {

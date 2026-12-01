@@ -161,7 +161,7 @@ async fn apply_process_signal(
     state
         .sandbox_controller
         .spaced_send_signal(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("process_signal"),
             SpacedSendSignalRequest {
@@ -189,7 +189,7 @@ async fn apply_process_kill(
     state
         .sandbox_controller
         .spaced_kill_process(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("process_kill"),
             SpacedKillProcessRequest {
@@ -232,7 +232,7 @@ async fn fetch_public_processes(
     let response = state
         .sandbox_controller
         .spaced_list_processes(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             sandbox,
             SandboxApiMetricIdentity::native("process_list"),
             sandbox_id.into(),

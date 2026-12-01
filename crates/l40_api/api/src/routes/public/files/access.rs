@@ -142,7 +142,7 @@ async fn prepare(
     let grant = state
         .sandbox_controller
         .spaced_runtime_grant(
-            &state.pool,
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
             sandbox,
             SandboxApiMetricIdentity::native(metric_name(operation)),
             Some(ExecutionActivityKind::Access),

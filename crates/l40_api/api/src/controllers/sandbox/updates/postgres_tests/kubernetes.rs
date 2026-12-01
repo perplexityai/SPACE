@@ -63,7 +63,7 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
         let sandbox = fetch_sandbox(pool, sandbox_id).await?.expect("sandbox row");
         controller
             .update(
-                pool,
+                &Db::from(pool.clone()),
                 &sandbox,
                 sandbox_id,
                 UpdateSandboxRequest {
@@ -180,7 +180,13 @@ async fn a_memory_update_the_node_refuses_leaves_the_saved_memory() -> TestResul
 
     let sandbox = fetch_sandbox(pool, sandbox_id).await?.expect("sandbox row");
     controller
-        .update(pool, &sandbox, sandbox_id, memory(2048), None)
+        .update(
+            &Db::from(pool.clone()),
+            &sandbox,
+            sandbox_id,
+            memory(2048),
+            None,
+        )
         .await?;
     assert_eq!(saved().await?, Some(2048));
 
@@ -190,7 +196,13 @@ async fn a_memory_update_the_node_refuses_leaves_the_saved_memory() -> TestResul
         .await;
     let sandbox = fetch_sandbox(pool, sandbox_id).await?.expect("sandbox row");
     let error = controller
-        .update(pool, &sandbox, sandbox_id, memory(512), None)
+        .update(
+            &Db::from(pool.clone()),
+            &sandbox,
+            sandbox_id,
+            memory(512),
+            None,
+        )
         .await
         .expect_err("the node refused the update");
     assert!(error.status().is_client_error(), "{error}");

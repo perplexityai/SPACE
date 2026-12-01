@@ -426,7 +426,7 @@ impl UpdateSandboxOperationExecutor {
 
         self.controller
             .update(
-                &self.pool,
+                &Db::from(self.pool.clone()),
                 &sandbox,
                 sandbox_uuid.into(),
                 controller_update_request(payload.request),
@@ -537,7 +537,12 @@ impl CreateSandboxOperationExecutor {
                     .restore()
                     .map_err(CreateSandboxExecutionError::InvalidFederatedContext)?;
                 self.controller
-                    .upsert_federated_service_grant(&self.pool, existing.id, &owner, &grant)
+                    .upsert_federated_service_grant(
+                        &Db::from(self.pool.clone()),
+                        existing.id,
+                        &owner,
+                        &grant,
+                    )
                     .await?;
             }
             // A failed adoption can leave its row behind for the pool's
@@ -605,7 +610,7 @@ impl CreateSandboxOperationExecutor {
             None => {
                 self.controller
                     .create_with_sandbox_id(
-                        &self.pool,
+                        &Db::from(self.pool.clone()),
                         &actor,
                         &controller_request,
                         SandboxApiMetricIdentity::native("create"),
@@ -619,7 +624,7 @@ impl CreateSandboxOperationExecutor {
                 // the request still governs only the cold path.
                 self.controller
                     .create_with_admitted_pool_claim(
-                        &self.pool,
+                        &Db::from(self.pool.clone()),
                         &actor,
                         &controller_request,
                         SandboxApiMetricIdentity::native("create"),
@@ -815,7 +820,11 @@ impl SandboxLifecycleOperationExecutor {
             }
             if let Err(error) = self
                 .controller
-                .delete_control_plane(&self.pool, sandbox_uuid.into(), sandbox.as_ref())
+                .delete_control_plane(
+                    &Db::from(self.pool.clone()),
+                    sandbox_uuid.into(),
+                    sandbox.as_ref(),
+                )
                 .await
             {
                 let Some(upload) = error.snapshot_upload_in_flight_details() else {
@@ -877,7 +886,7 @@ impl SandboxLifecycleOperationExecutor {
             let body = self
                 .controller
                 .rollback(
-                    &self.pool,
+                    &Db::from(self.pool.clone()),
                     sandbox,
                     sandbox_uuid.into(),
                     rollback.snapshot_name,
@@ -919,7 +928,7 @@ impl SandboxLifecycleOperationExecutor {
         let body = self
             .controller
             .action(
-                &self.pool,
+                &Db::from(self.pool.clone()),
                 sandbox_uuid.into(),
                 Some(sandbox),
                 SandboxApiMetricIdentity::native(payload.action.as_str()),

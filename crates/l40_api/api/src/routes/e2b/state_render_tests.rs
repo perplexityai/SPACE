@@ -191,7 +191,10 @@ async fn render_row(
         .ok_or("inserted sandbox is missing")?;
     let tracked = state
         .sandbox_controller
-        .tracked_response(pool, row.clone())
+        .tracked_response(
+            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            row.clone(),
+        )
         .await?;
     let listed = state.sandbox_controller.cached_sandbox_response(&row);
 

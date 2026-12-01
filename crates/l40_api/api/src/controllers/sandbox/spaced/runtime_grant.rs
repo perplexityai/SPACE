@@ -10,7 +10,7 @@ impl SandboxController {
     /// carries the route token minted over its authoritative identity.
     pub(crate) async fn spaced_runtime_grant(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         activity: Option<ExecutionActivityKind>,
@@ -20,7 +20,7 @@ impl SandboxController {
             self.cluster_admission.as_ref(),
             true, // initial connect → charge the dormant entrypoint wake
             self.route_ed25519_authority.as_deref(),
-            pool,
+            db,
             sandbox,
             metric_identity,
             activity,
@@ -49,7 +49,7 @@ pub(super) async fn spaced_runtime_grant(
     admission: Option<&std::sync::Arc<crate::cluster_admission::ClusterSandboxAdmission>>,
     charge_entrypoint: bool,
     authority: Option<&SpaceApiRouteEd25519Authority>,
-    pool: &PgPool,
+    db: &Db,
     sandbox: &Sandbox,
     metric_identity: SandboxApiMetricIdentity,
     activity: Option<ExecutionActivityKind>,
@@ -58,13 +58,13 @@ pub(super) async fn spaced_runtime_grant(
         substrate,
         admission,
         charge_entrypoint,
-        pool,
+        db,
         sandbox,
         metric_identity,
         activity,
     )
     .await?;
-    let sandbox = fetch_authoritative_route_sandbox(pool, sandbox).await?;
+    let sandbox = fetch_authoritative_route_sandbox(db, sandbox).await?;
     let space_api_route_token = space_api_bridge_route_token(authority, &sandbox)?;
     Ok(SpacedRuntimeGrant {
         client,

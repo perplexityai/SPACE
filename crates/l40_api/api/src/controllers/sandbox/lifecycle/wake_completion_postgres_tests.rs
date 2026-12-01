@@ -1,4 +1,5 @@
 use pplx_space_sandbox_model::SandboxId;
+use sqlx::PgPool;
 
 use super::*;
 use pplx_space_db_test_fixtures::pg_test_db;
@@ -293,7 +294,7 @@ async fn wake_completion_cas_outcome_for_every_prior_lifecycle() -> TestResult {
         let sandbox_id = SandboxId::new();
         insert_sandbox(pool, sandbox_id, &lifecycle).await?;
 
-        let outcome = complete_wake_lifecycle(pool, sandbox_id, fence).await?;
+        let outcome = complete_wake_lifecycle(&Db::from(pool.clone()), sandbox_id, fence).await?;
 
         assert_eq!(
             outcome, expected,
@@ -318,7 +319,7 @@ async fn wake_completion_cas_outcome_for_every_prior_lifecycle() -> TestResult {
         let sandbox_id = SandboxId::new();
         insert_evacuation_restoring(pool, sandbox_id).await?;
         assert_eq!(
-            complete_wake_lifecycle(pool, sandbox_id, fence).await?,
+            complete_wake_lifecycle(&Db::from(pool.clone()), sandbox_id, fence).await?,
             Completed,
             "an evacuation's lease-less restoring row, {substrate} substrate"
         );
@@ -334,7 +335,7 @@ async fn wake_completion_cas_outcome_for_every_prior_lifecycle() -> TestResult {
     for (substrate, capabilities, _) in substrates {
         let fence = PublishedSuspendFence::for_capabilities(capabilities);
         assert_eq!(
-            complete_wake_lifecycle(pool, SandboxId::new(), fence).await?,
+            complete_wake_lifecycle(&Db::from(pool.clone()), SandboxId::new(), fence).await?,
             Lost,
             "{substrate} substrate"
         );
@@ -397,7 +398,7 @@ async fn wake_completion_redrive_on_kubernetes_hydrates_before_completing() -> T
         // A zero budget makes exactly one attempt: read, routability check,
         // fenced CAS.
         wake_completion_redrive(
-            pool.clone(),
+            Db::from(pool.clone()),
             substrate,
             sandbox_id,
             WakeCompletionAction::Wake,

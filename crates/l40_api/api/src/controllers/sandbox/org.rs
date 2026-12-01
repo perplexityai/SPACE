@@ -64,21 +64,21 @@ pub(crate) fn sandbox_matches_federated_owner(sandbox: &Sandbox, owner: &Federat
 impl SandboxController {
     pub async fn sandbox(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox_id: SandboxId,
     ) -> Result<Option<Sandbox>, ControllerError> {
-        fetch_sandbox(pool, sandbox_id)
+        fetch_sandbox(db, sandbox_id)
             .await
             .map_err(|err| crate::controllers::db_contention_error("failed to fetch sandbox", &err))
     }
 
     pub async fn scoped_sandbox(
         &self,
-        pool: &PgPool,
+        db: &Db,
         scope: &SandboxAccessScope,
         sandbox_id: SandboxId,
     ) -> Result<Option<Sandbox>, ControllerError> {
-        let sandbox = self.sandbox(pool, sandbox_id).await?;
+        let sandbox = self.sandbox(db, sandbox_id).await?;
         let sandbox = sandbox.filter(|sandbox| sandbox_in_scope(sandbox, scope));
         if let Some(sandbox) = &sandbox
             && matches!(scope, SandboxAccessScope::FederatedSubject { .. })
@@ -97,7 +97,7 @@ impl SandboxController {
     /// the list byte budget: at most `limit` rows, and whether more follow.
     pub(crate) async fn scoped_sandbox_page(
         &self,
-        pool: &PgPool,
+        db: &Db,
         scope: &SandboxAccessScope,
         cursor: Option<SandboxPageCursor>,
         limit: u32,
@@ -111,14 +111,14 @@ impl SandboxController {
         };
         let rows = match scope {
             SandboxAccessScope::LocalOrg { org_id } => {
-                sandbox_listing::local_org_page(pool, *org_id, metadata_filter, &walk).await
+                sandbox_listing::local_org_page(db, *org_id, metadata_filter, &walk).await
             }
             SandboxAccessScope::FederatedSubject {
                 owner,
                 legacy_org_id,
             } => {
                 sandbox_listing::federated_subject_page(
-                    pool,
+                    db,
                     FederatedSubject {
                         issuer: &owner.issuer,
                         upstream_org_id: &owner.org_id,

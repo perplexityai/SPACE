@@ -9,6 +9,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
+use sqlx::PgPool;
 
 use super::*;
 use pplx_space_db_test_fixtures::pg_test_db;
@@ -175,7 +176,7 @@ async fn a_successful_start_drops_a_disk_pin_and_keeps_a_suspend_pin() -> TestRe
         (suspended, StartSubstrate::LeavesSuspended),
         (failed, StartSubstrate::ClaimsRestoring),
     ] {
-        maybe_mark_started_after_start(pool, sandbox_id, substrate).await;
+        maybe_mark_started_after_start(&Db::from(pool.clone()), sandbox_id, substrate).await;
     }
 
     assert_eq!(
