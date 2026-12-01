@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import signal
 import threading
@@ -17,6 +18,7 @@ from space_smoke.adapters import (
     FAST_ROLLOUT_MAX_SURGE,
     FAST_ROLLOUT_STANDING_ANNOTATION,
     LIMITER_ENV_ANNOTATION,
+    PAUSED_SCHEDULER_ANNOTATION,
     REDIS_RECORD_CLEAR_SECONDS,
     REDIS_REPLICAS_ANNOTATION,
     AdminReapIncomplete,
@@ -1897,6 +1899,114 @@ class KindLimiterCleanupBounds(unittest.TestCase):
                 raise ScenarioTimedOut("cleanup timed out after 45s")
         self.assertEqual(executor._results, [])
         self.assertTrue(any("skipping rollout pace restore" in n for n in timed_out.exception.__notes__))
+
+
+class KindSchedulerAndPortForwardCleanup(unittest.TestCase):
+    def test_pause_validates_before_lease_write_and_supports_multiple_control_planes(self) -> None:
+        ownership = _LeaseOwnership(
+            name="space-smoke-public-api-x",
+            uid="lease-uid",
+            holder="me",
+            subject="public API mutation",
+        )
+        cp1 = "space-local-control-plane"
+        cp2 = "space-local-control-plane2"
+        executor = _RecordingExecutor(
+            CommandResult(("kubectl",), 0, _lease_json(), ""),
+            CommandResult(("kubectl",), 0, _lease_json(), ""),
+            CommandResult(("kubectl",), 0, "patched", ""),
+            CommandResult(("docker",), 0, "", ""),
+            CommandResult(("docker",), 0, "", ""),
+        )
+        harness = KindHarness(cast(Any, executor), KindConfig())
+        harness._public_api_lease_ownership = ownership
+
+        with self.assertRaisesRegex(ValueError, "outside Kind cluster"):
+            harness.pause_kube_scheduler(["other-cluster-control-plane"])
+        self.assertEqual(executor.calls, [])
+
+        harness.pause_kube_scheduler([cp1, cp2])
+        docker_nodes = [cmd[2] for cmd, _ in executor.calls if cmd[:2] == ("docker", "exec")]
+        self.assertEqual(docker_nodes, [cp1, cp2])
+
+    def test_failed_scheduler_repair_still_runs_later_lease_repairs_before_raising(self) -> None:
+        ownership = _LeaseOwnership(
+            name="space-smoke-public-api-x",
+            uid="lease-uid",
+            holder="me",
+            subject="public API mutation",
+        )
+        bad_schedulers = json.dumps(["other-cluster-control-plane"])
+        executor = _RecordingExecutor(
+            # Scheduler repair renews Lease (get+patch), then fails validating node name
+            CommandResult(("kubectl",), 0, _lease_json(recorded_redis="1"), ""),
+            CommandResult(("kubectl",), 0, "patched", ""),
+            # Redis repair still runs: `_renew_lease` (get+patch), `scale`, `rollout status`, clear record (get+patch)
+            CommandResult(("kubectl",), 0, _lease_json(recorded_redis="1"), ""),
+            CommandResult(("kubectl",), 0, "patched", ""),
+            CommandResult(("kubectl",), 0, "scaled", ""),
+            CommandResult(("kubectl",), 0, "rolled out", ""),
+            CommandResult(("kubectl",), 0, _lease_json(recorded_redis="1"), ""),
+            CommandResult(("kubectl",), 0, "patched", ""),
+        )
+        harness = KindHarness(cast(Any, executor), KindConfig())
+        with self.assertRaisesRegex(ValueError, "outside Kind cluster"):
+            harness._repair_recorded_limiter_faults(
+                {
+                    "metadata": {
+                        "annotations": {
+                            PAUSED_SCHEDULER_ANNOTATION: bad_schedulers,
+                            REDIS_REPLICAS_ANNOTATION: "1",
+                        }
+                    }
+                },
+                ownership,
+            )
+        self.assertTrue(
+            any("scale" in cmd and "deploy/space-redis" in cmd for cmd, _ in executor.calls)
+        )
+
+    def test_open_public_api_pod_forward_reaps_subprocess_on_scenario_timeout(self) -> None:
+        harness = KindHarness(cast(Any, _RecordingExecutor()), KindConfig())
+        closed: list[str] = []
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdout = io.StringIO()
+
+            def poll(self) -> int | None:
+                return None
+
+            def terminate(self) -> None:
+                closed.append("terminate")
+
+            def wait(self, timeout: float | None = None) -> int:
+                closed.append("wait")
+                return 0
+
+        fake_proc = _FakeProc()
+        real_wait = threading.Event.wait
+
+        def _timeout_on_bounded_wait(
+            event: threading.Event, timeout: float | None = None
+        ) -> bool:
+            if timeout is not None:
+                raise ScenarioTimedOut("scenario timed out waiting on port-forward")
+            return real_wait(event)
+
+        with (
+            mock.patch("space_smoke.adapters.subprocess.Popen", return_value=fake_proc),
+            mock.patch.object(
+                threading.Event,
+                "wait",
+                autospec=True,
+                side_effect=_timeout_on_bounded_wait,
+            ),
+            self.assertRaises(ScenarioTimedOut),
+        ):
+            harness.open_public_api_pod_forward("space-api-abc-123")
+        self.assertEqual(closed, ["terminate", "wait"])
+        self.assertTrue(fake_proc.stdout.closed)
 
 
 if __name__ == "__main__":

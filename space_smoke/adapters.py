@@ -6,6 +6,7 @@ import base64
 import contextlib
 import hashlib
 import importlib
+import io
 import ipaddress
 import json
 import math
@@ -25,12 +26,12 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any, BinaryIO, NoReturn
+from typing import Any, BinaryIO, NoReturn, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener, urlopen
 
 from space_smoke.capabilities import (
     CallAnswer,
@@ -149,7 +150,7 @@ from space_smoke.execution_environment import (
     WORKER_ROLE,
 )
 from space_smoke.leader_election import RECONCILER_TICK_ENV
-from space_smoke.native import _URL_OPEN
+from space_smoke.native import _NO_PROXY, _NoRedirect, _URL_OPEN
 from space_smoke.reconcile_queue_gc import (
     GC_ENV_KEYS as RECONCILE_QUEUE_GC_ENV_KEYS,
     validate_marker,
@@ -179,6 +180,189 @@ from space_smoke.runtime import (
     SmokeConfigurationError,
     run_concurrently,
 )
+
+_DEFAULT_URL_OPEN = _URL_OPEN
+
+
+class _DeadlineSocketIO(socket.SocketIO):
+    """`SocketIO` that refreshes the raw socket timeout from an absolute monotonic
+    deadline before every `recv_into`, bounding status lines, headers, chunk-size
+    lines, chunk payloads, trailers, and fixed-length bodies alike."""
+
+    def __init__(self, sock: socket.socket, mode: str, deadline: float) -> None:
+        super().__init__(sock, mode)
+        self._deadline = deadline
+
+    def readinto(self, b: Any) -> int | None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP response read exceeded deadline")
+        sock = getattr(self, "_sock", None)
+        if isinstance(sock, socket.socket):
+            sock.settimeout(remaining)
+        return super().readinto(b)
+
+
+class _DeadlineSocket:
+    """Thin socket wrapper that bounds request writes and hands `http.client` a
+    `_DeadlineSocketIO`-backed buffered reader while preserving `_io_refs` so
+    keep-alive responses stay open after `AbstractHTTPHandler.do_open` detaches
+    `HTTPConnection.sock`."""
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def _refresh(self, phase: str) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(phase)
+        self._sock.settimeout(remaining)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        view = memoryview(data).cast("B")
+        sent = 0
+        while sent < len(view):
+            self._refresh("HTTP request write exceeded deadline")
+            written = self._sock.send(view[sent : sent + 65536], flags)
+            if written <= 0:
+                raise OSError("socket send returned 0 bytes")
+            sent += written
+
+    def makefile(
+        self, mode: str = "r", buffering: int | None = None, **kwargs: Any
+    ) -> Any:
+        if mode == "rb":
+            setattr(self._sock, "_io_refs", getattr(self._sock, "_io_refs", 0) + 1)
+            bufsize = (
+                io.DEFAULT_BUFFER_SIZE
+                if buffering is None or buffering <= 0
+                else buffering
+            )
+            return io.BufferedReader(
+                _DeadlineSocketIO(self._sock, "rb", self._deadline), bufsize
+            )
+        return self._sock.makefile(mode, buffering, **kwargs)  # type: ignore[call-overload] # socket.makefile requires Literal mode strings, not forwarded str
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+class _DeadlineHTTPConnection(HTTPConnection):
+    def __init__(self, *args: Any, deadline: float, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._deadline = deadline
+
+    def connect(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP connect exceeded deadline")
+        self.timeout = remaining
+        super().connect()
+        self.sock = cast(Any, _DeadlineSocket(self.sock, self._deadline))
+
+
+class _DeadlineHTTPSConnection(HTTPSConnection):
+    def __init__(self, *args: Any, deadline: float, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._deadline = deadline
+
+    def connect(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTPS connect exceeded deadline")
+        self.timeout = remaining
+        HTTPConnection.connect(self)
+        raw_sock = self.sock
+        try:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("HTTPS handshake exceeded deadline")
+            raw_sock.settimeout(remaining)
+            tunnel_host: str | None = getattr(self, "_tunnel_host", None)
+            server_hostname = tunnel_host if tunnel_host else self.host
+            tls_sock = self._context.wrap_socket(
+                raw_sock, server_hostname=server_hostname
+            )
+        except BaseException:
+            raw_sock.close()
+            self.sock = cast(Any, None)
+            raise
+        self.sock = cast(Any, _DeadlineSocket(tls_sock, self._deadline))
+
+
+class _DeadlineHTTPHandler(HTTPHandler):
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def http_open(self, req: Request) -> Any:
+        return self.do_open(
+            cast(Any, partial(_DeadlineHTTPConnection, deadline=self._deadline)), req
+        )
+
+
+class _DeadlineHTTPSHandler(HTTPSHandler):
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def https_open(self, req: Request) -> Any:
+        return self.do_open(
+            cast(Any, partial(_DeadlineHTTPSConnection, deadline=self._deadline)),
+            req,
+            context=getattr(self, "_context", None),
+        )
+
+
+def _open_with_deadline(
+    request: Request, *, timeout: float, deadline: float | None
+) -> Any:
+    """Open `request` with proxy bypass and redirect refusal, enforcing `deadline`
+    across connect, TLS handshake, request write, framing, and body reads unless
+    a unit test monkeypatched `_URL_OPEN`."""
+
+    if deadline is None or _URL_OPEN is not _DEFAULT_URL_OPEN:
+        return _URL_OPEN(request, timeout=timeout)
+    call_deadline = min(time.monotonic() + timeout, deadline)
+    remaining = call_deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HTTP request exceeded deadline")
+    opener = build_opener(
+        _NO_PROXY,
+        _NoRedirect(),
+        _DeadlineHTTPHandler(call_deadline),
+        _DeadlineHTTPSHandler(call_deadline),
+    )
+    return opener.open(request, timeout=remaining)
+
+def _is_unscheduled_backlog_pod(item: Mapping[str, Any]) -> bool:
+    """Mirror `crates/l40_api/api/src/controllers/substrate/kubernetes/unscheduled_pods.rs::is_unscheduled_backlog_pod`."""
+
+    metadata = item.get("metadata")
+    if isinstance(metadata, Mapping) and metadata.get("deletionTimestamp"):
+        return False
+    spec = item.get("spec")
+    if isinstance(spec, Mapping) and (spec.get("nodeName") or spec.get("schedulingGates")):
+        return False
+    status = item.get("status")
+    if isinstance(status, Mapping):
+        if status.get("phase") in ("Succeeded", "Failed"):
+            return False
+        conditions = status.get("conditions")
+        if isinstance(conditions, list) and any(
+            isinstance(condition, Mapping)
+            and condition.get("type") == "PodScheduled"
+            and condition.get("status") == "False"
+            and condition.get("reason") == "Unschedulable"
+            for condition in conditions
+        ):
+            return False
+    return True
+
 
 KIND_NAMESPACE = "space"
 # The API creates sandbox pods in their own namespace, apart from the control
@@ -352,6 +536,61 @@ def _recorded_limiter_env(recorded: str) -> dict[str, str | None]:
         raise SmokeConfigurationError("the recorded limiter env holds a value a restore cannot write")
     _require_limiter_env_keys(standing)
     return standing
+
+
+def _recorded_paused_scheduler_nodes(recorded: str) -> list[str]:
+    """The paused `kube-scheduler` node list a Lease recorded, deduplicated and DNS-validated."""
+
+    try:
+        parsed_nodes = json.loads(recorded)
+    except ValueError as error:
+        raise SmokeConfigurationError("the recorded paused scheduler node list is not JSON") from error
+    if not isinstance(parsed_nodes, list) or not all(
+        isinstance(item, str) and item for item in parsed_nodes
+    ):
+        raise SmokeConfigurationError(
+            "the recorded paused scheduler node list is not a list of node names"
+        )
+    return list(dict.fromkeys(_kube_node_name(item) for item in parsed_nodes))
+
+
+def _recorded_orphaned_run_metadata(recorded: str) -> list[dict[str, str]]:
+    """The orphaned sandbox metadata list a Lease recorded, validated and deduplicated."""
+
+    try:
+        parsed = json.loads(recorded)
+    except ValueError as error:
+        raise SmokeConfigurationError("the recorded orphaned run metadata is not JSON") from error
+    if not isinstance(parsed, list) or not parsed:
+        raise SmokeConfigurationError(
+            "the recorded orphaned run metadata is not a non-empty list"
+        )
+    deduped: list[dict[str, str]] = []
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for entry in parsed:
+        if not isinstance(entry, dict) or not entry:
+            raise SmokeConfigurationError(
+                "the recorded orphaned run metadata holds a non-mapping entry"
+            )
+        normalized: dict[str, str] = {}
+        for key, value in entry.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or len(key) > 128
+                or not isinstance(value, str)
+                or not value
+                or len(value) > 128
+            ):
+                raise SmokeConfigurationError(
+                    "the recorded orphaned run metadata holds an invalid key or value"
+                )
+            normalized[key] = value
+        signature = tuple(sorted(normalized.items()))
+        if signature not in seen:
+            seen.add(signature)
+            deduped.append(normalized)
+    return deduped
 
 
 def _recorded_environment_placement_gate(recorded: str) -> dict[str, str | None]:
@@ -855,6 +1094,8 @@ REDIS_REPLICAS_ANNOTATION = "space.pplx.net/smoke-redis-replicas"
 # loaded API server without taking the rollout's time, and the clear also gets
 # whatever the rollout leaves unused.
 REDIS_RECORD_CLEAR_SECONDS = 2.0
+PAUSED_SCHEDULER_ANNOTATION = "space.pplx.net/smoke-paused-scheduler-nodes"
+ORPHANED_RUN_METADATA_ANNOTATION = "space.pplx.net/smoke-orphaned-run-metadata"
 # A rollout a scenario starts only to apply or restore its env
 # (`KindHarness._fast_rollout`) runs with every replacement surged at once and
 # no `minReadySeconds`, and the Deployment carries the `minReadySeconds` and
@@ -5426,6 +5667,28 @@ ON CONFLICT (key_hash) DO NOTHING;
         # renews the Lease first, so a contender that lost the acquisition
         # never undoes the winner's fault.
         annotations = _lease_annotations(previous)
+        deferred_scheduler_error: Exception | None = None
+        recorded_paused_schedulers = annotations.get(PAUSED_SCHEDULER_ANNOTATION)
+        if isinstance(recorded_paused_schedulers, str) and recorded_paused_schedulers:
+            try:
+                validated_nodes = _recorded_paused_scheduler_nodes(recorded_paused_schedulers)
+                self._require_isolated_kind("orphaned paused kube-scheduler repairs")
+                self._renew_lease(ownership, "an orphaned paused kube-scheduler repair")
+                resumed, resume_errors = self._resume_kube_scheduler_processes(validated_nodes)
+                remaining = [node for node in validated_nodes if node not in set(resumed)]
+                updated_value = json.dumps(remaining) if remaining else None
+                if updated_value != recorded_paused_schedulers:
+                    self._renew_lease(
+                        ownership,
+                        "updating the paused kube-scheduler record",
+                        {PAUSED_SCHEDULER_ANNOTATION: updated_value},
+                    )
+                if resume_errors:
+                    deferred_scheduler_error = resume_errors[0]
+            except ScenarioTimedOut:
+                raise
+            except Exception as error:
+                deferred_scheduler_error = error
         recorded_replicas = annotations.get(REDIS_REPLICAS_ANNOTATION)
         if isinstance(recorded_replicas, str) and recorded_replicas:
             if not recorded_replicas.isdigit():
@@ -5552,6 +5815,81 @@ ON CONFLICT (key_hash) DO NOTHING;
                 "clearing the environment placement gate record",
                 {ENVIRONMENT_PLACEMENT_GATE_ANNOTATION: None},
             )
+        recorded_run_metadata = annotations.get(ORPHANED_RUN_METADATA_ANNOTATION)
+        if isinstance(recorded_run_metadata, str) and recorded_run_metadata:
+            entries = _recorded_orphaned_run_metadata(recorded_run_metadata)
+            self._require_isolated_kind("orphaned smoke sandbox metadata repairs")
+            self._renew_lease(ownership, "an orphaned smoke sandbox metadata repair")
+            self.wait_public_api_ready(timeout=180)
+            last_renew = time.monotonic()
+            remaining_entries: list[dict[str, str]] = []
+            repair_error: Exception | None = None
+            for entry in entries:
+                entry_deadline = time.monotonic() + 60.0
+                known_pending: set[str] = set()
+                converged = False
+                while time.monotonic() < entry_deadline:
+                    if time.monotonic() - last_renew >= 20.0:
+                        self._renew_lease(
+                            ownership, "continuing orphaned smoke sandbox metadata repair"
+                        )
+                        last_renew = time.monotonic()
+                    budget = entry_deadline - time.monotonic()
+                    if budget <= 0:
+                        break
+                    scan_ok = False
+                    try:
+                        matched = self.admin_force_delete_matching(entry, timeout=budget)
+                        known_pending.update(matched)
+                        scan_ok = True
+                    except ScenarioTimedOut:
+                        raise
+                    except Exception as error:  # noqa: BLE001 - retry until entry_deadline
+                        repair_error = error
+                        pending_from_err = getattr(error, "pending", None)
+                        if isinstance(pending_from_err, (list, tuple, set)):
+                            known_pending.update(
+                                sid for sid in pending_from_err if isinstance(sid, str) and sid
+                            )
+                    still_pending: set[str] = set()
+                    for sid in list(known_pending):
+                        budget = entry_deadline - time.monotonic()
+                        if budget <= 0:
+                            still_pending.add(sid)
+                            continue
+                        try:
+                            if not self.admin_force_delete_sandbox(sid, timeout=budget):
+                                still_pending.add(sid)
+                        except ScenarioTimedOut:
+                            raise
+                        except Exception as error:  # noqa: BLE001 - retry until entry_deadline
+                            repair_error = error
+                            still_pending.add(sid)
+                    known_pending = still_pending
+                    if scan_ok and not known_pending:
+                        converged = True
+                        break
+                    sleep_for = min(1.0, max(0.0, entry_deadline - time.monotonic()))
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+                if not converged:
+                    remaining_entries.append(entry)
+            updated_metadata = json.dumps(remaining_entries) if remaining_entries else None
+            if updated_metadata != recorded_run_metadata:
+                self._renew_lease(
+                    ownership,
+                    "updating the orphaned smoke sandbox metadata record",
+                    {ORPHANED_RUN_METADATA_ANNOTATION: updated_metadata},
+                )
+            if remaining_entries:
+                detail = f": {repair_error}" if repair_error is not None else ""
+                raise SmokeConfigurationError(
+                    "could not confirm force-delete of every orphaned smoke sandbox "
+                    f"recorded on Lease {ownership.name}{detail}; the record stays on "
+                    "the Lease so the next preflight retries"
+                )
+        if deferred_scheduler_error is not None:
+            raise deferred_scheduler_error
 
     def repair_orphaned_limiter_faults(self) -> bool:
         """Undo a limiter fault or gate an earlier run left recorded, or refuse to proceed.
@@ -5580,6 +5918,8 @@ ON CONFLICT (key_hash) DO NOTHING;
         recorded_keys = (
             LIMITER_ENV_ANNOTATION,
             REDIS_REPLICAS_ANNOTATION,
+            PAUSED_SCHEDULER_ANNOTATION,
+            ORPHANED_RUN_METADATA_ANNOTATION,
             ENVIRONMENT_PLACEMENT_GATE_ANNOTATION,
             TEMPLATE_CAMPAIGN_ENV_ANNOTATION,
             NETWORK_POOL_MAX_SLOTS_ANNOTATION,
@@ -6148,6 +6488,386 @@ ON CONFLICT (key_hash) DO NOTHING;
             )
             self._redis_fault_clear_ready = False
 
+    def control_plane_nodes(self) -> list[str]:
+        result = self.kubectl("get", "nodes", "-l", CONTROL_PLANE_LABEL, "-o", "name", timeout=15)
+        _require_ok(result, "list control-plane nodes")
+        return sorted(_kube_node_name(line.split("/", 1)[-1]) for line in result.stdout.split() if line)
+
+    def public_api_pod_names(self) -> list[str]:
+        name = self._public_api_deployment()
+        deployment = json.loads(
+            _require_ok(
+                self.kubectl("get", "deploy", name, "-o", "json", timeout=15),
+                f"read {name}",
+            )
+            or "{}"
+        )
+        match_labels = ((deployment.get("spec") or {}).get("selector") or {}).get("matchLabels") or {}
+        if not match_labels:
+            raise SmokeConfigurationError(f"{name} has no matchLabels selector to list its pods by")
+        selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
+        pods = json.loads(
+            _require_ok(
+                self.kubectl("get", "pods", "-l", selector, "-o", "json", timeout=15),
+                f"list {name} pods",
+            )
+            or "{}"
+        ).get("items", [])
+        names: list[str] = []
+        for pod in pods:
+            metadata = pod.get("metadata") or {}
+            if metadata.get("deletionTimestamp"):
+                continue
+            status = pod.get("status") or {}
+            if status.get("phase") != "Running":
+                continue
+            conditions = status.get("conditions") or []
+            if not any(
+                isinstance(condition, Mapping)
+                and condition.get("type") == "Ready"
+                and condition.get("status") == "True"
+                for condition in conditions
+            ):
+                continue
+            pod_name = metadata.get("name")
+            if isinstance(pod_name, str) and pod_name:
+                names.append(_kube_node_name(pod_name))
+        return sorted(names)
+
+    def _subprocess_env(self) -> dict[str, str] | None:
+        base_env = getattr(self.executor, "base_env", None)
+        if isinstance(base_env, Mapping) and base_env:
+            return dict(base_env)
+        if self.environment:
+            return dict(self.environment)
+        return None
+
+    def open_public_api_pod_forward(self, pod_name: str) -> tuple[str, Callable[[], None]]:
+        self._require_isolated_kind("public API pod port-forward")
+        validated_pod = _kube_node_name(pod_name)
+        command = [
+            "kubectl",
+            "port-forward",
+            "--address=127.0.0.1",
+            f"pod/{validated_pod}",
+            "0:8080",
+            "-n",
+            KIND_NAMESPACE,
+            "--context",
+            self.config.context,
+        ]
+        process: subprocess.Popen[str] | None = None
+        port_box: list[int | None] = [None]
+        output_lines: list[str] = []
+        ready = threading.Event()
+        reader: threading.Thread | None = None
+        closed = False
+        close_lock = threading.Lock()
+
+        def close() -> None:
+            nonlocal closed
+            with close_lock:
+                if closed:
+                    return
+                closed = True
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=5)
+            if process is not None and process.stdout is not None:
+                process.stdout.close()
+
+        def drain_output() -> None:
+            assert process is not None and process.stdout is not None
+            for line in process.stdout:
+                if len(output_lines) < 20:
+                    output_lines.append(line.rstrip())
+                if port_box[0] is None:
+                    match = re.search(r"Forwarding from 127\.0\.0\.1:(\d+)\s*->", line)
+                    if match is not None:
+                        port_box[0] = int(match.group(1))
+                        ready.set()
+            ready.set()
+
+        try:
+            process = subprocess.Popen(
+                command,
+                env=self._subprocess_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            reader = threading.Thread(
+                target=drain_output,
+                name=f"port-forward-{validated_pod}",
+                daemon=True,
+            )
+            reader.start()
+            if not ready.wait(timeout=15) or port_box[0] is None:
+                detail = "; ".join(output_lines) or "<no output>"
+                raise RuntimeError(
+                    f"kubectl port-forward to {validated_pod} did not bind within 15s: {detail}"
+                )
+        except BaseException:
+            close()
+            raise
+        return f"http://127.0.0.1:{port_box[0]}", close
+
+    def pause_kube_scheduler(self, nodes: Sequence[str]) -> None:
+        self._require_isolated_kind("kube-scheduler pause")
+        validated = [
+            self._kind_node_container(node)
+            for node in dict.fromkeys(_kube_node_name(node) for node in nodes)
+        ]
+        if not validated:
+            raise ValueError("refusing to pause kube-scheduler on an empty node list")
+        action = "pausing kube-scheduler"
+        ownership = self._held_public_api_lease(action)
+        existing_raw = self._lease_annotation(ownership, PAUSED_SCHEDULER_ANNOTATION)
+        existing = (
+            _recorded_paused_scheduler_nodes(existing_raw) if existing_raw is not None else []
+        )
+        merged = [
+            self._kind_node_container(node)
+            for node in dict.fromkeys([*existing, *validated])
+        ]
+        record: dict[str, str | None] = {}
+        if merged != existing:
+            record[PAUSED_SCHEDULER_ANNOTATION] = json.dumps(merged)
+        self._renew_lease(ownership, action, record)
+        for node in validated:
+            _require_ok(
+                self._docker_exec(node, "pkill", "-STOP", "-x", "kube-scheduler", timeout=15),
+                f"pause kube-scheduler on {node}",
+            )
+
+    def resume_kube_scheduler(self, nodes: Sequence[str]) -> None:
+        self._require_isolated_kind("kube-scheduler resume")
+        validated = list(dict.fromkeys(_kube_node_name(node) for node in nodes))
+        action = "resuming kube-scheduler"
+        ownership = self._held_public_api_lease(action)
+        existing_raw = self._lease_annotation(ownership, PAUSED_SCHEDULER_ANNOTATION)
+        existing = (
+            _recorded_paused_scheduler_nodes(existing_raw) if existing_raw is not None else []
+        )
+        self._renew_lease(ownership, action)
+        resumed, resume_errors = self._resume_kube_scheduler_processes(validated)
+        resumed_set = set(resumed)
+        remaining = [node for node in existing if node not in resumed_set]
+        updated_value = json.dumps(remaining) if remaining else None
+        if updated_value != existing_raw:
+            self._renew_lease(
+                ownership,
+                "updating the paused kube-scheduler record",
+                {PAUSED_SCHEDULER_ANNOTATION: updated_value},
+            )
+        if resume_errors:
+            raise resume_errors[0]
+
+    def record_orphaned_run_metadata(self, metadata: Mapping[str, str]) -> None:
+        self._require_isolated_kind("orphaned smoke sandbox metadata tracking")
+        normalized = _recorded_orphaned_run_metadata(json.dumps([dict(metadata)]))[0]
+        action = "recording orphaned smoke sandbox metadata"
+        ownership = self._held_public_api_lease(action)
+        existing_raw = self._lease_annotation(ownership, ORPHANED_RUN_METADATA_ANNOTATION)
+        existing = (
+            _recorded_orphaned_run_metadata(existing_raw)
+            if existing_raw is not None
+            else []
+        )
+        merged = _recorded_orphaned_run_metadata(json.dumps([*existing, normalized]))
+        record: dict[str, str | None] = {}
+        if merged != existing:
+            record[ORPHANED_RUN_METADATA_ANNOTATION] = json.dumps(merged)
+        self._renew_lease(ownership, action, record)
+
+    def clear_orphaned_run_metadata(self, metadata: Mapping[str, str]) -> None:
+        self._require_isolated_kind("orphaned smoke sandbox metadata tracking")
+        normalized = _recorded_orphaned_run_metadata(json.dumps([dict(metadata)]))[0]
+        target_sig = tuple(sorted(normalized.items()))
+        action = "clearing orphaned smoke sandbox metadata"
+        ownership = self._held_public_api_lease(action)
+        existing_raw = self._lease_annotation(ownership, ORPHANED_RUN_METADATA_ANNOTATION)
+        existing = (
+            _recorded_orphaned_run_metadata(existing_raw)
+            if existing_raw is not None
+            else []
+        )
+        remaining = [
+            entry for entry in existing if tuple(sorted(entry.items())) != target_sig
+        ]
+        updated_value = json.dumps(remaining) if remaining else None
+        if updated_value != existing_raw:
+            self._renew_lease(
+                ownership,
+                action,
+                {ORPHANED_RUN_METADATA_ANNOTATION: updated_value},
+            )
+
+    def _resume_kube_scheduler_processes(
+        self, nodes: Sequence[str]
+    ) -> tuple[list[str], list[Exception]]:
+        self._require_isolated_kind("kube-scheduler resume")
+        resumed: list[str] = []
+        errors: list[Exception] = []
+        for node in nodes:
+            try:
+                container = self._kind_node_container(node)
+                result = self._docker_exec(
+                    node, "pkill", "-CONT", "-x", "kube-scheduler", timeout=15
+                )
+                if result.returncode == 0:
+                    resumed.append(node)
+                    continue
+                if result.returncode != 1:
+                    _require_ok(result, f"resume kube-scheduler on {node}")
+                    resumed.append(node)
+                    continue
+                # `docker exec` also exits 1 on a paused/stopped container or
+                # daemon error, not only when `pkill` matched zero processes
+                # (kubelet restarting the static pod). Confirm the node
+                # container is running and unpaused, then check `pgrep`'s exact
+                # exit status so error statuses (`2`, `127`) never masquerade as
+                # "absent" and clear `PAUSED_SCHEDULER_ANNOTATION`.
+                inspect = self.executor.run(
+                    [
+                        "docker",
+                        "inspect",
+                        "-f",
+                        "{{.State.Running}} {{.State.Paused}}",
+                        container,
+                    ],
+                    timeout=15,
+                )
+                state = _require_ok(
+                    inspect, f"inspect Kind node container {container}"
+                ).strip()
+                if state != "true false":
+                    raise RuntimeError(
+                        f"cannot confirm kube-scheduler resumed on {node}: "
+                        f"container state is {state!r} "
+                        f"(pkill detail: {result.detail() or '<no output>'})"
+                    )
+                probe = self._docker_exec(
+                    node,
+                    "sh",
+                    "-c",
+                    'pgrep -x kube-scheduler >/dev/null; printf "rc=%d" "$?"',
+                    timeout=15,
+                )
+                probe_status = _require_ok(
+                    probe, f"check kube-scheduler process presence on {node}"
+                ).strip()
+                if probe_status == "rc=1":
+                    resumed.append(node)
+                    continue
+                if probe_status == "rc=0":
+                    _require_ok(
+                        self._docker_exec(
+                            node, "pkill", "-CONT", "-x", "kube-scheduler", timeout=15
+                        ),
+                        f"resume restarted kube-scheduler on {node}",
+                    )
+                    resumed.append(node)
+                    continue
+                raise RuntimeError(
+                    f"kube-scheduler presence check failed on {node} ({probe_status!r}): "
+                    f"{probe.detail() or '<no output>'}"
+                )
+            except (ScenarioTimedOut, SmokeConfigurationError):
+                raise
+            except Exception as error:  # noqa: BLE001 - try every node before reporting
+                errors.append(error)
+        return resumed, errors
+
+    def unscheduled_sandbox_pods(self) -> dict[str, str]:
+        result = self.kubectl(
+            "get",
+            "pods",
+            "-l",
+            SANDBOX_MANAGED_BY_SELECTOR,
+            "-o",
+            "json",
+            timeout=15,
+            namespace=KIND_SANDBOX_NAMESPACE,
+        )
+        _require_ok(result, "list sandbox pods for unscheduled backlog")
+        items = json.loads(result.stdout or "{}").get("items", [])
+        pods: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, Mapping) or not _is_unscheduled_backlog_pod(item):
+                continue
+            metadata = item.get("metadata") or {}
+            name = metadata.get("name")
+            if isinstance(name, str) and name:
+                labels = metadata.get("labels") or {}
+                sandbox_id = labels.get(SANDBOX_ID_LABEL)
+                pods[name] = sandbox_id if isinstance(sandbox_id, str) else ""
+        return dict(sorted(pods.items()))
+
+    def watch_managed_sandbox_pods(self) -> KubectlPodWatch:
+        selector = quote(SANDBOX_MANAGED_BY_SELECTOR, safe="")
+        path = f"/api/v1/namespaces/{KIND_SANDBOX_NAMESPACE}/pods?labelSelector={selector}"
+        listed = json.loads(
+            _require_ok(
+                self.kubectl("get", "--raw", path, timeout=15, namespace=KIND_SANDBOX_NAMESPACE),
+                "list managed sandbox pods to watch from",
+            )
+            or "{}"
+        )
+        resource_version = str((listed.get("metadata") or {}).get("resourceVersion") or "")
+        if not resource_version:
+            raise RuntimeError("the managed sandbox pod list carried no resourceVersion to watch from")
+        return KubectlPodWatch(
+            [
+                "kubectl",
+                "get",
+                "--raw",
+                f"{path}&watch=true&allowWatchBookmarks=true&resourceVersion={resource_version}&timeoutSeconds=3600",
+                "--context",
+                self.config.context,
+            ],
+            initial=[pod for pod in listed.get("items") or [] if isinstance(pod, dict)],
+            initial_resource_version=resource_version,
+            env=self._subprocess_env(),
+        )
+
+    def fence_managed_sandbox_pod_watch(self, pod_name: str) -> int:
+        self._require_isolated_kind("managed sandbox pod watch fence")
+        pod = _kube_pod_name(pod_name)
+        if not pod.startswith("space-sbx-"):
+            raise ValueError(f"refusing to annotate a pod that is not a sandbox execution pod: {pod}")
+        nonce = secrets.token_hex(8)
+        patched = json.loads(
+            _require_ok(
+                self.kubectl(
+                    "annotate",
+                    "pod",
+                    pod,
+                    f"space.pplx.net/smoke-watch-fence={nonce}",
+                    "--overwrite",
+                    "-o",
+                    "json",
+                    timeout=15,
+                    namespace=KIND_SANDBOX_NAMESPACE,
+                ),
+                f"annotate {pod} to fence managed sandbox pod watch",
+            )
+            or "{}"
+        )
+        rv_raw = str((patched.get("metadata") or {}).get("resourceVersion") or "")
+        if not rv_raw.isdigit():
+            raise RuntimeError(
+                f"annotating {pod} returned non-integer resourceVersion {rv_raw!r}"
+            )
+        return int(rv_raw)
+
     # --- admin console ---------------------------------------------------------
     #
     # The admin console scenarios (`space_smoke.console`) read and write
@@ -6202,13 +6922,21 @@ ON CONFLICT (key_hash) DO NOTHING;
         *,
         idempotency_key: str | None = None,
         if_match: int | None = None,
+        timeout: float | None = None,
     ) -> ConsoleApiResponse:
         self._require_isolated_kind("admin console scenarios")
         if not path.startswith(("/admin/api/v1/", "/auth/v1/")):
             raise ValueError(f"the console API is /admin/api/v1 and /auth/v1, not {path}")
+        deadline = None if timeout is None else time.monotonic() + timeout
         token = self._console_token
         if token is None:
-            token = self._admin_token()
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SmokeConfigurationError(f"console API {method} {path.split('?', 1)[0]} timed out")
+                token = self._admin_token(timeout=remaining)
+            else:
+                token = self._admin_token()
             self._console_token = token
         headers = {"Authorization": "Bearer " + token}
         if body is not None:
@@ -6223,12 +6951,22 @@ ON CONFLICT (key_hash) DO NOTHING;
             headers=headers,
             data=None if body is None else json.dumps(body).encode(),
         )
+        request_timeout = 30.0
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SmokeConfigurationError(f"console API {method} {path.split('?', 1)[0]} timed out")
+            request_timeout = min(request_timeout, remaining)
         try:
-            with _URL_OPEN(request, timeout=30) as response:
-                status, raw = int(response.status), response.read()
-        except HTTPError as error:
-            with error:
-                status, raw = error.code, error.read()
+            try:
+                response = _open_with_deadline(
+                    request, timeout=request_timeout, deadline=deadline
+                )
+            except HTTPError as error:
+                response = error
+            with response:
+                status = int(response.code if isinstance(response, HTTPError) else response.status)
+                raw = cast(bytes, response.read())
         except (OSError, HTTPException):
             # Authentication and transport exceptions may contain the token.
             raise SmokeConfigurationError(f"console API {method} {path.split('?', 1)[0]} failed") from None
@@ -6244,7 +6982,9 @@ ON CONFLICT (key_hash) DO NOTHING;
     # after teardown deleted the run's ECW key, so the late reap goes through
     # the admin API with the bench's admin bearer instead.
 
-    def admin_force_delete_sandbox(self, sandbox_id: str) -> bool:
+    def admin_force_delete_sandbox(
+        self, sandbox_id: str, *, timeout: float | None = None
+    ) -> bool:
         """Drive the admin `:force-delete` of one sandbox; whether it's done.
 
         Done is a sandbox already gone or a delete operation that succeeded;
@@ -6257,6 +6997,20 @@ ON CONFLICT (key_hash) DO NOTHING;
         ended failed, canceled or expired gets a fresh key and a new delete.
         """
 
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def call_console(
+            method: str, path: str, *, idempotency_key: str | None = None
+        ) -> ConsoleApiResponse:
+            if deadline is None:
+                return self.console_api(method, path, idempotency_key=idempotency_key)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SmokeConfigurationError(f"admin force-delete timed out on {method} {path}")
+            return self.console_api(
+                method, path, idempotency_key=idempotency_key, timeout=remaining
+            )
+
         target = _sql_uuid(sandbox_id.removeprefix("sbx_"))
         with self._late_reap_lock:
             entry = self._late_reap_deletes.setdefault(
@@ -6264,13 +7018,23 @@ ON CONFLICT (key_hash) DO NOTHING;
             )
             operation = entry["operation"]
         if operation:
-            answer = self.console_api(
+            answer = call_console(
                 "GET", f"/admin/api/v1/operations/{quote(operation, safe='')}"
             )
             state = answer.body.get("state") if isinstance(answer.body, dict) else None
-            if answer.status == 200 and state == "succeeded":
+            terminal_error_code = (
+                answer.body.get("terminal_error_code")
+                if isinstance(answer.body, dict)
+                else None
+            )
+            if answer.status == 200 and (
+                state == "succeeded"
+                or (state == "failed" and terminal_error_code == "not_found")
+            ):
                 # Kept: a later call answers done from it instead of reserving
-                # a fresh key and queueing a delete the row may not reflect yet.
+                # a fresh key and queueing a delete the row may not reflect yet;
+                # `:force-delete` on an already-deleted row queues an operation
+                # that fails with `terminal_error_code == "not_found"`.
                 return True
             if answer.status == 200 and state in ("queued", "running"):
                 return False
@@ -6287,7 +7051,7 @@ ON CONFLICT (key_hash) DO NOTHING;
                 raise SmokeConfigurationError(
                     f"admin operation read answered HTTP {answer.status}"
                 )
-        answer = self.console_api(
+        answer = call_console(
             "POST",
             f"/admin/api/v1/sandboxes/{target}:force-delete",
             idempotency_key=entry["key"],
@@ -6305,7 +7069,11 @@ ON CONFLICT (key_hash) DO NOTHING;
         return False
 
     def admin_force_delete_matching(
-        self, metadata: Mapping[str, str], *, max_pages: int = 20
+        self,
+        metadata: Mapping[str, str],
+        *,
+        max_pages: int = 20,
+        timeout: float | None = None,
     ) -> list[str]:
         """Force-delete every live sandbox whose metadata holds each pair, and
         return those whose delete is queued but not yet confirmed done.
@@ -6317,13 +7085,22 @@ ON CONFLICT (key_hash) DO NOTHING;
         `AdminReapIncomplete`, carrying the ids still pending.
         """
 
+        deadline = None if timeout is None else time.monotonic() + timeout
         matched: list[str] = []
         scan_error: SmokeConfigurationError | None = None
         cursor = ""
         try:
             for _ in range(max_pages):
                 query = urlencode({"cursor": cursor, "limit": 1000})
-                answer = self.console_api("GET", f"/admin/api/v1/sandboxes?{query}")
+                if deadline is None:
+                    answer = self.console_api("GET", f"/admin/api/v1/sandboxes?{query}")
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise SmokeConfigurationError("admin sandbox list timed out")
+                    answer = self.console_api(
+                        "GET", f"/admin/api/v1/sandboxes?{query}", timeout=remaining
+                    )
                 if answer.status != 200 or not isinstance(answer.body, dict):
                     raise SmokeConfigurationError(
                         f"admin sandbox list answered HTTP {answer.status}"
@@ -6355,9 +7132,22 @@ ON CONFLICT (key_hash) DO NOTHING;
         # rescan retries only what is still live.
         first_error: Exception | None = None
         pending: list[str] = []
-        for sandbox_id in matched:
+        for index, sandbox_id in enumerate(matched):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    pending.extend(matched[index:])
+                    first_error = first_error or SmokeConfigurationError(
+                        "admin matched force-delete timed out"
+                    )
+                    break
             try:
-                if not self.admin_force_delete_sandbox(sandbox_id):
+                done = (
+                    self.admin_force_delete_sandbox(sandbox_id)
+                    if deadline is None
+                    else self.admin_force_delete_sandbox(sandbox_id, timeout=remaining)
+                )
+                if not done:
                     pending.append(sandbox_id)
             except Exception as error:  # noqa: BLE001 - finish the other deletes first
                 # Its outcome is unknown, and its reserved key makes a retry safe.
@@ -6376,7 +7166,7 @@ ON CONFLICT (key_hash) DO NOTHING;
 
     # --- node drain ----------------------------------------------------------
 
-    def _admin_token(self) -> str:
+    def _admin_token(self, *, timeout: float | None = None) -> str:
         """The kind admin bearer: the CI token file, else the seeded root@local login."""
 
         token_file = self.environment.get("SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE")
@@ -6396,11 +7186,19 @@ ON CONFLICT (key_hash) DO NOTHING;
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        if timeout is not None and timeout <= 0:
+            raise SmokeConfigurationError("kind admin login timed out")
+        login_timeout = 15.0 if timeout is None else min(15.0, timeout)
+        login_deadline = None if timeout is None else time.monotonic() + login_timeout
         try:
-            with _URL_OPEN(request, timeout=15) as response:
-                token = json.load(response).get("token")
-        except (HTTPError, URLError, OSError, ValueError):
+            with _open_with_deadline(
+                request, timeout=login_timeout, deadline=login_deadline
+            ) as response:
+                raw = cast(bytes, response.read())
+            payload = json.loads(raw)
+        except (HTTPError, URLError, OSError, HTTPException, ValueError):
             raise SmokeConfigurationError("kind admin login failed") from None
+        token = payload.get("token") if isinstance(payload, dict) else None
         if not isinstance(token, str) or not token:
             raise SmokeConfigurationError("kind admin login returned no token")
         return token
@@ -8992,7 +9790,7 @@ ON CONFLICT (key_hash) DO NOTHING;
 
     def _kind_node_container(self, node_name: str) -> str:
         if not re.fullmatch(
-            rf"{re.escape(self.config.cluster)}-(control-plane|worker[0-9]*)", node_name
+            rf"{re.escape(self.config.cluster)}-(control-plane[0-9]*|worker[0-9]*)", node_name
         ):
             raise ValueError(f"refusing node {node_name!r} outside Kind cluster {self.config.cluster}")
         return node_name
@@ -10382,26 +11180,47 @@ class KubectlPodWatch:
 
     STDERR_LIMIT = 4_000
 
-    def __init__(self, command: Sequence[str], *, initial: Sequence[Mapping[str, Any]]) -> None:
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        initial: Sequence[Mapping[str, Any]],
+        initial_resource_version: str = "",
+        env: Mapping[str, str] | None = None,
+    ) -> None:
         self._versions: list[tuple[SandboxPodView, Mapping[str, Any]]] = [
             (_sandbox_pod_view(pod), pod) for pod in initial
         ]
         self._listed_uids = frozenset(
             str(uid) for pod in initial if (uid := (pod.get("metadata") or {}).get("uid"))
         )
+        self._latest_rv = int(initial_resource_version) if initial_resource_version.isdigit() else 0
+        for pod in initial:
+            rv = str((pod.get("metadata") or {}).get("resourceVersion") or "")
+            if rv.isdigit():
+                self._latest_rv = max(self._latest_rv, int(rv))
         self._error: str | None = None
         self._stderr = ""
         self._stopping = False
         self._lock = threading.Lock()
+        self._reader: threading.Thread | None = None
+        self._stderr_reader: threading.Thread | None = None
         self._process = subprocess.Popen(
-            list(command), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            list(command),
+            env=dict(env) if env is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        self._reader = threading.Thread(target=self._read, name="pod-watch", daemon=True)
-        self._reader.start()
-        self._stderr_reader = threading.Thread(
-            target=self._read_stderr, name="pod-watch-stderr", daemon=True
-        )
-        self._stderr_reader.start()
+        try:
+            self._reader = threading.Thread(target=self._read, name="pod-watch", daemon=True)
+            self._reader.start()
+            self._stderr_reader = threading.Thread(
+                target=self._read_stderr, name="pod-watch-stderr", daemon=True
+            )
+            self._stderr_reader.start()
+        except BaseException:
+            self.stop()
+            raise
 
     def _read(self) -> None:
         assert self._process.stdout is not None
@@ -10428,11 +11247,20 @@ class KubectlPodWatch:
                 if not isinstance(event, dict):
                     continue
                 pod = event.get("object")
-                if event.get("type") == "ERROR":
+                event_type = event.get("type")
+                if event_type == "ERROR":
                     with self._lock:
                         self._error = self._error or f"watch error event: {json.dumps(pod)[:500]}"
+                elif event_type == "BOOKMARK" and isinstance(pod, dict):
+                    rv = str((pod.get("metadata") or {}).get("resourceVersion") or "")
+                    if rv.isdigit():
+                        with self._lock:
+                            self._latest_rv = max(self._latest_rv, int(rv))
                 elif isinstance(pod, dict) and (pod.get("metadata") or {}).get("name"):
+                    rv = str((pod.get("metadata") or {}).get("resourceVersion") or "")
                     with self._lock:
+                        if rv.isdigit():
+                            self._latest_rv = max(self._latest_rv, int(rv))
                         self._versions.append((_sandbox_pod_view(pod), pod))
 
     def _read_stderr(self) -> None:
@@ -10447,6 +11275,10 @@ class KubectlPodWatch:
 
     def listed_uids(self) -> frozenset[str]:
         return self._listed_uids
+
+    def latest_resource_version(self) -> int:
+        with self._lock:
+            return self._latest_rv
 
     def failure(self) -> str | None:
         code = self._process.poll()
@@ -10467,8 +11299,14 @@ class KubectlPodWatch:
             except subprocess.TimeoutExpired:
                 self._process.kill()
                 self._process.wait(timeout=5)
-        self._reader.join(timeout=5)
-        self._stderr_reader.join(timeout=5)
+        if self._reader is not None and self._reader.is_alive():
+            self._reader.join(timeout=5)
+        if self._stderr_reader is not None and self._stderr_reader.is_alive():
+            self._stderr_reader.join(timeout=5)
+        if self._process.stdout is not None:
+            self._process.stdout.close()
+        if self._process.stderr is not None:
+            self._process.stderr.close()
 
 
 class CtrExitWatch:
@@ -11667,6 +12505,7 @@ class EcwSdk:
         client_id: str,
         timeout: float,
         gate: Callable[[], None] | None = None,
+        api_url: str | None = None,
     ) -> LimiterProbeOutcome:
         """One raw request for `client_id`, classified with its Retry-After and body."""
 
@@ -11677,7 +12516,12 @@ class EcwSdk:
             headers.pop("Content-Type", None)
         else:
             data = json.dumps(dict(body)).encode()
-        request = Request(self.config.api_endpoint(path), data=data, headers=headers, method=method)
+        endpoint = (
+            f"{api_url.rstrip('/')}/{path.lstrip('/')}"
+            if api_url is not None
+            else self.config.api_endpoint(path)
+        )
+        request = Request(endpoint, data=data, headers=headers, method=method)
         if gate is not None:
             gate()
         try:

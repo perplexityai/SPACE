@@ -1,9 +1,10 @@
-use std::time::Duration;
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
     Api, Client,
+    api::{ListParams, ObjectList},
     runtime::{
         WatchStreamExt,
         reflector::{ObjectRef, Store},
@@ -14,10 +15,16 @@ use tokio::{
     sync::{broadcast, watch},
     time::{Instant, sleep_until, timeout},
 };
+use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::sandbox_pod_view::{self, SandboxPodIndexes, SandboxPodView, SandboxPodWriter};
+use super::{
+    sandbox_pod_view::{self, SandboxPodIndexes, SandboxPodView, SandboxPodWriter},
+    unscheduled_pods::UNSCHEDULED_POD_RECONFIRM_INTERVAL,
+};
 
 const SANDBOX_POD_LABEL_SELECTOR: &str = "space.pplx.net/managed-by=space-api";
+const UNSCHEDULED_POD_FIELD_SELECTOR: &str = "spec.nodeName=";
+const UNSCHEDULED_RECONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Buffer depth for the per-name event broadcast. Sized well above the steady-
 /// state event rate so a slow `wait_for` consumer can absorb a burst before
 /// being marked lagged.
@@ -46,18 +53,38 @@ pub(crate) enum ReflectorReadyError {
 #[derive(Clone)]
 pub struct ReflectorReady {
     state: watch::Sender<ReflectorReadiness>,
+    /// Cancels `reflect_sandbox_pods` when the owning substrate and its
+    /// readiness clones drop (after HTTP graceful drain in production, and at
+    /// the end of each substrate test).
+    _watch_guard: Option<Arc<DropGuard>>,
 }
 
 impl Default for ReflectorReady {
     fn default() -> Self {
         let (state, _) = watch::channel(ReflectorReadiness::Pending);
-        Self { state }
+        Self {
+            state,
+            _watch_guard: None,
+        }
     }
 }
 
 impl ReflectorReady {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn with_watch_guard(guard: DropGuard) -> (Self, Self) {
+        let (state, _) = watch::channel(ReflectorReadiness::Pending);
+        let unguarded = Self {
+            state: state.clone(),
+            _watch_guard: None,
+        };
+        let guarded = Self {
+            state,
+            _watch_guard: Some(Arc::new(guard)),
+        };
+        (guarded, unguarded)
     }
 
     /// Returns a handle that reports ready immediately. Use this for the
@@ -529,25 +556,27 @@ pub fn start(
     ReflectorReady,
 ) {
     let pods: Api<Pod> = Api::namespaced(client, &namespace);
+    let reconfirm_pods = pods.clone();
     let cfg = WatcherConfig::default().labels(SANDBOX_POD_LABEL_SELECTOR);
     let (store, indexes, writer) = sandbox_pod_view::sandbox_pod_cache();
     let stream = watcher::watcher(pods, cfg)
         .map_ok(sandbox_pod_view::sandbox_pod_view_event)
         .default_backoff();
     let (events, publisher) = PodEvents::new();
-    let ready = ReflectorReady::new();
+    let watch_shutdown = CancellationToken::new();
+    let (ready, ready_for_task) =
+        ReflectorReady::with_watch_guard(watch_shutdown.clone().drop_guard());
 
     let log_namespace = namespace;
-    let store_for_task = store.clone();
-    let ready_for_task = ready.clone();
     tokio::spawn(async move {
         reflect_sandbox_pods(
             stream.boxed(),
+            Some(reconfirm_pods),
             writer,
-            &store_for_task,
             &ready_for_task,
             publisher,
             &log_namespace,
+            watch_shutdown,
         )
         .await;
     });
@@ -572,6 +601,37 @@ impl Drop for ReadinessDropGuard<'_> {
     }
 }
 
+type ReconfirmFuture = Pin<
+    Box<
+        dyn Future<
+                Output = Result<Result<ObjectList<Pod>, kube::Error>, tokio::time::error::Elapsed>,
+            > + Send,
+    >,
+>;
+
+/// Bounded background `LIST` of unbound sandbox pods (`spec.nodeName=`) used
+/// only when the unscheduled-pod circuit breaker is configured and
+/// `unscheduled_pods` is at or above that ceiling while the watch stream is
+/// silent.
+///
+/// The reflector watch stream alone cannot prove an above-limit unscheduled
+/// count is still current: `kube-runtime`'s watcher waits nearly five minutes
+/// before timing out an idle stream and transitions internally from `Watching`
+/// back to `InitListed` without emitting `Event::Init` or `Err`. Querying from
+/// the single per-replica reflector loop (never on a request path, never when
+/// the circuit breaker is off or below its ceiling, never while watch events
+/// keep arriving, and scoped by both `SANDBOX_POD_LABEL_SELECTOR` and
+/// `spec.nodeName=`) lets the replica notice a drained scheduler queue within
+/// seconds while keeping apiserver load zero in steady state.
+fn list_unbound_sandbox_pods(pods: Api<Pod>) -> ReconfirmFuture {
+    Box::pin(async move {
+        let lp = ListParams::default()
+            .labels(SANDBOX_POD_LABEL_SELECTOR)
+            .fields(UNSCHEDULED_POD_FIELD_SELECTOR);
+        timeout(UNSCHEDULED_RECONFIRM_TIMEOUT, pods.list(&lp)).await
+    })
+}
+
 /// Drains the sandbox-pod watcher stream: applies each event to the indexes
 /// (including `ClientLivePods` watch health and generation) and store, marks
 /// `ready` on the first `InitDone` before publishing its
@@ -589,41 +649,143 @@ impl Drop for ReadinessDropGuard<'_> {
 /// reflector health on that wakeup.
 async fn reflect_sandbox_pods<S, P>(
     mut stream: S,
+    reconfirm_pods: Option<Api<Pod>>,
     mut writer: SandboxPodWriter,
-    store: &Store<SandboxPodView>,
     ready: &ReflectorReady,
     publisher: P,
     namespace: &str,
+    shutdown: CancellationToken,
 ) where
     S: Stream<Item = Result<watcher::Event<SandboxPodView>, watcher::Error>> + Unpin,
     P: PodEventSink,
 {
     let _readiness_guard = ReadinessDropGuard { ready, namespace };
     let mut marked_ready = false;
-    while let Some(event) = stream.next().await {
-        match event {
-            Ok(event) => {
-                writer.apply_watcher_event(&event);
-                if !marked_ready && matches!(event, watcher::Event::InitDone) {
-                    marked_ready = true;
-                    ready.mark_ready();
-                    tracing::info!(
-                        namespace = %namespace,
-                        pod_count = store.len(),
-                        "sandbox pod reflector initial sync complete; marked ready"
-                    );
+    let mut reconfirm_fut: Option<(Instant, ReconfirmFuture)> = None;
+    let mut events_during_reconfirm: Vec<watcher::Event<SandboxPodView>> = Vec::new();
+    let mut next_reconfirm_not_before: Option<Instant> = None;
+
+    loop {
+        let reconfirm_deadline = if reconfirm_fut.is_none() && reconfirm_pods.is_some() {
+            writer
+                .unscheduled_reconfirm_deadline(UNSCHEDULED_POD_RECONFIRM_INTERVAL)
+                .map(|deadline| {
+                    next_reconfirm_not_before
+                        .map_or(deadline, |not_before| deadline.max(not_before))
+                })
+        } else {
+            None
+        };
+
+        if let (Some(pods_api), Some(deadline)) = (&reconfirm_pods, reconfirm_deadline)
+            && Instant::now() >= deadline
+        {
+            events_during_reconfirm.clear();
+            reconfirm_fut = Some((Instant::now(), list_unbound_sandbox_pods(pods_api.clone())));
+        }
+
+        let sleep_deadline = if reconfirm_fut.is_none() {
+            reconfirm_deadline
+        } else {
+            None
+        };
+
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            maybe_event = stream.next() => {
+                let Some(event) = maybe_event else {
+                    break;
+                };
+                match event {
+                    Ok(event) => {
+                        if reconfirm_fut.is_some() {
+                            match &event {
+                                watcher::Event::Init | watcher::Event::InitDone => {
+                                    reconfirm_fut = None;
+                                    events_during_reconfirm.clear();
+                                    next_reconfirm_not_before = None;
+                                }
+                                watcher::Event::Apply(_) | watcher::Event::Delete(_) => {
+                                    events_during_reconfirm.push(event.clone());
+                                }
+                                watcher::Event::InitApply(_) => {}
+                            }
+                        } else if matches!(event, watcher::Event::InitDone) {
+                            next_reconfirm_not_before = None;
+                        }
+                        writer.apply_watcher_event(&event);
+                        if !marked_ready && matches!(event, watcher::Event::InitDone) {
+                            marked_ready = true;
+                            ready.mark_ready();
+                            tracing::info!(
+                                namespace = %namespace,
+                                pod_count = writer.store_len(),
+                                "sandbox pod reflector initial sync complete; marked ready"
+                            );
+                        }
+                        publisher.record_watcher_event(&event);
+                    }
+                    Err(err) => {
+                        writer.mark_watch_error();
+                        publisher.record_watch_error();
+                        tracing::warn!(
+                            namespace = %namespace,
+                            error = %err,
+                            "sandbox pod reflector watch error"
+                        );
+                    }
                 }
-                publisher.record_watcher_event(&event);
             }
-            Err(err) => {
-                writer.mark_watch_error();
-                publisher.record_watch_error();
-                tracing::warn!(
-                    namespace = %namespace,
-                    error = %err,
-                    "sandbox pod reflector watch error"
-                );
+            (list_started_at, result) = async {
+                let (started_at, fut) = reconfirm_fut
+                    .as_mut()
+                    .expect("guarded by reconfirm_fut.is_some()");
+                (*started_at, fut.await)
+            }, if reconfirm_fut.is_some() => {
+                reconfirm_fut = None;
+                match result {
+                    Ok(Ok(list)) => {
+                        if writer.reconfirm_unscheduled_pods(
+                            list.metadata.resource_version.as_deref(),
+                            list.items.into_iter().map(SandboxPodView::from),
+                            &events_during_reconfirm,
+                            list_started_at,
+                        ) {
+                            next_reconfirm_not_before = None;
+                        } else {
+                            next_reconfirm_not_before =
+                                Some(Instant::now() + UNSCHEDULED_POD_RECONFIRM_INTERVAL);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if writer.mark_unscheduled_reconfirm_failed(list_started_at) {
+                            next_reconfirm_not_before =
+                                Some(Instant::now() + UNSCHEDULED_POD_RECONFIRM_INTERVAL);
+                        }
+                        tracing::warn!(
+                            namespace = %namespace,
+                            error = %err,
+                            "sandbox pod reflector unscheduled-pod reconfirmation failed"
+                        );
+                    }
+                    Err(_) => {
+                        if writer.mark_unscheduled_reconfirm_failed(list_started_at) {
+                            next_reconfirm_not_before =
+                                Some(Instant::now() + UNSCHEDULED_POD_RECONFIRM_INTERVAL);
+                        }
+                        tracing::warn!(
+                            namespace = %namespace,
+                            timeout_ms = UNSCHEDULED_RECONFIRM_TIMEOUT.as_millis(),
+                            "sandbox pod reflector unscheduled-pod reconfirmation timed out"
+                        );
+                    }
+                }
+                events_during_reconfirm.clear();
             }
+            () = async {
+                sleep_until(sleep_deadline.expect("guarded by sleep_deadline.is_some()")).await;
+            }, if sleep_deadline.is_some() => {}
+            () = writer.unscheduled_reconfirm_notified() => {}
         }
     }
     if !marked_ready {

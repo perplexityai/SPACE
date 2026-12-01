@@ -165,6 +165,7 @@ pub(super) fn assemble_substrate(
         pod_store,
         pod_network_slots: pod_indexes.network_slots,
         pod_client_index: pod_indexes.client_pods,
+        pod_unscheduled_index: pod_indexes.unscheduled_pods,
         pod_events: pod_reflector::PodEvents::for_test(),
         pod_sandbox_rejections: pod_sandbox_rejections::PodSandboxRejections::default(),
         pod_reflector_ready: ReflectorReady::always_ready(),
@@ -295,6 +296,20 @@ impl KubernetesSubstrate {
             self.k8s.client.clone(),
             &self.k8s.sandbox_namespace,
         );
+        self
+    }
+
+    /// This substrate with a live sandbox-pod reflector running on its
+    /// apiserver client, as [`Self::try_from_env`] starts it.
+    pub(crate) fn with_pod_reflector(mut self) -> Self {
+        let (pod_store, pod_indexes, pod_events, pod_reflector_ready) =
+            pod_reflector::start(self.k8s.client.clone(), self.k8s.sandbox_namespace.clone());
+        self.pod_store = pod_store;
+        self.pod_network_slots = pod_indexes.network_slots;
+        self.pod_client_index = pod_indexes.client_pods;
+        self.pod_unscheduled_index = pod_indexes.unscheduled_pods;
+        self.pod_events = pod_events;
+        self.pod_reflector_ready = pod_reflector_ready;
         self
     }
 }

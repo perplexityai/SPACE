@@ -20,9 +20,10 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
     sync::{Arc, PoisonError, RwLock},
+    time::Duration,
 };
 
-use super::client_live_pods::ClientLivePods;
+use super::{client_live_pods::ClientLivePods, unscheduled_pods::UnscheduledPods};
 use k8s_openapi::api::core::v1::{ContainerStatus, Pod, PodCondition};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::runtime::{reflector, watcher};
@@ -161,6 +162,7 @@ pub struct SandboxPodView {
     annotations: RetainedKeys,
     labels: RetainedKeys,
     node_name: Option<Box<str>>,
+    has_scheduling_gates: bool,
     required_source_pin: bool,
     requires_environment_label: bool,
     network_slot_request: u64,
@@ -235,6 +237,13 @@ impl SandboxPodView {
     /// `spec.nodeName` as written, including an empty string.
     pub fn node_name(&self) -> Option<&str> {
         self.node_name.as_deref()
+    }
+
+    /// Whether `spec.schedulingGates` is non-empty: Kubernetes holds the pod in
+    /// `SchedulingGated` outside `kube-scheduler`'s active queue until every
+    /// gate is cleared.
+    pub fn has_scheduling_gates(&self) -> bool {
+        self.has_scheduling_gates
     }
 
     /// Whether `spec.affinity` carries a **required** `matchFields:
@@ -363,6 +372,10 @@ impl From<Pod> for SandboxPodView {
             annotations: retain_keys(metadata.annotations),
             labels: retain_keys(metadata.labels),
             node_name: spec.node_name.map(Into::into),
+            has_scheduling_gates: spec
+                .scheduling_gates
+                .as_ref()
+                .is_some_and(|gates| !gates.is_empty()),
             required_source_pin,
             requires_environment_label,
             network_slot_request,
@@ -583,23 +596,65 @@ pub(super) struct SandboxPodWriter {
     store: reflector::store::Writer<SandboxPodView>,
     network_slots: NodeNetworkSlots,
     client_pods: ClientLivePods,
+    unscheduled_pods: UnscheduledPods,
 }
 
 impl SandboxPodWriter {
     pub(super) fn apply_watcher_event(&mut self, event: &watcher::Event<SandboxPodView>) {
-        // Update `network_slots` and `store` before `client_pods`: at `InitDone`
-        // (and on the first live event after a watch fault), `client_pods`
-        // publishes the new healthy `watch_generation`, and `reflect_sandbox_pods`
-        // flips `ReflectorReady` only after this method returns, so a reader
-        // observing the new generation always sees the swapped `pod_store`.
+        // Update `network_slots`, `unscheduled_pods`, and `store` before
+        // `client_pods`: at `InitDone` (and on the first live event after a
+        // watch fault), `client_pods` publishes the new healthy
+        // `watch_generation`, and `reflect_sandbox_pods` flips `ReflectorReady`
+        // only after this method returns, so a reader observing the new
+        // generation always sees the swapped `pod_store` and updated indexes.
         self.network_slots.apply(event);
+        self.unscheduled_pods.apply(event);
         self.store.apply_watcher_event(event);
         self.client_pods.apply(event);
     }
 
-    /// The watch returned an error; see [`ClientLivePods::mark_watch_error`].
+    pub(super) fn store_len(&self) -> usize {
+        self.store.as_reader().len()
+    }
+
+    /// The watch returned an error; see [`ClientLivePods::mark_watch_error`]
+    /// and [`UnscheduledPods::mark_watch_error`].
     pub(super) fn mark_watch_error(&self) {
         self.client_pods.mark_watch_error();
+        self.unscheduled_pods.mark_watch_error();
+    }
+
+    pub(super) fn unscheduled_reconfirm_deadline(
+        &self,
+        interval: Duration,
+    ) -> Option<tokio::time::Instant> {
+        self.unscheduled_pods.reconfirm_deadline(interval)
+    }
+
+    pub(super) async fn unscheduled_reconfirm_notified(&self) {
+        self.unscheduled_pods.reconfirm_notified().await;
+    }
+
+    pub(super) fn reconfirm_unscheduled_pods(
+        &self,
+        list_resource_version: Option<&str>,
+        pods: impl IntoIterator<Item = SandboxPodView>,
+        events_during_list: &[watcher::Event<SandboxPodView>],
+        list_started_at: tokio::time::Instant,
+    ) -> bool {
+        self.unscheduled_pods.reconfirm(
+            list_resource_version,
+            pods,
+            events_during_list,
+            list_started_at,
+        )
+    }
+
+    pub(super) fn mark_unscheduled_reconfirm_failed(
+        &self,
+        list_started_at: tokio::time::Instant,
+    ) -> bool {
+        self.unscheduled_pods.mark_reconfirm_failed(list_started_at)
     }
 }
 
@@ -608,6 +663,7 @@ impl SandboxPodWriter {
 pub(super) struct SandboxPodIndexes {
     pub(super) network_slots: NodeNetworkSlots,
     pub(super) client_pods: ClientLivePods,
+    pub(super) unscheduled_pods: UnscheduledPods,
 }
 
 /// Create an empty sandbox-pod store, its indexes, and their shared writer.
@@ -622,6 +678,7 @@ pub(super) fn sandbox_pod_cache() -> (
         store: writer,
         network_slots: indexes.network_slots.clone(),
         client_pods: indexes.client_pods.clone(),
+        unscheduled_pods: indexes.unscheduled_pods.clone(),
     };
     (store, indexes, writer)
 }
