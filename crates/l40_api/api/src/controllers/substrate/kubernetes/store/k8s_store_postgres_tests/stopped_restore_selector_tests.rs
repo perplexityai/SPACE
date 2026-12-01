@@ -236,6 +236,33 @@ pub(super) async fn stopped_disk_selector_requires_the_pinned_ready_disk_artifac
         Some((artifact_id, ArtifactKind::Disk)),
     )
     .await?;
+    // A disk snapshot with no artifact identity at all (`local_artifact_id`,
+    // `artifact_kind` and `artifact_origin` all NULL), the shape rows from
+    // before the identity columns hold and the identity CHECK's first arm
+    // admits: a pinned sandbox whose only ready disk snapshot is one has
+    // nothing that names its rootfs.
+    let unidentified = SandboxId::new();
+    insert_sandbox(&fixture.pool, unidentified, "stopped").await?;
+    set_artifact_pin(
+        &fixture.pool,
+        unidentified,
+        Some((LocalArtifactId::new(), ArtifactKind::Disk)),
+    )
+    .await?;
+    insert_disk_snapshot(
+        &fixture.pool,
+        unidentified,
+        "s3://space-test/stopped-disk-unidentified?region=us-east-1",
+        "ready",
+        60,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        selected_stopped_uri(fixture, unidentified).await?,
+        None,
+        "a disk snapshot with no artifact identity is not proof it holds this sandbox's current rootfs"
+    );
     // A fork copy is the disk snapshot a current writer registers with no
     // artifact identity: a pinned sandbox whose only ready disk snapshot is
     // one has nothing that names its rootfs.
