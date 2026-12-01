@@ -236,6 +236,9 @@ enum Variation {
     NewerFailedSnapshot,
     /// A later ready disk snapshot.
     NewerDiskSnapshot,
+    /// A later ready full snapshot whose location was orphaned, which detaches
+    /// it: the snapshot has no attached location.
+    NewerDetachedSnapshot,
     CommandAfterSnapshot,
     AccessAfterSnapshot,
     /// The resident node's snapshot is still uploading.
@@ -267,6 +270,9 @@ struct SnapshotSeed {
     state: &'static str,
     /// The local artifact the snapshot holds, a full one of `origin`.
     artifact: Option<(LocalArtifactId, &'static str)>,
+    /// Orphan the snapshot's location after registering it, which detaches
+    /// it from the snapshot.
+    detached: bool,
 }
 
 impl SnapshotSeed {
@@ -277,6 +283,7 @@ impl SnapshotSeed {
             snapshot_type: "full",
             state: "ready",
             artifact: None,
+            detached: false,
         }
     }
 }
@@ -310,15 +317,29 @@ async fn insert_suspend_snapshot(
     .bind(origin)
     .execute(pool)
     .await?;
+    let location_id = Uuid::now_v7();
     sqlx::query(sql!(
         "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://space-test/missing-suspend-pod?region=us-east-1',
+             (id, snapshot_id, storage_connection_string, org_id)
+         VALUES ($2, $1, 's3://space-test/missing-suspend-pod?region=us-east-1',
                  '00000000-0000-0000-0000-000000000001')"
     ))
     .bind(snapshot_id)
+    .bind(location_id)
     .execute(pool)
     .await?;
+    // The snapshot store's detach: it unlinks the location and stamps it
+    // orphaned in one statement, as every orphaning writer does.
+    if seed.detached
+        && !pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location(
+            pool,
+            snapshot_id,
+            location_id,
+        )
+        .await?
+    {
+        return Err(format!("{snapshot_id}: the detach found no attached location").into());
+    }
     Ok(())
 }
 
@@ -432,12 +453,52 @@ async fn insert_missing_suspend_pod(
             snapshot_type: "disk",
             ..newer
         }),
+        Variation::NewerDetachedSnapshot => Some(SnapshotSeed {
+            source_node_id: node_id,
+            detached: true,
+            ..newer
+        }),
         _ => None,
     };
     if let Some(newer) = newer {
         insert_suspend_snapshot(pool, sandbox_id, newer).await?;
     }
     Ok(sandbox_id)
+}
+
+/// Fails unless `sandbox_id`'s newest snapshot is a ready full one with no
+/// attached storage location, beside the older located one.
+async fn newest_snapshot_is_ready_full_and_detached(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult {
+    let snapshots =
+        pplx_space_snapshot_store::listing::stored_for_sandbox(pool, sandbox_id).await?;
+    let [newest, older] = snapshots.as_slice() else {
+        return Err(format!(
+            "{sandbox_id}: expected two snapshots, found {}",
+            snapshots.len()
+        )
+        .into());
+    };
+    let attached = |id| async move {
+        TestResult::Ok(
+            pplx_space_snapshot_store::get(pool, id)
+                .await?
+                .ok_or("the snapshot exists")?
+                .storage_location()
+                .is_some(),
+        )
+    };
+    if (newest.r#type.as_str(), newest.state.as_str()) != ("full", "ready")
+        || attached(newest.id).await?
+        || !attached(older.id).await?
+    {
+        return Err(
+            format!("{sandbox_id}: the newer snapshot is not a detached ready full one").into(),
+        );
+    }
+    Ok(())
 }
 
 /// What the finalization does to a row.
@@ -512,8 +573,8 @@ async fn missing_suspend_pod_finalizes_only_a_suspending_row() -> TestResult {
 /// at the requested generation, still holding the observed pod in `running`
 /// or `suspended`; and the snapshot must be a ready full suspend snapshot from
 /// the resident node, taken after the row's last lifecycle change and its
-/// recorded command and access, and the newest ready full snapshot. A later
-/// failed or disk snapshot does not displace it. A marker the snapshot does not back is
+/// recorded command and access, and the newest ready full snapshot with a
+/// location. A later failed, disk or detached snapshot does not displace it. A marker the snapshot does not back is
 /// cleared, and one it does is kept.
 ///
 /// A row with no active node fails the snapshot's source-node test too, so
@@ -541,6 +602,7 @@ async fn missing_suspend_pod_finalization_requires_each_guard() -> TestResult {
         (Variation::NewerSnapshotFromOtherNode, Refused),
         (Variation::NewerFailedSnapshot, Applied),
         (Variation::NewerDiskSnapshot, Applied),
+        (Variation::NewerDetachedSnapshot, Applied),
         (Variation::CommandAfterSnapshot, Refused),
         (Variation::AccessAfterSnapshot, Refused),
         (Variation::SnapshotNotReady, Refused),
@@ -551,6 +613,9 @@ async fn missing_suspend_pod_finalization_requires_each_guard() -> TestResult {
     let mut mismatches = Vec::new();
     for (variation, finalization) in cases {
         let sandbox_id = insert_missing_suspend_pod(pool, "suspending", variation).await?;
+        if variation == Variation::NewerDetachedSnapshot {
+            newest_snapshot_is_ready_full_and_detached(pool, sandbox_id).await?;
+        }
         let before = row(pool, sandbox_id, 1).await?;
 
         let applied = fixture
