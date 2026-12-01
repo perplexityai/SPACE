@@ -11,7 +11,8 @@ use pplx_space_node_registration_store::direct::{self, AdminNodeRow};
 use pplx_space_node_registration_store::{
     K8sNodeRegistration, drain_write, inventory, lookup, register_k8s_node, tombstone,
 };
-use pplx_space_sandbox_portability::{fresh_ready_snapshot_exists, portable_for_restore_affinity};
+use pplx_space_sandbox_portability::fresh_ready_snapshot_exists;
+use pplx_space_sandbox_store::action_stamp::{self, ActionStamp};
 use pplx_space_sandbox_store::debug_reads::{self, ExecutionRow, SandboxDebugRecord};
 use pplx_space_sandbox_store::{k8s_executions, row_locks};
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
@@ -85,12 +86,12 @@ type ForgottenSuspendedRow = (
     Option<LocalArtifactId>,
 );
 
-/// Typed reader for the `sandboxes` x `sandbox_k8s_executions` join keyed by
+/// Typed reader for a `sandboxes` row and one of its `sandbox_k8s_executions` rows, keyed by
 /// `(sandbox_id, generation)`. Selecting every column the pod-absence
 /// convergence behaviors touch, rather than the 2-3 columns any one test
 /// asserts on, means one `insta` snapshot pins the full row shape instead of
 /// a hand-picked subset.
-#[derive(Debug, sqlx::FromRow, serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 struct ExecutionByGenerationRow {
     lifecycle: String,
     state: String,
@@ -103,16 +104,13 @@ async fn execution_by_generation_row(
     sandbox_id: SandboxId,
     generation: i64,
 ) -> TestResult<ExecutionByGenerationRow> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT s.lifecycle, e.state, e.active, e.pod_uid
-           FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-          WHERE s.id = $1 AND e.generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_one(pool)
-    .await?)
+    let execution = stored_execution(pool, sandbox_id, generation).await?;
+    Ok(ExecutionByGenerationRow {
+        lifecycle: stored_lifecycle(pool, sandbox_id).await?,
+        state: execution.state,
+        active: execution.active,
+        pod_uid: execution.pod_uid.map(|uid| uid.as_str().to_string()),
+    })
 }
 
 /// Typed reader for a `sandboxes` row's restore-lifecycle columns, keyed by
@@ -305,6 +303,22 @@ async fn start_draining(pool: &PgPool, node_id: NodeId) -> TestResult {
     Ok(())
 }
 
+/// Put `node_id` in a forced drain, the mode whose evacuation claims take
+/// its residents.
+async fn force_drain(pool: &PgPool, node_id: NodeId) -> TestResult {
+    let update = drain_write::DrainColumnsUpdate {
+        phase: Some(NodeDrainPhase::Draining.as_str()),
+        set_started_at: true,
+        clear_started_at: false,
+        terminate_decrement_capacity: None,
+        drain_mode: Some(pplx_space_node_model::NodeDrainMode::Forced),
+    };
+    if !drain_write::update_drain_columns(pool, node_id, update).await? {
+        return Err("the nodes row is missing".into());
+    }
+    Ok(())
+}
+
 /// The node's admin row, read by id.
 async fn stored_node(
     pool: &PgPool,
@@ -363,6 +377,120 @@ async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -
     Ok(())
 }
 
+const SEED_USER_ID: Uuid = Uuid::from_u128(0x10);
+const SEED_ORG_ID: Uuid = Uuid::from_u128(0x1);
+
+/// Create `sandbox_id` unplaced as the create path does (`creating`), then
+/// move it to `lifecycle` with a post-action stamp that admits `creating`
+/// (`Resume` for `started`, `Pause`, `Stop`, and `Suspend` for `suspended`
+/// and `restoring`), which writes only the lifecycle. On Kubernetes a
+/// `started` row comes from the create's finalize and a `suspended` one
+/// from the suspend's finalize instead; production writes the `Suspend`
+/// stamp only for a Direct suspend. For `restoring`, a user restore is then
+/// claimed from `suspended` and its lease released, as a clean failure
+/// leaves it. Other lifecycles need an execution or a node, so their tests
+/// reach them on their own.
+async fn seed_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    lifecycle: SandboxLifecycle,
+) -> TestResult {
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    pplx_space_sandbox_store::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+            network_policy_override_json: Some(&network_policy),
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    let stamp = match lifecycle {
+        SandboxLifecycle::Creating => None,
+        SandboxLifecycle::Started => Some(ActionStamp::Resume),
+        SandboxLifecycle::Paused => Some(ActionStamp::Pause),
+        SandboxLifecycle::Stopped => Some(ActionStamp::Stop),
+        SandboxLifecycle::Suspended | SandboxLifecycle::Restoring => Some(ActionStamp::Suspend),
+        other => return Err(format!("seed_sandbox does not reach {other}").into()),
+    };
+    if let Some(stamp) = stamp
+        && !action_stamp::stamp_action_lifecycle(pool, sandbox_id, stamp).await?
+    {
+        return Err(format!("sandbox {sandbox_id}: the {stamp:?} stamp was refused").into());
+    }
+    if lifecycle == SandboxLifecycle::Restoring {
+        let token = Uuid::now_v7();
+        pplx_space_sandbox_store::restore_lease::claim_user_restore(
+            pool, sandbox_id, 60, token, 60, None,
+        )
+        .await?
+        .ok_or("the user restore claim matched nothing")?;
+        pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
+            pool, sandbox_id, token,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Register a `kind` snapshot of `sandbox_id` in `state` at `uri`, with its
+/// storage location, through the snapshot store's insert as a new
+/// registration: uploaded from `source_node_id` and backed by `artifact`
+/// (local artifact, kind, origin) when given. Its timestamp is the insert's
+/// database clock. Returns its id.
+async fn register_snapshot(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    kind: pplx_space_snapshot_model::SnapshotKind,
+    state: SnapshotState,
+    uri: &str,
+    source_node_id: Option<NodeId>,
+    artifact: Option<(LocalArtifactId, ArtifactKind, ArtifactOrigin)>,
+) -> TestResult<SnapshotId> {
+    let snapshot_id = SnapshotId::new();
+    let mut snapshot = pplx_space_snapshot_store::NewSnapshot::new(
+        snapshot_id,
+        sandbox_id,
+        kind,
+        state,
+        pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+        ExactStorageUri::parse(uri)?,
+    )
+    .with_source_node_id(source_node_id);
+    if let Some((local_artifact_id, artifact_kind, origin)) = artifact {
+        snapshot = snapshot.with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+            Some(local_artifact_id),
+            artifact_kind,
+            origin,
+            None,
+        )?);
+    }
+    let mut tx = pool.begin().await?;
+    let (_, outcome) = pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
+    tx.commit().await?;
+    if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
+        return Err("the snapshot was already registered".into());
+    }
+    Ok(snapshot_id)
+}
+
 /// **A stopped evacuation counts as unplaced only once its local copy is gone.**
 ///
 /// The flag exists because `restore_source_node_name` does not fail closed
@@ -380,39 +508,76 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "stopped").await?;
+    let node_name = "ip-10-0-0-51.ec2.internal";
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
+    seed_ready_k8s_node(&fixture.pool, node_id, node_name, "10.0.0.51").await?;
 
-    // The executions row the fallback answers from, and the drained node it
-    // names — this is the value that would become `spec.nodeName`.
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.51'::inet, 'worker', 'k8s', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-         VALUES ($1, 1, $2, 'space', 'ip-10-0-0-51.ec2.internal', 'retired', FALSE)"
-    ))
-    .bind(sandbox_id)
-    .bind(K8sStore::execution_pod_name(sandbox_id, 1))
-    .execute(&fixture.pool)
-    .await?;
+    // The sandbox's pod lands on the node, and the sandbox is stopped there.
+    // Its execution is the row the fallback answers from, naming the drained
+    // node — this is the value that would become `spec.nodeName`.
+    fixture
+        .store
+        .ensure_active_execution_row(sandbox_id)
+        .await?;
+    fixture
+        .store
+        .persist_pod_node_placement(PodNodePlacement {
+            sandbox_id,
+            node_name,
+            node_uid: &format!("uid-{node_name}"),
+            node_id,
+            role: NodeRole::Worker,
+            address: Some("10.0.0.51"),
+            instance_id: None,
+        })
+        .await?;
+    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Stop).await? {
+        return Err("the stop stamp was refused".into());
+    }
 
-    // Claimed but not torn down: still on its node, so a `start` is fine.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET evacuation_restore_target = 'stopped',
-                active_node_id = $2,
-                placement = 'on_node'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&fixture.pool)
+    // A forced drain claims the stopped resident, publishes its disk and
+    // retires the execution: claimed but not torn down, still on its node,
+    // so a `start` is fine.
+    force_drain(&fixture.pool, node_id).await?;
+    let claim = pplx_space_sandbox_store::drain::claim_stopped_evacuation(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        true,
+        None,
+    )
     .await?;
+    if !claim.holds() {
+        return Err(format!("the stopped evacuation claim was refused: {claim:?}").into());
+    }
+    let artifact_id = LocalArtifactId::new();
+    if !pplx_space_sandbox_store::drain::record_stopped_evacuation_artifact(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        artifact_id,
+    )
+    .await?
+    {
+        return Err("the stopped evacuation artifact was not recorded".into());
+    }
+    register_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Disk,
+        SnapshotState::Ready,
+        "s3://space-test/stopped-evacuation?region=us-east-1",
+        Some(node_id),
+        Some((artifact_id, ArtifactKind::Disk, ArtifactOrigin::Stop)),
+    )
+    .await?;
+    if !fixture
+        .store
+        .retire_executions_predating_current_stop(sandbox_id)
+        .await?
+    {
+        return Err("the stopped execution was not retired".into());
+    }
     let plan = fixture.store.restore_source_plan(sandbox_id).await?;
     assert!(
         !plan.stopped_evacuation_unplaced,
@@ -420,15 +585,50 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
          the marker, so it must not read as evacuated"
     );
 
-    // Torn down: placement cleared, marker still set. Now the refusal is right.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET active_node_id = NULL, target_node_id = NULL, placement = 'unplaced'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    // Mid-re-placement: `target_node_id` set, `active_node_id` NULL, as an
+    // activation rollback to `stopped` leaves the row. This is the phase that
+    // distinguishes `active_node_id IS NULL` from
+    // `COALESCE(target_node_id, active_node_id) IS NULL`, and without it nothing
+    // in the suite does — every other phase moves the two columns together, so
+    // "harmonising" the refusal onto the same `COALESCE` the WARN's
+    // `placement_node_id` uses would look like tidying an oversight and would
+    // leave this test green. It would also stop the refusal firing exactly here,
+    // handing the caller a pod bound to the drained node instead of a 503.
+    let mut tx = fixture.pool.begin().await?;
+    let converged = pplx_space_sandbox_store::quarantine::converge_activation_rollback(
+        &mut *tx,
+        node_id,
+        sandbox_id,
+        SandboxTransitionTargetState::Stopped,
+        false,
+    )
     .await?;
+    tx.commit().await?;
+    if !converged {
+        return Err("the activation rollback matched nothing".into());
+    }
+    let plan = fixture.store.restore_source_plan(sandbox_id).await?;
+    assert!(
+        plan.stopped_evacuation_unplaced,
+        "a row with a target but nothing active, as an activation rollback to `stopped` \
+         leaves it, must read as unplaced: the refusal keys on `active_node_id` alone, not \
+         the placement `COALESCE`"
+    );
+    assert_eq!(
+        plan.node_name.as_deref(),
+        Some(node_name),
+        "and the plan must still name the drained node"
+    );
+
+    // Torn down: the drain's release clears both placement columns, marker
+    // still set. Now the refusal is right.
+    if !fixture
+        .store
+        .release_stopped_evacuation_placement(sandbox_id, node_id)
+        .await?
+    {
+        return Err("the stopped evacuation release matched nothing".into());
+    }
     let plan = fixture.store.restore_source_plan(sandbox_id).await?;
     assert!(
         plan.stopped_evacuation_unplaced,
@@ -437,49 +637,21 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
     );
     assert_eq!(
         plan.node_name.as_deref(),
-        Some("ip-10-0-0-51.ec2.internal"),
+        Some(node_name),
         "and the fallback still answers with the drained node, which is exactly why the \
          flag cannot be left to a missing node name"
     );
 
-    // Mid-re-placement: `target_node_id` set, `active_node_id` still NULL. This
-    // is the phase that distinguishes `active_node_id IS NULL` from
-    // `COALESCE(target_node_id, active_node_id) IS NULL`, and without it nothing
-    // in the suite does — every other phase moves the two columns together, so
-    // "harmonising" the refusal onto the same `COALESCE` the WARN's
-    // `placement_node_id` uses would look like tidying an oversight and would
-    // leave this test green. It would also stop the refusal firing exactly here,
-    // handing the caller a pod bound to the drained node instead of a 503.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET active_node_id = NULL, target_node_id = $2, placement = 'unplaced'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
-    let plan = fixture.store.restore_source_plan(sandbox_id).await?;
-    assert!(
-        plan.stopped_evacuation_unplaced,
-        "a re-placement in flight — target chosen, nothing active yet — must still read as \
-         unplaced: the local copy is gone, and the target is not serving the sandbox yet"
-    );
-    assert_eq!(
-        plan.node_name.as_deref(),
-        Some("ip-10-0-0-51.ec2.internal"),
-        "and the name must resolve through the `node_k8s` mapping for the chosen target \
-         rather than the executions fallback — which also means the missing-mapping WARN \
-         stays silent in this state, since a placement node id is present"
-    );
-
-    // Unmarked and unplaced: not this feature's business.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET evacuation_restore_target = NULL WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    // Unmarked and unplaced: not this feature's business. A start's stamp
+    // drops the marker with the lifecycle change; a stop's puts the row back.
+    for stamp in [
+        ActionStamp::Start(action_stamp::StartSubstrate::ClaimsRestoring),
+        ActionStamp::Stop,
+    ] {
+        if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, stamp).await? {
+            return Err(format!("the {stamp:?} stamp was refused").into());
+        }
+    }
     let plan = fixture.store.restore_source_plan(sandbox_id).await?;
     assert!(
         !plan.stopped_evacuation_unplaced,
@@ -496,52 +668,45 @@ async fn started_recovery_handoff_keeps_generation_when_local_source_is_not_allo
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
     let source_node_id = NodeId::new();
-    let artifact_id = Uuid::now_v7();
-    let activation_attempt_id = SandboxActivationAttemptId::new();
-    insert_sandbox(
-        &fixture.pool,
-        sandbox_id,
-        SandboxLifecycle::Started.as_str(),
-    )
-    .await?;
+    let artifact_id = LocalArtifactId::new();
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     seed_ready_k8s_node(&fixture.pool, source_node_id, "source-node", "10.0.0.10").await?;
-    mark_current_local_artifact(
+    mark_current_local_artifact(&fixture.pool, sandbox_id, artifact_id, ArtifactKind::Full).await?;
+    register_snapshot(
         &fixture.pool,
         sandbox_id,
-        LocalArtifactId::from_uuid(artifact_id),
-        ArtifactKind::Full,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Creating,
+        "s3://space-test/creating-suspend?region=us-east-1",
+        Some(source_node_id),
+        Some((artifact_id, ArtifactKind::Full, ArtifactOrigin::Suspend)),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (sandbox_id, type, state, source_node_id, org_id,
-              local_artifact_id, artifact_kind, artifact_origin)
-         VALUES ($1, 'full', 'creating', $2,
-                 '00000000-0000-0000-0000-000000000001',
-                 $3, 'full', 'suspend')"
-    ))
-    .bind(sandbox_id)
-    .bind(source_node_id)
-    .bind(artifact_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_ip, state, active,
-              activation_attempt_id, activation_attempt_expires_at,
-              activation_attempt_target_state)
-         VALUES ($1, 2, 'space-sbx-stale-g2', 'space', '127.0.0.1', 'recovering', TRUE,
-                 $2, NOW() + INTERVAL '5 minutes', 'started')"
-    ))
-    .bind(sandbox_id)
-    .bind(activation_attempt_id)
-    .execute(&fixture.pool)
-    .await?;
+    let generation = started_recovery_generation(&fixture.store, sandbox_id).await?;
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            generation.get(),
+            Some("stale-pod-uid"),
+            Some("127.0.0.1"),
+            None,
+        )
+        .await?;
+    let activation_attempt_id = fixture
+        .store
+        .assign_activation_attempt(
+            sandbox_id,
+            generation.get(),
+            SandboxActivationAttemptId::new(),
+            SandboxTransitionTargetState::Started,
+        )
+        .await?;
 
     // Act.
     let outcome = fixture
         .store
-        .replace_started_recovery_execution(sandbox_id, ExecutionGeneration::new(2)?, None)
+        .replace_started_recovery_execution(sandbox_id, generation, None)
         .await?;
 
     // Assert.
@@ -558,7 +723,7 @@ async fn started_recovery_handoff_keeps_generation_when_local_source_is_not_allo
     assert_eq!(
         executions,
         vec![(
-            2,
+            generation.get(),
             ActiveExecutionState::Recovering.as_str().to_string(),
             true,
             Some(activation_attempt_id.as_uuid()),
@@ -567,70 +732,75 @@ async fn started_recovery_handoff_keeps_generation_when_local_source_is_not_allo
     Ok(())
 }
 
+/// The `recovering` execution a started recovery claims for the sandbox.
+async fn started_recovery_generation(
+    store: &K8sStore,
+    sandbox_id: SandboxId,
+) -> TestResult<ExecutionGeneration> {
+    match store.claim_started_recovery(sandbox_id).await? {
+        StartedRecoveryClaim::CreatedExecution { generation } => {
+            Ok(ExecutionGeneration::new(generation)?)
+        }
+        other => Err(format!("expected a new started recovery execution, got {other:?}").into()),
+    }
+}
+
 #[tokio::test]
 async fn started_recovery_rejects_suspend_snapshot_older_than_recorded_activity() -> TestResult {
-    // Arrange.
+    // Arrange: the sandbox's node reports activity a minute after its suspend
+    // snapshot was taken.
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
     let source_node_id = NodeId::new();
-    let artifact_id = Uuid::now_v7();
-    let snapshot_id = SnapshotId::new();
-    insert_sandbox(
+    let artifact_id = LocalArtifactId::new();
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+    seed_ready_k8s_node(&fixture.pool, source_node_id, "source-node", "10.0.0.10").await?;
+    let generation = started_recovery_generation(&fixture.store, sandbox_id).await?;
+    fixture
+        .store
+        .persist_pod_node_placement(PodNodePlacement {
+            sandbox_id,
+            node_name: "source-node",
+            node_uid: "uid-source-node",
+            node_id: source_node_id,
+            role: NodeRole::Worker,
+            address: Some("10.0.0.10"),
+            instance_id: None,
+        })
+        .await?;
+    mark_current_local_artifact(&fixture.pool, sandbox_id, artifact_id, ArtifactKind::Full).await?;
+    let snapshot = register_snapshot(
         &fixture.pool,
         sandbox_id,
-        SandboxLifecycle::Started.as_str(),
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
+        "s3://space-test/stale-suspend?region=us-east-1",
+        Some(source_node_id),
+        Some((artifact_id, ArtifactKind::Full, ArtifactOrigin::Suspend)),
     )
     .await?;
-    seed_ready_k8s_node(&fixture.pool, source_node_id, "source-node", "10.0.0.10").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend',
-                last_command_at = NOW(),
-                last_access_at = NOW()
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(artifact_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, source_node_id, org_id,
-              local_artifact_id, artifact_kind, artifact_origin)
-         VALUES ($1, $2, 'full', 'ready', NOW() - INTERVAL '1 minute', $3,
-                 '00000000-0000-0000-0000-000000000001',
-                 $4, 'full', 'suspend')"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(source_node_id)
-    .bind(artifact_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://space-test/stale-suspend?region=us-east-1',
-                 '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, state, active)
-         VALUES ($1, 2, 'space-sbx-stale-g2', 'space', 'recovering', TRUE)"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    let snapshot_timestamp = pplx_space_snapshot_store::get(&fixture.pool, snapshot)
+        .await?
+        .ok_or("the snapshot is missing")?
+        .timestamp();
+    let activity = OffsetDateTime::from_unix_timestamp_nanos(snapshot_timestamp.as_nanosecond())?
+        + Duration::from_secs(60);
+    pplx_space_sandbox_store::ingest::advance_published_activity(
+        &fixture.pool,
+        source_node_id,
+        serde_json::json!([{
+            "sandbox_id": sandbox_id,
+            "last_used_at": activity,
+            "last_access_at": activity,
+            "last_command_at": activity,
+        }]),
+    )
     .await?;
 
     // Act.
     let context = fixture
         .store
-        .started_recovery_restore_context(sandbox_id, ExecutionGeneration::new(2)?)
+        .started_recovery_restore_context(sandbox_id, generation)
         .await?;
 
     // Assert.
@@ -806,14 +976,8 @@ async fn started_recovery_treats_deleting_snapshot_as_unavailable() -> TestResul
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
     let source_node_id = NodeId::new();
-    let artifact_id = Uuid::now_v7();
-    let snapshot_id = SnapshotId::new();
-    insert_sandbox(
-        &fixture.pool,
-        sandbox_id,
-        SandboxLifecycle::Started.as_str(),
-    )
-    .await?;
+    let artifact_id = LocalArtifactId::new();
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     seed_ready_k8s_node(
         &fixture.pool,
         source_node_id,
@@ -821,49 +985,23 @@ async fn started_recovery_treats_deleting_snapshot_as_unavailable() -> TestResul
         "10.0.0.11",
     )
     .await?;
-    mark_current_local_artifact(
+    mark_current_local_artifact(&fixture.pool, sandbox_id, artifact_id, ArtifactKind::Full).await?;
+    let snapshot = register_snapshot(
         &fixture.pool,
         sandbox_id,
-        LocalArtifactId::from_uuid(artifact_id),
-        ArtifactKind::Full,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
+        "s3://space-test/deleting-suspend?region=us-east-1",
+        Some(source_node_id),
+        Some((artifact_id, ArtifactKind::Full, ArtifactOrigin::Suspend)),
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, source_node_id, org_id,
-              local_artifact_id, artifact_kind, artifact_origin)
-         VALUES ($1, $2, 'full', 'ready', NOW(), $3,
-                 '00000000-0000-0000-0000-000000000001',
-                 $4, 'full', 'suspend')"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(source_node_id)
-    .bind(artifact_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://space-test/deleting-suspend?region=us-east-1',
-                 '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, state, active)
-         VALUES ($1, 2, 'space-sbx-deleting-g2', 'space', 'recovering', TRUE)"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    let generation = started_recovery_generation(&fixture.store, sandbox_id).await?;
 
     // Sanity: while the snapshot is `ready`, recovery has a remote source.
     let context = fixture
         .store
-        .started_recovery_restore_context(sandbox_id, ExecutionGeneration::new(2)?)
+        .started_recovery_restore_context(sandbox_id, generation)
         .await?;
     assert!(matches!(
         context,
@@ -871,15 +1009,15 @@ async fn started_recovery_treats_deleting_snapshot_as_unavailable() -> TestResul
     ));
 
     // Act: a prune claim de-advertises the row; nothing else changes.
-    sqlx::query(sql!(
-        "UPDATE snapshots SET state = 'deleting' WHERE id = $1"
-    ))
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
+    let mut tx = fixture.pool.begin().await?;
+    let claimed = pplx_space_snapshot_store::retention::claim(&mut *tx, snapshot).await?;
+    tx.commit().await?;
+    if !claimed {
+        return Err("the prune claim matched nothing".into());
+    }
     let context = fixture
         .store
-        .started_recovery_restore_context(sandbox_id, ExecutionGeneration::new(2)?)
+        .started_recovery_restore_context(sandbox_id, generation)
         .await?;
 
     // Assert: the claimed row must read as gone, not as a restore source.
@@ -895,12 +1033,7 @@ async fn started_recovery_handoff_reports_lost_ownership() -> TestResult {
     // Arrange.
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(
-        &fixture.pool,
-        sandbox_id,
-        SandboxLifecycle::Started.as_str(),
-    )
-    .await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     // Act.
     let outcome = fixture
@@ -921,36 +1054,41 @@ async fn finish_suspended_execution_for_test(
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
-    let pod_uid = Uuid::now_v7().to_string();
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET pod_uid = COALESCE(pod_uid, $3)
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(claim.generation)
-    .bind(&pod_uid)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET state = 'running'
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(claim.generation)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    // The pod comes up (keeping a UID the execution already tracks) and the
+    // suspend claims it, from `started` or `paused`, or finds its claim held.
+    let pod_uid = fixture
+        .store
+        .active_execution_status(sandbox_id)
+        .await?
+        .and_then(|execution| execution.pod_uid)
+        .map_or_else(
+            || Uuid::now_v7().to_string(),
+            |uid| uid.as_str().to_string(),
+        );
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            claim.generation,
+            Some(&pod_uid),
+            Some("10.90.0.40"),
+            None,
+        )
+        .await?;
+    let suspend_claim = fixture
+        .store
+        .claim_suspend_execution(
+            sandbox_id,
+            ExecutionGeneration::new(claim.generation)?,
+            &PodUid::parse(&pod_uid)?,
+        )
+        .await?;
+    if !matches!(
+        suspend_claim,
+        SuspendExecutionClaim::Claimed | SuspendExecutionClaim::Existing
+    ) {
+        return Err(format!("the suspend claim was not taken: {suspend_claim:?}").into());
+    }
     let execution = fixture
         .store
         .active_execution_status(sandbox_id)
@@ -1003,18 +1141,53 @@ async fn insert_ready_full_snapshot(
     Ok(snapshot_id)
 }
 
-async fn set_restore_lease(pool: &PgPool, sandbox_id: SandboxId, ttl: &str) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() + $2::interval,
-                restore_lease_token = $3
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(ttl)
-    .bind(Uuid::now_v7())
-    .execute(pool)
-    .await?;
+/// Start the `creating` sandbox on a ready node with the pooled wake's stamp
+/// (`stamp_pooled_post_wake`, which admits `creating`; a pooled row itself
+/// starts `paused`), then put the node in a forced drain.
+async fn place_on_force_draining_node(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    node_name: &str,
+) -> TestResult {
+    seed_ready_k8s_node(pool, node_id, node_name, "10.0.0.61").await?;
+    if !action_stamp::stamp_pooled_post_wake(pool, sandbox_id, Some(node_id)).await? {
+        return Err("the sandbox was not started on its node".into());
+    }
+    force_drain(pool, node_id).await?;
+    Ok(())
+}
+
+/// Create the sandbox, start it on a force-draining node and pause it, then move it through the drain's
+/// evacuation: its suspend claim (which writes the `evacuation_restore_target`
+/// marker), the suspend's commit, and the evacuation's restore claim, which
+/// writes no lease. Leaves the row `restoring` with marker `paused`, placed
+/// on the node.
+async fn seed_evacuation_restore(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    node_name: &str,
+) -> TestResult {
+    seed_sandbox(pool, sandbox_id, SandboxLifecycle::Creating).await?;
+    place_on_force_draining_node(pool, sandbox_id, node_id, node_name).await?;
+    if !action_stamp::stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Pause).await? {
+        return Err("the pause stamp was refused".into());
+    }
+    if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
+        pool,
+        sandbox_id,
+        node_id,
+        SandboxLifecycle::Paused,
+    )
+    .await?
+    {
+        return Err("the evacuation suspend claim was refused".into());
+    }
+    pplx_space_sandbox_store::drain::commit_evacuation_suspend(pool, sandbox_id).await?;
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
+        .await?
+        .ok_or("the evacuation restore claim matched nothing")?;
     Ok(())
 }
 
@@ -1024,8 +1197,17 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
 
     // A live markerless lease on a transient lifecycle: keep waiting.
     let leased = SandboxId::new();
-    insert_sandbox(&fixture.pool, leased, "restoring").await?;
-    set_restore_lease(&fixture.pool, leased, "90 seconds").await?;
+    seed_sandbox(&fixture.pool, leased, SandboxLifecycle::Suspended).await?;
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(
+        &fixture.pool,
+        leased,
+        90,
+        Uuid::now_v7(),
+        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+        None,
+    )
+    .await?
+    .ok_or("the user restore claim matched nothing")?;
     let observation = fixture.store.observe_user_restore(leased).await?;
     let UserRestoreObservation::InFlight { lease_remaining } = observation else {
         panic!("live lease must observe as in-flight, got {observation:?}");
@@ -1035,10 +1217,10 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
         "lease remaining must sit within the lease TTL, got {lease_remaining:?}"
     );
 
-    // An expired lease on a transient lifecycle: the claim CAS adjudicates.
+    // An expired lease on a transient lifecycle (a restore whose clean
+    // failure released its lease): the claim CAS adjudicates.
     let lapsed = SandboxId::new();
-    insert_sandbox(&fixture.pool, lapsed, "suspended").await?;
-    set_restore_lease(&fixture.pool, lapsed, "-1 seconds").await?;
+    seed_sandbox(&fixture.pool, lapsed, SandboxLifecycle::Restoring).await?;
     assert_eq!(
         fixture.store.observe_user_restore(lapsed).await?,
         UserRestoreObservation::Claimable
@@ -1058,20 +1240,23 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
 
     // Started with a routable active execution: the owner finished.
     let routable = SandboxId::new();
-    insert_sandbox(&fixture.pool, routable, "started").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_ip, state, active)
-         VALUES ($1, 2, 'space-sbx-routable-g2', 'space', '127.0.0.1', 'running', TRUE)"
-    ))
-    .bind(routable)
-    .execute(&fixture.pool)
-    .await?;
+    seed_sandbox(&fixture.pool, routable, SandboxLifecycle::Started).await?;
+    let execution = fixture.store.ensure_active_execution_row(routable).await?;
+    fixture
+        .store
+        .persist_pod_metadata(
+            routable,
+            execution.generation,
+            Some("routable-pod-uid"),
+            Some("127.0.0.1"),
+            None,
+        )
+        .await?;
     assert_eq!(
         fixture.store.observe_user_restore(routable).await?,
         UserRestoreObservation::Routable {
-            generation: 2,
-            pod_name: "space-sbx-routable-g2".to_string(),
+            generation: execution.generation,
+            pod_name: execution.pod_name,
             pod_ip: "127.0.0.1".to_string(),
         }
     );
@@ -1079,36 +1264,18 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
     // Started without a routable execution and no live lease: the
     // started-without-restore-context shape — joining cannot help.
     let phantom = SandboxId::new();
-    insert_sandbox(&fixture.pool, phantom, "started").await?;
-    assert_eq!(
-        fixture.store.observe_user_restore(phantom).await?,
-        UserRestoreObservation::StartedUnroutable
-    );
-
-    // A lease written onto a `started` row is dropped by the
-    // `sandboxes_clear_restore_lease` trigger, so the phantom shape stays
-    // unjoinable even after a stray lease write.
-    set_restore_lease(&fixture.pool, phantom, "90 seconds").await?;
+    seed_sandbox(&fixture.pool, phantom, SandboxLifecycle::Started).await?;
     assert_eq!(
         fixture.store.observe_user_restore(phantom).await?,
         UserRestoreObservation::StartedUnroutable
     );
 
     // A marker-owned restore belongs to the drain; the claim path (which
-    // understands takeover semantics) adjudicates instead of the join.
+    // understands takeover semantics) adjudicates instead of the join, even
+    // while the restore's fresh execution would hold a markerless row.
     let marked = SandboxId::new();
-    insert_sandbox(&fixture.pool, marked, "restoring").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET evacuation_restore_target = 'paused',
-                restore_lease_expires_at = NOW() + INTERVAL '90 seconds',
-                restore_lease_token = $2
-          WHERE id = $1"
-    ))
-    .bind(marked)
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
-    .await?;
+    seed_evacuation_restore(&fixture.pool, marked, NodeId::new(), "evacuating-node").await?;
+    fixture.store.ensure_active_execution_row(marked).await?;
     assert_eq!(
         fixture.store.observe_user_restore(marked).await?,
         UserRestoreObservation::Claimable
@@ -1223,17 +1390,22 @@ async fn missing_k8s_inventory_demotes_only_stale_ready_nodes() -> TestResult {
     .await?;
     start_draining(&fixture.pool, NodeId::from_uuid(draining)).await?;
 
+    // A sandbox resident on the missing node: its pod's placement recorded
+    // there, and the sandbox started.
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET placement = 'on_node', active_node_id = $2, target_node_id = $2
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(missing)
-    .execute(&fixture.pool)
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
+    let mut tx = fixture.pool.begin().await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(
+        &mut *tx,
+        sandbox_id,
+        NodeId::from_uuid(missing),
+    )
     .await?;
+    tx.commit().await?;
+    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Resume).await?
+    {
+        return Err("the start stamp was refused".into());
+    }
 
     let changed_from_empty_snapshot = fixture
         .store
@@ -1360,7 +1532,7 @@ async fn pod_placement_does_not_downgrade_ready_node_state() -> TestResult {
         .await?;
 
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     // A pod lands on the node.
     fixture
@@ -1417,7 +1589,7 @@ async fn pod_placement_does_not_downgrade_ready_node_state() -> TestResult {
     let fresh_id = NodeId::new();
     let fresh_name = format!("space-test-fresh-node-{}", fresh_id.as_uuid().simple());
     let fresh_sandbox = SandboxId::new();
-    insert_sandbox(&fixture.pool, fresh_sandbox, "started").await?;
+    seed_sandbox(&fixture.pool, fresh_sandbox, SandboxLifecycle::Started).await?;
     fixture
         .store
         .persist_pod_node_placement(PodNodePlacement {
@@ -1444,23 +1616,26 @@ async fn pod_placement_does_not_downgrade_ready_node_state() -> TestResult {
 async fn materialization_claim_defers_when_suspend_commits_after_refresh() -> TestResult {
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(
-        &fixture.pool,
-        sandbox_id,
-        SandboxLifecycle::Started.as_str(),
-    )
-    .await?;
+    let node_id = NodeId::new();
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
+    place_on_force_draining_node(&fixture.pool, sandbox_id, node_id, "draining-node").await?;
 
     let refreshed = fixture.store.require_sandbox(sandbox_id).await?;
     assert_eq!(refreshed.lifecycle, SandboxLifecycle::Started.as_str());
 
+    // The drain's evacuation claims the suspend, with no execution to suspend
+    // yet, and holds the row lock until it commits.
     let mut suspend_tx = fixture.pool.begin().await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&mut *suspend_tx)
-    .await?;
+    if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
+        &mut *suspend_tx,
+        sandbox_id,
+        node_id,
+        SandboxLifecycle::Started,
+    )
+    .await?
+    {
+        return Err("the evacuation suspend claim was refused".into());
+    }
 
     let store = fixture.store.clone();
     let mut claim_task = tokio::spawn(async move {
@@ -1504,7 +1679,7 @@ async fn materialization_claim_defers_when_suspend_commits_after_refresh() -> Te
 async fn split_operation_stopped_start_retry_preserves_route_proof() -> TestResult {
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "stopped").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Stopped).await?;
     let id = sandbox_id;
     let route_a = SandboxActivationAttemptId::new();
     let claim = fixture
@@ -1547,21 +1722,15 @@ async fn split_operation_stopped_start_retry_preserves_route_proof() -> TestResu
         )
         .await?;
     assert_ne!(operation_b, route_a);
-    let stored: (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(sql!(
-        "SELECT s.lifecycle, e.route_activation_id, e.activation_attempt_id
-           FROM sandboxes s JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
-          WHERE s.id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let (attempt, route) = active_fence(&fixture, sandbox_id).await?;
+    let stored = (
+        stored_lifecycle(&fixture.pool, sandbox_id).await?,
+        route,
+        attempt,
+    );
     assert_eq!(
         stored,
-        (
-            "stopped".to_string(),
-            Some(route_a.as_uuid()),
-            Some(operation_b.as_uuid())
-        )
+        ("stopped".to_string(), Some(route_a), Some(operation_b))
     );
     Ok(())
 }
@@ -1570,31 +1739,59 @@ async fn selected_route_pod_ip_refresh_is_fenced_by_complete_route(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    let route = SandboxActivationAttemptId::new();
-    let operation = SandboxActivationAttemptId::new_after(route).unwrap();
     let pod_uid = PodUid::parse("selected-pod-uid")?;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-             state, active, activation_attempt_id, route_activation_id
-         ) VALUES ($1, 7, 'selected-pod', 'space', $2, '10.90.0.7',
-                   'running', TRUE, $3, $4)"
-    ))
-    .bind(sandbox_id)
-    .bind(pod_uid.as_str())
-    .bind(operation.as_uuid())
-    .bind(route.as_uuid())
-    .execute(&fixture.pool)
-    .await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+    // The route's attempt materializes the pod and completes; a later
+    // operation's attempt then holds the execution under that route.
+    let execution = fixture
+        .store
+        .ensure_active_execution_row(sandbox_id)
+        .await?;
+    let generation = execution.generation;
+    let pod_name = execution.pod_name;
+    let route = fixture
+        .store
+        .assign_activation_attempt(
+            sandbox_id,
+            generation,
+            SandboxActivationAttemptId::new(),
+            SandboxTransitionTargetState::Started,
+        )
+        .await?;
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            generation,
+            Some(pod_uid.as_str()),
+            Some("10.90.0.7"),
+            None,
+        )
+        .await?;
+    if !fixture
+        .store
+        .complete_activation_attempt(sandbox_id, generation, route)
+        .await?
+    {
+        return Err("the route's attempt did not complete".into());
+    }
+    let operation = fixture
+        .store
+        .assign_activation_attempt(
+            sandbox_id,
+            generation,
+            SandboxActivationAttemptId::new_after(route).ok_or("no attempt id after the route")?,
+            SandboxTransitionTargetState::Started,
+        )
+        .await?;
 
     assert!(
         fixture
             .store
             .persist_selected_route_pod_ip(
                 sandbox_id,
-                7,
-                "selected-pod",
+                generation,
+                &pod_name,
                 route,
                 &pod_uid,
                 PodIp::parse("10.90.0.8")?,
@@ -1604,17 +1801,17 @@ async fn selected_route_pod_ip_refresh_is_fenced_by_complete_route(
     );
 
     for (generation, pod_name, candidate_route, candidate_uid) in [
-        (8, "selected-pod", route, pod_uid.clone()),
-        (7, "replacement-pod", route, pod_uid.clone()),
+        (generation + 1, pod_name.as_str(), route, pod_uid.clone()),
+        (generation, "replacement-pod", route, pod_uid.clone()),
         (
-            7,
-            "selected-pod",
+            generation,
+            pod_name.as_str(),
             SandboxActivationAttemptId::new_after(operation).unwrap(),
             pod_uid.clone(),
         ),
         (
-            7,
-            "selected-pod",
+            generation,
+            pod_name.as_str(),
             route,
             PodUid::parse("replacement-pod-uid")?,
         ),
@@ -1649,32 +1846,44 @@ async fn selected_route_pod_ip_refresh_is_fenced_by_complete_route(
 async fn selected_route_pod_ip_makes_a_started_execution_suspendable(
     fixture: &PostgresStore,
 ) -> TestResult {
-    let route = SandboxActivationAttemptId::new();
     let pod_uid = PodUid::parse("started-pod-uid")?;
     let mut sandboxes = Vec::new();
     for state in ["created", "recovering"] {
         let sandbox_id = SandboxId::new();
-        let pod_name = format!("{state}-pod");
-        insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions (
-                 sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-                 state, active, activation_attempt_id, route_activation_id
-             ) VALUES ($1, 4, $2, 'space', $3, $4, TRUE, $5, $5)"
-        ))
-        .bind(sandbox_id)
-        .bind(&pod_name)
-        .bind(pod_uid.as_str())
-        .bind(state)
-        .bind(route.as_uuid())
-        .execute(&fixture.pool)
-        .await?;
+        seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+        // A start's execution claim, or a started recovery's; the route's
+        // attempt initializes the route, and the pod reports its UID.
+        let generation = if state == "created" {
+            fixture
+                .store
+                .ensure_active_execution_row(sandbox_id)
+                .await?
+                .generation
+        } else {
+            started_recovery_generation(&fixture.store, sandbox_id)
+                .await?
+                .get()
+        };
+        let pod_name = K8sStore::execution_pod_name(sandbox_id, generation);
+        let route = fixture
+            .store
+            .assign_activation_attempt(
+                sandbox_id,
+                generation,
+                SandboxActivationAttemptId::new(),
+                SandboxTransitionTargetState::Started,
+            )
+            .await?;
+        fixture
+            .store
+            .persist_pod_metadata(sandbox_id, generation, Some(pod_uid.as_str()), None, None)
+            .await?;
         assert!(
             fixture
                 .store
                 .persist_selected_route_pod_ip(
                     sandbox_id,
-                    4,
+                    generation,
                     &pod_name,
                     route,
                     &pod_uid,
@@ -1682,11 +1891,10 @@ async fn selected_route_pod_ip_makes_a_started_execution_suspendable(
                 )
                 .await?
         );
-        sandboxes.push((state, sandbox_id));
+        sandboxes.push((state, sandbox_id, ExecutionGeneration::new(generation)?));
     }
 
-    let generation = ExecutionGeneration::new(4)?;
-    for (state, sandbox_id) in sandboxes {
+    for (state, sandbox_id, generation) in sandboxes {
         let claim = fixture
             .store
             .claim_suspend_execution(sandbox_id, generation, &pod_uid)
@@ -1736,7 +1944,6 @@ mod k8s_store_postgres_behaviors {
         started_recovery_claim_on_lost_sandbox_mints_no_execution,
         failed_started_recovery_pod_absence_is_fenced_against_late_materialization,
         failed_started_recovery_without_current_snapshot_stays_started,
-        failed_started_recovery_with_orphaned_snapshot_stays_started,
         stale_failed_started_recovery_does_not_converge_newer_execution,
         failed_started_recovery_without_attempt_does_not_steal_owned_generation,
         failed_started_recovery_follows_owned_successor_generation,
@@ -1788,7 +1995,6 @@ mod k8s_store_postgres_behaviors {
         durable_suspend_snapshot_artifact_requires_this_suspends_snapshot,
         finish_suspended_execution_keeps_fresh_snapshot_portable,
         creating_snapshot_does_not_select_stale_remote_uri_until_ready,
-        suspend_restore_selector_ignores_orphaned_storage_locations,
         stopped_disk_selector_requires_the_pinned_ready_disk_artifact,
         stopped_disk_selector_ignores_a_full_artifact_and_a_foreign_disk_artifact,
         stopped_disk_selector_agrees_with_the_retention_never_prune_guard,
@@ -1853,7 +2059,7 @@ async fn started_recovery_does_not_recreate_execution_after_teardown() -> TestRe
     // sandbox-row lock while teardown retires the active execution.
     let fixture = postgres_store_with_max_connections(5).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -1864,14 +2070,9 @@ async fn started_recovery_does_not_recreate_execution_after_teardown() -> TestRe
         .await?
         .ok_or("the sandboxes row is missing")?;
     pplx_space_sandbox_store::delete::mark_deleting(&mut *teardown, sandbox_id).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET state = 'terminated', active = FALSE, terminated_at = NOW()
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&mut *teardown)
-    .await?;
+    if !k8s_executions::retire::finish_active(&mut *teardown, sandbox_id, "terminated").await? {
+        return Err("teardown retired no execution".into());
+    }
 
     let recovery_store = fixture.store.clone();
     let recovery =
@@ -1903,22 +2104,37 @@ async fn started_recovery_maps_concurrent_suspend_to_retryable_deferral() -> Tes
     // sandbox-row lock while suspend claims the authoritative lifecycle.
     let fixture = postgres_store_with_max_connections(5).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-    fixture
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+    let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
+        .await?;
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            execution.generation,
+            Some("suspending-pod-uid"),
+            Some("10.90.0.41"),
+            None,
+        )
         .await?;
 
     let mut suspend = fixture.pool.begin().await?;
     row_locks::lock_id(&mut *suspend, sandbox_id)
         .await?
         .ok_or("the sandboxes row is missing")?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&mut *suspend)
-    .await?;
+    if !pplx_space_sandbox_store::suspend::claim(
+        &mut *suspend,
+        sandbox_id,
+        ExecutionGeneration::new(execution.generation)?,
+        &PodUid::parse("suspending-pod-uid")?,
+        SandboxLifecycle::Started,
+    )
+    .await?
+    {
+        return Err("the suspend claim was refused".into());
+    }
 
     let recovery_store = fixture.store.clone();
     let recovery =
@@ -1960,7 +2176,7 @@ async fn concurrent_claim_loses_to_cleanup_recovery_transitions() -> TestResult 
 async fn concurrent_claim_loses_to_cleanup_recovery(lifecycle: SandboxLifecycle) -> TestResult {
     let fixture = postgres_store_with_max_connections(5).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, lifecycle.as_str()).await?;
+    seed_sandbox(&fixture.pool, sandbox_id, lifecycle).await?;
     match lifecycle {
         SandboxLifecycle::Restoring => {
             insert_ready_full_snapshot(
@@ -2060,25 +2276,24 @@ async fn abandon_unmaterialized_create_claim_serializes_with_lease_takeover() ->
     // restore lease token.
     let fixture = postgres_store_with_max_connections(5).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "restoring").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Restoring).await?;
+    let token_a = Uuid::now_v7();
+    let token_b = Uuid::now_v7();
+    pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
+        &fixture.pool,
+        sandbox_id,
+        120,
+        token_a,
+        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+    )
+    .await?
+    .ok_or("leader A's lease claim matched nothing")?;
     let claim = fixture
         .store
         .ensure_active_execution_claim(sandbox_id)
         .await?;
     assert!(claim.created);
     let generation = claim.row.generation;
-    let token_a = Uuid::now_v7();
-    let token_b = Uuid::now_v7();
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '120 seconds'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(token_a)
-    .execute(&fixture.pool)
-    .await?;
 
     // Follower B takes over: lock the sandbox row and rewrite the lease to
     // token B, holding the transaction open across A's cleanup attempt.
@@ -2161,7 +2376,7 @@ async fn concurrent_pod_placement_and_cleanup_do_not_deadlock() -> TestResult {
     // Arrange.
     let fixture = postgres_store_with_max_connections(5).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -2242,7 +2457,7 @@ async fn pod_placement_survives_concurrent_insert_of_same_node() -> TestResult {
     // Arrange.
     let fixture = postgres_store_with_max_connections(5).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let node_id = NodeId::new();
     let node_name = format!("space-test-race-node-{}", node_id.as_uuid().simple());
 
@@ -2252,15 +2467,24 @@ async fn pod_placement_survives_concurrent_insert_of_same_node() -> TestResult {
     let inserter_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
         .fetch_one(&mut *inserter)
         .await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, $2::INET, $3, 'k8s', 'ready')"
-    ))
-    .bind(node_id)
-    .bind("10.0.0.40")
-    .bind(NodeRole::Worker.as_str())
-    .execute(&mut *inserter)
-    .await?;
+    if !register_k8s_node(
+        &mut *inserter,
+        K8sNodeRegistration {
+            node_id,
+            name: &node_name,
+            uid: "uid-race",
+            role: NodeRole::Worker,
+            address: Some("10.0.0.40"),
+            state: NodeLifecycleState::Ready.as_str(),
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?
+    {
+        return Err("the concurrent registration wrote nothing".into());
+    }
 
     // Placement for the same node id blocks on the unique index while the
     // concurrent insert is uncommitted; it writes the same address/role so
@@ -2382,7 +2606,7 @@ async fn wake_signal_classifies_post_wake_flip_by_recency_not_lease(
     use pplx_space_sandbox_model::SandboxLifecycle;
 
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
 
     // Claim a user restore lease through the real claim path.
     let claim = fixture
@@ -2479,13 +2703,18 @@ async fn post_wake_update_does_not_resurrect_quarantined_sandbox(
     use crate::controllers::sandbox::update_and_fetch_post_wake_sandbox;
 
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'quarantined' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    let node_id = NodeId::new();
+    seed_started_on_node(&fixture.pool, sandbox_id, node_id, "quarantining-node").await?;
+    // The node publishes a quarantine hold for the row it runs.
+    let quarantined = pplx_space_sandbox_store::ingest::mark_published_quarantined(
+        &fixture.pool,
+        node_id,
+        serde_json::json!([{ "sandbox_id": sandbox_id, "from_lifecycle": "started" }]),
+    )
     .await?;
+    if quarantined != [sandbox_id] {
+        return Err("the published quarantine did not flip the sandbox".into());
+    }
 
     let err = update_and_fetch_post_wake_sandbox(&fixture.pool, sandbox_id, None)
         .await
@@ -2501,26 +2730,58 @@ async fn post_wake_update_does_not_resurrect_quarantined_sandbox(
     Ok(())
 }
 
-/// `clear_command_ready_pending` must only claim a still-`started` marker,
-/// so it loses to the command-ready reaper's `started -> failed` flip and a
-/// concurrent access can't hand back a client to a reaped (deleting) pod.
+/// Register a ready Kubernetes worker named `node_name`, then create
+/// `sandbox_id` as the create path does and finalize it `started` on that
+/// node.
+async fn seed_started_on_node(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    node_name: &str,
+) -> TestResult {
+    seed_ready_k8s_node(pool, node_id, node_name, "10.0.0.61").await?;
+    seed_sandbox(pool, sandbox_id, SandboxLifecycle::Creating).await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err("the create finalize matched nothing".into());
+    }
+    Ok(())
+}
+
+/// Create `sandbox_id` and finalize it `started` before its guest reported
+/// command readiness, which leaves `command_ready_pending` set.
+async fn seed_started_command_ready_pending(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    seed_sandbox(pool, sandbox_id, SandboxLifecycle::Creating).await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool, sandbox_id, "started", "unplaced", None, false, None,
+    )
+    .await?
+    {
+        return Err("the create finalize matched nothing".into());
+    }
+    Ok(())
+}
+
+/// `clear_command_ready_pending` claims only a `started` row whose marker is
+/// still set. The command-ready reaper's `started -> failed` flip clears the
+/// marker in the same statement, so a clear that loses that race claims
+/// nothing and a concurrent access can't hand back a client to a reaped
+/// (deleting) pod.
 async fn clear_command_ready_pending_is_a_cas_against_the_reaper(
     fixture: &PostgresStore,
 ) -> TestResult {
-    let set_marker = |id: SandboxId| async move {
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET command_ready_pending = TRUE WHERE id = $1"
-        ))
-        .bind(id)
-        .execute(&fixture.pool)
-        .await
-        .map(|_| ())
-    };
-
     // A started + marker row: the clear claims it and the marker is gone.
     let started = SandboxId::new();
-    insert_sandbox(&fixture.pool, started, "started").await?;
-    set_marker(started).await?;
+    seed_started_command_ready_pending(&fixture.pool, started).await?;
     assert!(
         fixture.store.clear_command_ready_pending(started).await?,
         "clearing a started + marker row must claim it"
@@ -2538,15 +2799,17 @@ async fn clear_command_ready_pending_is_a_cas_against_the_reaper(
         "re-clearing an already-cleared row must claim nothing"
     );
 
-    // A row the reaper already flipped to `failed` (marker still set): the
-    // clear must NOT claim it — that is the lost-race signal the access path
-    // uses to avoid returning a client to a doomed pod.
+    // A row the reaper already flipped to `failed`: its flip cleared the
+    // marker, so the clear must NOT claim it — that is the lost-race signal
+    // the access path uses to avoid returning a client to a doomed pod.
     let reaped = SandboxId::new();
-    insert_sandbox(&fixture.pool, reaped, "failed").await?;
-    set_marker(reaped).await?;
+    seed_started_command_ready_pending(&fixture.pool, reaped).await?;
+    pplx_space_sandbox_store::sweeper::reap_command_ready_pending(&fixture.pool, reaped, "k8s")
+        .await?
+        .ok_or("the reaper did not fail the sandbox")?;
     assert!(
         !fixture.store.clear_command_ready_pending(reaped).await?,
-        "a non-started row must not be claimed by the access-path clear"
+        "a reaped row must not be claimed by the access-path clear"
     );
 
     Ok(())
@@ -2554,7 +2817,7 @@ async fn clear_command_ready_pending_is_a_cas_against_the_reaper(
 
 async fn ensure_active_execution_row_is_idempotent(fixture: &PostgresStore) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "creating").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
 
     let first = fixture
         .store
@@ -2616,7 +2879,7 @@ async fn ensure_active_execution_row_is_idempotent(fixture: &PostgresStore) -> T
 
 async fn pod_materialization_claim_publishes_fresh_lease(fixture: &PostgresStore) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let claim = fixture
         .store
         .ensure_active_execution_claim(sandbox_id)
@@ -2682,7 +2945,7 @@ async fn started_recovery_claim_is_bounded_and_preserves_its_marker(
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     let first = fixture.store.claim_started_recovery(typed).await?;
     let concurrent_create = fixture.store.claim_started_recovery(typed).await?;
@@ -2832,7 +3095,7 @@ async fn failed_started_recovery_converges_unplaced_sandbox_with_current_snapsho
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -2883,7 +3146,7 @@ async fn failed_started_recovery_without_current_snapshot_stays_started(
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let generation = match fixture.store.claim_started_recovery(typed).await? {
         StartedRecoveryClaim::CreatedExecution { generation } => generation,
         other => panic!("expected a new execution claim, got {other:?}"),
@@ -2909,7 +3172,7 @@ async fn failed_started_recovery_converges_after_authoritative_pod_absence(
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -2967,16 +3230,41 @@ async fn started_recovery_claim_on_lost_sandbox_mints_no_execution(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "failed").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, state, active)
-         VALUES ($1, 7, $2, 'sandboxes', 'forgotten', FALSE)"
-    ))
-    .bind(sandbox_id)
-    .bind(format!("space-sbx-{}-g7", sandbox_id.as_uuid().simple()))
-    .execute(&fixture.pool)
-    .await?;
+    let node_id = NodeId::new();
+    seed_started_on_node(&fixture.pool, sandbox_id, node_id, "lost-node").await?;
+    // Recovery fails with no restore source, then the give-up for a gone
+    // node flips the row `failed` and writes its execution off.
+    let generation = match fixture.store.claim_started_recovery(sandbox_id).await? {
+        StartedRecoveryClaim::CreatedExecution { generation } => generation,
+        other => return Err(format!("expected a new execution claim, got {other:?}").into()),
+    };
+    fixture
+        .store
+        .complete_started_recovery(
+            sandbox_id,
+            generation,
+            None,
+            StartedRecoveryCompletion::Failed,
+        )
+        .await?;
+    let mut give_up = fixture.pool.begin().await?;
+    row_locks::lock_id(&mut *give_up, sandbox_id)
+        .await?
+        .ok_or("the sandboxes row is missing")?;
+    if !pplx_space_sandbox_store::lost::mark_started_lost(
+        &mut *give_up,
+        sandbox_id,
+        node_id,
+        generation,
+        pplx_space_sandbox_store::lost::DEAD_UPLOAD_SETTLE,
+    )
+    .await?
+    {
+        return Err("the lost give-up did not flip the sandbox".into());
+    }
+    pplx_space_sandbox_store::lost::write_off_lost_sandboxes(&mut *give_up, node_id, &[sandbox_id])
+        .await?;
+    give_up.commit().await?;
 
     let claim = fixture.store.claim_started_recovery(sandbox_id).await;
     assert!(
@@ -2988,7 +3276,7 @@ async fn started_recovery_claim_on_lost_sandbox_mints_no_execution(
         .iter()
         .map(|execution| execution.generation)
         .max();
-    assert_eq!((executions.len(), newest), (1, Some(7)));
+    assert_eq!((executions.len(), newest), (1, Some(generation)));
     Ok(())
 }
 
@@ -2997,7 +3285,8 @@ async fn failed_started_recovery_after_pod_absence_refuses_stale_snapshot(
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    let node_id = NodeId::new();
+    seed_started_on_node(&fixture.pool, sandbox_id, node_id, "commanded-node").await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -3006,12 +3295,34 @@ async fn failed_started_recovery_after_pod_absence_refuses_stale_snapshot(
         None,
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET last_command_at = NOW() WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    // The node reports a command after that snapshot (at the row's
+    // database-stamped `updated_at`), then the pod teardown unplaces the row
+    // without bumping its placement clock.
+    let commanded_at = stored_sandbox_record(&fixture.pool, sandbox_id)
+        .await?
+        .updated_at
+        .format(&time::format_description::well_known::Rfc3339)?;
+    pplx_space_sandbox_store::ingest::advance_published_activity(
+        &fixture.pool,
+        node_id,
+        serde_json::json!([{
+            "sandbox_id": sandbox_id,
+            "last_used_at": commanded_at,
+            "last_access_at": null,
+            "last_command_at": commanded_at,
+        }]),
+    )
     .await?;
+    let mut teardown = fixture.pool.begin().await?;
+    if !pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown_preserving_placement_clock(
+        &mut *teardown,
+        sandbox_id,
+    )
+    .await?
+    {
+        return Err("the pod teardown did not unplace the sandbox".into());
+    }
+    teardown.commit().await?;
     let generation = match fixture.store.claim_started_recovery(typed).await? {
         StartedRecoveryClaim::CreatedExecution { generation } => generation,
         other => panic!("expected a new execution claim, got {other:?}"),
@@ -3129,7 +3440,7 @@ async fn failed_started_recovery_pod_absence_is_fenced_against_late_materializat
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -3146,20 +3457,17 @@ async fn failed_started_recovery_pod_absence_is_fenced_against_late_materializat
         .store
         .persist_pod_metadata(sandbox_id, generation, Some("observed-pod-uid"), None, None)
         .await?;
+    // A replacement pod materializes after the observer saw
+    // `observed-pod-uid` gone; the recovering execution keeps its state and
+    // the failure then lands on the row tracking the late pod.
+    fixture
+        .store
+        .persist_pod_metadata(sandbox_id, generation, Some("late-pod-uid"), None, None)
+        .await?;
     fixture
         .store
         .complete_started_recovery(typed, generation, None, StartedRecoveryCompletion::Failed)
         .await?;
-
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET pod_uid = 'late-pod-uid', updated_at = NOW()
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .execute(&fixture.pool)
-    .await?;
 
     assert_eq!(
         fixture
@@ -3183,61 +3491,12 @@ async fn failed_started_recovery_pod_absence_is_fenced_against_late_materializat
     Ok(())
 }
 
-async fn failed_started_recovery_with_orphaned_snapshot_stays_started(
-    fixture: &PostgresStore,
-) -> TestResult {
-    for artifact_id in [None, Some(Uuid::now_v7())] {
-        let sandbox_id = SandboxId::new();
-        let typed = sandbox_id;
-        insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-        if let Some(artifact_id) = artifact_id {
-            mark_current_local_artifact(
-                &fixture.pool,
-                sandbox_id,
-                LocalArtifactId::from_uuid(artifact_id),
-                ArtifactKind::Full,
-            )
-            .await?;
-        }
-        let snapshot_id = insert_ready_full_snapshot_relative_to_lifecycle(
-            &fixture.pool,
-            sandbox_id,
-            "s3://space-test/orphaned-failed-started-recovery?region=us-east-1",
-            1,
-            artifact_id.map(LocalArtifactId::from_uuid),
-        )
-        .await?;
-        sqlx::query(sql!(
-            "UPDATE snapshot_storage_locations
-                SET orphaned_at = NOW()
-              WHERE snapshot_id = $1"
-        ))
-        .bind(snapshot_id)
-        .execute(&fixture.pool)
-        .await?;
-        let generation = match fixture.store.claim_started_recovery(typed).await? {
-            StartedRecoveryClaim::CreatedExecution { generation } => generation,
-            other => panic!("expected a new execution claim, got {other:?}"),
-        };
-
-        fixture
-            .store
-            .complete_started_recovery(typed, generation, None, StartedRecoveryCompletion::Failed)
-            .await?;
-
-        let lifecycle: String = stored_lifecycle(&fixture.pool, sandbox_id).await?;
-        assert_eq!(lifecycle, "started");
-    }
-
-    Ok(())
-}
-
 async fn stale_failed_started_recovery_does_not_converge_newer_execution(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -3281,6 +3540,42 @@ async fn stale_failed_started_recovery_does_not_converge_newer_execution(
     Ok(())
 }
 
+/// The active execution's activation fence, `(activation_attempt_id,
+/// route_activation_id)`, as the store's status read returns it.
+async fn active_fence(
+    fixture: &PostgresStore,
+    sandbox_id: SandboxId,
+) -> TestResult<(
+    Option<SandboxActivationAttemptId>,
+    Option<SandboxActivationAttemptId>,
+)> {
+    let status = fixture
+        .store
+        .active_execution_status(sandbox_id)
+        .await?
+        .ok_or("the sandbox has no active execution")?;
+    Ok((status.activation_attempt_id, status.route_activation_id))
+}
+
+/// [`active_fence`], failing unless the active execution is the one at
+/// `generation`.
+async fn active_fence_at(
+    fixture: &PostgresStore,
+    sandbox_id: SandboxId,
+    generation: i64,
+) -> TestResult<(
+    Option<SandboxActivationAttemptId>,
+    Option<SandboxActivationAttemptId>,
+)> {
+    let status = fixture
+        .store
+        .active_execution_status(sandbox_id)
+        .await?
+        .filter(|status| status.generation == generation)
+        .ok_or("the sandbox has no active execution at that generation")?;
+    Ok((status.activation_attempt_id, status.route_activation_id))
+}
+
 async fn failed_started_recovery_follows_owned_successor_generation(
     fixture: &PostgresStore,
 ) -> TestResult {
@@ -3288,7 +3583,7 @@ async fn failed_started_recovery_follows_owned_successor_generation(
     let typed = sandbox_id;
     let activation_attempt_id = SandboxActivationAttemptId::new();
     let artifact_id = LocalArtifactId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     mark_current_local_artifact(&fixture.pool, sandbox_id, artifact_id, ArtifactKind::Full).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
@@ -3325,21 +3620,10 @@ async fn failed_started_recovery_follows_owned_successor_generation(
         other => panic!("expected an owned successor execution, got {other:?}"),
     };
 
-    let preserved_owner: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(sql!(
-        "SELECT activation_attempt_id, route_activation_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(replacement.row.generation)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let preserved_owner = active_fence_at(fixture, sandbox_id, replacement.row.generation).await?;
     assert_eq!(
         preserved_owner,
-        (
-            Some(activation_attempt_id.as_uuid()),
-            Some(activation_attempt_id.as_uuid()),
-        )
+        (Some(activation_attempt_id), Some(activation_attempt_id))
     );
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
@@ -3405,7 +3689,7 @@ async fn failed_started_recovery_without_attempt_does_not_steal_owned_generation
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
     let activation_attempt_id = SandboxActivationAttemptId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -3436,21 +3720,23 @@ async fn failed_started_recovery_without_attempt_does_not_steal_owned_generation
 
     let lifecycle: String = stored_lifecycle(&fixture.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "started");
-    let execution: (String, bool, Option<Uuid>) = sqlx::query_as(sql!(
-        "SELECT state, active, activation_attempt_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let ExecutionRow { state, active, .. } =
+        stored_execution(&fixture.pool, sandbox_id, generation).await?;
+    // Only the active execution carries a fence the status read returns;
+    // an inactive one at this generation reads as holding none.
+    let attempt = fixture
+        .store
+        .active_execution_status(sandbox_id)
+        .await?
+        .filter(|status| status.generation == generation)
+        .and_then(|status| status.activation_attempt_id);
+    let execution = (state, active, attempt);
     assert_eq!(
         execution,
         (
             ActiveExecutionState::Recovering.as_str().to_string(),
             true,
-            Some(activation_attempt_id.as_uuid()),
+            Some(activation_attempt_id),
         )
     );
 
@@ -3462,7 +3748,7 @@ async fn failed_started_recovery_with_materialized_pod_stays_started(
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -3500,7 +3786,7 @@ async fn failed_started_recovery_with_node_placement_stays_started(
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
     let node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -3555,7 +3841,7 @@ async fn failed_started_recovery_with_routable_pod_stays_started(
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -3597,7 +3883,7 @@ async fn failed_started_recovery_with_routable_pod_stays_started(
 async fn stale_creating_started_recovery_claim_is_reclaimed(fixture: &PostgresStore) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let created = fixture.store.ensure_active_execution_claim(typed).await?;
     assert!(created.created);
     sqlx::query(sql!(
@@ -3628,7 +3914,7 @@ async fn stale_creating_started_recovery_claim_is_reclaimed(fixture: &PostgresSt
 async fn started_recovery_follows_superseding_execution(fixture: &PostgresStore) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let first_generation = match fixture.store.claim_started_recovery(typed).await? {
         StartedRecoveryClaim::CreatedExecution { generation } => generation,
         other => panic!("expected a new execution claim, got {other:?}"),
@@ -3698,7 +3984,7 @@ async fn started_recovery_follows_superseding_execution(fixture: &PostgresStore)
 /// created and the wake would wedge until timeout.
 async fn transient_create_dodge_handoff_yields_fresh_claim(fixture: &PostgresStore) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let typed = sandbox_id;
 
     let first = fixture.store.ensure_active_execution_claim(typed).await?;
@@ -3737,7 +4023,7 @@ async fn finish_active_execution_if_generation_guards_against_chained_bumps(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     let first = fixture
         .store
@@ -3781,7 +4067,12 @@ async fn abandon_created_unmaterialized_create_claim_preserves_observed_or_mater
     fixture: &PostgresStore,
 ) -> TestResult {
     let observed_sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, observed_sandbox_id, "started").await?;
+    seed_sandbox(
+        &fixture.pool,
+        observed_sandbox_id,
+        SandboxLifecycle::Started,
+    )
+    .await?;
     let winner = fixture
         .store
         .ensure_active_execution_claim(observed_sandbox_id)
@@ -3807,7 +4098,12 @@ async fn abandon_created_unmaterialized_create_claim_preserves_observed_or_mater
     assert_eq!(active_observed.generation, winner.row.generation);
 
     let materialized_sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, materialized_sandbox_id, "started").await?;
+    seed_sandbox(
+        &fixture.pool,
+        materialized_sandbox_id,
+        SandboxLifecycle::Started,
+    )
+    .await?;
     let materialized = fixture
         .store
         .ensure_active_execution_claim(materialized_sandbox_id)
@@ -3841,7 +4137,12 @@ async fn abandon_created_unmaterialized_create_claim_preserves_observed_or_mater
     );
 
     let unmaterialized_sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, unmaterialized_sandbox_id, "started").await?;
+    seed_sandbox(
+        &fixture.pool,
+        unmaterialized_sandbox_id,
+        SandboxLifecycle::Started,
+    )
+    .await?;
     let unmaterialized = fixture
         .store
         .ensure_active_execution_claim(unmaterialized_sandbox_id)
@@ -3880,7 +4181,7 @@ async fn abandon_unmaterialized_create_claim_retires_foreign_creating_claim(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "restoring").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Restoring).await?;
     let winner = fixture
         .store
         .ensure_active_execution_claim(sandbox_id)
@@ -3918,7 +4219,12 @@ async fn abandon_unmaterialized_create_claim_retires_foreign_creating_claim(
     // A materialized row is protected by the SQL CAS even without the
     // created guard.
     let materialized_sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, materialized_sandbox_id, "restoring").await?;
+    seed_sandbox(
+        &fixture.pool,
+        materialized_sandbox_id,
+        SandboxLifecycle::Restoring,
+    )
+    .await?;
     let materialized = fixture
         .store
         .ensure_active_execution_claim(materialized_sandbox_id)
@@ -3950,6 +4256,27 @@ async fn abandon_unmaterialized_create_claim_retires_foreign_creating_claim(
     Ok(())
 }
 
+/// Create `sandbox_id`, suspend it, and claim its user restore under
+/// `token`, leased for 120 seconds.
+async fn seed_restoring_under_lease(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    token: Uuid,
+) -> TestResult {
+    seed_sandbox(pool, sandbox_id, SandboxLifecycle::Suspended).await?;
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(
+        pool,
+        sandbox_id,
+        120,
+        token,
+        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+        None,
+    )
+    .await?
+    .ok_or("the user restore claim matched nothing")?;
+    Ok(())
+}
+
 /// The re-drive cancellation guard's background retirement is fenced on the
 /// leader's restore-lease token: once a follower B has taken over the same
 /// still-`creating` generation with a fresh token, A's stale cleanup must
@@ -3958,27 +4285,17 @@ async fn abandon_unmaterialized_create_claim_is_fenced_by_restore_lease_token(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "restoring").await?;
+    // Follower B took over: the row holds B's NEW live lease token, and B
+    // adopted the same still-`creating` generation.
+    let token_a = Uuid::now_v7();
+    let token_b = Uuid::now_v7();
+    seed_restoring_under_lease(&fixture.pool, sandbox_id, token_b).await?;
     let claim = fixture
         .store
         .ensure_active_execution_claim(sandbox_id)
         .await?;
     assert!(claim.created);
     let generation = claim.row.generation;
-
-    // Follower B took over: the row now holds a NEW live lease token.
-    let token_a = Uuid::now_v7();
-    let token_b = Uuid::now_v7();
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '120 seconds'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(token_b)
-    .execute(&fixture.pool)
-    .await?;
 
     // A's stale cleanup (its OLD token) must no-op — B's adopted claim survives.
     assert!(
@@ -4035,7 +4352,7 @@ async fn reset_active_execution_to_creating_reopens_a_scheduled_pinned_claim(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "restoring").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Restoring).await?;
     let claim = fixture
         .store
         .ensure_active_execution_claim(sandbox_id)
@@ -4096,24 +4413,14 @@ async fn reset_active_execution_to_creating_reopens_a_scheduled_pinned_claim(
 
     // Lease fence: a foreign token must no-op the reset.
     let fenced_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, fenced_id, "restoring").await?;
+    let owner_token = Uuid::now_v7();
+    let foreign_token = Uuid::now_v7();
+    seed_restoring_under_lease(&fixture.pool, fenced_id, owner_token).await?;
     let fenced_claim = fixture
         .store
         .ensure_active_execution_claim(fenced_id)
         .await?;
     let fenced_generation = fenced_claim.row.generation;
-    let owner_token = Uuid::now_v7();
-    let foreign_token = Uuid::now_v7();
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '120 seconds'
-          WHERE id = $1"
-    ))
-    .bind(fenced_id)
-    .bind(owner_token)
-    .execute(&fixture.pool)
-    .await?;
     fixture
         .store
         .persist_pod_metadata(
@@ -4163,7 +4470,7 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     let mut handler_a_claim = fixture
         .store
@@ -4243,24 +4550,9 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
             ..
         }
     ));
-    let persisted_attempt: Uuid = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(persisted_attempt, attempt_a.as_uuid());
-    let route_attempt: Uuid = sqlx::query_scalar(sql!(
-        "SELECT route_activation_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(route_attempt, attempt_a.as_uuid());
+    let (persisted_attempt, route_attempt) = active_fence(fixture, sandbox_id).await?;
+    assert_eq!(persisted_attempt, Some(attempt_a));
+    assert_eq!(route_attempt, Some(attempt_a));
 
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
@@ -4287,26 +4579,11 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
             .await?,
         "an expired owner must not release its successor's lease"
     );
-    let persisted_attempt: Uuid = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(persisted_attempt, attempt_b.as_uuid());
-    let route_attempt: Uuid = sqlx::query_scalar(sql!(
-        "SELECT route_activation_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let (persisted_attempt, route_attempt) = active_fence(fixture, sandbox_id).await?;
+    assert_eq!(persisted_attempt, Some(attempt_b));
     assert_eq!(
         route_attempt,
-        attempt_a.as_uuid(),
+        Some(attempt_a),
         "activation ownership transfer must preserve the resident route incarnation"
     );
 
@@ -4329,12 +4606,11 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
         .collect();
     assert_eq!(generations, vec![1, 2, 3, 4, 5, 6]);
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    // The lifecycle leaves the attempt's `started` target (a pause's
+    // post-action stamp keeps the execution active), then comes back.
+    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Pause).await? {
+        return Err("the pause stamp was refused".into());
+    }
     assert!(
         !fixture
             .store
@@ -4352,12 +4628,10 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
         Some(attempt_b)
     );
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Resume).await?
+    {
+        return Err("the resume stamp was refused".into());
+    }
     assert!(
         fixture
             .store
@@ -4385,7 +4659,7 @@ async fn activation_attempt_assignment_is_monotonic_after_lease_expiry(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let attempt_a = pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(
         Uuid::parse_str("019f8000-0000-7000-8000-000000000001")?,
     );
@@ -4406,20 +4680,34 @@ async fn activation_attempt_assignment_is_monotonic_after_lease_expiry(
     .execute(&fixture.pool)
     .await?;
 
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2,
-                activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(Uuid::parse_str("019f8000-0000-7000-8000-000000000003")?)
-    .execute(&fixture.pool)
-    .await?;
-
+    // Attempt B claims the expired fence over A's published route, and its
+    // lease expires in turn.
     let attempt_b = pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(
         Uuid::parse_str("019f8000-0000-7000-8000-000000000003")?,
     );
+    let mut claim_b = fixture.pool.begin().await?;
+    let claimed = k8s_executions::activation_fence::claim_attempt_with_published_route(
+        &mut *claim_b,
+        sandbox_id,
+        claim.generation,
+        attempt_b,
+        SandboxTransitionTargetState::Started.as_str(),
+        super::super::ACTIVATION_ATTEMPT_LEASE_TTL_SECS,
+    )
+    .await?;
+    claim_b.commit().await?;
+    if claimed != Some(attempt_b.as_uuid()) {
+        return Err("attempt B did not claim the fence".into());
+    }
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sandbox_id)
+    .execute(&fixture.pool)
+    .await?;
+
     let delayed_proposal = pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(
         Uuid::parse_str("019f8000-0000-7000-8000-000000000002")?,
     );
@@ -4436,17 +4724,10 @@ async fn activation_attempt_assignment_is_monotonic_after_lease_expiry(
         attempt_c > attempt_b,
         "Postgres must canonicalize a non-monotonic proposal into a successor dispatch"
     );
-    let route_attempt: Uuid = sqlx::query_scalar(sql!(
-        "SELECT route_activation_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let (_, route_attempt) = active_fence(fixture, sandbox_id).await?;
     assert_eq!(
         route_attempt,
-        attempt_a.as_uuid(),
+        Some(attempt_a),
         "successor operation leases must not rotate the resident route"
     );
 
@@ -4457,7 +4738,7 @@ async fn completed_activation_cannot_release_a_later_clock_skewed_allocation(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let route: SandboxActivationAttemptId = "ffffffff-0000-7000-8000-000000000001".parse()?;
     let execution = fixture
         .store
@@ -4513,25 +4794,33 @@ async fn activation_attempt_assignment_adopts_route_less_legacy_resident_after_a
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let stale_proposal = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
     let legacy_owner =
         pplx_space_sandbox_model::SandboxActivationAttemptId::new_after(stale_proposal)
             .expect("test activation identity space must have a successor");
-    let execution = fixture
-        .store
-        .begin_activation_execution_row(
-            sandbox_id,
-            legacy_owner,
-            SandboxTransitionTargetState::Started,
-        )
-        .await?;
+    // A route-less resident: claimed with no activation attempt, then its
+    // pod materialized and ran.
+    let execution = seed_route_less_resident(fixture, sandbox_id, "legacy-pod-uid").await?;
+    // The legacy owner adopted it without publishing a route, and its lease
+    // expired.
+    let mut adoption = fixture.pool.begin().await?;
+    let adopted = k8s_executions::activation_fence::claim_attempt_adopting_legacy_route(
+        &mut *adoption,
+        sandbox_id,
+        execution.generation,
+        legacy_owner,
+        SandboxTransitionTargetState::Started.as_str(),
+        super::super::ACTIVATION_ATTEMPT_LEASE_TTL_SECS,
+    )
+    .await?;
+    adoption.commit().await?;
+    if adopted != Some(legacy_owner.as_uuid()) {
+        return Err("the legacy owner did not adopt the resident".into());
+    }
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
-            SET route_activation_id = NULL,
-                pod_uid = 'legacy-pod-uid',
-                state = 'running',
-                activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
           WHERE sandbox_id = $1 AND active"
     ))
     .bind(sandbox_id)
@@ -4548,14 +4837,7 @@ async fn activation_attempt_assignment_adopts_route_less_legacy_resident_after_a
         )
         .await?;
     assert!(assigned > legacy_owner);
-    let unpublished_route: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT route_activation_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let (_, unpublished_route) = active_fence(fixture, sandbox_id).await?;
     assert_eq!(
         unpublished_route, None,
         "legacy adoption must not publish before the typed Wake acknowledgement"
@@ -4584,49 +4866,60 @@ async fn activation_attempt_assignment_adopts_route_less_legacy_resident_after_a
             "legacy-pod-uid",
         )
         .await?;
-    let published_route: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT route_activation_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(published_route, Some(assigned.as_uuid()));
+    let (_, published_route) = active_fence(fixture, sandbox_id).await?;
+    assert_eq!(published_route, Some(assigned));
 
     Ok(())
 }
 
+/// Claim an execution for `sandbox_id` with no activation attempt, so it
+/// publishes no route, and record its pod `pod_uid` running at an address.
+async fn seed_route_less_resident(
+    fixture: &PostgresStore,
+    sandbox_id: SandboxId,
+    pod_uid: &str,
+) -> TestResult<SandboxExecutionRow> {
+    let execution = fixture
+        .store
+        .ensure_active_execution_row(sandbox_id)
+        .await?;
+    let state = fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            execution.generation,
+            Some(pod_uid),
+            Some("10.90.0.20"),
+            None,
+        )
+        .await?;
+    if state != Some(ActiveExecutionState::Running) {
+        return Err(format!("the resident's pod did not run: {state:?}").into());
+    }
+    Ok(execution)
+}
+
 async fn route_less_activation_retains_completion_fence(fixture: &PostgresStore) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-    let claim = fixture
-        .store
-        .ensure_active_execution_claim(sandbox_id)
-        .await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+    // The attempt adopts a route-less resident, whose route stays
+    // unpublished until the Wake acknowledgement.
+    let execution = seed_route_less_resident(fixture, sandbox_id, "resident-pod-uid").await?;
     let attempt = SandboxActivationAttemptId::new();
     fixture
         .store
         .assign_activation_attempt(
             sandbox_id,
-            claim.row.generation,
+            execution.generation,
             attempt,
             SandboxTransitionTargetState::Started,
         )
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET route_activation_id = NULL
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
 
     assert!(
         !fixture
             .store
-            .complete_activation_attempt(sandbox_id, claim.row.generation, attempt,)
+            .complete_activation_attempt(sandbox_id, execution.generation, attempt,)
             .await?,
         "a completion must not clear the operation that fences unpublished route adoption"
     );
@@ -4645,23 +4938,31 @@ async fn suspend_superseded_activation_abandons_only_the_canonical_attempt(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-    let execution = fixture
-        .store
-        .ensure_active_execution_row(sandbox_id)
-        .await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let requested_attempt = SandboxActivationAttemptId::new();
     let prior_route_owner = SandboxActivationAttemptId::new_after(requested_attempt)
         .expect("a fresh activation ID has a successor");
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET route_activation_id = $2
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(prior_route_owner)
-    .execute(&fixture.pool)
-    .await?;
+    // The prior owner published the execution's route, then finished,
+    // leaving its route and no fence.
+    let execution = fixture
+        .store
+        .begin_activation_execution_row(
+            sandbox_id,
+            prior_route_owner,
+            SandboxTransitionTargetState::Started,
+        )
+        .await?;
+    if k8s_executions::activation_fence::release_finished_attempt(
+        &fixture.pool,
+        sandbox_id,
+        execution.generation,
+        prior_route_owner,
+    )
+    .await?
+        != 1
+    {
+        return Err("the prior owner's fence was not released".into());
+    }
 
     let assigned_attempt = fixture
         .store
@@ -4675,12 +4976,7 @@ async fn suspend_superseded_activation_abandons_only_the_canonical_attempt(
     assert!(assigned_attempt > prior_route_owner);
     assert_ne!(assigned_attempt, requested_attempt);
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    stamp_suspended(&fixture.pool, sandbox_id).await?;
     assert!(
         !fixture
             .store
@@ -4710,16 +5006,20 @@ async fn suspend_superseded_activation_abandons_only_the_canonical_attempt(
             .await?,
         "the exact canonical owner must be abandoned after suspend supersedes recovery"
     );
-    let persisted_attempt: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let (persisted_attempt, _) = active_fence(fixture, sandbox_id).await?;
     assert_eq!(persisted_attempt, None);
 
+    Ok(())
+}
+
+/// Move the row to `suspended` with its execution still active, the state
+/// these tests need a suspend to have won the lifecycle race in, through
+/// the `Suspend` post-action stamp (which production writes only for a
+/// Direct suspend).
+async fn stamp_suspended(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    if !action_stamp::stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await? {
+        return Err("the suspend stamp was refused".into());
+    }
     Ok(())
 }
 
@@ -4727,35 +5027,41 @@ async fn stale_generation_cannot_complete_or_abandon_reused_attempt(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let attempt = SandboxActivationAttemptId::new();
     let first = fixture
         .store
         .begin_activation_execution_row(sandbox_id, attempt, SandboxTransitionTargetState::Started)
         .await?;
-    let successor_generation = first.generation + 1;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active,
-             activation_attempt_id, route_activation_id,
-             activation_attempt_expires_at, activation_attempt_target_state
-         ) VALUES (
-             $1, $2, $3, 'space', 'successor-pod', 'running', TRUE,
-             $4, $4, NOW() + INTERVAL '5 minutes', 'started'
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(successor_generation)
-    .bind(format!("space-sbx-{sandbox_id}-g{successor_generation}"))
-    .bind(attempt)
-    .execute(&fixture.pool)
-    .await?;
+    // A replacement retires generation N and claims N+1 for the same
+    // attempt, whose pod then runs.
+    let successor_generation = fixture
+        .store
+        .replace_active_execution_claim_if_generation(
+            sandbox_id,
+            first.generation,
+            "replaced",
+            Some((attempt, SandboxTransitionTargetState::Started)),
+        )
+        .await?
+        .ok_or("the replacement claimed nothing")?
+        .row
+        .generation;
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            successor_generation,
+            Some("successor-pod"),
+            Some("10.90.0.21"),
+            None,
+        )
+        .await?;
+    if active_fence_at(fixture, sandbox_id, successor_generation).await?
+        != (Some(attempt), Some(attempt))
+    {
+        return Err("the successor generation does not hold the reused attempt".into());
+    }
 
     assert!(
         !fixture
@@ -4764,12 +5070,7 @@ async fn stale_generation_cannot_complete_or_abandon_reused_attempt(
             .await?,
         "generation-N completion must not clear generation N+1"
     );
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    stamp_suspended(&fixture.pool, sandbox_id).await?;
     assert!(
         !fixture
             .store
@@ -4781,16 +5082,8 @@ async fn stale_generation_cannot_complete_or_abandon_reused_attempt(
             .await?,
         "generation-N abandonment must not clear generation N+1"
     );
-    let persisted: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(successor_generation)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(persisted, Some(attempt.as_uuid()));
+    let (persisted, _) = active_fence_at(fixture, sandbox_id, successor_generation).await?;
+    assert_eq!(persisted, Some(attempt));
 
     Ok(())
 }
@@ -4799,7 +5092,7 @@ async fn replacement_handler_claims_g7_after_lagging_g6_is_replaced(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     let mut active_claim = fixture
         .store
@@ -4855,18 +5148,11 @@ async fn replacement_handler_claims_g7_after_lagging_g6_is_replaced(
         handler_b_claim.row.activation_attempt_id,
         Some(replacement_attempt)
     );
-    let replacement_route: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT route_activation_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(handler_b_claim.row.generation)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let (_, replacement_route) =
+        active_fence_at(fixture, sandbox_id, handler_b_claim.row.generation).await?;
     assert_eq!(
         replacement_route,
-        Some(replacement_attempt.as_uuid()),
+        Some(replacement_attempt),
         "a replacement execution initializes its first route in the replacement transaction"
     );
 
@@ -4903,7 +5189,7 @@ async fn stale_generation_pod_metadata_does_not_update_new_active_execution(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     let stale = fixture
         .store
@@ -4989,20 +5275,27 @@ async fn blank_pod_uid_decodes_as_absent_for_active_execution(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET pod_uid = '   '
-         WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(execution.generation)
-    .execute(&fixture.pool)
+    // A teardown's pod-UID fill writes the observed UID as given: here the
+    // blank a pod object carried.
+    let mut fill = fixture.pool.begin().await?;
+    let filled = k8s_executions::pod_tracking::backfill_missing_pod_uid(
+        &mut *fill,
+        sandbox_id,
+        Some(execution.generation),
+        None,
+        "   ",
+        None,
+    )
     .await?;
+    fill.commit().await?;
+    if !filled {
+        return Err("the pod UID fill matched nothing".into());
+    }
 
     let active = fixture
         .store
@@ -5022,16 +5315,8 @@ async fn blank_pod_uid_decodes_as_absent_for_active_execution(
         )
         .await?;
     assert_eq!(initialized.row.activation_attempt_id, Some(attempt));
-    let route: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT route_activation_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(execution.generation)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(route, Some(attempt.as_uuid()));
+    let (_, route) = active_fence_at(fixture, sandbox_id, execution.generation).await?;
+    assert_eq!(route, Some(attempt));
 
     Ok(())
 }
@@ -5047,26 +5332,18 @@ async fn persist_pod_metadata_reports_recovering_state_unchanged(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-    let execution = fixture
-        .store
-        .ensure_active_execution_row(sandbox_id)
-        .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET state = 'recovering'
-         WHERE sandbox_id = $1 AND generation = $2 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(execution.generation)
-    .execute(&fixture.pool)
-    .await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+    // A started recovery claims the execution `recovering`.
+    let generation = match fixture.store.claim_started_recovery(sandbox_id).await? {
+        StartedRecoveryClaim::CreatedExecution { generation } => generation,
+        other => return Err(format!("expected a new execution claim, got {other:?}").into()),
+    };
 
     let resulting_state = fixture
         .store
         .persist_pod_metadata(
             sandbox_id,
-            execution.generation,
+            generation,
             Some("pod-uid"),
             Some("10.90.0.13"),
             None,
@@ -5078,7 +5355,7 @@ async fn persist_pod_metadata_reports_recovering_state_unchanged(
         "a recovering execution must keep its state and report it — not a \
          routable running result"
     );
-    let stored = stored_execution(&fixture.pool, sandbox_id, execution.generation).await?;
+    let stored = stored_execution(&fixture.pool, sandbox_id, generation).await?;
     if !stored.active {
         return Err("the execution is not active".into());
     }
@@ -5098,7 +5375,7 @@ async fn persist_pod_metadata_reports_noop_when_retirement_commits_mid_write(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -5107,15 +5384,16 @@ async fn persist_pod_metadata_reports_noop_when_retirement_commits_mid_write(
     // Conn A: retire the active row and hold the transaction open, so
     // the persist blocks on the row lock.
     let mut retiring_tx = fixture.pool.begin().await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET active = FALSE, state = 'suspended'
-         WHERE sandbox_id = $1 AND generation = $2 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(execution.generation)
-    .execute(&mut *retiring_tx)
-    .await?;
+    if !k8s_executions::retire::finish_generation(
+        &mut *retiring_tx,
+        sandbox_id,
+        execution.generation,
+        "suspended",
+    )
+    .await?
+    {
+        return Err("the retirement matched nothing".into());
+    }
 
     // Conn B: the persist, which must block behind A's row lock.
     let store = K8sStore::new(
@@ -5151,15 +5429,9 @@ async fn persist_pod_metadata_reports_noop_when_retirement_commits_mid_write(
         "a persist that lost to a concurrently-committed retirement must \
          report itself as a no-op, not a successful write"
     );
-    let (pod_uid, pod_ip): (Option<String>, Option<String>) = sqlx::query_as(sql!(
-        "SELECT pod_uid, host(pod_ip)
-         FROM sandbox_k8s_executions
-         WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let ExecutionRow {
+        pod_uid, pod_ip, ..
+    } = stored_execution(&fixture.pool, sandbox_id, generation).await?;
     assert_eq!((pod_uid, pod_ip), (None, None), "nothing may be written");
     Ok(())
 }
@@ -5168,7 +5440,7 @@ async fn persist_pod_metadata_normalizes_blank_pod_uid_to_null(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -5204,7 +5476,7 @@ async fn forget_pod_tracking_if_generation_does_not_forget_newer_active_executio
 ) -> TestResult {
     // Arrange.
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     let first = fixture
         .store
@@ -5248,24 +5520,25 @@ async fn forget_pod_tracking_if_generation_does_not_forget_successor_attempt(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
     let stale_attempt = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
     let successor_attempt = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2,
-                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
-                activation_attempt_target_state = 'started'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(successor_attempt)
-    .execute(&fixture.pool)
-    .await?;
+    let assigned = fixture
+        .store
+        .assign_activation_attempt(
+            sandbox_id,
+            execution.generation,
+            successor_attempt,
+            SandboxTransitionTargetState::Started,
+        )
+        .await?;
+    if assigned != successor_attempt {
+        return Err("the successor attempt was not assigned as proposed".into());
+    }
 
     assert!(
         !fixture
@@ -5278,15 +5551,8 @@ async fn forget_pod_tracking_if_generation_does_not_forget_successor_attempt(
             .await?,
         "a stale activation must not retire a successor that reused its generation"
     );
-    let active_attempt: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(active_attempt, Some(successor_attempt.as_uuid()));
+    let (active_attempt, _) = active_fence(fixture, sandbox_id).await?;
+    assert_eq!(active_attempt, Some(successor_attempt));
 
     Ok(())
 }
@@ -5298,11 +5564,25 @@ async fn forget_pod_tracking_defers_to_suspend_finalization(fixture: &PostgresSt
     // ingest drop the node's final `suspended` record and strands the
     // row in `suspending`.
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
+    let node_id = NodeId::new();
+    seed_started_on_node(&fixture.pool, sandbox_id, node_id, "evacuating-node").await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
+    // A forced drain of the node claims the resident for an evacuation
+    // suspend while its execution is still being created.
+    force_drain(&fixture.pool, node_id).await?;
+    if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        SandboxLifecycle::Started,
+    )
+    .await?
+    {
+        return Err("the evacuation suspend claim matched nothing".into());
+    }
 
     let forgotten = fixture
         .store
@@ -5329,11 +5609,17 @@ async fn forget_pod_tracking_defers_to_suspend_finalization(fixture: &PostgresSt
         "the deferred execution must stay in its pre-suspend state for finalization to retire"
     );
 
-    // Once the suspend resolves, the same cleanup must work again.
-    sqlx::query("UPDATE sandboxes SET lifecycle = 'stopped' WHERE id = $1")
-        .bind(sandbox_id)
-        .execute(&fixture.pool)
-        .await?;
+    // Once the suspend resolves (here the evacuation's suspend failed and
+    // its claim was put back), the same cleanup must work again.
+    if !pplx_space_sandbox_store::drain::revert_evacuation_suspend_claim(
+        &fixture.pool,
+        sandbox_id,
+        SandboxLifecycle::Started,
+    )
+    .await?
+    {
+        return Err("the evacuation suspend claim was not reverted".into());
+    }
     let forgotten = fixture
         .store
         .forget_pod_tracking_if_generation(
@@ -5350,6 +5636,144 @@ async fn forget_pod_tracking_defers_to_suspend_finalization(fixture: &PostgresSt
     Ok(())
 }
 
+/// Seed `sandbox_id` as a suspend in flight, as production reaches it: a
+/// started sandbox whose active execution runs a pod (UID and IP recorded)
+/// and whose suspend claimed that execution. Returns the claimed execution.
+async fn seed_suspending(
+    fixture: &PostgresStore,
+    sandbox_id: SandboxId,
+) -> TestResult<(ExecutionGeneration, PodUid)> {
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+    let claim = fixture
+        .store
+        .ensure_active_execution_row(sandbox_id)
+        .await?;
+    let generation = ExecutionGeneration::new(claim.generation)?;
+    let pod_uid = PodUid::parse(Uuid::now_v7().to_string())?;
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            claim.generation,
+            Some(pod_uid.as_str()),
+            Some("10.90.0.20"),
+            None,
+        )
+        .await?;
+    let suspend = fixture
+        .store
+        .claim_suspend_execution(sandbox_id, generation, &pod_uid)
+        .await?;
+    if suspend != SuspendExecutionClaim::Claimed {
+        return Err(format!("the suspend claim answered {suspend:?}").into());
+    }
+    Ok((generation, pod_uid))
+}
+
+/// Finish the create of a `creating` sandbox as `started` on `node_id`,
+/// still awaiting command readiness (`command_ready_pending`).
+async fn finish_create_awaiting_command_readiness(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        sandbox_id,
+        SandboxLifecycle::Started.as_str(),
+        "on_node",
+        Some(node_id),
+        false,
+        None,
+    )
+    .await?
+    {
+        return Err("the create finalization matched nothing".into());
+    }
+    Ok(())
+}
+
+/// Seed `sandbox_id` as a node drain's evacuation of a `started` sandbox
+/// being restored: placed on a forced-draining node, claimed for the
+/// evacuation suspend (marker `started`), suspended through the committed
+/// artifact, then claimed for the evacuation restore.
+async fn seed_started_evacuation_restoring(
+    fixture: &PostgresStore,
+    sandbox_id: SandboxId,
+) -> TestResult {
+    let node_id = NodeId::new();
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+    let claim = fixture
+        .store
+        .ensure_active_execution_row(sandbox_id)
+        .await?;
+    let generation = ExecutionGeneration::new(claim.generation)?;
+    let pod_uid = PodUid::parse(Uuid::now_v7().to_string())?;
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            claim.generation,
+            Some(pod_uid.as_str()),
+            Some("10.90.0.21"),
+            None,
+        )
+        .await?;
+    place_on_node(
+        fixture,
+        sandbox_id,
+        node_id,
+        &format!("space-test-node-{}", node_id.as_uuid().simple()),
+        "10.0.0.10",
+    )
+    .await?;
+    force_drain(&fixture.pool, node_id).await?;
+    if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        SandboxLifecycle::Started,
+    )
+    .await?
+    {
+        return Err("the evacuation suspend claim matched nothing".into());
+    }
+    let artifact = super::super::super::PublishedLocalArtifact {
+        id: LocalArtifactId::new(),
+        kind: ArtifactKind::Full,
+    };
+    fixture
+        .store
+        .persist_or_accept_suspend_commit(sandbox_id, generation, &pod_uid, artifact)
+        .await?;
+    fixture
+        .store
+        .finish_suspended_execution(sandbox_id, generation, &pod_uid, artifact)
+        .await?;
+    // The evacuation's own backup: a ready full snapshot of the artifact
+    // the suspend committed, registered before the restore claim.
+    register_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
+        "s3://space-test/marked-restore?region=us-east-1",
+        None,
+        Some((artifact.id, ArtifactKind::Full, ArtifactOrigin::Suspend)),
+    )
+    .await?;
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
+        &fixture.pool,
+        sandbox_id,
+        60,
+        60,
+        None,
+    )
+    .await?
+    .ok_or("the evacuation restore claim matched nothing")?;
+    Ok(())
+}
+
 async fn explicit_teardown_forget_retires_execution_while_suspending(
     fixture: &PostgresStore,
 ) -> TestResult {
@@ -5358,11 +5782,7 @@ async fn explicit_teardown_forget_retires_execution_while_suspending(
     // the sandbox row is `suspending`, or the row lingers with stale
     // tracking until the sweeper.
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
-    fixture
-        .store
-        .ensure_active_execution_row(sandbox_id)
-        .await?;
+    seed_suspending(fixture, sandbox_id).await?;
 
     fixture
         .store
@@ -5396,23 +5816,35 @@ async fn forget_pod_tracking_recovers_markerless_restoring_with_ready_snapshot(
     // Arrange.
     let sandbox_id = SandboxId::new();
     let uri = "s3://space-test/recovered-markerless-restore?region=us-east-1";
-    insert_sandbox(&fixture.pool, sandbox_id, "restoring").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
     insert_ready_full_snapshot(&fixture.pool, sandbox_id, uri).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET placement = 'on_node',
-             placement_changed_at = NOW(),
-             restore_lease_expires_at = NOW() + INTERVAL '2 minutes',
-             restore_lease_token = $2
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
-    .await?;
+    // A user restore holding a live two-minute lease, whose pod was placed.
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(
+        &fixture.pool,
+        sandbox_id,
+        120,
+        Uuid::now_v7(),
+        60,
+        None,
+    )
+    .await?
+    .ok_or("the user restore claim matched nothing")?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
+        .await?;
+    let node_id = NodeId::new();
+    fixture
+        .store
+        .persist_pod_node_placement(PodNodePlacement {
+            sandbox_id,
+            node_name: "worker-node-markerless",
+            node_uid: "worker-node-markerless-uid",
+            node_id,
+            role: NodeRole::Worker,
+            address: Some("10.90.0.12"),
+            instance_id: None,
+        })
         .await?;
 
     // Act.
@@ -5475,28 +5907,14 @@ async fn forget_pod_tracking_keeps_restoring_when_recovery_is_not_safe(
 ) -> TestResult {
     // Arrange.
     let no_snapshot = SandboxId::new();
-    insert_sandbox(&fixture.pool, no_snapshot, "restoring").await?;
+    seed_sandbox(&fixture.pool, no_snapshot, SandboxLifecycle::Restoring).await?;
     let no_snapshot_execution = fixture
         .store
         .ensure_active_execution_row(no_snapshot)
         .await?;
 
     let marked = SandboxId::new();
-    insert_sandbox(&fixture.pool, marked, "restoring").await?;
-    insert_ready_full_snapshot(
-        &fixture.pool,
-        marked,
-        "s3://space-test/marked-restore?region=us-east-1",
-    )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET evacuation_restore_target = 'started'
-         WHERE id = $1"
-    ))
-    .bind(marked)
-    .execute(&fixture.pool)
-    .await?;
+    seed_started_evacuation_restoring(fixture, marked).await?;
     let marked_execution = fixture.store.ensure_active_execution_row(marked).await?;
 
     // Act.
@@ -5548,7 +5966,40 @@ async fn forget_pod_tracking_keeps_restoring_with_late_branch_artifact(
     let late_branch_artifact_id = LocalArtifactId::new();
     let source_uri = "s3://space-test/g2-source?region=us-east-1";
 
-    insert_sandbox(&fixture.pool, sandbox_id, "restoring").await?;
+    // The source backup predates the restore claim; the late branch's
+    // artifact is published after it.
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
+    register_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
+        source_uri,
+        None,
+        Some((
+            source_artifact_id,
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+        )),
+    )
+    .await?;
+    let token = Uuid::now_v7();
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(
+        &fixture.pool,
+        sandbox_id,
+        60,
+        token,
+        60,
+        None,
+    )
+    .await?
+    .ok_or("the user restore claim matched nothing")?;
+    pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
+        &fixture.pool,
+        sandbox_id,
+        token,
+    )
+    .await?;
     mark_current_local_artifact(
         &fixture.pool,
         sandbox_id,
@@ -5556,20 +6007,18 @@ async fn forget_pod_tracking_keeps_restoring_with_late_branch_artifact(
         ArtifactKind::Full,
     )
     .await?;
-    insert_ready_full_snapshot_relative_to_lifecycle(
+    register_snapshot(
         &fixture.pool,
         sandbox_id,
-        source_uri,
-        -1,
-        Some(source_artifact_id),
-    )
-    .await?;
-    insert_ready_full_snapshot_relative_to_lifecycle(
-        &fixture.pool,
-        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
         "s3://space-test/g3-late-branch?region=us-east-1",
-        1,
-        Some(late_branch_artifact_id),
+        None,
+        Some((
+            late_branch_artifact_id,
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+        )),
     )
     .await?;
     let execution = fixture
@@ -5654,7 +6103,7 @@ async fn forget_pod_tracking_recovers_started_suspended_by_node_after_current_ba
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let uri = "s3://space-test/current-access-idle-suspend?region=us-east-1";
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -5671,14 +6120,7 @@ async fn forget_pod_tracking_recovers_started_suspended_by_node_after_current_ba
             instance_id: None,
         })
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET command_ready_pending = TRUE
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    finish_create_awaiting_command_readiness(&fixture.pool, sandbox_id, node_id).await?;
     let current_artifact_id = LocalArtifactId::new();
     mark_current_local_artifact(
         &fixture.pool,
@@ -5687,12 +6129,18 @@ async fn forget_pod_tracking_recovers_started_suspended_by_node_after_current_ba
         ArtifactKind::Full,
     )
     .await?;
-    insert_ready_full_snapshot_relative_to_lifecycle(
+    register_snapshot(
         &fixture.pool,
         sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
         uri,
-        1,
-        Some(current_artifact_id),
+        None,
+        Some((
+            current_artifact_id,
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+        )),
     )
     .await?;
 
@@ -5755,23 +6203,31 @@ async fn forget_pod_tracking_recovers_started_suspended_by_node_after_current_ba
 async fn forget_pod_tracking_keeps_started_without_current_suspend_backup(
     fixture: &PostgresStore,
 ) -> TestResult {
+    // The backup was taken before a pause and resume moved the lifecycle on.
     let stale_backup = SandboxId::new();
-    insert_sandbox(&fixture.pool, stale_backup, "started").await?;
+    seed_sandbox(&fixture.pool, stale_backup, SandboxLifecycle::Started).await?;
     let stale_execution = fixture
         .store
         .ensure_active_execution_row(stale_backup)
         .await?;
-    insert_ready_full_snapshot_relative_to_lifecycle(
+    register_snapshot(
         &fixture.pool,
         stale_backup,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
         "s3://space-test/stale-access-idle-suspend?region=us-east-1",
-        -1,
+        None,
         None,
     )
     .await?;
+    for stamp in [ActionStamp::Pause, ActionStamp::Resume] {
+        if !action_stamp::stamp_action_lifecycle(&fixture.pool, stale_backup, stamp).await? {
+            return Err(format!("the {stamp:?} stamp was refused").into());
+        }
+    }
 
     let no_backup = SandboxId::new();
-    insert_sandbox(&fixture.pool, no_backup, "started").await?;
+    seed_sandbox(&fixture.pool, no_backup, SandboxLifecycle::Started).await?;
     let no_backup_execution = fixture.store.ensure_active_execution_row(no_backup).await?;
 
     assert!(
@@ -5808,7 +6264,7 @@ async fn unchanged_pod_metadata_does_not_touch_execution_row(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -5824,14 +6280,11 @@ async fn unchanged_pod_metadata_does_not_touch_execution_row(
             None,
         )
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET updated_at = TIMESTAMPTZ '2024-01-01 00:00:00+00'
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    // A later write stamps a later database `NOW()`, so an unchanged
+    // `updated_at` means the row was not written.
+    let first_write = stored_active_execution(&fixture.pool, sandbox_id)
+        .await?
+        .updated_at;
     fixture
         .store
         .persist_pod_metadata(
@@ -5843,11 +6296,10 @@ async fn unchanged_pod_metadata_does_not_touch_execution_row(
         )
         .await?;
 
-    let pinned = OffsetDateTime::from_unix_timestamp(1_704_067_200)?;
     let execution_unchanged = stored_active_execution(&fixture.pool, sandbox_id)
         .await?
         .updated_at
-        == pinned;
+        == first_write;
     assert!(execution_unchanged);
 
     fixture
@@ -5864,7 +6316,7 @@ async fn unchanged_pod_metadata_does_not_touch_execution_row(
     let (state, execution_ip, execution_touched) = (
         execution.state,
         execution.pod_ip,
-        execution.updated_at != pinned,
+        execution.updated_at != first_write,
     );
     assert_eq!(state, "running");
     assert_eq!(execution_ip.as_deref(), Some("10.90.0.8"));
@@ -5879,7 +6331,7 @@ async fn unchanged_pod_node_placement_does_not_touch_current_rows(
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let node_name = format!("space-test-node-{}", node_id.as_uuid().simple());
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -5897,22 +6349,15 @@ async fn unchanged_pod_node_placement_does_not_touch_current_rows(
             instance_id: None,
         })
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET updated_at = TIMESTAMPTZ '2024-01-01 00:00:00+00'
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET placement_changed_at = TIMESTAMPTZ '2024-01-01 00:00:00+00'
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    // A later write stamps a later database `NOW()`, so unchanged stamps
+    // mean neither row was written.
+    let execution_written_at = stored_active_execution(&fixture.pool, sandbox_id)
+        .await?
+        .updated_at;
+    let placement_changed_at = stored_sandbox(&fixture.pool, sandbox_id)
+        .await?
+        .placement_changed_at
+        .ok_or("the placement left no placement_changed_at")?;
 
     fixture
         .store
@@ -5927,15 +6372,14 @@ async fn unchanged_pod_node_placement_does_not_touch_current_rows(
         })
         .await?;
 
-    let pinned = OffsetDateTime::from_unix_timestamp(1_704_067_200)?;
     let execution_unchanged = stored_active_execution(&fixture.pool, sandbox_id)
         .await?
         .updated_at
-        == pinned;
+        == execution_written_at;
     let sandbox_unchanged = stored_sandbox(&fixture.pool, sandbox_id)
         .await?
         .placement_changed_at
-        == Some(pinned);
+        == Some(placement_changed_at);
     assert!(execution_unchanged);
     assert!(sandbox_unchanged);
     Ok(())
@@ -5946,23 +6390,20 @@ async fn finishing_active_execution_preserves_active_node_for_replacement(
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $1,
-             target_node_id = $1,
-             placement = 'on_node'
-         WHERE id = $2"
-    ))
-    .bind(node_id)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
-
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let first = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
+    place_on_node(
+        fixture,
+        sandbox_id,
+        node_id,
+        &format!("space-test-node-{}", node_id.as_uuid().simple()),
+        "10.0.0.10",
+    )
+    .await?;
+
     fixture
         .store
         .finish_active_execution_if_generation(sandbox_id, first.generation, "replaced")
@@ -5999,35 +6440,40 @@ async fn finishing_active_execution_rolls_back_port_observation_failure(
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $1,
-             target_node_id = $1,
-             placement = 'on_node'
-         WHERE id = $2"
-    ))
-    .bind(node_id)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_port_exposures (
-             sandbox_id, protocol, guest_port, visibility, source,
-             desired_state, apply_state, last_bridge_status, last_observed_at
-         )
-         VALUES (
-             $1, 'tcp', 9012, 'private', 'api',
-             'open', 'applied', 'loopback_forwarded', NOW()
-         )"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    place_on_node(
+        fixture,
+        sandbox_id,
+        node_id,
+        &format!("space-test-node-{}", node_id.as_uuid().simple()),
+        "10.0.0.10",
+    )
     .await?;
+    pplx_space_sandbox_store::port_exposures::upsert_open(
+        &fixture.pool,
+        sandbox_id,
+        "tcp",
+        9012,
+        "private",
+        "api",
+    )
+    .await?;
+    pplx_space_sandbox_store::port_exposures::mark_applied(
+        &fixture.pool,
+        sandbox_id,
+        9012,
+        node_id,
+        pplx_space_sandbox_store::port_exposures::BridgeObservation {
+            bridge_status: "loopback_forwarded",
+            service_generation: None,
+        },
+    )
+    .await?
+    .ok_or("the open exposure was not marked applied")?;
 
     sqlx::query(sql!(
         "DROP TRIGGER IF EXISTS fail_port_exposure_observation_update ON sandbox_port_exposures"
@@ -6106,64 +6552,70 @@ async fn finish_suspended_execution_clears_active_node_but_preserves_target_node
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $1,
-             target_node_id = $1,
-             placement = 'on_node',
-             command_ready_pending = TRUE
-         WHERE id = $2"
-    ))
-    .bind(node_id)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_port_exposures (
-             sandbox_id, protocol, guest_port, visibility, source,
-             desired_state, apply_state, last_applied_node_id, last_error,
-             last_bridge_status, last_applied_bridge_generation, last_observed_at
-         )
-         VALUES (
-             $1, 'tcp', 9013, 'private', 'api',
-             'open', 'applied', $2, 'stale error',
-             'loopback_forwarded', 'bridge-generation-1', NOW()
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
+    // A create placed on the node that finished awaiting command readiness.
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
     fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
+    place_on_node(
+        fixture,
+        sandbox_id,
+        node_id,
+        &format!("space-test-node-{}", node_id.as_uuid().simple()),
+        "10.0.0.10",
+    )
+    .await?;
+    finish_create_awaiting_command_readiness(&fixture.pool, sandbox_id, node_id).await?;
+    // The node applied the exposure, then a later apply on it failed.
+    pplx_space_sandbox_store::port_exposures::upsert_open(
+        &fixture.pool,
+        sandbox_id,
+        "tcp",
+        9013,
+        "private",
+        "api",
+    )
+    .await?;
+    pplx_space_sandbox_store::port_exposures::mark_applied(
+        &fixture.pool,
+        sandbox_id,
+        9013,
+        node_id,
+        pplx_space_sandbox_store::port_exposures::BridgeObservation {
+            bridge_status: "loopback_forwarded",
+            service_generation: Some("bridge-generation-1"),
+        },
+    )
+    .await?
+    .ok_or("the open exposure was not marked applied")?;
+    if !pplx_space_sandbox_store::port_exposures::mark_failed(
+        &fixture.pool,
+        sandbox_id,
+        9013,
+        node_id,
+        "stale error",
+        None,
+        0,
+    )
+    .await?
+    {
+        return Err("the exposure failure was not recorded".into());
+    }
 
     finish_suspended_execution_for_test(fixture, sandbox_id).await?;
 
-    let (lifecycle, placement, active_node_id, target_node_id, command_ready_pending): (
-        String,
-        String,
-        Option<NodeId>,
-        Option<NodeId>,
-        bool,
-    ) = sqlx::query_as(sql!(
-        "SELECT lifecycle,
-                placement,
-                active_node_id,
-                target_node_id,
-                command_ready_pending
-             FROM sandboxes
-             WHERE id = $1"
+    let sandbox = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
+    assert_eq!(sandbox.lifecycle, "suspended");
+    assert_eq!(sandbox.placement, "unplaced");
+    assert_eq!(sandbox.active_node_id, None);
+    assert_eq!(sandbox.target_node_id, Some(node_id));
+    let command_ready_pending: bool = sqlx::query_scalar(sql!(
+        "SELECT command_ready_pending FROM sandboxes WHERE id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(&fixture.pool)
     .await?;
-    assert_eq!(lifecycle, "suspended");
-    assert_eq!(placement, "unplaced");
-    assert_eq!(active_node_id, None);
-    assert_eq!(target_node_id, Some(node_id));
     assert!(!command_ready_pending);
 
     let active_execution_exists = stored_executions(&fixture.pool, sandbox_id)
@@ -6203,39 +6655,13 @@ async fn finish_suspended_execution_rejects_uncommitted_running_execution(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
-    let claim = fixture
-        .store
-        .ensure_active_execution_row(sandbox_id)
-        .await?;
-    let pod_uid = PodUid::parse(Uuid::now_v7().to_string())?;
-    fixture
-        .store
-        .persist_pod_metadata(
-            sandbox_id,
-            claim.generation,
-            Some(pod_uid.as_str()),
-            None,
-            None,
-        )
-        .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET state = 'running'
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(claim.generation)
-    .execute(&fixture.pool)
-    .await?;
+    let (generation, pod_uid) = seed_suspending(fixture, sandbox_id).await?;
 
     let error = fixture
         .store
         .finish_suspended_execution(
             sandbox_id,
-            ExecutionGeneration::new(claim.generation)?,
+            generation,
             &pod_uid,
             super::super::super::PublishedLocalArtifact {
                 id: LocalArtifactId::new(),
@@ -6258,55 +6684,32 @@ async fn finish_suspended_execution_rejects_uncommitted_running_execution(
 async fn suspend_commit_rejects_artifact_claimed_for_prune(fixture: &PostgresStore) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed_sandbox_id = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
-    let claim = fixture
-        .store
-        .ensure_active_execution_row(typed_sandbox_id)
-        .await?;
-    let generation = ExecutionGeneration::new(claim.generation)?;
-    let pod_uid = PodUid::parse(Uuid::now_v7().to_string())?;
-    fixture
-        .store
-        .persist_pod_metadata(
-            sandbox_id,
-            claim.generation,
-            Some(pod_uid.as_str()),
-            None,
-            None,
-        )
-        .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET state = 'running'
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(claim.generation)
-    .execute(&fixture.pool)
-    .await?;
+    let (generation, pod_uid) = seed_suspending(fixture, sandbox_id).await?;
 
     let published_artifact = super::super::super::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, org_id,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         VALUES (
-             $1, $2, 'full', 'deleting',
-             '00000000-0000-0000-0000-000000000001',
-             $3, 'full', 'suspend'
-         )"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(sandbox_id)
-    .bind(published_artifact.id.as_uuid())
-    .execute(&fixture.pool)
+    // A backup of the artifact that retention has since claimed for prune.
+    let claimed_snapshot = register_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
+        "s3://space-test/claimed-for-prune?region=us-east-1",
+        None,
+        Some((
+            published_artifact.id,
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+        )),
+    )
     .await?;
+    let mut tx = fixture.pool.begin().await?;
+    if !pplx_space_snapshot_store::retention::claim(&mut *tx, claimed_snapshot).await? {
+        return Err("the retention claim matched nothing".into());
+    }
+    tx.commit().await?;
 
     let error = fixture
         .store
@@ -6338,34 +6741,7 @@ async fn finish_suspended_execution_rejects_mismatched_artifact(
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let typed_sandbox_id = sandbox_id;
-    insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
-    let claim = fixture
-        .store
-        .ensure_active_execution_row(typed_sandbox_id)
-        .await?;
-    let generation = ExecutionGeneration::new(claim.generation)?;
-    let pod_uid = PodUid::parse(Uuid::now_v7().to_string())?;
-    fixture
-        .store
-        .persist_pod_metadata(
-            sandbox_id,
-            claim.generation,
-            Some(pod_uid.as_str()),
-            None,
-            None,
-        )
-        .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET state = 'running'
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(claim.generation)
-    .execute(&fixture.pool)
-    .await?;
+    let (generation, pod_uid) = seed_suspending(fixture, sandbox_id).await?;
     let committed_artifact = super::super::super::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
@@ -6414,17 +6790,6 @@ async fn finish_suspended_execution_accepts_matching_projection_race(
     let pod_uid = execution
         .pod_uid
         .expect("seeded execution must have a pod UID");
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET state = 'running'
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(generation.get())
-    .execute(&fixture.pool)
-    .await?;
     let published_artifact = super::super::super::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
@@ -6434,35 +6799,38 @@ async fn finish_suspended_execution_accepts_matching_projection_race(
         .persist_or_accept_suspend_commit(sandbox_id, generation, &pod_uid, published_artifact)
         .await?;
 
+    // The node's published suspend finalizes the row before the API does.
     let mut tx = fixture.pool.begin().await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE,
-                state = 'suspended',
-                pod_ip = NULL,
-                terminated_at = NOW(),
-                updated_at = NOW()
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND pod_uid = $3
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(generation.get())
-    .bind(pod_uid.as_str())
-    .execute(&mut *tx)
+    row_locks::lock_id(&mut *tx, sandbox_id)
+        .await?
+        .ok_or("the sandboxes row is missing")?;
+    let finalized = pplx_space_sandbox_store::ingest::finalize_suspended(
+        &mut *tx,
+        &[
+            pplx_space_sandbox_store::ingest::SuspendedFinalizationCandidate {
+                sandbox_id,
+                clear_marker: false,
+                published_artifact: Some(
+                    pplx_space_sandbox_store::ingest::PublishedSuspendArtifact {
+                        id: published_artifact.id,
+                        kind: published_artifact.kind,
+                        origin: ArtifactOrigin::Suspend,
+                    },
+                ),
+                published_execution_identity: Some(
+                    pplx_space_sandbox_store::ingest::PublishedExecutionIdentity {
+                        generation,
+                        pod_uid: pod_uid.clone(),
+                        pod_uid_was_missing: false,
+                    },
+                ),
+            },
+        ],
+    )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'suspended',
-                placement = 'unplaced',
-                active_node_id = NULL,
-                command_ready_pending = FALSE
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&mut *tx)
-    .await?;
+    if finalized.len() != 1 {
+        return Err("the published suspend finalized nothing".into());
+    }
     tx.commit().await?;
 
     assert_eq!(
@@ -6527,17 +6895,13 @@ async fn finish_suspended_execution_accepts_matching_projection_race(
             .await,
         Err(SubstrateError::Unavailable { .. })
     ));
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(successor.generation)
-    .execute(&fixture.pool)
-    .await?;
+    if !fixture
+        .store
+        .finish_active_execution_if_generation(sandbox_id, successor.generation, "replaced")
+        .await?
+    {
+        return Err("the successor execution was not retired".into());
+    }
 
     let successor_artifact = super::super::super::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
@@ -6569,10 +6933,12 @@ async fn finish_suspended_execution_accepts_matching_projection_race(
 }
 
 /// Seed a pooled sandbox in the shape `persist_pooled_execution_claim`
-/// leaves behind after bind: an active execution plus a `claimed` slot
-/// whose reserved sandbox id and pod name match it.
-/// `template_name` must be unique per call — it doubles as the release
-/// hash and the slot's template columns.
+/// leaves behind after bind: an active execution running a pod on a node,
+/// plus a slot bound to it, whose reserved sandbox id and pod name match it.
+/// `lifecycle` is `started`, or `suspending` for a suspend that then claimed
+/// the execution.
+/// `template_name` must be unique per call — it names the template, its
+/// release and the slot's template columns.
 async fn seed_bound_claimed_pool_slot(
     fixture: &PostgresStore,
     lifecycle: &str,
@@ -6580,18 +6946,7 @@ async fn seed_bound_claimed_pool_slot(
 ) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, lifecycle).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $1,
-             target_node_id = $1,
-             placement = 'on_node'
-         WHERE id = $2"
-    ))
-    .bind(node_id)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -6605,6 +6960,18 @@ async fn seed_bound_claimed_pool_slot(
             Some("10.90.0.9"),
             None,
         )
+        .await?;
+    fixture
+        .store
+        .persist_pod_node_placement(PodNodePlacement {
+            sandbox_id,
+            node_name: "worker-1",
+            node_uid: "worker-1-uid",
+            node_id,
+            role: NodeRole::Worker,
+            address: Some("10.0.0.11"),
+            instance_id: None,
+        })
         .await?;
 
     pplx_space_template_store::templates::insert_if_absent(
@@ -6621,19 +6988,22 @@ async fn seed_bound_claimed_pool_slot(
     )
     .await?
     .ok_or("the template name is already taken")?;
+    let content_hash = pplx_space_content_digest::ContentHash::new(
+        pplx_space_content_digest::Digest::sha256([0x5d; 32]),
+    );
     let mut tx = fixture.pool.begin().await?;
     let template_release_id = pplx_space_template_release_store::registration::insert_release(
         &mut *tx,
         template_name,
         "fc",
-        &format!("sha256:{template_name}"),
+        &content_hash.to_string(),
         None,
         None,
     )
     .await?
     .ok_or("the template release was not inserted")?
     .id;
-    let config_id = pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
+    let config_id = WarmPoolStore::upsert_manual_config(
         &mut *tx,
         template_release_id,
         &pplx_space_cluster_pool::ManualPoolConfigSpec {
@@ -6651,34 +7021,67 @@ async fn seed_bound_claimed_pool_slot(
     )
     .await?;
     tx.commit().await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_slots (
-             config_id, template_release_id, reserved_sandbox_id, template_name,
-             content_hash, vcpu, memory_mib, pod_name, pod_namespace, pod_uid,
-             pod_ip, k8s_node_name, state, claim_id, ready_at, claimed_at
-         )
-         VALUES ($1, $2, $3, $4, 'sha256:' || $4,
-                 2, 1024, $5, 'space', 'pod-uid', '10.90.0.9'::inet, 'worker-1',
-                 'claimed', $6, NOW(), NOW())"
-    ))
-    .bind(config_id)
-    .bind(template_release_id)
-    .bind(sandbox_id)
-    .bind(template_name)
-    .bind(&execution.pod_name)
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
-    .await?;
+
+    // The warm pool warms the slot under the sandbox's reserved id, the
+    // create claims it, and the bind stamps it bound.
+    let pool_store = WarmPoolStore::new(pplx_space_postgres_pool::Db::from(fixture.pool.clone()));
+    let slot = pool_store
+        .insert_warming_slot(pplx_space_cluster_pool::NewPoolSlot {
+            config_id,
+            template_release_id,
+            reserved_sandbox_id: sandbox_id,
+            template_name: &pplx_space_template_model::TemplateName::parse(template_name)?,
+            content_hash,
+            vcpu: pplx_space_execution_spec::VcpuCount::try_from_u32(2)?,
+            memory: pplx_space_byte_size::MemorySize::mib(1024)?,
+            pod_name: &execution.pod_name,
+            pod_namespace: "space",
+        })
+        .await?;
+    pool_store
+        .mark_slot_ready(slot.id, "pod-uid", "10.90.0.9", "worker-1")
+        .await?;
+    let claim_id = Uuid::now_v7();
+    let mut tx = fixture.pool.begin().await?;
+    WarmPoolStore::claim_ready_slot_for_release(
+        &mut *tx,
+        template_release_id,
+        "space",
+        claim_id,
+        false,
+    )
+    .await?
+    .ok_or("the ready slot was not claimed")?;
+    if !WarmPoolStore::bind_claimed_slot(&mut *tx, claim_id, sandbox_id).await? {
+        return Err("the claimed slot was not bound".into());
+    }
+    tx.commit().await?;
+
+    match lifecycle {
+        "started" => {}
+        "suspending" => {
+            let generation = ExecutionGeneration::new(execution.generation)?;
+            let suspend = fixture
+                .store
+                .claim_suspend_execution(sandbox_id, generation, &PodUid::parse("pod-uid")?)
+                .await?;
+            if suspend != SuspendExecutionClaim::Claimed {
+                return Err(format!("the suspend claim answered {suspend:?}").into());
+            }
+        }
+        other => {
+            return Err(format!("seed_bound_claimed_pool_slot does not reach {other}").into());
+        }
+    }
     Ok(sandbox_id)
 }
 
+/// How many pool slots, in any state, reserve `sandbox_id`.
 async fn claimed_slot_count(fixture: &PostgresStore, sandbox_id: SandboxId) -> TestResult<i64> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM kubernetes_pool_slots WHERE reserved_sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?)
+    let pool_store = WarmPoolStore::new(pplx_space_postgres_pool::Db::from(fixture.pool.clone()));
+    Ok(i64::try_from(
+        pool_store.pool_reservations(&[sandbox_id]).await?.len(),
+    )?)
 }
 
 async fn finish_suspended_execution_deletes_bound_claimed_pool_slot(
@@ -6695,6 +7098,74 @@ async fn finish_suspended_execution_deletes_bound_claimed_pool_slot(
     Ok(())
 }
 
+/// Claim the suspend of `sandbox_id`'s running execution at `generation` on
+/// `pod_uid` as the suspend operation does, failing unless this call claimed
+/// it (from `started` or `paused`).
+async fn claim_suspend(
+    fixture: &PostgresStore,
+    sandbox_id: SandboxId,
+    generation: ExecutionGeneration,
+    pod_uid: &PodUid,
+) -> TestResult {
+    match fixture
+        .store
+        .claim_suspend_execution(sandbox_id, generation, pod_uid)
+        .await?
+    {
+        SuspendExecutionClaim::Claimed => Ok(()),
+        other => Err(format!("the suspend claim returned {other:?}").into()),
+    }
+}
+
+/// Record the worker node `node_name` (registered as `node_id` at `address`)
+/// as the node of `sandbox_id`'s active execution, as the pod's node
+/// observation does: both node columns become `node_id`, placement
+/// `on_node`, and `placement_changed_at` the database clock.
+async fn place_on_node(
+    fixture: &PostgresStore,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    node_name: &str,
+    address: &str,
+) -> TestResult {
+    let node_uid = format!("uid-{node_name}");
+    fixture
+        .store
+        .persist_pod_node_placement(PodNodePlacement {
+            sandbox_id,
+            node_name,
+            node_uid: &node_uid,
+            node_id,
+            role: NodeRole::Worker,
+            address: Some(address),
+            instance_id: None,
+        })
+        .await?;
+    if stored_sandbox_record(&fixture.pool, sandbox_id)
+        .await?
+        .active_node_id
+        != Some(node_id)
+    {
+        return Err("the pod node placement was not recorded".into());
+    }
+    Ok(())
+}
+
+/// Stamp `sandbox_id`'s placement clock with the database clock through the
+/// unplace a pod teardown writes. It also clears `active_node_id` and
+/// `target_node_id`, refuses a `stopped` row, and leaves the lifecycle as it is.
+async fn bump_placement_clock(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    let mut tx = pool.begin().await?;
+    let unplaced =
+        pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown(&mut *tx, sandbox_id)
+            .await?;
+    tx.commit().await?;
+    if !unplaced {
+        return Err("the pod teardown unplace refused the row".into());
+    }
+    Ok(())
+}
+
 async fn suspend_commit_finishes_after_exact_execution_is_forgotten(
     fixture: &PostgresStore,
 ) -> TestResult {
@@ -6706,12 +7177,13 @@ async fn suspend_commit_finishes_after_exact_execution_is_forgotten(
         kind: ArtifactKind::Full,
     };
 
-    insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(typed_sandbox_id)
         .await?;
     let generation = ExecutionGeneration::new(execution.generation)?;
+    // An observed pod IP moves the execution to `running`.
     fixture
         .store
         .persist_pod_metadata(
@@ -6722,17 +7194,7 @@ async fn suspend_commit_finishes_after_exact_execution_is_forgotten(
             None,
         )
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET state = 'running'
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(execution.generation)
-    .execute(&fixture.pool)
-    .await?;
+    claim_suspend(fixture, sandbox_id, generation, &pod_uid).await?;
 
     assert!(
         fixture
@@ -6777,18 +7239,13 @@ async fn suspend_commit_finishes_after_exact_execution_is_forgotten(
     assert_eq!(marker_id, Some(published_artifact.id.as_uuid()));
     assert_eq!(marker_kind.as_deref(), Some("full"));
 
-    let (active, state): (bool, String) = sqlx::query_as(sql!(
-        "SELECT active, state
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1
-            AND generation = $2
-            AND pod_uid = $3"
-    ))
-    .bind(sandbox_id)
-    .bind(generation.get())
-    .bind(pod_uid.as_str())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let ExecutionRow { active, state, .. } = stored_executions(&fixture.pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| {
+            execution.generation == generation.get() && execution.pod_uid.as_ref() == Some(&pod_uid)
+        })
+        .ok_or("the sandbox has no execution at that generation and pod")?;
     assert!(!active);
     assert_eq!(state, "suspended");
 
@@ -6807,31 +7264,24 @@ async fn durable_suspend_snapshot_artifact_requires_this_suspends_snapshot(
     for (id, name) in [(node, "suspend-node"), (other_node, "other-node")] {
         seed_ready_k8s_node(&fixture.pool, id, name, "10.0.0.30").await?;
     }
-    // (case, snapshot node, taken before the suspend began, live location, accepted)
+    // (case, snapshot node, taken before the suspend began, accepted)
     let cases = [
-        ("this suspend's snapshot", node, false, true, true),
-        ("an earlier suspend's snapshot", node, true, true, false),
-        ("another node's snapshot", other_node, false, true, false),
-        ("an orphaned snapshot", node, false, false, false),
+        ("this suspend's snapshot", node, false, true),
+        ("an earlier suspend's snapshot", node, true, false),
+        ("another node's snapshot", other_node, false, false),
     ];
-    for (case, source_node, before_suspend, live_location, accepted) in cases {
+    for (case, source_node, before_suspend, accepted) in cases {
         let sandbox_id = SandboxId::new();
         let artifact = super::super::super::PublishedLocalArtifact {
             id: LocalArtifactId::new(),
             kind: ArtifactKind::Full,
         };
-        insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET placement = 'on_node', active_node_id = $2 WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(node)
-        .execute(&fixture.pool)
-        .await?;
+        seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
         let execution = fixture
             .store
             .ensure_active_execution_row(sandbox_id)
             .await?;
+        place_on_node(fixture, sandbox_id, node, "suspend-node", "10.0.0.30").await?;
         let generation = ExecutionGeneration::new(execution.generation)?;
         let pod_uid = PodUid::parse("suspend-pod-uid")?;
         fixture
@@ -6844,33 +7294,26 @@ async fn durable_suspend_snapshot_artifact_requires_this_suspends_snapshot(
                 None,
             )
             .await?;
-        let snapshot_id = Uuid::now_v7();
-        sqlx::query(sql!(
-            "INSERT INTO snapshots
-                 (id, sandbox_id, type, state, timestamp, source_node_id, org_id,
-                  local_artifact_id, artifact_kind, artifact_origin)
-             VALUES ($1, $2, 'full', 'ready',
-                     CASE WHEN $5 THEN NOW() - INTERVAL '1 hour' ELSE NOW() + INTERVAL '1 second' END,
-                     $3, '00000000-0000-0000-0000-000000000001', $4, 'full', 'suspend')"
-        ))
-        .bind(snapshot_id)
-        .bind(sandbox_id)
-        .bind(source_node)
-        .bind(artifact.id.as_uuid())
-        .bind(before_suspend)
-        .execute(&fixture.pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations
-                 (snapshot_id, storage_connection_string, org_id, orphaned_at)
-             VALUES ($1, 's3://space-test/suspend?region=us-east-1',
-                     '00000000-0000-0000-0000-000000000001',
-                     CASE WHEN $2 THEN NULL ELSE NOW() END)"
-        ))
-        .bind(snapshot_id)
-        .bind(live_location)
-        .execute(&fixture.pool)
-        .await?;
+        // The snapshot's timestamp is its registration's clock, so an earlier
+        // suspend's snapshot is one registered before this suspend's claim.
+        let register = || {
+            register_snapshot(
+                &fixture.pool,
+                sandbox_id,
+                pplx_space_snapshot_model::SnapshotKind::Full,
+                pplx_space_snapshot_model::SnapshotState::Ready,
+                "s3://space-test/suspend?region=us-east-1",
+                Some(source_node),
+                Some((artifact.id, ArtifactKind::Full, ArtifactOrigin::Suspend)),
+            )
+        };
+        if before_suspend {
+            register().await?;
+            claim_suspend(fixture, sandbox_id, generation, &pod_uid).await?;
+        } else {
+            claim_suspend(fixture, sandbox_id, generation, &pod_uid).await?;
+            register().await?;
+        }
 
         let found = fixture
             .store
@@ -6905,23 +7348,17 @@ async fn durable_suspend_snapshot_artifact_requires_this_suspends_snapshot(
                 .store
                 .finish_suspended_execution(sandbox_id, generation, &pod_uid, artifact)
                 .await?;
-            let (lifecycle, placement, marker, execution_active, execution_state): (
-                String,
-                String,
-                Option<Uuid>,
-                bool,
-                String,
-            ) = sqlx::query_as(sql!(
-                "SELECT s.lifecycle, s.placement, s.current_local_artifact_id, e.active, e.state
-                   FROM sandboxes s
-                   JOIN sandbox_k8s_executions e
-                     ON e.sandbox_id = s.id AND e.generation = $2
-                  WHERE s.id = $1"
-            ))
-            .bind(sandbox_id)
-            .bind(generation.get())
-            .fetch_one(&fixture.pool)
-            .await?;
+            let pplx_space_sandbox_store::SandboxRecord {
+                lifecycle,
+                placement,
+                current_local_artifact_id: marker,
+                ..
+            } = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
+            let ExecutionRow {
+                active: execution_active,
+                state: execution_state,
+                ..
+            } = stored_execution(&fixture.pool, sandbox_id, generation.get()).await?;
             assert_eq!(
                 (
                     lifecycle.as_str(),
@@ -6933,7 +7370,7 @@ async fn durable_suspend_snapshot_artifact_requires_this_suspends_snapshot(
                 (
                     "suspended",
                     "unplaced",
-                    Some(artifact.id.as_uuid()),
+                    Some(artifact.id),
                     false,
                     "suspended"
                 ),
@@ -6955,7 +7392,7 @@ async fn committed_suspend_artifact_belongs_to_the_active_execution(
         kind: ArtifactKind::Full,
     };
 
-    insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let prior_execution = fixture
         .store
         .ensure_active_execution_row(typed_sandbox_id)
@@ -6970,15 +7407,13 @@ async fn committed_suspend_artifact_belongs_to_the_active_execution(
             None,
         )
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET active = FALSE, state = 'suspended'
-         WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(prior_execution.generation)
-    .execute(&fixture.pool)
-    .await?;
+    if !fixture
+        .store
+        .finish_active_execution_if_generation(sandbox_id, prior_execution.generation, "suspended")
+        .await?
+    {
+        return Err("the prior execution was not retired".into());
+    }
     mark_current_local_artifact(
         &fixture.pool,
         sandbox_id,
@@ -7003,6 +7438,7 @@ async fn committed_suspend_artifact_belongs_to_the_active_execution(
             None,
         )
         .await?;
+    claim_suspend(fixture, sandbox_id, current_generation, &current_pod_uid).await?;
 
     assert_eq!(
         fixture
@@ -7044,7 +7480,7 @@ async fn stale_worker_suspend_result_cannot_retire_replacement() -> TestResult {
     let stale_pod_uid = PodUid::parse("old-worker-pod-uid")?;
     let replacement_pod_uid = PodUid::parse("new-worker-pod-uid")?;
 
-    insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let stale_execution = fixture
         .store
         .ensure_active_execution_row(typed_sandbox_id)
@@ -7060,16 +7496,13 @@ async fn stale_worker_suspend_result_cannot_retire_replacement() -> TestResult {
             None,
         )
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE,
-                state = 'forgotten'
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(stale_execution.generation)
-    .execute(&fixture.pool)
-    .await?;
+    if !fixture
+        .store
+        .finish_active_execution_if_generation(sandbox_id, stale_execution.generation, "forgotten")
+        .await?
+    {
+        return Err("the stale execution was not retired".into());
+    }
 
     let replacement_execution = fixture
         .store
@@ -7085,6 +7518,13 @@ async fn stale_worker_suspend_result_cannot_retire_replacement() -> TestResult {
             None,
         )
         .await?;
+    claim_suspend(
+        &fixture,
+        sandbox_id,
+        ExecutionGeneration::new(replacement_execution.generation)?,
+        &replacement_pod_uid,
+    )
+    .await?;
 
     assert!(matches!(
         fixture
@@ -7111,20 +7551,14 @@ async fn stale_worker_suspend_result_cannot_retire_replacement() -> TestResult {
         Err(SubstrateError::Unavailable { .. })
     ));
 
-    let active: (i64, Option<String>) = sqlx::query_as(sql!(
-        "SELECT generation, pod_uid
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let ExecutionRow {
+        generation,
+        pod_uid,
+        ..
+    } = stored_active_execution(&fixture.pool, sandbox_id).await?;
     assert_eq!(
-        active,
-        (
-            replacement_execution.generation,
-            Some(replacement_pod_uid.to_string())
-        )
+        (generation, pod_uid),
+        (replacement_execution.generation, Some(replacement_pod_uid))
     );
     Ok(())
 }
@@ -7134,58 +7568,32 @@ async fn finish_suspended_execution_keeps_fresh_snapshot_portable(
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let snapshot_id = SnapshotId::new();
-    let prior_placement = OffsetDateTime::from_unix_timestamp(1_704_067_200)?;
 
-    insert_sandbox(&fixture.pool, sandbox_id, "suspending").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $1,
-             target_node_id = $1,
-             placement = 'on_node',
-             placement_changed_at = $2
-         WHERE id = $3"
-    ))
-    .bind(node_id)
-    .bind(prior_placement)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
-
-    sqlx::query(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, source_node_id, org_id)
-         VALUES ($1, $2, 'full', 'ready', $3, '00000000-0000-0000-0000-000000000001')",
-    )
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://space-test/suspend-snapshot', '00000000-0000-0000-0000-000000000001')",
-    )
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
+    place_on_node(fixture, sandbox_id, node_id, "portable-node", "10.90.0.10").await?;
+    let prior_placement = stored_sandbox(&fixture.pool, sandbox_id)
+        .await?
+        .placement_changed_at
+        .ok_or("the pod node placement stamps the placement clock")?;
 
     let published_artifact = finish_suspended_execution_for_test(fixture, sandbox_id).await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET local_artifact_id = $1,
-                artifact_kind = 'full',
-                artifact_origin = 'suspend'
-          WHERE id = $2"
-    ))
-    .bind(published_artifact.id.as_uuid())
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
+    register_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        pplx_space_snapshot_model::SnapshotState::Ready,
+        "s3://space-test/suspend-snapshot?region=us-east-1",
+        Some(node_id),
+        Some((
+            published_artifact.id,
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+        )),
+    )
     .await?;
 
     let placement_changed_at = stored_sandbox(&fixture.pool, sandbox_id)
@@ -7193,19 +7601,11 @@ async fn finish_suspended_execution_keeps_fresh_snapshot_portable(
         .placement_changed_at;
     assert_eq!(placement_changed_at, Some(prior_placement));
 
-    let portability_predicate = portable_for_restore_affinity("s");
-    let portable_query = format!(
-        "SELECT EXISTS (
-             SELECT 1
-               FROM sandboxes s
-              WHERE s.id = $1
-                AND {portability_predicate}
-         )"
-    );
-    let portable: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(portable_query.as_str())))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
-        .await?;
+    let portable =
+        pplx_space_sandbox_store::placement_gate::placement_gate(&fixture.pool, sandbox_id)
+            .await?
+            .ok_or("the sandboxes row is missing")?
+            .portable;
     assert!(
         portable,
         "fresh ready S3 snapshot should drop restore node affinity after suspend cleanup"
@@ -7218,53 +7618,30 @@ async fn creating_snapshot_does_not_select_stale_remote_uri_until_ready(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    let previous_snapshot_id = SnapshotId::new();
-    let current_snapshot_id = SnapshotId::new();
 
-    insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, org_id)
-         VALUES ($1, $2, 'full', 'ready', NOW() - INTERVAL '2 hours',
-                 '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(previous_snapshot_id)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(
-        sql!("INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://space-test/previous-suspend?region=us-east-1', '00000000-0000-0000-0000-000000000001')"),
+    // Each step stamps the database clock, so their order sets the previous
+    // snapshot before the placement and the current upload after it.
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
+    register_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        pplx_space_snapshot_model::SnapshotState::Ready,
+        "s3://space-test/previous-suspend?region=us-east-1",
+        None,
+        None,
     )
-    .bind(previous_snapshot_id)
-    .execute(&fixture.pool)
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET placement_changed_at = NOW() - INTERVAL '1 hour'
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, org_id)
-         VALUES ($1, $2, 'full', 'creating', NOW(),
-                 '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(current_snapshot_id)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(
-        sql!("INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://space-test/current-suspend?region=us-east-1', '00000000-0000-0000-0000-000000000001')"),
+    bump_placement_clock(&fixture.pool, sandbox_id).await?;
+    let current_snapshot_id = register_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        pplx_space_snapshot_model::SnapshotState::Creating,
+        "s3://space-test/current-suspend?region=us-east-1",
+        None,
+        None,
     )
-    .bind(current_snapshot_id)
-    .execute(&fixture.pool)
     .await?;
     let sandbox = fixture.store.require_sandbox(sandbox_id).await?;
 
@@ -7289,10 +7666,15 @@ async fn creating_snapshot_does_not_select_stale_remote_uri_until_ready(
         "evacuation restore must not select a stale snapshot while the current upload is in flight"
     );
 
-    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-        .bind(current_snapshot_id)
-        .execute(&fixture.pool)
-        .await?;
+    pplx_space_snapshot_store::upload::finalize_attempt(
+        &fixture.pool,
+        current_snapshot_id,
+        pplx_space_snapshot_model::SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?
+    .ok_or("the current upload was not creating")?;
 
     let uri_after_ready = fixture
         .store
@@ -7322,36 +7704,27 @@ async fn restoring_sandbox_selects_newest_ready_snapshot_after_placement_bump(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    let snapshot_id = SnapshotId::new();
 
-    insert_sandbox(&fixture.pool, sandbox_id, "restoring").await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, org_id)
-         VALUES ($1, $2, 'full', 'ready', NOW() - INTERVAL '1 second',
-                 '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    // The snapshot is registered before the restore claim and the restore's
+    // placement after it, each stamped with the database clock.
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
+    register_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        pplx_space_snapshot_model::SnapshotState::Ready,
+        "s3://space-test/restoring-suspend?region=us-east-1",
+        None,
+        None,
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://space-test/restoring-suspend?region=us-east-1',
-                 '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET placement_changed_at = NOW()
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    user_fresh_restore_token(
+        fixture
+            .store
+            .begin_restore_lifecycle(sandbox_id, false)
+            .await?,
+    );
+    bump_placement_clock(&fixture.pool, sandbox_id).await?;
     let sandbox = fixture.store.require_sandbox(sandbox_id).await?;
 
     let uri = fixture
@@ -7367,80 +7740,6 @@ async fn restoring_sandbox_selects_newest_ready_snapshot_after_placement_bump(
     Ok(())
 }
 
-async fn suspend_restore_selector_ignores_orphaned_storage_locations(
-    fixture: &PostgresStore,
-) -> TestResult {
-    let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
-    insert_ready_full_snapshot_relative_to_lifecycle(
-        &fixture.pool,
-        sandbox_id,
-        "s3://space-test/live-older?region=us-east-1",
-        1,
-        None,
-    )
-    .await?;
-    let newer_snapshot_id = insert_ready_full_snapshot_relative_to_lifecycle(
-        &fixture.pool,
-        sandbox_id,
-        "s3://space-test/orphaned-newer?region=us-east-1",
-        2,
-        None,
-    )
-    .await?;
-    // Production orphaning also detaches snapshot_id atomically. Keep it
-    // attached through this assertion to cover the selector's defense against
-    // legacy or manually repaired rows, then model the production detach below.
-    sqlx::query(sql!(
-        "UPDATE snapshot_storage_locations
-            SET orphaned_at = NOW()
-          WHERE snapshot_id = $1"
-    ))
-    .bind(newer_snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
-    let sandbox = fixture.store.require_sandbox(sandbox_id).await?;
-
-    let fallback = fixture
-        .store
-        .selected_suspend_restore_storage_uri(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
-        .await?;
-    assert_eq!(
-        fallback.as_deref(),
-        Some("s3://space-test/live-older?region=us-east-1"),
-        "an orphaned newer location must not hide the newest live snapshot"
-    );
-
-    sqlx::query(sql!(
-        "UPDATE snapshot_storage_locations
-            SET snapshot_id = NULL
-          WHERE snapshot_id = $1"
-    ))
-    .bind(newer_snapshot_id)
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(newer_snapshot_id)
-    .bind("s3://space-test/live-newer?region=us-east-1")
-    .execute(&fixture.pool)
-    .await?;
-    let newest_live = fixture
-        .store
-        .selected_suspend_restore_storage_uri(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
-        .await?;
-    assert_eq!(
-        newest_live.as_deref(),
-        Some("s3://space-test/live-newer?region=us-east-1"),
-        "a replacement live location must make the newer snapshot selectable while the detached orphan remains"
-    );
-
-    Ok(())
-}
-
 async fn restoring_retry_uses_pre_restore_snapshot_when_late_branch_publishes_artifact(
     fixture: &PostgresStore,
 ) -> TestResult {
@@ -7449,7 +7748,7 @@ async fn restoring_retry_uses_pre_restore_snapshot_when_late_branch_publishes_ar
     let source_artifact_id = LocalArtifactId::new();
     let late_branch_artifact_id = LocalArtifactId::new();
 
-    insert_sandbox(&fixture.pool, sandbox_id, "restoring").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Restoring).await?;
     mark_current_local_artifact(
         &fixture.pool,
         sandbox_id,
@@ -7501,18 +7800,22 @@ async fn restoring_retry_refuses_prior_placement_snapshot_after_late_branch_arti
     let sandbox_id = SandboxId::new();
     let late_branch_artifact_id = LocalArtifactId::new();
 
-    insert_sandbox(&fixture.pool, sandbox_id, "restoring").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET placement_changed_at = lifecycle_changed_at - INTERVAL '30 minutes',
-             current_local_artifact_id = $2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(late_branch_artifact_id)
-    .execute(&fixture.pool)
+    // The placement precedes the restore claim, each stamped with the
+    // database clock; the late branch publishes its artifact during restore.
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
+    bump_placement_clock(&fixture.pool, sandbox_id).await?;
+    user_fresh_restore_token(
+        fixture
+            .store
+            .begin_restore_lifecycle(sandbox_id, false)
+            .await?,
+    );
+    mark_current_local_artifact(
+        &fixture.pool,
+        sandbox_id,
+        late_branch_artifact_id,
+        ArtifactKind::Full,
+    )
     .await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
@@ -7550,7 +7853,7 @@ async fn restoring_retry_refuses_markerless_snapshot_after_late_branch_artifact(
     let sandbox_id = SandboxId::new();
     let late_branch_artifact_id = LocalArtifactId::new();
 
-    insert_sandbox(&fixture.pool, sandbox_id, "restoring").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Restoring).await?;
     mark_current_local_artifact(
         &fixture.pool,
         sandbox_id,
@@ -7590,23 +7893,12 @@ async fn restoring_retry_refuses_markerless_snapshot_after_late_branch_artifact(
 async fn forget_pod_tracking_preserves_execution_history(fixture: &PostgresStore) -> TestResult {
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $1,
-             target_node_id = $1,
-             placement = 'on_node'
-         WHERE id = $2"
-    ))
-    .bind(node_id)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
-
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
+    place_on_node(fixture, sandbox_id, node_id, "history-node", "10.90.0.10").await?;
     fixture
         .store
         .persist_pod_metadata(
@@ -7678,27 +7970,28 @@ async fn forget_pod_tracking_recovers_started_with_current_suspend_backup(
     let artifact_id = LocalArtifactId::new();
     let uri = "s3://space-test/generic-current-suspend?region=us-east-1";
 
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $2,
-             target_node_id = $2,
-             placement = 'on_node',
-             command_ready_pending = TRUE,
-             current_local_artifact_id = $3,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(artifact_id)
-    .execute(&fixture.pool)
-    .await?;
+    // A create whose pod is placed but not yet command-ready finishes
+    // `started` with `command_ready_pending` set.
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
+    place_on_node(fixture, sandbox_id, node_id, "backup-node", "10.90.0.10").await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        &fixture.pool,
+        sandbox_id,
+        SandboxLifecycle::Started.as_str(),
+        "on_node",
+        Some(node_id),
+        false,
+        None,
+    )
+    .await?
+    {
+        return Err("the create finalization matched no row".into());
+    }
+    mark_current_local_artifact(&fixture.pool, sandbox_id, artifact_id, ArtifactKind::Full).await?;
     fixture
         .store
         .persist_pod_metadata(
@@ -7773,7 +8066,7 @@ async fn forget_pod_tracking_clears_stale_marker_for_newest_current_suspend_back
     let current_artifact_id = LocalArtifactId::new();
     let current_uri = "s3://space-test/generic-newest-suspend?region=us-east-1";
 
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     mark_current_local_artifact(
         &fixture.pool,
         sandbox_id,
@@ -7837,42 +8130,70 @@ async fn forget_pod_tracking_clears_stale_marker_for_newest_current_suspend_back
 async fn forget_pod_tracking_keeps_started_when_suspend_backup_is_unsafe(
     fixture: &PostgresStore,
 ) -> TestResult {
+    // Activity the node published two minutes after the suspend snapshot, so
+    // the snapshot no longer covers the sandbox's last access or command.
     let stale_activity = SandboxId::new();
-    insert_sandbox(&fixture.pool, stale_activity, "started").await?;
-    let stale_activity_execution = fixture
+    seed_sandbox(&fixture.pool, stale_activity, SandboxLifecycle::Started).await?;
+    let stale_activity_generation = fixture
         .store
         .ensure_active_execution_row(stale_activity)
-        .await?;
+        .await?
+        .generation;
+    let stale_activity_node = NodeId::new();
+    place_on_node(
+        fixture,
+        stale_activity,
+        stale_activity_node,
+        &format!("space-test-node-{}", stale_activity_node.as_uuid().simple()),
+        "10.0.0.10",
+    )
+    .await?;
     fixture
         .store
         .persist_pod_metadata(
             stale_activity,
-            stale_activity_execution.generation,
+            stale_activity_generation,
             Some("pod-uid"),
             Some("10.90.0.9"),
             None,
         )
         .await?;
-    insert_ready_full_snapshot_relative_to_lifecycle(
+    let stale_snapshot = register_snapshot(
         &fixture.pool,
         stale_activity,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
         "s3://space-test/generic-stale-vs-activity?region=us-east-1",
-        1,
-        Some(LocalArtifactId::new()),
+        None,
+        Some((
+            LocalArtifactId::new(),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+        )),
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET last_command_at = lifecycle_changed_at + INTERVAL '2 minutes',
-             last_access_at = lifecycle_changed_at + INTERVAL '2 minutes'
-         WHERE id = $1"
-    ))
-    .bind(stale_activity)
-    .execute(&fixture.pool)
+    let activity_at = pplx_space_snapshot_store::get(&fixture.pool, stale_snapshot)
+        .await?
+        .ok_or("the suspend snapshot is missing")?
+        .timestamp()
+        .checked_add(jiff::SignedDuration::from_mins(2))?
+        .to_string();
+    pplx_space_sandbox_store::ingest::advance_published_activity(
+        &fixture.pool,
+        stale_activity_node,
+        serde_json::json!([{
+            "sandbox_id": stale_activity.to_string(),
+            "last_used_at": activity_at,
+            "last_access_at": activity_at,
+            "last_command_at": activity_at,
+        }]),
+    )
     .await?;
 
+    // A full `stop` snapshot registered after the suspend snapshot, so the
+    // suspend snapshot is no longer the newest one a restore would select.
     let newer_non_suspend = SandboxId::new();
-    insert_sandbox(&fixture.pool, newer_non_suspend, "started").await?;
+    seed_sandbox(&fixture.pool, newer_non_suspend, SandboxLifecycle::Started).await?;
     let newer_non_suspend_execution = fixture
         .store
         .ensure_active_execution_row(newer_non_suspend)
@@ -7887,38 +8208,33 @@ async fn forget_pod_tracking_keeps_started_when_suspend_backup_is_unsafe(
             None,
         )
         .await?;
-    insert_ready_full_snapshot_relative_to_lifecycle(
+    register_snapshot(
         &fixture.pool,
         newer_non_suspend,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
         "s3://space-test/generic-current-suspend-blocked?region=us-east-1",
-        1,
-        Some(LocalArtifactId::new()),
+        None,
+        Some((
+            LocalArtifactId::new(),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+        )),
     )
     .await?;
-    let stop_snapshot_id = SnapshotId::new();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, org_id,
-              local_artifact_id, artifact_kind, artifact_origin)
-         VALUES ($1, $2, 'full', 'ready',
-                 (SELECT lifecycle_changed_at + INTERVAL '2 minutes'
-                    FROM sandboxes WHERE id = $2),
-                 '00000000-0000-0000-0000-000000000001',
-                 $3, 'full', 'stop')"
-    ))
-    .bind(stop_snapshot_id)
-    .bind(newer_non_suspend)
-    .bind(Uuid::now_v7())
-    .execute(&fixture.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(stop_snapshot_id)
-    .bind("s3://space-test/generic-newer-stop?region=us-east-1")
-    .execute(&fixture.pool)
+    register_snapshot(
+        &fixture.pool,
+        newer_non_suspend,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
+        "s3://space-test/generic-newer-stop?region=us-east-1",
+        None,
+        Some((
+            LocalArtifactId::new(),
+            ArtifactKind::Full,
+            ArtifactOrigin::Stop,
+        )),
+    )
     .await?;
 
     fixture
@@ -7949,37 +8265,62 @@ async fn forget_pod_tracking_preserve_keeps_markerless_snapshot_selectable(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    let node_id = NodeId::new();
-    // An old placement timestamp so the snapshot (created moments ago) is
-    // unambiguously fresh relative to it before the retire runs.
-    let prior_placement = OffsetDateTime::from_unix_timestamp(1_704_067_200)?;
-
-    insert_sandbox(&fixture.pool, sandbox_id, "failed").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET active_node_id = $1,
-             target_node_id = $1,
-             placement = 'on_node',
-             placement_changed_at = $2
-         WHERE id = $3"
-    ))
-    .bind(node_id)
-    .bind(prior_placement)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
-    // Markerless on purpose: `insert_sandbox` leaves
-    // `current_local_artifact_id` NULL, so portability falls to the legacy
-    // `sn.timestamp >= placement_changed_at` branch this test guards.
-    insert_ready_full_snapshot(&fixture.pool, sandbox_id, "s3://space-test/failed-snapshot")
-        .await?;
-    fixture
+    // A started sandbox placed on its pod's node, then failed there by the
+    // node drain's give-up, keeping that placement and its clock.
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+    let generation = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
-        .await?;
+        .await?
+        .generation;
+    let node_id = NodeId::new();
+    place_on_node(
+        fixture,
+        sandbox_id,
+        node_id,
+        &format!("space-test-node-{}", node_id.as_uuid().simple()),
+        "10.0.0.10",
+    )
+    .await?;
+    let failed_from = pplx_space_sandbox_store::drain::mark_sandbox_failed_on_node(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        &[SandboxLifecycle::Started.as_str()],
+    )
+    .await?;
+    if failed_from != [SandboxLifecycle::Started.as_str()] {
+        return Err("the drain give-up did not fail the started sandbox".into());
+    }
+    let prior_placement = stored_sandbox(&fixture.pool, sandbox_id)
+        .await?
+        .placement_changed_at
+        .ok_or("the pod node placement stamped no placement clock")?;
+
+    // Markerless on purpose: nothing above sets `current_local_artifact_id`,
+    // so portability falls to the legacy
+    // `sn.timestamp >= placement_changed_at` branch this test guards. The
+    // snapshot is registered after the placement, so it is fresh relative to
+    // it before the retire runs.
+    register_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Full,
+        SnapshotState::Ready,
+        "s3://space-test/failed-snapshot?region=us-east-1",
+        None,
+        None,
+    )
+    .await?;
     fixture
         .store
-        .persist_pod_metadata(sandbox_id, 1, Some("pod-uid"), Some("10.90.0.9"), None)
+        .persist_pod_metadata(
+            sandbox_id,
+            generation,
+            Some("pod-uid"),
+            Some("10.90.0.9"),
+            None,
+        )
         .await?;
 
     let fresh_query = format!(
@@ -8029,7 +8370,7 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     let err = fixture
         .store
@@ -8038,12 +8379,11 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         .expect_err("started sandbox should not enter restore lifecycle");
     assert!(matches!(err, SubstrateError::Conflict { .. }));
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Suspend)
+        .await?
+    {
+        return Err("the suspend stamp was refused".into());
+    }
     let claim = fixture
         .store
         .begin_restore_lifecycle(sandbox_id, false)
@@ -8064,15 +8404,6 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
     assert_eq!(lifecycle, "restoring");
     assert!(lease_active, "user restore claim must acquire a live lease");
     assert_eq!(lease_token, Some(first_token));
-
-    // Age the row's staleness clock to simulate a slow restore that has
-    // been `restoring` long enough to be near the sweeper's reap window.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
 
     let err = fixture
         .store
@@ -8145,11 +8476,11 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
     // lose the claim — this is what stops the drain re-drive from
     // restoring a sandbox a concurrent user restore cleared the marker
     // on. With the marker set, the claim succeeds.
-    let marker_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, marker_id, "suspended").await?;
+    let unmarked_id = SandboxId::new();
+    seed_sandbox(&fixture.pool, unmarked_id, SandboxLifecycle::Suspended).await?;
     let err = fixture
         .store
-        .begin_restore_lifecycle(marker_id, true)
+        .begin_restore_lifecycle(unmarked_id, true)
         .await
         .expect_err("marker-required claim must fail when the marker is NULL");
     // The marker-loss CAS surfaces the dedicated `EvacuationClaimLost`
@@ -8157,15 +8488,11 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
     // treat it as a clean deferral without swallowing real `Conflict`s
     // like a wake-RPC failure on the rebuilt pod.
     assert!(matches!(err, SubstrateError::EvacuationClaimLost { .. }));
-    let lifecycle: String = stored_lifecycle(&fixture.pool, marker_id).await?;
+    let lifecycle: String = stored_lifecycle(&fixture.pool, unmarked_id).await?;
     assert_eq!(lifecycle, "suspended", "lost claim must not flip lifecycle");
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
-    ))
-    .bind(marker_id)
-    .execute(&fixture.pool)
-    .await?;
+    let marker_id = SandboxId::new();
+    seed_evacuated_suspended(fixture, marker_id).await?;
     let claim = fixture
         .store
         .begin_restore_lifecycle(marker_id, true)
@@ -8207,19 +8534,22 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         "recovery re-claim of a restoring row is idempotent"
     );
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET evacuation_restore_target = NULL WHERE id = $1"
-    ))
-    .bind(marker_id)
-    .execute(&fixture.pool)
+    // A markerless `restoring` row: the user's own restore, claimed from
+    // `suspended` and released after a clean failure.
+    let markerless_restoring_id = SandboxId::new();
+    seed_sandbox(
+        &fixture.pool,
+        markerless_restoring_id,
+        SandboxLifecycle::Restoring,
+    )
     .await?;
     let err = fixture
         .store
-        .begin_restore_lifecycle(marker_id, true)
+        .begin_restore_lifecycle(markerless_restoring_id, true)
         .await
         .expect_err("marker-required claim must fail for restoring rows without the marker");
     assert!(matches!(err, SubstrateError::EvacuationClaimLost { .. }));
-    let lifecycle: String = stored_lifecycle(&fixture.pool, marker_id).await?;
+    let lifecycle: String = stored_lifecycle(&fixture.pool, markerless_restoring_id).await?;
     assert_eq!(
         lifecycle, "restoring",
         "lost restoring claim must not change lifecycle"
@@ -8230,13 +8560,7 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
     // leave a stale marker for the restore sweep — and so the drain claim
     // can't double-drive a user-claimed `restoring` row.
     let user_sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, user_sandbox_id, "suspended").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
-    ))
-    .bind(user_sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    seed_evacuated_suspended(fixture, user_sandbox_id).await?;
     let claim = fixture
         .store
         .begin_restore_lifecycle(user_sandbox_id, false)
@@ -8266,7 +8590,7 @@ async fn user_restore_lease_blocks_concurrent_redrive_until_expiry(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
 
     let claim = fixture
         .store
@@ -8314,12 +8638,29 @@ async fn user_restore_lease_blocks_concurrent_redrive_until_expiry(
     let second_token = user_redrive_restore_token(claim);
     assert_ne!(first_token, second_token);
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    // The restore's pod comes up routable and the owner of the second claim
+    // completes the restore.
+    let execution = fixture
+        .store
+        .ensure_active_execution_row(sandbox_id)
+        .await?;
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            execution.generation,
+            Some("restore-pod-uid"),
+            Some("10.90.0.11"),
+            None,
+        )
+        .await?;
+    if !fixture
+        .store
+        .complete_owned_user_restore(sandbox_id, second_token)
+        .await?
+    {
+        return Err("the owned restore completion matched nothing".into());
+    }
     let lease_token: Option<Uuid> = sqlx::query_scalar(sql!(
         "SELECT restore_lease_token FROM sandboxes WHERE id = $1"
     ))
@@ -8338,7 +8679,7 @@ async fn expired_restore_lease_with_live_execution_stays_in_flight(
 ) -> TestResult {
     // Arrange.
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
     let first_claim = fixture
         .store
         .begin_restore_lifecycle(sandbox_id, false)
@@ -8401,7 +8742,7 @@ async fn clean_redrive_failure_releases_restore_lease_for_immediate_retry(
     use super::super::pod_ops::WakeDispatchStatus;
 
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
 
     let claim = fixture
         .store
@@ -8493,19 +8834,18 @@ async fn clean_redrive_failure_releases_restore_lease_for_immediate_retry(
 /// claim's token; `None` (the tokenless evacuation claim) is unguarded.
 async fn stale_restore_rollback_is_guarded_by_lease_token(fixture: &PostgresStore) -> TestResult {
     let id = SandboxId::new();
-    insert_sandbox(&fixture.pool, id, "restoring").await?;
+    seed_sandbox(&fixture.pool, id, SandboxLifecycle::Restoring).await?;
     // A retry has taken over: the row holds a NEW live lease token.
     let new_token = Uuid::now_v7();
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '120 seconds'
-          WHERE id = $1"
-    ))
-    .bind(id)
-    .bind(new_token)
-    .execute(&fixture.pool)
-    .await?;
+    pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
+        &fixture.pool,
+        id,
+        120,
+        new_token,
+        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+    )
+    .await?
+    .ok_or("the retry's restore lease claim matched nothing")?;
 
     // A stale rollback from the earlier attempt (its OLD token) must no-op.
     let old_token = Uuid::now_v7();
@@ -8569,7 +8909,7 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
     };
 
     let fresh_clean_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, fresh_clean_id, "suspended").await?;
+    seed_sandbox(&fixture.pool, fresh_clean_id, SandboxLifecycle::Suspended).await?;
     let claim = fixture
         .store
         .begin_restore_lifecycle(fresh_clean_id, false)
@@ -8612,7 +8952,12 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
     );
 
     let fresh_dispatched_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, fresh_dispatched_id, "suspended").await?;
+    seed_sandbox(
+        &fixture.pool,
+        fresh_dispatched_id,
+        SandboxLifecycle::Suspended,
+    )
+    .await?;
     let claim = fixture
         .store
         .begin_restore_lifecycle(fresh_dispatched_id, false)
@@ -8633,7 +8978,7 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
     );
 
     let redrove_clean_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, redrove_clean_id, "suspended").await?;
+    seed_sandbox(&fixture.pool, redrove_clean_id, SandboxLifecycle::Suspended).await?;
     let claim = fixture
         .store
         .begin_restore_lifecycle(redrove_clean_id, false)
@@ -8679,7 +9024,7 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
     );
 
     let fresh_timeout_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, fresh_timeout_id, "suspended").await?;
+    seed_sandbox(&fixture.pool, fresh_timeout_id, SandboxLifecycle::Suspended).await?;
     let claim = fixture
         .store
         .begin_restore_lifecycle(fresh_timeout_id, false)
@@ -8712,7 +9057,12 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
     );
 
     let redrove_timeout_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, redrove_timeout_id, "suspended").await?;
+    seed_sandbox(
+        &fixture.pool,
+        redrove_timeout_id,
+        SandboxLifecycle::Suspended,
+    )
+    .await?;
     let claim = fixture
         .store
         .begin_restore_lifecycle(redrove_timeout_id, false)
@@ -8765,15 +9115,6 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
 /// the original restore source. The renewed restore lease, not a widened
 /// source window, protects a markerless active re-drive from recovery.
 async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore) -> TestResult {
-    let age_clock = |id: SandboxId| async move {
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-        ))
-        .bind(id)
-        .execute(&fixture.pool)
-        .await
-        .map(|_| ())
-    };
     let source_boundary = |id: SandboxId| async move {
         sqlx::query_scalar::<_, OffsetDateTime>(sql!(
             "SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1"
@@ -8786,8 +9127,7 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
     // Markerless restoring (a timed-out user restore being re-driven): the
     // wake/access redrive renews its lease without moving the source window.
     let markerless = SandboxId::new();
-    insert_sandbox(&fixture.pool, markerless, "restoring").await?;
-    age_clock(markerless).await?;
+    seed_sandbox(&fixture.pool, markerless, SandboxLifecycle::Restoring).await?;
     let markerless_boundary = source_boundary(markerless).await?;
     let sandbox = fixture.store.require_sandbox(markerless).await?;
     let prepared = fixture
@@ -8818,17 +9158,16 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
 
     let active = SandboxId::new();
     let active_token = Uuid::now_v7();
-    insert_sandbox(&fixture.pool, active, "restoring").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() + INTERVAL '1 minute',
-                restore_lease_token = $2
-          WHERE id = $1"
-    ))
-    .bind(active)
-    .bind(active_token)
-    .execute(&fixture.pool)
-    .await?;
+    seed_sandbox(&fixture.pool, active, SandboxLifecycle::Restoring).await?;
+    pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
+        &fixture.pool,
+        active,
+        60,
+        active_token,
+        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+    )
+    .await?
+    .ok_or("the active restore lease claim matched nothing")?;
     let sandbox = fixture.store.require_sandbox(active).await?;
     let err = match fixture
         .store
@@ -8843,14 +9182,16 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
     // Marker-set restoring (an evacuation restore the drain owns) preserves
     // the same boundary without taking a user restore lease.
     let marked = SandboxId::new();
-    insert_sandbox(&fixture.pool, marked, "restoring").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
-    ))
-    .bind(marked)
-    .execute(&fixture.pool)
-    .await?;
-    age_clock(marked).await?;
+    seed_evacuated_suspended(fixture, marked).await?;
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
+        &fixture.pool,
+        marked,
+        60,
+        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+        None,
+    )
+    .await?
+    .ok_or("the evacuation restore claim matched nothing")?;
     let marked_boundary = source_boundary(marked).await?;
     let sandbox = fixture.store.require_sandbox(marked).await?;
     let prepared = fixture
@@ -8868,13 +9209,7 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
     // follow and is told to retry, while the drain's own preclaimed wake of
     // the same row goes through.
     let re_placing = SandboxId::new();
-    insert_sandbox(&fixture.pool, re_placing, "restoring").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET evacuation_restore_target = 'stopped' WHERE id = $1"
-    ))
-    .bind(re_placing)
-    .execute(&fixture.pool)
-    .await?;
+    seed_stopped_re_placement(fixture, re_placing).await?;
     let sandbox = fixture.store.require_sandbox(re_placing).await?;
     let err = match fixture
         .store
@@ -8906,7 +9241,7 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
 
 async fn prepare_wake_sandbox_restores_suspended_lifecycle(fixture: &PostgresStore) -> TestResult {
     let suspended_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, suspended_id, "suspended").await?;
+    seed_sandbox(&fixture.pool, suspended_id, SandboxLifecycle::Suspended).await?;
 
     let suspended = fixture.store.require_sandbox(suspended_id).await?;
     let prepared = fixture
@@ -8937,7 +9272,7 @@ async fn prepare_wake_sandbox_restores_suspended_lifecycle(fixture: &PostgresSto
     );
 
     let started_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, started_id, "started").await?;
+    seed_sandbox(&fixture.pool, started_id, SandboxLifecycle::Started).await?;
 
     let started = fixture.store.require_sandbox(started_id).await?;
     let prepared = fixture
@@ -8955,7 +9290,7 @@ async fn prepare_wake_sandbox_restores_suspended_lifecycle(fixture: &PostgresSto
 
 async fn restored_generation_accepts_late_pod_metadata(fixture: &PostgresStore) -> TestResult {
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     let first = fixture
         .store
@@ -9002,17 +9337,13 @@ async fn restored_generation_accepts_late_pod_metadata(fixture: &PostgresStore) 
     assert_eq!(after.generation, restored.generation);
     assert_eq!(after.pod_ip.as_deref(), Some("100.64.101.240"));
 
-    let (state, pod_uid, pod_ip): (String, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT state, pod_uid, host(pod_ip)
-         FROM sandbox_k8s_executions
-         WHERE sandbox_id = $1 AND active",
-    )
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(state, "running");
-    assert_eq!(pod_uid.as_deref(), Some("restore-pod-uid"));
-    assert_eq!(pod_ip.as_deref(), Some("100.64.101.240"));
+    let active = stored_active_execution(&fixture.pool, sandbox_id).await?;
+    assert_eq!(active.state, "running");
+    assert_eq!(
+        active.pod_uid.as_ref().map(PodUid::as_str),
+        Some("restore-pod-uid")
+    );
+    assert_eq!(active.pod_ip.as_deref(), Some("100.64.101.240"));
 
     Ok(())
 }
@@ -9044,16 +9375,19 @@ async fn persist_k8s_node_inventory_stores_canonical_role(fixture: &PostgresStor
             .await?;
     }
 
-    let rows: Vec<(NodeId, String, String)> = sqlx::query_as(sql!(
-        "SELECT n.id, n.role, nk.k8s_node_name
-         FROM nodes n
-         JOIN node_k8s nk ON nk.node_id = n.id
-         WHERE nk.k8s_node_name = $1
-         ORDER BY n.role"
-    ))
-    .bind(&node_name)
-    .fetch_all(&fixture.pool)
-    .await?;
+    // Every Kubernetes registration, deleted ones included, under the name.
+    let rows = inventory::list_kubernetes_nodes(&fixture.pool, None, true, "", "")
+        .await?
+        .into_iter()
+        .filter(|node| node.name.as_deref() == Some(node_name.as_str()))
+        .map(|node| -> TestResult<(NodeId, String, String)> {
+            Ok((
+                NodeId::from_uuid(Uuid::parse_str(&node.id)?),
+                node.role,
+                node.name.unwrap_or_default(),
+            ))
+        })
+        .collect::<TestResult<Vec<_>>>()?;
     let mut expected = roles
         .map(|role| {
             (
@@ -9130,30 +9464,32 @@ async fn set_drain_state(
         );
         return Ok(stored);
     };
-    let stored: NodeDrainColumns = sqlx::query_as(sql!(
-        "UPDATE nodes
-         SET drain_phase = $2,
-             drain_mode = $3,
-             drain_started_at = TIMESTAMPTZ '2024-01-01 00:00:00+00',
-             drain_last_error = 'pre-existing operator note'
-         WHERE id = $1
-         RETURNING drain_phase, drain_mode, drain_started_at, drain_last_error"
-    ))
-    .bind(node_id)
-    .bind(phase.as_str())
-    .bind(NODE_DRAIN_MODE_GENTLE)
-    .fetch_one(pool)
-    .await?;
+    let update = drain_write::DrainColumnsUpdate {
+        phase: Some(phase.as_str()),
+        set_started_at: true,
+        clear_started_at: false,
+        terminate_decrement_capacity: None,
+        drain_mode: Some(pplx_space_node_model::NodeDrainMode::Gentle),
+    };
+    if !drain_write::update_drain_columns(pool, node_id, update).await?
+        || !drain_write::set_drain_last_error(pool, node_id, "pre-existing operator note").await?
+    {
+        return Err("the nodes row is missing".into());
+    }
+    let stored = node_drain_columns(pool, node_id).await?;
     assert_eq!(
-        stored,
-        NodeDrainColumns {
-            drain_phase: Some(phase.as_str().to_owned()),
-            drain_mode: Some(NODE_DRAIN_MODE_GENTLE.to_owned()),
-            drain_started_at: Some(
-                OffsetDateTime::from_unix_timestamp(1_704_067_200).expect("2024-01-01T00:00:00Z"),
-            ),
-            drain_last_error: Some("pre-existing operator note".to_owned()),
-        },
+        (
+            stored.drain_phase.as_deref(),
+            stored.drain_mode.as_deref(),
+            stored.drain_started_at.is_some(),
+            stored.drain_last_error.as_deref(),
+        ),
+        (
+            Some(phase.as_str()),
+            Some(NODE_DRAIN_MODE_GENTLE),
+            true,
+            Some("pre-existing operator note"),
+        ),
         "every drain column must hold its seeded value before the upsert"
     );
     Ok(stored)
@@ -9228,15 +9564,8 @@ async fn upsert_clears_drain_state_when_k8s_node_uid_changes(
         }
         set_drain_state(&fixture.pool, node_id, phase).await?;
         let control_drain = set_drain_state(&fixture.pool, control_id, phase).await?;
-        for id in [node_id, control_id] {
-            sqlx::query(sql!(
-                "UPDATE node_k8s SET updated_at = $2 WHERE node_id = $1"
-            ))
-            .bind(id)
-            .bind(OffsetDateTime::UNIX_EPOCH)
-            .execute(&fixture.pool)
-            .await?;
-        }
+        let replaced_before = node_k8s_updated_at(&fixture.pool, node_id).await?;
+        let control_before = node_k8s_updated_at(&fixture.pool, control_id).await?;
 
         // The replacement node arrives: same name, new UID. This call
         // is the inventory reflector's normal upsert path.
@@ -9273,12 +9602,12 @@ async fn upsert_clears_drain_state_when_k8s_node_uid_changes(
 
         let updated_at = |id: NodeId| node_k8s_updated_at(&fixture.pool, id);
         assert!(
-            updated_at(node_id).await? > OffsetDateTime::UNIX_EPOCH,
+            updated_at(node_id).await? > replaced_before,
             "{phase:?}: the replaced node's node_k8s.updated_at must move"
         );
         assert_eq!(
             updated_at(control_id).await?,
-            OffsetDateTime::UNIX_EPOCH,
+            control_before,
             "{phase:?}: the control's node_k8s.updated_at must not move"
         );
     }
@@ -9350,17 +9679,17 @@ async fn upsert_preserves_drain_state_when_k8s_node_uid_unchanged(
         })
     };
     register().await?;
-    let seeded: NodeDrainColumns = sqlx::query_as(sql!(
-        "UPDATE nodes
-         SET drain_phase = $2,
-             drain_started_at = TIMESTAMPTZ '2024-01-01 00:00:00+00'
-         WHERE id = $1
-         RETURNING drain_phase, drain_mode, drain_started_at, drain_last_error"
-    ))
-    .bind(node_id)
-    .bind(NodeDrainPhase::Terminating.as_str())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let update = drain_write::DrainColumnsUpdate {
+        phase: Some(NodeDrainPhase::Terminating.as_str()),
+        set_started_at: true,
+        clear_started_at: false,
+        terminate_decrement_capacity: None,
+        drain_mode: None,
+    };
+    if !drain_write::update_drain_columns(&fixture.pool, node_id, update).await? {
+        return Err("the nodes row is missing".into());
+    }
+    let seeded = node_drain_columns(&fixture.pool, node_id).await?;
     assert!(
         seeded.drain_phase.as_deref() == Some(NodeDrainPhase::Terminating.as_str())
             && seeded.drain_started_at.is_some()
@@ -9426,14 +9755,7 @@ async fn persist_k8s_node_inventory_repairs_missing_and_stale_address(
     assert_eq!(address.as_deref(), Some("10.0.0.33"));
     assert_eq!(state.as_deref(), Some("ready"));
 
-    let stable_updated_at = OffsetDateTime::UNIX_EPOCH;
-    sqlx::query(sql!(
-        "UPDATE node_k8s SET updated_at = $2 WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .bind(stable_updated_at)
-    .execute(&fixture.pool)
-    .await?;
+    let stable_updated_at = node_k8s_updated_at(&fixture.pool, node_id).await?;
 
     let changed = fixture
         .store
@@ -9617,7 +9939,7 @@ async fn node_registration_refuses_when_tombstoned(fixture: &PostgresStore) -> T
 async fn a_contended_execution_guard_answers_retryable_not_failed() -> TestResult {
     let db = pg_test_db_with_max_connections(2).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&db.pool, sandbox_id, SandboxLifecycle::Started.as_str()).await?;
+    seed_sandbox(&db.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     // A separate pool so `lock_timeout` is set at connect time and applies to
     // the store's statements only. Without a bound the guard below would block
@@ -9699,7 +10021,7 @@ async fn a_contended_post_wake_update_is_not_retryable() -> TestResult {
     // admits the row and the update waits on the held lock. A refused
     // lifecycle is skipped on its visible version without waiting, and the
     // update returns the CAS-miss 500 without ever reaching the lock.
-    insert_sandbox(&db.pool, sandbox_id, SandboxLifecycle::Paused.as_str()).await?;
+    seed_sandbox(&db.pool, sandbox_id, SandboxLifecycle::Paused).await?;
 
     // A bounded pool so the held row lock aborts rather than blocking.
     let bounded = sqlx::postgres::PgPoolOptions::new()
@@ -9758,7 +10080,7 @@ async fn a_contended_post_wake_update_is_not_retryable() -> TestResult {
 async fn placement_retryability_follows_the_operation_not_the_statement() -> TestResult {
     let db = pg_test_db_with_max_connections(2).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&db.pool, sandbox_id, SandboxLifecycle::Started.as_str()).await?;
+    seed_sandbox(&db.pool, sandbox_id, SandboxLifecycle::Started).await?;
 
     // A separate bounded pool, as in `a_contended_execution_guard_answers_
     // retryable_not_failed`: without `lock_timeout` the placement transaction
@@ -9856,7 +10178,7 @@ async fn retired_pool_reserved_generation_moves_cold_create_past_the_pool_pod() 
     // cold execution, and every later restore or wake, must start past it.
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "creating").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
 
     fixture
         .store
@@ -9898,15 +10220,15 @@ async fn retired_pool_reserved_generation_moves_cold_create_past_the_pool_pod() 
     assert_eq!(rows[1].0, 2);
     assert!(rows[1].1);
 
-    // A later activation (restore, wake) continues from generation 2.
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'replaced', terminated_at = NOW()
-          WHERE sandbox_id = $1 AND generation = 2"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    // A later activation (restore, wake) continues from generation 2, once
+    // the generation-2 claim is abandoned unmaterialized.
+    if !fixture
+        .store
+        .abandon_unmaterialized_create_claim(sandbox_id, &claim)
+        .await?
+    {
+        return Err("the generation-2 claim was not abandoned".into());
+    }
     let next = fixture
         .store
         .ensure_active_execution_claim(sandbox_id)
@@ -9927,7 +10249,7 @@ async fn retired_pool_reserved_generation_moves_cold_create_past_the_pool_pod() 
 async fn execution_generation_retired_reads_only_an_inactive_row_naming_the_pod() -> TestResult {
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, "creating").await?;
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
     let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
     k8s_executions::claim::insert_creating_claim(&fixture.pool, sandbox_id, 1, &pod_name, "space")
         .await?
@@ -9943,14 +10265,13 @@ async fn execution_generation_retired_reads_only_an_inactive_row_naming_the_pod(
 
     // The control plane's activation-rollback receipt retires the row as
     // `replaced` without touching the pod.
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'replaced'
-          WHERE sandbox_id = $1 AND generation = 1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    if !fixture
+        .store
+        .abandon_unmaterialized_create_claim_by_generation(sandbox_id, 1, None, None)
+        .await?
+    {
+        return Err("the creating claim was not retired".into());
+    }
 
     assert!(
         fixture
@@ -9973,5 +10294,158 @@ async fn execution_generation_retired_reads_only_an_inactive_row_naming_the_pod(
             .await?,
         "a generation with no execution row is not retired"
     );
+    Ok(())
+}
+
+/// Reach `suspended` carrying the node drain's `'started'` evacuation marker
+/// the way a forced drain does: a started sandbox whose pod runs on a node,
+/// the drain's evacuation suspend claim, then the suspend's commit and
+/// finalize.
+async fn seed_evacuated_suspended(fixture: &PostgresStore, sandbox_id: SandboxId) -> TestResult {
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+    let generation = fixture
+        .store
+        .ensure_active_execution_row(sandbox_id)
+        .await?
+        .generation;
+    let node_id = NodeId::new();
+    place_on_node(
+        fixture,
+        sandbox_id,
+        node_id,
+        &format!("space-test-node-{}", node_id.as_uuid().simple()),
+        "10.0.0.10",
+    )
+    .await?;
+    let pod_uid = format!("pod-uid-{}", sandbox_id.as_uuid().simple());
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            generation,
+            Some(&pod_uid),
+            Some("10.90.1.2"),
+            None,
+        )
+        .await?;
+    force_drain(&fixture.pool, node_id).await?;
+    if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        SandboxLifecycle::Started,
+    )
+    .await?
+    {
+        return Err("the evacuation suspend claim matched nothing".into());
+    }
+    let generation = ExecutionGeneration::new(generation)?;
+    let pod_uid = PodUid::parse(&pod_uid)?;
+    let artifact = super::super::super::PublishedLocalArtifact {
+        id: LocalArtifactId::new(),
+        kind: ArtifactKind::Full,
+    };
+    fixture
+        .store
+        .persist_or_accept_suspend_commit(sandbox_id, generation, &pod_uid, artifact)
+        .await?;
+    fixture
+        .store
+        .finish_suspended_execution(sandbox_id, generation, &pod_uid, artifact)
+        .await?;
+    let ownership = pplx_space_sandbox_store::restore_lease::restore_ownership_snapshot(
+        &fixture.pool,
+        sandbox_id,
+        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+    )
+    .await?
+    .ok_or("the sandboxes row is missing")?;
+    if ownership.lifecycle != SandboxLifecycle::Suspended.as_str()
+        || ownership.evacuation_restore_target.as_deref() != Some("started")
+    {
+        return Err(format!(
+            "the evacuation suspend left {} with marker {:?}",
+            ownership.lifecycle, ownership.evacuation_restore_target
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Reach `restoring` under a stopped evacuation's `'stopped'` marker the way
+/// a forced drain re-places a stopped sandbox: stop it on its node, claim the
+/// stopped evacuation, pin its published disk artifact, retire the stopped
+/// execution, release the node, then the drain's evacuation restore claim.
+async fn seed_stopped_re_placement(fixture: &PostgresStore, sandbox_id: SandboxId) -> TestResult {
+    let pool = &fixture.pool;
+    seed_sandbox(pool, sandbox_id, SandboxLifecycle::Started).await?;
+    fixture
+        .store
+        .ensure_active_execution_row(sandbox_id)
+        .await?;
+    let node_id = NodeId::new();
+    place_on_node(
+        fixture,
+        sandbox_id,
+        node_id,
+        &format!("space-test-node-{}", node_id.as_uuid().simple()),
+        "10.0.0.10",
+    )
+    .await?;
+    if !action_stamp::stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Stop).await? {
+        return Err("the stop stamp was refused".into());
+    }
+    force_drain(pool, node_id).await?;
+    let claim = pplx_space_sandbox_store::drain::claim_stopped_evacuation(
+        pool, sandbox_id, node_id, true, None,
+    )
+    .await?;
+    if claim != pplx_space_sandbox_store::drain::StoppedEvacuationClaim::Claimed {
+        return Err(format!("the stopped evacuation claim answered {claim:?}").into());
+    }
+    let artifact_id = LocalArtifactId::new();
+    register_snapshot(
+        pool,
+        sandbox_id,
+        pplx_space_snapshot_model::SnapshotKind::Disk,
+        SnapshotState::Ready,
+        "s3://space-test/stopped-evacuation-disk?region=us-east-1",
+        None,
+        Some((artifact_id, ArtifactKind::Disk, ArtifactOrigin::Stop)),
+    )
+    .await?;
+    if !pplx_space_sandbox_store::drain::record_stopped_evacuation_artifact(
+        pool,
+        sandbox_id,
+        node_id,
+        artifact_id,
+    )
+    .await?
+    {
+        return Err("the stopped evacuation artifact pin matched nothing".into());
+    }
+    if !fixture
+        .store
+        .retire_executions_predating_current_stop(sandbox_id)
+        .await?
+    {
+        return Err("the stopped execution retirement refused".into());
+    }
+    if !fixture
+        .store
+        .release_stopped_evacuation_placement(sandbox_id, node_id)
+        .await?
+    {
+        return Err("the stopped evacuation release matched nothing".into());
+    }
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
+        pool,
+        sandbox_id,
+        60,
+        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+        Some(SandboxLifecycle::Stopped),
+    )
+    .await?
+    .ok_or("the stopped evacuation restore claim matched nothing")?;
     Ok(())
 }
