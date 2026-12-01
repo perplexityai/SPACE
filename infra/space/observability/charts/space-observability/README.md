@@ -112,6 +112,13 @@ What you get, and what to change:
   node services that send from the node's own address.
 - **Dropping a signal.** `metrics.enabled`, `traces.enabled`, `logs.enabled`
   and `grafana.enabled` remove one chart; disable its Grafana datasource with it.
+- **Your own metrics store.** Set `metrics.enabled=false` and
+  `gateway.metricsExport.endpoint` to an OTLP/HTTP metrics URL to send the
+  gateway's metrics there instead of the bundled Prometheus. List the
+  NetworkPolicy rules that reach it in `gateway.metricsExport.egress`; the
+  chart fails without them. Point `grafana.datasources.prometheus.url` and the
+  Grafana `networkPolicy.backendEgress` at the same store, or disable that
+  datasource.
 
 The per-signal charts are the standalone charts in `../metrics`, `../logs`,
 `../traces` and `../grafana`; every option in their `values.yaml` is available

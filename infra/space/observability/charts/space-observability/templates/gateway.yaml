@@ -112,7 +112,9 @@ spec:
         - podSelector: {matchLabels: {app: prometheus}}
     {{- end }}
   egress:
-    {{- if .Values.metrics.enabled }}
+    {{- if .Values.gateway.metricsExport.endpoint }}
+    {{- toYaml .Values.gateway.metricsExport.egress | nindent 4 }}
+    {{- else if .Values.metrics.enabled }}
     - to: [{podSelector: {matchLabels: {app: prometheus}}}]
       ports: [{protocol: TCP, port: 9090}]
     {{- end }}

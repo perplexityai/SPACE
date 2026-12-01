@@ -403,3 +403,72 @@ def test_node_local_port_must_be_a_port(port: str) -> None:
 def test_node_local_collector_is_otlp_only(mode: str) -> None:
     docs = by_kind(documents("--set", f"global.observability.mode={mode}", *DATADOG[2:]))
     assert ("DaemonSet", "node-collector") not in docs
+
+
+METRICS_EXPORT = (
+    "--set",
+    "metrics.enabled=false",
+    "--set",
+    "gateway.metricsExport.endpoint=http://store.monitoring.svc:8428/opentelemetry/v1/metrics",
+    "--set-json",
+    (
+        'gateway.metricsExport.egress=[{"to":[{"namespaceSelector":{"matchLabels":'
+        '{"kubernetes.io/metadata.name":"monitoring"}}}],"ports":[{"protocol":"TCP","port":8428}]}]'
+    ),
+    "--set",
+    "grafana.datasources.prometheus.url=http://store.monitoring.svc:8428",
+)
+
+
+def test_otlp_metrics_go_to_the_bundled_prometheus_by_default() -> None:
+    docs = by_kind(documents(*OTLP))
+    config = yaml.safe_load(docs[("ConfigMap", "gateway-config")]["data"]["collector.yaml"])
+    exporter = config["exporters"]["otlp_http/prometheus"]
+    assert exporter["metrics_endpoint"] == "http://prometheus:9090/api/v1/otlp/v1/metrics"
+    egress = docs[("NetworkPolicy", "gateway-collector")]["spec"]["egress"]
+    assert {
+        "to": [{"podSelector": {"matchLabels": {"app": "prometheus"}}}],
+        "ports": [{"protocol": "TCP", "port": 9090}],
+    } in egress
+
+
+def test_otlp_metrics_can_go_to_your_own_store() -> None:
+    docs = by_kind(documents(*OTLP, *METRICS_EXPORT))
+    assert ("Deployment", "prometheus") not in docs
+    config = yaml.safe_load(docs[("ConfigMap", "gateway-config")]["data"]["collector.yaml"])
+    assert "otlp_http/prometheus" not in config["exporters"]
+    assert config["exporters"]["otlp_http/metrics"]["metrics_endpoint"] == (
+        "http://store.monitoring.svc:8428/opentelemetry/v1/metrics"
+    )
+    pipeline = config["service"]["pipelines"]["metrics"]
+    assert pipeline["exporters"] == ["otlp_http/metrics"]
+    assert "delta_to_cumulative" in pipeline["processors"]
+    policy = docs[("NetworkPolicy", "gateway-collector")]["spec"]
+    assert {"podSelector": {"matchLabels": {"app": "prometheus"}}} not in [
+        peer for rule in policy["egress"] for peer in rule.get("to", [])
+    ]
+    assert policy["egress"][0]["ports"] == [{"protocol": "TCP", "port": 8428}]
+    assert all(rule["ports"] != [{"protocol": "TCP", "port": 8888}] for rule in policy["ingress"])
+    node = yaml.safe_load(docs[("ConfigMap", "node-collector-config")]["data"]["collector.yaml"])
+    assert "metrics" in node["service"]["pipelines"]
+
+
+def test_metrics_export_requires_the_bundled_prometheus_off() -> None:
+    result = render(*OTLP, *METRICS_EXPORT[2:])
+    assert result.returncode != 0
+    assert "set metrics.enabled=false" in result.stderr
+
+
+def test_metrics_export_requires_egress() -> None:
+    result = render(*OTLP, *METRICS_EXPORT[:4])
+    assert result.returncode != 0
+    assert "gateway.metricsExport.egress must list" in result.stderr
+
+
+@pytest.mark.parametrize("endpoint", ["store:8428", "http://store:8428", "grpc://store:4317/v1/metrics"])
+def test_metrics_export_requires_a_full_http_url(endpoint: str) -> None:
+    result = render(
+        *OTLP, *METRICS_EXPORT[:2], "--set", f"gateway.metricsExport.endpoint={endpoint}", *METRICS_EXPORT[4:]
+    )
+    assert result.returncode != 0
+    assert "must be a full OTLP/HTTP metrics URL" in result.stderr

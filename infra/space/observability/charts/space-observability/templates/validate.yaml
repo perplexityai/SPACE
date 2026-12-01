@@ -36,13 +36,26 @@ existence check runs only against a live cluster (install, upgrade, or
 {{- if not $obs.cluster }}
 {{- fail "otlp mode requires global.observability.cluster: it labels every log stream and metric resource" }}
 {{- end }}
-{{- if not (or .Values.metrics.enabled .Values.traces.enabled .Values.logs.enabled) }}
+{{- with .Values.gateway.metricsExport.endpoint }}
+{{- if $.Values.metrics.enabled }}
+{{- fail "gateway.metricsExport.endpoint replaces the bundled Prometheus: set metrics.enabled=false" }}
+{{- end }}
+{{- if not (regexMatch "^https?://[^/]+/" .) }}
+{{- fail (printf "gateway.metricsExport.endpoint must be a full OTLP/HTTP metrics URL such as http://host:port/v1/metrics, got %q" .) }}
+{{- end }}
+{{- if not $.Values.gateway.metricsExport.egress }}
+{{- fail "gateway.metricsExport.egress must list at least one NetworkPolicy egress rule that reaches gateway.metricsExport.endpoint" }}
+{{- end }}
+{{- end }}
+{{- if not (or (include "space-observability.metricsPipeline" .) .Values.traces.enabled .Values.logs.enabled) }}
 {{- fail "otlp mode needs at least one of metrics, traces or logs enabled" }}
 {{- end }}
 {{- if .Values.grafana.enabled }}
 {{- range $signal := list "metrics" "logs" "traces" }}
 {{- $source := ternary "prometheus" (ternary "loki" "tempo" (eq $signal "logs")) (eq $signal "metrics") }}
-{{- if and (index $.Values.grafana.datasources $source).enabled (not (index $.Values $signal).enabled) }}
+{{- $backend := (index $.Values $signal).enabled }}
+{{- if eq $signal "metrics" }}{{ $backend = include "space-observability.metricsPipeline" $ }}{{ end }}
+{{- if and (index $.Values.grafana.datasources $source).enabled (not $backend) }}
 {{- fail (printf "grafana.datasources.%s.enabled requires %s.enabled; disable the datasource with the backend" $source $signal) }}
 {{- end }}
 {{- end }}

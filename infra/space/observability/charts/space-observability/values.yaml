@@ -79,6 +79,16 @@ gateway:
   # Additional NetworkPolicy peers allowed to send OTLP, beyond
   # spaceNamespaces.
   receiverPeers: []
+  # Send the metrics pipeline to an OTLP/HTTP metrics endpoint you run, such
+  # as another Prometheus-compatible store, instead of the bundled Prometheus.
+  # Requires metrics.enabled=false. egress lists the NetworkPolicy egress
+  # rules that let the gateway reach it, for example
+  #   [{to: [{namespaceSelector: {...}}], ports: [{protocol: TCP, port: 8428}]}]
+  # Point grafana.datasources.prometheus.url (and the Grafana backendEgress)
+  # at the same store, or disable that datasource.
+  metricsExport:
+    endpoint: ""
+    egress: []
   maxStreams: 10000
   maxStale: 2m
   nodeSelector: {}
