@@ -15,7 +15,8 @@ use std::time::Duration;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
 use pplx_space_sandbox_portability::{
-    no_newer_full_snapshot, pending_suspend_upload_may_become_source,
+    no_newer_full_snapshot, no_newer_unfailed_full_snapshot,
+    pending_suspend_upload_may_become_source,
 };
 use pplx_space_sql_locator::sql;
 
@@ -35,7 +36,8 @@ pub struct StartedRecoveryRestoreCandidate {
 /// The newest full suspend-origin snapshot of `sandbox_id`'s current local
 /// artifact, for a `started` row whose active execution at `generation` is
 /// `recovering`. The snapshot must be no older than the row's last command and
-/// last access, and have no newer full snapshot ([`no_newer_full_snapshot`]).
+/// last access, and have no newer full snapshot that isn't `failed`
+/// ([`no_newer_unfailed_full_snapshot`]). `failed` rows are never selected.
 /// `None` when nothing matches.
 pub async fn started_recovery_restore_candidate(
     executor: impl Executor<'_>,
@@ -43,7 +45,11 @@ pub async fn started_recovery_restore_candidate(
     generation: ExecutionGeneration,
 ) -> Result<Option<StartedRecoveryRestoreCandidate>, DbError> {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let no_newer = no_newer_full_snapshot("s", "sn");
+        // The candidate is the marker, and a `failed` full snapshot never
+        // supersedes it (`no_newer_unfailed_full_snapshot`); nor is one of
+        // the marker's own artifact the candidate over an older `ready` copy.
+        // The activity clocks decide staleness.
+        let no_newer = no_newer_unfailed_full_snapshot("s", "sn");
         sql!(format!(
             "SELECT sn.state,
                     nk.k8s_node_name,
@@ -66,6 +72,7 @@ pub async fn started_recovery_restore_candidate(
                 AND sn.local_artifact_id = s.current_local_artifact_id
                 AND sn.artifact_kind = s.current_local_artifact_kind
                 AND sn.type = 'full'
+                AND sn.state <> 'failed'
                 AND (sn.artifact_origin IS NULL OR sn.artifact_origin = 'suspend')
                LEFT JOIN nodes n
                  ON n.id = sn.source_node_id
@@ -102,9 +109,9 @@ pub async fn started_recovery_restore_candidate(
 /// started recovery accepts ([`pending_suspend_upload_may_become_source`])
 /// whose latest attempt started within `settle`
 /// (`COALESCE(last_attempt_at, timestamp)`), and which no newer full snapshot
-/// already supersedes ([`no_newer_full_snapshot`], the rule
-/// [`started_recovery_restore_candidate`] applies once it is ready). A plain
-/// read on `executor`.
+/// already supersedes ([`no_newer_full_snapshot`]). The upload isn't the
+/// marker yet, so a newer `failed` row still counts here. A plain read on
+/// `executor`.
 pub async fn started_recovery_source_publishing(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,

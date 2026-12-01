@@ -35,8 +35,9 @@
 //!   confirmed gone, first deleting a pod that finished `Succeeded`.
 //! - `failed_restorable_repair`: moves `failed` Kubernetes sandboxes with a
 //!   restorable suspend snapshot back to `suspended`. Postgres only.
-//! - `lost_started_sandboxes`: fails `started` Kubernetes sandboxes whose
-//!   recovery found no restore source once their node is gone.
+//! - `lost_started_sandboxes`: once their node is gone, rolls `started`
+//!   Kubernetes sandboxes whose recovery found no restore source back to the
+//!   suspend they woke from when it is still durable, and fails the rest.
 //! - `kube_node_sync`: demotes `ready` node rows outside any drain to
 //!   `registered` once their Node is missing from the cluster's full Node
 //!   list (not only the labeled Nodes), their heartbeat is missing or older
@@ -1107,10 +1108,11 @@ pub async fn run_reconcilers(
                 );
             }
 
-            // Lost-started-sandbox give-up: flips `started` sandboxes whose
-            // started recovery failed with no restore source to `failed` once
-            // their source node is gone (row deleted, or absent from
-            // Kubernetes with no live EC2 instance). Opt-in; the AWS SDK is
+            // Lost-started-sandbox give-up: once their source node is gone
+            // (row deleted, or absent from Kubernetes with no live EC2
+            // instance), rolls `started` sandboxes whose started recovery
+            // failed with no restore source back to their durable last
+            // suspend, or flips them to `failed`. Opt-in; the AWS SDK is
             // only initialized when it's enabled, like `orphaned_nodes`.
             let lost_started_config = lost_started_sandboxes::ReconcilerConfig::from_env();
             if lost_started_config.enabled {

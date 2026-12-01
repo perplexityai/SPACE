@@ -17,6 +17,9 @@
 //! - T10 `t10_failed_direct_node_lookup_defers`
 //! - T11 `t11_run_stops_mid_tick_when_cancelled`
 //! - T12 `t12_absence_must_last_the_grace_and_restarts_on_return`
+//! - T13 `t13_rollbacks_are_counted_and_share_the_cap`
+//! - T14 `t14_stuck_sink_calls_hit_the_deadline_and_are_not_retried`
+//! - T15 `t15_skip_reasons_classify_timeouts_apart_from_errors`
 //!
 //! ## P - Postgres-backed sink
 //! - P1 `p1_stale_snapshot_and_terminated_source_ends_lost`
@@ -30,6 +33,10 @@
 //! - P9 `p9_only_recovery_failed_started_kubernetes_rows_are_listed`
 //! - P10 `p10_flip_rechecks_restore_sources_and_generation`
 //! - P11 `p11_flip_rechecks_placement_drain_and_lifecycle`
+//! - P12 `p12_durable_marker_suspend_rolls_back_and_resets_activity_clocks`
+//! - P13 `p13_newer_live_snapshot_refuses_the_rollback_but_a_dead_upload_does_not`
+//! - P14 `p14_marker_without_a_durable_copy_ends_lost`
+//! - P15 `p15_rollback_needs_proof_the_source_node_is_gone`
 
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
@@ -171,7 +178,14 @@ struct FakeSinkState {
     list_calls: Vec<Option<SandboxId>>,
     mark_calls: Vec<SandboxId>,
     /// `None` means the flip errors.
-    mark_result: Option<bool>,
+    mark_result: Option<LostDisposition>,
+    /// The scan or the flip never returns, like a call stuck on a lock or a
+    /// pooled connection.
+    list_hangs: bool,
+    mark_hangs: bool,
+    /// How long the flip's `COMMIT` and what follows it take, after the
+    /// deadline-bounded part returned.
+    commit_delay: Option<Duration>,
 }
 
 struct FakeSink(StdMutex<FakeSinkState>);
@@ -180,7 +194,7 @@ impl FakeSink {
     fn new(pages: Vec<Vec<LostCandidate>>) -> Arc<Self> {
         Arc::new(Self(StdMutex::new(FakeSinkState {
             pages,
-            mark_result: Some(true),
+            mark_result: Some(LostDisposition::Failed),
             ..FakeSinkState::default()
         })))
     }
@@ -196,18 +210,39 @@ impl LostStartedSink for Arc<FakeSink> {
         _limit: u32,
         after: Option<SandboxId>,
     ) -> Result<Vec<LostCandidate>, sqlx::Error> {
+        let hangs = {
+            let mut state = self.0.lock().unwrap();
+            state.list_calls.push(after);
+            state.list_hangs
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.0.lock().unwrap();
-        state.list_calls.push(after);
         if state.pages.is_empty() {
             return Ok(Vec::new());
         }
         Ok(state.pages.remove(0))
     }
 
-    async fn mark_lost(&self, candidate: &LostCandidate) -> Result<bool, sqlx::Error> {
-        let mut state = self.0.lock().unwrap();
-        state.mark_calls.push(candidate.sandbox_id);
-        state.mark_result.ok_or(sqlx::Error::PoolTimedOut)
+    async fn mark_lost(&self, candidate: &LostCandidate) -> Result<LostDisposition, sqlx::Error> {
+        let (hangs, result, commit_delay) = {
+            let mut state = self.0.lock().unwrap();
+            state.mark_calls.push(candidate.sandbox_id);
+            (state.mark_hangs, state.mark_result, state.commit_delay)
+        };
+        // Bounded the way the Postgres sink bounds its work before `COMMIT`.
+        super::before_commit(async {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+        .await?;
+        if let Some(delay) = commit_delay {
+            tokio::time::sleep(delay).await;
+        }
+        result.ok_or(sqlx::Error::PoolTimedOut)
     }
 }
 
@@ -349,7 +384,7 @@ async fn t5_refused_and_failed_flips_are_counted() {
     let lookup = Arc::new(FakeLookup::default());
 
     let refused = FakeSink::new(vec![vec![candidate(SourceNode::RowDeleted)]]);
-    refused.0.lock().unwrap().mark_result = Some(false);
+    refused.0.lock().unwrap().mark_result = Some(LostDisposition::Refused);
     let report = Reconciler::new(config(), refused.clone(), lookup.clone(), presence())
         .tick()
         .await;
@@ -361,6 +396,75 @@ async fn t5_refused_and_failed_flips_are_counted() {
         .tick()
         .await;
     assert_eq!((report.marked_lost, report.errors), (0, 1));
+}
+
+/// A sink call that never returns is dropped at the deadline: a stuck scan
+/// skips the tick with nothing scanned, and a stuck flip counts as a skip and
+/// an error for that candidate, is not retried within the tick, and the tick
+/// moves on. The deadline stops at the flip's `COMMIT`: a slow commit still
+/// counts as the flip it is.
+#[tokio::test(start_paused = true)]
+async fn t14_stuck_sink_calls_hit_the_deadline_and_are_not_retried() {
+    let lookup = Arc::new(FakeLookup::default());
+
+    let stuck_scan = FakeSink::new(vec![vec![candidate(SourceNode::RowDeleted)]]);
+    stuck_scan.0.lock().unwrap().list_hangs = true;
+    let report = Reconciler::new(config(), stuck_scan.clone(), lookup.clone(), presence())
+        .tick()
+        .await;
+    assert_eq!(
+        report,
+        TickReport {
+            scan_skipped: Some(SkipReason::Timeout),
+            ..TickReport::default()
+        }
+    );
+    assert!(stuck_scan.mark_calls().is_empty());
+    assert_eq!(
+        stuck_scan.0.lock().unwrap().list_calls.len(),
+        1,
+        "the timed-out scan isn't retried"
+    );
+
+    let stuck_flip = FakeSink::new(vec![vec![
+        candidate(SourceNode::RowDeleted),
+        candidate(SourceNode::RowDeleted),
+    ]]);
+    stuck_flip.0.lock().unwrap().mark_hangs = true;
+    let report = Reconciler::new(config(), stuck_flip.clone(), lookup.clone(), presence())
+        .tick()
+        .await;
+    assert_eq!(
+        (report.scanned, report.errors, report.marked_lost),
+        (2, 2, 0)
+    );
+    assert_eq!(report.scan_skipped, None);
+    assert_eq!(
+        stuck_flip.mark_calls().len(),
+        2,
+        "one attempt per candidate"
+    );
+
+    let slow_commit = FakeSink::new(vec![vec![candidate(SourceNode::RowDeleted)]]);
+    slow_commit.0.lock().unwrap().commit_delay = Some(DB_CALL_DEADLINE * 4);
+    let report = Reconciler::new(config(), slow_commit.clone(), lookup.clone(), presence())
+        .tick()
+        .await;
+    assert_eq!((report.marked_lost, report.errors), (1, 0));
+}
+
+#[test]
+fn t15_skip_reasons_classify_timeouts_apart_from_errors() {
+    let deadline = sqlx::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "deadline",
+    ));
+    assert_eq!(SkipReason::of(&deadline), SkipReason::Timeout);
+    assert_eq!(
+        SkipReason::of(&sqlx::Error::PoolTimedOut),
+        SkipReason::Timeout
+    );
+    assert_eq!(SkipReason::of(&sqlx::Error::RowNotFound), SkipReason::Error);
 }
 
 #[tokio::test]
@@ -471,7 +575,7 @@ impl LostStartedSink for HangingSink {
         std::future::pending().await
     }
 
-    async fn mark_lost(&self, _candidate: &LostCandidate) -> Result<bool, sqlx::Error> {
+    async fn mark_lost(&self, _candidate: &LostCandidate) -> Result<LostDisposition, sqlx::Error> {
         unreachable!("the scan never returns")
     }
 }
@@ -539,6 +643,32 @@ async fn t12_absence_must_last_the_grace_and_restarts_on_return() {
     assert_eq!(sink.mark_calls(), vec![stuck.sandbox_id]);
 }
 
+#[tokio::test]
+async fn t13_rollbacks_are_counted_and_share_the_cap() {
+    let sink = FakeSink::new(vec![
+        (0..3).map(|_| candidate(SourceNode::RowDeleted)).collect(),
+    ]);
+    sink.0.lock().unwrap().mark_result = Some(LostDisposition::RolledBack(
+        pplx_space_sandbox_store::lost::LostStartedRollback {
+            snapshot_timestamp: time::OffsetDateTime::UNIX_EPOCH,
+            last_activity_at: None,
+        },
+    ));
+    let lookup = Arc::new(FakeLookup::default());
+    let config = ReconcilerConfig {
+        max_lost_per_tick: 2,
+        ..config()
+    };
+
+    let report = Reconciler::new(config, sink.clone(), lookup.clone(), presence())
+        .tick()
+        .await;
+
+    assert_eq!((report.rolled_back, report.marked_lost), (2, 0));
+    assert_eq!(report.rate_limited, 1);
+    assert_eq!(sink.mark_calls().len(), 2);
+}
+
 // -----------------------------------------------------------------
 // P — Postgres-backed sink
 // -----------------------------------------------------------------
@@ -550,13 +680,18 @@ mod postgres_backed {
     use pplx_space_artifact_model::ExactStorageUri;
     use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+    use pplx_space_durations::PositiveDuration;
     use pplx_space_execution_spec::DiskIoLimits;
     use pplx_space_node_model::{NodeRole, SubstrateKind};
     use pplx_space_node_registration_store::drain_write::{
         DrainColumnsUpdate, update_drain_columns,
     };
     use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+    use pplx_space_node_status_store::{
+        EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+    };
     use pplx_space_sandbox_model::{ExecutionGeneration, SandboxLifecycle};
+    use pplx_space_sandbox_portability::restore_retry_source_snapshot_is_current;
     use pplx_space_sandbox_store::create::{
         SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
     };
@@ -571,12 +706,19 @@ mod postgres_backed {
     };
     use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
     use pplx_space_sandbox_store::k8s_executions::started_recovery;
+    use pplx_space_sandbox_store::restore_source::{self, SuspendRestoreSnapshot};
+    use pplx_space_sandbox_store::suspend::record_committed_artifact;
+    use pplx_space_sandbox_store::sweeper;
     use pplx_space_sandbox_store::wake::record_pod_node_placement;
+    use pplx_space_sandbox_teardown::direct::observed_publication::{
+        PublishedObservedState, write_published_observed_states,
+    };
     use pplx_space_snapshot_model::{
         ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
     };
     use pplx_space_snapshot_store as snapshot_store;
     use pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location;
+    use pplx_space_snapshot_store::upload::finalize_attempt;
     use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact, delete_snapshot_catalog};
     use pplx_space_sql_locator::sql;
     use pplx_space_test_env::TestResult;
@@ -584,7 +726,7 @@ mod postgres_backed {
     use uuid::Uuid;
 
     use super::*;
-    use crate::lifecycle_writer_test_support::relabel;
+    use crate::lifecycle_writer_test_support::{relabel, relabel_on};
     use crate::lost_started_sandboxes::store::LostStartedDbStore;
 
     const NODE_NAME: &str = "ip-10-9-8-7.ec2.internal";
@@ -922,7 +1064,10 @@ mod postgres_backed {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].source_node, SourceNode::RowDeleted);
 
-        assert!(store.mark_lost(&candidates[0]).await?);
+        assert_eq!(
+            store.mark_lost(&candidates[0]).await?,
+            LostDisposition::Failed
+        );
         assert_eq!(
             sandbox_state(&db.pool, seeded.sandbox_id).await?,
             ("failed".to_string(), None, 0)
@@ -998,7 +1143,10 @@ mod postgres_backed {
         .await?;
         let candidates = listed(&store).await?;
         assert_eq!(candidates.len(), 1);
-        assert!(store.mark_lost(&candidates[0]).await?);
+        assert_eq!(
+            store.mark_lost(&candidates[0]).await?,
+            LostDisposition::Failed
+        );
         let state = snapshot_store::get(&db.pool, dead)
             .await?
             .expect("snapshot row")
@@ -1019,7 +1167,7 @@ mod postgres_backed {
         // A wake re-armed the execution after the scan.
         rearm(&db.pool, seeded.sandbox_id, 7).await?;
 
-        assert!(!store.mark_lost(&candidate).await?);
+        assert_eq!(store.mark_lost(&candidate).await?, LostDisposition::Refused);
         assert_eq!(
             sandbox_state(&db.pool, seeded.sandbox_id).await?.0,
             "started"
@@ -1039,14 +1187,17 @@ mod postgres_backed {
         // A same-name replacement registered after the EC2 lookup.
         register_k8s_worker(&db.pool, seeded.node_id, NODE_NAME, "replacement-uid").await?;
 
-        assert!(!store.mark_lost(&candidate).await?);
+        assert_eq!(store.mark_lost(&candidate).await?, LostDisposition::Refused);
 
         // And a node row that reappeared refuses a deleted-row candidate.
         let deleted_row = LostCandidate {
             source_node: SourceNode::RowDeleted,
             ..candidate.clone()
         };
-        assert!(!store.mark_lost(&deleted_row).await?);
+        assert_eq!(
+            store.mark_lost(&deleted_row).await?,
+            LostDisposition::Refused
+        );
         assert_eq!(
             sandbox_state(&db.pool, seeded.sandbox_id).await?.0,
             "started"
@@ -1094,8 +1245,9 @@ mod postgres_backed {
             ("creating", "1 day", None),
         ] {
             let snapshot = insert_snapshot(&db.pool, seeded.sandbox_id, state, age, source).await?;
-            assert!(
-                !store.mark_lost(&candidate).await?,
+            assert_eq!(
+                store.mark_lost(&candidate).await?,
+                LostDisposition::Refused,
                 "{state} snapshot aged {age} from {source:?} must refuse the flip"
             );
             delete_snapshot_catalog(&mut *db.pool.acquire().await?, snapshot).await?;
@@ -1146,7 +1298,11 @@ mod postgres_backed {
                     (None, None, Some("another-node"))
                 }
             };
-            assert!(!store.mark_lost(&candidate).await?, "{pod_column}");
+            assert_eq!(
+                store.mark_lost(&candidate).await?,
+                LostDisposition::Refused,
+                "{pod_column}"
+            );
             assert!(listed(&store).await?.is_empty(), "{pod_column}");
             // The pod is found absent and forgotten.
             let cleared = clear_absent_recovery_pod(
@@ -1167,12 +1323,12 @@ mod postgres_backed {
         // A wake that replaced the execution with a new generation refuses.
         finish_active(&db.pool, seeded.sandbox_id, "recovery_failed").await?;
         insert_failed_recovery(&db.pool, seeded.sandbox_id, 8).await?;
-        assert!(!store.mark_lost(&candidate).await?);
+        assert_eq!(store.mark_lost(&candidate).await?, LostDisposition::Refused);
 
         // The rescanned candidate carries the new generation and flips.
         let rescanned = listed(&store).await?.remove(0);
         assert_eq!(rescanned.generation, 8);
-        assert!(store.mark_lost(&rescanned).await?);
+        assert_eq!(store.mark_lost(&rescanned).await?, LostDisposition::Failed);
         assert_eq!(
             sandbox_state(&db.pool, seeded.sandbox_id).await?,
             ("failed".to_string(), None, 0)
@@ -1216,7 +1372,11 @@ mod postgres_backed {
                 }
                 _ => relabel(&db.pool, seeded.sandbox_id, SandboxLifecycle::Suspending).await?,
             }
-            assert!(!store.mark_lost(&candidate).await?, "{change}");
+            assert_eq!(
+                store.mark_lost(&candidate).await?,
+                LostDisposition::Refused,
+                "{change}"
+            );
             match change {
                 "moved to another node" => {
                     record_created_placement(&db.pool, seeded.sandbox_id, seeded.node_id).await?;
@@ -1230,7 +1390,7 @@ mod postgres_backed {
             }
         }
 
-        assert!(store.mark_lost(&candidate).await?);
+        assert_eq!(store.mark_lost(&candidate).await?, LostDisposition::Failed);
         Ok(())
     }
 
@@ -1275,6 +1435,582 @@ mod postgres_backed {
             }
         }
         assert_eq!(listed(&store).await?.len(), 1);
+        Ok(())
+    }
+
+    /// Point the sandbox's marker at its newest snapshot, the shape a
+    /// `started` row has after it woke from that suspend: the suspend records
+    /// the artifact it committed, and the wake puts the row back in `started`.
+    async fn mark_newest_snapshot_current(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+        let (artifact_id, artifact_kind): (Uuid, String) = sqlx::query_as(sql!(
+            "SELECT local_artifact_id, artifact_kind
+               FROM snapshots
+              WHERE sandbox_id = $1
+              ORDER BY timestamp DESC
+              LIMIT 1"
+        ))
+        .bind(sandbox_id)
+        .fetch_one(pool)
+        .await?;
+        let mut tx = pool.begin().await?;
+        relabel_on(&mut tx, sandbox_id, SandboxLifecycle::Suspending).await?;
+        if !record_committed_artifact(
+            &mut *tx,
+            sandbox_id,
+            LocalArtifactId::from_uuid(artifact_id),
+            artifact_kind.parse::<ArtifactKind>()?,
+        )
+        .await?
+        {
+            return Err("the committed artifact matched no suspending row".into());
+        }
+        relabel_on(&mut tx, sandbox_id, SandboxLifecycle::Started).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Publish a fresh, reachable status for `node_id`, as its node-state
+    /// publication does.
+    async fn publish_node_status(pool: &PgPool, node_id: NodeId) -> TestResult {
+        upsert_from_publish(
+            pool,
+            &NodeStatusPublication {
+                node_id,
+                reported_window_secs: Some(60.0),
+                scheduling_status: Some("ready"),
+                scheduling_reason: None,
+                network_slots_ready: None,
+                network_pool_min_ready: None,
+                network_slots_degraded: None,
+                network_slots_quarantined: None,
+                network_slots_total: None,
+                network_slots_leased: None,
+                network_pool_max_slots: None,
+                node_ctl: None,
+                stamps_sandbox_inventory_pruned_at: false,
+                local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+                execution_inventory_status: None,
+                execution_policy: None,
+                default_window_secs: 60.0,
+                environment_refs: EnvironmentRefsWrite::Preserve,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Publish `sandbox_id` as `running` from `node_id`, the node it's placed
+    /// on, as a node's state publication does.
+    async fn publish_running(pool: &PgPool, node_id: NodeId, sandbox_id: SandboxId) -> TestResult {
+        let accepted = write_published_observed_states(
+            pool,
+            node_id,
+            &[PublishedObservedState {
+                sandbox_id,
+                status: Some("running"),
+                state_changed_at: None,
+                template: None,
+                runtime: None,
+                spaced_version: None,
+                runtime_version: None,
+                guest_os: None,
+                guest_arch: None,
+                state_format_name: None,
+                state_format_version: None,
+                execution_metadata: None,
+                pid: None,
+                namespace: None,
+                uptime: None,
+                sandbox_owner: None,
+                sandbox_user: None,
+                image_hash: None,
+                snapshots_enabled: false,
+                pool_template: None,
+                failure_reason: None,
+                observed_created_at: None,
+                network_tx_bytes: None,
+                network_rx_bytes: None,
+                disk_usage_bytes: None,
+                auto_lifecycle_authority: None,
+            }],
+        )
+        .await?;
+        if accepted.len() != 1 {
+            return Err("the publication was refused".into());
+        }
+        Ok(())
+    }
+
+    async fn rollback_state(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+    ) -> TestResult<(String, String, Option<NodeId>, Option<NodeId>, bool)> {
+        Ok(sqlx::query_as(sql!(
+            "SELECT lifecycle, placement, active_node_id, target_node_id,
+                    current_local_artifact_id IS NOT NULL
+               FROM sandboxes
+              WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    type Clocks = (
+        Option<time::OffsetDateTime>,
+        Option<time::OffsetDateTime>,
+        Option<time::OffsetDateTime>,
+    );
+
+    /// `last_command_at`, `last_access_at` and `last_used_at`.
+    async fn activity_clocks(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Clocks> {
+        Ok(sqlx::query_as(sql!(
+            "SELECT last_command_at, last_access_at, last_used_at
+               FROM sandboxes WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn p12_durable_marker_suspend_rolls_back_and_resets_activity_clocks() -> TestResult {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        // The stuck shape, but the stale ready snapshot is the suspend the
+        // sandbox woke from: the node took an hour of activity with it, and
+        // everything before that is still in object storage.
+        let seeded = seed_stuck(&db.pool, true).await?;
+        mark_newest_snapshot_current(&db.pool, seeded.sandbox_id).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET last_used_at = NOW() - INTERVAL '30 minutes' WHERE id = $1"
+        ))
+        .bind(seeded.sandbox_id)
+        .execute(&db.pool)
+        .await?;
+        let (_, _, used_before) = activity_clocks(&db.pool, seeded.sandbox_id).await?;
+        let store = LostStartedDbStore::new(db.pool.clone());
+
+        let report = Reconciler::new(config(), store, Arc::new(FakeLookup::default()), presence())
+            .tick()
+            .await;
+
+        assert_eq!((report.rolled_back, report.marked_lost), (1, 0));
+        assert_eq!(
+            rollback_state(&db.pool, seeded.sandbox_id).await?,
+            (
+                "suspended".to_string(),
+                "unplaced".to_string(),
+                None,
+                None,
+                true
+            ),
+            "suspended and unplaced, with the marker kept for the next restore"
+        );
+        let (state, active, terminated): (String, bool, bool) = sqlx::query_as(sql!(
+            "SELECT state, active, terminated_at IS NOT NULL
+               FROM sandbox_k8s_executions
+              WHERE sandbox_id = $1 AND generation = 7"
+        ))
+        .bind(seeded.sandbox_id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            (state.as_str(), active, terminated),
+            ("suspended", false, true)
+        );
+
+        // Both activity clocks now sit at the marker snapshot; last_used_at,
+        // which idle timers read, is untouched.
+        let (marker_timestamp,): (time::OffsetDateTime,) = sqlx::query_as(sql!(
+            "SELECT sn.timestamp
+               FROM snapshots sn
+               JOIN sandboxes s ON s.id = sn.sandbox_id
+              WHERE s.id = $1
+                AND sn.local_artifact_id = s.current_local_artifact_id"
+        ))
+        .bind(seeded.sandbox_id)
+        .fetch_one(&db.pool)
+        .await?;
+        let (command, access, used_after) = activity_clocks(&db.pool, seeded.sandbox_id).await?;
+        assert_eq!(command, Some(marker_timestamp));
+        assert_eq!(access, Some(marker_timestamp));
+        assert_eq!(used_after, used_before);
+
+        // Re-woken from the marker, then its pod is lost before any new
+        // activity lands: started recovery must find the marker as a restore
+        // source instead of refusing it as stale again.
+        place_on(&db.pool, seeded.sandbox_id, seeded.node_id).await?;
+        relabel(&db.pool, seeded.sandbox_id, SandboxLifecycle::Started).await?;
+        let absent = pplx_space_sandbox_portability::started_restore_source_absent("s", "$2");
+        let query = format!("SELECT {absent} FROM sandboxes s WHERE s.id = $1");
+        let (source_absent,): (bool,) = sqlx::query_as(sqlx::AssertSqlSafe(sql!(query.as_str())))
+            .bind(seeded.sandbox_id)
+            .bind(
+                pplx_space_sandbox_store::lost::DEAD_UPLOAD_SETTLE
+                    .as_secs()
+                    .cast_signed(),
+            )
+            .fetch_one(&db.pool)
+            .await?;
+        assert!(
+            !source_absent,
+            "the marker covers the reset clocks, so started recovery restores it"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn p16_a_source_node_still_reporting_defers_both_outcomes() -> TestResult {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        // Gone by every absence check, but the node's own status publication,
+        // then its observed-state report of the sandbox, is fresh. Each defers
+        // the row untouched; once both are older than the grace, the row
+        // settles as before: rolled back with a marker, failed without.
+        for with_marker in [false, true] {
+            let seeded = seed_stuck(&db.pool, true).await?;
+            if with_marker {
+                mark_newest_snapshot_current(&db.pool, seeded.sandbox_id).await?;
+            }
+            publish_node_status(&db.pool, seeded.node_id).await?;
+            let tick = || {
+                let store = LostStartedDbStore::new(db.pool.clone());
+                Reconciler::new(config(), store, Arc::new(FakeLookup::default()), presence())
+            };
+
+            let report = tick().tick().await;
+            assert_eq!(
+                (
+                    report.source_reporting,
+                    report.rolled_back,
+                    report.marked_lost
+                ),
+                (1, 0, 0)
+            );
+            assert_eq!(
+                sandbox_state(&db.pool, seeded.sandbox_id).await?,
+                ("started".to_string(), Some(seeded.node_id), 1),
+                "a fresh node status leaves the row untouched"
+            );
+
+            sqlx::query(sql!(
+                "UPDATE node_status_snapshots SET observed_at = NOW() - INTERVAL '601 seconds'
+                  WHERE node_id = $1"
+            ))
+            .bind(seeded.node_id)
+            .execute(&db.pool)
+            .await?;
+            publish_running(&db.pool, seeded.node_id, seeded.sandbox_id).await?;
+            let report = tick().tick().await;
+            assert_eq!(
+                (
+                    report.source_reporting,
+                    report.rolled_back,
+                    report.marked_lost
+                ),
+                (1, 0, 0)
+            );
+            assert_eq!(
+                sandbox_state(&db.pool, seeded.sandbox_id).await?,
+                ("started".to_string(), Some(seeded.node_id), 1),
+                "a fresh observed state leaves the row untouched"
+            );
+
+            sqlx::query(sql!(
+                "UPDATE sandbox_observed_states SET observed_at = NOW() - INTERVAL '601 seconds'
+                  WHERE sandbox_id = $1"
+            ))
+            .bind(seeded.sandbox_id)
+            .execute(&db.pool)
+            .await?;
+            let report = tick().tick().await;
+            let settled = sandbox_state(&db.pool, seeded.sandbox_id).await?;
+            if with_marker {
+                assert_eq!((report.rolled_back, report.marked_lost), (1, 0));
+                assert_eq!(settled, ("suspended".to_string(), None, 0));
+            } else {
+                assert_eq!((report.rolled_back, report.marked_lost), (0, 1));
+                assert_eq!(settled, ("failed".to_string(), None, 0));
+            }
+            assert_eq!(report.source_reporting, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn p15_rollback_needs_proof_the_source_node_is_gone() -> TestResult {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        // A row the rollback would accept, on a node the lookup reports live,
+        // then on one whose lookup fails: neither is proof the node's newer
+        // local state is gone, so neither may roll back.
+        let seeded = seed_stuck(&db.pool, true).await?;
+        mark_newest_snapshot_current(&db.pool, seeded.sandbox_id).await?;
+        for lookup in [
+            FakeLookup::default().live(NODE_NAME),
+            FakeLookup::default().with(NODE_NAME, Err("throttled".to_string())),
+        ] {
+            let store = LostStartedDbStore::new(db.pool.clone());
+            let report = Reconciler::new(config(), store, Arc::new(lookup), presence())
+                .tick()
+                .await;
+
+            assert_eq!((report.rolled_back, report.marked_lost), (0, 0));
+            assert_eq!(
+                sandbox_state(&db.pool, seeded.sandbox_id).await?,
+                ("started".to_string(), Some(seeded.node_id), 1),
+                "an unproven node loss leaves the sandbox started and retryable"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn p13_newer_live_snapshot_refuses_the_rollback_but_a_dead_upload_does_not() -> TestResult
+    {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+
+        // A dead upload from the gone node, quiet past the settle window and
+        // newer than the marker, is failed first and doesn't block.
+        let dead_upload = seed_stuck(&db.pool, true).await?;
+        mark_newest_snapshot_current(&db.pool, dead_upload.sandbox_id).await?;
+        insert_snapshot(
+            &db.pool,
+            dead_upload.sandbox_id,
+            "creating",
+            "90 minutes",
+            Some(dead_upload.node_id),
+        )
+        .await?;
+        // An upload that had already failed before the loss, with a storage
+        // location, and a failed row older than the marker.
+        let (_, earlier_failure_location) = insert_located_snapshot(
+            &db.pool,
+            dead_upload.sandbox_id,
+            "failed",
+            "100 minutes",
+            None,
+        )
+        .await?;
+        let older_failure =
+            insert_snapshot(&db.pool, dead_upload.sandbox_id, "failed", "3 hours", None).await?;
+        let store = LostStartedDbStore::new(db.pool.clone());
+        let candidate = listed(&store)
+            .await?
+            .into_iter()
+            .find(|candidate| candidate.sandbox_id == dead_upload.sandbox_id)
+            .expect("the dead upload doesn't hide the candidate");
+        assert!(matches!(
+            store.mark_lost(&candidate).await?,
+            LostDisposition::RolledBack(_)
+        ));
+
+        // The rollback keeps both newer `failed` rows, the dead upload it
+        // failed and the earlier failure with its location, so their public
+        // ids still read with their failure.
+        let (newer_failed, older_kept): (i64, bool) = sqlx::query_as(sql!(
+            "SELECT COUNT(*) FILTER (WHERE sn.timestamp > NOW() - INTERVAL '2 hours'
+                                       AND sn.state = 'failed'),
+                    BOOL_OR(sn.id = $2)
+               FROM snapshots sn
+              WHERE sn.sandbox_id = $1"
+        ))
+        .bind(dead_upload.sandbox_id)
+        .bind(older_failure)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(newer_failed, 2, "the newer failed rows stay");
+        assert!(older_kept, "a failed row older than the marker stays");
+        let attached: bool = sqlx::query_scalar(sql!(
+            "SELECT snapshot_id IS NOT NULL AND orphaned_at IS NULL
+               FROM snapshot_storage_locations
+              WHERE id = $1"
+        ))
+        .bind(earlier_failure_location)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(attached, "the failed row keeps its location");
+
+        // Before the wake's claim, the suspended selector picks the marker by
+        // identity, past both.
+        let marker_uri: Option<String> = Some(
+            sqlx::query_scalar(sql!(
+                "SELECT l.storage_connection_string
+                   FROM sandboxes s
+                   JOIN snapshots sn
+                     ON sn.sandbox_id = s.id
+                    AND sn.local_artifact_id = s.current_local_artifact_id
+                   JOIN snapshot_storage_locations l ON l.snapshot_id = sn.id
+                  WHERE s.id = $1"
+            ))
+            .bind(dead_upload.sandbox_id)
+            .fetch_one(&db.pool)
+            .await?,
+        );
+        let selected = |snapshot| {
+            restore_source::suspend_restore_storage_uri(&db.pool, dead_upload.sandbox_id, snapshot)
+        };
+        assert_eq!(
+            selected(SuspendRestoreSnapshot::PlacementFresh).await?,
+            marker_uri,
+            "the suspended selector picks the marker"
+        );
+
+        // The wake claims the row `restoring` and re-reads it, so its first
+        // restore, like the retry of an interrupted one, selects through the
+        // restoring retry selector, which accepts the marker past both
+        // `failed` rows too.
+        relabel(
+            &db.pool,
+            dead_upload.sandbox_id,
+            SandboxLifecycle::Restoring,
+        )
+        .await?;
+        assert_eq!(
+            selected(SuspendRestoreSnapshot::RestoreRetrySource).await?,
+            marker_uri,
+            "the first restore and its retry select the marker"
+        );
+        let current = restore_retry_source_snapshot_is_current("s", "sn");
+        let retry_accepts_marker: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM sandboxes s
+                   JOIN snapshots sn ON sn.sandbox_id = s.id
+                  WHERE s.id = $1
+                    AND sn.state = 'ready'
+                    AND sn.local_artifact_id = s.current_local_artifact_id
+                    AND {current}
+             )"
+        )))
+        .bind(dead_upload.sandbox_id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(
+            retry_accepts_marker,
+            "the restoring retry's source check accepts the marker"
+        );
+        // Aged, the sweeper never fails it as unrestorable, and lists it for
+        // the revert to `suspended` with a source.
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET lifecycle_changed_at = NOW() - INTERVAL '30 minutes',
+                    placement_changed_at = NOW() - INTERVAL '30 minutes'
+              WHERE id = $1"
+        ))
+        .bind(dead_upload.sandbox_id)
+        .execute(&db.pool)
+        .await?;
+        let age = PositiveDuration::new_panic(std::time::Duration::from_secs(60));
+        let unrestorable = sweeper::list_unrestorable_restoring(&db.pool, "k8s", age, 1000).await?;
+        assert!(
+            unrestorable
+                .iter()
+                .all(|row| row.id != dead_upload.sandbox_id),
+            "the unrestorable sweep doesn't select it"
+        );
+        let aged = sweeper::list_aged_transient(
+            &db.pool,
+            "k8s",
+            SandboxLifecycle::Restoring,
+            age,
+            1000,
+            None,
+        )
+        .await?;
+        assert!(
+            aged.iter()
+                .any(|row| row.id == dead_upload.sandbox_id && row.ready_snapshot),
+            "the aged restoring revert selects it with a source"
+        );
+
+        // A newer `creating` row of another artifact from before the claim
+        // still defers the retry, as before.
+        let newer = insert_snapshot(
+            &db.pool,
+            dead_upload.sandbox_id,
+            "creating",
+            "80 minutes",
+            None,
+        )
+        .await?;
+        assert_eq!(
+            selected(SuspendRestoreSnapshot::RestoreRetrySource).await?,
+            None,
+            "a newer creating row defers the retry"
+        );
+        // Once it is `ready` the retry selects it, not the marker, as before.
+        if finalize_attempt(&db.pool, newer, SnapshotState::Ready, None, None)
+            .await?
+            .is_none()
+        {
+            return Err("the newer upload matched no creating row".into());
+        }
+        assert_eq!(
+            selected(SuspendRestoreSnapshot::RestoreRetrySource).await?,
+            Some(format!("s3://bucket/snapshot-{newer}?region=us-east-1")),
+            "a newer ready row supersedes the marker"
+        );
+
+        // A newer ready snapshot that still predates the activity names
+        // bytes newer than the marker; the rollback must not skip over them,
+        // so the give-up falls back to failing the sandbox.
+        let newer_ready = seed_stuck(&db.pool, false).await?;
+        mark_newest_snapshot_current(&db.pool, newer_ready.sandbox_id).await?;
+        insert_snapshot(
+            &db.pool,
+            newer_ready.sandbox_id,
+            "ready",
+            "90 minutes",
+            None,
+        )
+        .await?;
+        let candidate = listed(&store)
+            .await?
+            .into_iter()
+            .find(|candidate| candidate.sandbox_id == newer_ready.sandbox_id)
+            .expect("listed");
+        assert_eq!(store.mark_lost(&candidate).await?, LostDisposition::Failed);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn p14_marker_without_a_durable_copy_ends_lost() -> TestResult {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        let seeded = seed_stuck(&db.pool, false).await?;
+        mark_newest_snapshot_current(&db.pool, seeded.sandbox_id).await?;
+        let locations: Vec<(Uuid, Uuid)> = sqlx::query_as(sql!(
+            "SELECT l.snapshot_id, l.id
+               FROM snapshot_storage_locations l
+               JOIN snapshots sn ON sn.id = l.snapshot_id
+              WHERE sn.sandbox_id = $1"
+        ))
+        .bind(seeded.sandbox_id)
+        .fetch_all(&db.pool)
+        .await?;
+        for (snapshot_id, location_id) in locations {
+            if !orphan_fork_copy_location(&db.pool, SnapshotId::from_uuid(snapshot_id), location_id)
+                .await?
+            {
+                return Err("the location was not orphaned".into());
+            }
+        }
+        let store = LostStartedDbStore::new(db.pool.clone());
+        let candidate = listed(&store).await?.remove(0);
+
+        assert_eq!(store.mark_lost(&candidate).await?, LostDisposition::Failed);
+        assert_eq!(
+            sandbox_state(&db.pool, seeded.sandbox_id).await?,
+            ("failed".to_string(), None, 0)
+        );
         Ok(())
     }
 }

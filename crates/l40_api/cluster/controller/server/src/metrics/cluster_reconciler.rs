@@ -48,7 +48,7 @@ use pplx_space_snapshot_model::SnapshotId;
 use std::fmt;
 use std::time::Instant;
 
-use pplx_space_metrics_emit::{counter, elapsed_ms, tag, timing_ms};
+use pplx_space_metrics_emit::{counter, distribution, elapsed_ms, tag, timing_ms};
 
 /// The reconciler loop emitting the metric; the `loop` tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,13 +429,17 @@ pub enum LostStartedOutcome {
     /// The source node is confirmed gone and no snapshot can restore the
     /// sandbox without rolling it back: CAS'd to `failed`.
     GaveUpSourceNodeGone,
+    /// The source node is confirmed gone and the suspend the sandbox last
+    /// woke from is still durable: CAS'd back to `suspended` on it, losing
+    /// only the activity since that snapshot.
+    RolledBackSourceNodeGone,
     /// Left alone: the source node's instance is still live
     /// (`reason:source_node_live`).
     Skipped,
     /// Left alone this tick: the source node can't be checked
     /// (`reason:source_node_unverifiable`, `reason:kube_membership_unknown`,
-    /// `reason:kube_absence_settling`)
-    /// or a lookup failed (`reason:instance_lookup_failed`,
+    /// `reason:kube_absence_settling`), the node still reports
+    /// (`reason:source_node_reporting`), or a lookup failed (`reason:instance_lookup_failed`,
     /// `reason:kube_node_lookup_failed`).
     Deferred,
     CasLost,
@@ -446,6 +450,7 @@ impl LostStartedOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::GaveUpSourceNodeGone => "gave_up_source_node_gone",
+            Self::RolledBackSourceNodeGone => "rolled_back_source_node_gone",
             Self::Skipped => OUTCOME_SKIPPED,
             Self::Deferred => OUTCOME_DEFERRED,
             Self::CasLost => OUTCOME_CAS_LOST,
@@ -456,6 +461,7 @@ impl LostStartedOutcome {
     fn to_lifecycle(self) -> Option<&'static str> {
         match self {
             Self::GaveUpSourceNodeGone => Some(LIFECYCLE_FAILED),
+            Self::RolledBackSourceNodeGone => Some(LIFECYCLE_SUSPENDED),
             Self::Skipped | Self::Deferred | Self::CasLost | Self::Error => None,
         }
     }
@@ -903,6 +909,31 @@ impl OutcomeEvent {
         event
     }
 
+    /// A lost `started` sandbox rolled back to the suspend it last woke from
+    /// (`restore_mode:stale_after_node_loss`). `lost_window_secs` is the
+    /// activity after that snapshot that died with the node (`None` when the
+    /// sandbox had no activity clocks), `snapshot_age_secs` how old the
+    /// snapshot was at rollback. Both are distributions so their tails are
+    /// visible, not only the count.
+    pub fn stale_restore_after_node_loss(lost_window_secs: Option<u64>, snapshot_age_secs: u64) {
+        let tags = [
+            tag("loop", Loop::LostStartedSandboxes.as_str()),
+            tag("restore_mode", "stale_after_node_loss"),
+        ];
+        if let Some(lost_window_secs) = lost_window_secs {
+            distribution(
+                "cluster_reconciler.stale_restore.lost_window_secs",
+                lost_window_secs as f64,
+                &tags,
+            );
+        }
+        distribution(
+            "cluster_reconciler.stale_restore.snapshot_age_secs",
+            snapshot_age_secs as f64,
+            &tags,
+        );
+    }
+
     pub fn lost_started_sandbox(outcome: LostStartedOutcome) -> Self {
         let mut event = Self::new(Loop::LostStartedSandboxes, Sweep::Main, outcome.as_str());
         event.mode = Some(Mode::Live);
@@ -1124,6 +1155,23 @@ pub fn scanned(loop_: Loop, count: u64) {
         r#loop = loop_.as_str(),
         count,
         "reconciler scanned"
+    );
+}
+
+/// One sink call `lost_started_sandboxes` skipped: the candidate scan
+/// (`stage:scan`, the whole tick does nothing) or one give-up
+/// (`stage:give_up`, retried on the next sweep), because Postgres cancelled
+/// it or it ran past its deadline (`reason:timeout`), a lock wait ran past
+/// `lock_timeout` (`reason:lock_timeout`), or it failed (`reason:error`).
+pub fn lost_started_skipped(stage: &str, reason: &str) {
+    counter(
+        "cluster_reconciler.lost_started.skipped",
+        1,
+        &[
+            tag("loop", Loop::LostStartedSandboxes.as_str()),
+            tag("stage", stage),
+            tag("reason", reason),
+        ],
     );
 }
 
