@@ -529,6 +529,7 @@ async fn do_create_from_base(
                 target_state: 0,
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
+                suspend_restore_storage_class: None,
                 route_identity: None,
             })
             .await?;
@@ -643,6 +644,7 @@ async fn do_clone_and_start(
                 target_state: 0,
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
+                suspend_restore_storage_class: None,
                 route_identity: None,
             })
             .await?;

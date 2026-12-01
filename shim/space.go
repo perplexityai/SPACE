@@ -79,6 +79,7 @@ const (
 	sandboxTeardownProtocolDurableSuspend        = "generation-suspend-v1"
 	sandboxSuspendRestoreStorageURIAnnotation    = "space.pplx.net/suspend-restore-storage-uri"
 	sandboxSuspendRestoreSourceNodeAnnotation    = "space.pplx.net/suspend-restore-source-node"
+	sandboxSuspendRestoreStorageClassAnnotation  = "space.pplx.net/suspend-restore-storage-class"
 	sandboxArtifactRestoreAsNewAnnotation        = "space.pplx.net/fork-disk-restore"
 	sandboxStoppedMaterializationArtifactID      = "space.pplx.net/stopped-materialization-artifact-id"
 	sandboxDiskMibAnnotation                     = "space.pplx.net/disk-mib"
@@ -536,15 +537,16 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			attribute.String("restore_mode", restoreMode),
 		)
 		startRequest := &pb.StartRequest{
-			SandboxId:                sbxID,
-			Vcpu:                     sandboxVCPU,
-			MemoryMib:                sandboxMemoryMiB,
-			Checkpoint:               sandboxCheckpoint,
-			Blocking:                 false,
-			NetnsPath:                ptr(netnsPath),
-			SuspendRestoreStorageUri: spec.sandboxSuspendRestoreStorageURI(),
-			SuspendRestoreSourceNode: spec.sandboxSuspendRestoreSourceNode(),
-			RestoreArtifactAsNew:     artifactRestore,
+			SandboxId:                  sbxID,
+			Vcpu:                       sandboxVCPU,
+			MemoryMib:                  sandboxMemoryMiB,
+			Checkpoint:                 sandboxCheckpoint,
+			Blocking:                   false,
+			NetnsPath:                  ptr(netnsPath),
+			SuspendRestoreStorageUri:   spec.sandboxSuspendRestoreStorageURI(),
+			SuspendRestoreSourceNode:   spec.sandboxSuspendRestoreSourceNode(),
+			SuspendRestoreStorageClass: spec.sandboxSuspendRestoreStorageClass(),
+			RestoreArtifactAsNew:       artifactRestore,
 			RouteIdentity: routeIdentity(
 				sandboxRouteGeneration,
 				sandboxCurrentNodeID,
@@ -2522,6 +2524,19 @@ func (s *ociSpec) sandboxSuspendRestoreStorageURI() *string {
 		return nil
 	}
 	return ptr(value)
+}
+
+// sandboxSuspendRestoreStorageClass only tags restore metrics, so a missing or
+// unrecognized value is left unset and reported as unclassified.
+func (s *ociSpec) sandboxSuspendRestoreStorageClass() *pb.ForkDiskStorageClass {
+	switch strings.TrimSpace(s.Annotations[sandboxSuspendRestoreStorageClassAnnotation]) {
+	case "hot":
+		return pb.ForkDiskStorageClass_FORK_DISK_STORAGE_CLASS_HOT.Enum()
+	case "cold":
+		return pb.ForkDiskStorageClass_FORK_DISK_STORAGE_CLASS_COLD.Enum()
+	default:
+		return nil
+	}
 }
 
 func (s *ociSpec) sandboxStoppedMaterializationArtifactID() string {

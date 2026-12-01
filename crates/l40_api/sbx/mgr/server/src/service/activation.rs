@@ -144,6 +144,9 @@ impl WakeStartConfig {
             suspend_restore_source_node: restore_from_suspend
                 .then(|| self.suspend_restore_source_node.clone())
                 .flatten(),
+            suspend_restore_storage_class: restore_from_suspend
+                .then_some(self.suspend_restore_storage_class)
+                .flatten(),
             expected_local_artifact_id: restore_from_suspend
                 .then(|| self.expected_local_artifact_id.clone())
                 .flatten(),

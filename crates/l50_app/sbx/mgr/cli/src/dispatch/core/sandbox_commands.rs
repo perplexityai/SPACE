@@ -265,6 +265,7 @@ fn local_start_request(
         target_state: 0,
         suspend_restore_storage_uri: None,
         suspend_restore_source_node: None,
+        suspend_restore_storage_class: None,
         route_identity: None,
     }
 }

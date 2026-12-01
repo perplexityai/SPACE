@@ -9958,6 +9958,7 @@ pub(crate) mod service_tests {
             target_state: 0,
             suspend_restore_storage_uri: None,
             suspend_restore_source_node: None,
+            suspend_restore_storage_class: None,
             route_identity,
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
@@ -23139,6 +23140,7 @@ pub(crate) mod service_tests {
             target_state: 0,
             suspend_restore_storage_uri: None,
             suspend_restore_source_node: None,
+            suspend_restore_storage_class: None,
             route_identity: None,
         };
         assert_eq!(

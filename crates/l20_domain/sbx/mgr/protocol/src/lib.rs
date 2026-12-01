@@ -274,6 +274,7 @@ pub fn direct_restore_start_request(
         target_state: 0,
         suspend_restore_storage_uri,
         suspend_restore_source_node,
+        suspend_restore_storage_class: None,
         route_identity: None,
     }
 }

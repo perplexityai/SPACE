@@ -165,6 +165,7 @@ func runtimeUpgradeRequest(start *pb.StartRequest, intent *runtimeUpgradeIntent)
 	start.Checkpoint = nil
 	start.SuspendRestoreStorageUri = nil
 	start.SuspendRestoreSourceNode = nil
+	start.SuspendRestoreStorageClass = nil
 	start.RestoreArtifactAsNew = nil
 	start.ExpectedLocalArtifactId = nil
 	start.TargetState = pb.WakeTargetState_WAKE_TARGET_STATE_UNSPECIFIED

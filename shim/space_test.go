@@ -537,6 +537,18 @@ func TestSandboxSuspendRestoreStorageURI(t *testing.T) {
 	}
 }
 
+// The class only tags restore metrics: a named class reaches sbx-manager, and
+// an absent one (an older control plane) leaves the field unset.
+func TestSandboxSuspendRestoreStorageClass(t *testing.T) {
+	cold := &ociSpec{Annotations: map[string]string{sandboxSuspendRestoreStorageClassAnnotation: "cold"}}
+	if got := cold.sandboxSuspendRestoreStorageClass(); got == nil || *got != pb.ForkDiskStorageClass_FORK_DISK_STORAGE_CLASS_COLD {
+		t.Fatalf("cold annotation = %v, want COLD", got)
+	}
+	if got := (&ociSpec{}).sandboxSuspendRestoreStorageClass(); got != nil {
+		t.Fatalf("absent annotation = %v, want nil", got)
+	}
+}
+
 func TestSandboxArtifactRestoreAsNew(t *testing.T) {
 	const valid = `{"sourceSandboxId":"019f8000-0000-7000-8000-000000000002","artifactSnapshotId":"019f8000-0000-7000-8000-000000000003","targetOwner":"user:019f8000-0000-7000-8000-000000000004"}`
 	// Keep this literal aligned with the annotation emitted by the Rust pod builder.

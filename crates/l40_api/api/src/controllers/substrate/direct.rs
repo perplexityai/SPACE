@@ -4131,6 +4131,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 target_state: 0,
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
+                suspend_restore_storage_class: None,
                 route_identity: Some(start_route_identity),
             })
             .await;
@@ -4285,6 +4286,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 target_state: 0,
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
+                suspend_restore_storage_class: None,
                 route_identity: Some(route_identity),
             })
             .await
