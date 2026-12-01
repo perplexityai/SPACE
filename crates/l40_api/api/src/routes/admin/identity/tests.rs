@@ -548,10 +548,10 @@ async fn insert_org_template(
     Ok(())
 }
 
-/// Each row kind that refuses an organization's delete, of those a release
-/// writes, answers a 409 naming it, and the delete succeeds once it is gone.
-/// Rows whose foreign key cascades, such as API keys, do not block it, and
-/// child organizations are detached.
+/// Each row kind that refuses an organization's delete answers a 409 naming
+/// it, and the delete succeeds once it is gone. Rows whose foreign key
+/// cascades, such as API keys, do not block it, and child organizations are
+/// detached.
 #[tokio::test(flavor = "current_thread")]
 async fn delete_org_answers_conflict_naming_what_still_references_it()
 -> pplx_space_test_env::TestResult {
@@ -665,6 +665,31 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
     // No longer cached, it is removed by a prune with zero retention.
     pplx_space_template_store::templates::prune_deleted(&db.pool, 0, i64::MAX).await?;
 
+    // A snapshot storage location its deleted snapshots left behind, still
+    // encrypted under the org's master key, outlives its sandboxes and blocks
+    // through the master key the org's delete cascades to.
+    let master_key_id =
+        insert_master_key(&db.pool, org_id, KekProvider::InMemory, "delete-test").await?;
+    let location_id =
+        insert_orphaned_encrypted_location(&mut *db.pool.acquire().await?, org_id, master_key_id)
+            .await?;
+    refused_with("org_has_orphaned_snapshot_storage").await?;
+    // While the org still has sandbox rows, the location may be one of
+    // theirs, so they are what the operator removes first.
+    let sandbox_id =
+        pplx_space_db_test_fixtures::insert_suspended_sandbox(&db.pool, org_id, actor.id).await?;
+    assert_eq!(
+        OrgDeleteBlocker::OrphanedSnapshotStorage
+            .refine(&state, org_id)
+            .await?,
+        OrgDeleteBlocker::Sandboxes
+    );
+    delete_sandbox(&db.pool, sandbox_id).await?;
+    if !pplx_space_snapshot_store::orphan_locations::delete_if_orphan(&db.pool, location_id).await?
+    {
+        return Err("the location is gone or no longer an orphan".into());
+    }
+
     let node_group_id = pplx_space_node_model::NodeGroupId::new();
     pplx_space_node_group_store::insert_node_group(
         &db.pool,
@@ -715,11 +740,41 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
     Ok(())
 }
 
+/// A snapshot storage location detached from its snapshot, with its
+/// connection string encrypted under `master_key_id`.
+async fn insert_orphaned_encrypted_location(
+    conn: &mut sqlx::PgConnection,
+    org_id: OrgId,
+    master_key_id: Uuid,
+) -> Result<Uuid, sqlx::Error> {
+    let location_id: Uuid = sqlx::query_scalar(sql!(
+        "INSERT INTO snapshot_storage_locations (storage_connection_string, org_id, orphaned_at)
+         VALUES ('', $1, NOW())
+         RETURNING id"
+    ))
+    .bind(org_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_location_encrypted_fields (
+             snapshot_storage_location_id, org_id, master_key_id, wrapped_dek,
+             storage_connection_string
+         ) VALUES ($1, $2, $3, '\\x00', '\\x00')"
+    ))
+    .bind(location_id)
+    .bind(org_id)
+    .bind(master_key_id)
+    .execute(conn)
+    .await?;
+    Ok(location_id)
+}
+
 /// The blockers the handler does not reach in one request: the managing
-/// organization, which it refuses first, and the volume encryption that
-/// restricts the delete of the master key an organization's delete cascades
-/// to, which the database reports only if it checks it before the sandbox row
-/// itself. Each is classified from the database's own error.
+/// organization, which it refuses first, and the encrypted rows that restrict
+/// the delete of the master key an organization's delete cascades to, which
+/// the database reports only if it checks them before the sandbox or template
+/// row itself. Each is classified from the database's own error, one for each
+/// constraint the classifier maps that restricts a master key's delete.
 #[tokio::test(flavor = "current_thread")]
 async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_test_env::TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
@@ -731,13 +786,14 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
         insert_master_key(&db.pool, org_id, KekProvider::InMemory, "delete-test").await?;
     let sandbox_id =
         pplx_space_db_test_fixtures::insert_suspended_sandbox(&db.pool, org_id, actor.id).await?;
+    let template_name = format!("delete-test-{org_id}");
+    insert_org_template(&db.pool, &template_name, org_id).await?;
+    let delete_master_key = sql!("DELETE FROM org_master_keys WHERE id = $1");
 
-    // No store deletes a master key but the organization delete's cascade, so
-    // the probe deletes it alone to read which constraint restricts it.
     let mut tx = db.pool.begin().await?;
     pplx_space_byok_store::insert_volume_wrap(&mut *tx, sandbox_id, org_id, master_key_id, b"\x00")
         .await?;
-    let error = sqlx::query(sql!("DELETE FROM org_master_keys WHERE id = $1"))
+    let error = sqlx::query(delete_master_key)
         .bind(master_key_id)
         .execute(tx.as_mut())
         .await
@@ -747,6 +803,89 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
         Some(OrgDeleteBlocker::Sandboxes)
     );
     tx.rollback().await?;
+
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(sql!(
+        "INSERT INTO template_encrypted_fields (
+             template_name, org_id, master_key_id, wrapped_dek, network_policy_json
+         ) VALUES ($1, $2, $3, '\\x00', '\\x00')"
+    ))
+    .bind(&template_name)
+    .bind(org_id)
+    .bind(master_key_id)
+    .execute(tx.as_mut())
+    .await?;
+    let error = sqlx::query(delete_master_key)
+        .bind(master_key_id)
+        .execute(tx.as_mut())
+        .await
+        .expect_err("template encrypted fields restrict their master key's delete");
+    assert_eq!(
+        OrgDeleteBlocker::from_delete_error(&DbError::from(error)),
+        Some(OrgDeleteBlocker::Templates)
+    );
+    tx.rollback().await?;
+
+    let mut tx = db.pool.begin().await?;
+    insert_orphaned_encrypted_location(tx.as_mut(), org_id, master_key_id).await?;
+    let error = sqlx::query(delete_master_key)
+        .bind(master_key_id)
+        .execute(tx.as_mut())
+        .await
+        .expect_err("encrypted snapshot storage restricts its master key's delete");
+    assert_eq!(
+        OrgDeleteBlocker::from_delete_error(&DbError::from(error)),
+        Some(OrgDeleteBlocker::OrphanedSnapshotStorage)
+    );
+    tx.rollback().await?;
+
+    let mut tx = db.pool.begin().await?;
+    let release_id = pplx_space_template_release_store::registration::insert_release(
+        &mut *tx,
+        &template_name,
+        "fc",
+        "delete-test",
+        Some(org_id),
+        None,
+    )
+    .await?
+    .ok_or("the release was not registered")?
+    .id;
+    let location_id = pplx_space_template_release_store::registration::insert_storage_location(
+        &mut *tx,
+        release_id,
+        Some(org_id),
+        "",
+    )
+    .await?
+    .ok_or("the release is gone")?
+    .id;
+    sqlx::query(sql!(
+        "INSERT INTO template_release_storage_location_encrypted_fields (
+             template_release_storage_location_id, org_id, master_key_id, wrapped_dek,
+             storage_connection_string
+         ) VALUES ($1, $2, $3, '\\x00', '\\x00')"
+    ))
+    .bind(location_id)
+    .bind(org_id)
+    .bind(master_key_id)
+    .execute(tx.as_mut())
+    .await?;
+    let error = sqlx::query(delete_master_key)
+        .bind(master_key_id)
+        .execute(tx.as_mut())
+        .await
+        .expect_err("encrypted template release storage restricts its master key's delete");
+    assert_eq!(
+        OrgDeleteBlocker::from_delete_error(&DbError::from(error)),
+        Some(OrgDeleteBlocker::Templates)
+    );
+    tx.rollback().await?;
+
+    // The template the probes encrypted fields for goes as an admin delete
+    // removes it, so the organization's delete reaches the cluster row.
+    delete_template(&db.pool, &template_name, &actor).await?;
+    pplx_space_template_store::templates::prune_deleted(&db.pool, 0, i64::MAX).await?;
 
     let mut tx = db.pool.begin().await?;
     pplx_space_sandbox_store::delete::delete_with_dependents(&mut *tx, sandbox_id).await?;
