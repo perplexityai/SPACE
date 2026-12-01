@@ -414,6 +414,171 @@ module "workers_1" {
 }
 ```
 
+## Rehearse on Kind
+
+A local Kind stack can run `scripts/space-rollout-mng.py` end to end against
+its real admin API, its real Kubernetes Nodes and its real cluster-controller,
+with the Kind-only fake EC2 endpoint (`infra/space/kind/fake-ec2`) standing in
+for EKS, Auto Scaling and EC2. Use it to rehearse a change to the script, or
+to the drain path it drives, before the attended rollout on a real cluster. It
+is not a substitute for that rollout.
+
+What it can show:
+
+- the script's EKS, Auto Scaling and EC2 calls and how it reads their answers;
+- its admin API calls and how it reads the real refusals;
+- the cohort-taint check at start-up and the per-node untaint against a real
+  Node;
+- one source worker drained by drain v2 and terminated through the `aws`
+  node-drain terminator, lowering the source group's desired size;
+- where a sandbox woken mid-rollout restores.
+
+What it cannot show: the stock stack has two sandbox workers, so the rehearsal
+is one source worker and one target worker. Raising a node group's desired size
+never adds a Node, so the script never reaches `evacuation_complete`: it needs
+`N + H >= 2` Ready target nodes, and there is one. A run that works ends at
+`waiting_final_target_active` with `target_ready` 1 of `needed` 2. Waves across
+several nodes, AZ spreading, real scaling and termination timing, IAM and API
+limits are not represented.
+
+### Prepare the stack
+
+Use a stack of your own (`scripts/up.sh`); tearing it down afterwards is the
+simplest cleanup. Below, `$CTX` is its kubectl context, and every `kubectl`
+works in the `space` namespace.
+
+1. Check that drain v2 is on (`SPACE_DRAIN_V2_ENABLED=true`, the Kind default)
+   on space-api, space-admin-api and the cluster-controller, and set
+   `SPACE_NODE_DRAIN_TERMINATOR_KIND=aws` on the cluster-controller, so a
+   terminate goes through Auto Scaling.
+2. Pick two sandbox workers: `A` (source) and `B` (target). Give each a fake
+   AWS providerID, `aws:///us-east-1a/i-<17 lowercase hex>`, so its instance
+   has an ID: save the Node's labels, replace `--provider-id=` in
+   `/var/lib/kubelet/kubeadm-flags.env` inside the worker's container, delete
+   the Node, restart the kubelet (`systemctl restart kubelet`), wait for the
+   Node to register again and put the saved labels back. Check that the
+   Node's `spec.providerID` is the fake one before going on.
+3. Label `A` `eks.amazonaws.com/nodegroup=rehearsal-src` and `B`
+   `eks.amazonaws.com/nodegroup=rehearsal-tgt`. Taint and label `B` as the
+   module declares a rollout target:
+   `space.pplx.net/rollout-cohort=c1:NoSchedule` and
+   `space.pplx.net/rollout-cohort=c1`.
+4. Declare the node groups to the fake. A group's instances are the Nodes
+   carrying its label, plus its members. Declare `A`'s instance as a member of
+   the source group: only a member's terminate moves it through Auto Scaling's
+   lifecycle and lowers the group's desired size. `<A-instance>` is the
+   instance ID from step 2:
+
+   ```sh
+   kubectl --context "$CTX" -n space exec -i deployment/space-kind-fake-ec2 -- \
+     space-kind-fake-ec2 groups set <<'JSON'
+   {"cluster": "rehearsal",
+    "groups": [
+      {"name": "rehearsal-src", "asg": "rehearsal-src-asg",
+       "scaling": {"minSize": 1, "desiredSize": 1, "maxSize": 1},
+       "members": [{"instance_id": "<A-instance>", "lifecycle": "InService"}]},
+      {"name": "rehearsal-tgt", "asg": "rehearsal-tgt-asg",
+       "scaling": {"minSize": 1, "desiredSize": 1, "maxSize": 1},
+       "taints": [{"key": "space.pplx.net/rollout-cohort", "value": "c1",
+                   "effect": "NO_SCHEDULE"}]}]}
+   JSON
+   ```
+
+   `groups show` prints the model back. Once the model is set, the fake
+   answers the script's node group calls from it and from the labelled Nodes;
+   reset, it refuses them again.
+
+### Run the script against the fake
+
+The fake's certificate names `fake-ec2`, issued by the stack's internal RPC
+CA. Reach it with a port-forward, and make `fake-ec2` resolve to loopback for
+the script's process only:
+
+```sh
+kubectl --context "$CTX" -n space port-forward svc/fake-ec2 8443:8443 &
+kubectl --context "$CTX" -n space get secret space-internal-rpc-ca \
+  -o jsonpath='{.data.ca\.crt}' | base64 -d > rehearsal-ca.crt
+```
+
+Run the script in a container with host networking and
+`--add-host fake-ec2:127.0.0.1`, with `kubectl` and a kubeconfig holding
+`$CTX` mounted read-only (the script untaints `B` through it), no AWS
+configuration mounted, and only this environment for AWS:
+
+```sh
+AWS_ENDPOINT_URL_EKS=https://fake-ec2:8443
+AWS_ENDPOINT_URL_AUTO_SCALING=https://fake-ec2:8443
+AWS_ENDPOINT_URL_EC2=https://fake-ec2:8443
+AWS_CA_BUNDLE=/rehearsal/rehearsal-ca.crt
+AWS_CONFIG_FILE=/dev/null
+AWS_SHARED_CREDENTIALS_FILE=/dev/null
+AWS_ACCESS_KEY_ID=fixture
+AWS_SECRET_ACCESS_KEY=fixture
+AWS_REGION=us-east-1
+```
+
+Before starting it, check that all three `AWS_ENDPOINT_URL_*` are set and name
+`fake-ec2`. An unset one sends that service's calls to AWS with whatever
+credentials the process can find, which is why the configuration and
+credential files are `/dev/null`.
+
+The stack serves the admin API on `localhost:8080`. With the seeded admin's
+token in `SPACE_API_TOKEN` (a session from `/auth/v1/sessions`, as
+`infra/space/kind/README.md` shows):
+
+```sh
+uv run scripts/space-rollout-mng.py \
+  --eks-cluster-name rehearsal --source-mng rehearsal-src --target-mng rehearsal-tgt \
+  --cohort c1 --max-concurrent-node-drains 1 --headroom-count 1 \
+  --initial-source-desired-size 1 --rollout-kind other \
+  --space-api http://127.0.0.1:8080 --aws-region us-east-1 \
+  --k8s-context "$CTX" --poll-interval 5 \
+  --stuck-threshold 900 --no-progress-timeout 900
+```
+
+### What to expect
+
+- In the first tick, `target_node_untainted` for `B`, before `drain_started`
+  for `A`.
+- `drained`, then `terminate_started`, and one Auto Scaling terminate for `A`'s
+  instance with `ShouldDecrementDesiredCapacity=true`; `space-kind-fake-ec2
+  requests` lists the script's calls to the fake.
+- The source group's desired size reaches 0, and the target's is ratcheted to
+  2.
+- `waiting_final_target_active` with `target_ready` 1 and `needed` 2 on every
+  tick after that. Stop the script with Ctrl-C (exit 130), or let
+  `--no-progress-timeout` end it.
+
+The terminate moves `A`'s member to `Terminating:Wait` and lowers the source
+group's desired size, but the fake doesn't stop the worker: `A`'s instance
+keeps running until you play EC2. Once `requests` lists the accepted terminate,
+mark the instance terminated, as EC2 would once the worker is gone:
+
+```sh
+kubectl --context "$CTX" -n space exec deployment/space-kind-fake-ec2 -- \
+  space-kind-fake-ec2 terminate <A-instance>
+```
+
+The source group then lists no instance, and the controller sees the instance
+terminated. `A`'s Node stays registered; the rehearsal doesn't delete it.
+
+To rehearse a refusal instead:
+
+- with `SPACE_DRAIN_V2_ENABLED=false` on space-api and space-admin-api, the
+  script exits 2 at the first `:drain` with `evacuation_incomplete`;
+- with the target group declaring a taint whose key isn't the cohort key, the
+  script exits 2 before it scales, drains or untaints anything.
+
+A sandbox suspended by `A`'s drain and woken mid-rollout should restore on
+`B`, untainted by then, with no `FailedScheduling` event.
+
+### Clean up
+
+Tear the stack down. Undoing the steps above doesn't return the stack to
+its old state: after a rehearsal that terminated `A`, its admin row stays
+`terminating`, holding the fake instance, and the drain won't delete it once
+the terminator is no longer `aws`.
+
 ## Atlantis / multi-platform lock files
 
 This module ships no lock file of its own — Terraform lock files live

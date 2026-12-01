@@ -24,16 +24,39 @@ import (
 // groups the fixture models. Empty, the default, the fixture answers from
 // the Nodes alone.
 type groupModel struct {
-	Groups []group `json:"groups"`
+	// Cluster is the EKS cluster the groups are node groups of (eks.go).
+	Cluster string  `json:"cluster,omitempty"`
+	Groups  []group `json:"groups"`
 }
 
-// group is one Auto Scaling group and the members it holds.
+// group is one Auto Scaling group and the members it holds. It is also
+// the EKS node group of that name (eks.go), whose instances are its members
+// and the Nodes labelled eks.amazonaws.com/nodegroup=<name>.
 type group struct {
-	Name    string   `json:"name"`
-	ASG     string   `json:"asg"`
-	Scaling scaling  `json:"scaling"`
+	Name    string  `json:"name"`
+	ASG     string  `json:"asg"`
+	Scaling scaling `json:"scaling"`
+	// Status is the node group's EKS status: ACTIVE when unset.
+	Status  string   `json:"status,omitempty"`
+	Taints  []taint  `json:"taints,omitempty"`
 	Members []member `json:"members,omitempty"`
 }
+
+// taint is an EKS node group taint, as DescribeNodegroup answers it.
+type taint struct {
+	Key    string `json:"key"`
+	Value  string `json:"value,omitempty"`
+	Effect string `json:"effect"`
+}
+
+// nodegroupStatuses are the EKS node group statuses a group may be set to.
+var nodegroupStatuses = map[string]bool{
+	"CREATING": true, "ACTIVE": true, "UPDATING": true, "DELETING": true,
+	"CREATE_FAILED": true, "DELETE_FAILED": true, "DEGRADED": true,
+}
+
+// taintEffects are the effects of an EKS node group taint.
+var taintEffects = map[string]bool{"NO_SCHEDULE": true, "NO_EXECUTE": true, "PREFER_NO_SCHEDULE": true}
 
 type scaling struct {
 	MinSize     int `json:"minSize"`
@@ -71,8 +94,18 @@ func (m *groupModel) validate() error {
 			return fmt.Errorf("group name %q is empty or repeated", g.Name)
 		case g.ASG == "" || asgs[g.ASG]:
 			return fmt.Errorf("group %s: asg %q is empty or repeated", g.Name, g.ASG)
-		case g.Scaling.MinSize < 0 || g.Scaling.MinSize > g.Scaling.DesiredSize || g.Scaling.DesiredSize > g.Scaling.MaxSize:
-			return fmt.Errorf("group %s: scaling must be 0 <= minSize <= desiredSize <= maxSize", g.Name)
+		case g.Scaling.MinSize < 0 || g.Scaling.MinSize > g.Scaling.DesiredSize || g.Scaling.DesiredSize > g.Scaling.MaxSize ||
+			g.Scaling.MaxSize < 1:
+			// EKS's ranges, which UpdateNodegroupConfig (eks.go) also holds to.
+			return fmt.Errorf("group %s: scaling must be 0 <= minSize <= desiredSize <= maxSize and maxSize >= 1", g.Name)
+		}
+		if g.Status != "" && !nodegroupStatuses[g.Status] {
+			return fmt.Errorf("group %s: unknown status %q", g.Name, g.Status)
+		}
+		for _, t := range g.Taints {
+			if t.Key == "" || !taintEffects[t.Effect] {
+				return fmt.Errorf("group %s: taint %q needs a key and an effect NO_SCHEDULE, NO_EXECUTE or PREFER_NO_SCHEDULE", g.Name, t.Key)
+			}
 		}
 		names[g.Name], asgs[g.ASG] = true, true
 		for _, mem := range g.Members {
@@ -220,11 +253,12 @@ type requestRecord struct {
 // "unrecognised".
 var recordedActions = map[string]bool{
 	"DescribeInstances": true, "DescribeAutoScalingInstances": true, "TerminateInstanceInAutoScalingGroup": true,
+	"DescribeAutoScalingGroups": true, "DescribeNodegroup": true, "UpdateNodegroupConfig": true,
 }
 
 // recordedServices are the services a record names, from the request's
 // credential scope; any other is recorded as "".
-var recordedServices = map[string]bool{"ec2": true, "autoscaling": true}
+var recordedServices = map[string]bool{"ec2": true, "autoscaling": true, "eks": true}
 
 // canonical is set's own key equal to s, else fallback, so a record never
 // keeps a string that shares memory with a request's header or body.
