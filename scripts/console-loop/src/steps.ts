@@ -18,7 +18,7 @@ import { SYNTHETIC_HEADER } from './recorder.ts';
 import { orgDisplayName, recordCreated } from './seed.ts';
 import {
   CONSOLE_PREVIEW_CONCURRENCY, DRAIN_KEEP_ANNOTATION, HOLD_WAIT, KindNodes, bareSandboxId, drainCandidate, drainCountsOf, drainFinished, everyPage,
-  panelMismatches, previewAllWaitMs, previewResultsMismatches, previewWaitMs, reportedUnder, resultVerdictIn, rowMismatches,
+  acceptedPreviewRefusal, panelMismatches, previewAllWaitMs, previewResultsMismatches, previewWaitMs, reportedUnder, resultVerdictIn, rowMismatches,
   type AdminNode, type ApiDrain, type PanelRead, type ResultVerdict,
 } from './nodes.ts';
 import { DRAIN_V2_SWITCH, KindV2Control, V2_CONTROLLER_ENV, V2_CONTROLLER_KEYS, drainV2Enabled, v1DrainSkip, type Lease } from './drain-v2.ts';
@@ -2117,19 +2117,34 @@ step('node-drain-preview', ['nodes', 'flows'], async (c) => {
   const answered = c.page.waitForResponse((res) => new URL(res.url()).pathname.endsWith(`/nodes/${node.id}/drain-v2-preview`), { timeout: previewWaitMs() }).catch(() => null);
   await button.click();
   const answer = await answered;
-  c.rec.check(answer?.request().method() === 'GET', `the readiness request is a GET (${answer?.status()})`);
+  const method = answer?.request().method();
+  const status = answer?.status();
+  const body = answer ? await answer.json().catch(() => null) : null;
+  // A 200 carries the full receipt; a non-200 passes only as one of the
+  // refusals the API sends on purpose, with its exact status and reason.
+  const refusal = status === 200 ? null : acceptedPreviewRefusal(node, status, body);
+  c.rec.check(
+    method === 'GET' && (status === 200 || refusal !== null),
+    `the readiness request is a GET the API answers 200, or a refusal the step accepts (${method} ${status}${status === 200 ? '' : ` ${body?.reason}`})`,
+  );
+  c.rec.note(`readiness check of ${node.name ?? node.id}: ${status} ${body?.verdict ?? ''}${status === 200 ? '' : ` ${body?.reason}`}`);
   await previewCard(c.page).locator('[data-testid="drain-preview-verdict"]').waitFor({ timeout: 15_000 }).catch(() => {});
   const t = (await previewCard(c.page).innerText().catch(() => '')).replace(/\s+/g, ' ');
-  const body = await jsonOf(answer);
   const tag = resultVerdictIn(await previewCard(c.page).locator('[data-testid="drain-preview-verdict-tag"]').innerText().catch(() => ''));
-  const expected = answer?.ok() ? (await consolePreviewVerdict())(body) : 'unknown';
+  const expected = status === 200 ? (await consolePreviewVerdict())(body) : 'unknown';
   c.rec.check(READ_ONLY_READINESS.test(t), 'the panel says the check is read-only');
   c.rec.check(tag === expected, `the badge matches the API verdict (${tag}, expected ${expected})`);
-  if (answer?.ok() && Array.isArray(body?.pending) && Array.isArray(body?.evacuated)) {
-    c.rec.check(t.includes(`Planned evacuation and waits (${body.pending.length})`), `the panel counts the ${body.pending.length} planned entries`);
-    c.rec.check(new RegExp(`Already evacuated\\s*${body.evacuated.length}(?!\\d)`).test(t), `the panel counts the ${body.evacuated.length} sandboxes the API reported already evacuated`);
-    const running = body.pending.filter((p: { running: boolean }) => p.running).length;
+  if (status === 200) {
+    const pending = Array.isArray(body?.pending) ? body.pending : null;
+    const evacuated = Array.isArray(body?.evacuated) ? body.evacuated : null;
+    c.rec.check(pending !== null && evacuated !== null, 'the 200 answer lists what is pending and what is already evacuated');
+    c.rec.check(t.includes(`Planned evacuation and waits (${pending?.length})`), `the panel counts the ${pending?.length} planned entries`);
+    c.rec.check(new RegExp(`Already evacuated\\s*${evacuated?.length}(?!\\d)`).test(t), `the panel counts the ${evacuated?.length} sandboxes the API reported already evacuated`);
+    const running = (pending ?? []).filter((p: { running: boolean }) => p.running).length;
     c.rec.check(new RegExp(`Running\\s*${running}(?!\\d)`).test(t), `the panel counts the ${running} pending sandboxes the API reported running`);
+  } else if (refusal !== null) {
+    const shown = `Could not check this node (${refusal.label})`;
+    c.rec.check(t.includes(shown), `the panel says "${shown}" for ${refusal.status} ${refusal.reason}`);
   }
   await previewCard(c.page).scrollIntoViewIfNeeded().catch(() => {});
   await shot(c, 'panel');
@@ -2160,15 +2175,15 @@ step('nodes-drain-preview-all', ['nodes', 'flows'], async (c) => {
   await settle(c.page, 800);
   const answered = await answers.stop();
   const expected = new Map(workers.map((w) => [w.id, answered.get(w.id) ?? null] as const));
-  // The table pages its rows, so every page is read: each row's node, from
-  // its link, and its verdict cell.
+  // The table pages its rows, so every page is read: each worker's node,
+  // from its readiness cell, and the cell's badge, or its text without one.
   const table = content(c.page).locator('.ant-table-wrapper').filter({ has: c.page.getByRole('columnheader', { name: 'V2 drain readiness' }) });
   const nextPage = table.locator('.ant-pagination-next');
   const activePage = table.locator('.ant-pagination-item-active');
   let stuck = false;
   const read = () => table.locator('[data-readiness-node]').evaluateAll((cells) => cells.map((cell) => ({
     nodeId: cell.getAttribute('data-readiness-node'),
-    verdict: cell.querySelector('[data-testid="drain-preview-verdict-tag"]')?.textContent ?? '',
+    verdict: (cell.querySelector('[data-testid="drain-preview-verdict-tag"]') ?? cell).textContent?.trim() ?? '',
   })));
   const turn = async () => {
     if (!(await nextPage.count()) || /\bant-pagination-disabled\b/.test((await nextPage.getAttribute('class')) ?? '')) return false;

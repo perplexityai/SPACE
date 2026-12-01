@@ -16,8 +16,8 @@ import {
   clean, cleanSandbox, isSeededOrg, readSeedState, seedStatePath, upsertCreated, writeSeedState, type CreatedObject, type SeedState,
 } from './seed.ts';
 import {
-  CONSOLE_PREVIEW_CONCURRENCY, CONSOLE_PREVIEW_TIMEOUT_MS, PREVIEW_WAIT_MARGIN_MS, everyPage, previewAllWaitMs, previewResultsMismatches,
-  previewWaitMs, resultVerdictIn, type ResultVerdict,
+  ACCEPTED_PREVIEW_REFUSALS, CONSOLE_PREVIEW_CONCURRENCY, CONSOLE_PREVIEW_TIMEOUT_MS, PREVIEW_WAIT_MARGIN_MS,
+  acceptedPreviewRefusal, everyPage, previewAllWaitMs, previewResultsMismatches, previewWaitMs, resultVerdictIn, type ResultVerdict,
 } from './nodes.ts';
 import { sameStack } from './stack.ts';
 
@@ -61,6 +61,39 @@ test("the preview steps' budget is the console's", async () => {
   const ui = await import(consoleModule);
   assert.equal(CONSOLE_PREVIEW_TIMEOUT_MS, ui.DRAIN_PREVIEW_TIMEOUT_MS);
   assert.equal(CONSOLE_PREVIEW_CONCURRENCY, ui.PREVIEW_ALL_CONCURRENCY);
+});
+
+test('a readiness check passes a non-200 only as a refusal the API sends on purpose, with its exact status and reason', () => {
+  const idle = { drain_phase: null };
+  const v2 = { drain_phase: 'draining', drain_engine: 'v2' };
+  const v1 = { drain_phase: 'drained' };
+  const accepted = (node: typeof idle | typeof v2 | typeof v1, status: number, reason?: string) =>
+    acceptedPreviewRefusal(node, status, reason === undefined ? {} : { reason })?.reason ?? null;
+  assert.equal(accepted(v2, 409, 'drain_v2_in_progress'), 'drain_v2_in_progress');
+  assert.equal(accepted(v1, 409, 'non_v2_drain_in_progress'), 'non_v2_drain_in_progress');
+  assert.equal(accepted(idle, 501, 'node_version_unsupported'), 'node_version_unsupported');
+  assert.equal(accepted(idle, 409, 'lifecycle_settling'), 'lifecycle_settling');
+  // A drain refusal of a node the step read with no such drain.
+  assert.equal(accepted(idle, 409, 'drain_v2_in_progress'), null);
+  assert.equal(accepted(v1, 409, 'drain_v2_in_progress'), null);
+  assert.equal(accepted(v2, 409, 'non_v2_drain_in_progress'), null);
+  // An accepted reason under another status, and the API's other refusals.
+  assert.equal(accepted(v2, 503, 'drain_v2_in_progress'), null);
+  assert.equal(accepted(idle, 409, 'node_version_unsupported'), null);
+  assert.equal(accepted(idle, 503, 'lifecycle_settling'), null);
+  for (const [status, reason] of [[502, 'node_unreachable'], [503, 'node_busy'], [409, 'orphaned_seal'], [502, 'node_report_missing'], [502, 'node_preview_failed'], [409, 'recheck_required']] as const) {
+    assert.equal(accepted(v2, status, reason), null, `${status} ${reason}`);
+  }
+  assert.equal(accepted(idle, 500), null);
+  assert.equal(acceptedPreviewRefusal(idle, 501, null), null);
+});
+
+test("each accepted refusal's label is the one the console's panel names it by", async () => {
+  const consoleModule = '../../../ui/src/lib/drain-preview.ts';
+  const ui = await import(consoleModule);
+  for (const { reason, label } of ACCEPTED_PREVIEW_REFUSALS) {
+    assert.equal(ui.failureLabel(ui.previewFailure({ body: { reason }, message: 'refused' }).kind), label, reason);
+  }
 });
 
 test("the preview steps outwait the console's own wait for each round of previews", () => {
@@ -124,6 +157,18 @@ test('a results row is checked against its own preview, and every worker has exa
     { nodeId: 'node-c', verdict: 'UNKNOWN' },
     { nodeId: 'node-d', verdict: 'Not checked' },
   ]), []);
+  assert.deepEqual(previewResultsMismatches(expected, [
+    { nodeId: 'node-a', verdict: 'NOT CLEAN' },
+    { nodeId: 'node-b', verdict: 'CLEAN' },
+    { nodeId: 'node-c', verdict: 'UNKNOWN' },
+    { nodeId: 'node-d', verdict: '' },
+  ]), []);
+  assert.deepEqual(previewResultsMismatches(expected, [
+    { nodeId: 'node-a', verdict: 'NOT CLEAN' },
+    { nodeId: 'node-b', verdict: 'CLEAN' },
+    { nodeId: 'node-c', verdict: 'UNKNOWN' },
+    { nodeId: 'node-d', verdict: 'would finish' },
+  ]), ['node-d shows "would finish", but the page asked no preview of it']);
   assert.deepEqual(previewResultsMismatches(expected, [
     { nodeId: 'node-a', verdict: 'NOT CLEAN' },
     { nodeId: 'node-b', verdict: 'CLEAN' },
