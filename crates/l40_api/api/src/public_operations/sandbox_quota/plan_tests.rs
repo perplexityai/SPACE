@@ -31,10 +31,10 @@
 //! the org's rows through `sandboxes_id_org_id_key`, the `(id, org_id)`
 //! key: it walks every entry in the cluster and keeps the org's, and
 //! handles no more rows than through an org index. So the test also seeds
-//! a cluster with [`SCALE`] times the small orgs and the same counted org,
-//! and bounds how many more buffers each plan touches there
+//! a cluster with [`SCALE`] times the small orgs and an identically seeded
+//! counted org, and bounds how many more buffers each plan touches there
 //! ([`PlanNode::blocks_touched`]) by [`MAX_GROWTH`]: a plan linear in the
-//! org's rows touches about the same pages in both clusters, and one that
+//! org's rows touches about as many buffers in both clusters, and one that
 //! walks the key touches the key's pages in each.
 
 use pplx_space_accounts::{OrgId, UserId};
@@ -60,11 +60,12 @@ const SCALE: i32 = 4;
 
 /// How many more buffers a plan may touch in the larger cluster than in the
 /// smaller, counted as [`PlanNode::blocks_touched`] counts them. The counted
-/// org is the same in both, so the plans touch about the same pages in each.
-/// The custom plan touches 35 to 37; the generic plan 112 to 115, most of
-/// them the index and heap pages of each in-flight create's lookup by id. A
-/// plan that walks `sandboxes_id_org_id_key` for the org's rows touches at
-/// least each page the key gains, which the test checks is more than this.
+/// org is seeded the same way in both, so the plans touch about as many
+/// buffers in each. The custom plan touches 35 to 37; the generic plan 112 to
+/// 115, most of them the index and heap pages of each in-flight create's
+/// lookup by id. A plan that walks `sandboxes_id_org_id_key` for the org's
+/// rows touches at least each page the key gains, which the test checks is
+/// more than this.
 const MAX_GROWTH: f64 = 20.0;
 
 /// The small orgs filling the cluster, each with this many sandboxes, one
@@ -171,7 +172,8 @@ async fn measure(pool: &PgPool, small_orgs: i32) -> TestResult<Measured> {
     ] {
         assert!(
             rows > bound,
-            "fixture too small: {cost} reads {rows} rows, within the bound of {bound}"
+            "fixture too small: {cost} reads {rows} rows, within the bound of {bound} \
+             ({small_orgs} small orgs)"
         );
     }
 

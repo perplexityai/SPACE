@@ -469,10 +469,10 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
             );
             // What the fences and the scalar subquery prevent shows only on
             // tables far larger than this fixture's, so they are checked in
-            // the plan's shape instead. The fence around the uploads'
-            // sandbox lookup has no filter above it, so its scan is no
-            // evidence either way; removing it can show here as a scan of
-            // every sandbox, which this test does not bound.
+            // the plan's shape instead. The fence around `uploading`'s own
+            // lookup of each snapshot's sandbox has no filter above it, so
+            // its scan is no evidence either way; removing it can show here
+            // as a scan of every sandbox, which this test does not bound.
             assert!(
                 plan.has_filtered_subquery_scan(&|scan| {
                     scan.children
