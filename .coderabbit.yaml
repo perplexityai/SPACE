@@ -540,8 +540,8 @@ reviews:
             `FROM` line or an `image:` value;
           - the URL, version, or checksum of a binary or archive that a
             Dockerfile or script downloads;
-          - the `repository` or `version` of a Helm chart dependency from
-            outside this repository, in a Chart.yaml or Chart.lock.
+          - the `name`, `repository`, or `version` of a Helm chart dependency
+            from outside this repository, in a Chart.yaml or Chart.lock.
           cargo vet does not audit these, and no path a person approves
           changes with them. Dependencies between workspace crates, crates.io
           version changes, and images built from this repository pass. Pass
