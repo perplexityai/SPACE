@@ -70,7 +70,9 @@ esac
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 KIND_DIR="$REPO_ROOT/infra/space/kind"
-KIND_CLUSTER="${SPACE_KIND_CLUSTER:-space-local}"
+# shellcheck source=../lib/cluster-name.sh
+source "$KIND_DIR/lib/cluster-name.sh"
+space_kind_resolve_cluster_name
 API_URL=http://localhost:8080
 DATA_PLANE_URL=http://localhost:8090
 BOOTSTRAP_TIMEOUT="${SPACE_BOOTSTRAP_TIMEOUT:-1800}"

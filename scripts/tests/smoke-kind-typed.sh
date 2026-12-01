@@ -21,6 +21,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../../infra/space/kind/lib/cluster-name.sh
+source "$REPO_ROOT/infra/space/kind/lib/cluster-name.sh"
+space_kind_resolve_cluster_name
 TARGET="${1:-ecw}"
 SHARD_ARGS=()
 if (( $# > 2 )); then
@@ -122,9 +125,9 @@ require_native_token() {
 # bench. Snapshot its identity here; every mutation revalidates that identity.
 prepare_native_kind() {
   require_native_token
-  local target="kind-${KIND_CLUSTER:-space-local}"
+  local target="kind-$SPACE_KIND_CLUSTER"
   if [[ -n "${SPACE_SMOKE_NATIVE_RECOVERY_CONTEXT:-}" && "$SPACE_SMOKE_NATIVE_RECOVERY_CONTEXT" != "$target" ]]; then
-    echo "ERROR: native recovery context does not match KIND_CLUSTER" >&2
+    echo "ERROR: native recovery context does not match SPACE_KIND_CLUSTER" >&2
     exit 2
   fi
   local uid
@@ -268,7 +271,7 @@ case "$TARGET" in
     esac
     # shellcheck source=../../infra/space/kind/lib/substrate.sh
     source "$REPO_ROOT/infra/space/kind/lib/substrate.sh"
-    deployed_substrate="$(space_kind_deployed_substrate "${KIND_CLUSTER:-space-local}")" || exit 2
+    deployed_substrate="$(space_kind_deployed_substrate "$SPACE_KIND_CLUSTER")" || exit 2
     uv run "$UV_LOCK_MODE" --python 3.11 python -c '
 import sys
 from space_smoke.scenarios import REGISTRY

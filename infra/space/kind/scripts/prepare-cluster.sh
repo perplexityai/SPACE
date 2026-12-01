@@ -19,7 +19,9 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 API_URL="${API_URL:-http://localhost:8080}"
-KIND_CLUSTER="${KIND_CLUSTER:-${SPACE_KIND_CLUSTER:-space-local}}"
+# shellcheck source=../lib/cluster-name.sh
+source "$REPO_ROOT/infra/space/kind/lib/cluster-name.sh"
+space_kind_resolve_cluster_name
 usage() { echo "usage: $0 [--observability] [--prepare-mirror <mirror>]" >&2; exit 2; }
 observability=0
 prepare_mirror=""
