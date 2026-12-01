@@ -1975,13 +1975,25 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
             activating_client_id: None,
         };
         if let Some(node) = active_node {
-            // Adopted from a warm pool on the node, then suspended there.
-            pplx_space_sandbox_store::insert_pooled(
-                &mut *db.pool.acquire().await?,
-                &create,
+            // A cold create placed on the node, which records only the active
+            // node (`target_node_id` stays unset), then a Direct suspend's
+            // stamp. The port open must read the active node: a check of the
+            // target node would find none and refuse before admission.
+            pplx_space_sandbox_store::insert_unplaced(&db.pool, &create, false, None, 0).await?;
+            pplx_space_sandbox_store::create::record_created_placement(&db.pool, id, node).await?;
+            if !pplx_space_sandbox_store::create::finalize_created(
+                &db.pool,
+                id,
+                "started",
+                "on_node",
                 Some(node),
+                true,
+                None,
             )
-            .await?;
+            .await?
+            {
+                return Err("the placed create finalizes started".into());
+            }
             if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
                 &db.pool,
                 id,
@@ -1989,7 +2001,7 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
             )
             .await?
             {
-                return Err("the paused row takes the suspend stamp".into());
+                return Err("the started row takes the suspend stamp".into());
             }
         } else {
             // Inserted `creating` and unplaced, as a create does, then
