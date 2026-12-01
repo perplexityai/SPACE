@@ -29,8 +29,6 @@
 
 ## Tests
 
-Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
-
 - Never call `NetworkPool::open`; `NetworkPool::open_in_memory_for_test`
   starts no host-networking worker and records node-status marks instead of
   notifying node-ctl. Never give a test pool `NodeCtlNodeStatusDirtySink`.
@@ -40,6 +38,3 @@ Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
 - Host-mutating tests need an environment opt-in naming a disposable target,
   as `SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR` does for receive tests
   (`SPACE_NODEMGR_TEST_BTRFS_DIR` opts into other Btrfs tests).
-
-Module moves change log targets: see "Log targets" in
-`docs/rust/space-conventions.md`.

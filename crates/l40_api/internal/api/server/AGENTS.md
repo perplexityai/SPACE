@@ -44,10 +44,5 @@ table (`node_direct`, `sandbox_direct_route_*`), read the
 
 ## Tests
 
-Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
-
 - Address-bound RPCs deny a request with no remote address. Give the test
   request a peer address equal to the node's registered one.
-
-Module moves change log targets and `sql!` locators: see "Log targets" in
-`docs/rust/space-conventions.md`.

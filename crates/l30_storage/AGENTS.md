@@ -1,6 +1,7 @@
 # `crates/l30_storage`
 
-The only crates that reach a database or object storage, in two kinds. The
+Database and object-storage reads and writes, in two kinds. New code that
+reads or writes SPACE state in either goes in a store here. The
 `space-data-store-development` skill owns the store boundary and when to add
 a coordinator.
 
@@ -17,6 +18,10 @@ lists it as a user or is in `[rules.layers] storage_handles`
 - Belongs: `pplx-space-sandbox-store` (path `sandbox/store`), the
   control-plane `sandboxes` rows; `pplx-space-sbx-mgr-store` (path
   `sbx/mgr/store`), sbx-mgr's node-local SQLite database.
+- A store declares the tables it owns in its `Cargo.toml`
+  (`[package.metadata.space.state]`), and declares a new table before the
+  migration that creates it lands (`db/README.md`).
+- A store's library root never re-exports its driver.
 
 Ask: does it read and write one owner's tables or objects, and nothing else?
 
@@ -40,7 +45,8 @@ owning no tables and holding no SQL?
   when (`l40_api`); a driver wrapper that names nothing SPACE-specific
   (`l10_foundation`).
 
-A crate's path below this directory is its package name without
-`pplx-space-`, split on `-`. Crates that predate the layer directories are
-listed by layer in `[rules.layers.unmoved]` until they move; see "Layers" and
-"Coordinators" in `crates/tools/archcheck/README.md`.
+archcheck's `layers` rule checks this as `direction`, `store_edges`,
+`coordinators`, `coordinator_edges`, `driver_reexports`, `storage_access`,
+`codec_features` and the `state` checks. "Layers", "Coordinators", "Storage
+access" and "State ownership" in `crates/tools/archcheck/README.md` say how
+to fix each finding.

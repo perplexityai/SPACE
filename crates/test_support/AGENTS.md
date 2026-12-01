@@ -1,8 +1,14 @@
 # `crates/test_support`
 
-Test doubles and fixtures, reachable from layer crates only through
-`[dev-dependencies]`. A test_support crate may depend on any layer but
-`tools`.
+Test doubles and fixtures that several crates' tests share.
+
+## Dependencies
+
+- A layer crate reaches a test_support crate only through
+  `[dev-dependencies]`; a `tools` crate may use one as a normal dependency.
+- A test_support crate may depend on any layer but `tools`.
+
+## Placement
 
 - Belongs: `pplx-space-db-test-fixtures` (path `db/test/fixtures`), the
   PostgreSQL and Redis fixtures; `pplx-space-node-api-sim` (path
@@ -15,7 +21,5 @@ Test doubles and fixtures, reachable from layer crates only through
 
 Ask: would a deployment ever run it?
 
-A crate's path below this directory is its package name without
-`pplx-space-`, split on `-`. Crates that predate the layer directories are
-listed by layer in `[rules.layers.unmoved]` until they move; see "Layers" in
-`crates/tools/archcheck/README.md`.
+archcheck's `layers` rule checks this as `test_only`. "Layers" in
+`crates/tools/archcheck/README.md` says how to fix a finding.
