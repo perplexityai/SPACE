@@ -140,7 +140,11 @@ fn stranded_teardown(
             route_generation: Some(RouteGeneration::new(generation.get().unsigned_abs()).unwrap()),
             current_node_id: Some(NodeId::new()),
             execution_generation: Some(generation),
-            activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+            // In the `CleanupCompletionNoHighWater` case the route has no activation
+            // attempt id, so `RouteEvidence::from_identity` records no retained
+            // high-water mark and the delete receipt can come only from the teardown job.
+            activation_attempt_id: (!matches!(how, Quarantine::CleanupCompletionNoHighWater))
+                .then(SandboxActivationAttemptId::new),
             substrate_kind: Some(NodeManagedBy::Kubernetes),
             pod_uid: Some(PodUid::parse("pod-uid-discard").unwrap()),
             ..SpaceApiRouteIdentity::default()
@@ -148,6 +152,17 @@ fn stranded_teardown(
         crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
     )
     .unwrap();
+    if let Quarantine::CleanupCompletionNoHighWater = how {
+        assert_eq!(
+            crate::db::read::sandbox(&conn, &id)
+                .unwrap()
+                .unwrap()
+                .space_api_route_identity
+                .activation_attempt_id,
+            None,
+            "the route names no activation attempt to retain"
+        );
+    }
     crate::db::begin_teardown_suspend(&conn, &id, generation, LocalArtifactId::new()).unwrap();
     if let Quarantine::CleanupCompletion
     | Quarantine::CleanupCompletionJobPruned
@@ -175,22 +190,19 @@ fn stranded_teardown(
             "the cleanup's quarantine clears the route"
         );
     }
-    if let Quarantine::CleanupCompletionNoHighWater = how {
-        let cleared = conn
-            .execute(
-                "UPDATE sandboxes SET last_observed_execution_generation = NULL WHERE id = ?1",
-                crate::db::fixture::params![id],
-            )
-            .unwrap();
-        assert_eq!(cleared, 1);
-    }
     if let Quarantine::CleanupCompletionJobPruned = how {
-        let pruned = conn
-            .execute(
-                "DELETE FROM jobs WHERE subject_id = ?1",
-                crate::db::fixture::params![id],
-            )
-            .unwrap();
+        // Failed-job retention elapses: age the teardown job past it.
+        conn.execute(
+            "UPDATE jobs SET completed_at = datetime('now', '-1 hour') WHERE subject_id = ?1",
+            crate::db::fixture::params![id],
+        )
+        .unwrap();
+        let pruned = pplx_space_common_jobs::db::prune_terminal_jobs(
+            conn.raw(),
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
         assert!(pruned > 0, "the teardown job existed to prune");
     }
     let cache = tempfile::tempdir().unwrap();
@@ -349,12 +361,19 @@ async fn a_discard_delete_refuses_every_other_row_and_caller() {
     // Quarantined for another reason: its filesystem isn't held as the only
     // copy, and an ordinary delete already handles it.
     let other_quarantine = SandboxId::new().to_string();
-    insert_platform_owned_sandbox(&conn, &other_quarantine, SandboxState::Paused, None);
-    conn.execute(
-        "UPDATE sandboxes SET state = 'quarantined', failure_reason = 'pause_failed' WHERE id = ?1",
-        crate::db::fixture::params![other_quarantine],
+    insert_platform_owned_sandbox(&conn, &other_quarantine, SandboxState::Pausing, None);
+    crate::db::mark_quarantined_from_state(
+        &conn,
+        &other_quarantine,
+        SandboxState::Pausing,
+        pplx_space_sandbox_model::SandboxQuarantineSource::SbxManager,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::PauseFailed,
+        "pause_failed",
+        pplx_space_sandbox_model::SandboxQuarantineNextAction::RequiresOperatorAttention,
     )
-    .unwrap();
+    .unwrap()
+    .then_some(())
+    .expect("the failed pause quarantines its row");
     let service = SandboxManagerService::for_test(conn);
 
     for id in [&ordinary, &other_quarantine] {

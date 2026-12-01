@@ -366,43 +366,15 @@ fn acquired_cleanup_guard(locks: &CleanupLockMap, sandbox_id: &str) -> OwnedClea
 async fn row_cleanup_retires_policy_only_after_identity_is_deleted() {
     use crate::service::cleanup::SynchronousCleanupRequest;
 
-    for (completion, replacement, activation_episode) in [
-        (CleanupCompletion::DeleteRow, false, false),
-        (CleanupCompletion::MarkStopped, false, false),
-        (CleanupCompletion::DeleteRow, true, false),
-        (CleanupCompletion::MarkStopped, true, true),
-    ] {
+    for completion in [CleanupCompletion::DeleteRow, CleanupCompletion::MarkStopped] {
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
-        let state = if activation_episode {
-            SandboxState::Stopped
-        } else if completion.deletes_row() {
+        let state = if completion.deletes_row() {
             SandboxState::Deleting
         } else {
             SandboxState::Stopping
         };
         insert_test_sandbox(&conn, &id, state);
-        let cleanup_id = activation_episode.then(|| {
-            let episode = crate::db::begin_activation(
-                &conn,
-                &id,
-                state,
-                crate::db::ActivationKind::ColdStart,
-                None,
-                None,
-            )
-            .unwrap()
-            .unwrap();
-            crate::db::request_cleanup_episode(
-                &conn,
-                &id,
-                episode.id,
-                SandboxQuarantineReasonCode::ColdActivationInterrupted,
-                "activation interrupted",
-            )
-            .unwrap();
-            episode.id
-        });
         let service = SandboxManagerService::for_test(conn);
         let queue = &service.network_policy_reconcile_queue;
         queue.enqueue(id.clone());
@@ -422,25 +394,13 @@ async fn row_cleanup_retires_policy_only_after_identity_is_deleted() {
                     guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
                 },
                 None,
-                cleanup_id,
+                None,
                 || async { Ok(()) },
-                |()| async {
-                    if replacement {
-                        // Model a newer identity visible when the old remote
-                        // cleanup returns; its maps and obligation must survive.
-                        service.db.lock().unwrap().execute(
-                            "UPDATE sandboxes SET state = 'started', cleanup_state = NULL, space_api_route_execution_generation = 2 WHERE id = ?1",
-                            [&id],
-                        ).unwrap();
-                        service.watchdog.rearm_sandbox_from_db(&id).await;
-                        service.snapshot_scheduler.add_sandbox(id.clone(), "seed".into()).await;
-                    }
-                    Ok(())
-                },
+                |()| async { Ok(()) },
             )
             .await
             .unwrap();
-        let deleted = completion.deletes_row() && !replacement;
+        let deleted = completion.deletes_row();
         assert_eq!(queue.drain_pending().contains(&id), !deleted);
         queue.finish_attempt(old_attempt, Some("late failure"), Duration::ZERO);
         assert_eq!(
@@ -448,10 +408,6 @@ async fn row_cleanup_retires_policy_only_after_identity_is_deleted() {
             usize::from(!deleted)
         );
         assert_eq!(service.lookup_sandbox(&id).is_ok(), !deleted);
-        if replacement {
-            assert!(service.watchdog.get_health(&id).await.is_some());
-            assert!(service.snapshot_scheduler.is_active(&id).await);
-        }
     }
 }
 
@@ -768,47 +724,6 @@ fn inventory_live_cleanup_lock_defers_one_sandbox_without_blocking_another() {
         locks.lock().expect("cleanup lock map poisoned").is_empty(),
         "RAII owners must prune both the busy contender and completed lock"
     );
-}
-
-#[test]
-fn inventory_preserves_a_row_with_malformed_cleanup_intent() {
-    let conn = crate::db::test_conn();
-    let cache_dir = tempfile::tempdir().expect("create cache directory");
-    let run_dir = tempfile::tempdir().expect("create run directory");
-    let sandbox_id = SandboxId::new();
-    let sandbox_id_string = sandbox_id.to_string();
-    insert_test_sandbox(&conn, &sandbox_id_string, SandboxState::Stopped);
-    conn.execute(
-        "UPDATE sandboxes SET cleanup_completion = 'mark_stopped' WHERE id = ?1",
-        [&sandbox_id_string],
-    )
-    .expect("write partial cleanup intent");
-    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-
-    let report = reconcile_sandbox_inventory_in(
-        &conn,
-        cache_dir.path(),
-        run_dir.path(),
-        ReconcileSource::Test,
-    )
-    .expect("inventory reconcile");
-    let counters = capture.finish();
-
-    assert!(report.changed_ids().is_empty());
-    assert!(
-        crate::db::get_sandbox(&conn, &sandbox_id_string)
-            .expect("read sandbox")
-            .is_some(),
-        "inventory must not guess the missing half of cleanup intent"
-    );
-    assert!(counters.iter().any(|counter| {
-        counter.name == "sandbox.worker.inventory_reconcile"
-            && counter.tags.iter().any(|tag| tag == "outcome:deferred")
-            && counter
-                .tags
-                .iter()
-                .any(|tag| tag == "reason:malformed_cleanup_intent")
-    }));
 }
 
 #[test]

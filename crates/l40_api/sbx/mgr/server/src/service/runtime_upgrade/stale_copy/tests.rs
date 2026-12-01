@@ -448,13 +448,10 @@ async fn a_stamped_backup_marker_proves_the_copy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_another_upgrade_owns_is_left_to_it() {
     with_cluster_api(BackupReadiness::backs(STALE), async || {
-        // (the other upgrade's phase, what the refusal says)
-        for (phase, says) in [
-            (None, "is moving this sandbox"),
-            (
-                Some("verified"),
-                "is retiring this sandbox's old checkpoint",
-            ),
+        // (whether the other upgrade verified its boot, what the refusal says)
+        for (verified, says) in [
+            (false, "is moving this sandbox"),
+            (true, "is retiring this sandbox's old checkpoint"),
         ] {
             let (f, cleanups) = stale_copy(false, Some(STALE));
             let record = crate::db::test_fixtures::fence_runtime_upgrade(
@@ -464,17 +461,20 @@ async fn a_copy_another_upgrade_owns_is_left_to_it() {
                 crate::db::RuntimeUpgradeTargetState::Started,
                 None,
             );
-            if let Some(phase) = phase {
-                f.service
-                    .db
-                    .lock()
-                    .unwrap()
-                    .execute(
-                        "UPDATE sandbox_runtime_upgrades SET phase = ?1 WHERE operation_id = ?2",
-                        crate::db::fixture::params![phase, record.operation_id.to_string()],
-                    )
-                    .unwrap();
-            }
+            // A verified boot started the sandbox, which unpinned the copy;
+            // suspended again since, it holds a copy of that boot's capture.
+            let pin = if verified {
+                let db = f.service.db.lock().unwrap();
+                super::super::tests::verify_boot(
+                    &db,
+                    record.operation_id,
+                    &f.sandbox_id,
+                    &f.target,
+                );
+                super::super::tests::user_suspend(&db, &f.sandbox_id).to_string()
+            } else {
+                STALE.to_string()
+            };
 
             let error = f
                 .service
@@ -490,7 +490,7 @@ async fn a_copy_another_upgrade_owns_is_left_to_it() {
 
             assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
             assert!(error.message().contains(says), "{error}");
-            f.assert_copy_untouched(Some(STALE), &cleanups);
+            f.assert_copy_untouched(Some(&pin), &cleanups);
         }
     })
     .await;
@@ -629,16 +629,23 @@ async fn a_request_that_cant_stage_leaves_the_copy() {
 async fn a_copy_with_a_pending_upload_is_left_for_a_retry() {
     with_cluster_api(BackupReadiness::backs(STALE), async || {
         let (f, cleanups) = stale_copy(false, Some(STALE));
-        f.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO jobs (job_id, kind, status, payload, subject_id, created_at)
-                 VALUES (?1, 'snapshot_upload', 'pending', '{}', ?2, '1')",
-                crate::db::fixture::params![uuid::Uuid::now_v7().to_string(), f.sandbox_id],
-            )
-            .unwrap();
+        // The copy's own upload, as a backup enqueues it.
+        pplx_space_common_jobs::db::insert_job(
+            f.service.db.lock().unwrap().raw(),
+            pplx_space_common_jobs::db::InsertJob {
+                job_id: &pplx_space_accounts::JobId::new(),
+                kind: crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+                payload: "{}",
+                subject_id: Some(&f.sandbox_id),
+                dedup_key: Some(&crate::snapshot_upload_jobs::artifact_backup_dedup_key(
+                    artifact(STALE),
+                )),
+                max_attempts: 5,
+                traceparent: None,
+                priority: pplx_space_common_jobs::JobPriority::default(),
+            },
+        )
+        .unwrap();
 
         let refused = f.pod_upgrade_error(operation()).await;
 
@@ -799,19 +806,24 @@ async fn an_unordered_or_unauthorized_upgrade_leaves_the_copy() {
 async fn a_request_the_row_would_fence_leaves_the_copy() {
     with_cluster_api(BackupReadiness::backs(STALE), async || {
         let (f, cleanups) = stale_copy(false, Some(STALE));
-        // The pod's identity is at generation 4.
-        f.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes
-                    SET last_observed_route_generation = 9,
-                        last_observed_execution_generation = 9
-                  WHERE id = ?1",
-                crate::db::fixture::params![f.sandbox_id],
+        // The pod's identity is at generation 4; the row retained an
+        // activation's route evidence at generation 9.
+        super::super::tests::seeded(
+            crate::db::auto_lifecycle_delete_receipts::record_retained_route_evidence(
+                &f.service.db.lock().unwrap(),
+                f.sandbox_id.parse().unwrap(),
+                crate::auto_lifecycle_delete_receipts::RouteEvidence {
+                    execution_generation: pplx_space_sandbox_model::ExecutionGeneration::new(9)
+                        .unwrap(),
+                    activation_attempt_id:
+                        pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+                    substrate: pplx_space_node_model::NodeManagedBy::Kubernetes,
+                    provenance: crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+                },
             )
-            .unwrap();
+            .unwrap(),
+            "record_retained_route_evidence",
+        );
 
         let refused = f.pod_upgrade_error(operation()).await;
 
@@ -1284,12 +1296,12 @@ async fn a_backup_admitted_mid_eviction_backs_up_nothing() {
                 )
                 .unwrap()
             );
-            db.execute(
-                "UPDATE sandboxes
-                    SET cleanup_state = 'required', cleanup_completion = 'delete_row',
-                        cleanup_keep_filesystem = 0
-                  WHERE id = ?1",
-                crate::db::fixture::params![g.sandbox_id],
+            crate::db::mark_cleanup_required(
+                &db,
+                &g.sandbox_id,
+                false,
+                crate::db::CleanupCompletion::DeleteRow,
+                "the eviction's cleanup failed",
             )
             .unwrap();
         }
@@ -1330,18 +1342,22 @@ impl Fixture {
         .unwrap();
     }
 
+    /// Whether the named snapshot carries a backup stamp, `None` without its
+    /// row. One reserved for deletion reads as stamped: the scan of
+    /// artifacts with no stamp leaves it out.
     fn named_snapshot_stamped(&self) -> Option<bool> {
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT backup_completed_at IS NOT NULL FROM local_artifacts
-                  WHERE local_artifact_id = ?1",
-                crate::db::fixture::params![NAMED],
-                |row| row.get(0),
-            )
-            .ok()
+        let db = self.service.db.lock().unwrap();
+        crate::db::read::local_artifact(
+            &db,
+            crate::db::read::LocalArtifactKey::Id(artifact(NAMED)),
+        )
+        .unwrap()?;
+        Some(
+            !crate::db::scan::local_only_artifacts(&db)
+                .unwrap()
+                .iter()
+                .any(|row| row.local_artifact_id == artifact(NAMED)),
+        )
     }
 }
 

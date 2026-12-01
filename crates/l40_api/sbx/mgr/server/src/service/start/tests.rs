@@ -677,16 +677,10 @@ fn restore_placement_recognises_the_source_node_from_the_node_id_file() {
 
 #[tokio::test]
 async fn restore_releases_artifact_lock_while_waiting_for_cleanup_completion() {
-    use crate::service::tests::service_tests::{insert_test_sandbox, service_for_teardown_test};
+    use crate::service::tests::service_tests::service_for_teardown_test;
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
-    let cleanup_id = SandboxCleanupEpisodeId::new();
-    insert_test_sandbox(&conn, &id, SandboxStatus::CLEANUP_REQUIRED);
-    crate::db::set_cleanup_intent(&conn, &id, true, CleanupCompletion::MarkSuspended).unwrap();
-    conn.execute("INSERT INTO sandbox_cleanup_episodes
-        (sandbox_id, cleanup_id, completion, keep_filesystem, phase, activation_state, created_at, requested_at, quarantine_reason_code)
-        VALUES (?1, ?2, 'mark_suspended', TRUE, 'requested', 'restoring', 0, 0, ?3)",
-        crate::db::fixture::params![id, cleanup_id.to_string(), SandboxQuarantineReasonCode::RestoreActivationInterrupted.as_str()]).unwrap();
+    let cleanup_id = request_interrupted_restore_cleanup(&conn, &id);
     let service = service_for_teardown_test(conn);
     *service.cleanup_executor.dispatch.lock().unwrap() =
         Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));
@@ -716,6 +710,39 @@ async fn restore_releases_artifact_lock_while_waiting_for_cleanup_completion() {
     service.shutdown_token.cancel();
     service.task_tracker.close();
     service.task_tracker.wait().await;
+}
+
+/// A suspended `id` whose local restore was interrupted, as the activation
+/// cleanup guard hands it to cleanup: the restore's claim arms a
+/// `mark_suspended` episode and the guard requests it, leaving the row
+/// `cleanup_required` with the episode's intent. Returns the episode.
+fn request_interrupted_restore_cleanup(
+    conn: &crate::db::Connection,
+    id: &str,
+) -> SandboxCleanupEpisodeId {
+    insert_suspended_test_sandbox(conn, id);
+    let episode = crate::db::test_fixtures::begin_activation(
+        conn,
+        id,
+        SandboxState::Suspended,
+        crate::db::ActivationKind::Restore,
+        None,
+        None,
+    )
+    .unwrap()
+    .expect("the suspended row must admit a restore");
+    let outcome = crate::db::request_cleanup_episode(
+        conn,
+        id,
+        episode.id,
+        SandboxQuarantineReasonCode::RestoreActivationInterrupted,
+        "restore activation interrupted",
+    )
+    .unwrap();
+    let crate::db::CleanupEpisodeRequestOutcome::Requested = outcome else {
+        panic!("the armed episode must be requested: {outcome:?}");
+    };
+    episode.id
 }
 
 // Template validation applies the effective memory budget before the runtime
@@ -1238,44 +1265,24 @@ fn a_stopped_target_and_a_fork_cannot_be_requested_together() {
 /// rather than a suspend checkpoint or a user's named snapshot.
 #[test]
 fn only_the_requested_artifact_lets_a_stopped_row_pass() {
-    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
+    use crate::db::edges;
+    use pplx_space_snapshot_model::LocalArtifactId;
     let pinned = LocalArtifactId::new();
     let other = LocalArtifactId::new();
 
-    // Rows are built through the real schema rather than a literal: the
-    // check reads four columns and the CHECK constraints on them are part of
-    // what makes a shape reachable at all.
-    let conn = crate::db::test_conn();
-    let row = |state: SandboxState,
-               pin: Option<LocalArtifactId>,
-               kind: Option<ArtifactKind>,
-               origin: Option<ArtifactOrigin>| {
+    // Rows are built through the writers that leave each shape, each in a
+    // database of its own because an artifact id is the catalog's key.
+    let row = |build: &dyn Fn(&crate::db::Connection, &str)| {
+        let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
         insert_suspended_test_sandbox(&conn, &id);
-        conn.execute(
-            "UPDATE sandboxes
-             SET state = ?1,
-                 current_local_artifact_id = ?2,
-                 current_local_artifact_kind = ?3,
-                 current_local_artifact_origin = ?4
-             WHERE id = ?5",
-            crate::db::fixture::params![
-                state.as_str(),
-                pin.map(|id| id.to_string()),
-                kind.map(|k| k.as_str()),
-                origin.map(|o| o.as_str()),
-                &id
-            ],
-        )
-        .unwrap();
+        build(&conn, &id);
         crate::db::get_sandbox(&conn, &id).unwrap().unwrap()
     };
-    let evacuated = row(
-        SandboxState::Stopped,
-        Some(pinned),
-        Some(ArtifactKind::Disk),
-        Some(ArtifactOrigin::Stop),
-    );
+    let apply = |conn: &crate::db::Connection, id: &str, edge: &'static crate::db::Edge| {
+        crate::db::test_fixtures::state_write_fixtures::apply_edge(conn, id, edge);
+    };
+    let evacuated = row(&|conn, id| stop_pinning_disk_artifact(conn, id, pinned));
 
     verify_stopped_materialization(&evacuated, pinned)
         .expect("a row pinning exactly the requested stop-origin disk is the materialization");
@@ -1283,37 +1290,41 @@ fn only_the_requested_artifact_lets_a_stopped_row_pass() {
     for (description, candidate, expected) in [
         (
             "a row pinning a different artifact — residue from an earlier life",
-            row(
-                SandboxState::Stopped,
-                Some(other),
-                Some(ArtifactKind::Disk),
-                Some(ArtifactOrigin::Stop),
-            ),
+            row(&|conn, id| stop_pinning_disk_artifact(conn, id, other)),
             pinned,
         ),
         (
             "a stopped row with no pin at all",
-            row(SandboxState::Stopped, None, None, None),
+            row(&|conn, id| {
+                let outcome = crate::db::stop_suspended_for_auto_lifecycle(conn, id).unwrap();
+                let crate::db::StateWriteOutcome::Applied { .. } = outcome else {
+                    panic!("the suspended row must stop: {outcome:?}");
+                };
+            }),
             pinned,
         ),
         (
+            // The auto-lifecycle Stop kept a suspended row's pin before it
+            // learned to drop it, so older releases left this shape.
             "a pin of the right id but a suspend checkpoint's kind and origin",
-            row(
-                SandboxState::Stopped,
-                Some(pinned),
-                Some(ArtifactKind::Full),
-                Some(ArtifactOrigin::Suspend),
-            ),
+            row(&|conn, id| {
+                crate::db::adopt_suspended_local_artifact(conn, id, pinned, "/tmp/snapshot")
+                    .unwrap()
+                    .then_some(())
+                    .expect("the suspended row must adopt the checkpoint");
+                apply(conn, id, &edges::AUTO_LIFECYCLE_STOP_SUSPENDED);
+            }),
             pinned,
         ),
         (
+            // Releases before f2184a1e restaged a full process-snapshot rollback's
+            // stopped row as suspended without dropping its pin, so a node may still
+            // hold this shape; the rollback now drops the pin first.
             "a row that is not stopped",
-            row(
-                SandboxState::Suspended,
-                Some(pinned),
-                Some(ArtifactKind::Disk),
-                Some(ArtifactOrigin::Stop),
-            ),
+            row(&|conn, id| {
+                stop_pinning_disk_artifact(conn, id, pinned);
+                apply(conn, id, &edges::PROCESS_SNAPSHOT_ROLLBACK_RESTAGE);
+            }),
             pinned,
         ),
     ] {
@@ -1343,18 +1354,34 @@ async fn the_second_stopped_boundary_sits_after_the_pending_cleanup() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
     insert_suspended_test_sandbox(&conn, &sandbox_id);
-    // The shape the `CleanupRestoring` arm leaves: an intent, and a row that
-    // the cleanup will move to `suspended` — not to `stopped`.
-    conn.execute(
-        "UPDATE sandboxes
-         SET state = 'stopping',
-             cleanup_state = 'required',
-             cleanup_completion = 'mark_suspended',
-             cleanup_keep_filesystem = 1
-         WHERE id = ?1",
-        crate::db::fixture::params![&sandbox_id],
+    // The shape a restore that finds a pending `mark_suspended` intent hands
+    // to cleanup: the intent, and a row that the cleanup will move to
+    // `suspended`, not to `stopped`.
+    crate::db::test_fixtures::begin_activation(
+        &conn,
+        &sandbox_id,
+        SandboxState::Suspended,
+        crate::db::ActivationKind::Restore,
+        None,
+        None,
+    )
+    .unwrap()
+    .expect("the suspended row must admit a restore");
+    crate::db::mark_cleanup_required(
+        &conn,
+        &sandbox_id,
+        true,
+        CleanupCompletion::MarkSuspended,
+        "checkpoint retry found an ambiguous restoring runtime",
     )
     .unwrap();
+    let handed_off = crate::db::read::sandbox(&conn, &sandbox_id)
+        .unwrap()
+        .unwrap();
+    (handed_off.state == SandboxStatus::CLEANUP_REQUIRED
+        && handed_off.cleanup_completion == Some(CleanupCompletion::MarkSuspended))
+    .then_some(())
+    .expect("the restoring row must be handed to cleanup");
     let service = recovery_test_service(conn);
     let request = materialize_stopped_request_for(&sandbox_id);
     let mut ctx = StartSandboxContext::from_request(&request).unwrap();

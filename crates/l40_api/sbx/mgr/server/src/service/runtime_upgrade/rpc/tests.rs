@@ -590,9 +590,48 @@ async fn a_started_target_already_reached_is_activated_in_place() {
     );
 }
 
+/// Write `edge` on the fixture's sandbox with the generic state writer,
+/// which must apply.
+fn apply(f: &Fixture, edge: &'static crate::db::Edge) {
+    crate::db::test_fixtures::state_write_fixtures::apply_edge(
+        &f.service.db.lock().unwrap(),
+        &f.sandbox_id,
+        edge,
+    );
+}
+
+/// Stop the fixture's sandbox as a non-blocking Stop does, from its
+/// admission to its completion, which keeps the route identity's generation
+/// and pod on the row.
+fn stop(f: &Fixture) {
+    crate::db::test_fixtures::state_write_fixtures::stop(
+        &f.service.db.lock().unwrap(),
+        &f.sandbox_id,
+    );
+}
+
+/// Pause the fixture's started sandbox and suspend it through the generic
+/// state writer's pause and suspend edges; unlike Suspend, this publishes
+/// and pins no suspend artifact.
+fn suspend(f: &Fixture) {
+    for edge in [
+        &crate::db::edges::PAUSE_BEGIN,
+        &crate::db::edges::PAUSE_COMPLETE,
+        &crate::db::edges::SUSPEND_BEGIN,
+        &crate::db::edges::SUSPEND_COMPLETE,
+    ] {
+        apply(f, edge);
+    }
+}
+
 /// Give the fixture's sandbox a live started execution with route
-/// `identity`, as a verified upgrade boot leaves it.
+/// `identity`, as a verified upgrade boot leaves it: a cold start of the
+/// sandbox at rest, stopping one that runs another execution first.
 fn run_as(f: &Fixture, identity: &SpaceApiRouteIdentity) {
+    if f.row().state == SandboxStatus::from(SandboxState::Started) {
+        stop(f);
+    }
+    apply(f, &crate::db::edges::COLD_START_BEGIN);
     let db = f.service.db.lock().unwrap();
     crate::db::update_runtime_fields(
         &db,
@@ -617,19 +656,18 @@ fn run_as(f: &Fixture, identity: &SpaceApiRouteIdentity) {
         },
     )
     .unwrap();
-    db.execute(
-        "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
-        crate::db::fixture::params![f.sandbox_id],
-    )
-    .unwrap();
+    drop(db);
+    apply(f, &crate::db::edges::START_COMPLETE);
 }
 
-/// Record a retired upgrade of the fixture's sandbox under `operation_id`.
-fn retire(
+/// Fence the fixture's sandbox for an upgrade under `operation_id`, run as
+/// the attempt `attempt_id`.
+fn fence(
     f: &Fixture,
     target: &ExecutionMetadata,
     operation_id: RuntimeUpgradeOperationId,
     target_state: crate::db::RuntimeUpgradeTargetState,
+    attempt_id: &str,
 ) {
     let db = f.service.db.lock().unwrap();
     let sandbox = crate::db::read::sandbox(&db, &f.sandbox_id)
@@ -650,7 +688,7 @@ fn retire(
             },
             checkpoint_dir_identity: None,
             previous_execution: &f.source,
-            attempt_id: Some(&crate::db::new_runtime_upgrade_attempt_id()),
+            attempt_id: Some(attempt_id),
         },
     )
     .unwrap();
@@ -658,6 +696,54 @@ fn retire(
         matches!(begun, crate::db::BeginRuntimeUpgrade::Fenced(_)),
         "{begun:?}"
     );
+}
+
+/// The attempt `attempt_id` of `operation_id` fenced the fixture's sandbox,
+/// rolled back with attempt finality, and its preserved disk was discarded
+/// since.
+fn roll_back_attempt(
+    f: &Fixture,
+    target: &ExecutionMetadata,
+    operation_id: RuntimeUpgradeOperationId,
+    attempt_id: &str,
+    failure: &str,
+) {
+    fence(
+        f,
+        target,
+        operation_id,
+        crate::db::RuntimeUpgradeTargetState::Started,
+        attempt_id,
+    );
+    let db = f.service.db.lock().unwrap();
+    let rolled_back = crate::db::roll_back_runtime_upgrade_for_sandbox(
+        &db,
+        operation_id,
+        &f.sandbox_id,
+        failure,
+        true,
+    )
+    .unwrap()
+        && crate::db::finish_runtime_upgrade_rollback_for_sandbox(&db, operation_id, &f.sandbox_id)
+            .unwrap();
+    assert!(rolled_back, "the attempt's rollback must apply");
+}
+
+/// Record a retired upgrade of the fixture's sandbox under `operation_id`.
+fn retire(
+    f: &Fixture,
+    target: &ExecutionMetadata,
+    operation_id: RuntimeUpgradeOperationId,
+    target_state: crate::db::RuntimeUpgradeTargetState,
+) {
+    fence(
+        f,
+        target,
+        operation_id,
+        target_state,
+        &crate::db::new_runtime_upgrade_attempt_id(),
+    );
+    let db = f.service.db.lock().unwrap();
     assert!(
         crate::db::advance_runtime_upgrade(
             &db,
@@ -727,15 +813,7 @@ async fn a_replay_of_a_finished_upgrade_answers_only_the_pod_that_runs_it() {
             Runner::EarlierGeneration => run_as(&f, &pod_identity(&f.sandbox_id, POD_UID, 3)),
             Runner::StoppedSince => {
                 run_as(&f, &pod_identity(&f.sandbox_id, POD_UID, 4));
-                f.service
-                    .db
-                    .lock()
-                    .unwrap()
-                    .execute(
-                        "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-                        crate::db::fixture::params![f.sandbox_id],
-                    )
-                    .unwrap();
+                stop(&f);
             }
             Runner::Unidentified => {
                 let mut identity = pod_identity(&f.sandbox_id, POD_UID, 4);
@@ -873,15 +951,7 @@ async fn an_operation_answered_with_a_running_execution_never_starts_it_after_a_
         Some(std::process::id())
     );
     // The sandbox is stopped after the answer, which the caller lost.
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id],
-        )
-        .unwrap();
+    stop(&f);
 
     let error = upgrade(&service, request()).await.unwrap_err();
 
@@ -1222,15 +1292,7 @@ async fn a_wake_for_a_kubernetes_row_refuses_a_runtime_upgrade_whatever_it_claim
     let f = fixture(SandboxState::Stopped, false, FakeNodeManager::default());
     let target = certified_target(&f.source);
     run_as(&f, &pod_identity(&f.sandbox_id, POD_UID, 4));
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id],
-        )
-        .unwrap();
+    stop(&f);
     let mut direct = pod_identity(&f.sandbox_id, POD_UID, 4);
     direct.pod_uid = None;
     direct.substrate_kind = SandboxSubstrateKind::Direct as i32;
@@ -1340,24 +1402,9 @@ async fn an_old_shims_runtime_upgrade_start_is_refused_on_a_stopped_suspended_or
 #[tokio::test]
 async fn an_interrupted_stage_is_resumed_before_the_upgrade() {
     let f = fixture(SandboxState::Restoring, false, FakeNodeManager::default());
-    {
-        // A remote stage that adopted the row and recorded its metadata
-        // staging, then stopped.
-        let db = f.service.db.lock().unwrap();
-        db.execute(
-            "UPDATE sandboxes
-                SET restore_origin = 'remote',
-                    restore_phase = 'metadata_staging',
-                    restore_storage_uri = ?2
-              WHERE id = ?1",
-            crate::db::fixture::params![
-                f.sandbox_id,
-                format!("s3://space-test/suspend/{}?region=us-east-1", f.sandbox_id)
-            ],
-        )
-        .unwrap();
-        assert!(crate::db::record_remote_restore_artifact_staging(&db, &f.sandbox_id).unwrap());
-    }
+    // A remote stage that adopted the row and recorded its metadata staging,
+    // then stopped.
+    f.interrupt_remote_stage();
     let operation_id = operation();
     let mut request = pod_upgrade(
         &f.sandbox_id,
@@ -1407,22 +1454,7 @@ async fn an_interrupted_stage_is_resumed_before_the_upgrade() {
 #[tokio::test]
 async fn a_staging_refusal_is_never_recorded_for_its_attempt() {
     let f = fixture(SandboxState::Restoring, false, FakeNodeManager::default());
-    {
-        let db = f.service.db.lock().unwrap();
-        db.execute(
-            "UPDATE sandboxes
-                SET restore_origin = 'remote',
-                    restore_phase = 'metadata_staging',
-                    restore_storage_uri = ?2
-              WHERE id = ?1",
-            crate::db::fixture::params![
-                f.sandbox_id,
-                format!("s3://space-test/suspend/{}?region=us-east-1", f.sandbox_id)
-            ],
-        )
-        .unwrap();
-        assert!(crate::db::record_remote_restore_artifact_staging(&db, &f.sandbox_id).unwrap());
-    }
+    f.interrupt_remote_stage();
     let operation_id = operation();
     let request = || {
         let mut request = pod_upgrade(
@@ -1725,10 +1757,19 @@ async fn a_report_for_a_named_attempt_is_that_attempts_own() {
     assert_eq!(unseen.refused_attempt_id, None);
 
     // Refusals before the fence, the later pod's replacing the earlier's as
-    // the operation's latest.
+    // the operation's latest. An earlier attempt fenced the sandbox and
+    // rolled back first; the refusals replace its rollback too.
+    const ROLLED_BACK_POD_UID: &str = "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c80";
     let f = fixture(SandboxState::Stopped, false, FakeNodeManager::default());
     let target = certified_target(&f.source);
     let operation_id = operation();
+    roll_back_attempt(
+        &f,
+        &target,
+        operation_id,
+        ROLLED_BACK_POD_UID,
+        "the earlier boot failed",
+    );
     {
         let db = f.service.db.lock().unwrap();
         let identity = crate::db::RuntimeUpgradeRequestIdentity {
@@ -1762,30 +1803,6 @@ async fn a_report_for_a_named_attempt_is_that_attempts_own() {
     // An attempt's own rollback, which a later attempt's refusal replaced as
     // the operation's outcome, is still that attempt's answer, with no
     // refused activation.
-    const ROLLED_BACK_POD_UID: &str = "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c80";
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO sandbox_runtime_upgrade_attempt_outcomes
-                 (operation_id, attempt_id, sandbox_id, outcome, failure, recorded_at,
-                  target_environment, target_state, authorization_id)
-             SELECT ?1, ?2, ?3, 'rolled_back', 'the earlier boot failed', '1',
-                   target_environment, target_state, authorization_id
-                   FROM (SELECT target_environment, target_state, authorization_id
-                           FROM sandbox_runtime_upgrades WHERE operation_id = ?1
-                         UNION ALL
-                         SELECT target_environment, target_state, authorization_id
-                           FROM sandbox_runtime_upgrade_outcomes WHERE operation_id = ?1)
-                  LIMIT 1",
-            crate::db::fixture::params![
-                operation_id.to_string(),
-                ROLLED_BACK_POD_UID,
-                f.sandbox_id
-            ],
-        )
-        .unwrap();
     let rolled_back =
         report_for_attempt(&f.service, &f.sandbox_id, operation_id, ROLLED_BACK_POD_UID);
     assert_eq!(rolled_back.status, RuntimeUpgradeStatus::RolledBack as i32);
@@ -1832,13 +1849,17 @@ async fn a_report_for_a_named_attempt_is_that_attempts_own() {
             matches!(begun, crate::db::BeginRuntimeUpgrade::Fenced(_)),
             "{begun:?}"
         );
-        db.execute(
-            "UPDATE sandbox_runtime_upgrades
-                SET phase = 'rolled_back', failure = 'the boot never became ready'
-              WHERE operation_id = ?1",
-            crate::db::fixture::params![operation_id.to_string()],
-        )
-        .unwrap();
+        // Rolled back with attempt finality off.
+        assert!(
+            crate::db::roll_back_runtime_upgrade_for_sandbox(
+                &db,
+                operation_id,
+                &f.sandbox_id,
+                "the boot never became ready",
+                false
+            )
+            .unwrap()
+        );
     }
     let unrecorded = report_for_attempt(&f.service, &f.sandbox_id, operation_id, POD_UID);
     assert_eq!(
@@ -1847,14 +1868,17 @@ async fn a_report_for_a_named_attempt_is_that_attempts_own() {
         "{unrecorded:?}"
     );
     assert_eq!(unrecorded.attempt_id, None);
+    // The same rollback of another operation, with attempt finality on.
+    let operation_id = operation();
+    fence(
+        &f,
+        &target,
+        operation_id,
+        crate::db::RuntimeUpgradeTargetState::Started,
+        POD_UID,
+    );
     {
         let db = f.service.db.lock().unwrap();
-        db.execute(
-            "UPDATE sandbox_runtime_upgrades SET phase = 'fenced', failure = NULL
-              WHERE operation_id = ?1",
-            crate::db::fixture::params![operation_id.to_string()],
-        )
-        .unwrap();
         assert!(
             crate::db::roll_back_runtime_upgrade(
                 &db,
@@ -2353,18 +2377,23 @@ async fn an_activation_meeting_a_moving_sandbox_is_retryable() {
         let target = certified_target(&f.source);
         f.put_on(&target);
         run_as(&f, &pod_identity(&f.sandbox_id, OTHER_POD_UID, 4));
-        let set_state = |state: &str| {
-            f.service
-                .db
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE sandboxes SET state = ?2 WHERE id = ?1",
-                    crate::db::fixture::params![f.sandbox_id, state],
-                )
-                .unwrap();
-        };
-        set_state(moving);
+        let db = || f.service.db.lock().unwrap();
+        match moving {
+            // A graceful stop admitted for the running execution, which
+            // persists no cleanup intent.
+            "stopping" => {
+                crate::db::mark_stopping_superseding_activation(&db(), &f.sandbox_id).unwrap()
+            }
+            _ => {
+                for edge in [
+                    &crate::db::edges::PAUSE_BEGIN,
+                    &crate::db::edges::PAUSE_COMPLETE,
+                    &crate::db::edges::SUSPEND_BEGIN,
+                ] {
+                    apply(&f, edge);
+                }
+            }
+        }
         let operation_id = operation();
         let request = || {
             pod_upgrade(
@@ -2397,7 +2426,17 @@ async fn an_activation_meeting_a_moving_sandbox_is_retryable() {
         // At rest, the same attempt's retry activates it. This harness can't
         // launch, so the start's own failure, reaching for the absent
         // template-manager, comes back, not the refusal.
-        set_state("stopped");
+        match moving {
+            "stopping" => {
+                crate::db::test_fixtures::state_write_fixtures::complete_stop(&db(), &f.sandbox_id)
+            }
+            _ => {
+                // The suspend fails and rolls back; then the sandbox is
+                // stopped.
+                apply(&f, &crate::db::edges::SUSPEND_ROLLBACK);
+                stop(&f);
+            }
+        }
         let retried = upgrade(&f.service, request()).await.unwrap_err();
         assert_eq!(retried.code(), tonic::Code::Internal, "{moving}: {retried}");
         assert!(
@@ -2520,7 +2559,7 @@ async fn an_activation_in_place_answers_only_a_sandbox_still_running_the_pods_ex
     let service = f.live_service();
     let start = StartRequest {
         sandbox_id: f.sandbox_id.clone(),
-        route_identity: Some(identity),
+        route_identity: Some(identity.clone()),
         ..Default::default()
     };
 
@@ -2532,15 +2571,13 @@ async fn an_activation_in_place_answers_only_a_sandbox_still_running_the_pods_ex
     // Torn down before the answer: the row is at rest with the pod's
     // identity still on it.
     for state in ["stopped", "suspended"] {
-        service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET state = ?2 WHERE id = ?1",
-                crate::db::fixture::params![f.sandbox_id, state],
-            )
-            .unwrap();
+        match state {
+            "stopped" => stop(&f),
+            _ => {
+                run_as(&f, &identity);
+                suspend(&f);
+            }
+        }
         let refused = service
             .answer_after_activation(operation(), &start)
             .unwrap_err();
@@ -2555,15 +2592,7 @@ async fn an_activation_in_place_answers_only_a_sandbox_still_running_the_pods_ex
 
     // Started, but the probe doesn't find its runtime live: a retry decides
     // it again from the row recovery moves it to.
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id],
-        )
-        .unwrap();
+    run_as(&f, &identity);
     let gone = f
         .service
         .answer_after_activation(operation(), &start)
@@ -3193,7 +3222,7 @@ async fn an_unreadable_sandbox_records_no_refused_create() {
 /// failed after its guest was ready, say), in any state that may still hold
 /// its VM, records no refusal: a caller that settled on one would delete the
 /// pod and the VM with it. So does one for a sandbox an activation is
-/// creating, starting or restoring, or a cleanup owns, whichever pod its
+/// starting or restoring, or a cleanup owns, whichever pod its
 /// route identity names: an activation writes that identity only once it
 /// runs. And so does one for a sandbox another stop or lifecycle step is
 /// moving for another pod: it comes to rest, and the retry is answered then.
@@ -3207,7 +3236,6 @@ async fn an_error_for_the_pod_the_sandbox_runs_records_no_refusal() {
         (POD_UID, "pausing", false, false),
         (POD_UID, "suspending", false, false),
         (POD_UID, "checkpointing", false, false),
-        (POD_UID, "creating", false, false),
         (POD_UID, "starting", false, false),
         (POD_UID, "restoring", false, false),
         (POD_UID, "deleting", true, false),
@@ -3220,7 +3248,6 @@ async fn an_error_for_the_pod_the_sandbox_runs_records_no_refusal() {
         (OTHER_POD_UID, "pausing", false, false),
         (OTHER_POD_UID, "resuming", false, false),
         (OTHER_POD_UID, "checkpointing", false, false),
-        (OTHER_POD_UID, "creating", false, false),
         (OTHER_POD_UID, "starting", false, false),
         (OTHER_POD_UID, "restoring", false, false),
         (OTHER_POD_UID, "deleting", true, false),
@@ -3239,23 +3266,7 @@ async fn an_error_for_the_pod_the_sandbox_runs_records_no_refusal() {
             crate::db::RuntimeUpgradeTargetState::Started,
         );
         run_as(&f, &pod_identity(&f.sandbox_id, runner, 4));
-        f.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                if cleanup_owned {
-                    // A cleanup that deletes the row owns it in `deleting`.
-                    "UPDATE sandboxes
-                        SET state = ?2, cleanup_state = 'required',
-                            cleanup_completion = 'delete_row', cleanup_keep_filesystem = 0
-                      WHERE id = ?1"
-                } else {
-                    "UPDATE sandboxes SET state = ?2 WHERE id = ?1"
-                },
-                crate::db::fixture::params![f.sandbox_id, state],
-            )
-            .unwrap();
+        move_from_started(&f, state);
         assert_eq!(f.row().state.is_cleanup_owned(), cleanup_owned);
         let request = pod_upgrade(
             &f.sandbox_id,
@@ -3310,6 +3321,87 @@ async fn an_error_for_the_pod_the_sandbox_runs_records_no_refusal() {
     );
 }
 
+/// Move the fixture's started sandbox to `state` through the writers that
+/// reach it, keeping the route identity its execution wrote.
+fn move_from_started(f: &Fixture, state: &str) {
+    use crate::db::edges::*;
+    let edges: &[&'static crate::db::Edge] = match state {
+        "started" => &[],
+        "pausing" => &[&PAUSE_BEGIN],
+        "paused" => &[&PAUSE_BEGIN, &PAUSE_COMPLETE],
+        "resuming" => &[&PAUSE_BEGIN, &PAUSE_COMPLETE, &RESUME_BEGIN],
+        "suspending" => &[&PAUSE_BEGIN, &PAUSE_COMPLETE, &SUSPEND_BEGIN],
+        "checkpointing" => &[&CHECKPOINT_BEGIN],
+        "suspended" => return suspend(f),
+        "restoring" => {
+            suspend(f);
+            &[&RESTORE_BEGIN]
+        }
+        "stopped" => return stop(f),
+        // A graceful stop admitted for the running execution, which persists
+        // no cleanup intent.
+        "stopping" => {
+            return crate::db::mark_stopping_superseding_activation(
+                &f.service.db.lock().unwrap(),
+                &f.sandbox_id,
+            )
+            .unwrap();
+        }
+        "starting" => {
+            stop(f);
+            &[&COLD_START_BEGIN]
+        }
+        // A cleanup that deletes the row owns it in `deleting`.
+        "deleting" => {
+            return crate::db::mark_cleanup_required(
+                &f.service.db.lock().unwrap(),
+                &f.sandbox_id,
+                false,
+                crate::db::CleanupCompletion::DeleteRow,
+                "the delete's cleanup failed",
+            )
+            .unwrap();
+        }
+        // A pause node-manager never confirmed.
+        "quarantined" => {
+            apply(f, &PAUSE_BEGIN);
+            let quarantined = crate::db::mark_quarantined_from_state(
+                &f.service.db.lock().unwrap(),
+                &f.sandbox_id,
+                SandboxState::Pausing,
+                pplx_space_sandbox_model::SandboxQuarantineSource::SbxManager,
+                pplx_space_sandbox_model::SandboxQuarantineReasonCode::PauseFailed,
+                "the pause was never confirmed",
+                pplx_space_sandbox_model::SandboxQuarantineNextAction::RequiresOperatorAttention,
+            )
+            .unwrap();
+            assert!(quarantined, "the quarantine must apply");
+            return;
+        }
+        // The lifecycle `failed` a release before the public one wrote: no
+        // writer has written it since, but the lifecycle validators still
+        // admit it, so a node's database may still hold one.
+        "failed" => {
+            let failed = f
+                .service
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE sandboxes SET state = 'failed' WHERE id = ?1",
+                    crate::db::fixture::params![f.sandbox_id],
+                )
+                .unwrap();
+            assert_eq!(failed, 1, "the seed must write the row");
+            return;
+        }
+        other => panic!("no writer moves a started sandbox to {other}"),
+    };
+    for edge in edges {
+        apply(f, edge);
+    }
+}
+
 /// A delayed retry from a pod whose rollback is final, once a later pod's
 /// attempt reached the target and that pod's create was refused, gets its own
 /// rollback back and records nothing: recording it as a refused create would
@@ -3319,31 +3411,13 @@ async fn a_final_attempts_late_retry_never_replaces_the_latest_refused_attempt()
     let f = fixture(SandboxState::Stopped, false, FakeNodeManager::default());
     let target = certified_target(&f.source);
     let operation_id = operation();
+    roll_back_attempt(&f, &target, operation_id, POD_UID, "boot failed");
     retire(
         &f,
         &target,
         operation_id,
         crate::db::RuntimeUpgradeTargetState::Started,
     );
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO sandbox_runtime_upgrade_attempt_outcomes
-                 (operation_id, attempt_id, sandbox_id, outcome, failure, recorded_at,
-                  target_environment, target_state, authorization_id)
-             SELECT ?1, ?2, ?3, 'rolled_back', 'boot failed', '1',
-                   target_environment, target_state, authorization_id
-                   FROM (SELECT target_environment, target_state, authorization_id
-                           FROM sandbox_runtime_upgrades WHERE operation_id = ?1
-                         UNION ALL
-                         SELECT target_environment, target_state, authorization_id
-                           FROM sandbox_runtime_upgrade_outcomes WHERE operation_id = ?1)
-                  LIMIT 1",
-            crate::db::fixture::params![operation_id.to_string(), POD_UID, f.sandbox_id],
-        )
-        .unwrap();
     let mut later = pod_upgrade(
         &f.sandbox_id,
         &target,
@@ -4165,7 +4239,6 @@ async fn a_verified_operation_whose_boot_still_runs_is_stopped_then_abandoned() 
         operation_id,
         crate::db::RuntimeUpgradeTargetState::Stopped,
     );
-    let boot = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
     {
         let db = f.service.db.lock().unwrap();
         assert!(
@@ -4181,26 +4254,38 @@ async fn a_verified_operation_whose_boot_still_runs_is_stopped_then_abandoned() 
             crate::db::bind_runtime_upgrade_consumer(&db, operation_id, &f.sandbox_id, &target)
                 .unwrap()
         );
-        db.execute(
-            "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id],
-        )
-        .unwrap();
     }
-    super::super::node_effects::tests::set_execution(&f, boot);
+    // The upgrade's own boot: a cold start under its fence, whose start
+    // records the boot's node execution and verifies the operation.
+    {
+        let db = f.service.db.lock().unwrap();
+        let episode = crate::db::begin_activation_with_route_evidence(
+            &db,
+            &f.sandbox_id,
+            SandboxState::Stopped,
+            crate::db::ActivationKind::ColdStart,
+            None,
+            None,
+            crate::db::ActivationRouteAdmission {
+                runtime_upgrade: Some(operation_id),
+                ..crate::db::ActivationRouteAdmission::default()
+            },
+        )
+        .unwrap()
+        .expect("the upgrade's own boot claims the sandbox");
+        assert!(crate::db::mark_start_succeeded(&db, &f.sandbox_id, Some(episode.id)).unwrap());
+    }
     let boot_fence =
         crate::service::cleanup_support::read_node_execution_fence(&f.service.db, &f.sandbox_id)
             .unwrap()
             .map(Into::into);
     assert!(boot_fence.is_some(), "the boot's execution has a fence");
-    assert!(
-        crate::db::advance_runtime_upgrade(
-            &f.service.db.lock().unwrap(),
-            operation_id,
-            RuntimeUpgradePhase::Booting,
-            RuntimeUpgradePhase::Verified
-        )
-        .unwrap()
+    assert_eq!(
+        crate::db::read::runtime_upgrade(&f.service.db.lock().unwrap(), operation_id)
+            .unwrap()
+            .map(|record| record.phase),
+        Some(RuntimeUpgradePhase::Verified),
+        "the boot's start verifies the operation"
     );
 
     let mut abandoning = Box::pin(abandon(&f.service, &f.sandbox_id, operation_id));
@@ -4688,24 +4773,49 @@ fn staged_upgrade(
 
 impl Fixture {
     /// Leave the fixture's `restoring` row as a remote stage that adopted it
-    /// and recorded its metadata staging, then stopped.
+    /// and recorded its metadata staging, then stopped: the cross-node
+    /// restore's insert of a sandbox the node has no row for, its staged
+    /// execution, and the artifact staging it recorded next.
     fn interrupt_remote_stage(&self) {
         let db = self.service.db.lock().unwrap();
-        db.execute(
-            "UPDATE sandboxes
-                SET restore_origin = 'remote',
-                    restore_phase = 'metadata_staging',
-                    restore_storage_uri = ?2
-              WHERE id = ?1",
-            crate::db::fixture::params![
-                self.sandbox_id,
-                format!(
-                    "s3://space-test/suspend/{}?region=us-east-1",
-                    self.sandbox_id
-                )
-            ],
+        crate::db::delete_sandbox(&db, &self.sandbox_id).unwrap();
+        let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(
+            self.sandbox_id.parse().unwrap(),
+        );
+        let user = pplx_space_accounts::SandboxOwner::parse("user").unwrap();
+        let source = format!(
+            "s3://space-test/suspend/{}?region=us-east-1",
+            self.sandbox_id
+        );
+        crate::db::restore_adopt_orphan_or_insert_sandbox_in_transaction(
+            &db,
+            crate::db::InsertSandboxParams {
+                guest_image: Default::default(),
+                id: &self.sandbox_id,
+                uuid8: &uuid8,
+                state: SandboxState::Restoring.into(),
+                template: "seed",
+                template_hash: Some("hash"),
+                user: &user,
+                runtime: "fc",
+                snapshots_enabled: false,
+                rootfs_size_mb: None,
+                disk_io_limits: Default::default(),
+                pool_template: None,
+                volume_encryption: false,
+                process_env: &std::collections::BTreeMap::new(),
+                auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+                network_policy_override: None,
+                network_policy_generation: 0,
+                network_policy_authority: crate::db::PolicyAuthority::Cluster,
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+            },
+            &crate::restore_operation::RemoteRestoreOperation::metadata_staging(
+                source.parse().unwrap(),
+            ),
         )
         .unwrap();
+        crate::db::upsert_sandbox_execution_metadata(&db, &self.sandbox_id, &self.source).unwrap();
         assert!(crate::db::record_remote_restore_artifact_staging(&db, &self.sandbox_id).unwrap());
     }
 }

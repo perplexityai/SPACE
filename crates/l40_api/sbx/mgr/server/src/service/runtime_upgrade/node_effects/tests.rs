@@ -40,8 +40,13 @@ pub(in crate::service::runtime_upgrade) fn environments() -> (ExecutionMetadata,
 }
 
 /// A sandbox in `state` as `insert_test_sandbox` writes it, on an encrypted
-/// volume.
-fn insert_encrypted_sandbox(conn: &crate::db::Connection, id: &str, state: SandboxStatus) {
+/// volume created from a template build named `template_hash`.
+fn insert_encrypted_sandbox(
+    conn: &crate::db::Connection,
+    id: &str,
+    state: SandboxStatus,
+    template_hash: Option<&str>,
+) {
     let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap());
     let user = pplx_space_accounts::SandboxOwner::parse("user").unwrap();
     crate::db::insert_sandbox(
@@ -52,7 +57,7 @@ fn insert_encrypted_sandbox(conn: &crate::db::Connection, id: &str, state: Sandb
             uuid8: &uuid8,
             state: crate::db::InsertedStatus::try_from(state).unwrap(),
             template: "seed",
-            template_hash: Some("hash"),
+            template_hash,
             user: &user,
             runtime: "fc",
             snapshots_enabled: false,
@@ -76,6 +81,18 @@ pub(in crate::service::runtime_upgrade) fn fixture(
     encrypted: bool,
     node: FakeNodeManager,
 ) -> Fixture {
+    fixture_with_template_hash(state, encrypted, node, Some("hash"))
+}
+
+/// [`fixture`] for an encrypted sandbox created from the template build
+/// `template_hash`, which its create records as the origin of its COW. An
+/// unencrypted sandbox keeps `insert_test_sandbox`'s.
+pub(in crate::service::runtime_upgrade) fn fixture_with_template_hash(
+    state: impl Into<SandboxStatus>,
+    encrypted: bool,
+    node: FakeNodeManager,
+    template_hash: Option<&str>,
+) -> Fixture {
     let state = state.into();
     let (source, target) = environments();
     let directory = tempfile::tempdir().unwrap();
@@ -83,7 +100,7 @@ pub(in crate::service::runtime_upgrade) fn fixture(
     let conn = crate::db::test_conn();
     let id = SandboxId::new();
     if encrypted {
-        insert_encrypted_sandbox(&conn, &id.to_string(), state);
+        insert_encrypted_sandbox(&conn, &id.to_string(), state, template_hash);
     } else {
         crate::db::fixture::insert_test_sandbox(&conn, &id.to_string(), state);
     }
@@ -179,21 +196,21 @@ impl Fixture {
         )
     }
 
-    /// The verified boot cleared the pin, as `mark_start_succeeded` does.
+    /// Leave the suspended sandbox unpinned while the catalog keeps the
+    /// checkpoint's row: the auto-lifecycle Stop drops the pin, and a warm
+    /// start's restage returns the row to `suspended` without one. These stand
+    /// in for the verified boot that unpins the checkpoint; production refuses
+    /// the restage while an upgrade fences the sandbox.
     fn clear_pin(&self) {
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes
-                    SET current_local_artifact_id = NULL,
-                        current_local_artifact_kind = NULL,
-                        current_local_artifact_origin = NULL
-                  WHERE id = ?1",
-                crate::db::fixture::params![self.sandbox_id],
-            )
-            .unwrap();
+        let db = self.service.db.lock().unwrap();
+        let stopped = crate::db::stop_suspended_for_auto_lifecycle(&db, &self.sandbox_id).unwrap();
+        let crate::db::StateWriteOutcome::Applied { .. } = stopped else {
+            panic!("the suspended sandbox must stop: {stopped:?}");
+        };
+        let restaged = crate::db::restage_for_warm_start(&db, &self.sandbox_id).unwrap();
+        let crate::db::StateWriteOutcome::Applied { .. } = restaged else {
+            panic!("the stopped sandbox must restage: {restaged:?}");
+        };
     }
 
     pub(in crate::service::runtime_upgrade) fn adopt_checkpoint(&self) -> LocalArtifactId {
@@ -411,17 +428,8 @@ async fn a_cow_only_copy_needs_a_node_manager_that_restores_one() {
         node_restoring_cow_only_copies(false),
         FakeNodeManager::default(),
     ] {
-        let mut f = fixture(SandboxState::Suspended, true, node);
+        let mut f = fixture_with_template_hash(SandboxState::Suspended, true, node, Some(DIGEST));
         f.service.staged_checkpoint_disk = true;
-        f.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET template_hash = ?2 WHERE id = ?1",
-                crate::db::fixture::params![f.sandbox_id, DIGEST],
-            )
-            .unwrap();
         f.effects().inspect_local_disk(&f.row()).await.unwrap();
         assert!(f._node.calls().is_empty(), "{:?}", f._node.calls());
 
@@ -447,21 +455,13 @@ async fn a_cow_only_copy_needs_a_node_manager_that_restores_one() {
 /// switch is turned off ahead of a node-manager downgrade.
 #[tokio::test]
 async fn the_switch_off_refuses_a_cow_only_copy() {
-    let f = fixture(
+    let f = fixture_with_template_hash(
         SandboxState::Suspended,
         true,
         node_restoring_cow_only_copies(true),
+        Some(DIGEST),
     );
     assert!(!f.service.staged_checkpoint_disk);
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET template_hash = ?2 WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id, DIGEST],
-        )
-        .unwrap();
     std::fs::remove_file(f.cache.join(&f.sandbox_id).join("instance/rootfs.ext4")).unwrap();
     let error = f
         .effects()
@@ -484,50 +484,35 @@ async fn an_encrypted_sandbox_needs_its_cow_and_a_template_digest_for_its_origin
     // Its writes are all in the COW, over the template's rootfs, which the
     // cold start clones when the instance has none, as a staged checkpoint's
     // instance doesn't.
-    let mut f = fixture(
+    let mut f = fixture_with_template_hash(
         SandboxState::Suspended,
         true,
         node_restoring_cow_only_copies(true),
+        Some(DIGEST),
     );
     f.service.staged_checkpoint_disk = true;
-    let set_digest = |digest: Option<&str>| {
-        f.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET template_hash = ?2 WHERE id = ?1",
-                crate::db::fixture::params![f.sandbox_id, digest],
-            )
-            .unwrap();
+    // The sandbox's row as a create from the template build `digest` records
+    // it; the inspection reads the digest only from the row it is handed.
+    let row = |digest: Option<&str>| SandboxRow {
+        template_hash: digest.map(str::to_owned),
+        ..f.row()
     };
-    set_digest(Some(DIGEST));
     std::fs::remove_file(f.cache.join(&f.sandbox_id).join("instance/rootfs.ext4")).unwrap();
     f.effects().inspect_local_disk(&f.row()).await.unwrap();
 
     // One that doesn't parse names nothing either.
-    set_digest(Some("not a digest"));
     let error = f
         .effects()
-        .inspect_local_disk(&f.row())
+        .inspect_local_disk(&row(Some("not a digest")))
         .await
         .unwrap_err()
         .into_status();
     assert!(error.message().contains("template digest"), "{error}");
 
     // Without a digest, nothing names the bytes the COW was written over.
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET template_hash = NULL WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id],
-        )
-        .unwrap();
     let error = f
         .effects()
-        .inspect_local_disk(&f.row())
+        .inspect_local_disk(&row(None))
         .await
         .unwrap_err()
         .into_status();
@@ -538,11 +523,10 @@ async fn an_encrypted_sandbox_needs_its_cow_and_a_template_digest_for_its_origin
     // preserved copy restores: not empty, and not a link to a file.
     let rootfs = f.cache.join(&f.sandbox_id).join("instance/rootfs.ext4");
     for digest in [None, Some(DIGEST)] {
-        set_digest(digest);
         std::fs::write(&rootfs, b"").unwrap();
         let error = f
             .effects()
-            .inspect_local_disk(&f.row())
+            .inspect_local_disk(&row(digest))
             .await
             .unwrap_err()
             .into_status();
@@ -569,8 +553,7 @@ async fn an_encrypted_sandbox_needs_its_cow_and_a_template_digest_for_its_origin
     );
     std::fs::remove_file(&rootfs).unwrap();
     std::fs::write(&rootfs, b"disk").unwrap();
-    set_digest(None);
-    f.effects().inspect_local_disk(&f.row()).await.unwrap();
+    f.effects().inspect_local_disk(&row(None)).await.unwrap();
 
     // The COW must be a non-empty regular file, as the rollback of a
     // preserved copy without the rootfs requires: not empty, and not a link
@@ -579,7 +562,7 @@ async fn an_encrypted_sandbox_needs_its_cow_and_a_template_digest_for_its_origin
     std::fs::write(&cow, b"").unwrap();
     let error = f
         .effects()
-        .inspect_local_disk(&f.row())
+        .inspect_local_disk(&row(None))
         .await
         .unwrap_err()
         .into_status();
@@ -594,7 +577,7 @@ async fn an_encrypted_sandbox_needs_its_cow_and_a_template_digest_for_its_origin
     std::os::unix::fs::symlink(&target, &cow).unwrap();
     let error = f
         .effects()
-        .inspect_local_disk(&f.row())
+        .inspect_local_disk(&row(None))
         .await
         .unwrap_err()
         .into_status();
@@ -759,16 +742,12 @@ async fn recovery_never_starts_or_stops_a_sandbox() {
 /// Suspend, then stop: the stop drops the pin but leaves the checkpoint, which
 /// a warm start would load over the disk the upgrade's boot writes.
 fn stop_after_suspend(f: &Fixture) {
-    f.clear_pin();
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id],
-        )
-        .unwrap();
+    let stopped =
+        crate::db::stop_suspended_for_auto_lifecycle(&f.service.db.lock().unwrap(), &f.sandbox_id)
+            .unwrap();
+    let crate::db::StateWriteOutcome::Applied { .. } = stopped else {
+        panic!("the suspended sandbox must stop: {stopped:?}");
+    };
 }
 
 #[tokio::test]
@@ -836,11 +815,17 @@ async fn retirement_never_takes_a_newer_checkpoint() {
     let newer = LocalArtifactId::new();
     {
         let db = f.service.db.lock().unwrap();
-        db.execute(
-            "UPDATE sandboxes SET state = 'suspending' WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id],
-        )
-        .unwrap();
+        // Suspended again with a newer checkpoint. The generic writer's restore
+        // and suspend edges stand in for the verified boot and the later suspend;
+        // production refuses them while the upgrade fences the sandbox, but the
+        // row they leave is the one the retirement reads.
+        for edge in [
+            &crate::db::edges::RESTORE_BEGIN,
+            &crate::db::edges::RESTORE_COMPLETE_PAUSED,
+            &crate::db::edges::SUSPEND_BEGIN,
+        ] {
+            crate::db::test_fixtures::state_write_fixtures::apply_edge(&db, &f.sandbox_id, edge);
+        }
         crate::db::pin_suspended_artifact_for_cleanup(
             &db,
             &f.sandbox_id,
@@ -1024,19 +1009,38 @@ async fn a_stopped_sandbox_has_no_checkpoint_to_retire() {
     assert!(f.lane_garbage().is_empty());
 }
 
-pub(in crate::service::runtime_upgrade) fn set_execution(
+/// The node execution the fixture's sandbox row carries: the request
+/// identity its insert recorded.
+pub(in crate::service::runtime_upgrade) fn node_execution(
     f: &Fixture,
-    execution: SandboxActivationAttemptId,
-) {
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET node_execution_id = ?2 WHERE id = ?1",
-            crate::db::fixture::params![f.sandbox_id, execution.to_string()],
+) -> SandboxActivationAttemptId {
+    f.row()
+        .node_execution_id
+        .expect("an inserted row carries a node execution")
+}
+
+/// The user's Stop and Start of the started fixture sandbox, which replace its
+/// node execution. Returns the new one.
+fn stop_and_start(f: &Fixture) -> SandboxActivationAttemptId {
+    {
+        let db = f.service.db.lock().unwrap();
+        crate::db::test_fixtures::state_write_fixtures::stop(&db, &f.sandbox_id);
+        let episode = crate::db::test_fixtures::begin_activation(
+            &db,
+            &f.sandbox_id,
+            SandboxState::Stopped,
+            crate::db::ActivationKind::ColdStart,
+            None,
+            None,
         )
-        .unwrap();
+        .unwrap()
+        .expect("the stopped sandbox must admit a start");
+        crate::db::mark_start_succeeded(&db, &f.sandbox_id, Some(episode.id))
+            .unwrap()
+            .then_some(())
+            .expect("the start must complete");
+    }
+    node_execution(f)
 }
 
 /// The race the stop guard closes: the upgrade sees its boot's execution
@@ -1046,8 +1050,7 @@ pub(in crate::service::runtime_upgrade) fn set_execution(
 #[tokio::test]
 async fn the_upgrade_never_stops_an_execution_started_after_its_check() {
     let f = fixture(SandboxState::Started, false, FakeNodeManager::default());
-    let boot = SandboxActivationAttemptId::new();
-    set_execution(&f, boot);
+    let boot = node_execution(&f);
     let effects = NodeRuntimeUpgradeEffects::for_caller(
         f.service.clone(),
         tonic::metadata::MetadataMap::new(),
@@ -1055,8 +1058,7 @@ async fn the_upgrade_never_stops_an_execution_started_after_its_check() {
     );
     // The orchestrator's check passed against the boot's execution; then the
     // user's stop and start replace it.
-    let replacement = SandboxActivationAttemptId::new();
-    set_execution(&f, replacement);
+    let replacement = stop_and_start(&f);
 
     effects.stop(&f.sandbox_id, boot).await.unwrap();
 
@@ -1077,8 +1079,7 @@ async fn the_upgrade_never_stops_an_execution_started_after_its_check() {
 async fn the_stop_is_admitted_only_for_the_boots_execution() {
     for state in [SandboxState::Started, SandboxState::Paused] {
         let f = fixture(state, false, FakeNodeManager::default());
-        let boot = SandboxActivationAttemptId::new();
-        set_execution(&f, boot);
+        let boot = node_execution(&f);
         let sandbox_id: pplx_space_sandbox_model::SandboxId = f.sandbox_id.parse().unwrap();
 
         let refused = f
@@ -1111,8 +1112,7 @@ async fn the_stop_is_admitted_only_for_the_boots_execution() {
 async fn the_stop_leaves_the_boots_execution_alone_once_it_is_at_rest() {
     for state in [SandboxState::Suspended, SandboxState::Stopped] {
         let f = fixture(state, false, FakeNodeManager::default());
-        let boot = SandboxActivationAttemptId::new();
-        set_execution(&f, boot);
+        let boot = node_execution(&f);
         let sandbox_id: pplx_space_sandbox_model::SandboxId = f.sandbox_id.parse().unwrap();
 
         let refused = f
@@ -1141,8 +1141,7 @@ async fn the_stop_leaves_the_boots_execution_alone_once_it_is_at_rest() {
 #[tokio::test]
 async fn a_stop_that_cant_open_its_claim_is_refused() {
     let f = fixture(SandboxState::Started, false, FakeNodeManager::default());
-    let boot = SandboxActivationAttemptId::new();
-    set_execution(&f, boot);
+    let boot = node_execution(&f);
     let sandbox_id: pplx_space_sandbox_model::SandboxId = f.sandbox_id.parse().unwrap();
     // A transaction left open makes the claim's own BEGIN fail.
     f.service.db.lock().unwrap().execute_batch("BEGIN").unwrap();

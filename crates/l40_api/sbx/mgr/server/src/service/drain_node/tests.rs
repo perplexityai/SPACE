@@ -1929,12 +1929,8 @@ async fn the_report_has_an_entry_for_every_reason_the_node_isnt_finished() {
     let held = report(&sealed, DrainScans::default());
     assert_eq!(kinds(&held.pending), [kind(&started, WireWait::Hold, true)]);
     assert!(held.blocked.is_empty());
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM sandboxes WHERE id = ?1", [&started])
-        .unwrap();
+    // The sandbox is deleted: Delete admission, then its completion.
+    delete_sandbox(&service.db.lock().unwrap(), &started);
     assert!(finished(&report(&sealed, DrainScans::default())));
 
     // An activation in flight at the first read.
@@ -2208,9 +2204,10 @@ async fn a_writer_holding_a_rows_artifact_lock_keeps_the_row_pending() {
 }
 
 /// A row that changes between the drain's read and its artifact lock is
-/// demoted: read again under the lock, a suspended row whose snapshot lost
-/// its durable copy, and a failed row that gained an artifact without one,
-/// are pending, not finished. A row that didn't change stays finished.
+/// demoted: read again under the lock, a suspended row that took a snapshot
+/// whose backup hasn't completed, and a failed row that gained an artifact
+/// without one, are pending, not finished. A row that didn't change stays
+/// finished.
 #[tokio::test]
 async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
     let conn = crate::db::test_conn();
@@ -2227,11 +2224,9 @@ async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
     let mut demoted = plan(&stale.rows, &stale.inputs);
     {
         let db = service.db.lock().unwrap();
-        db.execute(
-            "UPDATE local_artifacts SET backup_completed_at = NULL WHERE local_artifact_id = ?1",
-            [FULL_ARTIFACT],
-        )
-        .unwrap();
+        // Each row takes a snapshot whose backup hasn't completed.
+        let late = pplx_space_snapshot_model::LocalArtifactId::new().to_string();
+        insert_named_artifact(&db, "sbx-a", &late, "late-a", "/tmp/a-late", false);
         insert_named_artifact(&db, "sbx-f", NAMED_ARTIFACT, "late", "/tmp/f", false);
     }
     service.confirm_finished_rows(&mut demoted, &stale.rows, &stale.inputs);
@@ -4355,32 +4350,77 @@ fn insert_suspended_row(conn: &crate::db::Connection, id: &str, artifact: &str, 
 /// A row in `status`, as the store would hold it: a cleanup's teardown
 /// transition carries the completion that leads to it.
 fn insert_in_status(conn: &crate::db::Connection, status: SandboxStatus) -> String {
+    use crate::db::CleanupCompletion;
+    use crate::state::Teardown;
     let id = pplx_space_sandbox_model::SandboxId::new().to_string();
-    crate::service::tests::service_tests::insert_test_sandbox(conn, &id, SandboxState::Started);
+    let insert = |state: SandboxStatus| {
+        crate::service::tests::service_tests::insert_test_sandbox(conn, &id, state);
+    };
     match status {
         SandboxStatus::Unowned(lifecycle) => {
+            insert(SandboxState::Started.into());
             crate::db::test_fixtures::state_write_fixtures::write_status(conn, &id, lifecycle);
         }
+        // An insert stores a cleanup over `stopping`, which carries no intent.
+        SandboxStatus::Owned {
+            teardown: Teardown::Stopping,
+            ..
+        } => insert(status),
+        // The cleanup writers record the intent that leads to the teardown.
         SandboxStatus::Owned { teardown, cleanup } => {
-            let completion = match teardown {
-                crate::state::Teardown::Stopping => None,
-                crate::state::Teardown::Deleting => Some("delete_row"),
-                crate::state::Teardown::Suspending => Some("mark_suspended"),
+            let (completion, keep_filesystem) = match teardown {
+                Teardown::Deleting => (CleanupCompletion::DeleteRow, false),
+                Teardown::Suspending => (CleanupCompletion::MarkSuspended, true),
+                Teardown::Stopping => unreachable!("inserted above"),
             };
-            conn.execute(
-                "UPDATE sandboxes SET state = ?1, cleanup_state = ?2, cleanup_completion = ?3
-                  WHERE id = ?4",
-                crate::db::fixture::params![
-                    teardown.lifecycle().as_str(),
-                    cleanup.as_str(),
-                    completion,
-                    id
-                ],
-            )
-            .unwrap();
+            insert(teardown.lifecycle().into());
+            let reason = "drain preview fixture";
+            match cleanup {
+                CleanupState::Required => {
+                    crate::db::mark_cleanup_required(conn, &id, keep_filesystem, completion, reason)
+                        .unwrap()
+                }
+                CleanupState::Failed => {
+                    crate::db::mark_cleanup_failed(conn, &id, keep_filesystem, completion, reason)
+                        .unwrap()
+                        .then_some(())
+                        .expect("the cleanup failure is recorded")
+                }
+            }
         }
     }
     id
+}
+
+/// Delete `sandbox_id` as the Delete RPC does: admission's `deleting` and
+/// intent, then the row-intent completion that removes the row.
+fn delete_sandbox(conn: &crate::db::Connection, sandbox_id: &str) {
+    use crate::db::CleanupCompletion;
+    let tx = crate::db::Transaction::immediate(conn).unwrap();
+    crate::db::update_state_superseding_activation_in_transaction(
+        &tx,
+        sandbox_id,
+        SandboxState::Deleting,
+    )
+    .unwrap();
+    crate::db::set_cleanup_intent(&tx, sandbox_id, false, CleanupCompletion::DeleteRow)
+        .unwrap()
+        .then_some(())
+        .expect("the Delete persists its intent");
+    tx.commit().unwrap();
+    let crate::db::CompleteRowIntentCleanupDisposition::Applied =
+        crate::db::complete_row_intent_cleanup_for_job(
+            conn,
+            sandbox_id,
+            CleanupCompletion::DeleteRow,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("the Delete of {sandbox_id} completes");
+    };
 }
 
 /// One item of a report: a blocked entry's reason, or a pending entry's

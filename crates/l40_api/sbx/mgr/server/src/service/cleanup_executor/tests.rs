@@ -10,14 +10,26 @@ use pplx_space_common_jobs::db as jobs;
 fn work(conn: &crate::db::Connection, kill: bool) -> (JobId, CleanupWork) {
     let sandbox_id = SandboxId::new();
     insert_test_sandbox(conn, &sandbox_id.to_string(), SandboxState::Deleting);
+    persist_work(conn, sandbox_id, kill, CleanupCompletion::DeleteRow, None)
+}
+
+/// A cleanup job of `completion` for a row its admission left in that
+/// completion's teardown state.
+fn persist_work(
+    conn: &crate::db::Connection,
+    sandbox_id: SandboxId,
+    kill: bool,
+    completion: CleanupCompletion,
+    execution_generation: Option<ExecutionGeneration>,
+) -> (JobId, CleanupWork) {
     let work = CleanupWork {
         version: 1,
         sandbox_id,
         uuid8: SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
-        execution_generation: None,
+        execution_generation,
         cleanup_id: None,
-        completion: CleanupCompletion::DeleteRow,
-        keep_filesystem: false,
+        completion,
+        keep_filesystem: completion != CleanupCompletion::DeleteRow,
         immediate_kill: kill,
         guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
         published_artifact: None,
@@ -26,6 +38,54 @@ fn work(conn: &crate::db::Connection, kill: bool) -> (JobId, CleanupWork) {
     let id = cleanup_jobs::persist(&tx, work.clone()).unwrap();
     tx.commit().unwrap();
     (id, work)
+}
+
+/// A Delete's job for a row that ran execution `generation`: the route
+/// identity a started row records, then Delete admission's `deleting`.
+fn delete_work_of_execution(
+    conn: &crate::db::Connection,
+    generation: ExecutionGeneration,
+) -> (JobId, CleanupWork) {
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    insert_test_sandbox(conn, &id, SandboxState::Started);
+    crate::db::update_space_api_route_identity(
+        conn,
+        sandbox_id,
+        &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+            execution_generation: Some(generation),
+            ..Default::default()
+        },
+        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+    )
+    .unwrap();
+    let crate::db::StateWriteOutcome::Applied { .. } =
+        crate::db::update_state_from(conn, &id, &crate::db::edges::DELETE_ADMISSION).unwrap()
+    else {
+        panic!("Delete admission writes deleting");
+    };
+    persist_work(
+        conn,
+        sandbox_id,
+        false,
+        CleanupCompletion::DeleteRow,
+        Some(generation),
+    )
+}
+
+/// A `mark_stopped` cleanup job, keeping the filesystem, for a `stopping`
+/// row with no persisted intent, as an admission that does not persist its
+/// intent (the process-snapshot rollback's) leaves it.
+fn stop_work(conn: &crate::db::Connection) -> (JobId, CleanupWork) {
+    let sandbox_id = SandboxId::new();
+    insert_test_sandbox(conn, &sandbox_id.to_string(), SandboxState::Stopping);
+    persist_work(
+        conn,
+        sandbox_id,
+        false,
+        CleanupCompletion::MarkStopped,
+        None,
+    )
 }
 
 #[tokio::test]
@@ -357,28 +417,33 @@ async fn lifecycle_and_job_completion_commit_together_and_recover(
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new();
     let subject = sandbox_id.to_string();
+    // A pinned full suspend artifact: a suspended row adopts one; a
+    // suspend whose capture was written pins it for its cleanup.
+    let suspending_artifact = artifact && initial.is_unowned(SandboxState::Suspending);
     insert_test_sandbox(
         &conn,
         &subject,
-        if artifact {
-            SandboxState::Suspended.into()
+        if suspending_artifact {
+            SandboxState::Paused.into()
         } else {
             initial
         },
     );
-    if artifact {
-        register_full_suspend_artifact(&conn, &subject);
-        conn.execute(
-            "UPDATE sandboxes SET state = ?1 WHERE id = ?2",
-            [
-                initial
-                    .unowned()
-                    .expect("artifact fixture has no cleanup owner")
-                    .as_str(),
-                &subject,
-            ],
+    if suspending_artifact {
+        let captured = pplx_space_snapshot_model::LocalArtifactId::new();
+        crate::db::begin_suspend(&conn, &subject, captured)
+            .unwrap()
+            .then_some(())
+            .expect("the suspend begins");
+        crate::db::pin_suspended_artifact_for_cleanup(
+            &conn,
+            &subject,
+            captured,
+            &format!("/space/cache/{subject}/snapshot"),
         )
         .unwrap();
+    } else if artifact {
+        register_full_suspend_artifact(&conn, &subject);
     }
     let episode = activation.map(|kind| {
         let episode = crate::db::begin_activation(
@@ -896,22 +961,13 @@ async fn non_execution_outcomes_preserve_durable_authority() {
         ("covered_delete", Completed, tonic::Code::Ok),
     ] {
         let conn = crate::db::test_conn();
-        let (id, mut work) = work(&conn, false);
-        if case == "covered_delete" {
-            work.execution_generation = Some(ExecutionGeneration::new(1).unwrap());
-            conn.execute(
-                "UPDATE sandboxes SET space_api_route_execution_generation = 1 WHERE id = ?1",
-                [work.sandbox_id.to_string()],
-            )
-            .unwrap();
-            jobs::update_active_job_payload(
-                conn.raw(),
-                &id,
-                &serde_json::to_string(&work).unwrap(),
-                work.priority(),
-            )
-            .unwrap();
-        }
+        let (id, work) = match case {
+            "covered_delete" | "replacement_generation" => {
+                delete_work_of_execution(&conn, ExecutionGeneration::new(1).unwrap())
+            }
+            "quarantined" => stop_work(&conn),
+            _ => work(&conn, false),
+        };
         jobs::mark_job_running(conn.raw(), &id).unwrap();
         let service = service_for_teardown_test(conn);
         let subject = work.sandbox_id.to_string();
@@ -940,27 +996,74 @@ async fn non_execution_outcomes_preserve_durable_authority() {
                     jobs::request_job_cancellation(conn.raw(), &id).unwrap();
                     jobs::mark_job_cancelled(conn.raw(), &id).unwrap();
                 }
-                "replacement_generation" => {
-                    conn.execute("UPDATE sandboxes SET space_api_route_execution_generation = 2 WHERE id = ?1", [&subject]).unwrap();
-                }
-                "unknown_state" | "quarantined" => {
-                    let state = if case == "unknown_state" {
-                        "future_state"
-                    } else {
-                        "quarantined"
-                    };
-                    let update = |conn: &crate::db::Connection| {
+                "unknown_state" => {
+                    crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
                         conn.execute(
-                            "UPDATE sandboxes SET state = ?1 WHERE id = ?2",
-                            [state, &subject],
+                            "UPDATE sandboxes SET state = 'future_state' WHERE id = ?1",
+                            [&subject],
                         )
                         .unwrap();
-                    };
-                    if case == "unknown_state" {
-                        crate::db::seed_historical_lifecycle_rows(&conn, update);
-                    } else {
-                        update(&conn);
-                    }
+                    });
+                }
+                "quarantined" => {
+                    // A failed snapshot-rollback cleanup quarantines its
+                    // stopping row.
+                    crate::db::mark_quarantined_from_state(
+                        &conn,
+                        &subject,
+                        SandboxState::Stopping,
+                        pplx_space_sandbox_model::SandboxQuarantineSource::SbxManager,
+                        SandboxQuarantineReasonCode::SnapshotRollbackCleanupFailed,
+                        "rollback cleanup failed",
+                        pplx_space_sandbox_model::SandboxQuarantineNextAction::RequiresOperatorAttention,
+                    )
+                    .unwrap()
+                    .then_some(())
+                    .expect("the stopping row is quarantined");
+                }
+                "replacement_generation" => {
+                    // Another caller finishes this Delete, the sandbox is
+                    // created again under the same requested id, runs a newer
+                    // execution and is admitted for its own Delete: the row
+                    // carries a current `delete_row` intent, so only the
+                    // job's execution generation tells the two Deletes apart.
+                    crate::db::complete_row_intent_cleanup_with_receipt(
+                        &conn,
+                        &subject,
+                        CleanupCompletion::DeleteRow,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    insert_test_sandbox(&conn, &subject, SandboxState::Started);
+                    crate::db::update_space_api_route_identity(
+                        &conn,
+                        work.sandbox_id,
+                        &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+                            execution_generation: Some(ExecutionGeneration::new(2).unwrap()),
+                            ..Default::default()
+                        },
+                        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+                    )
+                    .unwrap();
+                    let tx = crate::db::Transaction::immediate(&conn).unwrap();
+                    crate::db::update_state_superseding_activation_in_transaction(
+                        &tx,
+                        &subject,
+                        SandboxState::Deleting,
+                    )
+                    .unwrap();
+                    assert!(
+                        crate::db::set_cleanup_intent(
+                            &tx,
+                            &subject,
+                            false,
+                            CleanupCompletion::DeleteRow
+                        )
+                        .unwrap(),
+                        "the newer Delete persists its intent"
+                    );
+                    tx.commit().unwrap();
                 }
                 "absent_without_receipt" | "covered_delete" => {
                     crate::db::complete_row_intent_cleanup_with_receipt(
@@ -1007,22 +1110,8 @@ async fn non_execution_outcomes_preserve_durable_authority() {
 #[tokio::test]
 async fn selected_cancellation_cannot_publish_success_after_a_stale_waiter_read() {
     let conn = crate::db::test_conn();
-    let (id, mut work) = work(&conn, false);
+    let (id, work) = stop_work(&conn);
     let subject = work.sandbox_id.to_string();
-    work.completion = CleanupCompletion::MarkStopped;
-    work.keep_filesystem = true;
-    conn.execute(
-        "UPDATE sandboxes SET state = 'stopping' WHERE id = ?1",
-        [&subject],
-    )
-    .unwrap();
-    jobs::update_active_job_payload(
-        conn.raw(),
-        &id,
-        &serde_json::to_string(&work).unwrap(),
-        work.priority(),
-    )
-    .unwrap();
     let service = service_for_teardown_test(conn);
     let fence = CleanupLockGuard::new(
         Arc::clone(&service.cleanup_locks),
