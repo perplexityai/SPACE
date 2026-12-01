@@ -494,6 +494,10 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
+    env:
+      # The version infra/space/kind/charts/datadog-agent-local/Chart.lock pins.
+      DATADOG_CHART_VERSION: 3.233.0
+      DATADOG_CHART_SHA256: 4a2d2fa9b1e5f40ca077b4ceef2dc704affccbd0c4dff28bb0e889b15da7c2a6
     strategy:
       fail-fast: false
       matrix:
@@ -543,6 +547,7 @@ jobs:
             privileged: false
             uv_cache: python
             uv_cache_save: true
+            datadog_chart: true
             timeout: 30
           - name: Shell tests
             scope: shell
@@ -866,6 +871,48 @@ jobs:
       - name: Wait for the Cargo target directory
         if: ${{ steps.scope.outputs.needed == 'true' && (steps.target-key.outcome == 'success') }}
         run: bash ci/scripts/background-step.sh wait target-hydrate
+
+      # The kind Datadog backend's render tests need the upstream Datadog
+      # chart, a GitHub release download (helm.datadoghq.com only indexes it),
+      # which their fixture vendors with `helm dependency build` unless the
+      # chart's charts/ already holds it. Fetch and cache it as Rust Static
+      # CI's Windows job does the protobuf compiler, and vendor it here, so
+      # the tests need no network.
+      - name: Restore the Datadog chart
+        if: ${{ steps.scope.outputs.needed == 'true' && (matrix.datadog_chart == true) }}
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release-assets
+          key: space-release-asset-v1-datadog-${{ env.DATADOG_CHART_VERSION }}.tgz-${{ env.DATADOG_CHART_SHA256 }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: space-release-asset-v1-datadog-${{ env.DATADOG_CHART_VERSION }}.tgz-${{ env.DATADOG_CHART_SHA256 }}-
+
+      - name: Vendor the Datadog chart
+        id: fetch-datadog-chart
+        if: ${{ steps.scope.outputs.needed == 'true' && (matrix.datadog_chart == true) }}
+        run: |
+          set -euo pipefail
+          chart=infra/space/kind/charts/datadog-agent-local
+          locked="$(awk '$0 == "- name: datadog" { found = 1 } found && $1 == "version:" { print $2; exit }' "${chart}/Chart.lock")"
+          if [[ "${locked}" != "${DATADOG_CHART_VERSION}" ]]; then
+            echo "::error::${chart}/Chart.lock pins datadog ${locked}, but this job pins ${DATADOG_CHART_VERSION}; update DATADOG_CHART_VERSION and DATADOG_CHART_SHA256 in common-ci.yml"
+            exit 1
+          fi
+          archive="${RUNNER_TEMP}/release-assets/datadog-${DATADOG_CHART_VERSION}.tgz"
+          bash ci/scripts/fetch-release-asset.sh \
+            "https://github.com/DataDog/helm-charts/releases/download/datadog-${DATADOG_CHART_VERSION}/datadog-${DATADOG_CHART_VERSION}.tgz" \
+            "${DATADOG_CHART_SHA256}" "${archive}"
+          install -D -m 0644 "${archive}" "${chart}/charts/datadog-${DATADOG_CHART_VERSION}.tgz"
+
+      - name: Save the Datadog chart
+        if: >-
+          ${{ steps.scope.outputs.needed == 'true' && (steps.fetch-datadog-chart.outputs.downloaded == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release-assets
+          key: space-release-asset-v1-datadog-${{ env.DATADOG_CHART_VERSION }}.tgz-${{ env.DATADOG_CHART_SHA256 }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Wait for the CI image
         if: steps.scope.outputs.needed == 'true'
