@@ -26,8 +26,6 @@ shared code that depends on the substrate (`capabilities()`, `as_kubernetes()`,
 
 ## Tests
 
-Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
-
 - `AppState::from_pool` and the `from_env` constructors read process env.
   Test a parser through its explicit-input form where one exists
   (`from_environment`; pass `TestEnv` where it takes an `Environment`). Use
@@ -38,6 +36,3 @@ Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
   `KubernetesSubstrate::with_seeded_caches`
   (`src/controllers/substrate/kubernetes/test_substrate.rs`), behind
   `test-hooks`. Enable that feature only from `[dev-dependencies]`.
-
-Module moves change log targets and `sql!` locators: see "Log targets" in
-`docs/rust/space-conventions.md`.

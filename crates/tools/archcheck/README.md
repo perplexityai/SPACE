@@ -278,10 +278,11 @@ crate's path is its package name without `pplx-space-`, split on `-`:
 A crate may sit one directory below its name's path (a leaf without `-`); use
 one where another crate's name in the layer would nest, such as `server` for a
 service: `sbx-mgr` beside `sbx-mgr-client` is at
-`crates/l40_api/sbx/mgr/server`. The crates that predate the layer
-directories are listed by layer in `[rules.layers.unmoved]` until they move;
-a new crate goes in a layer directory, and a crate changes layer by moving
-into that layer's directory, not by editing its entry.
+`crates/l40_api/sbx/mgr/server`. Every crate is in a layer directory now, so
+`ARCHITECTURE.toml` has no `[rules.layers.unmoved]` table; archcheck still
+reads one if it is present. A new crate goes in a layer directory, and a
+crate changes layer by moving into that layer's directory, not by editing an
+entry.
 
 Normal and build dependencies follow this matrix; the checks below say what
 each finding means and how to fix it.
@@ -1002,8 +1003,8 @@ so a new table is declared by its owner before its migration lands (see
   family; a Foundation crate built on one needs no entry. A Domain crate that needs one is not Domain code; there is no
   per-edge exception, and a hand-added baseline entry fails `no_new_entries`.
 - **Moving a crate:** `git mv` it into its layer directory and remove its
-  `unmoved` entry, which `stale_entries` asks for. Its layers baseline
-  entries keep matching, but path-keyed configuration has to follow the
+  `unmoved` entry if it has one, which `stale_entries` asks for. Its layers
+  baseline entries keep matching, but path-keyed configuration has to follow the
   crate: ratchet `include` and `allow`, ratchet baseline keys, and the
   member paths of `[crate_names]` baseline entries. `scripts/move_crates.py`
   does this, and rewrites every other reference, from a reviewed mapping.

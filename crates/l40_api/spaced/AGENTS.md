@@ -37,10 +37,5 @@ floor.
 
 ## Tests
 
-Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
-
 - `SpacedHostServiceConfig::default()` and `SpacedHostService::new` use the
   production sockets; a test sets every path.
-
-Module moves change log targets: see "Log targets" in
-`docs/rust/space-conventions.md`.

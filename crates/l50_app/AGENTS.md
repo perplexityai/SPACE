@@ -1,9 +1,22 @@
 # `crates/l50_app`
 
 Thin mains that compose API crates into a binary: a service's `*-svc` or a
-`*-cli`. An app depends on API, Domain and Foundation crates, never on
-another app or a store. "Service binaries" in `docs/rust/space-conventions.md`
-says what a thin main holds.
+`*-cli`. "Service binaries" in `docs/rust/space-conventions.md` says what a
+thin main holds.
+
+## Dependencies
+
+- API, Domain and Foundation crates.
+- Never another app: what two apps share moves into an API crate.
+- Never an `l30_storage` crate: an app goes through the API crate that owns
+  the state. Existing exception: `pplx-space-db-migrator`, which applies
+  every store's migrations through `pplx-space-db-migrate`
+  (`[rules.layers.allowed_edges]` in `ARCHITECTURE.toml`).
+- No driver, storage helper or codec facade, and no feature of another
+  crate that reaches a driver: an app uses the API crate that owns the
+  state.
+
+## Placement
 
 - Belongs: `pplx-space-api-svc` (path `api/svc`, binary `space-api-svc`);
   `pplx-space-admin-cli` (path `admin/cli`).
@@ -12,7 +25,7 @@ says what a thin main holds.
 
 Ask: is this only the seam between a process and a library?
 
-A crate's path below this directory is its package name without
-`pplx-space-`, split on `-`. Crates that predate the layer directories are
-listed by layer in `[rules.layers.unmoved]` until they move; see "Layers" in
-`crates/tools/archcheck/README.md`.
+archcheck's `layers` rule checks this as `direction`, `storage_access` and
+`codec_features`.
+"Layers" and "Storage access" in `crates/tools/archcheck/README.md` say how
+to fix each finding.

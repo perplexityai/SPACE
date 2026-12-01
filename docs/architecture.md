@@ -326,15 +326,135 @@ SPACE_RUN_CONTAINMENT_BENCHMARK=1 cargo test -p pplx-space-node-mgr --lib \
 
 ## Crate layout
 
-The Rust workspace is layered, bottom-up: generic building blocks
-(`l10_foundation`), SPACE models and wire protocols without I/O (`l20_domain`),
-stores and the coordinators that run one transaction across them
-(`l30_storage`), use cases and service entry points with their clients
-(`l40_api`), and thin binaries (`l50_app`), with `test_support` and `tools`
-beside them. Each is a directory under `crates/` whose `AGENTS.md` says what
-belongs there; "Layers" in
-[archcheck's README](../crates/tools/archcheck/README.md#layers) gives the
-dependency rules CI enforces.
+The Rust workspace is layered. Each layer is a directory under `crates/`, a
+crate's directory is its layer, and dependencies point down the stack.
+archcheck (`cargo arch`) enforces both in CI.
+
+| Layer | Responsible for | Must not | Example |
+|---|---|---|---|
+| `l50_app` | The process: a thin `main` that parses flags and runs a service library | Hold the service, its configuration resolution or its tests | `pplx-space-api-svc` |
+| `l40_api` | Behaviour: what happens when a request, tick or job arrives | Hold SQL or call a database or object-storage driver; define a wire schema that a server and its client share | `pplx-space-sbx-mgr` |
+| `l30_storage` | State: database and object-storage reads and writes, and which rows change together | Decide what to write or when | `pplx-space-sandbox-store` |
+| `l20_domain` | Meaning: what a SPACE thing is and how it is written on the wire | Do I/O | `pplx-space-sandbox-model` |
+| `l10_foundation` | Mechanism: building blocks that name nothing SPACE-specific | Name a SPACE noun or read SPACE state | `pplx-space-byte-size` |
+
+Two more directories sit beside the stack. `test_support` holds test doubles
+and fixtures, which crates in the stack reach only through
+`[dev-dependencies]`. `tools` holds repository tools, which nothing depends on.
+
+```mermaid
+flowchart TB
+    accTitle: SPACE crate layers and their dependency direction
+    accDescr: Apps depend on API crates. API crates depend on Domain crates and on the stores and coordinators that list them as users. Storage crates depend on Domain crates, and Domain crates on Foundation crates. No arrow points up.
+    app["l50_app<br/>thin mains"]
+    api["l40_api<br/>services, shared libraries, clients"]
+    storage["l30_storage<br/>stores, coordinators"]
+    domain["l20_domain<br/>models, protocols"]
+    foundation["l10_foundation<br/>building blocks"]
+
+    app --> api
+    api -->|only the stores and coordinators that list the crate| storage
+    api --> domain
+    storage --> domain
+    domain --> foundation
+```
+
+A crate may also depend on layers further down the stack. Two kinds never
+reach Storage. An app goes through the API crate that owns the state; the
+database migrator, which applies every store's migrations, is the one
+exception. A client depends only on Domain, Foundation and other clients.
+These rules are about normal and build dependencies: tests may use their own
+layer, the layers below it and `test_support`.
+
+### Crate kinds
+
+| Layer | Kind | Name or path of a new crate | Holds |
+|---|---|---|---|
+| `l50_app` | service binary | `<area>/svc`, `*-svc` | `main` for one service |
+| | CLI | `<area>/cli`, `*-cli` | `main` for one command-line tool |
+| `l40_api` | service library | usually `<area>/server` | one service: its handlers, loops, sweepers and jobs |
+| | client | `<area>/client`, `*-client` | what other crates call the service through |
+| | shared library | named for what it does | behaviour several services need |
+| `l30_storage` | store | `<area>/store`, `*-store` | the tables or objects it owns, and all of their SQL |
+| | coordinator | `<area>/coordinator`, `*-coordinator` | one transaction across two or more stores, with no SQL of its own |
+| `l20_domain` | model | named for the noun | types and the rules that keep them valid |
+| | protocol | `*-protocol` or `*-proto` | wire schemas and the conversions between them and the models |
+| `l10_foundation` | building block | named for what it does | value types, and runtime, transport and observability plumbing |
+| | storage helper | listed in `ARCHITECTURE.toml` | a driver wrapper that names no SPACE state |
+| | codec facade | `pplx-space-sql-codec` | the items a model needs to encode a value for a driver and decode it back |
+
+The directory decides a crate's layer. Within a layer, archcheck classifies
+three kinds by name: an `l40_api` crate named `*-client` is a client, an
+`l30_storage` crate named `*-coordinator` is a coordinator, and an `l20_domain`
+crate named `*-protocol` or `*-proto`, or listed in `[rules.layers] protocols`
+in `ARCHITECTURE.toml`, is a protocol. Every other `l30_storage` crate is a
+store and every other `l20_domain` crate is a model, whatever its name. The
+`*-store`, `*-svc` and `*-cli` names are conventions.
+
+### One service across the layers
+
+A service's crates share one area path in every layer. Sandbox-manager's are:
+
+| Crate | Path |
+|---|---|
+| `pplx-space-sbx-mgr-protocol` | `crates/l20_domain/sbx/mgr/protocol` |
+| `pplx-space-sbx-mgr-store` | `crates/l30_storage/sbx/mgr/store` |
+| `pplx-space-sbx-mgr-migrations` | `crates/l30_storage/sbx/mgr/migrations` |
+| `pplx-space-sbx-mgr` | `crates/l40_api/sbx/mgr/server` |
+| `pplx-space-sbx-mgr-client` | `crates/l40_api/sbx/mgr/client` |
+| `pplx-space-sbx-mgr-svc` | `crates/l50_app/sbx/mgr/svc` |
+| `pplx-space-sbx-mgr-cli` | `crates/l50_app/sbx/mgr/cli` |
+
+The area path and binary of each service:
+
+| Service | Area path | Binary |
+|---|---|---|
+| API | `api` | `space-api-svc` |
+| Internal API | `internal/api` | `space-internal-api-svc` |
+| Cluster controller | `cluster/controller` | `space-cluster-controller` |
+| Data plane | `data/plane` | `space-data-plane-svc` |
+| Node API | `node/api` | `space-node-api-svc` |
+| node-ctl | `node/ctl` | `space-nodectl-svc` |
+| Node-manager | `node/mgr` | `space-nodemgr-svc` |
+| Sandbox-manager | `sbx/mgr` | `space-sbxmgr-svc` |
+| Template-manager | `template/mgr` | `space-tmplmgr-svc` |
+| Volume-manager | `volmgr` | `space-volmgr-svc` |
+| Build-manager | `build/mgr` | `space-buildmgr-svc` |
+| Credential-manager | `credmgr` | `space-credmgr-svc` |
+| Net-gateway | `net/gateway` | `space-netgtw-svc` |
+| Runtime-manager | `node/runtime/manager` | `space-rtmgr-svc` |
+| Runtime supervisor | `node/runtime/supervisor` | `space-runtime-supervisor-svc` |
+| spaced host | `spaced/host` | `space-spaced-host-svc` |
+| spaced guest | `spaced/guest` | `spaced-svc` |
+
+### Placing new code
+
+Code that one crate uses stays in that crate, when that crate's layer may hold
+it. For something a second crate needs, or a capability worth a crate of its
+own, look first for the crate that owns the concept. Otherwise it goes in the
+directory whose test it passes:
+
+| Directory | Its test |
+|---|---|
+| `l50_app` | Is this only the seam between a process and a library? |
+| `l40_api` | Does it decide what happens when a request, tick or job arrives? |
+| `l30_storage` | Does it read and write one owner's tables or objects, or keep several stores' rows consistent in one transaction? |
+| `l20_domain` | Does it say what a SPACE thing is, or how it is written on the wire, without doing anything? |
+| `l10_foundation` | Could another project use it unchanged? |
+| `test_support` | Do only tests use it, and more than one crate's? |
+| `tools` | Does it run only in development or CI, and does nothing need it? |
+
+Where two seem to fit, or none does, each directory's `AGENTS.md` says what
+does not belong there and where it goes instead. Test doubles and fixtures
+that several crates' tests share and no production binary links go in
+`test_support`, and tools that run only in development or CI and that nothing
+depends on go in `tools`, whatever they hold. A new crate in the stack needs
+no second consumer: a clear capability and a simpler host are reason enough.
+
+Each layer directory's `AGENTS.md` gives that layer's rules, starting from
+[`crates/AGENTS.md`](../crates/AGENTS.md). "Layers" in
+[archcheck's README](../crates/tools/archcheck/README.md#layers) says what
+each check means and how to fix a finding.
 
 ## Security boundaries
 
