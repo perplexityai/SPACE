@@ -22,6 +22,7 @@
 
 use aws_sdk_s3::types::{CompletedMultipartUpload, StorageClass};
 use aws_smithy_types::error::display::DisplayErrorContext;
+use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::fmt;
 use tracing::{info, warn};
@@ -59,6 +60,17 @@ impl fmt::Display for CopyStorageClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// A backend that does not offer the requested class answers 400
+/// `InvalidStorageClass`; retrying cannot change that answer.
+fn rejects_storage_class<E: ProvideErrorMetadata>(
+    err: &crate::S3SdkError<E>,
+    class_requested: bool,
+) -> bool {
+    class_requested
+        && err.as_service_error().and_then(ProvideErrorMetadata::code)
+            == Some("InvalidStorageClass")
 }
 
 /// Characters `x-amz-copy-source` must carry percent-encoded.
@@ -117,6 +129,7 @@ impl S3ObjectStore {
     ) -> Result<(), ObjectStoreError> {
         let copy_source = copy_source_value(source.bucket, source.key);
         let storage_class = storage_class.map(|class| StorageClass::from(class.as_str()));
+        let class_requested = storage_class.is_some();
 
         if source_size <= MAX_SINGLE_COPY_BYTES {
             info!(
@@ -145,6 +158,9 @@ impl S3ObjectStore {
                 .await
                 .map_err(|err| {
                     observe_s3_error(S3Operation::CopyObject, dest.bucket, dest.key, &err);
+                    if rejects_storage_class(&err, class_requested) {
+                        return ObjectStoreError::CopyStorageClassUnsupported;
+                    }
                     // Labelled with the *source*: a copy that fails because an
                     // object is gone is asking about the source, and the generic
                     // classifier would name the destination.
@@ -201,6 +217,7 @@ impl S3ObjectStore {
             "starting multipart server-side copy"
         );
 
+        let class_requested = storage_class.is_some();
         let create = self
             .base
             .create_multipart_upload()
@@ -218,6 +235,9 @@ impl S3ObjectStore {
                     dest.key,
                     &err,
                 );
+                if rejects_storage_class(&err, class_requested) {
+                    return ObjectStoreError::CopyStorageClassUnsupported;
+                }
                 if let Some(error) = classify_terminal_s3_error(&err, dest.key) {
                     return error;
                 }

@@ -57,8 +57,9 @@ service VolumeManager {
 
     // Requires an explicit destination class. This is a separate RPC so an
     // older server cannot ignore the class and enqueue an ordinary copy.
-    // The caller owns the destination key and must not share it across
-    // copies requesting different classes.
+    // The caller owns the destination key and must not share it with a copy
+    // requesting a different class or with an unclassed SubmitCopyObject:
+    // such copies do not deduplicate, and the last to finish sets the class.
     rpc SubmitClassedCopyObject(CopyObjectRequest) returns (SubmitTransferResponse);
 
     // Query the status of a previously submitted transfer job.

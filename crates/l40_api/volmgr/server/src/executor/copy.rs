@@ -191,9 +191,12 @@ impl TransferExecutor {
                 )
                 .await
                 .map_err(|error| match error {
-                    ObjectStoreError::CopyStorageClassUnsupported
-                    | ObjectStoreError::CopyStorageClassMismatch { .. } => {
+                    ObjectStoreError::CopyStorageClassUnsupported => {
                         JobError::permanent_with_reason(JobFailureReason::InvalidInput, error)
+                    }
+                    // The backend accepted a valid request but stored another class.
+                    ObjectStoreError::CopyStorageClassMismatch { .. } => {
+                        JobError::permanent_with_reason(JobFailureReason::Internal, error)
                     }
                     _ => classify(&error),
                 })?

@@ -147,7 +147,7 @@ pub enum ObjectStoreError {
     Multipart(String),
     #[error("S3 server-side copy failed: {0}")]
     Copy(String),
-    #[error("this object store cannot verify server-side copy storage class")]
+    #[error("this object store cannot apply or verify the requested copy storage class")]
     CopyStorageClassUnsupported,
     #[error("copied object has storage class {actual}, expected {expected}")]
     CopyStorageClassMismatch {

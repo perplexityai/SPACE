@@ -65,15 +65,28 @@ fn every_multipart_copy_part_stays_within_the_single_copy_limit() {
 #[tokio::test]
 async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
     for size in [MAX_SINGLE_COPY_BYTES, MAX_SINGLE_COPY_BYTES + 1] {
-        for (class, reported_class, verified) in [
-            (CopyStorageClass::Standard, None, true),
-            (CopyStorageClass::Standard, Some("FUTURE_CLASS"), false),
+        // `accepted: false` is a backend that does not offer the class.
+        for (class, accepted, reported_class, verified) in [
+            (CopyStorageClass::Standard, true, None, true),
+            (
+                CopyStorageClass::Standard,
+                true,
+                Some("FUTURE_CLASS"),
+                false,
+            ),
             (
                 CopyStorageClass::GlacierInstantRetrieval,
+                true,
                 Some("GLACIER_IR"),
                 true,
             ),
-            (CopyStorageClass::GlacierInstantRetrieval, None, false),
+            (CopyStorageClass::GlacierInstantRetrieval, true, None, false),
+            (
+                CopyStorageClass::GlacierInstantRetrieval,
+                false,
+                None,
+                false,
+            ),
         ] {
             let endpoint = serve(Router::new().fallback(
                 move |method: Method, uri: Uri, headers: HeaderMap| async move {
@@ -88,6 +101,12 @@ async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
                         return response;
                     }
                     let class_header = headers.get("x-amz-storage-class");
+                    if !accepted {
+                        assert_eq!(class_header.unwrap(), class.as_str());
+                        let body = "<Error><Code>InvalidStorageClass</Code><Message>unsupported</Message></Error>";
+                        return (StatusCode::BAD_REQUEST, [("content-type", "application/xml")], body)
+                            .into_response();
+                    }
                     let body = match method {
                         Method::PUT if query.contains("partNumber=") => {
                             assert!(class_header.is_none());
@@ -130,7 +149,12 @@ async fn explicit_copy_class_is_sent_and_verified_for_both_copy_paths() {
             let result = store
                 .copy_object_with_storage_class(&credentials(), source, dest, size, class)
                 .await;
-            if verified {
+            if !accepted {
+                assert!(matches!(
+                    result.unwrap_err(),
+                    ObjectStoreError::CopyStorageClassUnsupported
+                ));
+            } else if verified {
                 assert_eq!(result.unwrap().size, size);
             } else {
                 assert!(matches!(

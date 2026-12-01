@@ -57,8 +57,15 @@ impl ObjectStore for CopyStore {
         size: u64,
         class: CopyStorageClass,
     ) -> Result<ObjectMeta, ObjectStoreError> {
-        if *self.supported_copy_class.lock().unwrap() != Some(class) {
-            return Err(ObjectStoreError::CopyStorageClassUnsupported);
+        match *self.supported_copy_class.lock().unwrap() {
+            None => return Err(ObjectStoreError::CopyStorageClassUnsupported),
+            Some(stored) if stored != class => {
+                return Err(ObjectStoreError::CopyStorageClassMismatch {
+                    expected: class,
+                    actual: stored.to_string(),
+                });
+            }
+            Some(_) => {}
         }
         assert_eq!(source.key, "source");
         assert_eq!(destination.key, "destination");
@@ -237,6 +244,14 @@ async fn classed_copies_never_execute_a_legacy_copy() {
     }
     assert_eq!(store.copies.load(Ordering::SeqCst), 0);
     assert!(store.destination.lock().unwrap().is_none());
+
+    // A valid request the backend stored under another class is not caller error.
+    *store.supported_copy_class.lock().unwrap() = Some(CopyStorageClass::Standard);
+    let error = executor
+        .execute(&job, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.failure_reason(), Some(JobFailureReason::Internal));
 
     *store.supported_copy_class.lock().unwrap() = Some(CopyStorageClass::GlacierInstantRetrieval);
     assert_eq!(

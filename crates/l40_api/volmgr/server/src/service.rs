@@ -254,6 +254,7 @@ impl VolumeManagerService {
         let worker_config = WorkerConfig::new(1, config.transfer_timeout, config.max_attempts)
             .with_kind_concurrency(PUSH_KIND, config.push_concurrency)
             .with_kind_concurrency(crate::executor::copy::KIND, config.push_concurrency)
+            .with_kind_concurrency(crate::executor::copy::CLASSED_KIND, config.push_concurrency)
             .with_kind_concurrency(crate::btrfs_push::KIND, config.push_concurrency)
             .with_kind_concurrency(PULL_KIND, config.pull_concurrency)
             .with_kind_active_job_limit(PULL_KIND, config.pull_concurrency)
