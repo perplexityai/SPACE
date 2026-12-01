@@ -262,7 +262,9 @@ jobs:
       # reviewdog's GitHub release download fails now and then, as the
       # protobuf compiler's does, and is cached the same way; see the Windows
       # job below. Main, which annotates nothing, fetches it only to save it,
-      # so a failed fetch there fails nothing.
+      # so a failed fetch there doesn't fail the job: the step's timeout turns
+      # a stalled download into a step failure, which continue-on-error
+      # absorbs, before it can reach the job's timeout.
       - name: Restore reviewdog
         if: >-
           ${{ steps.scope.outputs.needed == 'true' && (!cancelled() && ((steps.archcheck.outcome == 'success' && github.event_name == 'pull_request') || (matrix.archcheck == true && github.event_name == 'push' && github.ref == 'refs/heads/main'))) }}
@@ -279,6 +281,7 @@ jobs:
         if: >-
           ${{ steps.scope.outputs.needed == 'true' && (!cancelled() && ((steps.archcheck.outcome == 'success' && github.event_name == 'pull_request') || (matrix.archcheck == true && github.event_name == 'push' && github.ref == 'refs/heads/main'))) }}
         continue-on-error: ${{ github.event_name == 'push' }}
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           archive="${RUNNER_TEMP}/release-assets/${REVIEWDOG_ARCHIVE}"
@@ -445,6 +448,7 @@ jobs:
       - name: Fetch the protobuf compiler
         id: fetch-protoc
         if: steps.scope.outputs.needed == 'true'
+        timeout-minutes: 5
         shell: bash
         run: >-
           bash ci/scripts/fetch-release-asset.sh "${PROTOC_URL}" "${PROTOC_SHA256}"

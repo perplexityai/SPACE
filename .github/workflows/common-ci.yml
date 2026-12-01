@@ -891,6 +891,7 @@ jobs:
       - name: Vendor the Datadog chart
         id: fetch-datadog-chart
         if: ${{ steps.scope.outputs.needed == 'true' && (matrix.datadog_chart == true) }}
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           chart=infra/space/kind/charts/datadog-agent-local

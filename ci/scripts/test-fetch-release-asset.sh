@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Regression test for ci/scripts/fetch-release-asset.sh against a fake curl: a
 # cached copy at the pinned checksum is used without a download; a missing,
-# damaged or cut-short copy is downloaded again and replaced; a 618 or 5xx is
-# retried until the attempts run out; and a 404 or an asset at another
-# checksum fails at once. No failure leaves a file at the path.
+# damaged or cut-short copy is downloaded again and replaced; a 618, a 5xx or
+# an HTTP/2 stream reset is retried until the attempts or the time budget run
+# out; and a 404 or an asset at another checksum fails at once. No failure
+# leaves a file at the path. A cache directory whose name holds a backslash,
+# as Windows' RUNNER_TEMP does, hashes like any other.
 set -euo pipefail
 
 SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fetch-release-asset.sh"
@@ -13,9 +15,9 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 URL=https://github.com/example/tool/releases/download/v1.0.0/tool.tar.gz
 head -c 4096 /dev/urandom >"${WORK_DIR}/asset"
 if command -v sha256sum >/dev/null 2>&1; then
-    SHA256="$(sha256sum "${WORK_DIR}/asset" | awk '{ print $1 }')"
+    SHA256="$(sha256sum <"${WORK_DIR}/asset" | awk '{ print $1 }')"
 else
-    SHA256="$(shasum -a 256 "${WORK_DIR}/asset" | awk '{ print $1 }')"
+    SHA256="$(shasum -a 256 <"${WORK_DIR}/asset" | awk '{ print $1 }')"
 fi
 
 # Serves FAKE_BODY, after failing the first FAKE_FAILURES calls with
@@ -100,6 +102,16 @@ expect "cache miss" 0 1 true asset
 run "${SHA256}"
 expect "cache hit" 0 0 false asset
 
+# Windows' RUNNER_TEMP is a path such as D:\a\_temp, and GNU sha256sum puts
+# a backslash before the hash of a file whose name holds one. The miss and
+# the hit both hash the asset there.
+fresh 'D:\a\_temp'
+run "${SHA256}"
+expect "cache miss, backslash in the path" 0 1 true asset
+cp "${WORK_DIR}/asset" "${dest}"
+run "${SHA256}"
+expect "cache hit, backslash in the path" 0 0 false asset
+
 # A damaged copy of the same size, and one cut short, are downloaded again.
 fresh damaged
 mkdir -p "$(dirname "${dest}")"
@@ -125,6 +137,13 @@ expect "a 503, then the asset" 0 2 true asset
 fresh short-body
 FAKE_FAILURES=1 FAKE_STATUS=18 FAKE_CODE=200 run "${SHA256}"
 expect "a body cut short, then the asset" 0 2 true asset
+# So are HTTP/2 framing (16) and send (55) errors, and an HTTP/2 stream reset
+# mid-body (92).
+for failure in 16:000 55:000 92:200; do
+    fresh "curl-${failure%%:*}"
+    FAKE_FAILURES=1 FAKE_STATUS="${failure%%:*}" FAKE_CODE="${failure#*:}" run "${SHA256}"
+    expect "curl exit ${failure%%:*}, then the asset" 0 2 true asset
+done
 
 # Retries are bounded, and a damaged cache entry is gone even then.
 fresh exhausted
@@ -132,6 +151,12 @@ mkdir -p "$(dirname "${dest}")"
 head -c 1000 "${WORK_DIR}/asset" >"${dest}"
 FAKE_FAILURES=100 FAKE_STATUS=22 FAKE_CODE=618 run "${SHA256}"
 expect "618 on every attempt" 1 4 "" none
+
+# No attempt starts that could run past the time budget: a try may take 120 s.
+fresh budget
+FAKE_FAILURES=100 FAKE_STATUS=22 FAKE_CODE=618 SPACE_FETCH_BUDGET_SECONDS=100 run "${SHA256}"
+expect "a budget too short for a second try" 1 1 "" none
+grep -q "past the 100s budget" "${WORK_DIR}/log" || fail "budget: no message"
 
 # Neither a 404 nor an asset at another checksum is retried.
 fresh missing

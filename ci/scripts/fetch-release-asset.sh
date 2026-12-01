@@ -8,12 +8,17 @@
 # such as one cut short or damaged, is deleted and downloaded again, never
 # used. A failed download leaves nothing at <path>.
 #
-# GitHub's release downloads fail now and then for a moment: a 5xx, or a 618
-# when the signed redirect to the asset has expired (curl: (22) ... 618). So
-# a download that could pass on a retry is retried, SPACE_FETCH_ATTEMPTS
-# times in all (default 4), after SPACE_FETCH_RETRY_DELAY_SECONDS (default 5)
-# that doubles each time: at most 35 s of waiting by default. Any other HTTP
-# error, or an asset whose checksum is not the pinned one, fails at once.
+# GitHub's release downloads fail now and then for a moment: a 5xx, a 618
+# when the signed redirect to the asset has expired (curl: (22) ... 618), or
+# an HTTP/2 stream reset mid-body. So a download that could pass on a retry is
+# tried up to SPACE_FETCH_ATTEMPTS times in all (default 4), waiting
+# SPACE_FETCH_RETRY_DELAY_SECONDS (default 5) before the second try and twice
+# as long before each next one: 5, 10 and 20 s by default. Each try gets at
+# most 120 s, which is ample for these assets of a few MB, and no try starts
+# that could end more than SPACE_FETCH_BUDGET_SECONDS (default 270) after the
+# script did, so a stalled download fails here, with its reason, before the
+# 5-minute timeout of the workflow steps that run this. Any other HTTP error,
+# or an asset whose checksum is not the pinned one, fails at once.
 #
 # Under GitHub Actions the step output `downloaded` says whether this run
 # downloaded the asset, which tells main whether to save the cache.
@@ -30,11 +35,13 @@ if ! [[ "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
 fi
 name="$(basename "${path}")"
 
+# Hashes stdin, because GNU sha256sum puts a backslash before the hash of a
+# file whose name holds one, as Windows' RUNNER_TEMP (D:\a\_temp) does.
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{ print $1 }'
+        sha256sum <"$1" | awk '{ print $1 }'
     else
-        shasum -a 256 "$1" | awk '{ print $1 }'
+        shasum -a 256 <"$1" | awk '{ print $1 }'
     fi
 }
 
@@ -69,10 +76,13 @@ trap 'rm -f "${partial}"' EXIT
 
 attempts="${SPACE_FETCH_ATTEMPTS:-4}"
 delay="${SPACE_FETCH_RETRY_DELAY_SECONDS:-5}"
+budget="${SPACE_FETCH_BUDGET_SECONDS:-270}"
+max_time=120
+SECONDS=0
 for ((attempt = 1; ; attempt++)); do
     rm -f "${partial}"
     status=0
-    code="$(curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 300 \
+    code="$(curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time "${max_time}" \
         -w '%{http_code}' "${url}" -o "${partial}")" || status=$?
     if [ "${status}" -eq 0 ]; then
         actual="$(sha256 "${partial}")"
@@ -89,7 +99,7 @@ for ((attempt = 1; ; attempt++)); do
     # curl -f exits 22 for an HTTP error, whose status then decides.
     case "${status}:${code}" in
         22:408 | 22:429 | 22:5?? | 22:618) ;;
-        6:* | 7:* | 18:* | 28:* | 35:* | 52:* | 56:*) ;;
+        6:* | 7:* | 16:* | 18:* | 28:* | 35:* | 52:* | 55:* | 56:* | 92:*) ;;
         *)
             echo "Error: that failure is not one a retry fixes." >&2
             exit 1
@@ -97,6 +107,10 @@ for ((attempt = 1; ; attempt++)); do
     esac
     if ((attempt >= attempts)); then
         echo "Error: could not download ${name} after ${attempts} attempts." >&2
+        exit 1
+    fi
+    if ((SECONDS + delay + max_time > budget)); then
+        echo "Error: could not download ${name} in ${SECONDS}s, and another attempt could run past the ${budget}s budget." >&2
         exit 1
     fi
     echo "Retrying in ${delay}s (attempt ${attempt}/${attempts} failed)." >&2
