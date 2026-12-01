@@ -24,9 +24,12 @@
 //! slot whose readback mismatched, so only a new assignment generation repairs
 //! one.
 //!
-//! Done is a lower bound, not standing proof. Done items are never leased
-//! again, so nothing here refreshes their evidence; promotion and completion
-//! must recheck fresh proof themselves.
+//! Done is final for the assignment generation it proved and the manager
+//! epoch it was proved under. Done items are never leased again, by design:
+//! promotion and completion trust Done and only confirm that the node's
+//! assignment still equals the issued generation and revision. Only a manager
+//! epoch change (milestone three) reopens a Done item, and that work owns the
+//! reopening.
 
 use std::fmt;
 use std::time::Duration;
