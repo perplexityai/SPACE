@@ -65,7 +65,8 @@ async fn cloning_preserves_guest_contract_and_requires_current_checkpoint() {
     use crate::node_manager_transport::fake::FakeNodeManager;
     use crate::template_resolver::fake::FakeTemplateResolver;
     use pplx_space_node_mgr_client::proto::{
-        CaptureVmStateRequest, CaptureVmStateResponse, CloneSandboxRequest, CloneSandboxResponse,
+        CaptureVmStateRequest, CaptureVmStateResponse, CloneCapabilitiesRequest,
+        CloneCapabilitiesResponse, CloneSandboxRequest, CloneSandboxResponse,
         ResolveExecutionEnvironmentRequest, ResolveExecutionEnvironmentResponse,
     };
     use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
@@ -152,6 +153,9 @@ async fn cloning_preserves_guest_contract_and_requires_current_checkpoint() {
                 "ResolveExecutionEnvironment",
                 move |_: ResolveExecutionEnvironmentRequest| Ok(acknowledgement.clone()),
             )
+            .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
+                Ok(CloneCapabilitiesResponse::default())
+            })
             .unary("CaptureVmState", move |_: CaptureVmStateRequest| {
                 if capture_fails {
                     Err(Status::unavailable("capture failed"))
@@ -790,12 +794,19 @@ async fn pool_clone_cleanup_never_falls_back_and_holds_unsafe_or_exhausted_dispo
 }
 
 /// A node-manager that accepts the connection but fails its RPCs refuses a
-/// refill at environment admission (a bound donor) or at `CaptureVmState` (an
-/// unbound one). Repeated refills allocate nothing durable: no clone row and
-/// no cleanup episode.
+/// refill at the liveness check, before the donor is locked. One that answers
+/// the check and then fails refuses it at environment admission (a bound
+/// donor) or at `CaptureVmState` (an unbound one). Repeated refills allocate
+/// nothing durable: no clone row and no cleanup episode.
 #[tokio::test]
 async fn a_failing_node_refuses_pool_clones_before_durable_allocation() {
+    use crate::node_manager_transport::fake::FakeNodeManager;
     use crate::template_resolver::fake::FakeTemplateResolver;
+    use pplx_space_node_mgr_client::proto::{
+        CaptureVmStateRequest, CaptureVmStateResponse, CloneCapabilitiesRequest,
+        CloneCapabilitiesResponse, ResolveExecutionEnvironmentRequest,
+        ResolveExecutionEnvironmentResponse,
+    };
     use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
     use pplx_space_template_mgr_client::proto::{GetTemplateResponse, TemplateRef};
 
@@ -814,6 +825,7 @@ async fn a_failing_node_refuses_pool_clones_before_durable_allocation() {
     .definition()
     .clone();
     for (image, bound, refused_at) in [
+        (Default::default(), false, "GetCloneCapabilities"),
         (Default::default(), false, "CaptureVmState"),
         (native, true, "ResolveExecutionEnvironment"),
     ] {
@@ -871,47 +883,47 @@ async fn a_failing_node_refuses_pool_clones_before_durable_allocation() {
             };
             let donor_episodes = episodes();
 
-            let methods = Arc::new(Mutex::new(Vec::new()));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let stop = tokio_util::sync::CancellationToken::new();
-            let shutdown = stop.clone();
-            let server = tokio::spawn(
-                tonic::transport::Server::builder()
-                    .add_service(CleanupPeer {
-                        code,
-                        methods: methods.clone(),
-                    })
-                    .serve_with_incoming_shutdown(
-                        tokio_stream::wrappers::TcpListenerStream::new(listener),
-                        shutdown.cancelled_owned(),
-                    ),
-            );
+            let refusal = move || Status::new(code, "peer-controlled-payload");
+            let probe_fails = refused_at == "GetCloneCapabilities";
+            let node = FakeNodeManager::default()
+                .unary(
+                    "GetCloneCapabilities",
+                    move |_: CloneCapabilitiesRequest| {
+                        if probe_fails {
+                            Err(refusal())
+                        } else {
+                            Ok(CloneCapabilitiesResponse::default())
+                        }
+                    },
+                )
+                .unary(
+                    "ResolveExecutionEnvironment",
+                    move |_: ResolveExecutionEnvironmentRequest| {
+                        Err::<ResolveExecutionEnvironmentResponse, _>(refusal())
+                    },
+                )
+                .unary("CaptureVmState", move |_: CaptureVmStateRequest| {
+                    Err::<CaptureVmStateResponse, _>(refusal())
+                })
+                .serve();
+            service.node_manager = node.connector();
             for _ in 0..3 {
-                let connect = async {
-                    let channel =
-                        tonic::transport::Endpoint::from_shared(format!("http://{address}"))
-                            .unwrap()
-                            .connect()
-                            .await
-                            .unwrap();
-                    Ok(pplx_space_node_mgr_client::NodeManagerGrpcClient::new(
-                        pplx_space_common_grpc::trace_grpc_client_transport(channel),
-                    ))
-                };
                 let error = service
-                    .clone_from_donor_with_node(
-                        internal_request(CloneFromDonorRequest {
-                            donor_sandbox_id: donor.clone(),
-                            template: "seed".into(),
-                            owner: "deploy@local".into(),
-                            pool_template: Some("seed".into()),
-                        }),
-                        connect,
-                    )
+                    .clone_from_donor(internal_request(CloneFromDonorRequest {
+                        donor_sandbox_id: donor.clone(),
+                        template: "seed".into(),
+                        owner: "deploy@local".into(),
+                        pool_template: Some("seed".into()),
+                    }))
                     .await
                     .unwrap_err();
                 assert_eq!(error.code(), code, "{context}: {error}");
+                if probe_fails {
+                    assert!(
+                        !error.message().contains("peer-controlled-payload"),
+                        "{context}: {error}"
+                    );
+                }
                 assert_eq!(
                     crate::db::list_sandboxes(&service.db.lock().unwrap())
                         .unwrap()
@@ -921,13 +933,86 @@ async fn a_failing_node_refuses_pool_clones_before_durable_allocation() {
                 );
                 assert_eq!(episodes(), donor_episodes, "{context}");
             }
-            assert_eq!(
-                *methods.lock().unwrap(),
-                vec![format!("/space.node.v1.NodeManager/{refused_at}"); 3],
-                "{context}"
-            );
-            stop.cancel();
-            server.await.unwrap().unwrap();
+            let attempt = if probe_fails {
+                vec!["GetCloneCapabilities"]
+            } else {
+                vec!["GetCloneCapabilities", refused_at]
+            };
+            assert_eq!(node.calls(), attempt.repeat(3), "{context}");
         }
     }
+}
+
+/// A node-manager that accepts connections but never answers is refused with
+/// `Unavailable` at the 5 second liveness bound, without ever holding the
+/// donor's wake lock or cleanup fence.
+#[tokio::test(start_paused = true)]
+async fn a_hung_node_is_refused_at_the_liveness_bound_before_the_donor_lock() {
+    use crate::node_manager_transport::fake::FakeNodeManager;
+    use pplx_space_node_mgr_client::proto::{CloneCapabilitiesRequest, CloneCapabilitiesResponse};
+
+    let (mut service, donor, episode) = armed_clone();
+    let donor = donor.to_string();
+    {
+        let db = service.db.lock().unwrap();
+        assert!(crate::db::complete_pool_clone(&db, &donor, episode).unwrap());
+        crate::db::test_fixtures::state_write_fixtures::force_state(
+            &db,
+            &donor,
+            SandboxState::Paused,
+        );
+    }
+    let node = FakeNodeManager::default()
+        .unary_async("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
+            std::future::pending::<Result<CloneCapabilitiesResponse, Status>>()
+        })
+        .serve();
+    service.node_manager = node.connector();
+
+    let started = tokio::time::Instant::now();
+    let clone = tokio::spawn({
+        let service = service.clone();
+        let donor = donor.clone();
+        async move {
+            service
+                .clone_from_donor(internal_request(CloneFromDonorRequest {
+                    donor_sandbox_id: donor,
+                    template: "seed".into(),
+                    owner: "deploy@local".into(),
+                    pool_template: Some("seed".into()),
+                }))
+                .await
+        }
+    });
+    // Yielding lets the probe reach the fake without advancing paused time.
+    for _ in 0..10_000 {
+        if !node.calls().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(node.calls(), ["GetCloneCapabilities"]);
+    assert!(!clone.is_finished());
+    drop(
+        service
+            .auto_lifecycle
+            .wake_lock(&donor)
+            .try_lock()
+            .expect("a hung liveness check holds no donor wake lock"),
+    );
+    assert!(matches!(
+        service.try_cleanup_fence(&donor),
+        CleanupLockTryResult::Acquired(_)
+    ));
+
+    let error = clone.await.unwrap().unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    assert_eq!(node.calls(), ["GetCloneCapabilities"]);
+    assert_eq!(
+        crate::db::list_sandboxes(&service.db.lock().unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
 }

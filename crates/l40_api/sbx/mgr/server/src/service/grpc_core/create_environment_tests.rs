@@ -626,7 +626,10 @@ async fn a_requested_id_retry_reuses_only_a_row_with_the_selected_binding() {
 /// binding, and a non-default one must still be executed by the node.
 #[tokio::test]
 async fn a_pool_clone_saves_and_admits_its_donors_binding() {
-    use pplx_space_node_mgr_client::proto::{CaptureVmStateRequest, CaptureVmStateResponse};
+    use pplx_space_node_mgr_client::proto::{
+        CaptureVmStateRequest, CaptureVmStateResponse, CloneCapabilitiesRequest,
+        CloneCapabilitiesResponse,
+    };
     const CLONE_EXECUTION: &str = "clone execution: ";
     if !enter_isolated_test_process() {
         return;
@@ -649,13 +652,14 @@ async fn a_pool_clone_saves_and_admits_its_donors_binding() {
         let mut fixture = Fixture::new(
             conn,
             build.resolver(BUILD),
-            node_manager(&environment, node).unary(
-                "CaptureVmState",
-                move |request: CaptureVmStateRequest| {
+            node_manager(&environment, node)
+                .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
+                    Ok(CloneCapabilitiesResponse::default())
+                })
+                .unary("CaptureVmState", move |request: CaptureVmStateRequest| {
                     assert_eq!(request.environment_reference, capture_environment);
                     Ok(CaptureVmStateResponse {})
-                },
-            ),
+                }),
         );
         let cache = tempfile::tempdir().unwrap();
         fixture.service.create_cache_dir = Some(cache.path().to_owned());
