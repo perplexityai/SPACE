@@ -196,14 +196,24 @@ pub(crate) fn is_copy_operation_reserved(
     operations.entries.contains_key(path)
 }
 
+pub(super) enum CopyMode {
+    /// Publish the source rootfs as a new disk artifact of `target_sandbox_id`.
+    DiskProjection {
+        target_sandbox_id: SandboxId,
+        destination_origin: ArtifactOrigin,
+    },
+    /// Copy every object of a plaintext suspend snapshot unchanged, for the
+    /// same sandbox, so the destination restores exactly like the source.
+    FullReplica,
+}
+
 pub(super) struct CopyObjectsRequest<'a> {
     pub(super) operation_id: Uuid,
     pub(super) source_sandbox_id: SandboxId,
-    pub(super) target_sandbox_id: SandboxId,
+    pub(super) mode: CopyMode,
     pub(super) source: &'a crate::snapshot_upload::SnapshotUploadConfig,
     pub(super) destination: &'a crate::snapshot_upload::SnapshotUploadConfig,
     pub(super) destination_storage_uri: String,
-    pub(super) destination_origin: ArtifactOrigin,
     pub(super) disk_storage_class: Option<ForkDiskStorageClass>,
 }
 
@@ -285,11 +295,10 @@ where
     let CopyObjectsRequest {
         operation_id,
         source_sandbox_id,
-        target_sandbox_id,
+        mode,
         source,
         destination,
         destination_storage_uri,
-        destination_origin,
         disk_storage_class,
     } = request;
     let metadata_path = copy_dir.join(SnapshotArtifact::Metadata.file_name());
@@ -312,6 +321,24 @@ where
             "snapshot metadata belongs to a different source sandbox",
         ));
     }
+    let (target_sandbox_id, destination_origin) = match mode {
+        CopyMode::DiskProjection {
+            target_sandbox_id,
+            destination_origin,
+        } => (target_sandbox_id, destination_origin),
+        CopyMode::FullReplica => {
+            return copy_full_replica(
+                volmgr,
+                source_sandbox_id,
+                source,
+                destination,
+                destination_storage_uri,
+                &metadata,
+                disk_storage_class,
+            )
+            .await;
+        }
+    };
     let rootfs_artifact = rootfs_artifact(&metadata)?;
     let copied_disk_size = if let Some(size) = metadata.rootfs_size_bytes {
         match copy_remote_disk(
@@ -326,7 +353,7 @@ where
         {
             // Copy completion reports stored object bytes, not the logical
             // rootfs size. The volume manager verifies the stored lengths match.
-            Ok(()) => Some(size),
+            Ok(_) => Some(size),
             Err(error)
                 if disk_storage_class.is_none()
                     && matches!(
@@ -424,6 +451,91 @@ where
     })
 }
 
+async fn copy_full_replica(
+    volmgr: &mut pplx_space_volmgr_client::ConnectedVolumeManagerClient,
+    sandbox_id: SandboxId,
+    source: &crate::snapshot_upload::SnapshotUploadConfig,
+    destination: &crate::snapshot_upload::SnapshotUploadConfig,
+    destination_storage_uri: String,
+    metadata: &crate::snapshot_upload::SnapshotMeta,
+    disk_storage_class: Option<ForkDiskStorageClass>,
+) -> Result<crate::proto::CreateSnapshotResponse, Status> {
+    if disk_storage_class.is_none() {
+        return Err(Status::invalid_argument(
+            "a full replica requires a storage class",
+        ));
+    }
+    let format = full_replica_format(metadata)?;
+    // The same object set a suspend uploads. Its last entry is the original
+    // sidecar, the publication marker, so it lands only after every payload.
+    let mut bytes_published = 0_u64;
+    for artifact in crate::snapshot_upload::upload_artifacts_for_kind(ArtifactKind::Full, format) {
+        let copied = copy_remote_disk(
+            volmgr,
+            sandbox_id,
+            source,
+            destination,
+            artifact.kind,
+            disk_storage_class,
+        )
+        .await?;
+        bytes_published = bytes_published.saturating_add(copied);
+    }
+    Ok(crate::proto::CreateSnapshotResponse {
+        snapshot_name: String::new(),
+        r#type: crate::proto::SnapshotType::Full as i32,
+        published_artifact: None,
+        published_durable_artifact: Some(crate::proto::PublishedDurableArtifact {
+            storage_uri: destination_storage_uri,
+            bytes_published,
+            verified_disk_storage_class: disk_storage_class.map(|class| class as i32),
+        }),
+    })
+}
+
+/// The rootfs codec of a source a full replica can copy byte for byte: a
+/// plaintext suspend snapshot in a known schema and codec. Anything else is
+/// refused rather than guessed, since restore keys off these fields.
+fn full_replica_format(
+    metadata: &crate::snapshot_upload::SnapshotMeta,
+) -> Result<pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat, Status> {
+    use pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat;
+    let refuse = |reason: &str| {
+        Err(Status::failed_precondition(format!(
+            "full replica source {reason}"
+        )))
+    };
+    // The restore parser's own runtime check: versions it reads, and
+    // execution metadata a version 2 restore requires.
+    let architecture = super::tail_support::host_architecture()
+        .map_err(|error| Status::internal(error.to_string()))?;
+    if metadata.execution_metadata(architecture).is_err() {
+        return refuse("has no restorable execution metadata");
+    }
+    if metadata.artifact_kind != Some(ArtifactKind::Full)
+        || metadata.artifact_origin != Some(ArtifactOrigin::Suspend)
+    {
+        return refuse("is not a suspend snapshot");
+    }
+    if metadata.encrypted || metadata.rootfs_encryption_source.is_some() {
+        return refuse("is encrypted");
+    }
+    match metadata.rootfs_diff_format.as_deref() {
+        None => Ok(SuspendSnapshotFormat::Full),
+        // A btrfs-send restore resolves its parent template by content hash.
+        Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1)
+            if metadata.source.content_hash.is_none() =>
+        {
+            refuse("has a btrfs-send rootfs without a parent content hash")
+        }
+        Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1) => {
+            Ok(SuspendSnapshotFormat::BtrfsSend)
+        }
+        Some(_) => refuse("has an unknown rootfs codec"),
+    }
+}
+
+/// Server-side copy of one object; returns the stored bytes copied.
 async fn copy_remote_disk(
     volmgr: &mut pplx_space_volmgr_client::ConnectedVolumeManagerClient,
     sandbox_id: SandboxId,
@@ -431,7 +543,7 @@ async fn copy_remote_disk(
     destination: &crate::snapshot_upload::SnapshotUploadConfig,
     artifact: SnapshotArtifact,
     disk_storage_class: Option<ForkDiskStorageClass>,
-) -> Result<(), Status> {
+) -> Result<u64, Status> {
     bounded_transfer(
         async {
             let destination_storage_class = match disk_storage_class {
@@ -484,7 +596,7 @@ async fn copy_remote_disk(
                 ));
             }
             match TransferJobStatus::try_from(job.status).ok() {
-                Some(TransferJobStatus::Completed) => Ok(()),
+                Some(TransferJobStatus::Completed) => Ok(job.bytes_transferred),
                 Some(TransferJobStatus::Failed) => {
                     Err(Status::aborted("server-side disk copy failed"))
                 }

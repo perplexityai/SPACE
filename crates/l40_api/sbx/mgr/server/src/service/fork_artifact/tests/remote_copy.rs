@@ -21,6 +21,7 @@ struct Transfers {
     metadata: crate::snapshot_upload::SnapshotMeta,
     reply: CopyReply,
     expected_class: Option<CopyStorageClass>,
+    replica: bool,
     calls: Mutex<Vec<String>>,
     disk_ready: std::sync::atomic::AtomicBool,
     published: Mutex<Option<crate::snapshot_upload::SnapshotMeta>>,
@@ -56,6 +57,26 @@ impl Transfers {
         request: CopyObjectRequest,
         method: &str,
     ) -> Result<SubmitTransferResponse, Status> {
+        if self.replica {
+            let key = |uri: &str| {
+                pplx_space_artifact_model::StorageUri::parse(uri)
+                    .map(|uri| uri.key_prefix)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))
+            };
+            let source = key(&request.source_s3_uri)?;
+            let name = source.strip_prefix("snapshot/").unwrap_or_default();
+            assert_eq!(
+                key(&request.destination_s3_uri)?,
+                format!("cold/operation/snapshot/{name}")
+            );
+            self.calls
+                .lock()
+                .map_err(|error| Status::internal(error.to_string()))?
+                .push(format!("{method}:{name}"));
+            return Ok(SubmitTransferResponse {
+                job_id: self.job_id.clone(),
+            });
+        }
         self.calls
             .lock()
             .map_err(|error| Status::internal(error.to_string()))?
@@ -185,6 +206,15 @@ async fn peer(
     reply: CopyReply,
     expected_class: Option<CopyStorageClass>,
 ) -> Peer {
+    peer_with(metadata, reply, expected_class, false).await
+}
+
+async fn peer_with(
+    metadata: crate::snapshot_upload::SnapshotMeta,
+    reply: CopyReply,
+    expected_class: Option<CopyStorageClass>,
+    replica: bool,
+) -> Peer {
     let sockets = tempfile::tempdir().unwrap();
     let socket = sockets.path().join("volume-manager.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -192,6 +222,7 @@ async fn peer(
         metadata,
         reply,
         expected_class,
+        replica,
         calls: Mutex::new(Vec::new()),
         disk_ready: false.into(),
         published: Mutex::new(None),
@@ -297,12 +328,14 @@ async fn run_with_class(
         CopyObjectsRequest {
             operation_id: Uuid::now_v7(),
             source_sandbox_id: source,
-            target_sandbox_id: destination,
+            mode: CopyMode::DiskProjection {
+                target_sandbox_id: destination,
+                destination_origin: ArtifactOrigin::Fork,
+            },
             source: &source_config,
             destination: &destination_config,
             destination_storage_uri:
                 "s3://example-artifacts/snapshot/fork/operation?region=us-east-1".into(),
-            destination_origin: ArtifactOrigin::Fork,
             disk_storage_class: class,
         },
         staging.path(),
@@ -508,4 +541,136 @@ async fn invalid_sources_and_interrupted_copy_waits_cannot_publish_metadata() {
         assert_eq!(*calls, ["pull:metadata.json", "copy", "wait"]);
         assert!(peer.transfers.published.lock().unwrap().is_none());
     }
+}
+
+async fn run_replica(
+    peer: &mut Peer,
+    source: SandboxId,
+) -> Result<crate::proto::CreateSnapshotResponse, Status> {
+    let uri = "s3://example-artifacts/cold/operation/snapshot?region=us-east-1";
+    let source_config = crate::snapshot_upload::SnapshotUploadConfig::from_uri(
+        "s3://example-artifacts/snapshot?region=us-east-1",
+    )
+    .unwrap();
+    let destination_config = crate::snapshot_upload::SnapshotUploadConfig::from_uri(uri).unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    copy_artifact(
+        &mut peer.client,
+        CopyObjectsRequest {
+            operation_id: Uuid::now_v7(),
+            source_sandbox_id: source,
+            mode: CopyMode::FullReplica,
+            source: &source_config,
+            destination: &destination_config,
+            destination_storage_uri: uri.into(),
+            disk_storage_class: Some(ForkDiskStorageClass::Cold),
+        },
+        staging.path(),
+        || panic!("a full replica never stages a payload"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn full_replica_copies_every_object_classed_with_the_original_metadata_last() {
+    for (codec, rootfs) in [
+        (None, "rootfs"),
+        (
+            Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1),
+            "rootfs.btrfs-send",
+        ),
+    ] {
+        let source = SandboxId::new();
+        let mut metadata = suspended_metadata(source);
+        metadata.rootfs_diff_format = codec.map(Into::into);
+        let mut peer = peer_with(
+            metadata,
+            CopyReply::Complete,
+            Some(CopyStorageClass::Cold),
+            true,
+        )
+        .await;
+        let published = run_replica(&mut peer, source)
+            .await
+            .unwrap()
+            .published_durable_artifact
+            .unwrap();
+        assert_eq!(
+            *peer.transfers.calls.lock().unwrap(),
+            [
+                "pull:metadata.json".to_string(),
+                "copy:classed:binfile".into(),
+                "wait".into(),
+                "copy:classed:memfile".into(),
+                "wait".into(),
+                format!("copy:classed:{rootfs}"),
+                "wait".into(),
+                "copy:classed:metadata.json".into(),
+                "wait".into(),
+            ]
+        );
+        assert!(peer.transfers.published.lock().unwrap().is_none());
+        // Four objects of two stored bytes each in the fake volume manager.
+        assert_eq!(published.bytes_published, 8);
+        assert_eq!(
+            published.verified_disk_storage_class,
+            Some(ForkDiskStorageClass::Cold as i32)
+        );
+    }
+}
+
+#[tokio::test]
+async fn full_replica_refuses_sources_it_cannot_copy_unchanged() {
+    let source = SandboxId::new();
+    let cases: [fn(&mut crate::snapshot_upload::SnapshotMeta); 9] = [
+        |m| m.sandbox_id = SandboxId::new().to_string(),
+        |m| m.version = crate::snapshot_upload::SNAPSHOT_METADATA_VERSION + 1,
+        // Version 2 without the execution metadata its restore requires.
+        |m| m.version = crate::snapshot_upload::SNAPSHOT_METADATA_VERSION,
+        |m| {
+            m.rootfs_diff_format =
+                Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1.into());
+            m.source.content_hash = None;
+        },
+        |m| m.artifact_kind = Some(ArtifactKind::Disk),
+        |m| m.artifact_kind = None,
+        |m| m.artifact_origin = Some(ArtifactOrigin::Fork),
+        |m| m.encrypted = true,
+        |m| m.rootfs_diff_format = Some("future-codec".into()),
+    ];
+    for change in cases {
+        let mut metadata = suspended_metadata(source);
+        change(&mut metadata);
+        let mut peer = peer_with(
+            metadata,
+            CopyReply::Complete,
+            Some(CopyStorageClass::Cold),
+            true,
+        )
+        .await;
+        assert_eq!(
+            run_replica(&mut peer, source).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            *peer.transfers.calls.lock().unwrap(),
+            ["pull:metadata.json"]
+        );
+    }
+    // A failed payload copy stops before the metadata object is copied.
+    let mut peer = peer_with(
+        suspended_metadata(source),
+        CopyReply::Failed,
+        Some(CopyStorageClass::Cold),
+        true,
+    )
+    .await;
+    assert_eq!(
+        run_replica(&mut peer, source).await.unwrap_err().code(),
+        tonic::Code::Aborted
+    );
+    assert_eq!(
+        *peer.transfers.calls.lock().unwrap(),
+        ["pull:metadata.json", "copy:classed:binfile", "wait"]
+    );
 }

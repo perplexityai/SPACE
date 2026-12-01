@@ -355,3 +355,42 @@ async fn a_completed_operation_snapshot_is_replayed_on_a_sealed_node() {
     );
     service.activation_seal.assert_quiesced();
 }
+
+#[test]
+fn durable_full_copies_are_only_classed_replicas_of_the_own_suspend_snapshot() {
+    use crate::proto::{ArtifactOrigin as Origin, ForkDiskStorageClass};
+    use crate::service::fork_artifact::CopyMode;
+    let (own, other) = (SandboxId::new(), SandboxId::new());
+    let cold = Some(ForkDiskStorageClass::Cold);
+    let suspend = Origin::Suspend as i32;
+    assert!(matches!(
+        durable_copy_mode(ArtifactKind::Full, suspend, own, own, cold),
+        Ok(CopyMode::FullReplica)
+    ));
+    for (kind, origin, destination, class) in [
+        (ArtifactKind::Full, Origin::Fork as i32, own, cold),
+        (ArtifactKind::Full, suspend, other, cold),
+        (ArtifactKind::Full, suspend, own, None),
+        (ArtifactKind::Disk, suspend, own, cold),
+    ] {
+        assert!(durable_copy_mode(kind, origin, own, destination, class).is_err());
+    }
+    assert!(matches!(
+        durable_copy_mode(ArtifactKind::Disk, Origin::Fork as i32, own, other, cold),
+        Ok(CopyMode::DiskProjection { target_sandbox_id, .. }) if target_sandbox_id == other
+    ));
+}
+
+#[test]
+fn full_replica_prefixes_nest_only_on_path_boundaries() {
+    for (a, b) in [
+        ("snap", "snap/"),
+        ("snap", "snap/cold/x"),
+        ("/a/b/", "a"),
+        ("", "a"),
+    ] {
+        assert!(prefixes_nest(a, b) && prefixes_nest(b, a), "{a} {b}");
+    }
+    assert!(!prefixes_nest("snap", "snapshot"));
+    assert!(!prefixes_nest("a/b", "a/c"));
+}
