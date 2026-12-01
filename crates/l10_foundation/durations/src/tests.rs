@@ -53,6 +53,13 @@ fn simple_duration_wrapper_round_trips() {
 }
 
 #[test]
+fn simple_duration_wrapper_round_trips_again() {
+    let duration = "1.5m".parse::<SimpleDuration>().unwrap();
+    assert_eq!(duration.as_duration(), Duration::from_secs(90));
+    assert_eq!(duration.to_string(), "90s");
+}
+
+#[test]
 fn grpc_timeout_parser_supports_wire_units() {
     assert_eq!(parse_grpc_timeout("2H"), Some(Duration::from_secs(7_200)));
     assert_eq!(parse_grpc_timeout("3M"), Some(Duration::from_secs(180)));
