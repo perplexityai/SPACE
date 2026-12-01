@@ -155,8 +155,11 @@ fn direct_sandbox_controller(pool: &PgPool) -> SandboxController {
 
 /// Seeds a sandbox in `lifecycle` with `policy` stored. With a worker, the row
 /// is a placed Direct sandbox with route identity and execution generation 7,
-/// running on that simulated worker. Without one, it is an unplaced row on
-/// `managed_by`, inserted `creating` as a create does.
+/// running on that simulated worker. Without one, a Direct row `started`,
+/// `paused` or `stopped` is adopted onto a Direct node of its own (no
+/// Direct writer leaves those lifecycles with no node: a start or resume
+/// places the row, and a stop keeps its node), and any other row is an
+/// unplaced row on `managed_by`, inserted `creating` as a create does.
 async fn seed_timeout_sandbox(
     pool: &PgPool,
     actor: &User,
@@ -170,7 +173,25 @@ async fn seed_timeout_sandbox(
 ) -> TestResult<Sandbox> {
     let id = SandboxId::new();
     let create = update_path_create(id, actor, managed_by.as_str(), (2, 512), policy);
+    let direct_on_node = managed_by == pplx_space_node_model::SubstrateKind::Space
+        && matches!(lifecycle, "started" | "paused" | "stopped");
     let seeded = if let Some((node, _)) = running_on {
+        sandbox_store::insert_pooled(&mut *pool.acquire().await?, &create, Some(node)).await?;
+        "paused"
+    } else if direct_on_node {
+        let node = pplx_space_accounts::NodeId::new();
+        pplx_space_node_registration_store::direct::registry::register_node(
+            pool,
+            node,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some("10.0.0.2"),
+                role: pplx_space_node_model::NodeRole::Worker,
+                managed_by: pplx_space_node_model::NodeManagedBy::Space,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?;
         sandbox_store::insert_pooled(&mut *pool.acquire().await?, &create, Some(node)).await?;
         "paused"
     } else {
@@ -188,6 +209,7 @@ async fn seed_timeout_sandbox(
             .await?
         }
         ("creating" | "paused", "started") => stamp(ActionStamp::Resume).await?,
+        ("paused", "stopped") => stamp(ActionStamp::Stop).await?,
         ("creating", "paused") => stamp(ActionStamp::Pause).await?,
         ("creating", "stopped") => stamp(ActionStamp::Stop).await?,
         ("creating", "suspended") if managed_by == pplx_space_node_model::SubstrateKind::Space => {
