@@ -29,14 +29,16 @@ use pplx_space_db_test_fixtures::{
 };
 use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase};
 use pplx_space_postgres_pool::{Db, Executor as _};
-use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle, SandboxQuarantineReasonCode};
-use pplx_space_sandbox_quarantine_store::active_quarantine;
+use pplx_space_sandbox_model::{
+    SandboxActivationAttemptId, SandboxId, SandboxLifecycle, SandboxQuarantineReasonCode,
+};
+use pplx_space_sandbox_quarantine_store::{active_quarantine, quarantine_history};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state;
 use pplx_space_sandbox_store::restore_lease::{self, restore_ownership_snapshot};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
-use pplx_space_sandbox_store::{drain, wake};
+use pplx_space_sandbox_store::{debug_reads, drain, wake};
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -55,8 +57,9 @@ use crate::proto::PublishedSandboxState;
 use crate::publish_sandbox_states;
 
 /// The Postgres rows a publication projection moves for one sandbox. The
-/// execution columns read the sandbox's only `sandbox_k8s_executions` row.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+/// execution columns read the sandbox's newest `sandbox_k8s_executions` row;
+/// only a stopped re-placement has two, and its test compares the lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     lifecycle: String,
     placement: String,
@@ -69,23 +72,38 @@ struct Row {
     quarantine_history: Vec<String>,
 }
 
+/// The most quarantine events [`row`] reads; no test records this many.
+const HISTORY_LIMIT: u32 = 64;
+
 async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
-    Ok(sqlx::query_as::<_, Row>(sql!(
-        "SELECT s.lifecycle, s.placement, s.active_node_id, s.target_node_id,
-                e.active AS execution_active, e.state AS execution_state,
-                e.activation_attempt_id,
-                q.entered_from_lifecycle AS quarantined_from,
-                ARRAY(SELECT h.action FROM sandbox_quarantine_history h
-                       WHERE h.sandbox_id = s.id ORDER BY h.occurred_at, h.action)
-                    AS quarantine_history
-           FROM sandboxes s
-           LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-           LEFT JOIN sandbox_quarantine_state q ON q.sandbox_id = s.id
-          WHERE s.id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let sandbox = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?;
+    let execution = debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .next();
+    let quarantine = active_quarantine(pool, sandbox_id).await?;
+    let mut history = quarantine_history(pool, sandbox_id, HISTORY_LIMIT).await?;
+    if history.len() == HISTORY_LIMIT as usize {
+        return Err(format!("sandbox {sandbox_id} has too many quarantine events").into());
+    }
+    // Oldest first, ties by action.
+    history.sort_by(|a, b| (a.occurred_at, &a.action).cmp(&(b.occurred_at, &b.action)));
+    Ok(Row {
+        lifecycle: sandbox.lifecycle,
+        placement: sandbox.placement,
+        active_node_id: sandbox.active_node_id,
+        target_node_id: sandbox.target_node_id,
+        execution_active: execution.as_ref().map(|e| e.active),
+        execution_state: execution.as_ref().map(|e| e.state.clone()),
+        activation_attempt_id: execution
+            .as_ref()
+            .and_then(|e| e.activation_attempt_id)
+            .map(SandboxActivationAttemptId::as_uuid),
+        quarantined_from: quarantine.and_then(|q| q.entered_from_lifecycle),
+        quarantine_history: history.into_iter().map(|h| h.action).collect(),
+    })
 }
 
 /// Publish `state` from `node_id` in one transaction and commit it.
