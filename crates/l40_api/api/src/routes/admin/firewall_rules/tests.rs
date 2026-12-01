@@ -157,9 +157,8 @@ async fn an_ambiguous_push_is_a_bad_request() -> TestResult {
 }
 
 /// Catches a valid push that doesn't reach the store's production gate, a
-/// precondition checked after it, and a conflict that loses the absence of an
-/// adopted revision. Nothing in production adopts a revision or writes a
-/// rollout yet, so the conflicts naming one have no route test.
+/// precondition checked after it, and a conflict that loses the adopted
+/// revision (or its absence) or the rollout in progress.
 #[tokio::test(flavor = "current_thread")]
 async fn a_valid_push_reaches_the_store_and_keeps_its_refusals() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
@@ -173,6 +172,25 @@ async fn a_valid_push_reaches_the_store_and_keeps_its_refusals() -> TestResult {
     let (status, body) = post(&h, push(&format!(r#""{unknown}""#), EMPTY)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body, stale(AdoptedRevision::NoRevision));
+
+    let adopted = adopt_empty(&h).await?;
+    let (status, body) = post(&h, push("null", EMPTY)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body, stale(AdoptedRevision::Revision(RevisionId(adopted))));
+
+    // A canary in progress, as the firewall store seeds one: a planned
+    // release's rollout writes it, and this build's start refuses beside it.
+    let rollout =
+        pplx_space_firewall_rules_store::test_support::rollout(&h.db.pool, "canary").await?;
+    let (status, body) = post(&h, push(&format!(r#""{adopted}""#), EMPTY)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "error": StartError::RolloutInProgress(rollout).to_string(),
+            "rollout_id": rollout.0,
+        })
+    );
     Ok(())
 }
 
