@@ -8,18 +8,21 @@
 //! Every oracle is state the kernel or the service exposes, never a log line:
 //! the pid that `SO_PEERCRED` reports for a connection to a socket, the gRPC
 //! health status answered on that same connection, the flock an instance
-//! holds as listed in `/proc/<pid>/fdinfo`, the socket's inode, and exit
-//! statuses. The instances' logs are attached to failures as evidence.
+//! holds as listed in `/proc/<pid>/fdinfo`, the socket's inode, whether an
+//! instance has exited, and exit statuses. The instances' logs are attached to
+//! failures as evidence.
 //!
 //! Linux only: the oracles read Linux `/proc` and `SO_PEERCRED` semantics,
 //! and CI runs the Rust tests on Linux.
 
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use hyper_util::rt::TokioIo;
@@ -44,6 +47,23 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 /// runs observed 0.10–0.11 s, and at most 0.17 s with every CPU saturated;
 /// the margin absorbs a loaded runner.
 const MAX_COOPERATIVE_UNAVAILABILITY: Duration = Duration::from_secs(2);
+/// How long the stub trace agent holds requests that the test never releases,
+/// counted from [`TraceAgent::hold`]: the same duration as the 5 s that
+/// `pplx-space-observability` gives the trace provider to shut down. A stub
+/// that waited longer would only delay a failure.
+const TRACE_AGENT_HOLD_BOUND: Duration = Duration::from_secs(5);
+/// How long the stub trace agent keeps holding the cooperative holder's
+/// requests after its successor serves, before the test releases them. A
+/// holder whose shutdown did not wait on them, and that exits within this
+/// window, fails. Every run pays it, so it stays short. Local debug-build
+/// runs had at least 4.57 s of the hold left when the successor first
+/// served, with every CPU saturated.
+const HELD_SHUTDOWN_WINDOW: Duration = Duration::from_millis(200);
+/// How soon the cooperative holder must exit once the stub trace agent
+/// answers what it held. Local debug-build runs observed at most 0.02 s, and
+/// at most 0.34 s with every CPU saturated; the margin absorbs a loaded
+/// runner.
+const RELEASED_EXIT_BOUND: Duration = Duration::from_secs(2);
 
 fn nodectl_binary() -> PathBuf {
     std::env::var_os("NEXTEST_BIN_EXE_space-nodectl-svc")
@@ -88,6 +108,24 @@ impl Node {
     }
 
     fn start_with(&self, name: &str, db: &Path, extra_args: &[&str]) -> Instance {
+        // Otherwise an instance spends about 3 s at shutdown flushing traces
+        // to a trace agent the test does not run.
+        self.spawn(name, db, extra_args, &[("SPACE_TRACE_EXPORTER", "off")])
+    }
+
+    /// Starts an instance that exports its traces to `agent`, with the
+    /// exporter `auto` selects: Datadog's when the build compiles it in.
+    fn start_traced(&self, name: &str, agent: &TraceAgent) -> Instance {
+        self.spawn(name, &self.db, &[], &[("DD_TRACE_AGENT_URL", &agent.url)])
+    }
+
+    fn spawn(
+        &self,
+        name: &str,
+        db: &Path,
+        extra_args: &[&str],
+        trace_env: &[(&str, &str)],
+    ) -> Instance {
         let health = self.dir.path().join(format!("{name}-health.sock"));
         let log = self.dir.path().join(format!("{name}.log"));
         let log_file = std::fs::File::create(&log).expect("create instance log");
@@ -99,6 +137,7 @@ impl Node {
             // nothing to call.
             .env_clear()
             .env("SPACE_NODE_ID", "handoff-test-node")
+            .envs(trace_env.iter().copied())
             .arg("--config")
             .arg(self.dir.path().join("absent-nodectl.toml"))
             .arg("--socket")
@@ -369,10 +408,150 @@ impl ProbeLoop {
     }
 }
 
+/// Stands in for the trace agent of an instance started with
+/// [`Node::start_traced`]. It answers every request at once with an empty JSON
+/// object, which the exporter accepts as success, until [`Self::hold`]; from
+/// then it answers nothing until [`Self::release`], or until it is dropped or
+/// [`TRACE_AGENT_HOLD_BOUND`] has passed, so an instance that waits on a
+/// request at shutdown cannot exit in between. It counts the requests it
+/// sees while the gate is closed.
+struct TraceAgent {
+    url: String,
+    gate: Arc<Gate>,
+}
+
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    opened: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// When the hold lapses on its own: `None` before [`TraceAgent::hold`] and
+    /// after [`TraceAgent::release`]. A lapsed hold keeps its past deadline, and
+    /// the gate is open from then.
+    hold_until: Option<Instant>,
+    /// Requests whose read finished while the gate was closed.
+    held: usize,
+}
+
+impl TraceAgent {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub trace agent");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("stub trace agent address")
+        );
+        let gate = Arc::new(Gate::default());
+        let accepted = Arc::clone(&gate);
+        // Accepts until the test process exits.
+        std::thread::spawn(move || {
+            for stream in listener.incoming().filter_map(Result::ok) {
+                let gate = Arc::clone(&accepted);
+                std::thread::spawn(move || Self::answer(stream, &gate));
+            }
+        });
+        Self { url, gate }
+    }
+
+    /// Reads one request, waits out any hold, and answers it. The answer
+    /// closes the connection, so each connection carries one request.
+    fn answer(mut stream: TcpStream, gate: &Gate) {
+        if read_request(&mut stream).is_err() {
+            return;
+        }
+        let holding = |state: &GateState| {
+            state
+                .hold_until
+                .filter(|deadline| Instant::now() < *deadline)
+        };
+        let mut state = gate.state.lock().expect("stub trace agent lock");
+        if holding(&state).is_some() {
+            state.held += 1;
+        }
+        while let Some(deadline) = holding(&state) {
+            state = gate
+                .opened
+                .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                .expect("stub trace agent lock")
+                .0;
+        }
+        drop(state);
+        // The instance may have given up on the request; nothing then reads
+        // the answer.
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+              content-length: 2\r\nconnection: close\r\n\r\n{}",
+        );
+    }
+
+    /// Closes the gate and returns the instant it opens on its own.
+    fn hold(&self) -> Instant {
+        let deadline = Instant::now() + TRACE_AGENT_HOLD_BOUND;
+        self.gate
+            .state
+            .lock()
+            .expect("stub trace agent lock")
+            .hold_until = Some(deadline);
+        deadline
+    }
+
+    /// How many requests the agent has seen while the gate was closed.
+    fn held(&self) -> usize {
+        self.gate.state.lock().expect("stub trace agent lock").held
+    }
+
+    fn release(&self) {
+        // Also runs on drop, which wakes any stub thread still parked on the
+        // hold.
+        self.gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hold_until = None;
+        self.gate.opened.notify_all();
+    }
+}
+
+impl Drop for TraceAgent {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Reads one HTTP/1.1 request. The exporter hands each body to its HTTP client
+/// whole, so every body arrives with a `content-length`, never chunked.
+fn read_request(stream: &mut TcpStream) -> std::io::Result<()> {
+    let mut request = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        if let Some(head_len) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            let body_len = String::from_utf8_lossy(request.get(..head_len).unwrap_or_default())
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if request.len() >= head_len + 4 + body_len {
+                return Ok(());
+            }
+        }
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        request.extend(chunk.iter().take(read));
+    }
+}
+
 #[tokio::test]
 async fn cooperative_handoff_moves_the_socket_to_the_passive_instance() {
     let node = Node::new();
-    let mut a = node.start("a");
+    let agent = TraceAgent::start();
+    let mut a = node.start_traced("a", &agent);
     node.wait_active(&a).await;
     let mut b = node.start("b");
     node.wait_passive_ready(&b).await;
@@ -389,13 +568,119 @@ async fn cooperative_handoff_moves_the_socket_to_the_passive_instance() {
         || async move { probing.saw(a_pid) },
     )
     .await;
+    // From here the agent holds what a sends it. When a's shutdown waits on
+    // that, which the test checks below, b can serve while the hold lasts
+    // only if a released the service mutex before its shutdown.
+    let hold_deadline = agent.hold();
     let sigterm_at = Instant::now();
     a.signal(Signal::SIGTERM);
     node.wait_for("b to serve the production socket", || async move {
         probing.saw(b_pid)
     })
     .await;
-    let serving_after = sigterm_at.elapsed();
+    let served_at = Instant::now();
+    let serving_after = served_at.duration_since(sigterm_at);
+    // The requests the stub saw at its closed gate before the liveness check.
+    // A request in flight when the hold began counts, and so does one a sent
+    // without waiting for its answer.
+    let held = agent.held();
+    // Polled with `waitpid`: `kill(pid, 0)` also succeeds for an instance that
+    // has exited but is not yet reaped.
+    let a_outlived_handoff = a.is_running();
+    // Once the hold has lapsed, a held request no longer keeps a running.
+    let hold_lapsed = Instant::now() >= hold_deadline;
+    // Without the Datadog exporter, `auto` turns traces off and a sends the
+    // agent nothing to hold.
+    let traced = cfg!(feature = "datadog");
+    // A running a may not have sent its shutdown requests yet: b can serve
+    // as soon as a releases the mutex. The gate stays closed until the stub
+    // holds one, or until the hold lapses and the gate stops counting.
+    let held_wait_began = Instant::now();
+    while traced && a_outlived_handoff && agent.held() == 0 && Instant::now() < hold_deadline {
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    let held_wait = held_wait_began.elapsed();
+    let held_after_wait = agent.held();
+    let mut exited_after_release = None;
+    if traced && a_outlived_handoff {
+        assert!(
+            held_after_wait > 0,
+            "a was still running when b served, but the stub agent held none of its requests \
+             before its {TRACE_AGENT_HOLD_BOUND:?} hold lapsed: a sent the stub nothing to wait \
+             on, so its being alive says nothing about the order of its mutex release and its \
+             shutdown\n{}",
+            node.evidence()
+        );
+        // The unavailability bound below is tighter, but it counts from a's
+        // last answer, and the test checks it only after a has exited.
+        assert!(
+            served_at < hold_deadline,
+            "b first served {serving_after:?} after SIGTERM, after the stub agent's \
+             {TRACE_AGENT_HOLD_BOUND:?} hold on a's {held_after_wait} requests had lapsed: a \
+             must release the service mutex before its shutdown work, or b took longer than \
+             {TRACE_AGENT_HOLD_BOUND:?} to serve\n{}",
+            node.evidence()
+        );
+        // A held request shows only that a sent one, not that its shutdown
+        // waits for the answer. An a that sent its requests without waiting
+        // on them, then kept running after its shutdown, exits inside the
+        // window if it kept running no longer than about the window, and
+        // fails the exit bound below if it kept running past both.
+        let window_ends = Instant::now() + HELD_SHUTDOWN_WINDOW;
+        assert!(
+            window_ends < hold_deadline,
+            "b first served {serving_after:?} after SIGTERM, too late for the stub agent to hold \
+             a's requests for another {HELD_SHUTDOWN_WINDOW:?} before its \
+             {TRACE_AGENT_HOLD_BOUND:?} hold lapsed\n{}",
+            node.evidence()
+        );
+        tokio::time::sleep(window_ends.saturating_duration_since(Instant::now())).await;
+        assert!(
+            a.is_running(),
+            "a exited while the stub agent still held its {} requests, within \
+             {HELD_SHUTDOWN_WINDOW:?} of b serving: a's shutdown did not wait on them, so its \
+             being alive when b served says nothing about the order of its mutex release and its \
+             shutdown\n{}",
+            agent.held(),
+            node.evidence()
+        );
+        agent.release();
+        // And once the stub answers, nothing else keeps a running.
+        let released_at = Instant::now();
+        while a.is_running() && released_at.elapsed() < RELEASED_EXIT_BOUND {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        assert!(
+            !a.is_running(),
+            "a was still running {RELEASED_EXIT_BOUND:?} after the stub agent answered the {} \
+             requests it held: they were not what kept a running, so its being alive when b \
+             served says nothing about the order of its mutex release and its shutdown\n{}",
+            agent.held(),
+            node.evidence()
+        );
+        exited_after_release = Some(released_at.elapsed());
+    }
+    agent.release();
+    if traced {
+        // An a that exited while the stub still held its requests, or that
+        // sent none, did not wait on them, so its exit says nothing about
+        // when it released the mutex.
+        assert!(
+            a_outlived_handoff || (held > 0 && hold_lapsed),
+            "a exited before b served while the stub agent still held its requests, or held \
+             none ({held} held), so a's shutdown did not wait on them and the hold could not \
+             keep it running\n{}",
+            node.evidence()
+        );
+        assert!(
+            a_outlived_handoff,
+            "a exited before b served, {serving_after:?} after SIGTERM, and the stub agent's \
+             {TRACE_AGENT_HOLD_BOUND:?} hold on its {held} requests had lapsed by then: a must \
+             release the service mutex before its shutdown work, or b took longer than \
+             {TRACE_AGENT_HOLD_BOUND:?} to serve\n{}",
+            node.evidence()
+        );
+    }
     let samples = probes.finish().await;
 
     let a_status = node.wait_exit(&mut a).await;
@@ -437,7 +722,9 @@ async fn cooperative_handoff_moves_the_socket_to_the_passive_instance() {
         .count();
     eprintln!(
         "cooperative handoff: SIGTERM to b serving {serving_after:?}; \
-         unavailable {unavailable:?} across {failed} failed probes"
+         unavailable {unavailable:?} across {failed} failed probes; \
+         {held_after_wait} requests held, {held_wait:?} waited for one after b served; \
+         a exited {exited_after_release:?} after their release"
     );
     assert!(
         unavailable <= MAX_COOPERATIVE_UNAVAILABILITY,
