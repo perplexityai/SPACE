@@ -154,15 +154,17 @@ reviews:
           - "crates/l10_foundation/rustls/**"
           - "crates/l10_foundation/guest/**"
           - "crates/l10_foundation/pii/**"
-          # Infrastructure, and the Kind charts, which infra/space/cluster's
-          # chart installs as its subcharts. The rest of the Kind test
-          # environment is left out, because Pull CI's Kind smoke runs it.
+          # Infrastructure outside the Kind test environment, which Pull CI's
+          # Kind smoke runs. infra/space/cluster's chart installs Kind charts
+          # as its subcharts on a caller-provided cluster, which its README
+          # calls a development and evaluation path, not production. So Kind
+          # charts are approved on their rating like the rest of
+          # infra/space/kind.
           - "infra/space/aws/**"
           - "infra/space/cluster/**"
           - "infra/space/identity/**"
           - "infra/space/observability/**"
           - "infra/space/packer/**"
-          - "infra/space/kind/charts/**"
           - "LICENSE"
           - "SECURITY.md"
 
@@ -581,7 +583,9 @@ reviews:
           - a container image reference, tag, or digest, such as a Dockerfile
             `FROM` line or an `image:` value;
           - the URL, version, or checksum of a binary or archive that a
-            Dockerfile or script downloads.
+            Dockerfile or script downloads;
+          - the `name`, `repository`, or `version` of a Helm chart dependency
+            from outside this repository, in a Chart.yaml or Chart.lock.
           cargo vet does not audit these, and no path a person approves
           changes with them. Dependencies between workspace crates, crates.io
           version changes, and images built from this repository pass. Pass
