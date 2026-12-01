@@ -1,7 +1,7 @@
 use crate::routes::public::error::database_error;
 use pplx_space_accounts::{ApiKeyId, NodeId, OrgId, UserId};
 use pplx_space_node_model::NodeGroupId;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 
 use axum::{
     Json,
@@ -11,7 +11,6 @@ use pplx_space_admin_audit_store::{AdminAuditEvent as AdminAuditEventRecord, New
 use pplx_space_node_model::NodeDrainMode;
 use pplx_space_public_api::{OperationId, PublicSandboxId};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -192,7 +191,7 @@ pub(super) async fn list_audit_events(
     Query(query): Query<ListAdminAuditEventsQuery>,
 ) -> Result<Json<ListAdminAuditEventsResponse>, PublicApiError> {
     let limit = query.normalized_limit()?;
-    let events = pplx_space_admin_audit_store::list_newest(&state.pool, limit)
+    let events = pplx_space_admin_audit_store::list_newest(&Db::from(state.pool.clone()), limit)
         .await
         .map_err(database_error)?
         .into_iter()
@@ -203,11 +202,11 @@ pub(super) async fn list_audit_events(
 }
 
 pub(super) async fn record_request(
-    pool: &PgPool,
+    db: &Db,
     entry: AdminAuditRequestEntry<'_>,
 ) -> Result<(), DbError> {
     pplx_space_admin_audit_store::insert(
-        pool,
+        db,
         NewAdminAuditEvent {
             id: Uuid::now_v7(),
             actor_user_id: entry.actor.id,

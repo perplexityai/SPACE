@@ -25,7 +25,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, put},
 };
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 
 use super::{AppState, authz, debug};
 use crate::{
@@ -388,6 +388,7 @@ async fn require_admin_auth(
     mut request: Request,
     next: Next,
 ) -> Response {
+    let db = Db::from(state.pool.clone());
     // With an external console authenticator installed, a console request
     // with an admitted assertion is the only admin credential and bearer
     // sessions are ignored, unless some account is listed for password
@@ -397,11 +398,7 @@ async fn require_admin_auth(
     let console_principal = if let Some(external_console) = &state.external_console {
         let method = request.method().clone();
         match external_console
-            .resolve(
-                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-                &method,
-                request.headers(),
-            )
+            .resolve(&db, &method, request.headers())
             .await
         {
             ExternalConsoleAuth::Principal(principal) => Some(*principal),
@@ -437,12 +434,9 @@ async fn require_admin_auth(
         }
     };
 
-    match authz::is_managing_org_admin(
-        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-        &user,
-    )
-    .await
-    .map_err(DbError::from)
+    match authz::is_managing_org_admin(&db, &user)
+        .await
+        .map_err(DbError::from)
     {
         Ok(true) => {}
         Ok(false) => {
@@ -474,7 +468,7 @@ async fn require_admin_auth(
 
     if (admin_request_should_persist_audit_event(&method) || audit_target.is_some())
         && let Err(error) = audit::record_request(
-            &state.pool,
+            &db,
             audit::AdminAuditRequestEntry {
                 actor: &audit_actor,
                 method: &method_label,

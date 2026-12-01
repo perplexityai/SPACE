@@ -8,7 +8,7 @@ use pplx_space_accounts::{ApiKeyId, OrgId, UserId};
 use pplx_space_accounts_store::{
     ApiKeyRevocation, ApiKeyRow, CreateApiKey, api_keys, organizations, users,
 };
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -102,14 +102,15 @@ pub(super) async fn list_api_keys(
     Path(org_id): Path<OrgId>,
     Query(query): Query<ListApiKeysQuery>,
 ) -> Response {
-    match organizations::organization_exists(&state.pool, org_id).await {
+    let db = Db::from(state.pool.clone());
+    match organizations::organization_exists(&db, org_id).await {
         Ok(false) => {
             return api_error(StatusCode::NOT_FOUND, "Organization not found").into_response();
         }
         Ok(true) => {}
         Err(error) => return read_error(error),
     }
-    match api_keys::list_organization_api_keys(&state.pool, org_id, query.include_revoked).await {
+    match api_keys::list_organization_api_keys(&db, org_id, query.include_revoked).await {
         Ok(keys) => Json(
             keys.into_iter()
                 .map(ApiKeyMetadata::from)
@@ -140,7 +141,8 @@ pub(super) async fn create_api_key(
     Path(org_id): Path<OrgId>,
     Json(request): Json<CreateApiKeyRequest>,
 ) -> Response {
-    match organizations::organization_exists(&state.pool, org_id).await {
+    let db = Db::from(state.pool.clone());
+    match organizations::organization_exists(&db, org_id).await {
         Ok(true) => {}
         Ok(false) => {
             return api_error(StatusCode::NOT_FOUND, "Organization not found").into_response();
@@ -175,7 +177,7 @@ pub(super) async fn create_api_key(
         created_by: user_id,
         allowed_surfaces: &allowed_surfaces,
     };
-    match api_keys::create_api_key(&state.pool, input).await {
+    match api_keys::create_api_key(&db, input).await {
         Ok(row) => (
             StatusCode::CREATED,
             [(header::CACHE_CONTROL, "no-store")],
@@ -250,11 +252,14 @@ async fn key_user(
 ) -> Result<UserId, KeyUserRefusal> {
     match requested {
         None if org_id == actor.org_id => Ok(actor.id),
-        Some(user_id) => match users::user_in_organization(&state.pool, org_id, user_id).await {
-            Ok(true) => Ok(user_id),
-            Ok(false) => Err(KeyUserRefusal::NotInOrganization),
-            Err(error) => Err(KeyUserRefusal::Read(error)),
-        },
+        Some(user_id) => {
+            match users::user_in_organization(&Db::from(state.pool.clone()), org_id, user_id).await
+            {
+                Ok(true) => Ok(user_id),
+                Ok(false) => Err(KeyUserRefusal::NotInOrganization),
+                Err(error) => Err(KeyUserRefusal::Read(error)),
+            }
+        }
         None => Err(KeyUserRefusal::Required),
     }
 }
@@ -269,7 +274,9 @@ pub(super) async fn delete_api_key(
     State(state): State<AppState>,
     Path((org_id, api_key_id)): Path<(OrgId, ApiKeyId)>,
 ) -> Response {
-    match api_keys::revoke_organization_api_key(&state.pool, org_id, api_key_id).await {
+    match api_keys::revoke_organization_api_key(&Db::from(state.pool.clone()), org_id, api_key_id)
+        .await
+    {
         Ok(ApiKeyRevocation::Revoked | ApiKeyRevocation::AlreadyRevoked) => (
             StatusCode::NO_CONTENT,
             Extension(AdminAuditTarget::api_key(org_id, Some(api_key_id), None)),

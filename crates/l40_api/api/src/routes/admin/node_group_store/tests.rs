@@ -174,7 +174,7 @@ async fn create_conflicts_and_default_move() -> TestResult {
     let pool = &fixture.pool;
 
     let shared = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-shared"),
         None,
         NodeGroupTemplatePolicy::Default,
@@ -183,7 +183,7 @@ async fn create_conflicts_and_default_move() -> TestResult {
     .await?;
 
     let dup_name = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-shared"),
         None,
         NodeGroupTemplatePolicy::Default,
@@ -197,7 +197,7 @@ async fn create_conflicts_and_default_move() -> TestResult {
     );
 
     let second_default = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-second"),
         None,
         NodeGroupTemplatePolicy::Default,
@@ -212,16 +212,16 @@ async fn create_conflicts_and_default_move() -> TestResult {
 
     // Move the default onto a fresh generic group.
     let other = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-other"),
         None,
         NodeGroupTemplatePolicy::Default,
         false,
     )
     .await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     assert_eq!(
-        pplx_space_node_group_store::locks::lock_default_node_group(&mut *tx).await?,
+        pplx_space_node_group_store::locks::lock_default_node_group(&mut tx).await?,
         Some(shared)
     );
     move_default_in_tx(&mut tx, other).await?;
@@ -243,7 +243,7 @@ async fn check_constraints_backstop_handler_validation() -> TestResult {
     let pool = &fixture.pool;
 
     let restricted_generic = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("bad-generic"),
         None,
         NodeGroupTemplatePolicy::Restricted,
@@ -257,7 +257,7 @@ async fn check_constraints_backstop_handler_validation() -> TestResult {
     );
 
     let org_default = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("bad-default"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,
@@ -282,7 +282,7 @@ async fn group_occupancy_counts_active_and_pinned() -> TestResult {
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-dedicated"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,
@@ -291,7 +291,7 @@ async fn group_occupancy_counts_active_and_pinned() -> TestResult {
     .await?;
     let node = insert_node_in_group(pool, group).await?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let empty = group_occupancy_in_tx(&mut tx, group).await?;
     tx.commit().await?;
     assert_eq!((empty.active, empty.local_snapshots), (0, 0));
@@ -300,7 +300,7 @@ async fn group_occupancy_counts_active_and_pinned() -> TestResult {
     let suspended = start_on(pool, node).await?;
     finish_suspend(pool, suspended).await?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let occupied = group_occupancy_in_tx(&mut tx, group).await?;
     tx.commit().await?;
     assert_eq!(occupied.active, 1, "live placement counts");
@@ -323,7 +323,7 @@ async fn group_occupancy_counts_restoring_target_pins() -> TestResult {
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-dedicated"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,
@@ -337,7 +337,7 @@ async fn group_occupancy_counts_restoring_target_pins() -> TestResult {
     let restoring = start_on(pool, node).await?;
     finish_suspend(pool, restoring).await?;
     claim_user_restore(pool, restoring).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let occ = group_occupancy_in_tx(&mut tx, group).await?;
     tx.commit().await?;
     assert_eq!(
@@ -350,7 +350,7 @@ async fn group_occupancy_counts_restoring_target_pins() -> TestResult {
     // drain of another group's node evacuates its resident the same way:
     // suspended off the node, then claimed for restore under the marker.
     let evacuating_group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-evacuating"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,
@@ -389,7 +389,7 @@ async fn group_occupancy_counts_restoring_target_pins() -> TestResult {
     )
     .await?
     .ok_or("the evacuation restore claim lost")?;
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let occ = group_occupancy_in_tx(&mut tx, evacuating_group).await?;
     tx.commit().await?;
     assert_eq!(
@@ -411,7 +411,7 @@ async fn concurrent_set_default_loser_hits_identifiable_conflict() -> TestResult
     };
     let pool = &fixture.pool;
     let group_a = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-a"),
         None,
         NodeGroupTemplatePolicy::Default,
@@ -419,7 +419,7 @@ async fn concurrent_set_default_loser_hits_identifiable_conflict() -> TestResult
     )
     .await?;
     let group_b = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-b"),
         None,
         NodeGroupTemplatePolicy::Default,
@@ -430,18 +430,18 @@ async fn concurrent_set_default_loser_hits_identifiable_conflict() -> TestResult
     // tx1 sets A default but hasn't committed; tx2's move scans no
     // committed default (nothing to clear), then blocks on the single-default
     // unique index until tx1 commits — and loses with a violation.
-    let mut tx1 = pool.begin().await?;
+    let mut tx1 = Db::from(pool.clone()).begin().await?;
     assert_eq!(
-        pplx_space_node_group_store::locks::lock_default_node_group(&mut *tx1).await?,
+        pplx_space_node_group_store::locks::lock_default_node_group(&mut tx1).await?,
         None
     );
     move_default_in_tx(&mut tx1, group_a).await?;
 
     let loser_pool = pool.clone();
     let loser = tokio::spawn(async move {
-        let mut tx2 = loser_pool.begin().await?;
+        let mut tx2 = Db::from(loser_pool.clone()).begin().await?;
         assert_eq!(
-            pplx_space_node_group_store::locks::lock_default_node_group(&mut *tx2).await?,
+            pplx_space_node_group_store::locks::lock_default_node_group(&mut tx2).await?,
             None
         );
         move_default_in_tx(&mut tx2, group_b).await?;
@@ -452,7 +452,7 @@ async fn concurrent_set_default_loser_hits_identifiable_conflict() -> TestResult
 
     let err = loser.await?.expect_err("the concurrent move must lose");
     assert_eq!(
-        violated_constraint(&DbError::from(err)).as_deref(),
+        violated_constraint(&err).as_deref(),
         Some("idx_node_groups_single_default"),
         "the loser's error must be mappable to a retryable conflict"
     );
@@ -471,7 +471,7 @@ async fn group_occupancy_counts_inflight_uploads_from_group_nodes() -> TestResul
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-dedicated"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,
@@ -512,7 +512,7 @@ async fn group_occupancy_counts_inflight_uploads_from_group_nodes() -> TestResul
         return Err(format!("{sandbox} didn't drift off the group").into());
     }
 
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let occupancy = group_occupancy_in_tx(&mut tx, group).await?;
     tx.commit().await?;
     assert_eq!(
@@ -531,7 +531,7 @@ async fn releasing_restricted_group_resets_policy_and_clears_compat() -> TestRes
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-restricted"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Restricted,
@@ -539,11 +539,11 @@ async fn releasing_restricted_group_resets_policy_and_clears_compat() -> TestRes
     )
     .await?;
     insert_template(pool, "base-generic", "generic", None).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     replace_compat_in_tx(&mut tx, group, &["base-generic".to_string()]).await?;
     tx.commit().await?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     update_group_org_in_tx(&mut tx, group, None, true).await?;
     tx.commit().await?;
 
@@ -570,7 +570,7 @@ async fn compat_replace_and_policy_switch_clear() -> TestResult {
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-restricted"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Restricted,
@@ -586,9 +586,9 @@ async fn compat_replace_and_policy_switch_clear() -> TestResult {
     )
     .await?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let known = pplx_space_template_store::templates::share_lock_visibilities(
-        &mut *tx,
+        &mut tx,
         &["a-secret".to_string(), "base-generic".to_string()],
     )
     .await?;
@@ -602,7 +602,7 @@ async fn compat_replace_and_policy_switch_clear() -> TestResult {
     tx.commit().await?;
 
     // Replace shrinks to one row.
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     replace_compat_in_tx(&mut tx, group, &["a-secret".to_string()]).await?;
     tx.commit().await?;
     let store = AdminNodeGroupStore::new(pool.clone());
@@ -616,7 +616,7 @@ async fn compat_replace_and_policy_switch_clear() -> TestResult {
     );
 
     // Switching to `default` clears the rows.
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     set_template_policy_in_tx(&mut tx, group, NodeGroupTemplatePolicy::Default).await?;
     tx.commit().await?;
     assert!(
@@ -642,7 +642,7 @@ async fn compat_validation_serializes_against_concurrent_narrowing() -> TestResu
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-restricted"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Restricted,
@@ -653,12 +653,12 @@ async fn compat_validation_serializes_against_concurrent_narrowing() -> TestResu
 
     // Compat transaction: lock the group, validate the allowlist. At
     // validation time the template is still generic, so it passes.
-    let mut compat_tx = pool.begin().await?;
-    pplx_space_node_group_store::groups::lock_node_group(&mut *compat_tx, group)
+    let mut compat_tx = Db::from(pool.clone()).begin().await?;
+    pplx_space_node_group_store::groups::lock_node_group(&mut compat_tx, group)
         .await?
         .expect("group row");
     let known = pplx_space_template_store::templates::share_lock_visibilities(
-        &mut *compat_tx,
+        &mut compat_tx,
         &["victim".to_string()],
     )
     .await?;
@@ -737,7 +737,7 @@ async fn delete_blocked_by_node_fk() -> TestResult {
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-dedicated"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,

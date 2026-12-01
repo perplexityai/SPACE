@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 use time::OffsetDateTime;
 
 use crate::models::User;
@@ -331,10 +331,10 @@ pub(super) fn format_optional_time(value: Option<OffsetDateTime>) -> Option<Stri
 /// the shared warn formats `Display`, which is the primary message alone — so
 /// a contention warn names no table. The route is on the span either way.
 pub(super) async fn require_managing_org_admin(
-    pool: &sqlx::PgPool,
+    db: &Db,
     actor: &User,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    match is_managing_org_admin(&pplx_space_postgres_pool::Db::from(pool.clone()), actor)
+    match is_managing_org_admin(db, actor)
         .await
         .map_err(DbError::from)
     {

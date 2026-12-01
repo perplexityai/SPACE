@@ -12,7 +12,7 @@ use pplx_space_accounts_store::{organizations, users};
 use pplx_space_env_vars::env_flag_var;
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_node_model::NodePoolName;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::{
     CreateSandboxRequest as PublicCreateSandboxRequest, OperationId, OperationKind,
     OperationTargetType, PublicSandboxId, RequestFingerprint, RollbackSandboxRequest,
@@ -91,14 +91,15 @@ pub async fn get_sandbox(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(spec): Path<String>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let target = match AdminSandboxTarget::parse(&spec) {
         Ok(target) => target,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     };
-    let response = match fetch_admin_sandbox_response(&state.pool, &state, target).await {
+    let response = match fetch_admin_sandbox_response(&db, &state, target).await {
         Ok(Some(response)) => response,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Sandbox not found").into_response();
@@ -176,7 +177,8 @@ pub async fn create_sandbox(
     headers: HeaderMap,
     AdminCreateJson(request): AdminCreateJson,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let idempotency_key = match idempotency_key(&headers) {
@@ -186,13 +188,12 @@ pub async fn create_sandbox(
     let org_id = request.org_id;
     let requested_by =
         crate::public_sandbox_operations::admin_create_requested_by_enabled().then_some(actor.id);
-    if let Err(err) = admin_create_precheck(&state.pool, &state.sandbox_controller, &request).await
-    {
+    if let Err(err) = admin_create_precheck(&db, &state.sandbox_controller, &request).await {
         tracing::warn!(%org_id, error = %err.message, "admin sandbox create failed");
         return err.into_response();
     }
     // The organization resolved; every answer from here names it.
-    match create_sandbox_for_org(&state.pool, request, &idempotency_key, requested_by).await {
+    match create_sandbox_for_org(&db, request, &idempotency_key, requested_by).await {
         Ok(response) => {
             audit::record_sandbox(AdminSandboxAuditEntry {
                 actor: &actor,
@@ -224,7 +225,7 @@ pub async fn create_sandbox(
 /// The checks that precede the target organization resolving: the shared
 /// create-request limits, the placement gate, and the organization's existence.
 async fn admin_create_precheck(
-    pool: &sqlx::PgPool,
+    db: &Db,
     sandbox_controller: &SandboxController,
     request: &AdminCreateSandboxRequest,
 ) -> Result<(), AdminSandboxActionError> {
@@ -240,7 +241,7 @@ async fn admin_create_precheck(
         |node_pool| sandbox_controller.check_node_pool_placement(node_pool),
     )?;
 
-    let org_exists = organizations::organization_exists(pool, org_id)
+    let org_exists = organizations::organization_exists(db, org_id)
         .await
         .map_err(|error| create_precheck_failure(org_id, &error))?;
     if !org_exists {
@@ -254,7 +255,7 @@ async fn admin_create_precheck(
 
 /// Enqueue the create once [`admin_create_precheck`] has passed.
 async fn create_sandbox_for_org(
-    pool: &sqlx::PgPool,
+    db: &Db,
     request: AdminCreateSandboxRequest,
     idempotency_key: &IdempotencyKey,
     requested_by: Option<UserId>,
@@ -268,11 +269,11 @@ async fn create_sandbox_for_org(
     // The create executor resolves the operation's actor as a user of the
     // operation's org, so the owner must genuinely belong to the target org.
     let owner_id: Option<UserId> = match request.user_id {
-        Some(user_id) => users::user_in_organization(pool, org_id, user_id)
+        Some(user_id) => users::user_in_organization(db, org_id, user_id)
             .await
             .map_err(|error| create_precheck_failure(org_id, &error))?
             .then_some(user_id),
-        None => users::first_organization_user_id(pool, org_id)
+        None => users::first_organization_user_id(db, org_id)
             .await
             .map_err(|error| create_precheck_failure(org_id, &error))?,
     };
@@ -309,7 +310,7 @@ async fn create_sandbox_for_org(
     .into_json();
 
     admit_user_lifecycle(sandbox_id.into(), UserLifecycleRequest::Create);
-    let store = PublicOperationStore::new(pool.clone());
+    let store = PublicOperationStore::new(db.clone());
     let result = store
         .create_operation(CreatePublicOperation {
             org_id,
@@ -439,14 +440,15 @@ pub async fn dispatch_sandbox_action(
     Path(spec): Path<String>,
     body: Bytes,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let (target, action) = match parse_spec(&spec) {
         Ok(value) => value,
         Err(err) => return err.into_response(),
     };
-    let sandbox = match fetch_admin_sandbox(&state.pool, target).await {
+    let sandbox = match fetch_admin_sandbox(&db, target).await {
         Ok(Some(sandbox)) => Some(sandbox),
         Ok(None) if action == SandboxLifecycleAction::Delete => None,
         Ok(None) => {
@@ -495,7 +497,7 @@ pub async fn dispatch_sandbox_action(
         })?;
         let idempotency_key = idempotency_key(&headers)?;
         enqueue_admin_lifecycle_operation(
-            &state.pool,
+            &db,
             operation_org_id,
             actor.id,
             target,
@@ -550,7 +552,8 @@ pub async fn update_sandbox(
     Path(spec): Path<String>,
     Json(request): Json<PublicUpdateSandboxRequest>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let target = match AdminSandboxTarget::parse(&spec) {
@@ -560,7 +563,7 @@ pub async fn update_sandbox(
                 .into_response();
         }
     };
-    let sandbox = match fetch_admin_sandbox(&state.pool, target).await {
+    let sandbox = match fetch_admin_sandbox(&db, target).await {
         Ok(Some(sandbox)) => sandbox,
         Ok(None) => {
             let err = AdminSandboxActionError::new(StatusCode::NOT_FOUND, "Sandbox not found");
@@ -598,7 +601,7 @@ pub async fn update_sandbox(
         }
         let idempotency_key = idempotency_key(&headers)?;
         enqueue_admin_update_operation(
-            &state.pool,
+            &db,
             operation_org_id,
             actor.id,
             target,
@@ -638,7 +641,7 @@ pub async fn update_sandbox(
 }
 
 async fn enqueue_admin_update_operation(
-    pool: &sqlx::PgPool,
+    db: &Db,
     org_id: OrgId,
     actor_user_id: UserId,
     target: AdminSandboxTarget,
@@ -652,7 +655,7 @@ async fn enqueue_admin_update_operation(
         request,
     }
     .into_json();
-    let store = PublicOperationStore::new(pool.clone());
+    let store = PublicOperationStore::new(db.clone());
     let result = store
         .create_operation(CreatePublicOperation {
             org_id,
@@ -742,7 +745,7 @@ fn audit_update_failure(
 }
 
 async fn enqueue_admin_lifecycle_operation(
-    pool: &sqlx::PgPool,
+    db: &Db,
     org_id: OrgId,
     actor_user_id: UserId,
     target: AdminSandboxTarget,
@@ -760,7 +763,7 @@ async fn enqueue_admin_lifecycle_operation(
     }
     .into_json();
     admit_user_lifecycle(target.public_id.into(), UserLifecycleRequest::from(action));
-    let store = PublicOperationStore::new(pool.clone());
+    let store = PublicOperationStore::new(db.clone());
     let result = store
         .create_operation(CreatePublicOperation {
             org_id,
@@ -847,37 +850,31 @@ async fn sandbox_operation_response(
 }
 
 async fn fetch_admin_sandbox(
-    pool: &sqlx::PgPool,
+    db: &Db,
     target: AdminSandboxTarget,
 ) -> Result<Option<Sandbox>, DbError> {
-    crate::controllers::sandbox::fetch_sandbox(pool, target.domain_id).await
+    crate::controllers::sandbox::fetch_sandbox(db, target.domain_id).await
 }
 
 async fn fetch_admin_sandbox_response(
-    pool: &sqlx::PgPool,
+    db: &Db,
     state: &AppState,
     target: AdminSandboxTarget,
 ) -> Result<Option<SandboxResponse>, crate::controllers::ControllerError> {
     if let Some(sandbox) = state
         .sandbox_controller
-        .sandbox(
-            &pplx_space_postgres_pool::Db::from(pool.clone()),
-            target.domain_id,
-        )
+        .sandbox(db, target.domain_id)
         .await?
     {
         return state
             .sandbox_controller
-            .tracked_response(&pplx_space_postgres_pool::Db::from(pool.clone()), sandbox)
+            .tracked_response(db, sandbox)
             .await
             .map(Some);
     }
     state
         .sandbox_controller
-        .untracked_response(
-            &pplx_space_postgres_pool::Db::from(pool.clone()),
-            target.domain_id,
-        )
+        .untracked_response(db, target.domain_id)
         .await
 }
 

@@ -28,35 +28,34 @@ use std::collections::HashMap;
 
 use pplx_space_node_model::NodeGroupId;
 use pplx_space_node_model::{NodeGroupName, NodeGroupTemplatePolicy};
-use pplx_space_postgres_pool::DbError;
-use sqlx::{PgPool, Postgres, Transaction};
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 
 use super::node_store::SandboxOccupancy;
 
 pub(super) use pplx_space_node_group_store::groups::NodeGroupRow;
 
 /// Pool-bound repository for node-group reads. Guarded writes that need a
-/// `FOR UPDATE` lock live as free functions below, since a `Transaction`
+/// `FOR UPDATE` lock live as free functions below, since a `Tx`
 /// cannot be held inside `&self`.
 #[derive(Clone)]
 pub(super) struct AdminNodeGroupStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl AdminNodeGroupStore {
-    pub(super) fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub(super) fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 
     pub(super) async fn fetch(
         &self,
         node_group_id: NodeGroupId,
     ) -> Result<Option<NodeGroupRow>, DbError> {
-        pplx_space_node_group_store::groups::node_group(&self.pool, node_group_id).await
+        pplx_space_node_group_store::groups::node_group(&self.db, node_group_id).await
     }
 
     pub(super) async fn list(&self) -> Result<Vec<NodeGroupRow>, DbError> {
-        pplx_space_node_group_store::groups::node_groups(&self.pool).await
+        pplx_space_node_group_store::groups::node_groups(&self.db).await
     }
 
     /// Allowlist template names per group in one round trip. Groups with no
@@ -68,8 +67,7 @@ impl AdminNodeGroupStore {
         if node_group_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let rows =
-            pplx_space_node_group_store::compat_templates(&self.pool, node_group_ids).await?;
+        let rows = pplx_space_node_group_store::compat_templates(&self.db, node_group_ids).await?;
         let mut map: HashMap<NodeGroupId, Vec<String>> = HashMap::new();
         for row in rows {
             map.entry(row.node_group_id)
@@ -93,7 +91,7 @@ pub(super) fn violated_constraint(err: &DbError) -> Option<String> {
 /// the unique violations (name, singleton default) are expected runtime
 /// conflicts.
 pub(super) async fn insert_node_group(
-    pool: &PgPool,
+    db: &Db,
     name: &NodeGroupName,
     org_id: Option<OrgId>,
     template_policy: NodeGroupTemplatePolicy,
@@ -101,7 +99,7 @@ pub(super) async fn insert_node_group(
 ) -> Result<NodeGroupId, DbError> {
     let id = NodeGroupId::new();
     pplx_space_node_group_store::insert_node_group(
-        pool,
+        db,
         pplx_space_node_group_store::NewNodeGroup {
             id,
             name,
@@ -131,7 +129,7 @@ pub(super) async fn insert_node_group(
 /// `target_node_id` has drifted off-group — that node still holds the only
 /// copy.
 pub(super) async fn group_occupancy_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     node_group_id: NodeGroupId,
 ) -> Result<SandboxOccupancy, DbError> {
     // Shares the lifecycle scope but deliberately *not* the census discount its
@@ -140,8 +138,7 @@ pub(super) async fn group_occupancy_in_tx(
     // phantom-refusal wedge does not arise here, and counting every row stays
     // the conservative reading for an operator-initiated teardown.
     let counts =
-        pplx_space_sandbox_store::admin_occupancy::group_occupancy(&mut **tx, node_group_id)
-            .await?;
+        pplx_space_sandbox_store::admin_occupancy::group_occupancy(&mut *tx, node_group_id).await?;
     Ok(SandboxOccupancy {
         active: counts.active,
         local_snapshots: counts.local_snapshots,
@@ -155,16 +152,16 @@ pub(super) async fn group_occupancy_in_tx(
 /// or under generic, and leaving it behind would silently resurrect if the
 /// group were later restricted again.
 pub(super) async fn update_group_org_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     node_group_id: NodeGroupId,
     new_org_id: Option<OrgId>,
     reset_policy: bool,
 ) -> Result<(), DbError> {
     if reset_policy {
-        pplx_space_node_group_store::clear_template_compat(&mut **tx, node_group_id).await?;
+        pplx_space_node_group_store::clear_template_compat(&mut *tx, node_group_id).await?;
     }
     pplx_space_node_group_store::update_node_group_org(
-        &mut **tx,
+        &mut *tx,
         node_group_id,
         new_org_id,
         reset_policy,
@@ -177,39 +174,39 @@ pub(super) async fn update_group_org_in_tx(
 /// [`pplx_space_node_group_store::locks::lock_default_node_group`])
 /// and the target, and validated the target is generic.
 pub(super) async fn move_default_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     node_group_id: NodeGroupId,
 ) -> Result<(), DbError> {
-    pplx_space_node_group_store::clear_default_node_group(&mut **tx).await?;
-    pplx_space_node_group_store::set_default_node_group(&mut **tx, node_group_id).await
+    pplx_space_node_group_store::clear_default_node_group(&mut *tx).await?;
+    pplx_space_node_group_store::set_default_node_group(&mut *tx, node_group_id).await
 }
 
 /// Set the template policy. Moving to `default` clears the allowlist in the
 /// same transaction: the rows would be dead configuration that silently
 /// resurrects on a later flip back to `restricted`.
 pub(super) async fn set_template_policy_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     node_group_id: NodeGroupId,
     policy: NodeGroupTemplatePolicy,
 ) -> Result<(), DbError> {
     if matches!(policy, NodeGroupTemplatePolicy::Default) {
-        pplx_space_node_group_store::clear_template_compat(&mut **tx, node_group_id).await?;
+        pplx_space_node_group_store::clear_template_compat(&mut *tx, node_group_id).await?;
     }
-    pplx_space_node_group_store::set_node_group_template_policy(&mut **tx, node_group_id, policy)
+    pplx_space_node_group_store::set_node_group_template_policy(&mut *tx, node_group_id, policy)
         .await
 }
 
 /// Replace the group's allowlist with `names` (full-set PUT semantics).
 pub(super) async fn replace_compat_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     node_group_id: NodeGroupId,
     names: &[String],
 ) -> Result<(), DbError> {
-    pplx_space_node_group_store::clear_template_compat(&mut **tx, node_group_id).await?;
+    pplx_space_node_group_store::clear_template_compat(&mut *tx, node_group_id).await?;
     if names.is_empty() {
         return Ok(());
     }
-    pplx_space_node_group_store::insert_template_compat(&mut **tx, node_group_id, names).await
+    pplx_space_node_group_store::insert_template_compat(&mut *tx, node_group_id, names).await
 }
 
 /// Postgres-backed regression tests for the node-group store: the schema

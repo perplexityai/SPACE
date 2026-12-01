@@ -332,7 +332,8 @@ pub async fn list_sandboxes(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     uri: Uri,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = pplx_space_postgres_pool::Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let request = match AdminSandboxListQuery::from_uri(&uri).and_then(|query| query.into_request())
@@ -348,7 +349,7 @@ pub async fn list_sandboxes(
     let page = match state
         .sandbox_controller
         .admin_sandbox_page(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             &request.filter,
             request.paging.after(),
             request.limit,
@@ -386,11 +387,7 @@ pub async fn list_sandboxes(
         !matches!(request.paging, Paging::After(_)) && request.filter.is_unfiltered();
     match state
         .sandbox_controller
-        .list_responses(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            &sandboxes,
-            include_observed_only,
-        )
+        .list_responses(&db, &sandboxes, include_observed_only)
         .await
     {
         Ok(sandboxes) if !request.paging.is_paged() => Json(sandboxes).into_response(),
@@ -429,7 +426,8 @@ pub async fn count_spaced_versions(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     uri: Uri,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = pplx_space_postgres_pool::Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let query: SpacedVersionCountQuery = match parse_query(&uri) {
@@ -438,10 +436,7 @@ pub async fn count_spaced_versions(
     };
     match state
         .sandbox_controller
-        .admin_spaced_version_counts(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            query.org_id,
-        )
+        .admin_spaced_version_counts(&db, query.org_id)
         .await
     {
         Ok(counts) => Json(SpacedVersionCounts { counts }).into_response(),

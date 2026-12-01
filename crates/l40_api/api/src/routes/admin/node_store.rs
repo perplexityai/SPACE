@@ -15,12 +15,12 @@ use pplx_space_node_model::{NodeDrain, NodeDrainMode, NodeDrainPhase, NodeDrainP
 use pplx_space_node_registration_store::direct;
 use pplx_space_node_registration_store::drain_reads::{self, NodeDrainColumns};
 use pplx_space_node_registration_store::drain_write::{self, DrainColumnsUpdate};
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_residency::ResidencyEvidence;
 use pplx_space_sandbox_store::{admin_occupancy, node_placements};
 use serde::Serialize;
-use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use sqlx::FromRow;
 use std::time::Duration;
 use time::OffsetDateTime;
 
@@ -193,16 +193,16 @@ fn long_runner_age_secs(age: Duration) -> i64 {
 
 /// Pool-bound repository for admin node queries. Operations that run in the
 /// caller's transaction (the writes made under [`direct::lock_admin_node`]'s
-/// row lock) live as free functions below, since a `Transaction` cannot be
+/// row lock) live as free functions below, since a `Tx` cannot be
 /// held inside `&self`.
 #[derive(Clone)]
 pub(super) struct AdminNodeStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl AdminNodeStore {
-    pub(super) fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub(super) fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 
     /// The node's placement rows by id, unfiltered:
@@ -214,7 +214,7 @@ impl AdminNodeStore {
         limit: i64,
     ) -> Result<Vec<NodeSandboxRow>, DbError> {
         let rows = node_placements::list_by_id(
-            &self.pool,
+            &self.db,
             node_id,
             &node_placements::NodePlacementFilter::default(),
             after,
@@ -226,7 +226,7 @@ impl AdminNodeStore {
 
     /// The node's admin row: [`direct::admin_node`].
     pub(super) async fn fetch(&self, node_id: NodeId) -> Result<Option<AdminNodeRow>, DbError> {
-        direct::admin_node(&self.pool, node_id).await
+        direct::admin_node(&self.db, node_id).await
     }
 
     /// The admin rows matching `filters`: [`direct::list_admin_nodes`].
@@ -241,7 +241,7 @@ impl AdminNodeStore {
             other => other,
         };
         direct::list_admin_nodes(
-            &self.pool,
+            &self.db,
             filters.role.as_deref(),
             filters.include_deleted,
             phase_param,
@@ -257,7 +257,7 @@ impl AdminNodeStore {
         node_ids: &[NodeId],
     ) -> Result<Vec<InstallationGuestRow>, DbError> {
         pplx_space_node_execution_inventory_store::list_installations_with_guests(
-            &self.pool, node_ids,
+            &self.db, node_ids,
         )
         .await
     }
@@ -313,7 +313,7 @@ impl AdminNodeStore {
         let rows = match node_ids {
             [node_id] => vec![
                 admin_occupancy::node_occupancy(
-                    &self.pool,
+                    &self.db,
                     *node_id,
                     long_runner_age_secs,
                     ranked,
@@ -323,7 +323,7 @@ impl AdminNodeStore {
             ],
             _ => {
                 admin_occupancy::fleet_occupancy(
-                    &self.pool,
+                    &self.db,
                     node_ids,
                     long_runner_age_secs,
                     ranked,
@@ -370,7 +370,7 @@ impl AdminNodeStore {
         residency: ResidencyEvidence,
     ) -> Result<Vec<OccupancyRow>, DbError> {
         let rows = pplx_space_sandbox_store::test_support::admin_occupancy::batched_occupancy(
-            &self.pool,
+            &self.db,
             node_ids,
             long_runner_age.map(long_runner_age_secs),
             residency,
@@ -382,9 +382,9 @@ impl AdminNodeStore {
     /// Best-effort: persists `message` into `nodes.drain_last_error` for the
     /// node-drain reconciler to pick up. A failure to write the error must
     /// not mask the original substrate convergence failure, so this swallows
-    /// the sqlx error and logs.
+    /// the database error and logs.
     pub(super) async fn record_drain_last_error(&self, node_id: NodeId, message: &str) {
-        if let Err(err) = drain_write::set_drain_last_error(&self.pool, node_id, message).await {
+        if let Err(err) = drain_write::set_drain_last_error(&self.db, node_id, message).await {
             tracing::warn!(
                 %node_id,
                 error = %err,
@@ -408,14 +408,14 @@ impl AdminNodeStore {
 /// `:drain` landing mid-fan-out look like the safe regime it isn't, which is
 /// the whole failure this re-check exists to prevent.
 pub(super) async fn read_node_drain(
-    pool: &PgPool,
+    db: &Db,
     node_id: NodeId,
 ) -> Result<Option<NodeDrain>, WakeGateError> {
     let Some(NodeDrainColumns {
         drain_phase,
         drain_mode,
         drain_engine,
-    }) = drain_reads::drain_columns(pool, node_id).await?
+    }) = drain_reads::drain_columns(db, node_id).await?
     else {
         return Ok(None);
     };
@@ -534,7 +534,7 @@ pub(super) struct UnrecognizedDrainEngine(Option<String>);
 /// clears `drain_last_error`: a fresh operator intent should not inherit the
 /// previous tick's substrate failure.
 pub(super) async fn update_in_flight_drain(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     node_id: NodeId,
     mode: Option<NodeDrainMode>,
 ) -> Result<(), DbError> {
@@ -551,7 +551,7 @@ pub(super) async fn update_in_flight_drain(
 }
 
 pub(super) async fn update_drain_phase(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     node_id: NodeId,
     new_phase: Option<&'static str>,
     set_started_at: bool,
@@ -580,7 +580,7 @@ pub(super) async fn update_drain_phase(
     // column would silently inherit it. The undrained steady state is "no drain,
     // no mode".
     drain_write::update_drain_columns(
-        &mut **tx,
+        &mut *tx,
         node_id,
         DrainColumnsUpdate {
             phase: new_phase,

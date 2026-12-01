@@ -11,7 +11,7 @@ use pplx_space_accounts_store::{
     sessions, users,
 };
 use pplx_space_byok_model::{KekProvider, platform_default_kek_provider};
-use pplx_space_postgres_pool::{DbError, DbErrorKind};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
 use pplx_space_sandbox_store::UserSandboxRows;
 use time::OffsetDateTime;
 
@@ -208,13 +208,14 @@ impl UserDeleteBlocker {
         if self != Self::Sandboxes {
             return Ok(self);
         }
-        let rows = pplx_space_sandbox_store::user_sandbox_rows(&state.pool, user_id)
-            .await
-            .map_err(
-                |pplx_space_sandbox_store::SandboxStoreError::Database(error)| {
-                    IdentityAdminError::from(error)
-                },
-            )?;
+        let rows =
+            pplx_space_sandbox_store::user_sandbox_rows(&Db::from(state.pool.clone()), user_id)
+                .await
+                .map_err(
+                    |pplx_space_sandbox_store::SandboxStoreError::Database(error)| {
+                        IdentityAdminError::from(error)
+                    },
+                )?;
         Ok(match rows {
             UserSandboxRows::DeletedOnly { retained_until } => {
                 Self::DeletedSandboxes { retained_until }
@@ -333,9 +334,10 @@ impl OrgDeleteBlocker {
     /// organization still has sandbox rows: the location may belong to one
     /// of their snapshots, and they have to go first in any case.
     async fn refine(self, state: &AppState, org_id: OrgId) -> Result<Self, IdentityAdminError> {
+        let db = Db::from(state.pool.clone());
         match self {
             Self::Templates => Ok(
-                match super::template_store::org_template_rows(&state.pool, org_id).await? {
+                match super::template_store::org_template_rows(&db, org_id).await? {
                     OrgTemplateRows::DeletedOnly { retained_until } => {
                         Self::DeletedTemplates { retained_until }
                     }
@@ -345,14 +347,13 @@ impl OrgDeleteBlocker {
                 },
             ),
             Self::OrphanedSnapshotStorage => {
-                let has_sandboxes =
-                    pplx_space_sandbox_store::org_has_sandbox_rows(&state.pool, org_id)
-                        .await
-                        .map_err(
-                            |pplx_space_sandbox_store::SandboxStoreError::Database(error)| {
-                                IdentityAdminError::from(error)
-                            },
-                        )?;
+                let has_sandboxes = pplx_space_sandbox_store::org_has_sandbox_rows(&db, org_id)
+                    .await
+                    .map_err(
+                        |pplx_space_sandbox_store::SandboxStoreError::Database(error)| {
+                            IdentityAdminError::from(error)
+                        },
+                    )?;
                 Ok(if has_sandboxes { Self::Sandboxes } else { self })
             }
             Self::Users
@@ -432,12 +433,13 @@ pub(super) async fn list_orgs(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> Result<Json<Vec<Organization>>, IdentityAdminError> {
-    if is_managing_org_admin(&state, &actor).await? {
-        return Ok(Json(organizations::list_organizations(&state.pool).await?));
+    let db = Db::from(state.pool.clone());
+    if is_managing_org_admin(&db, &actor).await? {
+        return Ok(Json(organizations::list_organizations(&db).await?));
     }
 
     Ok(Json(
-        organizations::get_organization(&state.pool, actor.org_id)
+        organizations::get_organization(&db, actor.org_id)
             .await?
             .into_iter()
             .collect(),
@@ -449,14 +451,15 @@ pub(super) async fn create_org(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Json(request): Json<CreateOrgRequest>,
 ) -> Result<(StatusCode, Json<Organization>), IdentityAdminError> {
-    require_managing_org_admin(&state, &actor).await?;
+    let db = Db::from(state.pool.clone());
+    require_managing_org_admin(&db, &actor).await?;
     validate_branding(
         request.theme_primary.as_deref(),
         request.theme_secondary.as_deref(),
         request.logo_url.as_deref(),
     )?;
     let org = organizations::create_organization(
-        &state.pool,
+        &db,
         NewOrganization {
             id: OrgId::new(),
             name: request.name,
@@ -477,8 +480,9 @@ pub(super) async fn get_org(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(org_id): Path<OrgId>,
 ) -> Result<Json<Organization>, IdentityAdminError> {
-    require_org_visible(&state, &actor, org_id).await?;
-    let org = organizations::get_organization(&state.pool, org_id)
+    let db = Db::from(state.pool.clone());
+    require_org_visible(&db, &actor, org_id).await?;
+    let org = organizations::get_organization(&db, org_id)
         .await?
         .ok_or(IdentityAdminError::NotFound)?;
     Ok(Json(org))
@@ -490,7 +494,8 @@ pub(super) async fn update_org(
     Path(org_id): Path<OrgId>,
     Json(request): Json<UpdateOrgRequest>,
 ) -> Result<Json<Organization>, IdentityAdminError> {
-    require_org_admin(&state, &actor, org_id).await?;
+    let db = Db::from(state.pool.clone());
+    require_org_admin(&db, &actor, org_id).await?;
     let (theme_primary_present, theme_primary) = nullable_patch_bind(request.theme_primary);
     let (theme_secondary_present, theme_secondary) = nullable_patch_bind(request.theme_secondary);
     let (logo_url_present, logo_url) = nullable_patch_bind(request.logo_url);
@@ -509,12 +514,12 @@ pub(super) async fn update_org(
             platform_default_kek_provider(),
         )?;
     }
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    let mut tx = db.begin().await?;
     // Branding is validated only where the patch changes it: the console
     // re-sends every branding field on save, and a value stored before
     // validation existed must not block an edit to another field. Locked so
     // the comparison holds until the update.
-    let stored = organizations::lock_organization_branding(tx.as_mut(), org_id)
+    let stored = organizations::lock_organization_branding(&mut tx, org_id)
         .await?
         .ok_or(IdentityAdminError::NotFound)?;
     validate_branding(
@@ -535,7 +540,7 @@ pub(super) async fn update_org(
         ),
     )?;
     let org = organizations::update_organization(
-        tx.as_mut(),
+        &mut tx,
         org_id,
         OrganizationPatch {
             name: request.name,
@@ -550,7 +555,7 @@ pub(super) async fn update_org(
     )
     .await?
     .ok_or(IdentityAdminError::NotFound)?;
-    tx.commit().await.map_err(DbError::from)?;
+    tx.commit().await?;
     Ok(Json(org))
 }
 
@@ -588,7 +593,7 @@ async fn active_kek_provider(
     credentials_pool: &pplx_space_postgres_pool::CredentialsPool,
     org_id: OrgId,
 ) -> Result<Option<KekProvider>, IdentityAdminError> {
-    let key = pplx_space_byok_store::active_master_key(credentials_pool.pool(), org_id).await?;
+    let key = pplx_space_byok_store::active_master_key(&credentials_pool.db(), org_id).await?;
     parse_active_kek_provider(key.map(|key| key.provider))
 }
 
@@ -615,10 +620,10 @@ pub(super) async fn get_org_master_key(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(org_id): Path<OrgId>,
 ) -> Result<Json<Option<OrgMasterKey>>, IdentityAdminError> {
-    require_org_visible(&state, &actor, org_id).await?;
+    require_org_visible(&Db::from(state.pool.clone()), &actor, org_id).await?;
     require_org_exists(&state, org_id).await?;
     let key =
-        pplx_space_byok_store::active_master_key(state.credentials_pool.pool(), org_id).await?;
+        pplx_space_byok_store::active_master_key(&state.credentials_pool.db(), org_id).await?;
     Ok(Json(key.map(OrgMasterKey::from)))
 }
 
@@ -627,12 +632,13 @@ pub(super) async fn delete_org(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(org_id): Path<OrgId>,
 ) -> Result<StatusCode, IdentityAdminError> {
-    require_managing_org_admin(&state, &actor).await?;
+    let db = Db::from(state.pool.clone());
+    require_managing_org_admin(&db, &actor).await?;
     let cluster = fetch_cluster(&state).await?;
     if org_id == cluster.managing_org_id {
         return Err(IdentityAdminError::Forbidden);
     }
-    let deleted = match organizations::delete_organization(&state.pool, org_id).await {
+    let deleted = match organizations::delete_organization(&db, org_id).await {
         Ok(deleted) => deleted,
         Err(error) => {
             return Err(match OrgDeleteBlocker::from_delete_error(&error) {
@@ -654,8 +660,9 @@ pub(super) async fn list_users_for_org(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(org_id): Path<OrgId>,
 ) -> Result<Json<Vec<AdminUserResponse>>, IdentityAdminError> {
-    require_org_visible(&state, &actor, org_id).await?;
-    let users = users::list_organization_users(&state.pool, org_id).await?;
+    let db = Db::from(state.pool.clone());
+    require_org_visible(&db, &actor, org_id).await?;
+    let users = users::list_organization_users(&db, org_id).await?;
     Ok(Json(users.into_iter().map(Into::into).collect()))
 }
 
@@ -665,19 +672,15 @@ pub(super) async fn create_user_for_org(
     Path(org_id): Path<OrgId>,
     Json(request): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<AdminUserResponse>), IdentityAdminError> {
-    if !authz::can_create_user_with_role(
-        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-        &actor,
-        org_id,
-        request.role,
-    )
-    .await
-    .map_err(DbError::from)?
+    let db = Db::from(state.pool.clone());
+    if !authz::can_create_user_with_role(&db, &actor, org_id, request.role)
+        .await
+        .map_err(DbError::from)?
     {
         return Err(IdentityAdminError::Forbidden);
     }
     let user = users::create_user(
-        &state.pool,
+        &db,
         NewUser {
             id: UserId::new(),
             email: request.email,
@@ -699,7 +702,7 @@ pub(super) async fn get_user(
     Path(user_id): Path<UserId>,
 ) -> Result<Json<AdminUserResponse>, IdentityAdminError> {
     let user = fetch_user(&state, user_id).await?;
-    require_org_visible(&state, &actor, user.org_id).await?;
+    require_org_visible(&Db::from(state.pool.clone()), &actor, user.org_id).await?;
     Ok(Json(user.into()))
 }
 
@@ -709,14 +712,11 @@ pub(super) async fn update_user(
     Path(user_id): Path<UserId>,
     Json(request): Json<UpdateUserRequest>,
 ) -> Result<Json<AdminUserResponse>, IdentityAdminError> {
+    let db = Db::from(state.pool.clone());
     let target = fetch_user(&state, user_id).await?;
-    if !authz::can_update_user_profile(
-        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-        &actor,
-        &target,
-    )
-    .await
-    .map_err(DbError::from)?
+    if !authz::can_update_user_profile(&db, &actor, &target)
+        .await
+        .map_err(DbError::from)?
     {
         return Err(IdentityAdminError::Forbidden);
     }
@@ -730,9 +730,9 @@ pub(super) async fn update_user(
         Some(password) => Some(hash_password(&password)?),
         None => None,
     };
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    let mut tx = db.begin().await?;
     let user = users::update_user_profile(
-        tx.as_mut(),
+        &mut tx,
         user_id,
         UserProfilePatch {
             email: request.email,
@@ -744,9 +744,9 @@ pub(super) async fn update_user(
     .map_err(IdentityAdminError::from_user_write)?
     .ok_or(IdentityAdminError::NotFound)?;
     if password_changed {
-        sessions::delete_user_sessions(tx.as_mut(), user_id).await?;
+        sessions::delete_user_sessions(&mut tx, user_id).await?;
     }
-    tx.commit().await.map_err(DbError::from)?;
+    tx.commit().await?;
     Ok(Json(user.into()))
 }
 
@@ -756,22 +756,18 @@ pub(super) async fn update_user_role(
     Path(user_id): Path<UserId>,
     Json(request): Json<UpdateUserRoleRequest>,
 ) -> Result<Json<AdminUserResponse>, IdentityAdminError> {
+    let db = Db::from(state.pool.clone());
     if user_id == actor.id {
         return Err(IdentityAdminError::SelfMutation);
     }
     let target = fetch_user(&state, user_id).await?;
-    if !authz::can_update_user_role(
-        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-        &actor,
-        &target,
-        request.role,
-    )
-    .await
-    .map_err(DbError::from)?
+    if !authz::can_update_user_role(&db, &actor, &target, request.role)
+        .await
+        .map_err(DbError::from)?
     {
         return Err(IdentityAdminError::Forbidden);
     }
-    let user = users::set_user_role(&state.pool, user_id, request.role)
+    let user = users::set_user_role(&db, user_id, request.role)
         .await?
         .ok_or(IdentityAdminError::NotFound)?;
     Ok(Json(user.into()))
@@ -782,12 +778,13 @@ pub(super) async fn delete_user(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(user_id): Path<UserId>,
 ) -> Result<StatusCode, IdentityAdminError> {
+    let db = Db::from(state.pool.clone());
     if user_id == actor.id {
         return Err(IdentityAdminError::SelfMutation);
     }
     let target = fetch_user(&state, user_id).await?;
-    require_org_admin(&state, &actor, target.org_id).await?;
-    let deleted = match users::delete_user(&state.pool, user_id).await {
+    require_org_admin(&db, &actor, target.org_id).await?;
+    let deleted = match users::delete_user(&db, user_id).await {
         Ok(deleted) => deleted,
         Err(error) => {
             return Err(match UserDeleteBlocker::from_delete_error(&error) {
@@ -815,73 +812,64 @@ pub(super) async fn update_cluster(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Json(request): Json<UpdateClusterRequest>,
 ) -> Result<Json<Cluster>, IdentityAdminError> {
-    require_managing_org_admin(&state, &actor).await?;
-    let cluster = clusters::set_cluster_managing_org(&state.pool, request.managing_org_id)
+    let db = Db::from(state.pool.clone());
+    require_managing_org_admin(&db, &actor).await?;
+    let cluster = clusters::set_cluster_managing_org(&db, request.managing_org_id)
         .await?
         .ok_or(IdentityAdminError::NotFound)?;
     Ok(Json(cluster))
 }
 
 async fn fetch_user(state: &AppState, user_id: UserId) -> Result<User, IdentityAdminError> {
-    users::get_user(&state.pool, user_id)
+    users::get_user(&Db::from(state.pool.clone()), user_id)
         .await?
         .ok_or(IdentityAdminError::NotFound)
 }
 
 async fn require_org_exists(state: &AppState, org_id: OrgId) -> Result<(), IdentityAdminError> {
-    if organizations::organization_exists(&state.pool, org_id).await? {
+    if organizations::organization_exists(&Db::from(state.pool.clone()), org_id).await? {
         return Ok(());
     }
     Err(IdentityAdminError::NotFound)
 }
 
 async fn fetch_cluster(state: &AppState) -> Result<Cluster, IdentityAdminError> {
-    clusters::get_cluster(&state.pool)
+    clusters::get_cluster(&Db::from(state.pool.clone()))
         .await?
         .ok_or(IdentityAdminError::NotFound)
 }
 
 async fn require_org_visible(
-    state: &AppState,
+    db: &Db,
     actor: &User,
     org_id: OrgId,
 ) -> Result<(), IdentityAdminError> {
-    if actor.org_id == org_id || is_managing_org_admin(state, actor).await? {
+    if actor.org_id == org_id || is_managing_org_admin(db, actor).await? {
         return Ok(());
     }
     Err(IdentityAdminError::Forbidden)
 }
 
-async fn require_org_admin(
-    state: &AppState,
-    actor: &User,
-    org_id: OrgId,
-) -> Result<(), IdentityAdminError> {
+async fn require_org_admin(db: &Db, actor: &User, org_id: OrgId) -> Result<(), IdentityAdminError> {
     if actor.role == UserRole::OrganizationAdmin
-        && (actor.org_id == org_id || is_managing_org_admin(state, actor).await?)
+        && (actor.org_id == org_id || is_managing_org_admin(db, actor).await?)
     {
         return Ok(());
     }
     Err(IdentityAdminError::Forbidden)
 }
 
-async fn require_managing_org_admin(
-    state: &AppState,
-    actor: &User,
-) -> Result<(), IdentityAdminError> {
-    if is_managing_org_admin(state, actor).await? {
+async fn require_managing_org_admin(db: &Db, actor: &User) -> Result<(), IdentityAdminError> {
+    if is_managing_org_admin(db, actor).await? {
         return Ok(());
     }
     Err(IdentityAdminError::Forbidden)
 }
 
-async fn is_managing_org_admin(state: &AppState, actor: &User) -> Result<bool, IdentityAdminError> {
-    Ok(authz::is_managing_org_admin(
-        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-        actor,
-    )
-    .await
-    .map_err(DbError::from)?)
+async fn is_managing_org_admin(db: &Db, actor: &User) -> Result<bool, IdentityAdminError> {
+    Ok(authz::is_managing_org_admin(db, actor)
+        .await
+        .map_err(DbError::from)?)
 }
 
 /// Check an organization's branding before it is stored: the console renders

@@ -44,7 +44,7 @@ use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_admin_protocol::ListAdminNodesFilters;
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionPolicyObservation};
 use pplx_space_node_model::NodeRole;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_runtime_environment_policy_store::{
     self as policy_store, GetPolicyError, PolicyChange, PolicyChangeReason, RecordedChange,
     RuntimeEnvironmentPolicy, RuntimeEnvironmentPolicyRecord, RuntimeEnvironmentState,
@@ -165,10 +165,11 @@ pub(super) async fn get_runtime_environments(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
-    match policy_store::get_record(&state.pool).await {
+    match policy_store::get_record(&db).await {
         Ok(record) => Json(policy_response(&record)).into_response(),
         Err(error) => policy_read_error(error),
     }
@@ -252,11 +253,11 @@ fn precondition_holds(expected: Option<u64>, generation: u64) -> bool {
 /// (Only a schema rollback and reapply restarts the generation, which no
 /// live request spans.) A failed read decides nothing, leaving the check to
 /// run.
-async fn already_stale(pool: &sqlx::PgPool, expected: Option<u64>) -> bool {
+async fn already_stale(db: &Db, expected: Option<u64>) -> bool {
     let Some(expected) = expected else {
         return false;
     };
-    policy_store::get_generation(pool)
+    policy_store::get_generation(db)
         .await
         .is_ok_and(|generation| generation > expected)
 }
@@ -397,9 +398,7 @@ impl AuditContext<'_> {
 /// dedicated reason is safe once no controller you could roll back to
 /// predates it. The reason is diagnostic only; the queued ref decides what the
 /// node reconciles.
-async fn enqueue_policy_reconcile(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<(), DbError> {
+async fn enqueue_policy_reconcile(tx: &mut Tx<'_>) -> Result<(), DbError> {
     requeue_reconcile_targets_tx(
         tx,
         &[ReconcileRef::full(ReconcileFacet::RuntimeProvisioning)],
@@ -428,16 +427,12 @@ enum BlockCheck {
 /// acknowledgement. The error is the response to give, boxed because a
 /// `Response` is large.
 async fn block_check(
-    pool: &sqlx::PgPool,
+    db: &Db,
     environment: EnvironmentReference,
     boots_template_twins: bool,
 ) -> Result<BlockCheck, Box<Response>> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|err| Box::new(read_db_error(DbError::from(err))))?;
     let mut generation = None;
-    match policy_store::get(&mut *conn).await {
+    match policy_store::get(db).await {
         Ok(policy) => {
             generation = Some(policy.generation);
             let executes = match policy.environments.get(&environment) {
@@ -460,7 +455,7 @@ async fn block_check(
             tracing::warn!(%error, "runtime environment policy unreadable; checking the block in full");
         }
     }
-    let population = read_population(&mut conn, boots_template_twins)
+    let population = read_population(db, boots_template_twins)
         .await
         .map_err(|err| Box::new(read_db_error(err)))?;
     Ok(BlockCheck::Checked {
@@ -474,17 +469,13 @@ async fn block_check(
 /// when there's a default already or nothing is at risk. The error is the
 /// response to give, boxed because a `Response` is large.
 async fn first_default_at_risk(
-    pool: &sqlx::PgPool,
+    db: &Db,
     default: EnvironmentReference,
     boots_template_twins: bool,
 ) -> Result<Option<AtRisk>, Box<Response>> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|err| Box::new(read_db_error(DbError::from(err))))?;
     // Only the default: a state row this build can't read mustn't refuse a
     // later default, which stops nothing.
-    let existing = policy_store::get_default(&mut *conn)
+    let existing = policy_store::get_default(db)
         .await
         .map_err(|error| Box::new(policy_read_error(error)))?;
     if existing.is_some() {
@@ -492,10 +483,10 @@ async fn first_default_at_risk(
     }
     // The first default narrows by every state row, so it needs them all:
     // one this build can't read fails the write closed.
-    let policy = policy_store::get(&mut *conn)
+    let policy = policy_store::get(db)
         .await
         .map_err(|error| Box::new(policy_read_error(error)))?;
-    let population = read_population(&mut conn, boots_template_twins)
+    let population = read_population(db, boots_template_twins)
         .await
         .map_err(|err| Box::new(read_db_error(err)))?;
     Ok(
@@ -527,7 +518,7 @@ enum StoppingWrite {
 /// order; a campaign start takes only one, and another policy write waits on
 /// the policy row this transaction holds.
 async fn first_default_template_campaign(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut Tx<'_>,
     default: EnvironmentReference,
 ) -> Result<Option<(CampaignId, EnvironmentReference)>, Box<Response>> {
     let policy = policy_store::get(&mut *tx)
@@ -582,7 +573,8 @@ pub(super) async fn set_default_runtime_environment(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let expected = match expected_generation(&headers) {
@@ -615,24 +607,21 @@ pub(super) async fn set_default_runtime_environment(
     // a stale read only asks for an acknowledgement that wasn't needed. A
     // failed read is answered only after the store's own refusals, so a write
     // the store refuses gets the store's message.
-    let at_risk = if request.strand || already_stale(&state.pool, expected).await {
+    let at_risk = if request.strand || already_stale(&db, expected).await {
         Ok(None)
     } else {
         first_default_at_risk(
-            &state.pool,
+            &db,
             environment,
             state.sandbox_controller.boots_template_twins(),
         )
         .await
     };
 
-    let mut tx = match state.pool.begin().await {
+    let mut tx = match db.begin().await {
         Ok(tx) => tx,
         Err(err) => {
-            return audit.fail(
-                "the write failed",
-                db_error(DbError::from(err)).into_response(),
-            );
+            return audit.fail("the write failed", db_error(err).into_response());
         }
     };
     // Whether this is the first default, read before the store's write takes
@@ -642,11 +631,11 @@ pub(super) async fn set_default_runtime_environment(
     let first_default = if request.strand {
         Ok(false)
     } else {
-        policy_store::get_default(&mut *tx)
+        policy_store::get_default(&mut tx)
             .await
             .map(|existing| existing.is_none())
     };
-    let generation = match policy_store::set_default(&mut *tx, environment, &change).await {
+    let generation = match policy_store::set_default(&mut tx, environment, &change).await {
         Ok(generation) => generation,
         Err(SetDefaultError::Blocked(environment)) => {
             return audit.refuse(
@@ -732,7 +721,7 @@ pub(super) async fn set_default_runtime_environment(
     if let Err(err) = tx.commit().await {
         return audit.fail(
             "the commit failed; the write may have landed",
-            db_error(DbError::from(err)).into_response(),
+            db_error(err).into_response(),
         );
     }
     audit.record(Some(generation), None);
@@ -752,7 +741,8 @@ pub(super) async fn set_runtime_environment_state(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let expected = match expected_generation(&headers) {
@@ -799,9 +789,9 @@ pub(super) async fn set_runtime_environment_state(
     // after the store's own refusals.
     let check = if requested == RuntimeEnvironmentState::Blocked
         && !request.strand
-        && !already_stale(&state.pool, expected).await
+        && !already_stale(&db, expected).await
     {
-        block_check(&state.pool, environment, boots_template_twins).await
+        block_check(&db, environment, boots_template_twins).await
     } else {
         Ok(BlockCheck::Checked {
             at_risk: None,
@@ -809,13 +799,10 @@ pub(super) async fn set_runtime_environment_state(
         })
     };
 
-    let mut tx = match state.pool.begin().await {
+    let mut tx = match db.begin().await {
         Ok(tx) => tx,
         Err(err) => {
-            return audit.fail(
-                "the write failed",
-                db_error(DbError::from(err)).into_response(),
-            );
+            return audit.fail("the write failed", db_error(err).into_response());
         }
     };
     // A block rechecks if another write landed since its check: one that
@@ -861,44 +848,38 @@ pub(super) async fn set_runtime_environment_state(
         }
         None => None,
     };
-    let generation = match policy_store::set_environment_state(
-        &mut *tx,
-        environment,
-        requested,
-        &change,
-    )
-    .await
-    {
-        Ok(generation) => generation,
-        Err(SetEnvironmentStateError::DefaultMustStayAllowed {
-            environment,
-            requested,
-        }) => {
-            return audit.refuse(
-                StatusCode::CONFLICT,
-                format!(
-                    "environment {environment} is the cluster default and must stay \
+    let generation =
+        match policy_store::set_environment_state(&mut tx, environment, requested, &change).await {
+            Ok(generation) => generation,
+            Err(SetEnvironmentStateError::DefaultMustStayAllowed {
+                environment,
+                requested,
+            }) => {
+                return audit.refuse(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "environment {environment} is the cluster default and must stay \
                          allowed, not {requested}; make another environment the default first"
-                ),
-            );
-        }
-        Err(SetEnvironmentStateError::BlockRequiresDefault(environment)) => {
-            return audit.refuse(
-                StatusCode::CONFLICT,
-                format!(
-                    "blocking environment {environment} requires a cluster default; set \
+                    ),
+                );
+            }
+            Err(SetEnvironmentStateError::BlockRequiresDefault(environment)) => {
+                return audit.refuse(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "blocking environment {environment} requires a cluster default; set \
                          one with PUT /runtime-environments/default first"
-                ),
-            );
-        }
-        Err(error @ SetEnvironmentStateError::PolicyRowMissing) => {
-            tracing::error!(%error, "set runtime environment state");
-            return audit.refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-        }
-        Err(SetEnvironmentStateError::Database(err)) => {
-            return audit.fail("the write failed", db_error(err).into_response());
-        }
-    };
+                    ),
+                );
+            }
+            Err(error @ SetEnvironmentStateError::PolicyRowMissing) => {
+                tracing::error!(%error, "set runtime environment state");
+                return audit.refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+            }
+            Err(SetEnvironmentStateError::Database(err)) => {
+                return audit.fail("the write failed", db_error(err).into_response());
+            }
+        };
 
     // As for the default: after the store's refusals, before the strand check.
     if let Some(expected) = expected.filter(|_| !precondition_holds(expected, generation)) {
@@ -940,7 +921,7 @@ pub(super) async fn set_runtime_environment_state(
     // stop, so the refusal reports that work too: `strand: true` waives both.
     let template_campaign =
         if requested == RuntimeEnvironmentState::Blocked && !request.strand && !stops_nothing_new {
-            campaign_store::unfinished_from_locked(&mut *tx, CampaignKind::Templates, environment)
+            campaign_store::unfinished_from_locked(&mut tx, CampaignKind::Templates, environment)
                 .await
         } else {
             Ok(None)
@@ -975,7 +956,7 @@ pub(super) async fn set_runtime_environment_state(
     if let Err(err) = tx.commit().await {
         return audit.fail(
             "the commit failed; the write may have landed",
-            db_error(DbError::from(err)).into_response(),
+            db_error(err).into_response(),
         );
     }
     audit.record(Some(generation), None);
@@ -1158,10 +1139,11 @@ pub(super) async fn list_runtime_environment_nodes(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Query(query): Query<NodeRuntimePolicyQuery>,
 ) -> Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
-    let policy = match policy_store::get(&state.pool).await {
+    let policy = match policy_store::get(&db).await {
         Ok(policy) => policy,
         Err(error) => return policy_read_error(error),
     };
@@ -1331,19 +1313,19 @@ struct Recheck {
 /// (`expected`) is refused with 412 before the recheck's result is used, so
 /// it isn't rechecked.
 async fn recheck_block(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     environment: EnvironmentReference,
     checked_at: Option<u64>,
     expected: Option<u64>,
     boots_template_twins: bool,
 ) -> Result<Option<Recheck>, Box<Response>> {
-    let generation = policy_store::lock_generation(&mut **tx)
+    let generation = policy_store::lock_generation(&mut *tx)
         .await
         .map_err(|error| Box::new(policy_read_error(error)))?;
     if checked_at == Some(generation) || expected.is_some_and(|expected| expected != generation) {
         return Ok(None);
     }
-    let population = read_population(tx, boots_template_twins)
+    let population = read_population_in_tx(tx, boots_template_twins)
         .await
         .map_err(|err| Box::new(read_db_error(err)))?;
     Ok(Some(Recheck {
@@ -1396,13 +1378,23 @@ fn block_at_risk(
 /// `boots_template_twins`: whether this deployment's creates boot the twin
 /// they resolve to ([`crate::controllers::substrate::Substrate::boots_template_twins`]),
 /// so a tag stops counting for a release that has one.
-async fn read_population(
-    conn: &mut sqlx::PgConnection,
+///
+/// Each read is its own statement on the pool, outside any transaction;
+/// [`read_population_in_tx`] runs both in the caller's transaction.
+async fn read_population(db: &Db, boots_template_twins: bool) -> Result<Population, DbError> {
+    let sandboxes = store::sandbox_population(db).await?;
+    let template_releases = store::template_release_population(db, boots_template_twins).await?;
+    Ok(Population::from_rows(sandboxes, template_releases))
+}
+
+/// [`read_population`] in the caller's transaction `tx`.
+async fn read_population_in_tx(
+    tx: &mut Tx<'_>,
     boots_template_twins: bool,
 ) -> Result<Population, DbError> {
-    let sandboxes = store::sandbox_population(&mut *conn).await?;
+    let sandboxes = store::sandbox_population(&mut *tx).await?;
     let template_releases =
-        store::template_release_population(&mut *conn, boots_template_twins).await?;
+        store::template_release_population(&mut *tx, boots_template_twins).await?;
     Ok(Population::from_rows(sandboxes, template_releases))
 }
 
@@ -1563,18 +1555,15 @@ pub(super) async fn get_runtime_environment_population(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
-    let policy = match policy_store::get(&state.pool).await {
+    let policy = match policy_store::get(&db).await {
         Ok(policy) => policy,
         Err(error) => return policy_read_error(error),
     };
-    let mut conn = match state.pool.acquire().await {
-        Ok(conn) => conn,
-        Err(err) => return read_db_error(DbError::from(err)),
-    };
-    match read_population(&mut conn, state.sandbox_controller.boots_template_twins()).await {
+    match read_population(&db, state.sandbox_controller.boots_template_twins()).await {
         Ok(population) => Json(population_response(&policy, population)).into_response(),
         Err(err) => read_db_error(err),
     }

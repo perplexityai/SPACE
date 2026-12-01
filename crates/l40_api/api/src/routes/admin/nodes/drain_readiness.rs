@@ -494,14 +494,14 @@ pub(super) fn read_node_evidence(
 }
 
 pub(super) async fn read_postgres(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node_id: NodeId,
     initial: &PreviewNodeIdentity,
     local: &BTreeMap<SandboxId, LocalRow>,
     report: &DrainReport,
     readiness: &mut Readiness,
 ) -> Result<(), DbError> {
-    let mut tx = Db::from(pool.clone()).begin_snapshot().await?;
+    let mut tx = db.begin_snapshot().await?;
     let Some(final_read) = preview_node(&mut tx, node_id).await? else {
         readiness.push(Code::NodeIdentityChanged, Source::Postgres, None, None);
         return Ok(());

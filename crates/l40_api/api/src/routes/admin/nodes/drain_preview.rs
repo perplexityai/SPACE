@@ -14,7 +14,7 @@ use pplx_space_node_registration_store::drain_v2::{
     PreviewNodeIdentity, StoredV2ArtifactKind, StoredV2Blocked, StoredV2Evacuated, StoredV2Pending,
     StoredV2Wait, preview_node,
 };
-use pplx_space_postgres_pool::{DbError, DbErrorKind};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
 use pplx_space_rpc_contracts::drain_node_signals::{
     DRAIN_CALL_IN_PROGRESS_MARKER, PREVIEW_EVIDENCE_ERROR_METADATA, PREVIEW_NODE_READ_FAILED,
     PREVIEW_ORPHAN_INVENTORY_INCOMPLETE, PREVIEW_RECHECK_REQUIRED,
@@ -276,7 +276,7 @@ pub(in crate::routes::admin) async fn preview_node_drain(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(node_id): Path<NodeId>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    if let Err(err) = require_managing_org_admin(&Db::from(state.pool.clone()), &actor).await {
         return err.into_response();
     }
     preview_within(&state, node_id, DRAIN_PREVIEW_DEADLINE).await
@@ -304,6 +304,7 @@ async fn preview_within(
     node_id: NodeId,
     deadline: std::time::Duration,
 ) -> axum::response::Response {
+    let db = Db::from(state.pool.clone());
     let until = tokio::time::Instant::now() + deadline;
     let ran_out = |step: &str| format!("the preview didn't finish within {deadline:?}: {step}");
     // The node read the other admin node actions build their target from:
@@ -338,7 +339,7 @@ async fn preview_within(
         "the node's readiness identity",
         until,
         &ran_out,
-        preview_node(&state.pool, node_id),
+        preview_node(&db, node_id),
     )
     .await
     {
@@ -403,7 +404,7 @@ async fn preview_within(
                 until,
                 &ran_out,
                 drain_readiness::read_postgres(
-                    &state.pool,
+                    &db,
                     node_id,
                     &fingerprint,
                     &rows,
@@ -434,7 +435,7 @@ async fn preview_within(
                 "the node's readiness identity",
                 until,
                 &ran_out,
-                preview_node(&state.pool, node_id),
+                preview_node(&db, node_id),
             )
             .await
             {

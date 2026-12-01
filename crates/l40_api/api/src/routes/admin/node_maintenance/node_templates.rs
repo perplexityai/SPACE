@@ -2,6 +2,7 @@
 //! a node's templates from the cached template inventory.
 
 use super::*;
+use pplx_space_postgres_pool::Db;
 
 pub(super) const NODE_API_TEMPLATE_RPC_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -107,32 +108,31 @@ pub(super) fn non_empty_optional(value: Option<String>) -> Option<String> {
 }
 
 pub(super) async fn delete_cached_node_template_inventory(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node_id: NodeId,
     template: &str,
     content_hash: Option<&str>,
 ) -> Result<(), DbError> {
     if let Some(content_hash) = content_hash {
         pplx_space_node_template_inventory_store::delete_node_template_build(
-            pool,
+            db,
             node_id,
             template,
             content_hash,
         )
         .await?;
     } else {
-        pplx_space_node_template_inventory_store::delete_node_template(pool, node_id, template)
+        pplx_space_node_template_inventory_store::delete_node_template(db, node_id, template)
             .await?;
     }
 
-    let remaining = pplx_space_node_template_inventory_store::node_template_build_count(
-        pool, node_id, template,
-    )
-    .await?;
+    let remaining =
+        pplx_space_node_template_inventory_store::node_template_build_count(db, node_id, template)
+            .await?;
 
     if remaining == 0 {
         pplx_space_sandbox_teardown::observed_status::delete_for_element(
-            pool,
+            db,
             node_id,
             FACET_NETWORK_POLICY,
             &format!("template:{template}"),
@@ -144,13 +144,13 @@ pub(super) async fn delete_cached_node_template_inventory(
 }
 
 pub(super) async fn note_node_template_deleted(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node: &NodeRow,
     template: &str,
     content_hash: Option<&str>,
 ) {
     if let Err(error) =
-        delete_cached_node_template_inventory(pool, node.id, template, content_hash).await
+        delete_cached_node_template_inventory(db, node.id, template, content_hash).await
     {
         tracing::warn!(
             node_id = %node.id,
@@ -162,7 +162,7 @@ pub(super) async fn note_node_template_deleted(
     }
 
     if let Err(error) = enqueue_node_reconcile_refs_and_trigger(
-        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        db,
         node.id,
         &[ReconcileRef::full(ReconcileFacet::TemplateInventory)],
         ReconcileReason::ManualNodeReconcile,
@@ -185,7 +185,8 @@ pub async fn pull_node_template(
     Path(target_id): Path<NodeId>,
     Json(req): Json<PullNodeTemplateRequest>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     if let Err(err) = require_admin_node_registry(&state) {
@@ -215,7 +216,7 @@ pub async fn pull_node_template(
         .into_response();
     }
 
-    let target = match fetch_node(&state.pool, target_id).await {
+    let target = match fetch_node(&db, target_id).await {
         Ok(Some(node)) => node,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "target node not found").into_response();
@@ -227,7 +228,7 @@ pub async fn pull_node_template(
         Err(err) => return err.into_response(),
     };
 
-    let source = match fetch_node(&state.pool, req.source_node_id).await {
+    let source = match fetch_node(&db, req.source_node_id).await {
         Ok(Some(node)) => node,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "source node not found").into_response();
@@ -289,7 +290,7 @@ pub async fn pull_node_template(
     match response {
         Ok(response) => {
             if let Err(err) = enqueue_node_reconcile_refs_and_trigger(
-                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                &db,
                 target.id,
                 &[ReconcileRef::template_inventory(template_name)],
                 ReconcileReason::NodeTemplatePulled,
@@ -316,7 +317,8 @@ pub async fn delete_node_template(
     Path((node_id, name)): Path<(NodeId, String)>,
     Query(query): Query<DeleteNodeTemplateQuery>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     if let Err(err) = require_admin_node_registry(&state) {
@@ -328,7 +330,7 @@ pub async fn delete_node_template(
         return api_error(StatusCode::BAD_REQUEST, "template name is required").into_response();
     }
 
-    let node = match fetch_node(&state.pool, node_id).await {
+    let node = match fetch_node(&db, node_id).await {
         Ok(Some(node)) => node,
         Ok(None) => return api_error(StatusCode::NOT_FOUND, "node not found").into_response(),
         Err(err) => return db_error(err).into_response(),
@@ -372,7 +374,7 @@ pub async fn delete_node_template(
         return match response {
             Ok(_) => {
                 note_node_template_deleted(
-                    &state.pool,
+                    &db,
                     &node,
                     &template_name,
                     Some(&content_hash_for_cache),
@@ -405,7 +407,7 @@ pub async fn delete_node_template(
 
     match response {
         Ok(_) => {
-            note_node_template_deleted(&state.pool, &node, &template_name, None).await;
+            note_node_template_deleted(&db, &node, &template_name, None).await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(err) => err.into_response(),
@@ -413,7 +415,7 @@ pub async fn delete_node_template(
 }
 
 pub(super) async fn list_templates_for_node(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node: NodeRow,
 ) -> NodeTemplateInventoryResponse {
     let node_response = node_response(node.clone());
@@ -428,7 +430,7 @@ pub(super) async fn list_templates_for_node(
 
     match pplx_space_node_template_inventory_store::node_template_builds::<
         Vec<NodeTemplateSnapshotResponse>,
-    >(pool, node.id)
+    >(db, node.id)
     .await
     {
         Ok(rows) => NodeTemplateInventoryResponse {
@@ -472,7 +474,8 @@ pub async fn list_node_templates(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Query(filters): Query<NodeFilters>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let role_filter = filters.role;
@@ -483,12 +486,10 @@ pub async fn list_node_templates(
             .collect::<Vec<_>>(),
         Err(err) => return err.into_response(),
     };
-
-    let pool = state.pool.clone();
     let mut inventories = stream::iter(nodes.into_iter().enumerate())
         .map(|(index, node)| {
-            let pool = pool.clone();
-            async move { (index, list_templates_for_node(&pool, node).await) }
+            let db = db.clone();
+            async move { (index, list_templates_for_node(&db, node).await) }
         })
         .buffer_unordered(NODE_TEMPLATE_INVENTORY_CONCURRENCY)
         .collect::<Vec<_>>()

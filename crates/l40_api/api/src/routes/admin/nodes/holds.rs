@@ -13,6 +13,7 @@ use axum::{
     response::IntoResponse,
 };
 use pplx_space_accounts::NodeId;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_residency::ResidencyEvidence;
 use pplx_space_sandbox_store::node_holds::{
@@ -130,7 +131,8 @@ pub(in crate::routes::admin) async fn list_node_holds(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(node_id): Path<NodeId>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     match AdminNodeStore::new(state.pool.clone()).fetch(node_id).await {
@@ -139,7 +141,7 @@ pub(in crate::routes::admin) async fn list_node_holds(
         Err(err) => return read_db_error(err),
     }
     let residency = cluster_residency_evidence();
-    match node_holds::list(&state.pool, node_id, residency, NODE_HOLDS_LIMIT).await {
+    match node_holds::list(&db, node_id, residency, NODE_HOLDS_LIMIT).await {
         Ok(holds) => Json(holds_response(node_id, residency, holds)).into_response(),
         Err(err) => read_db_error(err),
     }
