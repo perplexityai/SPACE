@@ -72,7 +72,7 @@ fn payload_wire_version_and_validated_newtypes_round_trip() -> TestResult {
 
 #[test]
 fn classed_fork_payload_fences_old_readers_and_keeps_legacy_fingerprint() -> TestResult {
-    use pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass;
+    use crate::fork_operations::ForkDiskStorageClass;
 
     #[derive(Deserialize)]
     #[serde(tag = "version")]

@@ -815,6 +815,9 @@ pub enum DurableSnapshotError {
     Backpressure,
     #[error("node-api durable snapshot creation error: {0}")]
     NodeRpc(#[source] tonic::Status),
+    /// The worker published a copy without verifying the requested class.
+    #[error("durable snapshot response did not verify the requested storage class")]
+    StorageClassUnverified,
     #[error(transparent)]
     Substrate(#[from] SubstrateError),
 }
@@ -2040,11 +2043,7 @@ impl Substrate {
             .disk_storage_class
             .is_some_and(|class| published.verified_disk_storage_class != Some(class as i32))
         {
-            return Err(durable_snapshot_rpc_error(
-                tonic::Status::failed_precondition(
-                    "durable snapshot response did not verify the requested storage class",
-                ),
-            ));
+            return Err(DurableSnapshotError::StorageClassUnverified);
         }
         Ok(PublishedDurableSnapshot {
             storage_uri: published.storage_uri,

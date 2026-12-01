@@ -56,7 +56,7 @@ async fn unfrozen_source_selects_capture(classed_fork: bool) -> pplx_space_test_
     let mut request = crate::fork_operations::ForkRequest::from_wire(Some(60), Some(1))?;
     if classed_fork {
         request = request.with_disk_storage_class(
-            pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass::GlacierInstantRetrieval,
+            crate::fork_operations::ForkDiskStorageClass::GlacierInstantRetrieval,
         );
     }
     let payload = ForkSandboxPayloadV1::new(source, request, "e2b.example.test".into());
@@ -541,21 +541,151 @@ fn copy_admission_refusal_preserves_the_failure_retry_budget() {
         rate_limited_status("copy admission is busy", Some(hint)),
         hint,
     );
-    let error = copy_artifact_error(durable_snapshot_rpc_error(busy), false);
+    let error = copy_artifact_error(durable_snapshot_rpc_error(busy));
     assert!(
         matches!(error, ForkExecutionError::Wait(_)),
         "admission backpressure must wait without consuming failure retries: {error:?}"
     );
 
+    // Worker answers, refusals included, retry within the fork hard deadline.
     for status in [
         rate_limited_status("storage quota exceeded", Some(hint)),
         tonic::Status::unavailable("worker unavailable"),
+        tonic::Status::invalid_argument("invalid fork disk storage class"),
     ] {
         assert!(matches!(
-            copy_artifact_error(durable_snapshot_rpc_error(status), false),
+            copy_artifact_error(durable_snapshot_rpc_error(status)),
             ForkExecutionError::Retry(_)
         ));
     }
+    assert!(matches!(
+        copy_artifact_error(DurableSnapshotError::StorageClassUnverified),
+        ForkExecutionError::Terminal {
+            code: PublicErrorCode::FailedPrecondition,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn classed_copy_is_not_dispatched_after_its_source_is_restored()
+-> pplx_space_test_env::TestResult {
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
+    use pplx_space_public_api::{OperationKind, OperationTargetType};
+    use pplx_space_sql_locator::sql;
+
+    use crate::fork_operations::{ForkDiskStorageClass, ForkSandboxPayload};
+    use crate::public_operations::{
+        ApiProduct, CreateClaimedPublicOperationResult, CreatePublicOperation, PublicOperationStore,
+    };
+
+    let db = pg_test_db().await?;
+    let source = SandboxId::new();
+    let snapshot = SnapshotId::new();
+    let location = uuid::Uuid::now_v7();
+    let node = NodeId::new();
+    // The source was restored after the executor froze its suspended artifact.
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, network_policy_generation)
+         VALUES ($1, $2, $3, 'started', 'unplaced', 1)"
+    ))
+    .bind(source)
+    .bind(SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (
+             id, sandbox_id, type, state, artifact_kind, artifact_origin, org_id, local_artifact_id
+         ) VALUES ($1, $2, 'full', 'ready', 'full', 'suspend', $3, $4)"
+    ))
+    .bind(snapshot)
+    .bind(source)
+    .bind(SEED_ORG_ID)
+    .bind(pplx_space_snapshot_model::LocalArtifactId::new())
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string)
+         VALUES ($1, $2, 's3://snapshots/suspended-source')"
+    ))
+    .bind(location)
+    .bind(snapshot)
+    .execute(&db.pool)
+    .await?;
+    // A ready worker, so only the source check can stop the copy dispatch.
+    sqlx::query(sql!(
+        "INSERT INTO nodes (id, address, role, managed_by, state)
+         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')"
+    ))
+    .bind(node)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, 'http://127.0.0.1:9')"
+    ))
+    .bind(node)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO node_status_snapshots (
+             node_id, observed_at, stale_after, reachable, role, scheduling_status, services,
+             updated_at
+         ) VALUES ($1, NOW(), NOW() + INTERVAL '1 hour', TRUE, 'worker', 'ready', '[]'::jsonb, NOW())"
+    ))
+    .bind(node)
+    .execute(&db.pool)
+    .await?;
+    let request = crate::fork_operations::ForkRequest::from_wire(Some(60), Some(1))?
+        .with_disk_storage_class(ForkDiskStorageClass::GlacierInstantRetrieval);
+    let mut payload = ForkSandboxPayloadV1::new(source, request, "e2b.example.test".into());
+    payload.freeze_source(
+        1,
+        ForkSourceLifecycle::Suspended,
+        target_config(),
+        Some((snapshot, location)),
+    );
+    let source_id = source.to_string();
+    let CreateClaimedPublicOperationResult::Claimed {
+        claim_token,
+        operation,
+    } = PublicOperationStore::new(db.pool.clone())
+        .create_claimed_operation(CreatePublicOperation {
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            actor_user_id: Some(UserId::from_uuid(SEED_USER_ID)),
+            api_product: ApiProduct::Native,
+            kind: OperationKind::ForkSandbox,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&source_id),
+            payload_json: serde_json::to_value(ForkSandboxPayload::from_payload(payload))?,
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?
+    else {
+        panic!("new fork must own its claim");
+    };
+    let substrate = Substrate::from_direct(
+        crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
+    );
+    let executor = ForkSandboxOperationExecutor::new(
+        db.pool.clone(),
+        substrate.clone(),
+        SandboxController::new(substrate),
+    );
+
+    let result = Box::pin(executor.execute(&claim_token, &operation)).await;
+
+    assert_eq!(
+        result.terminal_error_code,
+        Some(PublicErrorCode::FailedPrecondition),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.terminal_error_json.unwrap()["message"],
+        "classed fork source changed before copy dispatch"
+    );
+    Ok(())
 }
 
 #[test]

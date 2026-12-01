@@ -911,7 +911,7 @@ impl ForkSandboxOperationExecutor {
                             target_sandbox_id,
                             source_storage_uri,
                             destination_storage_uri: destination_storage_uri.clone(),
-                            disk_storage_class: payload.disk_storage_class(),
+                            disk_storage_class: payload.disk_storage_class().map(Into::into),
                         },
                     ),
                 ),
@@ -920,7 +920,7 @@ impl ForkSandboxOperationExecutor {
             .map_err(|_| {
                 ForkExecutionError::Retry("fork artifact copy reached its deadline".into())
             })??
-            .map_err(|error| copy_artifact_error(error, payload.disk_storage_class().is_some()))
+            .map_err(copy_artifact_error)
         }
         .await;
         let published = match copy_result {
@@ -1813,23 +1813,11 @@ fn successful_fork_result_after_retirement(
     successful_fork_result(results)
 }
 
-fn copy_artifact_error(error: DurableSnapshotError, explicit_class: bool) -> ForkExecutionError {
+fn copy_artifact_error(error: DurableSnapshotError) -> ForkExecutionError {
     match error {
         DurableSnapshotError::Backpressure => ForkExecutionError::Wait(error.to_string()),
-        DurableSnapshotError::NodeRpc(status)
-            if explicit_class
-                && matches!(
-                    status.code(),
-                    tonic::Code::Unimplemented
-                        | tonic::Code::InvalidArgument
-                        | tonic::Code::FailedPrecondition
-                        | tonic::Code::PermissionDenied
-                        | tonic::Code::Unauthenticated
-                ) =>
-        {
-            ForkExecutionError::failed_precondition(
-                "the worker could not verify the requested fork storage class",
-            )
+        DurableSnapshotError::StorageClassUnverified => {
+            ForkExecutionError::failed_precondition(error.to_string())
         }
         error => ForkExecutionError::retry_error(error),
     }
