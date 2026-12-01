@@ -8,9 +8,14 @@ use std::path::Path;
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
 use nix::unistd::{UnlinkatFlags, unlinkat};
+use pplx_space_atomic_file::{self as atomic_file, Durability, exchange};
 use tonic::Status;
 
 use super::trusted_paths;
+
+/// Begins the name of the temporary file an atomic write stages beside its
+/// destination.
+const ATOMIC_WRITE_PREFIX: &str = ".artifact-";
 
 pub(super) const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -92,8 +97,14 @@ pub(super) fn write_atomic_at(
     name: &OsStr,
     write: impl FnOnce(&File) -> Result<(), Status>,
 ) -> Result<File, Status> {
-    write_atomic_at_with_durability(parent, name, write, Durability::Durable)
-        .map_err(AtomicWriteError::into_status)
+    atomic_file::write_at(
+        parent,
+        name,
+        ATOMIC_WRITE_PREFIX,
+        Durability::Durable,
+        write,
+    )
+    .map_err(|failure| AtomicWriteError::from(failure).into_status())
 }
 
 /// [`write_atomic`], saying which side of the rename it failed on.
@@ -102,7 +113,14 @@ pub(crate) fn write_durable_atomic(
     write: impl FnOnce(&File) -> Result<(), Status>,
 ) -> Result<File, AtomicWriteError> {
     let (parent, name) = parent(path).map_err(AtomicWriteError::NotReplaced)?;
-    write_atomic_at_with_durability(&parent, name, write, Durability::Durable)
+    atomic_file::write_at(
+        &parent,
+        name,
+        ATOMIC_WRITE_PREFIX,
+        Durability::Durable,
+        write,
+    )
+    .map_err(AtomicWriteError::from)
 }
 
 #[derive(Debug)]
@@ -122,59 +140,40 @@ impl AtomicWriteError {
     }
 }
 
+impl From<atomic_file::AtomicWriteError<Status>> for AtomicWriteError {
+    fn from(failure: atomic_file::AtomicWriteError<Status>) -> Self {
+        use atomic_file::AtomicWriteError as Failed;
+        match failure {
+            Failed::InvalidPrefix => Self::NotReplaced(error(
+                "refused a temporary file prefix containing '/' or NUL",
+            )),
+            Failed::InvalidName => Self::NotReplaced(error(
+                "refused a destination name that is not one file name",
+            )),
+            Failed::CreateTemporary(source) | Failed::Rename(source) => {
+                Self::NotReplaced(error(source))
+            }
+            Failed::Write(status) => Self::NotReplaced(status),
+            Failed::SyncFile(source) => Self::NotReplaced(error(source)),
+            Failed::SyncDirectory(source) => Self::NotSynced(error(source)),
+        }
+    }
+}
+
 /// Rebuilt before launch; atomic visibility is required, crash durability is not.
 pub(super) fn write_ephemeral_atomic(
     path: &Path,
     write: impl FnOnce(&File) -> Result<(), Status>,
 ) -> Result<File, Status> {
     let (parent, name) = parent(path)?;
-    write_atomic_at_with_durability(&parent, name, write, Durability::Ephemeral)
-        .map_err(AtomicWriteError::into_status)
-}
-
-enum Durability {
-    Durable,
-    Ephemeral,
-}
-
-fn write_atomic_at_with_durability(
-    parent: &File,
-    name: &OsStr,
-    write: impl FnOnce(&File) -> Result<(), Status>,
-    durability: Durability,
-) -> Result<File, AtomicWriteError> {
-    use AtomicWriteError::{NotReplaced, NotSynced};
-    let temporary = format!(".artifact-{}.tmp", uuid::Uuid::now_v7());
-    let output = File::from(
-        openat(
-            parent,
-            temporary.as_str(),
-            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-        )
-        .map_err(|source| NotReplaced(error(source)))?,
-    );
-    let result = (|| {
-        write(&output).map_err(NotReplaced)?;
-        if matches!(durability, Durability::Durable) {
-            output
-                .sync_all()
-                .map_err(|source| NotReplaced(error(source)))?;
-        }
-        nix::fcntl::renameat(parent, temporary.as_str(), parent, name)
-            .map_err(|source| NotReplaced(error(source)))?;
-        if matches!(durability, Durability::Durable) {
-            parent
-                .sync_all()
-                .map_err(|source| NotSynced(error(source)))?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = unlinkat(parent, temporary.as_str(), UnlinkatFlags::NoRemoveDir);
-        return Err(error);
-    }
-    Ok(output)
+    atomic_file::write_at(
+        &parent,
+        name,
+        ATOMIC_WRITE_PREFIX,
+        Durability::Ephemeral,
+        write,
+    )
+    .map_err(|failure| AtomicWriteError::from(failure).into_status())
 }
 
 pub(super) fn delete(path: &Path) -> Result<(), Status> {
@@ -345,19 +344,6 @@ pub(super) fn rollback(
         tracing::warn!(%error, "rollback committed; superseded instance retained for cleanup/retry");
     }
     Ok(())
-}
-
-fn exchange(parent: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        rustix::fs::renameat_with(parent, from, parent, to, rustix::fs::RenameFlags::EXCHANGE)
-            .map_err(Into::into)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (parent, from, to);
-        Err(io::ErrorKind::Unsupported.into())
-    }
 }
 
 pub(super) use crate::btrfs;
