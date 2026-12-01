@@ -591,3 +591,69 @@ async fn drain_phase_counts_count_only_v1_drains() -> TestDbResult<()> {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn k8s_worker_ready_distinguishes_ready_unready_builder_and_deleted_rows() -> TestDbResult<()>
+{
+    let db = pg_test_db().await?;
+    assert_eq!(lookup::k8s_worker_ready(&db.pool, NAME).await?, None);
+
+    let builder_id = NodeId::new();
+    let mut builder = registration(builder_id, "uid-builder", None);
+    builder.role = NodeRole::Builder;
+    assert!(registered(&db.pool, builder).await?);
+    assert_eq!(lookup::k8s_worker_ready(&db.pool, NAME).await?, None);
+
+    let worker_id = NodeId::new();
+    let mut worker = registration(worker_id, "uid-worker", None);
+    worker.state = "registered";
+    assert!(registered(&db.pool, worker).await?);
+    assert_eq!(lookup::k8s_worker_ready(&db.pool, NAME).await?, Some(false));
+    assert!(
+        lookup::node_api_target(&db.pool, worker_id)
+            .await?
+            .is_some()
+    );
+
+    // `nodes.state` is nullable: a NULL state reads as unready (`Some(false)`)
+    // rather than failing bool decode or sorting ahead of a `'ready'` row for
+    // the same Kubernetes node name under `DESC` (`NULLS FIRST`).
+    sqlx::query(sql!("UPDATE nodes SET state = NULL WHERE id = $1"))
+        .bind(worker_id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(lookup::k8s_worker_ready(&db.pool, NAME).await?, Some(false));
+    assert!(
+        lookup::node_api_target(&db.pool, worker_id)
+            .await?
+            .is_some()
+    );
+
+    let ready_peer_id = NodeId::new();
+    let mut ready_peer = registration(ready_peer_id, "uid-worker-ready", None);
+    ready_peer.state = "ready";
+    assert!(registered(&db.pool, ready_peer).await?);
+    assert_eq!(lookup::k8s_worker_ready(&db.pool, NAME).await?, Some(true));
+    sqlx::query(sql!("UPDATE nodes SET state = 'deleted' WHERE id = $1"))
+        .bind(ready_peer_id)
+        .execute(&db.pool)
+        .await?;
+
+    sqlx::query(sql!("UPDATE nodes SET state = 'ready' WHERE id = $1"))
+        .bind(worker_id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(lookup::k8s_worker_ready(&db.pool, NAME).await?, Some(true));
+
+    sqlx::query(sql!("UPDATE nodes SET state = 'deleted' WHERE id = $1"))
+        .bind(worker_id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(lookup::k8s_worker_ready(&db.pool, NAME).await?, None);
+    assert!(
+        lookup::node_api_target(&db.pool, worker_id)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
