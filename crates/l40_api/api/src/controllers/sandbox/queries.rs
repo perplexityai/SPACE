@@ -3252,7 +3252,7 @@ async fn commit_pooled_sandbox_claim<A: SubstrateAdapter + ?Sized>(
         insert_pooled_sandbox(&mut tx, input, create_owner, claim, managed_by).await?;
     upsert_pooled_federated_service_grant(&mut tx, sandbox_uuid, input).await?;
     substrate
-        .persist_pooled_execution_claim(&mut tx, claim_request, claim)
+        .persist_pooled_execution_claim(&mut *tx, claim_request, claim)
         .await?;
     enqueue_pooled_network_policy_reconcile_if_needed(
         &mut tx,

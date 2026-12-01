@@ -935,12 +935,15 @@ impl SubstrateAdapter for KubernetesSubstrate {
             .await
     }
 
-    async fn persist_pooled_execution_claim(
+    async fn persist_pooled_execution_claim<C>(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut C,
         request: &PooledExecutionClaimRequest<'_>,
         claim: &PooledExecutionClaim,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<(), ControllerError>
+    where
+        for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+    {
         self.execute_persist_pooled_execution_claim(tx, request, claim)
             .await
     }

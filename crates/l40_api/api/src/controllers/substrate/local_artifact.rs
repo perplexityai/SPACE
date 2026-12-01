@@ -74,14 +74,18 @@ impl PublishedLocalArtifact {
 /// Call only after locking the sandbox row in the same transaction. Retention
 /// takes that lock before changing a snapshot from `ready` to `deleting`, so a
 /// later statement observes the committed winner and cannot pin a claimed
-/// artifact for restore.
-pub(crate) async fn reject_deleting_current_local_artifact(
-    tx: &mut Transaction<'_, Postgres>,
+/// artifact for restore. `tx` is that transaction: a `Tx`, or a driver
+/// transaction's connection as `&mut *tx`.
+pub(crate) async fn reject_deleting_current_local_artifact<C>(
+    tx: &mut C,
     sandbox_id: SandboxId,
     artifact: PublishedLocalArtifact,
-) -> Result<(), SubstrateError> {
+) -> Result<(), SubstrateError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let deleting = pplx_space_snapshot_store::claimed::deleting_without_ready_copy(
-        &mut **tx,
+        &mut *tx,
         sandbox_id,
         artifact.id,
         artifact.kind,

@@ -603,7 +603,7 @@ async fn postgres_claim_and_bind_pool_slot() -> TestResult {
 
     let mut tx = db.pool.begin().await?;
     insert_claimed_sandbox(&mut tx, &claim, slot.user_id, slot.org_id).await?;
-    persist_pooled_execution_claim(&mut tx, &request, &claim).await?;
+    persist_pooled_execution_claim(&mut *tx, &request, &claim).await?;
     tx.commit().await?;
 
     let (state, claim_id) = reserved_slot_state(&db.pool, slot.sandbox_id)
@@ -2154,7 +2154,7 @@ async fn postgres_admitted_claim_adopts_and_binds_the_exact_slot() -> TestResult
 
     let mut tx = db.pool.begin().await?;
     insert_claimed_sandbox(&mut tx, &claim, slot.user_id, slot.org_id).await?;
-    persist_pooled_execution_claim(&mut tx, &request, &claim).await?;
+    persist_pooled_execution_claim(&mut *tx, &request, &claim).await?;
     tx.commit().await?;
 
     assert_eq!(

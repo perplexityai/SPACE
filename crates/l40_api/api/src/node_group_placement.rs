@@ -63,11 +63,11 @@ use crate::metrics::node_group_placement as metrics;
 use k8s_openapi::api::core::v1::Node;
 use pplx_space_accounts::OrgId;
 use pplx_space_node_model::NodeGroup;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_pod::{
     NodeGroupPlacement, NodeGroupPlacementError, SANDBOX_NODE_GROUP_PLACEMENT_ENV, node_group_label,
 };
 use pplx_space_template_model::TemplateVisibility;
-use sqlx::PgPool;
 
 mod store;
 
@@ -274,7 +274,7 @@ pub struct LocalRestoreSourceError {
 /// syscall to the hot path.
 #[derive(Clone)]
 pub struct NodeGroupPlacementResolver {
-    pool: PgPool,
+    db: Db,
     enabled: bool,
 }
 
@@ -296,8 +296,11 @@ static UNPROVISIONED_WARNED: AtomicBool = AtomicBool::new(false);
 
 impl NodeGroupPlacementResolver {
     /// Explicit gate, for tests and for callers that already hold the config.
-    pub fn new(pool: PgPool, enabled: bool) -> Self {
-        Self { pool, enabled }
+    pub fn new(db: impl Into<Db>, enabled: bool) -> Self {
+        Self {
+            db: db.into(),
+            enabled,
+        }
     }
 
     /// Resolve the candidate set for one pod build.
@@ -343,7 +346,7 @@ impl NodeGroupPlacementResolver {
         template_name: &str,
     ) -> Result<Option<NodeGroupPlacement>, NodeGroupPlacementResolveError> {
         let caller_org = subject.caller_org();
-        let Some(catalog) = catalog_for_template(&self.pool, template_name).await? else {
+        let Some(catalog) = catalog_for_template(&self.db, template_name).await? else {
             return Err(NodeGroupPlacementResolveError::TemplateAbsent {
                 template: template_name.to_string(),
             });

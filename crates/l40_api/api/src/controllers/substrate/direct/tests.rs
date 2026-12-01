@@ -682,7 +682,7 @@ async fn deleting_snapshot_blocks_artifact_without_non_orphaned_ready_copy() -> 
     .await?;
 
     let error = super::super::persist_optional_current_local_artifact(
-        &fixture.pool,
+        &Db::from(fixture.pool.clone()),
         sandbox_id,
         Some(artifact),
         ArtifactOrigin::Suspend,
@@ -707,7 +707,7 @@ async fn deleting_snapshot_blocks_artifact_without_non_orphaned_ready_copy() -> 
     )
     .await?;
     super::super::persist_optional_current_local_artifact(
-        &fixture.pool,
+        &Db::from(fixture.pool.clone()),
         sandbox_id,
         Some(artifact),
         ArtifactOrigin::Suspend,
@@ -4262,7 +4262,7 @@ async fn pooled_claim_persists_route_receipt_after_api_sandbox_insert() -> TestR
 
     fixture
         .substrate
-        .persist_pooled_execution_claim(&mut transaction, &request, &claim)
+        .persist_pooled_execution_claim(&mut *transaction, &request, &claim)
         .await?;
     transaction.commit().await?;
 

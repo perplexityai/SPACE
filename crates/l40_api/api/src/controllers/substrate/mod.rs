@@ -83,7 +83,7 @@ use uuid::Uuid;
 use super::{ControllerError, ControllerRetryAfterCause};
 use crate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse, Sandbox};
 
-use sqlx::{PgPool, Postgres, Transaction};
+use pplx_space_postgres_pool::{Db, Executor};
 
 mod execution_fence;
 mod live_count;
@@ -402,16 +402,16 @@ pub struct EnqueuedArtifactBackup {
 }
 
 pub(crate) async fn persist_optional_current_local_artifact(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     published_artifact: Option<PublishedLocalArtifact>,
     origin: ArtifactOrigin,
 ) -> Result<(), SubstrateError> {
-    let mut tx = pool
+    let mut tx = db
         .begin()
         .await
         .db_context("failed to start current local artifact transaction")?;
-    let sandbox_exists = pplx_space_sandbox_store::row_locks::lock_id(&mut *tx, sandbox_id)
+    let sandbox_exists = pplx_space_sandbox_store::row_locks::lock_id(&mut tx, sandbox_id)
         .await
         .db_context("failed to lock sandbox for current local artifact")?
         .is_some();
@@ -425,7 +425,7 @@ pub(crate) async fn persist_optional_current_local_artifact(
         reject_deleting_current_local_artifact(&mut tx, sandbox_id, artifact).await?;
     }
     pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
-        &mut *tx,
+        &mut tx,
         sandbox_id,
         published_artifact.map(|artifact| (artifact.id, artifact.kind)),
         origin,
@@ -1159,8 +1159,8 @@ impl From<crate::node_group_placement::NodeGroupPlacementResolveError> for Subst
             // in the `Failed` arm below would make this the one store read on
             // the pod-build path that reports a bounded lock wait as
             // permanent, which is what the rest of this change removed.
-            ResolveError::Catalog(NodeGroupCatalogError::Database(ref sql))
-                if pplx_space_postgres_pool::contention::is_lock_contention(sql) =>
+            ResolveError::Catalog(NodeGroupCatalogError::Database(ref error))
+                if error.is_lock_contention() =>
             {
                 Self::LockContention { message }
             }
@@ -1721,12 +1721,18 @@ pub trait SubstrateAdapter: Send + Sync {
     ///
     /// This is called inside the API transaction that inserts the sandbox row,
     /// so the sandbox record and any substrate binding commit together.
-    async fn persist_pooled_execution_claim(
+    ///
+    /// `tx` is the caller's open transaction: a `Tx`, or a driver
+    /// transaction's connection as `&mut *tx`.
+    async fn persist_pooled_execution_claim<C>(
         &self,
-        _tx: &mut Transaction<'_, Postgres>,
+        _tx: &mut C,
         _request: &PooledExecutionClaimRequest<'_>,
         _claim: &PooledExecutionClaim,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<(), ControllerError>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
         Ok(())
     }
 
@@ -3235,12 +3241,15 @@ impl SubstrateAdapter for Substrate {
         }
     }
 
-    async fn persist_pooled_execution_claim(
+    async fn persist_pooled_execution_claim<C>(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut C,
         request: &PooledExecutionClaimRequest<'_>,
         claim: &PooledExecutionClaim,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<(), ControllerError>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
         match &self.inner {
             Inner::Direct(substrate) => {
                 substrate

@@ -1373,7 +1373,7 @@ impl Reconciler {
             &self.shutdown_token,
             pool_pod_environment(
                 gate,
-                &self.pool,
+                &Db::from(self.pool.clone()),
                 config.template_release_id,
                 config.template_name.as_str(),
                 &config.content_hash.to_string(),

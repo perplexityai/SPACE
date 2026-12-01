@@ -29,7 +29,7 @@ use pplx_space_sandbox_store::direct::sandbox_listing::admin::AdminListFilter;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_sandbox_store::{SandboxMetadata, SandboxMetadataValue};
 use pplx_space_state_reconciliation::ReconcileFacet;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use std::{
     collections::VecDeque,
     sync::{
@@ -1417,13 +1417,16 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
     /// Kubernetes bind does, but leaves the slot `claimed`: the claim the
     /// tests assert on is the one [`RetryingPoolSubstrate::seed_claimed_slot`]
     /// took.
-    async fn persist_pooled_execution_claim(
+    async fn persist_pooled_execution_claim<C>(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut C,
         _request: &PooledExecutionClaimRequest<'_>,
         claim: &PooledExecutionClaim,
-    ) -> Result<(), ControllerError> {
-        let source = WarmPoolStore::bind_source(&mut **tx, claim.claim_id, claim.sandbox_id)
+    ) -> Result<(), ControllerError>
+    where
+        for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+    {
+        let source = WarmPoolStore::bind_source(&mut *tx, claim.claim_id, claim.sandbox_id)
             .await
             .map_err(|err| {
                 ControllerError::internal(format!("failed to read test pool slot: {err}"))
@@ -1433,7 +1436,7 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
             .pool_slot_id
             .ok_or_else(|| ControllerError::internal("test claim has no pool slot id"))?;
         pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation(
-            &mut **tx,
+            &mut *tx,
             claim.sandbox_id,
             &source,
             route_activation_id,
@@ -1735,12 +1738,15 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
             .await
     }
 
-    async fn persist_pooled_execution_claim(
+    async fn persist_pooled_execution_claim<C>(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut C,
         request: &PooledExecutionClaimRequest<'_>,
         claim: &PooledExecutionClaim,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<(), ControllerError>
+    where
+        for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+    {
         self.inner
             .persist_pooled_execution_claim(tx, request, claim)
             .await
