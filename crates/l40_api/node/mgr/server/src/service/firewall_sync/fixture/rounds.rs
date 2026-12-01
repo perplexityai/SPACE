@@ -9,18 +9,16 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Shared};
-use pplx_space_accounts::NodeId;
 use tokio::sync::oneshot;
 
 use super::{BoundSlots, FirewallSync};
-use crate::net::MAX_IPV4_NETWORK_SLOTS;
 use crate::proto::{
     FirewallRulesCensus, FirewallRulesCensusGap, FirewallRulesCensusGapKind,
     FirewallRulesObservation, FirewallRulesSlotEvidence, FirewallRulesSlotOutcome,
     FirewallRulesSlotReason,
 };
 use crate::slot_pool::firewall_rules::observe::{
-    CensusGap, Failure, MAX_CENSUS_GAPS, Refusal, SWEEP_BUDGET, SlotEvidence, SlotOutcome, Unknown,
+    CensusGap, Failure, Refusal, SWEEP_BUDGET, SlotEvidence, SlotOutcome, Unknown,
 };
 use crate::slot_pool::{FirewallObservation, NetworkPool, SlotTarget};
 
@@ -57,9 +55,6 @@ impl Observed {
         })
     }
 }
-
-// Only extras are ever truncated: every other gap fits under the bound.
-const _: () = assert!(MAX_IPV4_NETWORK_SLOTS as usize + 3 < MAX_CENSUS_GAPS);
 
 /// The Report's gaps, and its count of extra namespaces: each listed extra,
 /// plus each one a truncation left out.
@@ -118,8 +113,6 @@ fn slot(slot: &SlotEvidence) -> FirewallRulesSlotEvidence {
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RoundRefused {
-    #[error("the verification names another node")]
-    WrongNode,
     #[error("the round is no longer retained, or older than the newest")]
     Stale,
     #[error("the round was asked for generation {generation}")]
@@ -147,13 +140,9 @@ impl FirewallSync {
     pub(crate) fn observe(
         self: &Arc<Self>,
         pool: &Arc<NetworkPool>,
-        node_id: NodeId,
         generation: u64,
         round: u64,
     ) -> Result<Answer, RoundRefused> {
-        if node_id != self.fixture.node_id {
-            return Err(RoundRefused::WrongNode);
-        }
         let (send, observed) = {
             let mut rounds = lock(&self.rounds);
             match rounds.retained.iter().find(|kept| kept.round == round) {
@@ -237,10 +226,6 @@ impl FirewallSync {
         let Some(wanted) = wanted.as_ref().filter(|w| w.generation == generation) else {
             return false;
         };
-        let same = |listed: &SlotTarget| {
-            (listed.slot_generation, &listed.sandbox_id)
-                == (target.slot_generation, &target.sandbox_id)
-        };
         match &wanted.pass {
             // Not listed yet: an `All` pass takes every eligible slot.
             None => match self.fixture.slots {
@@ -250,7 +235,10 @@ impl FirewallSync {
             Some(Ok(items)) => items.iter().any(|item| {
                 item.slot_id == slot_id
                     && item.dispatch.is_none()
-                    && item.expected.as_ref().is_none_or(same)
+                    && item
+                        .expected
+                        .as_ref()
+                        .is_none_or(|listed| listed.same_occupant(target))
             }),
             Some(Err(_)) => false,
         }

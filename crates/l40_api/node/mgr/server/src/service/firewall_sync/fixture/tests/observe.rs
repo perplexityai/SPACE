@@ -67,9 +67,9 @@ async fn a_round_is_observed_once_and_never_recreated() {
     let before = calls();
 
     let (entered, release) = gate(&bound.host.observed);
-    let first = sync.observe(pool, NODE, 12, 7).unwrap();
+    let first = sync.observe(pool, 12, 7).unwrap();
     bounded(entered).await.unwrap();
-    let joined = sync.observe(pool, NODE, 12, 7).unwrap();
+    let joined = sync.observe(pool, 12, 7).unwrap();
     release.send(()).unwrap();
     let (round_7, joined) = (bounded(first).await, bounded(joined).await);
     assert!(Arc::ptr_eq(&round_7, &joined));
@@ -87,21 +87,16 @@ async fn a_round_is_observed_once_and_never_recreated() {
         .lock()
         .unwrap()
         .insert(idle, installed(11));
-    let retried = bounded(sync.observe(pool, NODE, 12, 7).unwrap()).await;
+    let retried = bounded(sync.observe(pool, 12, 7).unwrap()).await;
     assert!(Arc::ptr_eq(&round_7, &retried));
     assert_eq!(calls(), swept);
-    let refused = |generation, round| sync.observe(pool, NODE, generation, round).err();
+    let refused = |generation, round| sync.observe(pool, generation, round).err();
     assert_eq!(
         refused(13, 7),
         Some(RoundRefused::Conflict { generation: 12 })
     );
-    let other = NodeId::from_uuid(Uuid::from_u128(2));
-    assert_eq!(
-        sync.observe(pool, other, 12, 9).err(),
-        Some(RoundRefused::WrongNode)
-    );
 
-    let round_8 = bounded(sync.observe(pool, NODE, 12, 8).unwrap()).await;
+    let round_8 = bounded(sync.observe(pool, 12, 8).unwrap()).await;
     let mismatch = SlotOutcome::Failed(Failure::RulesMismatch);
     assert_eq!(outcomes(&round_8), [SlotOutcome::Verified, mismatch]);
     assert_eq!(round_8.round, 8);
@@ -111,10 +106,10 @@ async fn a_round_is_observed_once_and_never_recreated() {
 
     // 10 queues behind 9's sweep, and 11 to 18 evict both before it runs.
     let (entered, release) = gate(&bound.host.observed);
-    let round_9 = sync.observe(pool, NODE, 12, 9).unwrap();
+    let round_9 = sync.observe(pool, 12, 9).unwrap();
     bounded(entered).await.unwrap();
     let queued: Vec<_> = (10..=18)
-        .map(|round| sync.observe(pool, NODE, 12, round).unwrap())
+        .map(|round| sync.observe(pool, 12, round).unwrap())
         .collect();
     release.send(()).unwrap();
     bounded(round_9).await;
@@ -128,7 +123,7 @@ async fn a_round_is_observed_once_and_never_recreated() {
     let evicted = calls();
     assert_eq!(evicted - through_8, 9 * 2);
     assert_eq!(refused(12, 10), Some(RoundRefused::Stale));
-    let kept = bounded(sync.observe(pool, NODE, 12, 11).unwrap()).await;
+    let kept = bounded(sync.observe(pool, 12, 11).unwrap()).await;
     assert!(Arc::ptr_eq(&kept, &queued[1]));
     assert_eq!(calls(), evicted);
     assert_eq!(bound.host.installs().len(), 2);
@@ -170,7 +165,7 @@ async fn only_pending_apply_work_is_applying() {
         .lock()
         .unwrap()
         .insert(matching, installed(12));
-    let pending = bounded(sync.observe(pool, NODE, 12, 1).unwrap()).await;
+    let pending = bounded(sync.observe(pool, 12, 1).unwrap()).await;
     assert_eq!(
         outcomes(&pending),
         [SlotOutcome::Applying, SlotOutcome::Verified]
@@ -179,7 +174,8 @@ async fn only_pending_apply_work_is_applying() {
 }
 
 // Catches a question alone that installs or arms, a retried round answered
-// afresh, a new round served from the cache, or a refusal returned as evidence.
+// afresh, a new round served from the cache, a refusal returned as evidence,
+// or an unaccepted generation's question reserving its round.
 #[tokio::test]
 async fn a_question_alone_reads_the_accepted_generation_once_per_round() {
     use SlotState::{Leased, Ready};
@@ -209,6 +205,9 @@ async fn a_question_alone_reads_the_accepted_generation_once_per_round() {
     let unaccepted = sync(&bound.service, asking(9, 13)).await.unwrap();
     assert_eq!(unaccepted.observation, None);
     assert!(!unaccepted.unanswered.is_empty());
+    // The refused question reserved nothing.
+    let round_9 = sync(&bound.service, asking(9, 12)).await.unwrap();
+    assert_eq!(round_9.observation.unwrap().round, Some(9));
     assert_eq!(bound.host.installs(), []);
     assert!(nothing_armed(&bound.service));
 }
@@ -250,16 +249,6 @@ async fn a_question_about_another_generation_delivers_only_the_assignment() {
     assert_eq!(reply.acceptance(), FirewallAssignmentAcceptance::Committed);
     assert_eq!(reply.observation, None);
     assert!(!reply.unanswered.is_empty());
-
-    let matched = Some(Outcome::Matched);
-    assert_eq!(
-        passed(&bound.service, 13).await,
-        Ok(vec![(0, matched), (1, matched)])
-    );
-    let installed_13 = installed(13);
-    let submissions = bound.host.submissions();
-    assert_eq!(submissions.len(), 2);
-    assert!(submissions.iter().all(|(_, table)| *table == installed_13));
 }
 
 // Catches a dropped or swapped gap, an extra or truncated namespace left

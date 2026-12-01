@@ -62,7 +62,7 @@ use crate::proto::{
     FirewallSlotDispatch, FirewallSlotDispatchOutcome as Outcome, SyncFirewallRulesRequest,
     SyncFirewallRulesResponse,
 };
-use crate::slot_pool::firewall_rules::SlotHost;
+use crate::slot_pool::firewall_rules::{SlotHost, runnable};
 use crate::slot_pool::{
     NamespaceIdentity, NetworkPool, NotRun, NotRunnable, SlotFirewallReport, SlotFirewallRequest,
     SlotTarget, Stale,
@@ -252,13 +252,12 @@ impl FirewallSync {
         let Some((round, generation)) = question else {
             return Ok(reply);
         };
-        let answer = match reply.accepted_generation {
-            Some(accepted) if accepted != generation => Err(format!(
-                "the question is about generation {generation}, not the delivered {accepted}"
-            )),
+        // Before the round is reserved, so only the accepted generation can claim it.
+        let answer = match runnable(self.assignments.current(), node_id, generation) {
+            Err(not_runnable) => Err(not_runnable.to_string()),
             // No server-side bound: the sweep's budget or the round's eviction ends it,
             // and a dropped call leaves the round to finish in the cache.
-            _ => match self.observe(&service.pool, node_id, generation, round) {
+            Ok(_) => match self.observe(&service.pool, generation, round) {
                 Ok(answer) => answer.await.evidence(self.fixture.manager_epoch),
                 Err(refused) => Err(refused.to_string()),
             },

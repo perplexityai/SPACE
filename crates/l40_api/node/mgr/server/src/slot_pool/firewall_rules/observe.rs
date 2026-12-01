@@ -53,9 +53,6 @@ pub struct FirewallObservation {
 /// The most gaps a census carries, counting the [`CensusGap::Truncated`] marker.
 pub const MAX_CENSUS_GAPS: usize = 32_768;
 
-// One gap per slot and the listing's never need truncating.
-const _: () = assert!(MAX_IPV4_NETWORK_SLOTS as usize + 1 < MAX_CENSUS_GAPS);
-
 /// How long a sweep keeps starting reads: a healthy pool of the default 300 slots
 /// takes a few seconds, and a sweep, even one queued behind another, ends well
 /// within five minutes.
@@ -66,9 +63,9 @@ pub(crate) const SWEEP_BUDGET: Duration = Duration::from_secs(60);
 /// listed entry is some record's. Gaps come in this order: each eligible
 /// record's, by slot; the listing's failure; each extra entry, sorted by path.
 /// Past [`MAX_CENSUS_GAPS`], the rest are omitted and counted by a final
-/// `Truncated`, so the census is never complete then. A `Missing` gap's slot
-/// reads `NamespaceMissing`, and an `Unread` one's `Unconfirmed` or
-/// `NamespaceUnreadable`.
+/// `Truncated`, so the census is never complete then; only `Extra` gaps are
+/// ever omitted. A `Missing` gap's slot reads `NamespaceMissing`, and an
+/// `Unread` one's `Unconfirmed` or `NamespaceUnreadable`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Census {
     pub gaps: Vec<CensusGap>,
@@ -105,6 +102,9 @@ pub enum CensusGap {
         omitted: u64,
     },
 }
+
+// One gap per slot and the listing's never need truncating, so only extras do.
+const _: () = assert!(MAX_IPV4_NETWORK_SLOTS as usize + 1 < MAX_CENSUS_GAPS);
 
 /// Gaps up to the bound, counting what falls past it.
 struct Gaps {
@@ -385,8 +385,9 @@ fn finalize(
         };
     };
     let mut gaps = Gaps::new(MAX_CENSUS_GAPS);
-    let mut entries: HashMap<_, _> = (0..)
-        .zip(slots.iter())
+    let mut entries: HashMap<_, _> = slots
+        .iter()
+        .enumerate()
         .map(|(i, s)| (s.slot_id, i))
         .collect();
     let paths: Vec<_> = now
@@ -443,13 +444,12 @@ fn account(
 ) {
     let (outcome, target) = (SlotOutcome::Unknown(why), SlotTarget::of(&record.info));
     let unreadable = SlotOutcome::Unknown(Unknown::NamespaceUnreadable);
-    let lifecycle = |target: &SlotTarget| (target.slot_generation, target.sandbox_id.clone());
     let slot_id = record.info.slot;
     match entries
         .get(&slot_id)
         .and_then(|&index| slots.get_mut(index))
     {
-        Some(slot) if lifecycle(&slot.target) == lifecycle(&target) => {
+        Some(slot) if slot.target.same_occupant(&target) => {
             if why != Unknown::Unconfirmed || slot.outcome != unreadable {
                 slot.outcome = outcome;
             }
