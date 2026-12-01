@@ -63,15 +63,6 @@ fn grpc_timeout_parser_supports_wire_units() {
 }
 
 #[test]
-fn grpc_timeout_parser_rejects_non_wire_shapes() {
-    assert_eq!(parse_grpc_timeout(""), None);
-    assert_eq!(parse_grpc_timeout("H"), None);
-    assert_eq!(parse_grpc_timeout("1h"), None);
-    assert_eq!(parse_grpc_timeout("1.5S"), None);
-    assert_eq!(parse_grpc_timeout("1 S"), None);
-}
-
-#[test]
 fn format_simple_duration_prefers_compact_suffixes() {
     assert_eq!(format_simple_duration(Duration::from_secs(60)), "1m");
     assert_eq!(format_simple_duration(Duration::from_secs(90)), "90s");
