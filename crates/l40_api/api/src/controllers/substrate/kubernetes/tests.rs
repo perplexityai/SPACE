@@ -5442,21 +5442,39 @@ mod kubernetes_tests {
     /// A restore target the wake can't serve is refused before the claim: an
     /// evacuation restore toward a lifecycle no wake reaches (`Suspended`), and
     /// a user restore toward `Stopped`, which only the drain's re-placement may
-    /// ask for. Each runs against the shape a stopped evacuation's teardown
-    /// leaves, which the evacuation claim would otherwise take: the sandbox
-    /// keeps its marker, its retry bookkeeping and its `stopped` lifecycle, no
-    /// pod is created, and the refusal is a `Conflict`.
+    /// ask for. Each runs against a row its claim would otherwise take: the
+    /// evacuation against the shape a stopped evacuation's teardown leaves
+    /// (it keeps its marker, retry bookkeeping and `stopped` lifecycle), the
+    /// user restore against an unowned `suspended` row (no lease, no
+    /// execution). No pod is created, and the refusal is a `Conflict`.
     #[tokio::test(flavor = "current_thread")]
     async fn unservable_restore_targets_are_refused_before_the_claim() -> Result<(), BoxError> {
-        for (target, evacuation) in [
-            (SandboxLifecycle::Suspended, true),
-            (SandboxLifecycle::Stopped, false),
+        // Each refusal names its own guard: past it, the user claim would take
+        // the `suspended` row and refuse only later, for want of a stopped
+        // re-placement's disk artifact.
+        for (target, evacuation, refusal) in [
+            (
+                SandboxLifecycle::Suspended,
+                true,
+                "restore target_state must be Started, Paused or Stopped",
+            ),
+            (
+                SandboxLifecycle::Stopped,
+                false,
+                "a stopped restore target is only valid for an evacuation restore",
+            ),
         ] {
             // Arrange.
             let db = pplx_space_db_test_fixtures::pg_test_db().await?;
             let pool = db.pool.clone();
             let sandbox_id = SandboxId::new();
-            seed_released_stopped_evacuation(&pool, sandbox_id, 3).await?;
+            let untouched = if evacuation {
+                seed_released_stopped_evacuation(&pool, sandbox_id, 3).await?;
+                ("stopped".to_string(), Some("stopped".to_string()), 3)
+            } else {
+                insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
+                ("suspended".to_string(), None, 0)
+            };
             let (substrate, request_count) = substrate_with_failed_pod_creates(pool.clone());
 
             // Act.
@@ -5482,7 +5500,7 @@ mod kubernetes_tests {
 
             // Assert.
             assert!(
-                matches!(error, SubstrateError::Conflict { .. }),
+                matches!(&error, SubstrateError::Conflict { message } if message.contains(refusal)),
                 "{target}/evacuation={evacuation}: got {error:?}"
             );
             let row: (String, Option<String>, i32) = sqlx::query_as(
@@ -5493,8 +5511,7 @@ mod kubernetes_tests {
             .fetch_one(&pool)
             .await?;
             assert_eq!(
-                row,
-                ("stopped".to_string(), Some("stopped".to_string()), 3),
+                row, untouched,
                 "{target}/evacuation={evacuation}: the row must be untouched"
             );
             assert_eq!(request_count.load(Ordering::SeqCst), 0);
@@ -6084,11 +6101,12 @@ mod kubernetes_tests {
             Ok(())
         });
 
-        // Act.
+        // Act: the follower's budget outlasts the owner's wait for it (5 s)
+        // and the owner's commit, so only the suspend ends the join.
         let error = substrate
             .wake_execution_with_metric_identity(
                 &stale_restoring,
-                Duration::from_secs(1),
+                Duration::from_secs(10),
                 SandboxApiMetricIdentity::ecw("connect"),
                 crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
             )
@@ -15161,6 +15179,106 @@ mod kubernetes_tests {
             "{claim:?}"
         );
 
+        Ok(())
+    }
+
+    /// A legacy resident publishes no route, so its selected route is the
+    /// activation attempt that holds it. When that attempt's lease runs out
+    /// and another attempt takes the same generation, pod UID and IP over,
+    /// the selected route changes with nothing else, and the binding the
+    /// first attempt selected is refused.
+    #[tokio::test(flavor = "current_thread")]
+    async fn selected_wake_binding_refuses_a_legacy_resident_taken_over_by_another_attempt()
+    -> Result<(), BoxError> {
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        let pod_name = "space-sbx-legacy-takeover-g7";
+        insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
+        insert_materialized_execution(
+            &pool,
+            sandbox_id,
+            7,
+            pod_name,
+            Some("legacy-pod-uid"),
+            Some("10.90.0.7"),
+        )
+        .await?;
+        let adopt = |attempt: SandboxActivationAttemptId| {
+            let pool = pool.clone();
+            async move {
+                let mut tx = pool.begin().await?;
+                pplx_space_sandbox_store::k8s_executions::activation_fence::claim_attempt_adopting_legacy_route(
+                    &mut *tx,
+                    sandbox_id,
+                    7,
+                    attempt,
+                    SandboxLifecycle::Started.as_str(),
+                    0,
+                )
+                .await?
+                .ok_or("the legacy resident must take the attempt")?;
+                tx.commit().await?;
+                Ok::<_, BoxError>(())
+            }
+        };
+        // The first attempt adopts the resident; its lease is already over.
+        let first = SandboxActivationAttemptId::new();
+        adopt(first).await?;
+        let live_pod = Pod {
+            metadata: kube::api::ObjectMeta {
+                name: Some(pod_name.to_string()),
+                namespace: Some("space".to_string()),
+                uid: Some("legacy-pod-uid".to_string()),
+                ..Default::default()
+            },
+            status: Some(PodStatus {
+                phase: Some("Running".to_string()),
+                pod_ip: Some("10.90.0.7".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let substrate = substrate_with_store_and_client(
+            pool.clone(),
+            kubernetes_client_returning_live_pod(live_pod),
+        );
+        let execution = substrate
+            .store
+            .active_execution_status(sandbox_id)
+            .await?
+            .expect("seeded execution");
+        let expected = k8s_execution_route_identity(&execution)?;
+        let selected_pod_ip = substrate
+            .selected_wake_pod_ip(sandbox_id, &expected)
+            .await?
+            .expect("selected live pod");
+
+        // A second attempt takes the expired attempt's place.
+        adopt(SandboxActivationAttemptId::new_after(first).unwrap()).await?;
+        let taken_over = active_execution_status(&pool, sandbox_id).await?;
+        assert_eq!(
+            (
+                taken_over.generation,
+                taken_over.pod_uid.map(|uid| uid.as_str().to_string()),
+                taken_over.pod_ip,
+                taken_over.route_activation_id,
+            ),
+            (
+                7,
+                Some("legacy-pod-uid".to_string()),
+                Some("10.90.0.7".to_string()),
+                None
+            ),
+            "only the holding attempt changed"
+        );
+        assert!(matches!(
+            substrate
+                .selected_wake_binding(sandbox_id, &expected, selected_pod_ip)
+                .await,
+            Err(SubstrateError::Unavailable { message })
+                if message.contains("changed before readiness publication")
+        ));
         Ok(())
     }
 
