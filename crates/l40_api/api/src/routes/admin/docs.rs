@@ -171,7 +171,7 @@ fn admin_openapi_value() -> Value {
             "/nodes/{node_id}:terminate": {
                 "post": {
                     "summary": "Terminate a fully drained node",
-                    "description": "A v2 node moves from drained to terminating without asking the node; any other phase is a 409. The cluster controller's terminating tick then makes one fresh DrainNode call and fences the instance only if its report lists nothing pending or blocked and nothing names the node (no sandbox row outside failed and deleted, active or target, and no active execution); otherwise it returns the node to drained with why in drain_last_error, and the operator retries.",
+                    "description": "A v2 node moves from drained to terminating without asking the node; any other phase is a 409. The cluster controller's terminating tick then makes one fresh DrainNode call and fences the instance only if its report lists nothing pending or blocked, every sandbox it lists finished no longer needs the node (a suspended one only once a user wake would restore exactly its reported artifact from the catalog), and nothing names the node (no sandbox row outside failed and deleted, active or target, and no active execution). Otherwise it returns the node to drained with why in drain_last_error, and the operator retries.",
                     "parameters": [
                         { "name": "node_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
                     ],

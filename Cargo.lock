@@ -8211,6 +8211,7 @@ name = "pplx-space-sandbox-store"
 version = "0.8.2"
 dependencies = [
  "pplx-space-accounts",
+ "pplx-space-artifact-model",
  "pplx-space-auto-lifecycle",
  "pplx-space-cluster-pool",
  "pplx-space-db-test-fixtures",

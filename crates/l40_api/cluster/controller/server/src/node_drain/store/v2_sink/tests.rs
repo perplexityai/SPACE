@@ -21,10 +21,9 @@ use pplx_space_node_status_store::{
     EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
 };
 use pplx_space_sandbox_store::action_stamp::ActionStamp;
-use pplx_space_sandbox_store::k8s_executions::{claim, pool_claim::insert_first_generation};
+use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
 use pplx_space_sandbox_store::{SandboxCreate, artifact_marker, insert_unplaced};
 use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
-use pplx_space_snapshot_store::upload::finalize_attempt;
 use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot, SnapshotArtifact};
 use pplx_space_test_env::TestResult;
 use serde_json::Value;
@@ -332,13 +331,6 @@ async fn stamped(pool: &PgPool, node: NodeId, stamp: ActionStamp) -> TestResult<
     Ok(id)
 }
 
-/// A create restoring a snapshot, `restoring` and placed nowhere.
-async fn restoring(pool: &PgPool) -> TestResult<SandboxId> {
-    let id = SandboxId::new();
-    create(pool, id, true).await?;
-    Ok(id)
-}
-
 /// `id`, suspended on `node` as a restore that failed leaves it: a create
 /// restoring a snapshot, its pod scheduled on `node`, then its restore claim
 /// reverted. `suspended`, still `on_node` with `node` its active and target
@@ -421,17 +413,6 @@ async fn catalog_typed(
     Ok(snapshot.as_uuid())
 }
 
-/// The row's pinned artifact and its kind.
-async fn pin(pool: &PgPool, id: SandboxId) -> TestResult<(Option<Uuid>, Option<String>)> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT current_local_artifact_id, current_local_artifact_kind
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_one(pool)
-    .await?)
-}
-
 /// Move the row to `node`, active and target, as the pod placement records a
 /// pod Kubernetes scheduled there; or release it from every node, keeping
 /// its placement clock, as a teardown that keeps it recoverable does.
@@ -504,25 +485,6 @@ async fn first_generation(
     Ok(())
 }
 
-/// The execution a create claims before its pod exists: the next
-/// generation of `id`, active and `creating`, named `pod_name`, bound to no
-/// node, minted and inserted under the sandbox's row lock.
-async fn creating_claim(pool: &PgPool, id: SandboxId, pod_name: &str) -> TestResult {
-    let mut tx = pool.begin().await?;
-    if sandbox_store::row_locks::lock_id(&mut *tx, id)
-        .await?
-        .is_none()
-    {
-        return Err(format!("sandbox {id} must exist").into());
-    }
-    let generation = claim::mint_generation(&mut *tx, id).await?;
-    claim::insert_creating_claim(&mut *tx, id, generation, pod_name, "space")
-        .await?
-        .ok_or_else(|| format!("sandbox {id} must take its creating claim"))?;
-    tx.commit().await?;
-    Ok(())
-}
-
 /// The node's admin row; a missing row fails.
 async fn node_row(pool: &PgPool, node_id: NodeId) -> TestResult<AdminNodeRow<Value, Value>> {
     Ok(admin_node(pool, node_id)
@@ -538,240 +500,17 @@ async fn homes(pool: &PgPool, id: SandboxId) -> TestResult<(Option<NodeId>, Opti
     Ok((record.active_node_id, record.target_node_id))
 }
 
-async fn read(
-    pool: &PgPool,
-    node: NodeId,
+/// One reported evacuation of `id`'s artifact `artifact`, of `kind`.
+fn evacuated(
     id: SandboxId,
+    kind: pplx_space_sbx_mgr_client::proto::ArtifactKind,
     artifact: Uuid,
-) -> TestResult<&'static str> {
-    Ok(
-        match record_v2_evacuation(pool, node, id, artifact).await? {
-            EvacuationRecord::Recorded => "recorded",
-            EvacuationRecord::NotYet(_) => "not yet",
-        },
-    )
-}
-
-/// A full-snapshot evacuation writes nothing: it is recorded once the row,
-/// pinning the reported artifact, reads `suspended` and the catalog holds
-/// that artifact ready and stored, and waits before; the row stays
-/// `suspended` for its next call. A row not yet projected, or a snapshot
-/// not yet ready, is not yet recorded.
-#[tokio::test(flavor = "current_thread")]
-async fn a_full_evacuation_is_recorded_once_durable_and_writes_nothing() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let (node, _) = draining(pool).await?;
-    let artifact = Uuid::now_v7();
-    let durable = suspended(pool, node).await?;
-    pin_full(pool, durable, artifact).await?;
-    catalog(pool, durable, artifact, "full", "ready").await?;
-    let uploading = suspended(pool, node).await?;
-    pin_full(pool, uploading, artifact).await?;
-    catalog(pool, uploading, artifact, "full", "creating").await?;
-    let unprojected = stamped(pool, node, ActionStamp::Pause).await?;
-    catalog(pool, unprojected, artifact, "full", "ready").await?;
-    // A ready, stored snapshot of type full whose artifact's kind isn't full:
-    // nothing in the schema ties the two, and durable is the artifact's.
-    let other_kind = suspended(pool, node).await?;
-    pin_full(pool, other_kind, artifact).await?;
-    catalog_typed(pool, other_kind, artifact, "full", "disk", "ready").await?;
-    for (case, id, expected) in [
-        ("durable", durable, "recorded"),
-        ("uploading", uploading, "not yet"),
-        ("unprojected", unprojected, "not yet"),
-        ("another artifact kind", other_kind, "not yet"),
-    ] {
-        let before: String = sqlx::query_scalar(sql!(
-            "SELECT row_to_json(s)::TEXT FROM sandboxes s WHERE s.id = $1"
-        ))
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
-        for _ in 0..2 {
-            assert_eq!(read(pool, node, id, artifact).await?, expected, "{case}");
-        }
-        let after: String = sqlx::query_scalar(sql!(
-            "SELECT row_to_json(s)::TEXT FROM sandboxes s WHERE s.id = $1"
-        ))
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
-        assert_eq!(after, before, "{case}: nothing written");
+) -> DrainEvacuated {
+    DrainEvacuated {
+        sandbox_id: id.to_string(),
+        artifact_kind: kind as i32,
+        artifact_id: artifact.to_string(),
     }
-    Ok(())
-}
-
-/// A node keeps a suspended sandbox's cache after the sandbox was restored
-/// elsewhere, so it can report an artifact the row no longer pins: a
-/// sandbox suspended on A, restored on B and suspended again on B is
-/// reported by A with A's old artifact, which the catalog may hold retired.
-/// That evacuation is recorded, so A's drain can finish: the row is homed
-/// on B, or, released from every node, pins B's artifact, durable. A's own
-/// fresh suspend, whose artifact the row still pins, waits for it, and so
-/// does a row that pins an artifact not yet durable on no other node.
-#[tokio::test(flavor = "current_thread")]
-async fn a_row_that_moved_on_from_the_reported_artifact_is_recorded() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let (a, _) = draining(pool).await?;
-    let b = worker(pool).await?;
-    let on_a = Uuid::now_v7();
-    let on_b = Uuid::now_v7();
-
-    let homed_on_b = suspended(pool, b).await?;
-    catalog(pool, homed_on_b, on_a, "full", "failed").await?;
-    pin_full(pool, homed_on_b, on_b).await?;
-    assert_eq!(
-        read(pool, a, homed_on_b, on_a).await?,
-        "recorded",
-        "homed on B"
-    );
-
-    let released = released(pool, b).await?;
-    catalog(pool, released, on_a, "full", "failed").await?;
-    pin_full(pool, released, on_b).await?;
-    catalog(pool, released, on_b, "full", "ready").await?;
-    assert_eq!(
-        read(pool, a, released, on_a).await?,
-        "recorded",
-        "released, B's artifact durable"
-    );
-
-    let not_yet_durable = self::released(pool, b).await?;
-    pin_full(pool, not_yet_durable, on_b).await?;
-    catalog(pool, not_yet_durable, on_b, "full", "creating").await?;
-    assert_eq!(
-        read(pool, a, not_yet_durable, on_a).await?,
-        "not yet",
-        "another artifact, not yet durable, on no other node"
-    );
-
-    let fresh_on_a = suspended(pool, a).await?;
-    pin_full(pool, fresh_on_a, on_a).await?;
-    catalog(pool, fresh_on_a, on_a, "full", "creating").await?;
-    assert_eq!(
-        read(pool, a, fresh_on_a, on_a).await?,
-        "not yet",
-        "A's own suspend, uploading"
-    );
-    home(pool, fresh_on_a, Some(b)).await?;
-    assert_eq!(
-        read(pool, a, fresh_on_a, on_a).await?,
-        "not yet",
-        "a row still pinning A's artifact waits for it wherever it is homed"
-    );
-    Ok(())
-}
-
-/// A node-initiated suspend projects the row `suspended` on the node without
-/// pinning its artifact. That evacuation is recorded once the catalog holds
-/// the reported artifact ready and stored and the terminate's source-release
-/// test holds for the row (for an unmarked row, a ready full snapshot since
-/// its placement changed, which a markerless restore takes); without either
-/// it waits, and says which is missing. So is one the fence already
-/// unplaced.
-#[tokio::test(flavor = "current_thread")]
-async fn a_markerless_suspended_row_is_recorded_once_its_artifact_and_a_fresh_snapshot_are_ready()
--> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let node = worker(pool).await?;
-    // A row marked for an evacuation restore: a v1 forced drain of the node
-    // claimed and suspended it, and was undrained before the v2 drain began.
-    let marked = started(pool, Some(node)).await?;
-    seed::start_drain(pool, node, PHASE_DRAINING, Some(NodeDrainMode::Forced)).await?;
-    if !claim_evacuation_suspend(pool, marked, node, SandboxLifecycle::Started).await? {
-        return Err("the forced drain's evacuation must claim the row".into());
-    }
-    sandbox_store::drain::commit_evacuation_suspend(pool, marked).await?;
-    move_phase(pool, node, None).await?;
-    start_v2(pool, node, 0).await?;
-    let artifact = Uuid::now_v7();
-    let record = |id| record_v2_evacuation(pool, node, id, artifact);
-
-    let durable = suspended(pool, node).await?;
-    catalog(pool, durable, artifact, "full", "ready").await?;
-    assert_eq!(pin(pool, durable).await?, (None, None));
-    assert_eq!(record(durable).await?, EvacuationRecord::Recorded);
-
-    // Another artifact's snapshot is fresh, so only the reported one's
-    // readiness is missing.
-    let uploading = suspended(pool, node).await?;
-    catalog(pool, uploading, artifact, "full", "creating").await?;
-    catalog(pool, uploading, Uuid::now_v7(), "full", "ready").await?;
-    let EvacuationRecord::NotYet(reason) = record(uploading).await? else {
-        panic!("the reported artifact isn't ready");
-    };
-    assert!(reason.contains("reported one as ready"), "{reason}");
-
-    // Its pod's placement stamped the placement clock now.
-    let stale = suspended(pool, node).await?;
-    let snapshot = catalog(pool, stale, artifact, "full", "ready").await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(snapshot)
-    .execute(pool)
-    .await?;
-    let EvacuationRecord::NotYet(reason) = record(stale).await? else {
-        panic!("the ready artifact predates the placement");
-    };
-    assert!(reason.contains("durable enough to release"), "{reason}");
-
-    // A row marked for an evacuation restore waits for its newest full
-    // snapshot, which that restore takes, though the reported one is ready
-    // and newer than its placement.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET placement_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(marked)
-    .execute(pool)
-    .await?;
-    let reported = catalog(pool, marked, artifact, "full", "ready").await?;
-    let newer = catalog(pool, marked, Uuid::now_v7(), "full", "creating").await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET timestamp = NOW() - CASE WHEN id = $1 THEN INTERVAL '10 minutes'
-                                         ELSE INTERVAL '1 minute' END
-          WHERE id IN ($1, $2)"
-    ))
-    .bind(reported)
-    .bind(newer)
-    .execute(pool)
-    .await?;
-    let EvacuationRecord::NotYet(reason) = record(marked).await? else {
-        panic!("the newest full snapshot is uploading");
-    };
-    assert!(reason.contains("durable enough to release"), "{reason}");
-
-    // A row the fence already unplaced, homed nowhere, is read the same way:
-    // it waits for the reported artifact, then is recorded.
-    let unplaced = suspended(pool, node).await?;
-    home(pool, unplaced, None).await?;
-    let snapshot = catalog(pool, unplaced, artifact, "full", "creating").await?;
-    let EvacuationRecord::NotYet(reason) = record(unplaced).await? else {
-        panic!("the reported artifact isn't ready");
-    };
-    assert!(reason.contains("reported one as ready"), "{reason}");
-    // The upload finalizes.
-    finalize_attempt(
-        pool,
-        SnapshotId::from_uuid(snapshot),
-        SnapshotState::Ready,
-        None,
-        None,
-    )
-    .await?
-    .ok_or("the reported artifact's upload must be open")?;
-    assert_eq!(record(unplaced).await?, EvacuationRecord::Recorded);
-    Ok(())
 }
 
 /// The whole row as JSON text: equal before and after iff nothing wrote it.
@@ -784,59 +523,136 @@ async fn row_image(pool: &PgPool, id: SandboxId) -> TestResult<String> {
     .await?)
 }
 
+/// A report's evacuations are recorded in one call, one answer per entry in
+/// order: a suspended sandbox is recorded once a wake would restore the
+/// full artifact the node names for it, and is not yet while that artifact
+/// uploads, is ready only as another kind, or while the row marks another
+/// artifact. A row the node's suspend isn't projected onto yet holds; a gone
+/// row is recorded. Each reason names the reported artifact. Recording
+/// writes no row, however often it runs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_finished_sandbox_is_recorded_once_a_wake_restores_its_reported_artifact() -> TestResult {
+    use pplx_space_sbx_mgr_client::proto::ArtifactKind as Kind;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node, _) = draining(pool).await?;
+    let artifact = Uuid::now_v7();
+    let durable = suspended(pool, node).await?;
+    catalog(pool, durable, artifact, "full", "ready").await?;
+    let unprojected = started(pool, Some(node)).await?;
+    catalog(pool, unprojected, artifact, "full", "ready").await?;
+    let uploading = suspended(pool, node).await?;
+    catalog(pool, uploading, artifact, "full", "creating").await?;
+    // A ready, stored snapshot of type full whose artifact's kind isn't full:
+    // nothing in the schema ties the two, and a wake restores only a full
+    // artifact.
+    let other_kind = suspended(pool, node).await?;
+    catalog_typed(pool, other_kind, artifact, "full", "disk", "ready").await?;
+    let marks_another = released(pool, node).await?;
+    let marked = Uuid::now_v7();
+    catalog(pool, marks_another, marked, "full", "ready").await?;
+    pin_full(pool, marks_another, marked).await?;
+    let gone = SandboxId::new();
+
+    let rows = [durable, unprojected, uploading, other_kind, marks_another];
+    let mut before = Vec::new();
+    for id in rows {
+        before.push(row_image(pool, id).await?);
+    }
+    let report: Vec<DrainEvacuated> = rows
+        .iter()
+        .chain([&gone])
+        .map(|id| evacuated(*id, Kind::Full, artifact))
+        .collect();
+    for _ in 0..2 {
+        let records = record_v2_evacuations(pool, node, &report).await?;
+        assert_eq!(records.len(), report.len());
+        for (n, record) in records.iter().enumerate() {
+            match n {
+                0 | 5 => assert_eq!(*record, EvacuationRecord::Recorded, "entry {n}"),
+                _ => {
+                    let EvacuationRecord::NotYet(reason) = record else {
+                        panic!("entry {n}: {record:?}");
+                    };
+                    assert!(
+                        reason.contains(&artifact.to_string()),
+                        "entry {n}: {reason}"
+                    );
+                }
+            }
+        }
+    }
+    for (id, before) in rows.iter().zip(before) {
+        assert_eq!(row_image(pool, *id).await?, before, "{id}: nothing written");
+    }
+    Ok(())
+}
+
 /// A v2 drain doesn't move a stopped sandbox: a stopped sandbox's disk the
 /// node reports evacuated is never recorded, even with the disk ready and
-/// stored since the stop, and the row isn't written. Stored unrecorded, it
-/// keeps the drain from `drained`. A full snapshot reported for a row that
-/// reads stopped and is still homed on the node isn't recorded either, with
-/// its own reason; homed on another node, it has moved on and is.
+/// stored since the stop, and the row isn't written; a full snapshot
+/// reported for it holds too, wherever the row is homed. Stored unrecorded,
+/// it keeps the drain from `drained`. An entry of an unknown kind, or whose
+/// ids don't parse, isn't recorded either, and its reason names what it
+/// reported; the rest of the report is still answered.
 #[tokio::test(flavor = "current_thread")]
-async fn a_stopped_disk_evacuation_is_never_recorded() -> TestResult {
+async fn a_stopped_disk_or_an_unreadable_entry_is_never_recorded() -> TestResult {
     use pplx_space_node_registration_store::drain_v2::StoredV2Unrecorded;
-    use pplx_space_sbx_mgr_client::proto::ArtifactKind;
+    use pplx_space_sbx_mgr_client::proto::ArtifactKind as Kind;
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let pool = &db.pool;
     let (node, generation) = draining(pool).await?;
     let id = stamped(pool, node, ActionStamp::Stop).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(id)
-    .execute(pool)
-    .await?;
     let disk = Uuid::now_v7();
     catalog(pool, id, disk, "disk", "ready").await?;
     let before = row_image(pool, id).await?;
-    let entry = |kind: ArtifactKind| DrainEvacuated {
-        sandbox_id: id.to_string(),
-        artifact_kind: kind as i32,
-        artifact_id: disk.to_string(),
+    let durable = suspended(pool, node).await?;
+    let full = Uuid::now_v7();
+    catalog(pool, durable, full, "full", "ready").await?;
+    let unreadable = DrainEvacuated {
+        artifact_id: "not-an-artifact".to_owned(),
+        ..evacuated(durable, Kind::Full, full)
     };
+    let records = record_v2_evacuations(
+        pool,
+        node,
+        &[
+            evacuated(id, Kind::Disk, disk),
+            evacuated(id, Kind::Unspecified, disk),
+            unreadable,
+            evacuated(id, Kind::Full, disk),
+            evacuated(durable, Kind::Full, full),
+        ],
+    )
+    .await?;
     assert_eq!(
-        record_v2_evacuated(pool, node, &entry(ArtifactKind::Disk)).await?,
+        records[0],
         EvacuationRecord::NotYet(DISK_NOT_RECORDED.to_owned())
     );
+    for record in &records[1..4] {
+        let EvacuationRecord::NotYet(reason) = record else {
+            panic!("{record:?}");
+        };
+        assert!(
+            reason.contains(&disk.to_string()) || reason.contains("not-an-artifact"),
+            "{reason}"
+        );
+    }
+    assert_eq!(records[4], EvacuationRecord::Recorded);
     assert_eq!(row_image(pool, id).await?, before, "the row isn't written");
-    // A stopped row reported with a full snapshot stays on the node.
-    assert_eq!(
-        record_v2_evacuated(pool, node, &entry(ArtifactKind::Full)).await?,
-        EvacuationRecord::NotYet(
-            pplx_space_sandbox_store::drain_terminate::evacuation_verdict::STOPPED_HELD.to_owned()
-        )
-    );
     let (elsewhere, _) = draining(pool).await?;
     home(pool, id, Some(elsewhere)).await?;
-    assert_eq!(
-        record_v2_evacuated(pool, node, &entry(ArtifactKind::Full)).await?,
-        EvacuationRecord::Recorded,
-        "homed on another node, it has moved on"
+    assert!(
+        matches!(
+            record_v2_evacuations(pool, node, &[evacuated(id, Kind::Full, disk)]).await?[..],
+            [EvacuationRecord::NotYet(_)]
+        ),
+        "a home elsewhere alone doesn't move a stopped sandbox on"
     );
-    home(pool, id, Some(node)).await?;
-    record_v2_evacuated(pool, node, &entry(ArtifactKind::Unspecified))
-        .await
-        .expect_err("an unknown artifact kind is refused");
 
     let unrecorded = StoredV2Report {
         reported_at: 1,
@@ -853,61 +669,6 @@ async fn a_stopped_disk_evacuation_is_never_recorded() -> TestResult {
         !advance_v2_drained(pool, node, generation).await?,
         "an unrecorded disk keeps the drain unfinished"
     );
-    Ok(())
-}
-
-/// An evacuation waits while the catalog doesn't hold its artifact ready, or
-/// while the node's suspend isn't projected onto a row still on the node, or
-/// while a running row has no execution bound to another node (one bound to
-/// no node yet runs nowhere known), or while a row in a transient lifecycle
-/// is homed on no other node; a sandbox a user woke on another node, or
-/// deleted, has moved on.
-#[tokio::test(flavor = "current_thread")]
-async fn an_evacuation_waits_for_its_catalog_and_projection_and_skips_what_moved_on() -> TestResult
-{
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let (node, _) = draining(pool).await?;
-    identity(pool, node, Some(INSTANCE)).await?;
-    let elsewhere = NodeId::new();
-    let artifact = Uuid::now_v7();
-
-    let uploading = released(pool, node).await?;
-    pin_full(pool, uploading, artifact).await?;
-    catalog(pool, uploading, artifact, "full", "creating").await?;
-    let unprojected = started(pool, Some(node)).await?;
-    catalog(pool, unprojected, artifact, "full", "ready").await?;
-    let woken = started(pool, Some(elsewhere)).await?;
-    catalog(pool, woken, artifact, "full", "ready").await?;
-    first_generation(pool, woken, &format!("pod-{woken}"), "space", "elsewhere").await?;
-    let stale = started(pool, Some(elsewhere)).await?;
-    catalog(pool, stale, artifact, "full", "ready").await?;
-    let unbound = started(pool, None).await?;
-    catalog(pool, unbound, artifact, "full", "ready").await?;
-    creating_claim(pool, unbound, &format!("pod-{unbound}")).await?;
-    let restoring = restoring(pool).await?;
-    catalog(pool, restoring, artifact, "full", "ready").await?;
-    let control = released(pool, node).await?;
-    pin_full(pool, control, artifact).await?;
-    catalog(pool, control, artifact, "full", "ready").await?;
-    for (case, id, expected) in [
-        ("uploading", uploading, "not yet"),
-        ("unprojected", unprojected, "not yet"),
-        ("woken elsewhere", woken, "recorded"),
-        ("placed elsewhere, running nowhere", stale, "not yet"),
-        (
-            "running on an execution bound to no node",
-            unbound,
-            "not yet",
-        ),
-        ("restoring, placed nowhere", restoring, "not yet"),
-        ("deleted", SandboxId::new(), "recorded"),
-        ("control", control, "recorded"),
-    ] {
-        assert_eq!(read(pool, node, id, artifact).await?, expected, "{case}");
-    }
     Ok(())
 }
 
@@ -1250,7 +1011,12 @@ async fn listed(pool: &PgPool, node_id: NodeId) -> TestResult<V2Node> {
 /// retired, and counted in `evacuated_total`, though no drained tick ran
 /// before the terminate. A row or execution that still names it holds the
 /// fence, recorded in `drain_last_error`, while the cleanup it ran commits,
-/// its count included.
+/// its count included: a pin, a stopped row, a row placed on the node by
+/// `active_node_id` alone, an active execution on its Kubernetes name. The
+/// fence is refused as moved when the row no longer carries the Kubernetes
+/// UID, or the instance, the tick listed and its `DrainNode` call was made
+/// against; an instance recorded since a listing that had none, under the
+/// same UID, is fenced.
 #[tokio::test(flavor = "current_thread")]
 async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -1266,7 +1032,11 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
         "no instance",
         "held by a row",
         "held by a stopped row",
+        "held by a placed row",
         "held by an execution",
+        "listed under another uid",
+        "listed with another instance",
+        "an instance recorded since a listing with none",
     ] {
         let reached = if case == "drained" {
             Reached::Drained
@@ -1298,6 +1068,9 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
             "held by a stopped row" => {
                 holder = Some(stamped(pool, node_id, ActionStamp::Stop).await?);
             }
+            "held by a placed row" => {
+                holder = Some(started(pool, Some(node_id)).await?);
+            }
             "held by an execution" => {
                 let id = started(pool, None).await?;
                 first_generation(pool, id, "space-sbx-synthetic", "sandboxes", &name).await?;
@@ -1305,7 +1078,13 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
             }
             _ => {}
         }
-        let fence = fence_v2_node(pool, node_id, generation).await?;
+        let (listed_uid, listed_instance) = match case {
+            "listed under another uid" => (Some("uid-before"), Some(INSTANCE)),
+            "listed with another instance" => (Some("uid"), Some("i-0000000000000b0b0")),
+            "an instance recorded since a listing with none" | "no instance" => (Some("uid"), None),
+            _ => (Some("uid"), Some(INSTANCE)),
+        };
+        let fence = fence_v2_node(pool, node_id, generation, listed_uid, listed_instance).await?;
         let (_, _, stored, last_error) = columns(pool, node_id).await?;
         let fenced = stored
             .as_ref()
@@ -1313,7 +1092,9 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         match case {
-            "fenced" | "released then fenced" => {
+            "fenced"
+            | "released then fenced"
+            | "an instance recorded since a listing with none" => {
                 assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()), "{case}");
                 assert_eq!(fenced.as_deref(), Some(INSTANCE), "{case}");
                 assert_eq!(
@@ -1325,7 +1106,10 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
                 assert_eq!(fence, Fence::NoInstance, "{case}");
                 assert_eq!(stored.as_ref(), Some(&status), "{case}");
             }
-            "held by a row" | "held by a stopped row" | "held by an execution" => {
+            "held by a row"
+            | "held by a stopped row"
+            | "held by a placed row"
+            | "held by an execution" => {
                 let Fence::Held(held) = fence else {
                     panic!("{case}: {fence:?}");
                 };
@@ -2029,4 +1813,44 @@ fn a_patch_refused_for_its_uid_is_another_node() {
             "{case}"
         );
     }
+}
+
+/// Between the fence and the termination, ordinary snapshot retention keeps
+/// the source the evacuation verdict accepted: once a suspended sandbox's
+/// reported artifact is recorded (a user wake would restore exactly it), its
+/// snapshot is the sandbox's newest ready full snapshot and the row's
+/// current artifact, so retention's discovery never offers it, while an
+/// older, superseded snapshot of the same sandbox stays prunable. This is
+/// retention's own guard, not a promise that nothing else deletes the
+/// snapshot's storage.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_keeps_the_source_the_verdict_accepted() -> TestResult {
+    use pplx_space_sbx_mgr_client::proto::ArtifactKind as Kind;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node, _) = draining(pool).await?;
+    let id = suspended(pool, node).await?;
+    let older = catalog(pool, id, Uuid::now_v7(), "full", "ready").await?;
+    let reported = Uuid::now_v7();
+    let reported_snapshot = catalog(pool, id, reported, "full", "ready").await?;
+    pin_full(pool, id, reported).await?;
+    assert_eq!(
+        record_v2_evacuations(pool, node, &[evacuated(id, Kind::Full, reported)]).await?,
+        [EvacuationRecord::Recorded]
+    );
+    let mut ids = vec![
+        SnapshotId::from_uuid(older),
+        SnapshotId::from_uuid(reported_snapshot),
+    ];
+    ids.sort();
+    let candidates: Vec<Uuid> =
+        pplx_space_snapshot_store::retention::candidates(pool, &ids, 1, 10, None)
+            .await?
+            .into_iter()
+            .map(|candidate| candidate.snapshot_id.as_uuid())
+            .collect();
+    assert_eq!(candidates, [older]);
+    Ok(())
 }

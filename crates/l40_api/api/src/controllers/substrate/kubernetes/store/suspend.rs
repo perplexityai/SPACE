@@ -388,8 +388,10 @@ impl K8sStore {
     ///   hide the drain from the recovery gate, which reads it through that
     ///   column, so a started row's own call would recover it elsewhere; and
     ///   the ready backup's projection, which needs the row active on the
-    ///   snapshot's node, would never finalize either row, so the drain's
-    ///   evacuation verdict would hold it. Kept, a started row's claim
+    ///   snapshot's node, would never finalize either row: it would still
+    ///   read `started` or `paused` once the drain, which counts the sandbox
+    ///   evacuated on its ready backup, terminates the node. Kept, a started
+    ///   row's claim
     ///   answers the drain's retryable 503, a paused row's activations are
     ///   refused by the drain as they were, and the projection finalizes the
     ///   row `suspended`. A VM that died on the node without a capture stays

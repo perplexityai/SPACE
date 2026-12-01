@@ -232,8 +232,10 @@ pub fn evacuated_grew_at(node: &V2Node, report: &DrainReport) -> i64 {
     }
 }
 
-/// Record each evacuation `report` lists, carrying over since when each
-/// unrecorded one has been from the node's last stored report.
+/// Record each evacuation `report` lists, in one sink call, carrying over
+/// since when each unrecorded one has been from the node's last stored
+/// report. A failed call, or an entry it gives no answer for, is not yet
+/// recorded.
 async fn record_evacuations<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
@@ -245,9 +247,15 @@ async fn record_evacuations<S: DrainV2Sink>(
         now,
         ..Recording::default()
     };
-    for evacuated in &report.evacuated {
-        let record = match sink.record_evacuation(node.id, evacuated).await {
-            Ok(record) => record,
+    if report.evacuated.is_empty() {
+        return recording;
+    }
+    let answers = sink.record_evacuations(node.id, &report.evacuated).await;
+    for (n, evacuated) in report.evacuated.iter().enumerate() {
+        let record = match &answers {
+            Ok(records) => records.get(n).cloned().unwrap_or_else(|| {
+                EvacuationRecord::NotYet("recording failed: no answer for it".to_owned())
+            }),
             Err(error) => EvacuationRecord::NotYet(format!("recording failed: {error}")),
         };
         if !record.is_recorded() {

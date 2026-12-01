@@ -132,7 +132,7 @@ pub(super) async fn fence<S: DrainV2Sink>(
     generation: u64,
     gauges: Gauges,
 ) -> NodeOutcome {
-    match sink.fence(node.id, generation).await {
+    match sink.fence(node, generation).await {
         Ok(Fence::Fenced(instance_id)) => {
             tracing::info!(
                 node_id = %node.id,

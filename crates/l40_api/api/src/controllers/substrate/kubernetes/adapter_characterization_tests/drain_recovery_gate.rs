@@ -21,7 +21,7 @@
 use axum::http::{Method, StatusCode};
 use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::{
-    EvacuationVerdict, ReleaseReason, evacuation_verdict,
+    EvacuationVerdict, ReleaseReason, ReportedEvacuation, evacuation_verdicts,
 };
 use pplx_space_sandbox_store::ingest::SuspendedFinalizationCandidate;
 
@@ -536,9 +536,13 @@ async fn a_lost_pod_under_a_v2_drain_leaves_a_resident_sandbox_placed_for_its_ba
                     "suspended",
                     "{case}"
                 );
+                let reported = ReportedEvacuation {
+                    sandbox_id,
+                    artifact_id: local_artifact_id,
+                };
                 assert_eq!(
-                    evacuation_verdict(pool, node_id, sandbox_id, local_artifact_id).await?,
-                    EvacuationVerdict::Released(ReleaseReason::Durable),
+                    evacuation_verdicts(pool, node_id, &[reported]).await?,
+                    [EvacuationVerdict::Released(ReleaseReason::Durable)],
                     "{case}"
                 );
             }
