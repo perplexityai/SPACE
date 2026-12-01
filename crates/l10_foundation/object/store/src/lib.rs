@@ -349,7 +349,9 @@ pub trait ObjectStore: Send + Sync {
     }
 
     /// Copies server-side and reads the destination metadata, succeeding
-    /// only if the backend confirms the requested storage class.
+    /// only if it matches the requested storage class. A destination that
+    /// reports no class is in the backend's default class, which is `Hot`;
+    /// only `Cold` is confirmed by an explicit answer.
     async fn copy_object_with_storage_class(
         &self,
         _creds: &ObjectCredentials,
