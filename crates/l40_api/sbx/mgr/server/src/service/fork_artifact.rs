@@ -324,6 +324,8 @@ where
         )
         .await
         {
+            // Copy completion reports stored object bytes, not the logical
+            // rootfs size. The volume manager verifies the stored lengths match.
             Ok(()) => Some(size),
             Err(error)
                 if disk_storage_class.is_none()
