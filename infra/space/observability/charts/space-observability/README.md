@@ -116,7 +116,8 @@ What you get, and what to change:
   `gateway.metricsExport.endpoint` to an OTLP/HTTP metrics URL to send the
   gateway's metrics there instead of the bundled Prometheus. List the
   NetworkPolicy rules that reach it in `gateway.metricsExport.egress`; the
-  chart fails without them. Point `grafana.datasources.prometheus.url` and the
+  chart fails without them. Those rules apply to the whole gateway pod, so keep
+  them to the store, and use `https` for a store outside the cluster. Point `grafana.datasources.prometheus.url` and the
   Grafana `networkPolicy.backendEgress` at the same store, or disable that
   datasource. To keep collecting the gateway's own metrics on port 8888, list
   the store's scraper in `gateway.metricsExport.scrapePeers`.

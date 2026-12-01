@@ -465,7 +465,10 @@ def test_metrics_export_requires_egress() -> None:
     assert "gateway.metricsExport.egress must list" in result.stderr
 
 
-@pytest.mark.parametrize("endpoint", ["store:8428", "http://store:8428", "grpc://store:4317/v1/metrics"])
+@pytest.mark.parametrize(
+    "endpoint",
+    ["store:8428", "http://store:8428", "grpc://store:4317/v1/metrics", "http://store name:8428/v1/metrics"],
+)
 def test_metrics_export_requires_a_full_http_url(endpoint: str) -> None:
     result = render(
         *OTLP, *METRICS_EXPORT[:2], "--set", f"gateway.metricsExport.endpoint={endpoint}", *METRICS_EXPORT[4:]
@@ -480,3 +483,9 @@ def test_metrics_export_scrape_peers_can_read_the_gateway_metrics() -> None:
     ingress = docs[("NetworkPolicy", "gateway-collector")]["spec"]["ingress"]
     (rule,) = [rule for rule in ingress if rule["ports"] == [{"protocol": "TCP", "port": 8888}]]
     assert rule["from"] == [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}]
+
+
+def test_metrics_export_rejects_grafana_on_the_removed_prometheus() -> None:
+    result = render(*OTLP, *METRICS_EXPORT[:6])
+    assert result.returncode != 0
+    assert "point grafana.datasources.prometheus.url at your store" in result.stderr

@@ -81,8 +81,9 @@ gateway:
   receiverPeers: []
   # Send the metrics pipeline to an OTLP/HTTP metrics endpoint you run, such
   # as another Prometheus-compatible store, instead of the bundled Prometheus.
-  # Requires metrics.enabled=false. egress lists the NetworkPolicy egress
-  # rules that let the gateway reach it, for example
+  # Requires metrics.enabled=false. Use https for a store outside the cluster.
+  # egress lists the NetworkPolicy egress rules that let the gateway reach it;
+  # they apply to the whole gateway pod, so keep them to the store, for example
   #   [{to: [{namespaceSelector: {...}}], ports: [{protocol: TCP, port: 8428}]}]
   # Point grafana.datasources.prometheus.url (and the Grafana backendEgress)
   # at the same store, or disable that datasource. scrapePeers lists the
