@@ -7,6 +7,7 @@ use pplx_space_cluster_pool::{
 use pplx_space_execution_spec::VcpuCount;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_registration_store::lookup as node_lookup;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxId;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -90,11 +91,10 @@ pub(super) async fn upsert_pool_config(
         enabled: request.enabled,
         encryptable: request.encryptable,
     };
-    let mut tx = store
-        .pool()
-        .begin()
-        .await
-        .map_err(|err| db_contention_error("failed to start transaction", &err))?;
+    let mut tx =
+        store.pool().begin().await.map_err(|err| {
+            db_contention_error("failed to start transaction", &DbError::from(err))
+        })?;
     // An edit of an existing pool names its release, so the change lands on
     // that config even after the template's creates move to another twin.
     let release = match request.template_release_id {
@@ -184,9 +184,9 @@ pub(super) async fn upsert_pool_config(
             .await
             .map_err(|err| pool_store_error("failed to copy cluster pool config", &err))?;
     }
-    tx.commit()
-        .await
-        .map_err(|err| db_contention_error("failed to commit cluster pool config", &err))?;
+    tx.commit().await.map_err(|err| {
+        db_contention_error("failed to commit cluster pool config", &DbError::from(err))
+    })?;
 
     fetch_pool_config(store, id)
         .await?
@@ -209,11 +209,10 @@ pub(super) async fn disable_pool_config(
     let disable_error = |err: pplx_space_cluster_pool::PoolError| {
         pool_store_error("failed to disable cluster pool config", &err)
     };
-    let mut tx = store
-        .pool()
-        .begin()
-        .await
-        .map_err(|err| db_contention_error("failed to start transaction", &err))?;
+    let mut tx =
+        store.pool().begin().await.map_err(|err| {
+            db_contention_error("failed to start transaction", &DbError::from(err))
+        })?;
     // Before the config's row, as the upsert takes it: a twin insert holds
     // the template's row and then locks the twin's config rows, and a twin
     // it hasn't committed yet is one this disable's read of the twins below
@@ -256,9 +255,9 @@ pub(super) async fn disable_pool_config(
                 .map_err(disable_error)?;
         }
     }
-    tx.commit()
-        .await
-        .map_err(|err| db_contention_error("failed to commit cluster pool config", &err))?;
+    tx.commit().await.map_err(|err| {
+        db_contention_error("failed to commit cluster pool config", &DbError::from(err))
+    })?;
 
     fetch_pool_config(store, id)
         .await?
@@ -287,15 +286,20 @@ pub(super) async fn claim_pooled_execution(
     namespace: &str,
     boots_template_twins: bool,
 ) -> Result<PooledExecutionClaimAttempt, ControllerError> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|err| db_contention_error("failed to start pool claim transaction", &err))?;
+    let mut tx = pool.begin().await.map_err(|err| {
+        db_contention_error(
+            "failed to start pool claim transaction",
+            &DbError::from(err),
+        )
+    })?;
     let claim =
         claim_pooled_execution_tx(&mut tx, request, namespace, boots_template_twins).await?;
-    tx.commit()
-        .await
-        .map_err(|err| db_contention_error("failed to commit pool claim transaction", &err))?;
+    tx.commit().await.map_err(|err| {
+        db_contention_error(
+            "failed to commit pool claim transaction",
+            &DbError::from(err),
+        )
+    })?;
     Ok(claim)
 }
 
@@ -383,7 +387,7 @@ async fn pooled_claim_from_slot(
 
     let active_node_id = resolve_pool_slot_node_id(tx, slot.k8s_node_name.as_deref())
         .await
-        .map_err(|err| db_contention_error("failed to resolve pool node", &err))?;
+        .map_err(|err| db_contention_error("failed to resolve pool node", &DbError::from(err)))?;
     let pod_uid = slot
         .pod_uid
         .as_deref()
@@ -449,7 +453,10 @@ pub(super) async fn lookup_admitted_pooled_execution(
 ) -> Result<AdmittedPoolClaimLookup, ControllerError> {
     let span = tracing::Span::current();
     let mut tx = pool.begin().await.map_err(|err| {
-        db_contention_error("failed to start admitted pool claim transaction", &err)
+        db_contention_error(
+            "failed to start admitted pool claim transaction",
+            &DbError::from(err),
+        )
     })?;
     let reserved = WarmPoolStore::lock_reserved_slot(&mut *tx, sandbox_id)
         .await
@@ -498,7 +505,10 @@ pub(super) async fn lookup_admitted_pooled_execution(
         Some(_) => (AdmittedPoolClaimLookup::ReleasePending, "slot_held"),
     };
     tx.commit().await.map_err(|err| {
-        db_contention_error("failed to commit admitted pool claim transaction", &err)
+        db_contention_error(
+            "failed to commit admitted pool claim transaction",
+            &DbError::from(err),
+        )
     })?;
     span.record("result", result);
     Ok(lookup)
@@ -738,7 +748,7 @@ pub(super) async fn mark_claimed_pool_slot_cleanup_pending(
     let mut tx = pool.begin().await.map_err(|err| {
         db_contention_error(
             "failed to start cleanup-pending pool slot transaction",
-            &err,
+            &DbError::from(err),
         )
     })?;
     let marked = WarmPoolStore::mark_claimed_slot_cleanup_pending(
@@ -756,7 +766,7 @@ pub(super) async fn mark_claimed_pool_slot_cleanup_pending(
     tx.commit().await.map_err(|err| {
         db_contention_error(
             "failed to commit cleanup-pending pool slot transaction",
-            &err,
+            &DbError::from(err),
         )
     })?;
     Ok(())

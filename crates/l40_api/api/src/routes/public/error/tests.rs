@@ -34,7 +34,7 @@ async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
     for sqlstate in ["55P03", "40001", "40P01"] {
         let raised = || pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate);
 
-        let direct = database_error(raised().await);
+        let direct = database_error(pplx_space_postgres_pool::DbError::from(raised().await));
         let via_operation = PublicApiError::from(
             crate::public_operations::PublicOperationStoreError::Sql(raised().await.into()),
         );
@@ -43,7 +43,7 @@ async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
         );
 
         for (label, error) in [
-            ("sqlx::Error", direct),
+            ("DbError", direct),
             ("PublicOperationStoreError", via_operation),
             ("PublicSessionStoreError", via_session),
         ] {
@@ -66,7 +66,9 @@ async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
 
     // A real conflict still reads as a real failure on all three paths.
     for error in [
-        database_error(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await),
+        database_error(pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+        )),
         PublicApiError::from(crate::public_operations::PublicOperationStoreError::Sql(
             pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505")
                 .await

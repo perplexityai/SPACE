@@ -475,15 +475,14 @@ pub(crate) fn internal_error(message: &'static str, error: impl fmt::Display) ->
 /// and `database_error`, and `routes::admin::support`'s
 /// `contention_disposition`.
 ///
-/// Transitional, for the store conversions: callers holding postgres-pool's
-/// [`DbError`] pass it as is, and callers still holding the driver's
-/// `sqlx::Error` keep passing that. The two impls answer every question
-/// identically for the same failure, and `DbError` displays as the driver's
-/// error does, so which one a caller holds changes no status, message or log
-/// line. The `sqlx::Error` impl is removed in this crate's final conversion
-/// slice, once no caller holds a driver error.
+/// It is implemented for postgres-pool's [`DbError`] and for
+/// [`crate::auth::AuthLookupError`]. A caller still holding the driver's
+/// `sqlx::Error` converts it with `DbError::from` at the call, which changes
+/// no status, message or log line: `DbError` displays as the driver's error
+/// does and classifies the same failure the same way. A substrate result that
+/// carries one takes `crate::driver_db::DriverDbContext`.
 ///
-/// A third impl, [`crate::auth::AuthLookupError`], delegates to the
+/// The [`crate::auth::AuthLookupError`] impl delegates to the
 /// [`DbError`] it wraps and answers `false` for its `MissingOrganization`
 /// variant, which has no [`DbError`] beneath it. Callers holding one must
 /// handle its missing-organization case themselves, passing on only the
@@ -499,16 +498,6 @@ pub(crate) trait DbErrorLike: fmt::Display {
     /// `55P03`: a lock wait exceeded `lock_timeout`, or a `NOWAIT` acquisition
     /// found the lock held.
     fn is_lock_not_available(&self) -> bool;
-}
-
-impl DbErrorLike for sqlx::Error {
-    fn is_lock_contention(&self) -> bool {
-        pplx_space_postgres_pool::contention::is_lock_contention(self)
-    }
-
-    fn is_lock_not_available(&self) -> bool {
-        pplx_space_postgres_pool::contention::is_lock_not_available(self)
-    }
 }
 
 impl DbErrorLike for pplx_space_postgres_pool::DbError {

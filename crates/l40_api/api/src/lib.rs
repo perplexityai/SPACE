@@ -16,6 +16,7 @@ pub mod cluster_admission;
 pub mod command_stream;
 pub mod controllers;
 mod credential_injection;
+mod driver_db;
 pub mod e2b;
 pub mod egress_profiles;
 pub mod external_console;

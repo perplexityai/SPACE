@@ -310,7 +310,8 @@ async fn a_read_only_statement_is_never_blamed_for_a_write_interleave()
     };
     let scopes = [ContentionScope::ReadOnly, ContentionScope::Writing];
 
-    let lock_wait = raise_sqlstate(&db.pool, "55P03").await;
+    let lock_wait =
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "55P03").await);
     for scope in scopes {
         assert_eq!(
             contention_disposition(scope, &lock_wait).map(|(status, _)| status),
@@ -320,7 +321,7 @@ async fn a_read_only_statement_is_never_blamed_for_a_write_interleave()
     }
 
     for sqlstate in ["40001", "40P01"] {
-        let err = raise_sqlstate(&db.pool, sqlstate).await;
+        let err = pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, sqlstate).await);
         assert_eq!(
             contention_disposition(ContentionScope::Writing, &err).map(|(status, _)| status),
             Some(StatusCode::CONFLICT),
@@ -336,7 +337,8 @@ async fn a_read_only_statement_is_never_blamed_for_a_write_interleave()
         );
     }
 
-    let violation = raise_sqlstate(&db.pool, "23505").await;
+    let violation =
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "23505").await);
     for scope in scopes {
         assert!(
             contention_disposition(scope, &violation).is_none(),
@@ -345,10 +347,11 @@ async fn a_read_only_statement_is_never_blamed_for_a_write_interleave()
     }
 
     // The same table through the store enum, which wraps the database error one
-    // layer down. A classifier that only saw a bare `sqlx::Error` would leave
+    // layer down. A classifier that only saw a bare `DbError` would leave
     // every store-backed admin arm on a 500.
     for sqlstate in ["55P03", "40001", "40P01", "23505"] {
-        let bare = raise_sqlstate(&db.pool, sqlstate).await;
+        let bare =
+            pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, sqlstate).await);
         let expected = contention_disposition(ContentionScope::Writing, &bare);
         let wrapped = crate::public_operations::PublicOperationStoreError::Sql(
             raise_sqlstate(&db.pool, sqlstate).await.into(),

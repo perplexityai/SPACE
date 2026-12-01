@@ -588,7 +588,9 @@ async fn a_contention_conflict_is_advertised_as_retryable() -> TestResult {
         "an ordinary template 409 stays permanent"
     );
 
-    let deadlock = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "40P01").await;
+    let deadlock = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "40P01").await,
+    );
     let (status, Json(contended)) = contention_response(ContentionScope::Writing, &deadlock)
         .expect("a deadlock on a template write is contention");
     assert_eq!(status, StatusCode::CONFLICT);
@@ -605,7 +607,7 @@ async fn a_contention_conflict_is_advertised_as_retryable() -> TestResult {
         "a template read is not the caller's write losing a race"
     );
 
-    // The store-backed arm reaches the same envelope as the bare `sqlx` arms.
+    // The store-backed arm reaches the same envelope as the bare `DbError` arms.
     let wrapped = PublicOperationStoreError::Sql(
         pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03")
             .await

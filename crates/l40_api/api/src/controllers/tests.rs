@@ -95,7 +95,9 @@ async fn db_contention_error_separates_a_lost_lock_race_from_a_real_failure()
     for sqlstate in ["55P03", "40001", "40P01"] {
         let error = db_contention_error(
             "failed to lock something",
-            &pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+            &pplx_space_postgres_pool::DbError::from(
+                pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+            ),
         );
         assert_eq!(
             error.status(),
@@ -142,7 +144,9 @@ async fn db_contention_error_separates_a_lost_lock_race_from_a_real_failure()
     // it, so it keeps the 500 and the context string.
     let error = db_contention_error(
         "failed to lock something",
-        &pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+        &pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+        ),
     );
     assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(error.to_string().contains("failed to lock something"));
@@ -174,7 +178,9 @@ async fn db_contention_error_tags_only_contention_with_the_kind_surfaces_branch_
     };
     let contended = db_contention_error(
         "failed to lock something",
-        &pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+        &pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+        ),
     );
     assert!(contended.is_lock_contention());
     assert_eq!(contended.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -186,7 +192,9 @@ async fn db_contention_error_tags_only_contention_with_the_kind_surfaces_branch_
     // Anything that is not contention keeps its own kind.
     let internal = db_contention_error(
         "failed to lock something",
-        &pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+        &pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+        ),
     );
     assert!(!internal.is_lock_contention());
     assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);

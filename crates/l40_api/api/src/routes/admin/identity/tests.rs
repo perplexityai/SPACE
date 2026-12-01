@@ -245,7 +245,9 @@ async fn identity_handlers_take_the_admin_surface_contention_disposition()
         // its own split.
         let via_helper = contention_disposition(
             ContentionScope::ReadOnly,
-            &pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+            &pplx_space_postgres_pool::DbError::from(
+                pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+            ),
         )
         .map_or(StatusCode::INTERNAL_SERVER_ERROR, |(status, _)| status);
         assert_eq!(

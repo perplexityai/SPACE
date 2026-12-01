@@ -155,8 +155,7 @@ fn api_error(status: StatusCode, message: impl Into<String>) -> ApiErrorResponse
 /// because at that point the request has written nothing for a serialization
 /// abort to have raced.
 ///
-/// `error` is either error type ([`crate::controllers::DbErrorLike`]); the two
-/// classify and log identically.
+/// `error` is a store's `DbError` ([`crate::controllers::DbErrorLike`]).
 fn contention_response(
     scope: ContentionScope,
     error: &impl crate::controllers::DbErrorLike,

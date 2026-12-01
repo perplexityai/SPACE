@@ -158,6 +158,7 @@ use super::{
 use crate::controllers::auto_lifecycle::policy_to_proto;
 use crate::controllers::substrate::{ChargeState, KeyResolution, RecoveryCharge};
 use crate::controllers::{ControllerError, db_contention_error};
+use crate::driver_db::DriverDbContext;
 use crate::metrics::environment_placement::EnvironmentPlacementPath;
 use crate::models::Sandbox;
 use pplx_space_accounts::ClientId;
@@ -3769,7 +3770,10 @@ impl SubstrateAdapter for DirectSubstrate {
         let persisted = persist_monotonic_direct_route_identity(tx, identity)
             .await
             .map_err(|error| {
-                db_contention_error("failed to persist pooled direct route identity", &error)
+                db_contention_error(
+                    "failed to persist pooled direct route identity",
+                    &DbError::from(error),
+                )
             })?;
         if !persisted {
             return Err(ControllerError::internal(format!(
