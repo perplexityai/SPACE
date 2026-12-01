@@ -31,8 +31,9 @@
 //! the org's rows through `sandboxes_id_org_id_key`, the `(id, org_id)`
 //! key: it walks every entry in the cluster and keeps the org's, and
 //! handles no more rows than through an org index. So the test also seeds
-//! a cluster with [`SCALE`] times the small orgs and an identically seeded
-//! counted org, and bounds how many more buffers each plan touches there
+//! a larger cluster, the same as the first but with [`SCALE`] times the
+//! small orgs, the added ones with sandboxes and nothing else, and bounds
+//! how many more buffers each plan touches there
 //! ([`PlanNode::blocks_touched`]) by [`MAX_GROWTH`]: a plan linear in the
 //! org's rows touches about as many buffers in both clusters, and one that
 //! walks the key touches the key's pages in each.
@@ -53,15 +54,17 @@ use pplx_space_public_operation_store::test_support::SANDBOXES_HELD;
 /// the kind filter and the anti-join.
 const PASSES: u64 = 6;
 
-/// How many times the small orgs the larger cluster has. At 2 the key gains
-/// as few as 33 pages, and at 3 a walk of it with half the small orgs'
-/// sandboxes as few as 39 buffers, under twice [`MAX_GROWTH`].
+/// How many times the small orgs the larger cluster has. Only the first
+/// [`SMALL_ORGS`] have operations: the key holds sandbox rows alone, so the
+/// rest need nothing else. At 2 the key gains as few as 30 pages, and at 3
+/// with half the small orgs' sandboxes as few as 36, under twice
+/// [`MAX_GROWTH`].
 const SCALE: i32 = 4;
 
 /// How many more buffers a plan may touch in the larger cluster than in the
 /// smaller, counted as [`PlanNode::blocks_touched`] counts them. The counted
 /// org is seeded the same way in both, so the plans touch about as many
-/// buffers in each. The custom plan touches 35 to 37; the generic plan 112 to
+/// buffers in each. The custom plan touches 35 to 37; the generic plan 111 to
 /// 115, most of them the index and heap pages of each in-flight create's
 /// lookup by id. A plan that walks `sandboxes_id_org_id_key` for the org's
 /// rows touches at least each page the key gains, which the test checks is
@@ -119,8 +122,8 @@ async fn the_count_reads_only_the_orgs_rows_and_in_flight_operations() -> TestRe
         return Ok(());
     };
     let (small, large) = tokio::try_join!(
-        measure(&small_db.pool, SMALL_ORGS),
-        measure(&large_db.pool, SMALL_ORGS * SCALE),
+        measure(&small_db.pool, 0),
+        measure(&large_db.pool, SMALL_ORGS * (SCALE - 1)),
     )?;
     let key_growth = large.key_pages - small.key_pages;
     assert!(
@@ -148,10 +151,11 @@ struct Measured {
     plans: Vec<(&'static str, f64, String)>,
 }
 
-/// Seeds a cluster of `small_orgs` small orgs, checks it is large enough for
-/// the row bound, and bounds the rows each plan mode handles in it.
-async fn measure(pool: &PgPool, small_orgs: i32) -> TestResult<Measured> {
-    let fixture = seed(pool, small_orgs).await?;
+/// Seeds a cluster with `extra_orgs` more small orgs than [`SMALL_ORGS`],
+/// checks it is large enough for the row bound, and bounds the rows each
+/// plan mode handles in it.
+async fn measure(pool: &PgPool, extra_orgs: i32) -> TestResult<Measured> {
+    let fixture = seed(pool, extra_orgs).await?;
     let bound = PASSES * (fixture.org_rows + fixture.org_in_flight);
     let creates_without_rows = u64::try_from(ORG_CREATES - ORG_CREATES_WITH_ROWS)?;
     let org_live = u64::try_from(ORG_LIVE + ORG_CREATES_WITH_ROWS)?;
@@ -173,7 +177,7 @@ async fn measure(pool: &PgPool, small_orgs: i32) -> TestResult<Measured> {
         assert!(
             rows > bound,
             "fixture too small: {cost} reads {rows} rows, within the bound of {bound} \
-             ({small_orgs} small orgs)"
+             ({extra_orgs} extra small orgs)"
         );
     }
 
@@ -191,8 +195,8 @@ async fn measure(pool: &PgPool, small_orgs: i32) -> TestResult<Measured> {
         assert!(
             handled <= bound as f64,
             "the count must handle no more rows than {PASSES} passes over the org's {} rows \
-             and its {} in-flight operations ({bound}) ({plan_cache_mode}, {small_orgs} small \
-             orgs); it handled {handled}. Rows handled by each node, per loop:{outline}",
+             and its {} in-flight operations ({bound}) ({plan_cache_mode}, {extra_orgs} extra \
+             small orgs); it handled {handled}. Rows handled by each node, per loop:{outline}",
             fixture.org_rows,
             fixture.org_in_flight,
         );
@@ -220,24 +224,27 @@ async fn explain_count(
     explain_prepared(pool, &prepare, &execute, plan_cache_mode).await
 }
 
-/// A cluster of `small_orgs` small orgs and the counted org, analyzed so
-/// both plan modes see its statistics.
+/// A cluster of [`SMALL_ORGS`] small orgs and the counted org, analyzed so
+/// both plan modes see its statistics, and `extra_orgs` more small orgs
+/// with their users and sandboxes only.
 ///
 /// The sandbox and operation inserts run with `session_replication_role =
 /// replica`, which turns off their foreign-key checks, most of the seed's
 /// cost. Every org and user they reference is inserted first, and neither
 /// table has an insert trigger that the setting would also skip.
-async fn seed(pool: &PgPool, small_orgs: i32) -> TestResult<Fixture> {
+async fn seed(pool: &PgPool, extra_orgs: i32) -> TestResult<Fixture> {
     let org_id = OrgId::new();
     let user_id = UserId::new();
     sqlx::query(sql!(
         "INSERT INTO organizations (id, name, slug)
          SELECT CASE WHEN g = 0 THEN $1 ELSE gen_random_uuid() END,
-                'plan-' || g, 'plan-' || g
-           FROM generate_series(0, $2) g"
+                prefix || g, prefix || g
+           FROM generate_series(0, $2 + $3) g,
+                LATERAL (SELECT CASE WHEN g <= $2 THEN 'plan-' ELSE 'extra-' END) AS p(prefix)"
     ))
     .bind(org_id)
-    .bind(small_orgs)
+    .bind(SMALL_ORGS)
+    .bind(extra_orgs)
     .execute(pool)
     .await?;
     sqlx::query(sql!(
@@ -245,7 +252,7 @@ async fn seed(pool: &PgPool, small_orgs: i32) -> TestResult<Fixture> {
          SELECT CASE WHEN o.id = $1 THEN $2 ELSE gen_random_uuid() END,
                 o.slug || '@example.test', 'hash', 'Plan User', o.id, 'member'
            FROM organizations o
-          WHERE o.slug LIKE 'plan-%'"
+          WHERE o.slug LIKE 'plan-%' OR o.slug LIKE 'extra-%'"
     ))
     .bind(org_id)
     .bind(user_id)
@@ -255,13 +262,14 @@ async fn seed(pool: &PgPool, small_orgs: i32) -> TestResult<Fixture> {
     sqlx::query(sql!("SET LOCAL session_replication_role = replica"))
         .execute(&mut *bulk)
         .await?;
-    // Small orgs: sandboxes, one in-flight create each, a backlog of other
-    // in-flight operations, and short histories.
+    // Small orgs: sandboxes, and for all but the extra ones one in-flight
+    // create each, a backlog of other in-flight operations, and short
+    // histories.
     sqlx::query(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
          SELECT gen_random_uuid(), u.id, u.org_id, 'k8s', 'started', 1
            FROM users u, generate_series(1, $2)
-          WHERE u.email LIKE 'plan-%' AND u.org_id <> $1"
+          WHERE (u.email LIKE 'plan-%' OR u.email LIKE 'extra-%') AND u.org_id <> $1"
     ))
     .bind(org_id)
     .bind(SMALL_ORG_SANDBOXES)
