@@ -1,10 +1,9 @@
 use super::*;
 use axum::{Router, body::Body, http::Request};
 use http_body_util::BodyExt;
-use pplx_space_accounts::UserId;
+use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_accounts_store::{NewSession, sessions, users};
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
-use pplx_space_sql_locator::sql;
+use pplx_space_db_test_fixtures::{SEED_USER_ID, TestDbResult, pg_test_db};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -89,23 +88,21 @@ async fn registration_keeps_idempotency_org_scope_and_retirement() -> TestDbResu
     );
 
     let reference_path = format!("{path}/{id}");
-    sqlx::query(sql!("UPDATE credential_references SET org_id = '00000000-0000-0000-0000-000000000002' WHERE id = $1"))
-        .bind(id)
-        .execute(&db.pool)
-        .await?;
+    // The second seeded org registers the same secret for itself.
+    let foreign = pplx_space_credential_injection_store::references::create(
+        &db.pool,
+        OrgId::from_uuid(Uuid::from_u128(2)),
+        &pplx_space_credential_injection::validation::ValidatedCredentialReference::aws_secrets_manager(
+            SECRET_ARN.to_owned(),
+        )?,
+    )
+    .await?;
     assert_eq!(
-        call(&router, "DELETE", &reference_path, Value::Null)
+        call(&router, "DELETE", &format!("{path}/{foreign}"), Value::Null)
             .await
             .0,
         StatusCode::NOT_FOUND
     );
-    sqlx::query(sql!(
-        "UPDATE credential_references SET org_id = $2 WHERE id = $1"
-    ))
-    .bind(id)
-    .bind(SEED_ORG_ID)
-    .execute(&db.pool)
-    .await?;
     for _ in 0..2 {
         assert_eq!(
             call(&router, "DELETE", &reference_path, Value::Null)

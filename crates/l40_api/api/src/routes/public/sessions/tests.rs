@@ -182,15 +182,7 @@ mod not_running {
     /// [`fixture`] whose routes offer lifecycle work to `inline`.
     async fn fixture_with(inline: Option<InlineLifecycle>) -> TestDbResult<Fixture> {
         let db = pg_test_db().await?;
-        sqlx::query(sql!(
-            "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-             VALUES ($1, $2, 'native-command-admission', $3, ARRAY['native'])"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(SEED_ORG_ID)
-        .bind(crate::auth::hash_token(KEY))
-        .execute(&db.pool)
-        .await?;
+        creatorless_api_key(&db.pool, "native-command-admission", KEY).await?;
         let mut state = AppState::from_pool(db.pool.clone()).await?;
         if let Some(inline) = inline {
             state.inline_lifecycle = inline;
@@ -201,26 +193,231 @@ mod not_running {
         Ok(Fixture { db, app, state })
     }
 
-    /// A sandbox with no node, as a suspended Kubernetes sandbox is.
+    /// A native API key in the seed org with no creator, as a key outlives
+    /// the user who made it (`api_keys.created_by` is `ON DELETE SET NULL`).
+    async fn creatorless_api_key(pool: &sqlx::PgPool, name: &str, key: &str) -> TestDbResult<()> {
+        let creator = UserId::new();
+        pplx_space_accounts_store::users::create_user(
+            pool,
+            pplx_space_accounts_store::NewUser {
+                id: creator,
+                email: format!("{name}-{creator}@space.invalid"),
+                password_hash: "unused".to_string(),
+                display_name: "Key Creator".to_string(),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                role: pplx_space_accounts_store::UserRole::Member,
+            },
+        )
+        .await?;
+        pplx_space_accounts_store::api_keys::create_api_key(
+            pool,
+            pplx_space_accounts_store::CreateApiKey {
+                id: pplx_space_accounts::ApiKeyId::from_uuid(Uuid::now_v7()),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                name,
+                key_hash: &crate::auth::hash_token(key),
+                created_by: creator,
+                allowed_surfaces: &[pplx_space_accounts_store::ApiSurface::Native],
+            },
+        )
+        .await?;
+        pplx_space_accounts_store::users::delete_user(pool, creator)
+            .await?
+            .then_some(())
+            .ok_or("the key's creator is deleted")?;
+        Ok(())
+    }
+
+    /// A sandbox moved to `lifecycle` by the write production makes for its
+    /// substrate. A Direct `started`, `paused`, `suspended` or `stopped` row
+    /// is created and started on a Direct node, then takes the action's stamp,
+    /// and keeps the node. A Direct `creating` or `deleting` row has no node
+    /// (the delete's claim reaches it during its create), and a create that
+    /// restores a snapshot starts it `restoring`, unplaced. `created`,
+    /// `failed` and `suspending` are Kubernetes rows, the substrate whose
+    /// writers leave them: a node that rolls back the first activation leaves
+    /// it `created` and unplaced, a create whose pod failed finalizes
+    /// `failed`, and a suspend claims `suspending` from the running pod (a
+    /// process that dies before the suspend's finalize leaves it there).
     async fn sandbox(
         fixture: &Fixture,
         lifecycle: &str,
         wake_on: &[&str],
     ) -> TestDbResult<PublicSandboxId> {
         let sandbox_id = PublicSandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, auto_lifecycle_json,
-                 network_policy_generation)
-             VALUES ($1, $2, $3, $4, $5, 1)"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(lifecycle)
-        .bind(sqlx::types::Json(wake_policy(wake_on)))
-        .execute(&fixture.db.pool)
+        let pool = &fixture.db.pool;
+        let id = pplx_space_sandbox_model::SandboxId::from(sandbox_id);
+        pplx_space_sandbox_store::insert_unplaced(
+            pool,
+            &pplx_space_sandbox_store::SandboxCreate {
+                id,
+                name: None,
+                user_id: UserId::from_uuid(SEED_USER_ID),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                managed_by: if matches!(lifecycle, "created" | "failed" | "suspending") {
+                    "k8s"
+                } else {
+                    "space"
+                },
+                template: "seed",
+                content_hash: "hash-seed",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+                env: &std::collections::BTreeMap::new(),
+                metadata: &std::collections::BTreeMap::new(),
+                auto_lifecycle: &wake_policy(wake_on),
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            (lifecycle == "restoring").then(Uuid::now_v7),
+            300,
+        )
         .await?;
+        let written = match lifecycle {
+            "creating" | "restoring" => true,
+            "created" => {
+                // Started on its Kubernetes node, which then rolled back the
+                // activation and unplaced the row.
+                let node = pplx_space_accounts::NodeId::new();
+                pplx_space_node_registration_store::register_k8s_node(
+                    &mut *pool.acquire().await?,
+                    pplx_space_node_registration_store::K8sNodeRegistration {
+                        node_id: node,
+                        name: &format!("node-{node}"),
+                        uid: &format!("uid-{node}"),
+                        role: pplx_space_node_model::NodeRole::Worker,
+                        address: Some("127.0.0.1"),
+                        state: "ready",
+                        manage_state: false,
+                        instance_id: None,
+                    },
+                    |_| {},
+                )
+                .await?;
+                pplx_space_sandbox_store::create::finalize_created(
+                    pool,
+                    id,
+                    "started",
+                    "on_node",
+                    Some(node),
+                    true,
+                    None,
+                )
+                .await?
+                    && pplx_space_sandbox_store::quarantine::converge_activation_rollback(
+                        &mut *pool.acquire().await?,
+                        node,
+                        id,
+                        pplx_space_sandbox_model::SandboxTransitionTargetState::Created,
+                        false,
+                    )
+                    .await?
+            }
+            "deleting" => {
+                pplx_space_sandbox_store::delete::mark_deleting(&mut *pool.acquire().await?, id)
+                    .await?;
+                true
+            }
+            "failed" => {
+                pplx_space_sandbox_store::create::finalize_created(
+                    pool, id, "failed", "on_node", None, true, None,
+                )
+                .await?
+            }
+            "suspending" => {
+                // The create finishes on a pod no database node row names,
+                // and the suspend claims its running execution.
+                let pod_uid = format!("pod-{id}");
+                pplx_space_sandbox_store::create::finalize_created(
+                    pool, id, "started", "on_node", None, true, None,
+                )
+                .await?
+                    && pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
+                        pool,
+                        id,
+                        1,
+                        &format!("space-sbx-{id}-g1"),
+                        "space",
+                    )
+                    .await?
+                    .is_some()
+                    && pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+                        pool,
+                        id,
+                        1,
+                        Some(&pod_uid),
+                        Some("127.0.0.2"),
+                    )
+                    .await?
+                    && pplx_space_sandbox_store::suspend::claim(
+                        pool,
+                        id,
+                        pplx_space_sandbox_model::ExecutionGeneration::new(1)?,
+                        &pplx_space_k8s_ids::PodUid::parse(&pod_uid)?,
+                        pplx_space_sandbox_model::SandboxLifecycle::Started,
+                    )
+                    .await?
+            }
+            other => {
+                // Started on a Direct node, then stamped with the action
+                // that leaves `other`; a Direct row keeps its node.
+                let node = pplx_space_accounts::NodeId::new();
+                pplx_space_node_registration_store::direct::registry::register_node(
+                    pool,
+                    node,
+                    &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                        address: Some("127.0.0.1"),
+                        role: pplx_space_node_model::NodeRole::Worker,
+                        managed_by: pplx_space_node_model::NodeManagedBy::Space,
+                        state: Some("registered"),
+                        stamp_heartbeat: false,
+                    },
+                )
+                .await?;
+                pplx_space_sandbox_store::create::finalize_created(
+                    pool,
+                    id,
+                    "started",
+                    "on_node",
+                    Some(node),
+                    true,
+                    None,
+                )
+                .await?
+                    && (other == "started" || stamp(fixture, sandbox_id, other).await?)
+            }
+        };
+        if !written {
+            return Err(
+                format!("sandbox {sandbox_id}: the write to {lifecycle} was refused").into(),
+            );
+        }
         Ok(sandbox_id)
+    }
+
+    /// Stamp the result of the lifecycle action that leaves `lifecycle`
+    /// (`started`, `paused`, `suspended` or `stopped`) onto the sandbox, as a
+    /// Direct action does. Returns whether the stamp wrote.
+    async fn stamp(
+        fixture: &Fixture,
+        sandbox_id: PublicSandboxId,
+        lifecycle: &str,
+    ) -> TestDbResult<bool> {
+        use pplx_space_sandbox_store::action_stamp::{
+            ActionStamp, StartSubstrate, stamp_action_lifecycle,
+        };
+        let stamp = match lifecycle {
+            "started" => ActionStamp::Start(StartSubstrate::LeavesSuspended),
+            "paused" => ActionStamp::Pause,
+            "suspended" => ActionStamp::Suspend,
+            "stopped" => ActionStamp::Stop,
+            other => return Err(format!("no action leaves a sandbox {other}").into()),
+        };
+        Ok(stamp_action_lifecycle(&fixture.db.pool, sandbox_id.into(), stamp).await?)
     }
 
     /// The two routes that start a process: commands and process sessions.
@@ -312,6 +509,8 @@ mod not_running {
                 assert_not_running(sandbox_id, state, action, &answer);
             }
         }
+        // Every persisted session row, whatever its org, sandbox or expiry: no
+        // store read returns them all.
         let sessions: i64 = sqlx::query_scalar(sql!("SELECT count(*) FROM data_plane_sessions"))
             .fetch_one(&fixture.db.pool)
             .await?;
@@ -345,11 +544,10 @@ mod not_running {
         sandbox_id: PublicSandboxId,
         lifecycle: &str,
     ) -> TestDbResult<()> {
-        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-            .bind(sandbox_id.as_uuid())
-            .bind(lifecycle)
-            .execute(&fixture.db.pool)
-            .await?;
+        stamp(fixture, sandbox_id, lifecycle)
+            .await?
+            .then_some(())
+            .ok_or_else(|| format!("sandbox {sandbox_id}: the {lifecycle} stamp was refused"))?;
         Ok(())
     }
 
@@ -511,15 +709,42 @@ mod not_running {
         )
     }
 
-    async fn succeed(fixture: &Fixture, operation_id: Uuid) -> TestDbResult<()> {
-        sqlx::query(sql!(
-            "UPDATE public_operations
-                SET state = 'succeeded', completed_at = NOW()
-              WHERE operation_id = $1"
-        ))
-        .bind(operation_id)
-        .execute(&fixture.db.pool)
-        .await?;
+    /// The claim token [`claim`] takes an operation under.
+    const CLAIM_TOKEN: &str = "test-claim";
+
+    /// Record the wake `operation_id` of `sandbox_id` succeeded as its
+    /// claimant does, claiming it first unless [`claim`] already has.
+    async fn succeed(
+        fixture: &Fixture,
+        sandbox_id: PublicSandboxId,
+        operation_id: Uuid,
+    ) -> TestDbResult<()> {
+        let woken = serde_json::to_value(pplx_space_public_api::PublicOperationResult::Sandbox(
+            pplx_space_public_api::PublicSandboxOperationResult {
+                sandbox_id,
+                state: pplx_space_public_api::SandboxLifecycleState::Running,
+                action: Some(SandboxLifecycleAction::Wake),
+                controller_response: None,
+            },
+        ))?;
+        let complete = || {
+            operations::complete_claimed(
+                &fixture.db.pool,
+                OperationId::from_uuid(operation_id),
+                CLAIM_TOKEN,
+                "succeeded",
+                woken.clone(),
+            )
+        };
+        if !complete().await? {
+            let mut tx = fixture.db.pool.begin().await?;
+            claim(&mut tx, operation_id).await?;
+            tx.commit().await?;
+            complete()
+                .await?
+                .then_some(())
+                .ok_or("the operation completes under its claim")?;
+        }
         Ok(())
     }
 
@@ -562,7 +787,7 @@ mod not_running {
         );
 
         // Nothing remains to join, so only the key can answer the replay.
-        succeed(&fixture, wake).await?;
+        succeed(&fixture, sandbox_id, wake).await?;
         assert_eq!(lifecycle(&fixture, sandbox_id, "wake", &key).await?, wake);
         assert_eq!(wake_ids(&fixture, sandbox_id).await?.len(), 1);
         Ok(())
@@ -658,7 +883,7 @@ mod not_running {
         let [(system, None)] = wake_ids(&fixture, sandbox_id).await?[..] else {
             panic!("one system wake");
         };
-        succeed(&fixture, system).await?;
+        succeed(&fixture, sandbox_id, system).await?;
 
         let key = Uuid::now_v7().to_string();
         let wake = lifecycle(&fixture, sandbox_id, "wake", &key).await?;
@@ -668,7 +893,7 @@ mod not_running {
         );
 
         // Nor does the caller's own wake, once it finished.
-        succeed(&fixture, wake).await?;
+        succeed(&fixture, sandbox_id, wake).await?;
         let key = Uuid::now_v7().to_string();
         let next = lifecycle(&fixture, sandbox_id, "wake", &key).await?;
         assert_eq!(
@@ -682,20 +907,14 @@ mod not_running {
         Ok(())
     }
 
-    /// Take `operation_id` as the dispatcher's claim does, in `tx`.
+    /// Take `operation_id` under [`CLAIM_TOKEN`] as a claim does, in `tx`,
+    /// which holds the operation's row until it ends.
     async fn claim(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         operation_id: Uuid,
     ) -> TestDbResult<()> {
-        sqlx::query(sql!(
-            "UPDATE public_operations
-                SET state = 'running', claim_token = 'test-claim', attempts = attempts + 1,
-                    claimed_at = NOW(), started_at = NOW()
-              WHERE operation_id = $1"
-        ))
-        .bind(operation_id)
-        .execute(&mut **tx)
-        .await?;
+        operations::claim_created(&mut **tx, OperationId::from_uuid(operation_id), CLAIM_TOKEN)
+            .await?;
         Ok(())
     }
 
@@ -761,7 +980,7 @@ mod not_running {
         // Once the command wake places the sandbox, the dispatcher takes
         // the caller's wake, which finds it running.
         match claimant {
-            CommandWakeClaimant::Dispatcher => succeed(&fixture, system).await?,
+            CommandWakeClaimant::Dispatcher => succeed(&fixture, sandbox_id, system).await?,
             CommandWakeClaimant::Inline => {
                 script.open_gate();
                 wait_for_state(&fixture, system, "succeeded").await?;
@@ -1019,15 +1238,11 @@ mod not_running {
         fixture: &Fixture,
         sandbox_id: PublicSandboxId,
     ) -> TestDbResult<Vec<Option<String>>> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT payload_json->>'wake_activity'
-               FROM public_operations
-              WHERE kind = 'wake_sandbox' AND target_id = $1
-              ORDER BY requested_at, operation_id"
-        ))
-        .bind(sandbox_id.to_string())
-        .fetch_all(&fixture.db.pool)
-        .await?)
+        Ok(wake_payloads(fixture, sandbox_id)
+            .await?
+            .into_iter()
+            .map(|payload| payload["wake_activity"].as_str().map(str::to_owned))
+            .collect())
     }
 
     #[tokio::test]
@@ -1113,12 +1328,7 @@ mod not_running {
             crate::controllers::sandbox::fetch_sandbox(&fixture.db.pool, sandbox_id.into())
                 .await?
                 .expect("seeded sandbox");
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-        ))
-        .bind(stored.id)
-        .execute(&fixture.db.pool)
-        .await?;
+        set_lifecycle(&fixture, sandbox_id, "started").await?;
         assert!(
             queue_implicit_wake(&fixture.db.pool, None, &stored, Command, true)
                 .await
@@ -1154,7 +1364,9 @@ mod not_running {
         Ok(())
     }
 
-    /// The payload of each wake operation for `sandbox_id`.
+    /// The payload of each wake operation for `sandbox_id`, in request
+    /// order, read without claiming it: no read verb returns an operation's
+    /// payload.
     async fn wake_payloads(
         fixture: &Fixture,
         sandbox_id: PublicSandboxId,

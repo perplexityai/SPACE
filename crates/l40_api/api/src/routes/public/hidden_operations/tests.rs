@@ -376,19 +376,67 @@ impl Fixture {
         let sandbox_id: PublicSandboxId = created["sandbox_id"].as_str().unwrap().parse()?;
         let operation_id: pplx_space_public_api::OperationId =
             created["operation_id"].as_str().unwrap().parse()?;
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_override_json,
-                 network_policy_generation)
-             SELECT $1, actor_user_id, org_id, 'started', $3, 1
-             FROM public_operations WHERE operation_id = $2"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .bind(operation_id.as_uuid())
-        .bind(sqlx::types::Json(
-            pplx_space_net_common::NetworkPolicyV1::default(),
-        ))
-        .execute(&state.pool)
+        // The create's insert, then its finalize on a Direct node.
+        let operation =
+            pplx_space_public_operation_store::operations::fetch_admin(&state.pool, operation_id)
+                .await?
+                .ok_or("the create is recorded")?
+                .operation;
+        let id = pplx_space_sandbox_model::SandboxId::from(sandbox_id);
+        pplx_space_sandbox_store::insert_unplaced(
+            &state.pool,
+            &pplx_space_sandbox_store::SandboxCreate {
+                id,
+                name: None,
+                user_id: operation.actor_user_id.ok_or("the create has an actor")?,
+                org_id: operation.org_id,
+                managed_by: "space",
+                template: "seed",
+                content_hash: "hash-seed",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+                network_policy_override_json: Some(&serde_json::to_value(
+                    pplx_space_net_common::NetworkPolicyV1::default(),
+                )?),
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            None,
+            0,
+        )
         .await?;
+        let node = pplx_space_accounts::NodeId::new();
+        pplx_space_node_registration_store::direct::registry::register_node(
+            &state.pool,
+            node,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some("127.0.0.1"),
+                role: pplx_space_node_model::NodeRole::Worker,
+                managed_by: pplx_space_node_model::NodeManagedBy::Space,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?;
+        if !pplx_space_sandbox_store::create::finalize_created(
+            &state.pool,
+            id,
+            "started",
+            "on_node",
+            Some(node),
+            true,
+            None,
+        )
+        .await?
+        {
+            return Err("the create's finalize was refused".into());
+        }
         Ok(sandbox_id.to_string())
     }
 }
@@ -586,17 +634,42 @@ async fn hidden_operations_answer_as_nonexistent_unless_the_effective_org_is_ena
 async fn only_the_full_contract_requires_authentication() -> TestDbResult<()> {
     const ACTORLESS_KEY: &str = "hidden-operations-docs-actorless-key";
     let db = pg_test_db().await?;
-    // The second seeded org has no users, so its key resolves no actor.
+    // The second seeded org has no users, so its key resolves no actor. Each
+    // key's creator is gone, as `api_keys.created_by` is `ON DELETE SET NULL`.
     for (key, org) in [(KEY, SEED_ORG_ID), (ACTORLESS_KEY, Uuid::from_u128(2))] {
-        sqlx::query(sql!(
-            "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-             VALUES ($1, $2, 'hidden-operations-docs-test', $3, ARRAY['native'])"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(org)
-        .bind(crate::auth::hash_token(key))
-        .execute(&db.pool)
+        use pplx_space_accounts_store::{
+            ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, users,
+        };
+        let org = OrgId::from_uuid(org);
+        let creator = pplx_space_accounts::UserId::new();
+        users::create_user(
+            &db.pool,
+            NewUser {
+                id: creator,
+                email: format!("docs-key-creator-{creator}@space.invalid"),
+                password_hash: "unused".to_string(),
+                display_name: "Key Creator".to_string(),
+                org_id: org,
+                role: UserRole::Member,
+            },
+        )
         .await?;
+        api_keys::create_api_key(
+            &db.pool,
+            CreateApiKey {
+                id: pplx_space_accounts::ApiKeyId::from_uuid(Uuid::now_v7()),
+                org_id: org,
+                name: "hidden-operations-docs-test",
+                key_hash: &crate::auth::hash_token(key),
+                created_by: creator,
+                allowed_surfaces: &[ApiSurface::Native],
+            },
+        )
+        .await?;
+        users::delete_user(&db.pool, creator)
+            .await?
+            .then_some(())
+            .ok_or("the key's creator is deleted")?;
     }
     let app = crate::routes::router(AppState::from_pool(db.pool.clone()).await?);
     let operations = |document: &Value| {

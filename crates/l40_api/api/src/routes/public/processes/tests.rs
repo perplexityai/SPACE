@@ -1,13 +1,16 @@
 use super::*;
 use axum::{Router, body::Body, http::Method, http::Request, response::IntoResponse as _};
-use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{ApiKeyId, NodeId, OrgId, UserId};
+use pplx_space_accounts_store::{ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, users};
 use pplx_space_api_route::ed25519::{
     SPACE_API_ROUTE_ED25519_ISSUER_ENV, SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID_ENV,
     SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH_ENV, SpaceApiRouteEd25519Authority,
 };
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, pg_test_db};
 use pplx_space_direct_store::nodes::{self as direct_nodes, NodeDirectWrite};
 use pplx_space_direct_store::route_identities;
+use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_api_sim::{SimProcessSpec, SimWorkerHarness};
 use pplx_space_node_model::{NodeManagedBy, NodeRole};
 use pplx_space_node_registration_store::direct::registry::{self, RegistryNodeWrite};
@@ -15,8 +18,9 @@ use pplx_space_sandbox_model::{
     ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxId,
     SandboxRouteIdentity,
 };
-use pplx_space_sql_locator::sql;
+use pplx_space_sandbox_store::{SandboxCreate, create::finalize_created, insert_unplaced};
 use serde_json::json;
+use std::collections::BTreeMap;
 use tokio_stream::StreamExt as _;
 use tower::ServiceExt as _;
 
@@ -257,6 +261,77 @@ fn route_signing_authority() -> std::sync::Arc<SpaceApiRouteEd25519Authority> {
     )
 }
 
+/// A Native key for `KEY` with no creator, as a key whose creating user was
+/// deleted has: `api_keys.created_by` is `ON DELETE SET NULL`.
+async fn insert_creatorless_key(pool: &sqlx::PgPool) -> TestDbResult<()> {
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let creator = UserId::new();
+    users::create_user(
+        pool,
+        NewUser {
+            id: creator,
+            email: format!("process-routes-test-{creator}@example.com"),
+            password_hash: "x".to_string(),
+            display_name: "Process Routes Test".to_string(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
+    .await?;
+    api_keys::create_api_key(
+        pool,
+        CreateApiKey {
+            id: ApiKeyId::from_uuid(uuid::Uuid::now_v7()),
+            org_id,
+            name: "process-routes-test",
+            key_hash: &crate::auth::hash_token(KEY),
+            created_by: creator,
+            allowed_surfaces: &[ApiSurface::Native],
+        },
+    )
+    .await?;
+    if !users::delete_user(pool, creator).await? {
+        return Err("the key's creator is missing".into());
+    }
+    Ok(())
+}
+
+/// A sandbox created and then started on `node`, as a create's finalize
+/// leaves it.
+async fn seed_started_sandbox(pool: &sqlx::PgPool, node: NodeId) -> TestDbResult<SandboxId> {
+    let id = SandboxId::new();
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "space",
+            template: "seed",
+            content_hash: "sha256:seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    if !finalize_created(pool, id, "started", "on_node", Some(node), true, None).await? {
+        return Err(format!("sandbox {id}: the create's finalize was refused").into());
+    }
+    Ok(id)
+}
+
 /// A started sandbox whose guest is the simulated worker's process table.
 async fn sim_fixture() -> TestDbResult<SimFixture> {
     let db = pg_test_db().await?;
@@ -284,27 +359,8 @@ async fn sim_fixture() -> TestDbResult<SimFixture> {
         },
     )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-         VALUES ($1, $2, 'process-routes-test', $3, ARRAY['native'])"
-    ))
-    .bind(uuid::Uuid::now_v7())
-    .bind(SEED_ORG_ID)
-    .bind(crate::auth::hash_token(KEY))
-    .execute(&db.pool)
-    .await?;
-    let sandbox = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, active_node_id,
-             template_id, network_policy_generation)
-         VALUES ($1, $2, $3, 'started', 'on_node', $4, 'seed', 1)"
-    ))
-    .bind(sandbox)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(node)
-    .execute(&db.pool)
-    .await?;
+    insert_creatorless_key(&db.pool).await?;
+    let sandbox = seed_started_sandbox(&db.pool, node).await?;
     let route = SandboxRouteIdentity::try_new(
         sandbox,
         RouteGeneration::new(1)?,

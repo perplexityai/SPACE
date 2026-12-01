@@ -63,17 +63,12 @@ const NODE_STATUSES: &[&str] = &[
     "failed",
 ];
 
-/// Statuses no node publishes today: padded or mixed case, unknown, empty and
-/// whitespace-only.
-const ODD_STATUSES: &[&str] = &[
-    " Paused ",
-    "SUSPENDED",
-    "Stopped",
-    "FAILED",
-    "lost",
-    "",
-    "   ",
-];
+/// Statuses no node publishes today that the publication still stores as
+/// sent: upper or mixed case, which readers fold, and text that names no
+/// lifecycle, which the publication keeps as unrecognized. A padded or blank
+/// status never reaches the table: the publication trims it and stores a
+/// blank one as NULL.
+const ODD_STATUSES: &[&str] = &["SUSPENDED", "Stopped", "FAILED", "lost"];
 
 /// Statuses a node other than the row's route node still reports, such as
 /// the node a sandbox left or was lost on.
@@ -259,7 +254,7 @@ async fn render_row(
 }
 
 /// The tables [`each_surface_renders_stored_lifecycle_and_observed_status`]
-/// deals its rows into: one per `shard` value it runs. Each holds about 25
+/// deals its rows into: one per `shard` value it runs. Each holds about 23
 /// rows, under a second on a loaded CI runner.
 const SHARDS: usize = 24;
 
