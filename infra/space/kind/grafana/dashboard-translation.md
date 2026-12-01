@@ -66,13 +66,21 @@ Raw SPACE container logs already flow independently through Alloy to Loki.
   observed resets are handled independently. Counts are extrapolated sliding
   windows (picker: 1m/5m/15m), not exact event ledgers or Datadog's non-overlapping
   `.rollup(sum,60)` buckets. Adjacent count points overlap: do not sum them.
-- Native histogram quantiles use
-  `histogram_quantile(q, sum by (...) (rate(metric[window])))`; counts use
-  `histogram_count(increase(...))`; means use
-  `histogram_avg(sum by (...) (rate(...)))`. This aggregates populations before
-  computing percentiles, rather than averaging percentiles. These are
-  windowed distributions, not lifetime cumulative quantiles. Exact OTLP
-  min/max are unavailable in Prometheus; no substitute is labeled exact max.
+- Histogram panels read recording rules from the metrics chart
+  (`charts/metrics/config/recording-rules.yaml`), one per window, named
+  `space:<metric>:rate`, `:count_rate`, `:count_increase` or `:sum_rate` with a
+  `window` label. Each rule keeps the dashboard's filter labels, so panels sum
+  the recorded rows for any selection. Quantiles use
+  `histogram_quantile(q, sum by (..., le) (space:<metric>:rate{...}))`; counts and
+  ratios sum `:count_rate` or `:count_increase`; means divide summed `:sum_rate`
+  by summed `:count_rate`. This aggregates populations before computing
+  percentiles, rather than averaging percentiles. These are windowed
+  distributions, not lifetime cumulative quantiles. Exact OTLP min/max are
+  unavailable in Prometheus; no substitute is labeled exact max.
+- Because quantiles sum by `le`, a store that keeps classic `le` buckets instead
+  of native histograms can serve the same panels, provided it records the same
+  rule names and labels. A Grafana installed against a Prometheus without these
+  rules shows these panels empty.
 - The source's displayed formulas, not unused query definitions, determine
   panels: Create Latency displays p90 only. Source table time aggregation is
   deliberately replaced by time-series windows and noted on each panel.
