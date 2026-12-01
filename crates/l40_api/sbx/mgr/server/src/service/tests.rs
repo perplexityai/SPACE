@@ -16094,6 +16094,59 @@ pub(crate) mod service_tests {
     }
 
     #[tokio::test]
+    async fn startup_recovery_isolates_an_undecodable_row_from_pause_recovery() {
+        // A row an older release left in a lifecycle this binary doesn't know
+        // fails the recovery scan's decode. Pause recovery skips it, and the
+        // interrupted pause and the stopping sibling beside it still recover.
+        let conn = crate::db::test_conn();
+        let undecodable_id = SandboxId::new().to_string();
+        let pausing_id = SandboxId::new().to_string();
+        let stopping_id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &undecodable_id, SandboxState::Created);
+        crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
+            conn.execute(
+                "UPDATE sandboxes SET state = 'state_from_newer_worker' WHERE id = ?1",
+                [&undecodable_id],
+            )
+            .unwrap();
+        });
+        insert_test_sandbox_with_runtime(&conn, &pausing_id, SandboxState::Pausing);
+        insert_test_sandbox(&conn, &stopping_id, SandboxState::Stopping);
+        let service = SandboxManagerService::for_test(conn);
+
+        let records = service.recover_interrupted_startup_states().await.unwrap();
+
+        assert!(records.iter().any(|record| {
+            record.id == pausing_id
+                && record.outcome
+                    == crate::db::StartupRecoveryOutcome::State(SandboxState::Quarantined)
+        }));
+        assert!(records.iter().any(|record| {
+            record.id == stopping_id
+                && record.outcome
+                    == crate::db::StartupRecoveryOutcome::CleanupRequired {
+                        keep_filesystem: true,
+                        completion: CleanupCompletion::MarkStopped,
+                    }
+        }));
+        let db = service.db.lock().expect("mutex poisoned");
+        assert_eq!(
+            crate::db::get_sandbox(&db, &pausing_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            SandboxStatus::from(SandboxState::Quarantined)
+        );
+        assert_eq!(
+            crate::db::get_sandbox(&db, &stopping_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            SandboxStatus::CLEANUP_REQUIRED
+        );
+    }
+
+    #[tokio::test]
     async fn suspend_capture_admission_keeps_the_cleanup_fence_until_handoff() {
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
