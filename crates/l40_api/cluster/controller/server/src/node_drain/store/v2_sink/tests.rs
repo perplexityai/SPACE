@@ -162,7 +162,37 @@ enum Reached {
 /// with `evacuated` recorded, then moved on to `reached`. Returns the node
 /// and the drain's generation.
 async fn done(pool: &PgPool, reached: Reached, evacuated: &[String]) -> TestResult<(NodeId, i64)> {
+    done_with_mode(pool, reached, evacuated, false).await
+}
+
+/// [`done`], with the drain escalated to `forced` while it was `draining`
+/// when `escalated`: the admin's in-place `gentle → forced` escalation of a
+/// `:drain` against a node already draining, which writes `drain_mode` and
+/// keeps the phase, the start and the v2 status (so the generation).
+async fn done_with_mode(
+    pool: &PgPool,
+    reached: Reached,
+    evacuated: &[String],
+    escalated: bool,
+) -> TestResult<(NodeId, i64)> {
     let (node_id, generation) = draining(pool).await?;
+    if escalated {
+        let written = update_drain_columns(
+            pool,
+            node_id,
+            DrainColumnsUpdate {
+                phase: Some("draining"),
+                set_started_at: false,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode: Some(NodeDrainMode::Forced),
+            },
+        )
+        .await?;
+        if !written {
+            return Err(format!("node {node_id} must take the escalation").into());
+        }
+    }
     if !record_v2_report(pool, node_id, generation, &finished(), &[], evacuated).await? {
         return Err(format!("node {node_id} must take its own generation's report").into());
     }
@@ -1757,7 +1787,9 @@ async fn the_let_go_clears_only_the_row_the_tick_read() -> TestResult {
             false,
         ),
     ] {
-        let (node_id, drain) = done(pool, reached, &[]).await?;
+        // Escalated, so the let-go has a mode to clear; the undrain of the
+        // cancelled row clears it first.
+        let (node_id, drain) = done_with_mode(pool, reached, &[], true).await?;
         if let Some(instance) = fenced {
             fence(pool, node_id, instance).await?;
         }
