@@ -108,21 +108,111 @@ impl ReflectorReady {
     }
 }
 
+/// Signal broadcast by [`PodEventPublisher`] after updating the sandbox-pod
+/// reflector store or watch-health state.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(in crate::controllers::substrate::kubernetes) enum PodEventSignal {
+    /// A single pod (`Apply` or `Delete`) was updated in `Store<SandboxPodView>`.
+    Pod(String),
+    /// `watcher::Event::InitDone` swapped a rebuilt list buffer into
+    /// `Store<SandboxPodView>`, so any pod's cached state may have changed.
+    Relisted,
+    /// The reflector cache entered a degraded window — either the watch stream
+    /// failed/ended (`SandboxPodWriter::mark_watch_error`) or a healthy watch
+    /// started a re-list rebuild (`watcher::Event::Init`). Reflector-health
+    /// consumers must re-check health, while pure store-update waiters
+    /// ([`PodEvents::wait_for`]) keep waiting for an actual store update.
+    CacheDegraded,
+}
+
+/// Write handle pairing the `PodEvents` broadcast channel with the sandbox-pod
+/// reflector loop, so tests and [`reflect_sandbox_pods`] drive identical
+/// store-delivery and watch-error signals while watch health lives on
+/// [`super::client_live_pods::ClientLivePods`].
+pub(super) struct PodEventPublisher {
+    tx: broadcast::Sender<PodEventSignal>,
+    healthy: std::sync::atomic::AtomicBool,
+}
+
+impl PodEventPublisher {
+    /// Record a watcher event after `SandboxPodWriter::apply_watcher_event` has
+    /// updated the readable store. Cold-start `Init` and `InitApply` write only
+    /// into `kube-runtime`'s private rebuild buffer, so neither wakes store
+    /// readers; a relist `Init` after the watch was healthy broadcasts
+    /// [`PodEventSignal::CacheDegraded`] so readiness consumers switch to degraded
+    /// fallback immediately; `InitDone` broadcasts [`PodEventSignal::Relisted`]
+    /// once the rebuilt buffer is swapped in.
+    pub(super) fn record_watcher_event(&self, event: &watcher::Event<SandboxPodView>) {
+        use std::sync::atomic::Ordering;
+        match event {
+            watcher::Event::Apply(pod) | watcher::Event::Delete(pod) => {
+                self.healthy.store(true, Ordering::Release);
+                drop(self.tx.send(PodEventSignal::Pod(pod.name().to_string())));
+            }
+            watcher::Event::InitDone => {
+                self.healthy.store(true, Ordering::Release);
+                drop(self.tx.send(PodEventSignal::Relisted));
+            }
+            watcher::Event::Init => {
+                if self.healthy.swap(false, Ordering::AcqRel) {
+                    drop(self.tx.send(PodEventSignal::CacheDegraded));
+                }
+            }
+            watcher::Event::InitApply(_) => {}
+        }
+    }
+
+    /// Broadcast [`PodEventSignal::CacheDegraded`] after
+    /// `SandboxPodWriter::mark_watch_error` so reflector-health consumers
+    /// re-evaluate health without waiting for a timer.
+    pub(super) fn record_watch_error(&self) {
+        self.healthy
+            .store(false, std::sync::atomic::Ordering::Release);
+        drop(self.tx.send(PodEventSignal::CacheDegraded));
+    }
+
+    #[cfg(test)]
+    pub(super) fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.tx.is_empty()
+    }
+}
+
+trait PodEventSink {
+    fn record_watcher_event(&self, event: &watcher::Event<SandboxPodView>);
+    fn record_watch_error(&self);
+}
+
+impl PodEventSink for PodEventPublisher {
+    fn record_watcher_event(&self, event: &watcher::Event<SandboxPodView>) {
+        Self::record_watcher_event(self, event);
+    }
+
+    fn record_watch_error(&self) {
+        Self::record_watch_error(self);
+    }
+}
+
 /// Per-pod-name event signaller backed by a `broadcast` channel populated by
 /// the sandbox-pod reflector watch loop. Watch health lives on
 /// [`super::client_live_pods::ClientLivePods`]; this channel lets
-/// `read_sandbox_pod` and pre-IP create readiness wait on the shared reflector
-/// stream instead of opening per-pod watches or polling `GET /pods` while a
-/// sandbox pod is scheduling and acquiring its IP.
+/// `read_sandbox_pod`, delete confirmation, and pre-IP create readiness wake on
+/// the shared reflector stream (including [`PodEventSignal::Relisted`] and
+/// [`PodEventSignal::CacheDegraded`]) instead of opening per-pod watches or
+/// polling `GET /pods` directly.
 #[derive(Clone)]
 pub struct PodEvents {
-    tx: broadcast::WeakSender<String>,
+    tx: broadcast::WeakSender<PodEventSignal>,
     #[cfg(test)]
     subscribed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl PodEvents {
-    fn new() -> (Self, broadcast::Sender<String>) {
+    pub(super) fn new() -> (Self, PodEventPublisher) {
         let (tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         (
             Self {
@@ -130,7 +220,10 @@ impl PodEvents {
                 #[cfg(test)]
                 subscribed: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
-            tx,
+            PodEventPublisher {
+                tx,
+                healthy: std::sync::atomic::AtomicBool::new(false),
+            },
         )
     }
 
@@ -146,22 +239,23 @@ impl PodEvents {
     #[cfg(test)]
     pub(super) fn for_test_with_sender() -> (
         Self,
-        broadcast::Sender<String>,
+        broadcast::Sender<PodEventSignal>,
         std::sync::Arc<tokio::sync::Notify>,
     ) {
-        let (events, tx) = Self::new();
+        let (events, publisher) = Self::new();
         let subscribed = std::sync::Arc::clone(&events.subscribed);
-        (events, tx, subscribed)
+        (events, publisher.tx, subscribed)
     }
 
-    /// Subscribe to the raw event stream. Touch events carry the pod's name;
-    /// `Init` / `InitDone` re-list boundaries, watch errors, and stream end
-    /// broadcast an empty string so subscribers wake immediately to re-read the
-    /// store or switch to degraded fallback. Waiters that re-check their own
-    /// store condition on every wakeup — including `Lagged` — subscribe here
-    /// rather than calling [`PodEvents::wait_for`], which swallows `Lagged` and
-    /// ignores empty control wakeups.
-    pub(super) fn subscribe(&self) -> broadcast::Receiver<String> {
+    /// Subscribe to the raw event stream. Used by waiters that must re-check
+    /// their own store or health condition on *every* wakeup — including
+    /// `Lagged`, [`PodEventSignal::Relisted`], and
+    /// [`PodEventSignal::CacheDegraded`] — rather than waiting for a specific pod
+    /// name alone. An absence waiter can't use [`PodEvents::wait_for`] because
+    /// that swallows `Lagged` and keeps blocking: if the target pod's delete
+    /// signal was one of the dropped messages there may be no later event for
+    /// it, stranding the wait even though the store already removed the pod.
+    pub(super) fn subscribe(&self) -> broadcast::Receiver<PodEventSignal> {
         let rx = self
             .tx
             .upgrade()
@@ -171,13 +265,19 @@ impl PodEvents {
         rx
     }
 
-    /// Wait up to `budget` for a reflector event referencing `pod_name`.
-    /// The broadcast carries every touched pod name, so the signal fires on pod
-    /// add/modify *and* delete events; a delete signal lets a waiter observe
-    /// pod absence (by re-checking the reflector `Store<SandboxPodView>`)
-    /// without polling the apiserver.
+    #[cfg(test)]
+    pub(in crate::controllers::substrate::kubernetes) fn queued_events(&self) -> usize {
+        self.tx.upgrade().map_or(0, |tx| tx.len())
+    }
+
+    /// Wait up to `budget` for a reflector store update referencing `pod_name`
+    /// ([`PodEventSignal::Pod`]) or a whole-store relist swap
+    /// ([`PodEventSignal::Relisted`]). [`PodEventSignal::CacheDegraded`] is
+    /// ignored here because it does not publish a new store snapshot, and an
+    /// early `true` return on watch error would collapse callers' wait budgets
+    /// into immediate `GET` fallbacks during transient reconnects.
     ///
-    /// Returns `true` only if such an event was definitively observed within
+    /// Returns `true` if a matching pod update or relist swap arrived within
     /// the budget. `Lagged` (consumer fell behind, broadcast dropped messages)
     /// is *not* treated as a hit: under burst the broadcast carries every
     /// sandbox-pod event and lag on unrelated pods would otherwise collapse
@@ -200,8 +300,9 @@ impl PodEvents {
                 return false;
             }
             match timeout(remaining, rx.recv()).await {
-                Ok(Ok(name)) if name == pod_name => return true,
-                Ok(Ok(_)) => continue,
+                Ok(Ok(PodEventSignal::Relisted)) => return true,
+                Ok(Ok(PodEventSignal::Pod(name))) if name == pod_name => return true,
+                Ok(Ok(PodEventSignal::Pod(_) | PodEventSignal::CacheDegraded)) => continue,
                 Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                     tracing::warn!(
                         pod_name,
@@ -217,15 +318,45 @@ impl PodEvents {
     }
 }
 
-/// Outcome of waiting for a sandbox pod to disappear from the reflector store.
+/// Cache observation captured by the caller immediately before issuing or
+/// confirming a `DELETE`.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum InitialPodCacheState {
+    /// Neither the target pod nor a known stale predecessor was cached before
+    /// entering [`wait_for_pod_absence`].
+    Uncached,
+    /// The target pod itself was cached before the `DELETE`, so an already-empty
+    /// store on entry proves the reflector processed its deletion.
+    ExpectedPresent,
+    /// A disambiguated stale predecessor UID was cached before entering the
+    /// wait, so an empty store means the predecessor was cleared (potentially
+    /// in the same burst as `Apply(expected)` + `Delete(expected)`).
+    IgnoredPresent,
+}
+
+/// Outcome of waiting for a sandbox pod to disappear from the reflector store.
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub(super) enum ReflectorAbsence {
-    /// The reflector store shows the pod gone — its delete was observed through
-    /// the shared watch, with no apiserver `GET`.
-    Confirmed,
-    /// The wait budget elapsed with the pod still present in the store. The
-    /// caller should fall back to a single direct apiserver `GET` to decide
-    /// (reflector lag or watch failure).
+    /// The reflector store observed a present-then-absent transition for the
+    /// target pod, with no apiserver `GET`.
+    Absent,
+    /// The reflector store holds a pod at `(namespace, pod_name)` whose UID
+    /// differs from `expected_pod_uid` and isn't in `ignored_uids`. That may be
+    /// either a newer replacement pod (after Kubernetes deleted the expected
+    /// UID) or a stale cached predecessor when the reflector lags; the caller
+    /// disambiguates via `GET` and can add a stale predecessor UID to
+    /// `ignored_uids` to keep watching without burning the full delete budget.
+    ReplacedUid(String),
+    /// An ignored predecessor UID was removed from `(namespace, pod_name)`
+    /// without `expected_pod_uid` being observed in an intermediate snapshot
+    /// (either only `Delete(predecessor)` landed so far, or `Apply(expected)` +
+    /// `Delete(expected)` landed in the same burst). The caller disambiguates
+    /// via `GET` and resumes with [`InitialPodCacheState::Uncached`] if the
+    /// expected pod is still terminating.
+    IgnoredCleared,
+    /// The wait budget elapsed with the pod still present (or never observed)
+    /// in the store. The caller should fall back to a single direct apiserver
+    /// `GET` to decide (reflector lag or watch failure).
     Pending,
 }
 
@@ -244,38 +375,49 @@ pub(super) enum ReflectorAbsence {
 /// bare cache miss is therefore never confirmed; instead the wait runs out the
 /// budget (in case the reflector catches up and observes a real transition) and
 /// otherwise returns [`ReflectorAbsence::Pending`] for the caller's `GET`. A
-/// name-matching event with the store absent is *not* a shortcut either: the
-/// broadcast carries no event type, and a reflector re-list broadcasts buffered
-/// `InitApply` names for pods that still exist before swapping them into the
-/// readable store, so a matching name + absent store can be a live pod, not a
-/// delete. Only the `seen_present`-then-absent transition is reliable.
+/// name-matching [`PodEventSignal::Pod`] event with the store absent is *not* a
+/// shortcut either: [`PodEventSignal::Pod`] does not distinguish `Apply` from
+/// `Delete` (for example, a notification whose pod was never observed present
+/// in `pod_store` by this wait, or a [`PodEventSignal::Relisted`] /
+/// [`PodEventSignal::CacheDegraded`] wakeup). Only the `seen_present`-then-absent
+/// transition is reliable.
 ///
-/// `present_before_delete` seeds the seen-present state: pass `true` when the
-/// caller observed the pod in the store *before* issuing the `DELETE` (the
-/// normal suspend case — the pod is a running execution). This closes the
-/// fast-delete race where the reflector removes the pod between the accepted
-/// `DELETE` and this call: the store is already absent on entry, but because we
-/// know it was genuinely present, that absence is a real present-then-absent
-/// transition and confirms immediately instead of waiting out the budget. It is
-/// safe because the live store retains its prior contents through a re-list
-/// (kube swaps the rebuilt buffer in only at `InitDone`), so a previously-cached
-/// pod never reads as transiently absent — only a real delete removes it.
+/// `initial_state` seeds the initial cache observation: pass
+/// [`InitialPodCacheState::ExpectedPresent`] when the caller observed the
+/// target pod in the store *before* issuing the `DELETE` (the normal suspend
+/// case — the pod is a running execution). This closes the fast-delete race
+/// where the reflector removes the pod between the accepted `DELETE` and this
+/// call: the store is already absent on entry, but because we know it was
+/// genuinely present, that absence is a real present-then-absent transition and
+/// confirms immediately instead of waiting out the budget. It is safe because
+/// the live store retains its prior contents through a re-list (kube swaps the
+/// rebuilt buffer in only at `InitDone`), so a previously-cached pod never
+/// reads as transiently absent — only a real delete removes it.
 ///
 /// The wait consumes the full budget up to `deadline` in the unconfirmed case —
 /// it does not give up early — so a pod that is still `Terminating` mid-budget
 /// but deleted before the deadline is still confirmed, and a cold-cache miss
 /// does not collapse to an immediate timeout right after the DELETE.
 ///
-/// Returns [`ReflectorAbsence::Confirmed`] once a pod that was (or was seeded as)
-/// present disappears from the store, or [`ReflectorAbsence::Pending`] if the
-/// budget elapses without such a transition.
+/// Returns [`ReflectorAbsence::Absent`] once a pod that was (or was seeded as)
+/// present disappears from the store, [`ReflectorAbsence::ReplacedUid`] when an
+/// unignored non-matching UID is cached at `pod_name`,
+/// [`ReflectorAbsence::IgnoredCleared`] when an ignored predecessor UID clears
+/// without observing `expected_pod_uid` in between, or
+/// [`ReflectorAbsence::Pending`] if the budget elapses without confirmation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threads store, event channel, pod identity, ignored predecessor UIDs, and deadline"
+)]
 pub(super) async fn wait_for_pod_absence(
     pod_store: &Store<SandboxPodView>,
     namespace: &str,
     pod_events: &PodEvents,
     pod_name: &str,
+    expected_pod_uid: Option<&str>,
+    ignored_uids: &[String],
     deadline: Instant,
-    present_before_delete: bool,
+    initial_state: InitialPodCacheState,
 ) -> ReflectorAbsence {
     let key = ObjectRef::<SandboxPodView>::new(pod_name).within(namespace);
     // Subscribe directly rather than via `PodEvents::wait_for`: we re-check the
@@ -283,12 +425,32 @@ pub(super) async fn wait_for_pod_absence(
     // under burst can't strand us for the whole budget while the store has
     // already removed the pod. Any wakeup is a cheap O(1) store re-check.
     let mut rx = pod_events.subscribe();
-    let mut seen_present = present_before_delete;
+    let mut seen_present = matches!(initial_state, InitialPodCacheState::ExpectedPresent);
+    let mut seen_ignored = matches!(initial_state, InitialPodCacheState::IgnoredPresent);
     loop {
         match pod_store.get(&key) {
-            Some(_) => seen_present = true,
+            Some(pod)
+                if pod
+                    .uid()
+                    .is_some_and(|cur| ignored_uids.iter().any(|ignored| ignored == cur)) =>
+            {
+                // Stale cached predecessor already disambiguated by the caller:
+                // don't count it as `seen_present` for `expected_pod_uid` and
+                // keep waiting for the reflector to catch up.
+                seen_ignored = true;
+            }
+            Some(pod)
+                if expected_pod_uid.is_some_and(|uid| pod.uid().is_some_and(|cur| cur != uid)) =>
+            {
+                return ReflectorAbsence::ReplacedUid(pod.uid().unwrap_or_default().to_owned());
+            }
+            Some(_) => {
+                seen_present = true;
+                seen_ignored = false;
+            }
             // Present-then-absent: the reflector processed the pod's delete.
-            None if seen_present => return ReflectorAbsence::Confirmed,
+            None if seen_present => return ReflectorAbsence::Absent,
+            None if seen_ignored => return ReflectorAbsence::IgnoredCleared,
             // Never seen present yet — a bare cache miss is not proof; keep
             // waiting in case the reflector catches up and observes a real one.
             None => {}
@@ -301,13 +463,11 @@ pub(super) async fn wait_for_pod_absence(
             // Any event (matching pod or not), a lagged burst, or the budget
             // elapsing: loop back and let the store re-check at the top resolve
             // the outcome. We deliberately do NOT shortcut on a name-matching
-            // event with the store absent: the broadcast carries no event type,
-            // and during a reflector re-list kube-runtime buffers `InitApply`
-            // events for pods that still exist, broadcasting their names before
-            // `InitDone` swaps the buffer into the readable store — so a matching
-            // name + absent store is not proof of a delete. Only the reliable
-            // `seen_present`-then-absent transition (checked at the loop top)
-            // confirms; everything else falls through to the caller's GET.
+            // `PodEventSignal::Pod` with the store absent: `Pod` carries no
+            // `Apply`-vs-`Delete` kind, and a `Relisted` / `CacheDegraded` wakeup
+            // carries no pod identity at all. Only the `seen_present`-then-absent
+            // transition checked at the loop top confirms; everything else falls
+            // through to the caller's GET.
             Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => continue,
             Ok(Err(broadcast::error::RecvError::Closed)) => {
                 // Reflector task ended; no further events will arrive. Don't
@@ -315,10 +475,23 @@ pub(super) async fn wait_for_pod_absence(
                 // early — wait it out so a delete completing at the apiserver
                 // can still be confirmed by the caller's GET, then stop.
                 sleep_until(deadline).await;
-                return if seen_present && pod_store.get(&key).is_none() {
-                    ReflectorAbsence::Confirmed
-                } else {
-                    ReflectorAbsence::Pending
+                return match pod_store.get(&key) {
+                    Some(pod)
+                        if pod.uid().is_some_and(|cur| {
+                            ignored_uids.iter().any(|ignored| ignored == cur)
+                        }) =>
+                    {
+                        ReflectorAbsence::Pending
+                    }
+                    Some(pod)
+                        if expected_pod_uid
+                            .is_some_and(|uid| pod.uid().is_some_and(|cur| cur != uid)) =>
+                    {
+                        ReflectorAbsence::ReplacedUid(pod.uid().unwrap_or_default().to_owned())
+                    }
+                    None if seen_present => ReflectorAbsence::Absent,
+                    None if seen_ignored => ReflectorAbsence::IgnoredCleared,
+                    _ => ReflectorAbsence::Pending,
                 };
             }
         }
@@ -361,19 +534,19 @@ pub fn start(
     let stream = watcher::watcher(pods, cfg)
         .map_ok(sandbox_pod_view::sandbox_pod_view_event)
         .default_backoff();
-    let (events, events_tx) = PodEvents::new();
+    let (events, publisher) = PodEvents::new();
     let ready = ReflectorReady::new();
 
-    let log_namespace = namespace.clone();
+    let log_namespace = namespace;
     let store_for_task = store.clone();
     let ready_for_task = ready.clone();
     tokio::spawn(async move {
         reflect_sandbox_pods(
             stream.boxed(),
             writer,
-            store_for_task,
-            ready_for_task,
-            events_tx,
+            &store_for_task,
+            &ready_for_task,
+            publisher,
             &log_namespace,
         )
         .await;
@@ -389,7 +562,7 @@ struct ReadinessDropGuard<'a> {
 
 impl Drop for ReadinessDropGuard<'_> {
     fn drop(&mut self) {
-        if !self.ready.is_ready() {
+        if *self.ready.state.borrow() == ReflectorReadiness::Pending {
             self.ready.mark_writer_dropped();
             tracing::warn!(
                 namespace = %self.namespace,
@@ -399,57 +572,52 @@ impl Drop for ReadinessDropGuard<'_> {
     }
 }
 
-/// Drains the sandbox-pod watcher stream: applies each event to the store and
-/// indexes (including `ClientLivePods` watch health and generation), flips
-/// `ready` at the first `InitDone`, and broadcasts on `events_tx`. Applied
-/// (add/modify, including re-list `InitApply`) and deleted pods broadcast their
-/// pod name; `Init`, `InitDone`, watch errors, and stream end broadcast an
-/// empty string so `subscribe()` consumers wake as soon as a re-list starts or
-/// swaps into the readable store or a watch degrades, without matching
-/// non-empty pod names in `PodEvents::wait_for`.
-async fn reflect_sandbox_pods<S>(
+/// Drains the sandbox-pod watcher stream: applies each event to the indexes
+/// (including `ClientLivePods` watch health and generation) and store, marks
+/// `ready` on the first `InitDone` before publishing its
+/// [`PodEventSignal::Relisted`] wakeup, and notifies `publisher` once the
+/// readable store, watch-health state, and readiness handle all reflect the
+/// change. `Apply` and `Delete` broadcast the touched pod's name; cold-start
+/// `Init` and `InitApply` only populate `kube-runtime`'s private rebuild buffer
+/// so they do not wake readers prematurely, while a relist `Init` after the
+/// watch was healthy broadcasts [`PodEventSignal::CacheDegraded`]; `InitDone`
+/// marks `ready` synchronously and then broadcasts [`PodEventSignal::Relisted`]
+/// once the rebuilt buffer is swapped into the readable store. Watch errors and
+/// stream termination mark the live-pod index stale (and transition `ready` to
+/// `WriterDropped` if initial sync never completed) before broadcasting
+/// [`PodEventSignal::CacheDegraded`] so waiting callers observe the updated
+/// reflector health on that wakeup.
+async fn reflect_sandbox_pods<S, P>(
     mut stream: S,
     mut writer: SandboxPodWriter,
-    store: Store<SandboxPodView>,
-    ready: ReflectorReady,
-    events_tx: broadcast::Sender<String>,
+    store: &Store<SandboxPodView>,
+    ready: &ReflectorReady,
+    publisher: P,
     namespace: &str,
 ) where
     S: Stream<Item = Result<watcher::Event<SandboxPodView>, watcher::Error>> + Unpin,
+    P: PodEventSink,
 {
-    let _readiness_guard = ReadinessDropGuard {
-        ready: &ready,
-        namespace,
-    };
+    let _readiness_guard = ReadinessDropGuard { ready, namespace };
+    let mut marked_ready = false;
     while let Some(event) = stream.next().await {
         match event {
             Ok(event) => {
                 writer.apply_watcher_event(&event);
-                match &event {
-                    watcher::Event::Apply(pod)
-                    | watcher::Event::InitApply(pod)
-                    | watcher::Event::Delete(pod) => {
-                        let _ = events_tx.send(pod.name().to_string());
-                    }
-                    watcher::Event::Init => {
-                        let _ = events_tx.send(String::new());
-                    }
-                    watcher::Event::InitDone => {
-                        if !ready.is_ready() {
-                            ready.mark_ready();
-                            tracing::info!(
-                                namespace = %namespace,
-                                pod_count = store.len(),
-                                "sandbox pod reflector initial sync complete; marked ready"
-                            );
-                        }
-                        let _ = events_tx.send(String::new());
-                    }
+                if !marked_ready && matches!(event, watcher::Event::InitDone) {
+                    marked_ready = true;
+                    ready.mark_ready();
+                    tracing::info!(
+                        namespace = %namespace,
+                        pod_count = store.len(),
+                        "sandbox pod reflector initial sync complete; marked ready"
+                    );
                 }
+                publisher.record_watcher_event(&event);
             }
             Err(err) => {
                 writer.mark_watch_error();
-                let _ = events_tx.send(String::new());
+                publisher.record_watch_error();
                 tracing::warn!(
                     namespace = %namespace,
                     error = %err,
@@ -458,8 +626,15 @@ async fn reflect_sandbox_pods<S>(
             }
         }
     }
+    if !marked_ready {
+        ready.mark_writer_dropped();
+        tracing::warn!(
+            namespace = %namespace,
+            "sandbox pod reflector stream ended before initial sync; readiness will stay false until the pod is restarted"
+        );
+    }
     writer.mark_watch_error();
-    let _ = events_tx.send(String::new());
+    publisher.record_watch_error();
     tracing::warn!(
         namespace = %namespace,
         "sandbox pod reflector stream ended"

@@ -1464,7 +1464,17 @@ fn converging_restore_outcome(
         // contended statement did before it was classified, so this is a
         // correction rather than a regression, and the rate it would have
         // inflated is one the `lock_timeout` rollout watches.
-        SubstrateError::LockContention { .. } => Some(RestoreOutcome::Deferred),
+        // `KubeApiUnavailable` from bounded pod `GET`s (such as a cache-miss or degraded-watch
+        // restore-annotation read on an already-created restore pod) shares `Deferred` rather
+        // than `schedule_restore_retry` (`_ => None`), which emits `RestoreFailed`, increments
+        // `node_drain.failures{phase=restore}`, and triggers `stopped` escalation after 5
+        // attempts. Apiserver load stays bounded by the singleton controller's shared
+        // `max_per_cluster` / `tick` cap (64 / 5s = 12.8 req/s worst case; `POST /pods` 429/5xx
+        // still maps to `Timeout` via `kube_error_for_substrate`), and `spawn_restores` rotates
+        // deferred entries behind non-deferred pending evacuations.
+        SubstrateError::LockContention { .. } | SubstrateError::KubeApiUnavailable { .. } => {
+            Some(RestoreOutcome::Deferred)
+        }
         _ => None,
     }
 }
@@ -2895,6 +2905,7 @@ impl NodeDrainSink for SubstrateSink {
             Err(SubstrateError::LockContention { message }) => Err(PromoteError::Db(message)),
             Err(
                 SubstrateError::Unavailable { message }
+                | SubstrateError::KubeApiUnavailable { message }
                 | SubstrateError::SandboxNoPod { message }
                 | SubstrateError::Unschedulable { message }
                 | SubstrateError::NotFound { message }

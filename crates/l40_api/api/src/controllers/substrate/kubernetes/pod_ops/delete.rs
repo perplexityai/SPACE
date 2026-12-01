@@ -87,6 +87,14 @@ pub(super) fn lingering_sandbox_pod_names<'a>(
         .collect()
 }
 
+#[derive(Debug)]
+enum AuthoritativeDeleteCheck {
+    Deleted,
+    StillPresent,
+    TimedOut,
+    ReadError(kube::Error),
+}
+
 impl KubernetesSubstrate {
     /// Delete a sandbox pod and block until its deletion is observed, bounded
     /// by `k8s_blocking_delete_timeout`. Used on suspend so the control plane
@@ -224,19 +232,33 @@ impl KubernetesSubstrate {
         metric_operation: &'static str,
         preconditions: Option<(&str, Option<&str>)>,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
+        self.k8s_blocking_delete_sandbox_pod_until(
+            pod_name,
+            metric_operation,
+            preconditions,
+            Instant::now() + self.k8s.k8s_blocking_delete_timeout,
+        )
+        .await
+    }
+
+    pub(super) async fn k8s_blocking_delete_sandbox_pod_until(
+        &self,
+        pod_name: &str,
+        metric_operation: &'static str,
+        preconditions: Option<(&str, Option<&str>)>,
+        deadline: Instant,
+    ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
         let pods: Api<Pod> = Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
         let metric_started_at = std::time::Instant::now();
-        let timeout_budget = self.k8s.k8s_blocking_delete_timeout;
-        let deadline = Instant::now() + timeout_budget;
-        let timeout_secs = timeout_budget.as_secs();
+        let timeout_secs = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .max(1);
         let mut waited = false;
 
-        // Capture whether the reflector already had this pod cached *before* the
-        // delete. The pod is a running execution, so normally yes; seeding the
-        // wait with this lets it confirm immediately if the reflector removes
-        // the pod between the accepted DELETE and the wait starting (fast-delete
-        // race) instead of treating the now-absent store as an ambiguous miss.
-        let present_before_delete = self.lookup_sandbox_pod(pod_name).is_some();
+        let expected_pod_uid = preconditions.map(|(uid, _)| uid);
+        let (initial_state, stale_uid_before_delete) =
+            self.initial_pod_delete_state(pod_name, expected_pod_uid);
 
         let delete_params = match preconditions {
             Some((uid, resource_version)) => DeleteParams {
@@ -276,67 +298,15 @@ impl KubernetesSubstrate {
                 }
             }
 
-            // Healthy path: observe pod absence through the shared reflector,
-            // driven by the delete signal — no apiserver GET while the watch
-            // keeps up. The wait runs out the full budget in the unconfirmed
-            // case (it confirms early on the observed present->absent
-            // transition), so a pod still `Terminating` mid-budget but deleted
-            // before the deadline is still confirmed and a cold cache doesn't
-            // collapse to an immediate timeout.
             waited = true;
-            let reflector_absence = pod_reflector::wait_for_pod_absence(
-                &self.pod_store,
-                &self.k8s.sandbox_namespace,
-                &self.pod_events,
+            self.confirm_accepted_pod_delete(
                 pod_name,
+                expected_pod_uid,
+                stale_uid_before_delete,
                 deadline,
-                present_before_delete,
-            )
-            .await;
-
-            if reflector_absence == pod_reflector::ReflectorAbsence::Confirmed {
-                match timeout(
-                    K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT,
-                    fetch_sandbox_pod_uncached(&self.k8s, pod_name),
-                )
-                .await
-                {
-                    Ok(Ok(None)) => return Ok(K8sBlockingDeleteOutcome::Deleted),
-                    Ok(Ok(Some(_))) | Ok(Err(_)) | Err(_) => {
-                        // A terminal pod disappears from the filtered reflector
-                        // before the Kubernetes object is necessarily deleted.
-                        // Preserve the caller's remaining budget and let the
-                        // authoritative deadline GET make the final decision.
-                        tokio::time::sleep_until(deadline).await;
-                    }
-                }
-            }
-
-            // Single authoritative GET at the deadline: covers reflector lag /
-            // watch failure so we don't publish `suspended` on a stale cache.
-            // It carries its own short budget, so the operation can run up to
-            // `K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT` past the deadline — the
-            // intended "GET at the deadline" fallback. A timeout keeps the
-            // execution active and makes the operation retryable, so this
-            // bounded overrun is preferable to retiring an unconfirmed pod.
-            match timeout(
-                K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT,
-                fetch_sandbox_pod_uncached(&self.k8s, pod_name),
+                initial_state,
             )
             .await
-            {
-                Ok(Ok(None)) => Ok(K8sBlockingDeleteOutcome::Deleted),
-                Ok(Ok(Some(_))) => Ok(K8sBlockingDeleteOutcome::TimedOut),
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        pod_name,
-                        error = %err,
-                        "failed to observe Kubernetes pod deletion after accepted delete"
-                    );
-                    Ok(K8sBlockingDeleteOutcome::ObserveError)
-                }
-                Err(_) => Ok(K8sBlockingDeleteOutcome::TimedOut),
-            }
         }
         .await;
 
@@ -355,6 +325,183 @@ impl KubernetesSubstrate {
         result
     }
 
+    fn initial_pod_delete_state(
+        &self,
+        pod_name: &str,
+        expected_pod_uid: Option<&str>,
+    ) -> (pod_reflector::InitialPodCacheState, Option<String>) {
+        // Capture whether the reflector already had *this* pod cached before
+        // the delete. When a UID precondition is given, require the cached UID
+        // to match too so a stale predecessor pod still sitting in a lagging
+        // reflector store cannot masquerade as the target pod; once `DELETE`
+        // with `expected_pod_uid` succeeds, any pre-delete mismatched UID was
+        // necessarily an older predecessor and can be seeded into
+        // `ignored_uids` with `InitialPodCacheState::IgnoredPresent` without an
+        // extra disambiguation GET.
+        let cached_before_delete = self.lookup_sandbox_pod(pod_name);
+        let present_before_delete = cached_before_delete
+            .as_ref()
+            .is_some_and(|pod| expected_pod_uid.is_none_or(|expected| pod.uid() == Some(expected)));
+        let stale_uid_before_delete = cached_before_delete.and_then(|pod| {
+            let expected = expected_pod_uid?;
+            let uid = pod.uid()?;
+            (uid != expected).then(|| uid.to_owned())
+        });
+        let initial_state = if present_before_delete {
+            pod_reflector::InitialPodCacheState::ExpectedPresent
+        } else if stale_uid_before_delete.is_some() {
+            pod_reflector::InitialPodCacheState::IgnoredPresent
+        } else {
+            pod_reflector::InitialPodCacheState::Uncached
+        };
+        (initial_state, stale_uid_before_delete)
+    }
+
+    async fn authoritative_delete_check(
+        &self,
+        pod_name: &str,
+        expected_pod_uid: Option<&str>,
+    ) -> AuthoritativeDeleteCheck {
+        let pod_replaced_expected_uid = |pod: &SandboxPodView| {
+            expected_pod_uid.is_some_and(|uid| pod.uid().is_some_and(|cur| cur != uid))
+        };
+        match timeout(
+            K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT,
+            fetch_sandbox_pod_uncached(&self.k8s, pod_name),
+        )
+        .await
+        {
+            Ok(Ok(None)) => AuthoritativeDeleteCheck::Deleted,
+            Ok(Ok(Some(pod))) if pod_replaced_expected_uid(&pod) => {
+                AuthoritativeDeleteCheck::Deleted
+            }
+            Ok(Ok(Some(_))) => AuthoritativeDeleteCheck::StillPresent,
+            Ok(Err(err)) => AuthoritativeDeleteCheck::ReadError(err),
+            Err(_) => AuthoritativeDeleteCheck::TimedOut,
+        }
+    }
+
+    async fn confirm_accepted_pod_delete(
+        &self,
+        pod_name: &str,
+        expected_pod_uid: Option<&str>,
+        stale_uid_before_delete: Option<String>,
+        deadline: Instant,
+        mut initial_state: pod_reflector::InitialPodCacheState,
+    ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
+        let mut ignored_uids: Vec<String> = stale_uid_before_delete.into_iter().collect();
+        loop {
+            let reflector_absence = pod_reflector::wait_for_pod_absence(
+                &self.pod_store,
+                &self.k8s.sandbox_namespace,
+                &self.pod_events,
+                pod_name,
+                expected_pod_uid,
+                &ignored_uids,
+                deadline,
+                initial_state,
+            )
+            .await;
+
+            match reflector_absence {
+                pod_reflector::ReflectorAbsence::ReplacedUid(observed_uid) => {
+                    match self
+                        .authoritative_delete_check(pod_name, expected_pod_uid)
+                        .await
+                    {
+                        AuthoritativeDeleteCheck::Deleted => {
+                            return Ok(K8sBlockingDeleteOutcome::Deleted);
+                        }
+                        AuthoritativeDeleteCheck::StillPresent => {
+                            // Authoritative GET shows `expected_pod_uid` is still
+                            // terminating, so `observed_uid` in the reflector store
+                            // is a stale cached predecessor. Ignore that UID and
+                            // keep watching the reflector for the remaining budget.
+                            if !ignored_uids.iter().any(|uid| uid == &observed_uid) {
+                                ignored_uids.push(observed_uid);
+                            }
+                            if Instant::now() < deadline {
+                                initial_state = pod_reflector::InitialPodCacheState::IgnoredPresent;
+                                continue;
+                            }
+                        }
+                        AuthoritativeDeleteCheck::ReadError(_)
+                        | AuthoritativeDeleteCheck::TimedOut => {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }
+                    break;
+                }
+                pod_reflector::ReflectorAbsence::IgnoredCleared => {
+                    match self
+                        .authoritative_delete_check(pod_name, expected_pod_uid)
+                        .await
+                    {
+                        AuthoritativeDeleteCheck::Deleted => {
+                            return Ok(K8sBlockingDeleteOutcome::Deleted);
+                        }
+                        AuthoritativeDeleteCheck::StillPresent => {
+                            // Only the stale predecessor cleared so far and
+                            // `expected_pod_uid` is still terminating; resume
+                            // watching the reflector until `Apply(expected)` ->
+                            // `Delete(expected)` or `deadline`.
+                            if Instant::now() < deadline {
+                                initial_state = pod_reflector::InitialPodCacheState::Uncached;
+                                continue;
+                            }
+                        }
+                        AuthoritativeDeleteCheck::ReadError(_)
+                        | AuthoritativeDeleteCheck::TimedOut => {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }
+                    break;
+                }
+                pod_reflector::ReflectorAbsence::Absent => {
+                    match self
+                        .authoritative_delete_check(pod_name, expected_pod_uid)
+                        .await
+                    {
+                        AuthoritativeDeleteCheck::Deleted => {
+                            return Ok(K8sBlockingDeleteOutcome::Deleted);
+                        }
+                        AuthoritativeDeleteCheck::StillPresent
+                        | AuthoritativeDeleteCheck::ReadError(_)
+                        | AuthoritativeDeleteCheck::TimedOut => {
+                            // If the reflector store reported absence before the
+                            // authoritative GET sees finalization complete,
+                            // preserve the caller's remaining budget and let the
+                            // deadline GET make the final decision.
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }
+                    break;
+                }
+                pod_reflector::ReflectorAbsence::Pending => break,
+            }
+        }
+
+        // Single authoritative GET at the deadline: covers reflector lag /
+        // watch failure so we don't publish `suspended` on a stale cache.
+        match self
+            .authoritative_delete_check(pod_name, expected_pod_uid)
+            .await
+        {
+            AuthoritativeDeleteCheck::Deleted => Ok(K8sBlockingDeleteOutcome::Deleted),
+            AuthoritativeDeleteCheck::StillPresent | AuthoritativeDeleteCheck::TimedOut => {
+                Ok(K8sBlockingDeleteOutcome::TimedOut)
+            }
+            AuthoritativeDeleteCheck::ReadError(err) => {
+                tracing::warn!(
+                    pod_name,
+                    error = %err,
+                    "failed to observe Kubernetes pod deletion after accepted delete"
+                );
+                Ok(K8sBlockingDeleteOutcome::ObserveError)
+            }
+        }
+    }
+
     pub(in crate::controllers::substrate::kubernetes) async fn delete_pod_and_forget_tracking(
         &self,
         sandbox_id: SandboxId,
@@ -362,10 +509,22 @@ impl KubernetesSubstrate {
         generation: i64,
         cause: PodTrackingCleanupCause,
     ) -> Result<(), SubstrateError> {
-        match self
+        let outcome = self
             .delete_sandbox_pod_for_projection_cleanup(pod_name)
+            .await;
+        self.finish_terminal_pod_cleanup_outcome(sandbox_id, pod_name, generation, cause, outcome)
             .await
-        {
+    }
+
+    async fn finish_terminal_pod_cleanup_outcome(
+        &self,
+        sandbox_id: SandboxId,
+        pod_name: &str,
+        generation: i64,
+        cause: PodTrackingCleanupCause,
+        outcome: Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError>,
+    ) -> Result<(), SubstrateError> {
+        match outcome {
             Ok(K8sBlockingDeleteOutcome::Deleted | K8sBlockingDeleteOutcome::NotFound) => {}
             Ok(K8sBlockingDeleteOutcome::TimedOut) => {
                 return Err(SubstrateError::Timeout {
@@ -399,3 +558,7 @@ impl KubernetesSubstrate {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "delete/tests.rs"]
+mod tests;

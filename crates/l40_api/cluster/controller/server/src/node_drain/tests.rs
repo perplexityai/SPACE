@@ -5337,6 +5337,57 @@ async fn rp13_backoff_disabled_schedules_no_retry() {
     );
 }
 
+/// rp14: a `RestoreOutcome::Deferred` evacuation yields the next slot to a
+/// waiting non-deferred evacuation, then reclaims the following slot ahead of
+/// `Converging` or newly arriving non-deferred work without failure backoff.
+#[tokio::test]
+async fn rp14_deferred_stopped_restore_yields_single_slot_to_waiting_evacuation() {
+    let (first, second, third) = (SandboxId::new(), SandboxId::new(), SandboxId::new());
+    let sink = FakeSink::new();
+    sink.defer_restore(first);
+    sink.converge_restore(second);
+    let reconciler = Reconciler::new(config_enabled(1, 1), sink, FakeTerminator::default());
+    let restored = |r: &Reconciler<FakeSink, FakeTerminator>| -> Vec<SandboxId> {
+        r.sink
+            .restored_evacuations()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect()
+    };
+
+    reconciler.sink.enqueue_restore_pending(vec![
+        (first, SandboxLifecycle::Stopped),
+        (second, SandboxLifecycle::Stopped),
+    ]);
+    reconciler.tick().await;
+    wait_restore_in_flight_empty(&reconciler).await;
+    assert_eq!(restored(&reconciler), vec![first]);
+
+    reconciler.sink.enqueue_restore_pending(vec![
+        (first, SandboxLifecycle::Stopped),
+        (second, SandboxLifecycle::Stopped),
+    ]);
+    reconciler.tick().await;
+    wait_restore_in_flight_empty(&reconciler).await;
+    assert_eq!(restored(&reconciler), vec![first, second]);
+
+    reconciler
+        .sink
+        .restore_deferred
+        .lock()
+        .unwrap()
+        .remove(&first);
+    reconciler.sink.enqueue_restore_pending(vec![
+        (first, SandboxLifecycle::Stopped),
+        (second, SandboxLifecycle::Stopped),
+        (third, SandboxLifecycle::Stopped),
+    ]);
+    reconciler.tick().await;
+    wait_restore_in_flight_empty(&reconciler).await;
+    assert_eq!(restored(&reconciler), vec![first, second, first]);
+    assert!(reconciler.sink.restore_retry_calls().is_empty());
+}
+
 // =================================================================
 // G — KubeNodeGone recovery for draining nodes
 // =================================================================

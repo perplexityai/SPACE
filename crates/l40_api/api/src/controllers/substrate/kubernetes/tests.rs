@@ -11846,6 +11846,9 @@ mod kubernetes_tests {
             SubstrateError::Failed {
                 message: "failed to query K8s pod: connection refused".to_string(),
             },
+            SubstrateError::KubeApiUnavailable {
+                message: "failed to query Kubernetes pod: Kubernetes API 429".to_string(),
+            },
             SubstrateError::NotFound {
                 message: "pod not found".to_string(),
             },

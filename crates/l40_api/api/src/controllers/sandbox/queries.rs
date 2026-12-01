@@ -1205,6 +1205,17 @@ impl SandboxController {
         metric_identity: SandboxApiMetricIdentity,
         mode: SandboxCreateExecutionMode<'_>,
     ) -> Result<SandboxResponse, ControllerError> {
+        Box::pin(self.create_with_sandbox_id_unboxed(pool, actor, req, metric_identity, mode)).await
+    }
+
+    async fn create_with_sandbox_id_unboxed(
+        &self,
+        pool: &PgPool,
+        actor: &User,
+        req: &CreateSandboxRequest,
+        metric_identity: SandboxApiMetricIdentity,
+        mode: SandboxCreateExecutionMode<'_>,
+    ) -> Result<SandboxResponse, ControllerError> {
         if let Some(size_mib) = req.disk_mib {
             pplx_space_sandbox_model::sandbox_storage::validate_rootfs_mib(size_mib)
                 .map_err(|error| ControllerError::bad_request(format!("disk_mib: {error}")))?;

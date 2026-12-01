@@ -49,14 +49,46 @@ async fn user_restore_poll_backoff_carries_across_claimable_laps() {
 /// through and leaves this arm as the only thing preventing the revert.
 #[test]
 fn a_contended_wake_does_not_revert_the_row_to_suspended() {
-    assert!(
-        !wake_failure_should_revert_to_suspended(
-            Some(&SubstrateError::LockContention {
-                message: "lost race after the wake landed".to_string(),
-            }),
-            WakeDispatchStatus::NotDispatched,
-        ),
-        "reverting here orphans a live VM and invites a duplicate restore"
+    for transient_err in [
+        SubstrateError::LockContention {
+            message: "lost race after the wake landed".to_string(),
+        },
+        SubstrateError::KubeApiUnavailable {
+            message: "readiness fallback pod read throttled after restore pod creation".to_string(),
+        },
+    ] {
+        assert!(
+            !wake_failure_should_revert_to_suspended(
+                Some(&transient_err),
+                WakeDispatchStatus::NotDispatched,
+            ),
+            "reverting {transient_err:?} orphans a live pod/VM and invites a duplicate restore"
+        );
+        assert!(
+            !restore_failure_should_revert_to_suspended(
+                Some(RestoreClaim::FreshFromSuspended {
+                    restore_lease_token: Some(uuid::Uuid::now_v7()),
+                }),
+                Some(&transient_err),
+                WakeDispatchStatus::NotDispatched,
+            ),
+            "the restore wrapper delegates to the wake predicate; if this diverges \
+             one path reverts a live pod/VM the other preserved"
+        );
+    }
+
+    assert_eq!(
+        started_recovery_completion_for_result::<()>(&Err(SubstrateError::KubeApiUnavailable {
+            message: "readiness fallback pod read timed out".to_string(),
+        })),
+        None,
+        "transient kube-apiserver fallback failure must leave started recovery converging"
+    );
+    assert_eq!(
+        started_recovery_completion_for_result::<()>(&Err(SubstrateError::Unavailable {
+            message: "node capacity unavailable".to_string(),
+        })),
+        Some(StartedRecoveryCompletion::Failed),
     );
 
     // A genuinely clean failure still reverts: the restore did not take, so
@@ -70,22 +102,6 @@ fn a_contended_wake_does_not_revert_the_row_to_suspended() {
             WakeDispatchStatus::NotDispatched,
         ),
         "the exclusion list must not have swallowed the clean-failure case"
-    );
-
-    // And a fresh-from-suspended claim inherits the same answer, so the
-    // restore path cannot revert what the wake path preserved.
-    assert!(
-        !restore_failure_should_revert_to_suspended(
-            Some(RestoreClaim::FreshFromSuspended {
-                restore_lease_token: Some(uuid::Uuid::now_v7()),
-            }),
-            Some(&SubstrateError::LockContention {
-                message: "lost race after the wake landed".to_string(),
-            }),
-            WakeDispatchStatus::NotDispatched,
-        ),
-        "the restore wrapper delegates to the wake predicate; if this diverges \
-         one path reverts a live VM the other preserved"
     );
 }
 
@@ -200,8 +216,8 @@ async fn pre_wake_restore_annotation_get_503_keeps_restoring_and_releases_lease(
         .await
         .expect_err("503 restore-annotation GET fails before Wake");
     assert!(
-        matches!(&err, SubstrateError::Unavailable { message } if has_kube_api_error_marker(message)),
-        "expected Kubernetes-API Unavailable, got {err:?}"
+        matches!(&err, SubstrateError::KubeApiUnavailable { .. }),
+        "expected KubeApiUnavailable, got {err:?}"
     );
     assert_eq!(pod_gets.load(Ordering::SeqCst), 1);
 

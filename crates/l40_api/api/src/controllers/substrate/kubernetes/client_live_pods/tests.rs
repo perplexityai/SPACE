@@ -214,6 +214,10 @@ fn a_relist_replaces_the_index_when_it_completes() {
     let index = seeded([pod("a-1", a, Some("alpha"), "Running", false)]);
     let alpha = CountedIds::Exactly(vec![id("alpha")]);
     index.apply(&Event::Init);
+    assert!(
+        !index.is_watch_failing(),
+        "a healthy re-list does not mark the watch as failing"
+    );
     index.apply(&Event::InitApply(pod(
         "b-1",
         b,
@@ -260,6 +264,16 @@ fn a_cold_or_failing_reflector_answers_unknown() {
         .healthy_watch_generation(true)
         .expect("seeded ready watch is healthy");
     index.mark_watch_error();
+    assert!(index.is_watch_failing());
+    let first_error_at = index
+        .watch_failing_since()
+        .expect("watch_failing_since must record onset");
+    index.mark_watch_error();
+    assert_eq!(
+        index.watch_failing_since(),
+        Some(first_error_at),
+        "repeated watch errors must preserve continuous error onset"
+    );
     assert_eq!(
         index.count(&alpha, &exclusions, true),
         LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheStale)
@@ -272,6 +286,8 @@ fn a_cold_or_failing_reflector_answers_unknown() {
         "Pending",
         false,
     )));
+    assert!(!index.is_watch_failing());
+    assert_eq!(index.watch_failing_since(), None);
     assert_eq!(
         index.count(&alpha, &exclusions, true),
         LiveSandboxCount::Known(2),
@@ -295,8 +311,16 @@ fn a_cold_or_failing_reflector_answers_unknown() {
         .healthy_watch_generation(true)
         .expect("live Delete clears watch_failing with a bumped generation");
     assert!(gen_after_delete > gen_recovered);
-    // A re-list keeps the count untrusted until its rebuilt index is in.
+    // A healthy re-list (`Init` without a preceding error) leaves
+    // `is_watch_failing` false while `healthy_watch_generation` and `count`
+    // treat the cache as rebuilding until `InitDone`; a re-list after an error
+    // keeps `is_watch_failing` true until `InitDone`.
     index.apply(&Event::Init);
+    assert!(!index.is_watch_failing());
+    assert_eq!(index.healthy_watch_generation(true), None);
+    index.mark_watch_error();
+    index.apply(&Event::Init);
+    assert!(index.is_watch_failing());
     assert_eq!(index.healthy_watch_generation(true), None);
     index.apply(&Event::InitApply(pod(
         "c-1",
@@ -305,6 +329,7 @@ fn a_cold_or_failing_reflector_answers_unknown() {
         "Running",
         false,
     )));
+    assert!(index.is_watch_failing());
     assert_eq!(
         index.count(&alpha, &exclusions, true),
         LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheStale),
@@ -312,6 +337,7 @@ fn a_cold_or_failing_reflector_answers_unknown() {
     );
     assert_eq!(index.healthy_watch_generation(true), None);
     index.apply(&Event::InitDone);
+    assert!(!index.is_watch_failing());
     assert_eq!(
         index.count(&alpha, &exclusions, true),
         LiveSandboxCount::Known(1)

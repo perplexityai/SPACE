@@ -266,8 +266,11 @@ where
 {
     let deferral = config.defer_retry_waits.then(RetryDeferral::new);
     let recorded = deferral.clone();
-    let execution = crate::retry_deferral::scope(deferral, execution);
-    drive_claimed_operation(
+    // Heap-pin `execution` before embedding it into the driver state machines so
+    // large operation futures (`ForkSandbox`, `CreateSandbox`, `RestoreSandbox`)
+    // never blow Tokio's 2 MiB worker stack in unoptimized builds.
+    let execution = Box::pin(crate::retry_deferral::scope(deferral, execution));
+    Box::pin(drive_claimed_operation(
         store,
         claim_token,
         config,
@@ -285,7 +288,7 @@ where
             }
             result
         },
-    )
+    ))
     .await
 }
 
@@ -401,7 +404,7 @@ where
     let mut renewal = tokio::time::interval(renew_every);
     renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
     renewal.tick().await;
-    tokio::pin!(execution);
+    let mut execution = Box::pin(execution);
     let result = loop {
         tokio::select! {
             result = &mut execution => break result,

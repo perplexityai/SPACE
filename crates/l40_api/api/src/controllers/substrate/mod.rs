@@ -635,6 +635,15 @@ impl std::fmt::Display for WaitReadyTimeoutPhase {
 pub enum SubstrateError {
     #[error("{message}")]
     Unavailable { message: String },
+    /// `kube-apiserver` failed (`408`, `429`, `5xx`, or transport error)
+    /// during an uncached pre-IP readiness fallback pod read before the
+    /// sandbox had a confirmed worker endpoint. Surfaces as the same unmarked
+    /// 503 as [`Self::Unavailable`], while staying distinct from worker /
+    /// `node-mgr` transport failures so [`kubernetes::support::is_nodemgr_unreachable`],
+    /// `delete_can_skip_runtime_cleanup`, and node-client eviction exclude it
+    /// by type rather than matching message text.
+    #[error("{message}")]
+    KubeApiUnavailable { message: String },
     /// Suspend found no pod to suspend: the sandbox has no active execution,
     /// or its active execution never bound a pod. Callers outside node drain
     /// see the same 503 as [`Self::Unavailable`]. Node drain matches the type
@@ -992,7 +1001,9 @@ impl From<WaitReadyTimeoutPhase> for ControllerRetryAfterCause {
 impl From<SubstrateError> for ControllerError {
     fn from(err: SubstrateError) -> Self {
         match err {
-            SubstrateError::Unavailable { message } | SubstrateError::SandboxNoPod { message } => {
+            SubstrateError::Unavailable { message }
+            | SubstrateError::KubeApiUnavailable { message }
+            | SubstrateError::SandboxNoPod { message } => {
                 ControllerError::service_unavailable(message)
             }
             // Slots free as sandboxes stop, which nothing here can predict, so
@@ -2751,10 +2762,13 @@ impl SubstrateAdapter for Substrate {
         &self,
         request: CreateExecutionRequest<'_>,
     ) -> Result<CreateExecutionOutcome, SubstrateError> {
+        // Box the concrete substrate state machine so controller operations
+        // (`CreateSandbox`, `ForkSandbox`, HTTP creates) keep small stack
+        // frames on Tokio's 2 MiB worker threads even at `opt-level = 0`.
         match &self.inner {
-            Inner::Direct(substrate) => substrate.create_execution(request).await,
+            Inner::Direct(substrate) => Box::pin(substrate.create_execution(request)).await,
             #[cfg(feature = "kubernetes")]
-            Inner::Kubernetes(substrate) => substrate.create_execution(request).await,
+            Inner::Kubernetes(substrate) => Box::pin(substrate.create_execution(request)).await,
         }
     }
 
@@ -2851,14 +2865,12 @@ impl SubstrateAdapter for Substrate {
     ) -> Result<ExecutionActivation, SubstrateError> {
         match &self.inner {
             Inner::Direct(substrate) => {
-                substrate
-                    .start_execution(metric_identity, sandbox_id, options, charge)
+                Box::pin(substrate.start_execution(metric_identity, sandbox_id, options, charge))
                     .await
             }
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(substrate) => {
-                substrate
-                    .start_execution(metric_identity, sandbox_id, options, charge)
+                Box::pin(substrate.start_execution(metric_identity, sandbox_id, options, charge))
                     .await
             }
         }
@@ -2873,14 +2885,12 @@ impl SubstrateAdapter for Substrate {
     ) -> Result<ActivationCompletion, SubstrateError> {
         match &self.inner {
             Inner::Direct(substrate) => {
-                substrate
-                    .restore_execution(metric_identity, sandbox_id, options, charge)
+                Box::pin(substrate.restore_execution(metric_identity, sandbox_id, options, charge))
                     .await
             }
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(substrate) => {
-                substrate
-                    .restore_execution(metric_identity, sandbox_id, options, charge)
+                Box::pin(substrate.restore_execution(metric_identity, sandbox_id, options, charge))
                     .await
             }
         }
@@ -2914,11 +2924,19 @@ impl SubstrateAdapter for Substrate {
         // `suspend_execution` that method resolution would pick instead.
         match &self.inner {
             Inner::Direct(substrate) => {
-                SubstrateAdapter::suspend_execution(substrate.as_ref(), sandbox_id).await
+                Box::pin(SubstrateAdapter::suspend_execution(
+                    substrate.as_ref(),
+                    sandbox_id,
+                ))
+                .await
             }
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(substrate) => {
-                SubstrateAdapter::suspend_execution(substrate.as_ref(), sandbox_id).await
+                Box::pin(SubstrateAdapter::suspend_execution(
+                    substrate.as_ref(),
+                    sandbox_id,
+                ))
+                .await
             }
         }
     }
@@ -2933,15 +2951,25 @@ impl SubstrateAdapter for Substrate {
     ) -> Result<ExecutionActivation, SubstrateError> {
         match &self.inner {
             Inner::Direct(substrate) => {
-                substrate
-                    .wake_execution(metric_identity, sandbox, timeout, wake_activity, charge)
-                    .await
+                Box::pin(substrate.wake_execution(
+                    metric_identity,
+                    sandbox,
+                    timeout,
+                    wake_activity,
+                    charge,
+                ))
+                .await
             }
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(substrate) => {
-                substrate
-                    .wake_execution(metric_identity, sandbox, timeout, wake_activity, charge)
-                    .await
+                Box::pin(substrate.wake_execution(
+                    metric_identity,
+                    sandbox,
+                    timeout,
+                    wake_activity,
+                    charge,
+                ))
+                .await
             }
         }
     }
@@ -3065,9 +3093,11 @@ impl SubstrateAdapter for Substrate {
         request: &PooledExecutionClaimRequest<'_>,
     ) -> Result<PooledExecutionClaimAttempt, ControllerError> {
         match &self.inner {
-            Inner::Direct(substrate) => substrate.claim_pooled_execution(request).await,
+            Inner::Direct(substrate) => Box::pin(substrate.claim_pooled_execution(request)).await,
             #[cfg(feature = "kubernetes")]
-            Inner::Kubernetes(substrate) => substrate.claim_pooled_execution(request).await,
+            Inner::Kubernetes(substrate) => {
+                Box::pin(substrate.claim_pooled_execution(request)).await
+            }
         }
     }
 
@@ -3213,29 +3243,27 @@ impl SubstrateAdapter for Substrate {
     ) -> Result<(), ControllerError> {
         match &self.inner {
             Inner::Direct(substrate) => {
-                substrate
-                    .prepare_pooled_execution(
-                        metric_identity,
-                        request,
-                        claim,
-                        policy,
-                        wait_until_ready,
-                        timeout,
-                    )
-                    .await
+                Box::pin(substrate.prepare_pooled_execution(
+                    metric_identity,
+                    request,
+                    claim,
+                    policy,
+                    wait_until_ready,
+                    timeout,
+                ))
+                .await
             }
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(substrate) => {
-                substrate
-                    .prepare_pooled_execution(
-                        metric_identity,
-                        request,
-                        claim,
-                        policy,
-                        wait_until_ready,
-                        timeout,
-                    )
-                    .await
+                Box::pin(substrate.prepare_pooled_execution(
+                    metric_identity,
+                    request,
+                    claim,
+                    policy,
+                    wait_until_ready,
+                    timeout,
+                ))
+                .await
             }
         }
     }

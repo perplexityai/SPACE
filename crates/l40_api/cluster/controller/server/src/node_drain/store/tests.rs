@@ -84,6 +84,23 @@ fn pending_restore_source_defers_to_the_next_sweep() {
     };
     assert_eq!(detail, "restore source is not yet portable");
     assert_eq!(wait_phase, None);
+
+    let kube_unavailable = SubstrateError::KubeApiUnavailable {
+        message: "Kubernetes API readiness fallback pod read failed: 429".to_string(),
+    };
+    for target in [
+        SandboxLifecycle::Started,
+        SandboxLifecycle::Paused,
+        SandboxLifecycle::Stopped,
+    ] {
+        assert!(
+            matches!(
+                converging_restore_outcome(&kube_unavailable, target),
+                Some(RestoreOutcome::Deferred)
+            ),
+            "transient kube-apiserver fallback failure must defer {target} evacuation restore without recording RestoreFailed"
+        );
+    }
 }
 
 /// The snapshot-ready `LISTEN` connection must carry TCP keepalive +

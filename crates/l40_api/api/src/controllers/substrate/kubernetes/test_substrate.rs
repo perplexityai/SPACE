@@ -188,7 +188,7 @@ pub(super) fn assemble_substrate(
 #[cfg(test)]
 pub(super) struct PodCacheFeed {
     writer: sandbox_pod_view::SandboxPodWriter,
-    events_tx: tokio::sync::broadcast::Sender<String>,
+    events_tx: tokio::sync::broadcast::Sender<pod_reflector::PodEventSignal>,
     subscribed: Arc<tokio::sync::Notify>,
     ready: pod_reflector::ReflectorReady,
 }
@@ -203,24 +203,28 @@ impl PodCacheFeed {
         let view = SandboxPodView::from(pod);
         let name = view.name().to_string();
         self.writer.apply_watcher_event(&Event::Apply(view));
-        let _ = self.events_tx.send(name);
+        let _ = self
+            .events_tx
+            .send(pod_reflector::PodEventSignal::Pod(name));
     }
 
     pub(super) fn mark_watch_error(&self) {
         self.writer.mark_watch_error();
-        let _ = self.events_tx.send(String::new());
+        let _ = self
+            .events_tx
+            .send(pod_reflector::PodEventSignal::CacheDegraded);
     }
 
     pub(super) fn start_relist(&mut self) {
         self.writer.apply_watcher_event(&Event::Init);
-        let _ = self.events_tx.send(String::new());
+        let _ = self
+            .events_tx
+            .send(pod_reflector::PodEventSignal::CacheDegraded);
     }
 
     pub(super) fn relist_apply(&mut self, pod: Pod) {
         let view = SandboxPodView::from(pod);
-        let name = view.name().to_string();
         self.writer.apply_watcher_event(&Event::InitApply(view));
-        let _ = self.events_tx.send(name);
     }
 
     pub(super) fn finish_relist(&mut self) {
@@ -228,7 +232,7 @@ impl PodCacheFeed {
         if !self.ready.is_ready() {
             self.ready.mark_ready();
         }
-        let _ = self.events_tx.send(String::new());
+        let _ = self.events_tx.send(pod_reflector::PodEventSignal::Relisted);
     }
 }
 

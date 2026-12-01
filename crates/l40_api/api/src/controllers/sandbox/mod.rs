@@ -679,6 +679,7 @@ fn reconnect_error_outcome(
         // returns `NodeDeleteNotAdmitted`, so a wake never sees either; they
         // share `Unavailable`'s arm, as they share its 503.
         SubstrateError::Unavailable { .. }
+        | SubstrateError::KubeApiUnavailable { .. }
         | SubstrateError::SandboxNoPod { .. }
         | SubstrateError::Unschedulable { .. }
         | SubstrateError::NodeDeleteNotAdmitted { .. } => (

@@ -567,15 +567,25 @@ fn a_lost_lock_race_reaches_the_surface_as_a_marked_retryable_503() {
         "the SQLSTATE leaked into the response: {contended}"
     );
 
-    // The other direction: a genuine fleet 503 must not be mistaken for a
-    // lock race, or the translators would attribute an out-of-capacity
-    // rejection to Postgres.
-    let fleet: ControllerError = SubstrateError::Unavailable {
-        message: "no worker has capacity".to_string(),
+    // The other direction: unmarked 503 variants (`Unavailable` and
+    // `KubeApiUnavailable`) must not be mistaken for a lock race or carry a
+    // capacity `Retry-After` header.
+    for unmarked_503 in [
+        SubstrateError::Unavailable {
+            message: "no worker has capacity".to_string(),
+        },
+        SubstrateError::KubeApiUnavailable {
+            message: "Kubernetes API readiness fallback pod read failed: 429".to_string(),
+        },
+    ] {
+        let controller_err: ControllerError = unmarked_503.into();
+        assert_eq!(
+            controller_err.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(!controller_err.is_lock_contention());
+        assert!(controller_err.retry_after_header().is_none());
     }
-    .into();
-    assert_eq!(fleet.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!fleet.is_lock_contention());
 
     let failed: ControllerError = SubstrateError::Failed {
         message: "failed to parse sandbox execution lifecycle".to_string(),
