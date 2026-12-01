@@ -11,6 +11,7 @@ use std::time::Duration;
 use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_cluster_pool::ClaimedSlotBindSource;
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, insert_ready_worker_node, pg_test_db_with_max_connections,
 };
@@ -18,7 +19,7 @@ use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::action_stamp::{
-    ActionStamp, stamp_action_lifecycle, stamp_pooled_post_wake,
+    ActionStamp, StartSubstrate, stamp_action_lifecycle, stamp_pooled_post_wake,
 };
 use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
 use pplx_space_sandbox_store::{
@@ -245,7 +246,7 @@ async fn failed_projection_decides_on_the_row_committed_while_it_waits() -> Test
 /// The concurrent writer that commits while the `present: false` delete waits.
 #[derive(Clone, Copy, Debug)]
 enum AbsentStoppedRace {
-    /// A start claimed the row: it is no longer `stopped`.
+    /// A start stamped the row `started`: it is no longer `stopped`.
     Start,
     /// The row was released from its node: the stop pin naming its
     /// already-durable disk is committed.
@@ -269,12 +270,15 @@ impl AbsentStoppedRace {
         let holder = &mut **holder;
         match self {
             Self::Start => {
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET lifecycle = 'starting' WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(&mut *holder)
-                .await?;
+                if !stamp_action_lifecycle(
+                    &mut *holder,
+                    sandbox_id,
+                    ActionStamp::Start(StartSubstrate::LeavesSuspended),
+                )
+                .await?
+                {
+                    return Err(format!("{self:?}: the start stamp was refused").into());
+                }
             }
             Self::Release => {
                 set_current_local_artifact(
@@ -400,7 +404,7 @@ async fn absent_delete_outcome(pool: &PgPool, sandbox_id: SandboxId) -> TestResu
 
 /// A `present: false` report for a stopped row reaches it while another writer
 /// holds it. The delete decides on what that writer commits: a row a start
-/// claimed survives with its storage location live, a row whose stop pin was
+/// stamped survives with its storage location live, a row whose stop pin was
 /// committed over an already-durable disk is spared the same way, and a row
 /// that is still `stopped` and unpinned is deleted and its location detached.
 /// A pin committed together with its catalog rows isn't spared, but the
@@ -479,8 +483,8 @@ async fn absent_stopped_delete_decides_on_the_row_committed_while_it_waits() -> 
     Ok(())
 }
 
-/// A `paused` Kubernetes row on `node_id` with an active running execution and
-/// a newer ready full snapshot: eligible for `recover_orphan_to_suspended`
+/// A `paused` Kubernetes row a warm pool adopted onto `node_id`, with the
+/// claimed pod's running execution and a newer ready full snapshot: eligible for `recover_orphan_to_suspended`
 /// until `node_id` publishes an observed copy.
 async fn insert_recoverable_orphan_k8s_sandbox(
     pool: &PgPool,
@@ -488,40 +492,38 @@ async fn insert_recoverable_orphan_k8s_sandbox(
 ) -> TestResult<(SandboxId, String)> {
     let sandbox_id = insert_k8s_sandbox(pool, node_id, "paused").await?;
     let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, state, active, created_at
-         )
-         VALUES ($1, 1, $2, 'sandboxes', 'running', TRUE, NOW() - INTERVAL '1 hour')"
-    ))
-    .bind(sandbox_id)
-    .bind(&pod_name)
-    .execute(pool)
-    .await?;
-    let snapshot_id = uuid::Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, org_id, type, state, timestamp
-         )
-         VALUES (
-             $1, $2, '00000000-0000-0000-0000-000000000001',
-             'full', 'ready', NOW() + INTERVAL '1 minute'
-         )"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
-    pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location(
-        pool,
+    // The claimed warm-pool pod becomes the sandbox's first generation; the
+    // slot's read of it had no UID yet.
+    pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        &ClaimedSlotBindSource {
+            pod_name: pod_name.clone(),
+            pod_namespace: "sandboxes".to_owned(),
+            pod_uid: None,
+            pod_ip: None,
+            k8s_node_name: None,
+        },
         uuid::Uuid::now_v7(),
-        SnapshotId::from_uuid(snapshot_id),
-        &format!("s3://synthetic-bucket/{snapshot_id}"),
-        OrgId::from_uuid(SEED_ORG_ID),
     )
-    .await?
-    .then_some(())
-    .ok_or("the fork-copy location attaches")?;
+    .await?;
+    let snapshot_id = SnapshotId::new();
+    let mut tx = pool.begin().await?;
+    pplx_space_snapshot_store::insert(
+        &mut *tx,
+        &NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            SnapshotKind::Full,
+            SnapshotState::Ready,
+            OrgId::from_uuid(SEED_ORG_ID),
+            ExactStorageUri::parse(&format!(
+                "s3://synthetic-bucket/{snapshot_id}?region=us-east-1"
+            ))?,
+        ),
+    )
+    .await?;
+    tx.commit().await?;
     Ok((sandbox_id, pod_name))
 }
 

@@ -192,11 +192,19 @@ async fn a_route_refresh_refuses_a_sandbox_that_started_restoring()
     crate::tests::insert_data_plane_session(pool, &session_id, sandbox_id).await?;
     let first = route_rows::fetch_route_row(&Db::from(pool.clone()), &session_id, None).await?;
     assert_eq!(first.sandbox_lifecycle, SandboxLifecycle::Started);
-    // A same-node suspend and restore commit after that read.
-    sqlx::query("UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1")
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
+    // A same-node suspend and restore commit after that read. The `Suspend`
+    // stamp (the Direct substrate's commit of a suspend) stands in for the
+    // Kubernetes suspend's claim and finalize: the route read looks only at
+    // the row's lifecycle and placement.
+    sandbox_store::action_stamp::stamp_action_lifecycle(
+        pool,
+        sandbox_id,
+        sandbox_store::action_stamp::ActionStamp::Suspend,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the started sandbox suspends")?;
+    claim_restore(pool, sandbox_id).await?;
 
     let refreshed = route_rows::update_route_row(
         &Db::from(pool.clone()),
@@ -227,42 +235,163 @@ async fn a_route_refresh_refuses_a_sandbox_that_started_restoring()
     Ok(())
 }
 
-/// Rest a sandbox in `lifecycle` with no node, as a pause, stop or suspend
-/// leaves it, with only an operation of `kind` in `state` for it, if any.
+/// Insert `sandbox_id` as a pooled sandbox of `managed_by` on `node_id` and
+/// resume it to `started`.
+async fn insert_started_sandbox(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    managed_by: pplx_space_node_model::SubstrateKind,
+) -> pplx_space_test_env::TestResult {
+    use std::collections::BTreeMap;
+    let mut conn = pool.acquire().await?;
+    sandbox_store::insert_pooled(
+        &mut *conn,
+        &sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(
+                pplx_space_db_test_fixtures::SEED_USER_ID,
+            ),
+            org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: managed_by.as_str(),
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        Some(node_id),
+    )
+    .await?;
+    sandbox_store::action_stamp::stamp_action_lifecycle(
+        &mut *conn,
+        sandbox_id,
+        sandbox_store::action_stamp::ActionStamp::Resume,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the pooled sandbox resumes to started")?;
+    Ok(())
+}
+
+/// Claim a user restore of the `suspended` `sandbox_id`, moving it to
+/// `restoring`.
+async fn claim_restore(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+) -> pplx_space_test_env::TestResult {
+    sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 60, Uuid::now_v7(), 0, None)
+        .await?
+        .ok_or("the suspended sandbox claims a restore")?;
+    Ok(())
+}
+
+/// The claim token [`rest_sandbox`] claims a `running` or `succeeded`
+/// operation under.
+const OPERATION_CLAIM_TOKEN: &str = "synthetic-claim";
+
+/// Rest the `started` `sandbox_id` placed on its node in `lifecycle` with no
+/// node, as a pause, stop or suspend whose pod was torn down leaves it, with
+/// only an operation of `kind` in `state` for it, if any. Returns that
+/// operation.
 async fn rest_sandbox(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     lifecycle: SandboxLifecycle,
     operation: Option<(&str, &str)>,
-) -> Result<(), sqlx::Error> {
-    use pplx_space_sql_locator::sql;
-    let target_id = pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string();
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = $2, placement = 'unplaced', active_node_id = NULL, target_node_id = NULL
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(lifecycle.as_str())
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!("DELETE FROM public_operations WHERE target_id = $1"))
-        .bind(&target_id)
-        .execute(pool)
-        .await?;
-    if let Some((kind, state)) = operation {
-        sqlx::query(sql!(
-            "INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state)
-             VALUES ($1, $2, $3, 'sandbox', $4, $5)"
-        ))
-        .bind(uuid::Uuid::now_v7())
-        .bind(pplx_space_db_test_fixtures::SEED_ORG_ID)
-        .bind(kind)
-        .bind(&target_id)
-        .bind(state)
-        .execute(pool)
-        .await?;
+) -> pplx_space_test_env::TestResult<Option<pplx_space_public_api::OperationId>> {
+    use sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use sandbox_store::pod_tracking::unplace_after_pod_teardown;
+    let mut conn = pool.acquire().await?;
+    // A pod teardown unplaces any row but a stopped one, so a dormant row
+    // stops or pauses after it and suspends before it. The `Suspend` stamp
+    // (the Direct substrate's commit of a suspend) stands in for a Kubernetes
+    // suspend's claim and finalize: the route reads look only at the row's
+    // lifecycle and placement.
+    let (before_unplace, after_unplace) = match lifecycle {
+        SandboxLifecycle::Started => (None, None),
+        SandboxLifecycle::Suspended | SandboxLifecycle::Restoring => {
+            (Some(ActionStamp::Suspend), None)
+        }
+        SandboxLifecycle::Stopped => (None, Some(ActionStamp::Stop)),
+        SandboxLifecycle::Paused => (None, Some(ActionStamp::Pause)),
+        other => return Err(format!("no rest chain for {other:?}").into()),
+    };
+    if let Some(stamp) = before_unplace {
+        stamp_action_lifecycle(&mut *conn, sandbox_id, stamp)
+            .await?
+            .then_some(())
+            .ok_or("the sandbox takes its pre-teardown lifecycle")?;
     }
+    unplace_after_pod_teardown(&mut *conn, sandbox_id)
+        .await?
+        .then_some(())
+        .ok_or("the sandbox unplaces")?;
+    if let Some(stamp) = after_unplace {
+        stamp_action_lifecycle(&mut *conn, sandbox_id, stamp)
+            .await?
+            .then_some(())
+            .ok_or("the sandbox takes its resting lifecycle")?;
+    }
+    if lifecycle == SandboxLifecycle::Restoring {
+        claim_restore(pool, sandbox_id).await?;
+    }
+    let Some((kind, state)) = operation else {
+        return Ok(None);
+    };
+    use pplx_space_public_operation_store::operations;
+    let operation_id = pplx_space_public_api::OperationId::new();
+    let target_id = pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string();
+    operations::insert(
+        pool,
+        operations::NewOperation {
+            operation_id,
+            org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            actor_user_id: None,
+            api_product: "native",
+            kind: kind.parse()?,
+            target_type: Some(&pplx_space_public_api::OperationTargetType::Sandbox),
+            target_id: Some(&target_id),
+            payload_json: serde_json::json!({}),
+            gc_after_days: 7,
+            traceparent: None,
+        },
+    )
+    .await?;
+    if state != "queued" {
+        operations::claim_created(&mut *conn, operation_id, OPERATION_CLAIM_TOKEN).await?;
+    }
+    if state == "succeeded" {
+        complete_operation(pool, operation_id).await?;
+    } else if state != "queued" && state != "running" {
+        return Err(format!("no operation chain to {state}").into());
+    }
+    Ok(Some(operation_id))
+}
+
+/// Record the operation [`rest_sandbox`] claimed succeeded.
+async fn complete_operation(
+    pool: &sqlx::PgPool,
+    operation_id: pplx_space_public_api::OperationId,
+) -> pplx_space_test_env::TestResult {
+    pplx_space_public_operation_store::operations::complete_claimed(
+        pool,
+        operation_id,
+        OPERATION_CLAIM_TOKEN,
+        "synthetic completion",
+        serde_json::json!({}),
+    )
+    .await?
+    .then_some(())
+    .ok_or("the claimed operation completes")?;
     Ok(())
 }
 
@@ -273,24 +402,29 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = &db.pool;
     let node_id = NodeId::new();
-    let sandbox_id = SandboxId::new();
     let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
     crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.46").await?;
-    crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
+    // Each case rests its own sandbox, started on the node until it rests.
+    let rested = |lifecycle: SandboxLifecycle, operation: Option<(&'static str, &'static str)>| async move {
+        let sandbox_id = SandboxId::new();
+        crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
+        rest_sandbox(pool, sandbox_id, lifecycle, operation).await?;
+        pplx_space_test_env::TestResult::Ok(sandbox_id)
+    };
 
     assert_eq!(
         route_at_rest(&Db::from(pool.clone()), org_id, SandboxId::new()).await,
         None
     );
     for lifecycle in [Restoring, Started] {
-        rest_sandbox(pool, sandbox_id, lifecycle, None).await?;
+        let sandbox_id = rested(lifecycle, None).await?;
         assert_eq!(
             route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
             None,
             "{lifecycle:?}"
         );
     }
-    rest_sandbox(pool, sandbox_id, Suspended, None).await?;
+    let sandbox_id = rested(Suspended, None).await?;
     assert_eq!(
         route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
         Some(Suspended)
@@ -301,7 +435,7 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
         ("running", None),
         ("succeeded", Some(Suspended)),
     ] {
-        rest_sandbox(pool, sandbox_id, Suspended, Some(("wake_sandbox", state))).await?;
+        let sandbox_id = rested(Suspended, Some(("wake_sandbox", state))).await?;
         assert_eq!(
             route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
             at_rest,
@@ -319,7 +453,7 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
         (Paused, "resume_sandbox"),
         (Suspended, "wake_sandbox"),
     ] {
-        rest_sandbox(pool, sandbox_id, lifecycle, Some((kind, "queued"))).await?;
+        let sandbox_id = rested(lifecycle, Some((kind, "queued"))).await?;
         assert_eq!(
             route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
             None,
@@ -327,7 +461,7 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
         );
     }
     // An operation that leaves it at rest gives it no node.
-    rest_sandbox(pool, sandbox_id, Stopped, Some(("stop_sandbox", "queued"))).await?;
+    let sandbox_id = rested(Stopped, Some(("stop_sandbox", "queued"))).await?;
     assert_eq!(
         route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
         Some(Stopped)
@@ -341,7 +475,6 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
 #[tokio::test]
 async fn a_wake_finishing_after_the_route_row_was_read_leaves_the_route_retryable()
 -> pplx_space_db_test_fixtures::TestDbResult<()> {
-    use pplx_space_sql_locator::sql;
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = &db.pool;
     let node_id = NodeId::new();
@@ -350,7 +483,7 @@ async fn a_wake_finishing_after_the_route_row_was_read_leaves_the_route_retryabl
     crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.47").await?;
     crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
     crate::tests::insert_data_plane_session(pool, &session_id, sandbox_id).await?;
-    rest_sandbox(
+    let wake = rest_sandbox(
         pool,
         sandbox_id,
         SandboxLifecycle::Suspended,
@@ -360,22 +493,19 @@ async fn a_wake_finishing_after_the_route_row_was_read_leaves_the_route_retryabl
     let row = route_rows::fetch_route_row(&Db::from(pool.clone()), &session_id, None).await?;
     assert_eq!(row.sandbox_lifecycle, SandboxLifecycle::Suspended);
 
-    // The wake places the sandbox and succeeds.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'started', placement = 'placed', active_node_id = $2, target_node_id = $2
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
+    // The wake restores the sandbox onto the node and succeeds.
+    claim_restore(pool, sandbox_id).await?;
+    sandbox_store::wake::record_pod_node_placement(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        node_id,
+    )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE public_operations SET state = 'succeeded' WHERE target_id = $1"
-    ))
-    .bind(pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string())
-    .execute(pool)
-    .await?;
+    sandbox_store::wake::complete_wake(pool, sandbox_id, true)
+        .await?
+        .then_some(())
+        .ok_or("the restoring sandbox completes its wake")?;
+    complete_operation(pool, wake.ok_or("the rested sandbox has its wake")?).await?;
 
     assert_eq!(
         route_at_rest(&Db::from(pool.clone()), row.org_id, row.sandbox_id).await,
@@ -483,13 +613,36 @@ async fn accept_direct_route(
     Ok(())
 }
 
-/// Register a ready worker node at `address`, managed by `managed_by`.
+/// Register a ready worker node at `address`, managed by `managed_by`: a
+/// Kubernetes node as the node sync registers it, a Direct one through the
+/// registry.
 async fn register_ready_worker(
     pool: &sqlx::PgPool,
     node_id: NodeId,
     address: &str,
     managed_by: pplx_space_node_model::SubstrateKind,
 ) -> pplx_space_test_env::TestResult {
+    if managed_by == pplx_space_node_model::SubstrateKind::Kubernetes {
+        if !pplx_space_node_registration_store::register_k8s_node(
+            &mut *pool.acquire().await?,
+            pplx_space_node_registration_store::K8sNodeRegistration {
+                node_id,
+                name: &node_id.to_string(),
+                uid: &format!("uid-{node_id}"),
+                role: pplx_space_node_model::NodeRole::Worker,
+                address: Some(address),
+                state: "ready",
+                manage_state: true,
+                instance_id: None,
+            },
+            |_| {},
+        )
+        .await?
+        {
+            return Err(format!("node {node_id} did not register").into());
+        }
+        return Ok(());
+    }
     pplx_space_node_registration_store::direct::registry::register_node(
         pool,
         node_id,
@@ -513,7 +666,6 @@ async fn register_ready_worker(
 async fn a_service_route_reset_is_fenced_by_the_current_route_generation()
 -> pplx_space_db_test_fixtures::TestDbResult<()> {
     use pplx_space_node_model::SubstrateKind;
-    use pplx_space_sql_locator::sql;
     const PORT: u16 = 8080;
     const GENERATION: i64 = 3;
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -531,23 +683,7 @@ async fn a_service_route_reset_is_fenced_by_the_current_route_generation()
             let node_id = NodeId::new();
             let sandbox_id = SandboxId::new();
             register_ready_worker(pool, node_id, "10.0.0.48", substrate).await?;
-            sqlx::query(sql!(
-                "INSERT INTO sandboxes (
-                     id, user_id, org_id, managed_by, lifecycle, placement,
-                     active_node_id, target_node_id, network_policy_generation
-                 )
-                 VALUES (
-                     $1,
-                     '00000000-0000-0000-0000-000000000010',
-                     '00000000-0000-0000-0000-000000000001',
-                     $2, 'started', 'placed', $3, $3, 1
-                 )"
-            ))
-            .bind(sandbox_id)
-            .bind(substrate)
-            .bind(node_id)
-            .execute(pool)
-            .await?;
+            insert_started_sandbox(pool, sandbox_id, node_id, substrate).await?;
             match substrate {
                 SubstrateKind::Kubernetes => {
                     crate::tests::insert_active_execution(
@@ -629,15 +765,22 @@ async fn a_service_route_reset_is_fenced_by_the_current_route_generation()
                 expected_exposure,
                 "{case}"
             );
-            let queued: i64 = sqlx::query_scalar(sql!(
-                "SELECT COUNT(*) FROM node_reconcile_queue
-                 WHERE node_id = $1 AND element = $2"
-            ))
-            .bind(node_id)
-            .bind(sandbox_id.to_string())
-            .fetch_one(pool)
-            .await?;
-            assert_eq!(queued, i64::from(reset), "{case}");
+            // The case's node is new and only the reset queues refs on it, so
+            // every ref it holds is live, unclaimed and due: a claim of the
+            // node's refs returns them all.
+            let element = sandbox_id.to_string();
+            let queued = pplx_space_cluster_trigger_queue::ref_claims::claim_node_refs(
+                pool,
+                node_id,
+                i64::MAX,
+                i64::from(i32::MAX),
+                "synthetic-reconciler",
+            )
+            .await?
+            .into_iter()
+            .filter(|queued| queued.element.as_deref() == Some(element.as_str()))
+            .count();
+            assert_eq!(queued, usize::from(reset), "{case}");
         }
     }
     Ok(())
@@ -671,7 +814,6 @@ impl crate::ingress_activation::IngressActivation for QueuingOwner {
 #[tokio::test(flavor = "current_thread")]
 async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
 -> pplx_space_test_env::TestResult {
-    use pplx_space_sql_locator::sql;
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
@@ -710,16 +852,16 @@ async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
     ] {
         let sandbox_id = SandboxId::new();
         let session_id = format!("term_{}", uuid::Uuid::now_v7());
-        crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
+        let managed_by = match case {
+            Row::DirectSuspended | Row::DirectStarted => {
+                pplx_space_node_model::SubstrateKind::Space
+            }
+            Row::KubernetesSuspended => pplx_space_node_model::SubstrateKind::Kubernetes,
+        };
+        insert_started_sandbox(pool, sandbox_id, node_id, managed_by).await?;
         crate::tests::insert_data_plane_session(pool, &session_id, sandbox_id).await?;
         match case {
             Row::DirectSuspended | Row::DirectStarted => {
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET managed_by = 'space' WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(pool)
-                .await?;
                 accept_direct_route(pool, sandbox_id, node_id, 3, 3).await?;
             }
             Row::KubernetesSuspended => {

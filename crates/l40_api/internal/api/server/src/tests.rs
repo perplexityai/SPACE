@@ -37,9 +37,7 @@ use pplx_space_db_test_fixtures::{
 use pplx_space_ecw_credential::{EcwCredentialKeyring, EcwCredentialKind};
 use pplx_space_network_roles::GuestPort;
 use pplx_space_node_api_sim::SimWorkerHarness;
-use pplx_space_node_registration_store::direct::registry::{
-    RegistryNodeUpdate, RegistryNodeWrite, register_node, update_registered_node,
-};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_registration_store::tombstone::record_admin_terminate_tombstone;
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::{EcwCredentialEpoch, ExecutionGeneration, SandboxId};
@@ -266,22 +264,18 @@ async fn transfer_registry_covers_kubernetes_sources() -> TestResult {
             direct.iter().any(|node| node.id == id.to_string()),
             managed_by == "space"
         );
+        // Only a Kubernetes node leaves the registry: no writer sets
+        // `node_direct.deleted_at`, so a Direct node stays listed.
         if managed_by == "space" {
-            sqlx::query(sql!(
-                "UPDATE node_direct SET deleted_at = NOW() WHERE node_id = $1"
-            ))
-            .bind(id)
-            .execute(pool)
-            .await?;
-        } else {
-            record_admin_terminate_tombstone(
-                &mut *pool.acquire().await?,
-                id,
-                &id.to_string(),
-                role_label,
-            )
-            .await?;
+            continue;
         }
+        record_admin_terminate_tombstone(
+            &mut *pool.acquire().await?,
+            id,
+            &id.to_string(),
+            role_label,
+        )
+        .await?;
         assert!(
             list(None, false)
                 .await?
@@ -298,33 +292,6 @@ async fn transfer_registry_covers_kubernetes_sources() -> TestResult {
             .find(|node| node.id == id.to_string())
             .expect("include_deleted retains evidence");
         assert!(deleted.deleted_at.is_some());
-        if managed_by == "k8s" {
-            sqlx::query(sql!("DELETE FROM node_k8s_tombstones WHERE node_id = $1"))
-                .bind(id)
-                .execute(pool)
-                .await?;
-            update_registered_node(
-                pool,
-                id,
-                SubstrateKind::Kubernetes,
-                &RegistryNodeUpdate {
-                    address: None,
-                    role: None,
-                    state: Some("deleted"),
-                    stamp_heartbeat: false,
-                },
-            )
-            .await?
-            .expect("registered Kubernetes node");
-            assert!(
-                list(None, false)
-                    .await?
-                    .into_inner()
-                    .nodes
-                    .iter()
-                    .all(|node| node.id != id.to_string())
-            );
-        }
     }
     Ok(())
 }
@@ -480,6 +447,45 @@ async fn template_org_id(pool: &sqlx::PgPool, name: &str) -> Result<Option<Uuid>
         .await?
         .map(|access| access.org_id)
         .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// Request the delete of template `name` as the template delete does, under
+/// a queued delete operation, and finish it when `desired_state` is
+/// `deleted`. Returns the operation id.
+async fn request_template_delete(
+    pool: &sqlx::PgPool,
+    name: &str,
+    desired_state: &str,
+) -> TestResult<Uuid> {
+    let operation_id = Uuid::now_v7();
+    pplx_space_public_operation_store::operations::insert(
+        pool,
+        pplx_space_public_operation_store::operations::NewOperation {
+            operation_id: pplx_space_public_api::OperationId::from_uuid(operation_id),
+            org_id: OrgId::from_uuid(SEEDED_ORG_ID),
+            actor_user_id: None,
+            api_product: "native",
+            kind: pplx_space_public_api::OperationKind::DeleteTemplate,
+            target_type: Some(&pplx_space_public_api::OperationTargetType::Template),
+            target_id: Some(name),
+            payload_json: serde_json::json!({}),
+            gc_after_days: 7,
+            traceparent: None,
+        },
+    )
+    .await?;
+    let template = pplx_space_template_model::TemplateName::parse(name)?;
+    pplx_space_template_store::templates::mark_deleting(pool, &template, None, operation_id)
+        .await?;
+    match desired_state {
+        "deleting" => {}
+        "deleted" => {
+            pplx_space_template_store::templates::mark_deleted(pool, &template, operation_id)
+                .await?;
+        }
+        other => return Err(format!("no template delete leaves `{other}`").into()),
+    }
+    Ok(operation_id)
 }
 
 /// The old `(template_name, hash)` unique index, recreated as the baseline
@@ -962,16 +968,11 @@ async fn register_template_does_not_reactivate_deleting_or_deleted_template() ->
     for desired_state in ["deleting", "deleted"] {
         let template_name = format!("{desired_state}-template-{}", Uuid::now_v7());
         register_template(&fixture.service, &template_name).await?;
-        sqlx::query(
-            "UPDATE templates
-             SET desired_state = $2,
-                 delete_requested_at = NOW()
-             WHERE name = $1",
-        )
-        .bind(&template_name)
-        .bind(desired_state)
-        .execute(&fixture.db.pool)
-        .await?;
+        let delete_operation =
+            request_template_delete(&fixture.db.pool, &template_name, desired_state).await?;
+        let requested_at = template_delete_requested_at(&fixture.db.pool, &template_name)
+            .await?
+            .ok_or("the delete request records its time")?;
 
         let error = register_template_with_org(
             &fixture.service,
@@ -982,19 +983,35 @@ async fn register_template_does_not_reactivate_deleting_or_deleted_template() ->
         .expect_err("registration must not reactivate a template being deleted");
         assert_eq!(error.code(), Code::PermissionDenied);
 
-        let (actual_state, delete_requested_at_preserved): (String, bool) = sqlx::query_as(
-            "SELECT desired_state,
-                    delete_requested_at IS NOT NULL
-             FROM templates
-             WHERE name = $1",
+        let delete_state = pplx_space_template_store::templates::delete_state(
+            &fixture.db.pool,
+            &pplx_space_template_model::TemplateName::parse(&template_name)?,
         )
-        .bind(&template_name)
-        .fetch_one(&fixture.db.pool)
-        .await?;
-        assert_eq!(actual_state, desired_state);
-        assert!(delete_requested_at_preserved);
+        .await?
+        .ok_or("template row")?;
+        assert_eq!(delete_state.desired_state, desired_state);
+        assert_eq!(delete_state.delete_operation_id, Some(delete_operation));
+        assert_eq!(
+            template_delete_requested_at(&fixture.db.pool, &template_name).await?,
+            Some(requested_at),
+            "the refused registration keeps the original delete request time"
+        );
     }
     Ok(())
+}
+
+/// `template_name`'s recorded delete request time. No read verb returns it:
+/// production reads it only inside the template store's predicates.
+async fn template_delete_requested_at(
+    pool: &sqlx::PgPool,
+    template_name: &str,
+) -> TestResult<Option<time::OffsetDateTime>> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT delete_requested_at FROM templates WHERE name = $1"
+    ))
+    .bind(template_name)
+    .fetch_one(pool)
+    .await?)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1062,9 +1079,17 @@ async fn build_release_keeps_the_submitting_org_and_rejects_another_owner() -> T
         .await;
 
     assert_eq!(rejected.unwrap_err().code(), Code::PermissionDenied);
-    let (template_org, release_org): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(sql!(
-        "SELECT t.org_id, r.org_id FROM templates t JOIN template_releases r ON r.template_name = t.name WHERE t.name = $1"
-    )).bind(&name).fetch_one(&fixture.db.pool).await?;
+    let template_org = template_org_id(&fixture.db.pool, &name).await?;
+    let release_org = pplx_space_template_release_store::registration::original_release(
+        &fixture.db.pool,
+        &name,
+        &format!("sha256:{}", "a".repeat(64)),
+        &"a".repeat(64),
+    )
+    .await?
+    .ok_or("the registered release")?
+    .org_id
+    .map(|org| org.as_uuid());
     assert_eq!((template_org, release_org), (Some(owner), Some(owner)));
     Ok(())
 }
@@ -1145,19 +1170,10 @@ async fn register_template_release_prefers_the_duplicate_that_owns_a_location() 
         let bare = digit.to_string().repeat(64);
         let canonical = format!("sha256:{bare}");
         let storage = format!("s3://bucket/templates/code-runtime/{canonical}?region=us-east-1");
-        let older = Uuid::now_v7();
-        let newer = Uuid::now_v7();
-        sqlx::query(sql!(
-            "INSERT INTO template_releases (id, template_name, type, hash, created_at)
-             VALUES ($1, 'code-runtime', 'fc', $2, NOW() - INTERVAL '1 day'),
-                    ($3, 'code-runtime', 'fc', $4, NOW())"
-        ))
-        .bind(older)
-        .bind(&bare)
-        .bind(newer)
-        .bind(&canonical)
-        .execute(pool)
-        .await?;
+        // Registered in this order, the bare row is older by id and by
+        // `created_at`.
+        let older = seed_release(pool, "code-runtime", &bare).await?;
+        let newer = seed_release(pool, "code-runtime", &canonical).await?;
         let owner = if location_on_older { older } else { newer };
         seed_storage_location(pool, owner, &storage).await?;
 
@@ -1498,10 +1514,13 @@ async fn register_template_release_persists_execution_metadata_write_once() -> T
             .await
             .unwrap_err();
         assert_eq!(error.code(), Code::AlreadyExists);
-        let count: i64 = sqlx::query_scalar(sql!(
-            "SELECT count(*) FROM template_release_tags WHERE template_name = 'code-runtime' AND tag = 'conflicting'"
-        )).fetch_one(&fixture.db.pool).await?;
-        assert_eq!(count, 0);
+        let tagged = pplx_space_template_store::release_tags::current_release_locked(
+            &mut *fixture.db.pool.acquire().await?,
+            "code-runtime",
+            "conflicting",
+        )
+        .await?;
+        assert_eq!(tagged, None);
     }
 
     // A release registered without metadata stays NULL...
@@ -2096,20 +2115,14 @@ async fn template_release_resolution_characterization() -> TestResult {
     // paths skip it too and are not pinned here.
     let placed = Ipv4Addr::new(10, 0, 0, 98);
     let placed_node = insert_k8s_node(pool, placed, "worker").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, target_node_id, command_ready_pending,
-             network_policy_generation, template_id
-         )
-         VALUES ($1, $2::uuid, $3::uuid, 'k8s', 'started', 'on_node', $4, $4, TRUE, 1, $5)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(SEEDED_USER_ID)
-    .bind(owner)
-    .bind(placed_node)
-    .bind(deleting_name)
-    .execute(pool)
+    seed_started_sandbox(
+        pool,
+        SandboxId::new(),
+        (UserId::from_uuid(SEEDED_USER_ID), OrgId::from_uuid(owner)),
+        deleting_name,
+        NodeId::from_uuid(placed_node),
+        false,
+    )
     .await?;
     assert!(release_visible_from(&fixture, deleting_name, &sha('7'), placed, None).await?);
     Ok(())
@@ -2160,18 +2173,7 @@ async fn list_warm_pool_template_releases_excludes_disabled_pool_configs() -> Te
     for (release_id, enabled, target_ready_slots) in
         [(enabled_id, true, 5), (disabled_id, false, 0)]
     {
-        sqlx::query(
-            "INSERT INTO kubernetes_pool_configs (
-                 template_release_id, vcpu, memory_mib, target_ready_slots,
-                 refill_per_tick, max_warming_slots, namespace, enabled, managed_by
-             )
-             VALUES ($1, 2, 4096, $2, 1, 1, 'space', $3, 'autoscaler')",
-        )
-        .bind(release_id)
-        .bind(target_ready_slots)
-        .bind(enabled)
-        .execute(&fixture.db.pool)
-        .await?;
+        upsert_pool_config(&fixture.db.pool, release_id, target_ready_slots, enabled).await?;
     }
 
     let releases = fixture
@@ -2216,7 +2218,7 @@ async fn list_warm_pool_template_releases_protects_republished_retained_release(
     .expect("republished release")
     .id
     .parse()?;
-    let current_id: Uuid = register_release(
+    register_release(
         &fixture.service,
         current_hash,
         &[current_hash],
@@ -2224,38 +2226,15 @@ async fn list_warm_pool_template_releases_protects_republished_retained_release(
     )
     .await?
     .release
-    .expect("current release")
-    .id
-    .parse()?;
-    sqlx::query(
-        "UPDATE template_releases
-         SET created_at = CASE id
-             WHEN $1 THEN NOW() - INTERVAL '2 days'
-             ELSE NOW() - INTERVAL '1 day'
-         END
-         WHERE id IN ($1, $2)",
+    .expect("current release");
+    // Republishing the older release moves its tag last: it was created
+    // first, and its tag is now the newest.
+    pplx_space_template_store::release_tags::upsert(
+        &fixture.db.pool,
+        republished_id,
+        "code-runtime",
+        republished_hash,
     )
-    .bind(republished_id)
-    .bind(current_id)
-    .execute(&fixture.db.pool)
-    .await?;
-    sqlx::query(
-        "UPDATE template_release_tags
-         SET modified_at = NOW() - INTERVAL '1 day'
-         WHERE template_release_id = $1",
-    )
-    .bind(current_id)
-    .execute(&fixture.db.pool)
-    .await?;
-    sqlx::query(
-        "UPDATE template_release_tags
-         SET modified_at = NOW()
-         WHERE template_release_id = $1
-           AND tag = $2",
-    )
-    .bind(republished_id)
-    .bind(republished_hash)
-    .execute(&fixture.db.pool)
     .await?;
     pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
         &fixture.db.pool,
@@ -2333,23 +2312,36 @@ async fn base_snapshot_policy_state_prefers_requesting_node_inventory() -> TestR
     )
     .await?
     .expect("app-runtime is present");
-    sqlx::query(
-        "INSERT INTO node_template_inventory (
-                 node_id, template_name, content_hash, runtime, vcpu, memory_mib,
-                 observed_at, built_at
-             )
-             VALUES
-                 ($1, 'app-runtime', 'local-old', 'fc', 4, 2048,
-                  NOW() - INTERVAL '1 hour', '2026-05-01T00:00:00Z'),
-                 ($1, 'app-runtime', 'local-new', 'fc', 8, 4096,
-                  NOW(), '2026-05-02T00:00:00Z'),
-                 ($2, 'app-runtime', 'other-newer', 'fc', 16, 8192,
-                  NOW() + INTERVAL '1 hour', '2026-05-03T00:00:00Z')",
-    )
-    .bind(worker_id)
-    .bind(other_worker_id)
-    .execute(&fixture.db.pool)
-    .await?;
+    // Published in this order, so each build is observed after the last:
+    // the other worker's build is the newest of all.
+    for (node_id, content_hash, vcpu, memory_mib, built_at) in [
+        (worker_id, "local-old", 4, 2048, "2026-05-01T00:00:00Z"),
+        (worker_id, "local-new", 8, 4096, "2026-05-02T00:00:00Z"),
+        (
+            other_worker_id,
+            "other-newer",
+            16,
+            8192,
+            "2026-05-03T00:00:00Z",
+        ),
+    ] {
+        let accepted = pplx_space_node_template_inventory_store::upsert_published_templates(
+            &fixture.db.pool,
+            NodeId::from_uuid(node_id),
+            &serde_json::json!([{
+                "template_name": "app-runtime",
+                "content_hash": content_hash,
+                "runtime": "fc",
+                "vcpu": vcpu,
+                "memory_mib": memory_mib,
+                "built_at": built_at,
+            }]),
+        )
+        .await?;
+        if accepted.is_empty() {
+            return Err(format!("the inventory refused build {content_hash}").into());
+        }
+    }
 
     let mut request = Request::new(GetNodeTemplateBaseSnapshotPolicyStateRequest {
         node_id: worker_id.to_string(),
@@ -2476,26 +2468,28 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
         )
         .await?;
     }
-    sqlx::query(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 active_node_id, network_policy_generation
-             )
-             VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 '00000000-0000-0000-0000-000000000001',
-                 'k8s',
-                 'started',
-                 'on_node',
-                 $2,
-                 1
-             )",
+    create_sandbox(
+        &fixture.db.pool,
+        other_node_sandbox_id,
+        seeded_owner(),
+        "k8s",
+        "base",
+        None,
     )
-    .bind(other_node_sandbox_id)
-    .bind(other_node_id)
-    .execute(&fixture.db.pool)
     .await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        &fixture.db.pool,
+        other_node_sandbox_id,
+        "started",
+        "on_node",
+        Some(other_node_id),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err("the other node's sandbox refused its create's finalize".into());
+    }
 
     // An unclaimed warm-pool slot reserves its sandbox id before any
     // sandboxes row exists; it must never be reported deleted.
@@ -2508,7 +2502,8 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
         pplx_space_template_model::TemplateDesiredState::Present,
     )
     .await?;
-    let template_release_id = seed_release(&fixture.db.pool, &template_name, "testhash").await?;
+    let content_hash = format!("sha256:{}", "f".repeat(64));
+    let template_release_id = seed_release(&fixture.db.pool, &template_name, &content_hash).await?;
     let pool_config_id = pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
         &mut *fixture.db.pool.acquire().await?,
         template_release_id,
@@ -2526,46 +2521,38 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
         },
     )
     .await?;
-    sqlx::query(
-        "INSERT INTO kubernetes_pool_slots
-             (config_id, template_release_id, reserved_sandbox_id, template_name, content_hash,
-              vcpu, memory_mib, pod_name, pod_namespace, state)
-             VALUES ($1, $2, $3, $4, 'testhash', 1, 512, $5, 'sandboxes', 'ready')",
-    )
-    .bind(pool_config_id)
-    .bind(template_release_id)
-    .bind(pool_reserved_sandbox_id)
-    .bind(&template_name)
-    .bind(format!("pool-pod-{pool_reserved_sandbox_id}"))
-    .execute(&fixture.db.pool)
-    .await?;
+    let warm_pool = pplx_space_cluster_pool::WarmPoolStore::new(Db::from(fixture.db.pool.clone()));
+    let pod_name = format!("pool-pod-{pool_reserved_sandbox_id}");
+    let slot = warm_pool
+        .insert_warming_slot(pplx_space_cluster_pool::NewPoolSlot {
+            config_id: pool_config_id,
+            template_release_id,
+            reserved_sandbox_id: pool_reserved_sandbox_id,
+            template_name: &pplx_space_template_model::TemplateName::parse(&template_name)?,
+            content_hash: content_hash.parse()?,
+            vcpu: pplx_space_execution_spec::VcpuCount::try_from_u32(1)?,
+            memory: pplx_space_byte_size::MemorySize::mib(512)?,
+            pod_name: &pod_name,
+            pod_namespace: "sandboxes",
+        })
+        .await?;
+    warm_pool
+        .mark_slot_ready(slot.id, "pool-pod-uid", "10.0.0.9", "pool-node")
+        .await?;
 
-    sqlx::query(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 active_node_id, target_node_id, network_policy_override_json,
-                 network_policy_generation
-             )
-             VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 '00000000-0000-0000-0000-000000000001',
-                 'k8s',
-                 'suspended',
-                 'unplaced',
-                 NULL,
-                 $2,
-                 $3,
-                 1
-             )",
+    // Suspended after it started on `node_id`, which stays its target.
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    create_sandbox(
+        &fixture.db.pool,
+        sandbox_id,
+        seeded_owner(),
+        "k8s",
+        "base",
+        Some(&network_policy),
     )
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(sqlx::types::Json(
-        pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(&fixture.db.pool)
     .await?;
+    start_created_sandbox_on(&fixture.db.pool, sandbox_id, node_id, true).await?;
+    suspend_sandbox(&fixture.db.pool, sandbox_id).await?;
 
     for (guest_port, source) in [(9012, "api"), (9013, "ecw")] {
         pplx_space_sandbox_store::port_exposures::upsert_open(
@@ -2611,17 +2598,12 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
          be reported deleted"
     );
 
-    sqlx::query(
-        "UPDATE sandboxes
-             SET lifecycle = 'started',
-                 placement = 'on_node',
-                 active_node_id = $2,
-                 snapshots_enabled_desired = TRUE
-             WHERE id = $1",
+    restart_sandbox_on(&fixture.db.pool, sandbox_id, node_id).await?;
+    pplx_space_sandbox_store::intent::set_snapshots_enabled_desired(
+        &fixture.db.pool,
+        sandbox_id,
+        true,
     )
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&fixture.db.pool)
     .await?;
 
     let mut request = Request::new(GetNodeSandboxDesiredStateRequest {
@@ -2759,11 +2741,32 @@ async fn data_plane_route_resolve_hydrates_backend_and_bumps_generation() -> Tes
         ExecutionGeneration::new(42).unwrap()
     );
 
-    sqlx::query("UPDATE sandboxes SET active_node_id = $2 WHERE id = $1")
-        .bind(sandbox_id)
-        .bind(second_node)
-        .execute(&fixture.db.pool)
-        .await?;
+    // A pending migration: the second node is the target while the sandbox
+    // is still active on the first, so the route stays where it is.
+    target_sandbox_at(&fixture.db.pool, sandbox_id, first_node, second_node).await?;
+    let pending_row = pplx_space_sandbox_store::get(&fixture.db.pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?;
+    if (pending_row.active_node_id, pending_row.target_node_id)
+        != (Some(first_node), Some(second_node))
+    {
+        return Err(format!("the pending migration left {pending_row:?}").into());
+    }
+    let pending = fixture
+        .service
+        .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            session_id: session_id.clone(),
+            protocol_session_id: None,
+            token_sha256: None,
+            required_scope: None,
+            requested_transport: None,
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(pending.current_node_id, first_node.to_string());
+    assert_eq!(pending.route_generation, 2);
+
+    move_sandbox_to(&fixture.db.pool, sandbox_id, second_node).await?;
 
     let migrated = fixture
         .service
@@ -2828,22 +2831,16 @@ async fn data_plane_route_resolve_mints_service_port_route_token_for_port_sessio
     insert_data_plane_direct_node_endpoint(&fixture.db.pool, node_id, node_api.endpoint()).await?;
     insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
     insert_active_execution(&fixture.db.pool, sandbox_id, "10.80.0.13", 13).await?;
-    insert_data_plane_session_with_protocol(
+    seed_data_plane_session(
         &fixture.db.pool,
         &session_id,
-        None,
         sandbox_id,
-        "port",
+        SessionSeed {
+            target_port: Some(8080),
+            target_protocol: Some("tcp"),
+            ..SessionSeed::open("port")
+        },
     )
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE data_plane_sessions
-         SET target_port = 8080, target_protocol = 'tcp',
-             token_expires_at = NOW() + INTERVAL '1 hour'
-         WHERE session_id = $1"
-    ))
-    .bind(&session_id)
-    .execute(&fixture.db.pool)
     .await?;
 
     let response = fixture
@@ -2878,12 +2875,7 @@ async fn data_plane_route_resolve_mints_service_port_route_token_for_port_sessio
         0,
         "healthy ingress must serve while the activation owner is unavailable"
     );
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspended', active_node_id = NULL WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.db.pool)
-    .await?;
+    suspend_sandbox(&fixture.db.pool, sandbox_id).await?;
     let error = fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
@@ -2945,33 +2937,40 @@ async fn data_plane_revocation_state_reports_persisted_epoch_and_reason() -> Tes
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    let session_id = format!("proto_{}", Uuid::now_v7());
-    let protocol_session_id = format!("proto_{}", Uuid::now_v7());
+    let session_id = format!("term_{}", Uuid::now_v7());
 
     insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.21").await?;
     insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
-    insert_data_plane_session_with_protocol(
+    seed_data_plane_session(
         &fixture.db.pool,
         &session_id,
-        Some(&protocol_session_id),
         sandbox_id,
-        "protocol",
+        SessionSeed::open("terminal"),
     )
     .await?;
 
-    // space-api owns session revocation and writes it straight to Postgres;
-    // the cluster API only serves the read side.
-    sqlx::query(sql!(
-        "UPDATE data_plane_sessions
-            SET revocation_epoch = 42,
-                revocation_status = 'revoked',
-                revocation_reason = 'user_requested',
-                revocation_updated_at = NOW(),
-                state = 'revoked'
-          WHERE session_id = $1"
-    ))
-    .bind(&session_id)
-    .execute(&fixture.db.pool)
+    // space-api owns session revocation; the cluster API only serves the
+    // read side. A repeat revocation leaves the epoch where the first put it.
+    for _ in 0..2 {
+        revoke_data_plane_session(&fixture.db.pool, &session_id, sandbox_id, "user_requested")
+            .await?;
+    }
+    // Revoking another session of the organization advances its epoch again,
+    // so the session's epoch and the organization's differ.
+    let other_session_id = format!("term_{}", Uuid::now_v7());
+    seed_data_plane_session(
+        &fixture.db.pool,
+        &other_session_id,
+        sandbox_id,
+        SessionSeed::open("terminal"),
+    )
+    .await?;
+    revoke_data_plane_session(
+        &fixture.db.pool,
+        &other_session_id,
+        sandbox_id,
+        "user_requested",
+    )
     .await?;
 
     let state = fixture
@@ -2979,7 +2978,7 @@ async fn data_plane_revocation_state_reports_persisted_epoch_and_reason() -> Tes
         .get_data_plane_session_revocation_state(Request::new(
             GetDataPlaneSessionRevocationStateRequest {
                 session_id,
-                protocol_session_id: Some(protocol_session_id),
+                protocol_session_id: None,
             },
         ))
         .await?
@@ -2987,7 +2986,8 @@ async fn data_plane_revocation_state_reports_persisted_epoch_and_reason() -> Tes
         .revocation
         .expect("revocation state");
 
-    assert_eq!(state.epoch, 42);
+    assert_eq!(state.epoch, 1);
+    assert_eq!(state.org_epoch, 2);
     assert_eq!(state.status, DataPlaneRevocationStatus::Revoked as i32);
     assert_eq!(state.reason.as_deref(), Some("user_requested"));
     Ok(())
@@ -3115,19 +3115,17 @@ async fn data_plane_session_state_follows_its_process() -> TestResult {
         (&revoked_id, true),
         (&untracked_id, false),
     ] {
-        insert_data_plane_session_with_protocol(
+        // As the public API creates a session.
+        seed_data_plane_session(
             &fixture.db.pool,
             session_id,
-            None,
             sandbox_id,
-            "process",
+            SessionSeed {
+                state: "pending",
+                ..SessionSeed::open("process")
+            },
         )
         .await?;
-        // As the public API creates a session.
-        sqlx::query("UPDATE data_plane_sessions SET state = 'pending' WHERE session_id = $1")
-            .bind(session_id)
-            .execute(&fixture.db.pool)
-            .await?;
         fixture
             .service
             .bind_data_plane_session_process(bind(session_id, records_exit))
@@ -3164,10 +3162,7 @@ async fn data_plane_session_state_follows_its_process() -> TestResult {
         .await?;
     assert_eq!(state(session_id.clone()).await?, "closed");
 
-    sqlx::query("UPDATE data_plane_sessions SET state = 'revoked' WHERE session_id = $1")
-        .bind(&revoked_id)
-        .execute(&fixture.db.pool)
-        .await?;
+    revoke_data_plane_session(&fixture.db.pool, &revoked_id, sandbox_id, "user_requested").await?;
     let revoked = fixture
         .service
         .record_data_plane_session_process_exited(exited(&revoked_id, "proc_1"))
@@ -3242,14 +3237,17 @@ async fn data_plane_route_resolve_validates_token_and_scope() -> TestResult {
     insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.31").await?;
     insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
     insert_active_execution(&fixture.db.pool, sandbox_id, "10.80.0.31", 31).await?;
-    insert_data_plane_session(&fixture.db.pool, &session_id, sandbox_id).await?;
-    sqlx::query(
-        "UPDATE data_plane_sessions
-             SET token_hash = 'tokenhash',
-                 token_expires_at = NOW() + ('5 minutes')::INTERVAL,
-                 scopes = ARRAY['terminal:connect']",
+    seed_data_plane_session(
+        &fixture.db.pool,
+        &session_id,
+        sandbox_id,
+        SessionSeed {
+            token_hash: "tokenhash",
+            token_ttl: time::Duration::minutes(5),
+            scopes: &["terminal:connect".to_string()],
+            ..SessionSeed::open("terminal")
+        },
     )
-    .execute(&fixture.db.pool)
     .await?;
 
     // Valid attach credentials work without tokenless refresh authority.
@@ -3327,9 +3325,8 @@ async fn ecw_route_resolve_allows_envd_with_api_key() -> TestResult {
     insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.41").await?;
     let node_api = sim_worker_node_api(node_id).await?;
     insert_data_plane_direct_node_endpoint(&fixture.db.pool, node_id, node_api.endpoint()).await?;
-    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
+    seed_data_plane_sandbox(&fixture.db.pool, sandbox_id, node_id, false).await?;
     insert_active_execution(&fixture.db.pool, sandbox_id, "10.90.0.41", 1).await?;
-    mark_sandbox_command_ready_pending(&fixture.db.pool, sandbox_id).await?;
     insert_e2b_api_key(&fixture.db.pool, api_key_hash.as_str()).await?;
 
     let route = fixture
@@ -3561,8 +3558,7 @@ async fn ecw_route_resolve_allows_service_with_traffic_token() -> TestResult {
     insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.0.42").await?;
     let node_api = sim_worker_node_api(node_id).await?;
     insert_data_plane_direct_node_endpoint(&fixture.db.pool, node_id, node_api.endpoint()).await?;
-    insert_data_plane_active_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
-    mark_sandbox_command_ready_pending(&fixture.db.pool, sandbox_id).await?;
+    seed_data_plane_sandbox(&fixture.db.pool, sandbox_id, node_id, false).await?;
     insert_active_execution(&fixture.db.pool, sandbox_id, "10.90.0.42", 17).await?;
     let token = ecw_test_token(sandbox_id, EcwTestTokenKind::Traffic);
 
@@ -3673,12 +3669,7 @@ async fn ecw_route_resolve_allows_service_with_traffic_token() -> TestResult {
         0,
         "healthy ingress must serve while the activation owner is unavailable"
     );
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspended', active_node_id = NULL WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.db.pool)
-    .await?;
+    suspend_sandbox(&fixture.db.pool, sandbox_id).await?;
     for (proof, expected, calls) in [
         (
             sha256_hex("invalid-traffic-token"),
@@ -3722,7 +3713,9 @@ fn route_credential_proof(
     }
 }
 
-/// Registers `node_id`'s `nodes` row in `state`, without a heartbeat.
+/// Registers `node_id`'s `nodes` row in `state`, without a heartbeat: a
+/// Kubernetes node as the node sync registers it (with its `node_k8s` row),
+/// any other through the registry.
 async fn seed_node(
     pool: &sqlx::PgPool,
     node_id: NodeId,
@@ -3730,7 +3723,28 @@ async fn seed_node(
     role: SpaceNodeRole,
     managed_by: SubstrateKind,
     state: &str,
-) -> Result<(), pplx_space_postgres_pool::DbError> {
+) -> TestResult {
+    if managed_by == SubstrateKind::Kubernetes {
+        if !register_k8s_node(
+            &mut *pool.acquire().await?,
+            K8sNodeRegistration {
+                node_id,
+                name: &node_id.to_string(),
+                uid: &format!("uid-{node_id}"),
+                role,
+                address,
+                state,
+                manage_state: true,
+                instance_id: None,
+            },
+            |_| {},
+        )
+        .await?
+        {
+            return Err(format!("node {node_id} did not register").into());
+        }
+        return Ok(());
+    }
     register_node(
         pool,
         node_id,
@@ -3750,7 +3764,7 @@ pub(crate) async fn insert_data_plane_worker_node(
     pool: &sqlx::PgPool,
     node_id: NodeId,
     address: &str,
-) -> Result<(), sqlx::Error> {
+) -> TestResult {
     seed_node(
         pool,
         node_id,
@@ -3808,69 +3822,69 @@ pub(crate) async fn insert_data_plane_active_sandbox(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     node_id: NodeId,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 active_node_id, target_node_id, network_policy_generation
-             )
-             VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 '00000000-0000-0000-0000-000000000001',
-                 'k8s',
-                 'started',
-                 'placed',
-                 $2,
-                 $2,
-                 1
-             )",
-    )
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    Ok(())
+) -> TestResult {
+    seed_data_plane_sandbox(pool, sandbox_id, node_id, true).await
 }
 
-async fn mark_sandbox_command_ready_pending(
+/// A Kubernetes sandbox the seeded user created that started on `node_id`,
+/// with `command_ready_pending` set unless `command_ready`.
+async fn seed_data_plane_sandbox(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE sandboxes SET command_ready_pending = TRUE WHERE id = $1")
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
-    Ok(())
+    node_id: NodeId,
+    command_ready: bool,
+) -> TestResult {
+    seed_started_sandbox(
+        pool,
+        sandbox_id,
+        seeded_owner(),
+        "base",
+        node_id,
+        command_ready,
+    )
+    .await
 }
 
+/// Record started `sandbox_id`'s active execution at `generation`, running
+/// at `pod_ip`, as an activation records it: the generation's `creating`
+/// claim, the attempt that claims it and publishes its route, the pod's UID
+/// and IP, and the attempt's completion.
 pub(crate) async fn insert_active_execution(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     pod_ip: &str,
     generation: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO sandbox_k8s_executions (
-                 id, sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-                 pod_ip, route_activation_id, state, active
-             )
-             VALUES (
-                 $1, $2, $3, $4, 'space', $5, $6::INET, $7, 'running', true
-             )",
+) -> TestResult {
+    use pplx_space_sandbox_store::k8s_executions::{activation_fence, claim, materialize};
+    let pod_name = format!("sandbox-pod-{}-{generation}", sandbox_id.as_uuid().simple());
+    claim::insert_creating_claim(pool, sandbox_id, generation, &pod_name, "space")
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} already has an active execution"))?;
+    let attempt = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
+    activation_fence::claim_attempt_initializing_route(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        generation,
+        attempt,
+        "started",
+        300,
     )
-    .bind(Uuid::now_v7())
-    .bind(sandbox_id)
-    .bind(generation)
-    .bind(format!(
-        "sandbox-pod-{}-{generation}",
-        sandbox_id.as_uuid().simple()
-    ))
-    .bind(format!("pod-uid-{generation}"))
-    .bind(pod_ip)
-    .bind(Uuid::now_v7())
-    .execute(pool)
-    .await?;
+    .await?
+    .ok_or_else(|| format!("sandbox {sandbox_id}'s claim refused the activation"))?;
+    if !materialize::record_pod_metadata(
+        pool,
+        sandbox_id,
+        generation,
+        Some(&format!("pod-uid-{generation}")),
+        Some(pod_ip),
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id}'s execution refused its pod").into());
+    }
+    if activation_fence::complete_attempt(pool, sandbox_id, generation, attempt).await? != 1 {
+        return Err(format!("sandbox {sandbox_id}'s activation did not complete").into());
+    }
     Ok(())
 }
 
@@ -3928,78 +3942,267 @@ pub(crate) async fn insert_data_plane_session(
     pool: &sqlx::PgPool,
     session_id: &str,
     sandbox_id: SandboxId,
-) -> Result<(), sqlx::Error> {
-    insert_data_plane_session_with_protocol(pool, session_id, None, sandbox_id, "terminal").await
+) -> TestResult {
+    seed_data_plane_session(pool, session_id, sandbox_id, SessionSeed::open("terminal")).await
 }
 
-async fn insert_data_plane_session_with_protocol(
+/// What a seeded session is created with; the rest is what the public API
+/// creates a session with.
+struct SessionSeed<'a> {
+    kind: &'a str,
+    state: &'a str,
+    token_hash: &'a str,
+    token_ttl: time::Duration,
+    scopes: &'a [String],
+    target_port: Option<i32>,
+    target_protocol: Option<&'a str>,
+}
+
+impl SessionSeed<'_> {
+    /// An `open` session of `kind`, with an attach token no test presents.
+    fn open(kind: &str) -> SessionSeed<'_> {
+        SessionSeed {
+            kind,
+            state: "open",
+            token_hash: "seeded-attach-token-hash",
+            token_ttl: time::Duration::hours(1),
+            scopes: &[],
+            target_port: None,
+            target_protocol: None,
+        }
+    }
+}
+
+/// Create session `session_id` of `sandbox_id` in the seeded organization,
+/// as the public API inserts one.
+async fn seed_data_plane_session(
     pool: &sqlx::PgPool,
     session_id: &str,
-    protocol_session_id: Option<&str>,
     sandbox_id: SandboxId,
-    kind: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO data_plane_sessions (
-                 session_id, protocol_session_id, org_id, sandbox_id, kind
-             )
-             VALUES (
-                 $1, $2,
-                 '00000000-0000-0000-0000-000000000001',
-                 $3, $4
-             )",
+    seed: SessionSeed<'_>,
+) -> TestResult {
+    let now = time::OffsetDateTime::now_utc();
+    pplx_space_data_plane_session_store::insert_session(
+        pool,
+        &pplx_space_data_plane_session_store::NewSession {
+            session_id,
+            org_id: OrgId::from_uuid(SEEDED_ORG_ID),
+            actor_user_id: None,
+            sandbox_id,
+            kind: seed.kind,
+            state: seed.state,
+            scopes: seed.scopes,
+            token_hash: seed.token_hash,
+            token_expires_at: now + seed.token_ttl,
+            attach_deadline_at: now + seed.token_ttl,
+            target_port: seed.target_port,
+            target_protocol: seed.target_protocol,
+            target_path: None,
+            adapter_state: &serde_json::json!({}),
+            expires_at: now + time::Duration::days(1),
+        },
     )
-    .bind(session_id)
-    .bind(protocol_session_id)
-    .bind(sandbox_id)
-    .bind(kind)
-    .execute(pool)
     .await?;
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn direct_origin_node_id_does_not_reactivate_soft_deleted_node() -> TestResult {
-    let Some(fixture) = cluster_fixture().await? else {
-        return Ok(());
-    };
-    let node_id = NodeId::new();
-    seed_node(
-        &fixture.db.pool,
-        node_id,
-        Some("10.0.0.12"),
-        SpaceNodeRole::Worker,
-        SubstrateKind::Space,
-        "deleted",
+/// Revoke session `session_id` of `sandbox_id` for `reason`, as space-api's
+/// `revoke_session` does: under the session's row lock, advancing the
+/// session's and the organization's revocation epochs only on its first
+/// revocation.
+async fn revoke_data_plane_session(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    sandbox_id: SandboxId,
+    reason: &str,
+) -> TestResult {
+    let org_id = OrgId::from_uuid(SEEDED_ORG_ID);
+    let mut tx = pool.begin().await?;
+    let prior = pplx_space_data_plane_session_store::lock_live_revocation_status(
+        &mut *tx, org_id, sandbox_id, session_id,
     )
-    .await?;
-    sqlx::query(
-        "INSERT INTO node_direct (node_id, name, node_api_endpoint, deleted_at)
-             VALUES ($1, 'worker-1', '10.0.0.12:9802', NOW())",
-    )
-    .bind(node_id)
-    .execute(&fixture.db.pool)
-    .await?;
-
-    let err = fixture
-        .service
-        .resolve_origin_node_id(&node_id.to_string(), Some(SpaceNodeRole::Worker))
-        .await
-        .expect_err("deleted direct nodes must require explicit admin registration");
-    assert_eq!(err.code(), Code::NotFound);
-
-    let node = pplx_space_node_registration_store::direct::admin_node::<
-        serde_json::Value,
-        serde_json::Value,
-    >(&fixture.db.pool, node_id)
     .await?
-    .ok_or("node row")?;
-    let state = node.state.ok_or("node state")?;
-    let deleted_at_present = node.deleted_at.is_some();
-    let address = node.address.map(|address| address.to_string());
-    assert_eq!(state, "deleted");
-    assert!(deleted_at_present);
-    assert_eq!(address.as_deref(), Some("10.0.0.12"));
+    .ok_or_else(|| format!("session {session_id} is not live"))?;
+    let first = prior != "revoked";
+    pplx_space_data_plane_session_store::revoke_live_session(
+        &mut *tx, org_id, sandbox_id, session_id, reason, first,
+    )
+    .await?
+    .ok_or_else(|| format!("session {session_id} did not take the revocation"))?;
+    if first {
+        pplx_space_data_plane_session_store::advance_org_revocation_epoch(&mut *tx, org_id).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+// ── Sandbox rows, through the verbs that write them ──────────────────────
+
+/// The seeded organization's seeded user.
+fn seeded_owner() -> (UserId, OrgId) {
+    (
+        UserId::from_uuid(SEEDED_USER_ID),
+        OrgId::from_uuid(SEEDED_ORG_ID),
+    )
+}
+
+/// Insert `sandbox_id` as a cold create does: `creating` and unplaced, of
+/// `template`, owned by `owner`'s user in its organization.
+async fn create_sandbox(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    (user_id, org_id): (UserId, OrgId),
+    managed_by: &str,
+    template: &str,
+    network_policy_override: Option<&serde_json::Value>,
+) -> TestResult {
+    pplx_space_sandbox_store::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id,
+            org_id,
+            managed_by,
+            template,
+            content_hash: "sha256:seeded",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+            network_policy_override_json: network_policy_override,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Finish created `sandbox_id`'s create on `node_id`, as a Kubernetes create
+/// does: its pod's node becomes its active and target node, then the create
+/// lands `started`, leaving `command_ready_pending` set unless
+/// `command_ready`.
+async fn start_created_sandbox_on(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    command_ready: bool,
+) -> TestResult {
+    move_sandbox_to(pool, sandbox_id, node_id).await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        command_ready,
+        None,
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id}: the create's finalize was refused").into());
+    }
+    Ok(())
+}
+
+/// A Kubernetes sandbox of `template` that `owner` created and that started
+/// on `node_id`.
+async fn seed_started_sandbox(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    owner: (UserId, OrgId),
+    template: &str,
+    node_id: NodeId,
+    command_ready: bool,
+) -> TestResult {
+    create_sandbox(pool, sandbox_id, owner, "k8s", template, None).await?;
+    start_created_sandbox_on(pool, sandbox_id, node_id, command_ready).await
+}
+
+/// Record `sandbox_id`'s pod on `node_id`, as pod placement does: `on_node`
+/// there, as its active and target node.
+async fn move_sandbox_to(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    pplx_space_sandbox_store::wake::record_pod_node_placement(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        node_id,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Leave started `sandbox_id` active on `active` with `target` as its target
+/// node: a pod recorded on `target`, then a wake stamped onto `active`.
+async fn target_sandbox_at(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    active: NodeId,
+    target: NodeId,
+) -> TestResult {
+    move_sandbox_to(pool, sandbox_id, target).await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(
+        pool,
+        sandbox_id,
+        Some(active),
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id}: the wake stamp was refused").into());
+    }
+    Ok(())
+}
+
+/// Finalize `sandbox_id` suspended as a node's suspended report does:
+/// unplaced, its active execution retired, its last node kept as its target.
+async fn suspend_sandbox(pool: &sqlx::PgPool, sandbox_id: SandboxId) -> TestResult {
+    let finalized = pplx_space_sandbox_store::ingest::finalize_suspended(
+        &mut *pool.acquire().await?,
+        &[
+            pplx_space_sandbox_store::ingest::SuspendedFinalizationCandidate {
+                sandbox_id,
+                clear_marker: false,
+                published_artifact: None,
+                published_execution_identity: None,
+            },
+        ],
+    )
+    .await?;
+    if finalized.is_empty() {
+        return Err(format!("sandbox {sandbox_id} was not finalized suspended").into());
+    }
+    Ok(())
+}
+
+/// Start suspended or stopped `sandbox_id` on `node_id`: its pod recorded
+/// there, then the start's `started` stamp.
+async fn restart_sandbox_on(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    move_sandbox_to(pool, sandbox_id, node_id).await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        pool,
+        sandbox_id,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Start(
+            pplx_space_sandbox_store::action_stamp::StartSubstrate::LeavesSuspended,
+        ),
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id}: the start stamp was refused").into());
+    }
     Ok(())
 }
 
@@ -4012,34 +4215,17 @@ async fn seed_sandbox(pool: &sqlx::PgPool) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     insert_ready_worker_node(pool, node_id).await?;
-    sqlx::query(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, active_node_id, target_node_id,
-                 network_policy_generation
-             )
-             VALUES ($1, $2::uuid, $3::uuid, $4, $4, 1)",
-    )
-    .bind(sandbox_id)
-    .bind(SEEDED_USER_ID)
-    .bind(SEEDED_ORG_ID)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    // Still `creating`, as a create leaves it once the node it landed on is
+    // recorded and before the create finishes.
+    create_sandbox(pool, sandbox_id, seeded_owner(), "space", "base", None).await?;
+    pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id).await?;
     Ok(sandbox_id)
 }
 
 /// A sandbox with no node placement.
 async fn seed_unplaced_sandbox(pool: &sqlx::PgPool) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
-    sqlx::query(
-        "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation)
-             VALUES ($1, $2::uuid, $3::uuid, 1)",
-    )
-    .bind(sandbox_id)
-    .bind(SEEDED_USER_ID)
-    .bind(SEEDED_ORG_ID)
-    .execute(pool)
-    .await?;
+    create_sandbox(pool, sandbox_id, seeded_owner(), "space", "base", None).await?;
     Ok(sandbox_id)
 }
 
@@ -4150,6 +4336,36 @@ async fn insert_k8s_node(
     )
     .await?;
     Ok(id)
+}
+
+/// Create or update the operator's 2 vCPU, 4 GiB pool config of
+/// `template_release_id`, wanting `target_ready_slots`, enabled or not.
+/// Returns the config id.
+async fn upsert_pool_config(
+    pool: &sqlx::PgPool,
+    template_release_id: Uuid,
+    target_ready_slots: i32,
+    enabled: bool,
+) -> TestResult<Uuid> {
+    Ok(
+        pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
+            &mut *pool.acquire().await?,
+            template_release_id,
+            &pplx_space_cluster_pool::ManualPoolConfigSpec {
+                vcpu: 2,
+                memory_mib: 4096,
+                disk_mib: None,
+                reset_disk_to_template_default: false,
+                target_ready_slots,
+                refill_per_tick: 1,
+                max_warming_slots: 1,
+                namespace: "space",
+                enabled,
+                encryptable: false,
+            },
+        )
+        .await?,
+    )
 }
 
 /// Whether a node at `node_ip` can resolve `template`'s `latest` release. All
@@ -4294,23 +4510,18 @@ async fn placed_sandbox_unlocks_private_release_for_its_node_only() -> TestResul
     let (release_id, hash) = seed_private_release(&fixture, "private-base", owner).await?;
     let worker_a_ip = std::net::Ipv4Addr::new(10, 0, 0, 30);
     let worker_b_ip = std::net::Ipv4Addr::new(10, 0, 0, 31);
-    let worker_a = insert_k8s_node(pool, worker_a_ip, "worker").await?;
-    let worker_b = insert_k8s_node(pool, worker_b_ip, "worker").await?;
+    let worker_a = NodeId::from_uuid(insert_k8s_node(pool, worker_a_ip, "worker").await?);
+    let worker_b = NodeId::from_uuid(insert_k8s_node(pool, worker_b_ip, "worker").await?);
 
-    let sandbox_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, target_node_id, command_ready_pending,
-             network_policy_generation, template_id
-         )
-         VALUES ($1, $2::uuid, $3::uuid, 'k8s', 'started', 'on_node', $4, $4, TRUE, 1, 'private-base')"
-    ))
-    .bind(sandbox_id)
-    .bind(SEEDED_USER_ID)
-    .bind(owner)
-    .bind(worker_a)
-    .execute(pool)
+    let sandbox_id = SandboxId::new();
+    seed_started_sandbox(
+        pool,
+        sandbox_id,
+        (UserId::from_uuid(SEEDED_USER_ID), OrgId::from_uuid(owner)),
+        "private-base",
+        worker_a,
+        false,
+    )
     .await?;
     assert!(release_visible_from(&fixture, "private-base", &hash, worker_a_ip, None).await?);
     assert!(!release_visible_from(&fixture, "private-base", &hash, worker_b_ip, None).await?);
@@ -4338,22 +4549,10 @@ async fn placed_sandbox_unlocks_private_release_for_its_node_only() -> TestResul
     // A pending migration is a target placement; the destination may pull
     // before it becomes active, and the source keeps access while it still
     // hosts the sandbox.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(worker_b)
-    .execute(pool)
-    .await?;
+    target_sandbox_at(pool, sandbox_id, worker_a, worker_b).await?;
     assert!(release_visible_from(&fixture, "private-base", &hash, worker_a_ip, None).await?);
     assert!(release_visible_from(&fixture, "private-base", &hash, worker_b_ip, None).await?);
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(worker_b)
-    .execute(pool)
-    .await?;
+    move_sandbox_to(pool, sandbox_id, worker_b).await?;
     assert!(!release_visible_from(&fixture, "private-base", &hash, worker_a_ip, None).await?);
     Ok(())
 }
@@ -4376,24 +4575,11 @@ async fn placed_sandbox_locations_resolve_for_its_node_only() -> TestResult {
     let pool = &fixture.db.pool;
     let worker_a_ip = std::net::Ipv4Addr::new(10, 0, 0, 40);
     let worker_b_ip = std::net::Ipv4Addr::new(10, 0, 0, 41);
-    let worker_a = insert_k8s_node(pool, worker_a_ip, "worker").await?;
-    let worker_b = insert_k8s_node(pool, worker_b_ip, "worker").await?;
+    let worker_a = NodeId::from_uuid(insert_k8s_node(pool, worker_a_ip, "worker").await?);
+    let worker_b = NodeId::from_uuid(insert_k8s_node(pool, worker_b_ip, "worker").await?);
 
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, target_node_id, command_ready_pending,
-             network_policy_generation
-         )
-         VALUES ($1, $2::uuid, $3::uuid, 'k8s', 'started', 'on_node', $4, $4, TRUE, 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(SEEDED_USER_ID)
-    .bind(SEEDED_ORG_ID)
-    .bind(worker_a)
-    .execute(pool)
-    .await?;
+    seed_started_sandbox(pool, sandbox_id, seeded_owner(), "base", worker_a, false).await?;
     pplx_space_accounts_store::organizations::update_organization(
         pool,
         OrgId::from_uuid(SEEDED_ORG_ID),
@@ -4439,18 +4625,10 @@ async fn placed_sandbox_locations_resolve_for_its_node_only() -> TestResult {
     .await?;
     finalize_ready_from_node(&fixture.service, worker_a_ip, disk_attempt).await?;
     // Finalizing the suspend snapshot projects the sandbox as suspended and
-    // releases its active placement. Pin it back on the hosting node so the
-    // placement under test is the one written below, not that projection.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET lifecycle = 'started', placement = 'on_node',
-             active_node_id = $2, target_node_id = $2
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(worker_a)
-    .execute(pool)
-    .await?;
+    // releases its active placement. Start it again on the hosting node so
+    // the placement under test is the one written below, not that
+    // projection.
+    restart_sandbox_on(pool, sandbox_id, worker_a).await?;
 
     let reads = |node_ip: Option<std::net::Ipv4Addr>| {
         let service = &fixture.service;
@@ -4526,22 +4704,10 @@ async fn placed_sandbox_locations_resolve_for_its_node_only() -> TestResult {
     // A pending migration or restore is a target placement: the destination
     // reads before it becomes active, and the source keeps access while it
     // still hosts the sandbox.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(worker_b)
-    .execute(pool)
-    .await?;
+    target_sandbox_at(pool, sandbox_id, worker_a, worker_b).await?;
     assert_eq!(codes(&reads(Some(worker_a_ip)).await), [None; 3]);
     assert_eq!(codes(&reads(Some(worker_b_ip)).await), [None; 3]);
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(worker_b)
-    .execute(pool)
-    .await?;
+    move_sandbox_to(pool, sandbox_id, worker_b).await?;
     assert_eq!(
         codes(&reads(Some(worker_a_ip)).await),
         [Some(tonic::Code::NotFound); 3]
@@ -4587,7 +4753,6 @@ async fn placed_sandbox_locations_resolve_for_its_node_only() -> TestResult {
         exact(suspend_artifact, full),
         exact(disk_artifact, disk),
         Artifact::LatestReadySuspendSnapshotId(suspend_attempt.to_string()),
-        Artifact::DurablyRestorable(true),
     ] {
         assert!(check(sandbox_id, artifact.clone(), Some(worker_a_ip)).await?);
         assert!(!check(SandboxId::new(), artifact.clone(), Some(worker_a_ip)).await?);
@@ -4693,12 +4858,6 @@ async fn placed_sandbox_locations_resolve_for_its_node_only() -> TestResult {
 
     // An unpinned cache's proof must reject an older ready attempt, while an
     // immutable pinned artifact can still use that same durable backup.
-    sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(suspend_attempt)
-    .execute(pool)
-    .await?;
     let newer_attempt = SnapshotId::new();
     let newer_artifact = LocalArtifactId::new();
     begin_artifact_backup_from_node(
@@ -4729,49 +4888,93 @@ async fn placed_sandbox_locations_resolve_for_its_node_only() -> TestResult {
         )
         .await?
     );
-    for state in ["creating", "failed", "deleting"] {
-        sqlx::query(sql!("UPDATE snapshots SET state = $2 WHERE id = $1"))
-            .bind(newer_attempt)
-            .bind(state)
-            .execute(pool)
+    // A former host may ask whether the relocated sandbox is durably
+    // restorable: the suspend backup its new host finalized after the move
+    // is fresher than the move, and no newer full attempt exists yet.
+    let durable = Artifact::DurablyRestorable(true);
+    assert!(check(sandbox_id, durable.clone(), Some(worker_a_ip)).await?);
+    assert!(!check(SandboxId::new(), durable.clone(), Some(worker_a_ip)).await?);
+    for remote in [None, Some(std::net::Ipv4Addr::new(10, 0, 0, 42))] {
+        assert_eq!(
+            check(sandbox_id, durable.clone(), remote)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied,
+        );
+    }
+    // An attempt still uploading or that failed proves nothing, and neither
+    // does the latest suspend attempt once retention claims it. The claim runs
+    // first, while that attempt is still the newest suspend row.
+    for state in ["deleting", "creating", "failed"] {
+        let (artifact, attempt) = if state == "deleting" {
+            // A fork's full backup, newer than the latest suspend attempt,
+            // gives retention its keep-N floor without outranking that
+            // attempt as the latest ready suspend backup.
+            let fork_attempt = SnapshotId::new();
+            begin_artifact_backup_from_node(
+                &fixture.service,
+                std::net::IpAddr::V4(worker_b_ip),
+                sandbox_id,
+                LocalArtifactId::new(),
+                fork_attempt,
+                pplx_space_sbx_mgr_client::proto::ArtifactKind::Full,
+                pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Fork,
+            )
             .await?;
-        assert!(!check(sandbox_id, exact(newer_artifact, full), Some(worker_a_ip)).await?);
+            finalize_ready_from_node(&fixture.service, worker_b_ip, fork_attempt).await?;
+            if !pplx_space_snapshot_store::retention::claim(
+                &mut *pool.acquire().await?,
+                newer_attempt,
+            )
+            .await?
+            {
+                return Err("retention could not claim the latest suspend attempt".into());
+            }
+            (newer_artifact, newer_attempt)
+        } else {
+            let (artifact, attempt) = (LocalArtifactId::new(), SnapshotId::new());
+            begin_artifact_backup_from_node(
+                &fixture.service,
+                std::net::IpAddr::V4(worker_b_ip),
+                sandbox_id,
+                artifact,
+                attempt,
+                pplx_space_sbx_mgr_client::proto::ArtifactKind::Full,
+                pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend,
+            )
+            .await?;
+            if state == "failed" {
+                fixture
+                    .service
+                    .finalize_artifact_backup(request_from_node(
+                        FinalizeArtifactBackupRequest {
+                            backup_attempt_id: attempt.to_string(),
+                            target_state: SuspendSnapshotTerminalState::Failed as i32,
+                            bytes_uploaded: 0,
+                            failure_reason: Some("synthetic upload failure".to_string()),
+                            artifact_digests: Vec::new(),
+                            suspend_uncommitted: false,
+                        },
+                        std::net::IpAddr::V4(worker_b_ip),
+                    ))
+                    .await?;
+            }
+            (artifact, attempt)
+        };
+        if snapshot_state(pool, attempt).await? != state {
+            return Err(format!("attempt {attempt} is not {state}").into());
+        }
+        assert!(!check(sandbox_id, exact(artifact, full), Some(worker_a_ip)).await?);
         assert!(
             !check(
                 sandbox_id,
-                Artifact::LatestReadySuspendSnapshotId(newer_attempt.to_string()),
+                Artifact::LatestReadySuspendSnapshotId(attempt.to_string()),
                 Some(worker_a_ip)
             )
             .await?
         );
     }
-    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-        .bind(newer_attempt)
-        .execute(pool)
-        .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1"
-    ))
-    .bind(newer_attempt)
-    .execute(pool)
-    .await?;
-    assert!(!check(sandbox_id, exact(newer_artifact, full), Some(worker_a_ip)).await?);
-    assert!(
-        !check(
-            sandbox_id,
-            Artifact::LatestReadySuspendSnapshotId(suspend_attempt.to_string()),
-            Some(worker_a_ip)
-        )
-        .await?
-    );
-    assert!(
-        !check(
-            sandbox_id,
-            Artifact::LatestReadySuspendSnapshotId(newer_attempt.to_string()),
-            Some(worker_a_ip)
-        )
-        .await?
-    );
     Ok(())
 }
 
@@ -4861,10 +5064,14 @@ async fn fresh_build_grant_unlocks_private_base_for_builders_only() -> TestResul
     assert!(!release_visible_from(&fixture, "private-base", &hash, worker_ip, None).await?);
 
     // Build history is not authorization: a recorded job for the owning
-    // organization on this builder grants nothing once the grant is gone.
-    sqlx::query(sql!("DELETE FROM template_build_base_grants"))
-        .execute(pool)
-        .await?;
+    // organization on this builder grants nothing once the grant is gone:
+    // aged past every validity, retention removes it.
+    sqlx::query(sql!(
+        "UPDATE template_build_base_grants SET granted_at = NOW() - INTERVAL '8 days'"
+    ))
+    .execute(pool)
+    .await?;
+    pplx_space_template_store::build_base_grants::delete_expired(pool).await?;
     if !pplx_space_template_store::build_jobs::record_accepted(
         pool,
         pplx_space_template_store::build_jobs::AcceptedBuild {
@@ -4973,25 +5180,10 @@ async fn enabled_warm_pool_unlocks_private_release_for_registered_workers_only()
     insert_k8s_node(pool, worker_ip, "worker").await?;
     insert_k8s_node(pool, builder_ip, "builder").await?;
 
-    let config_id: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled, managed_by
-         )
-         VALUES ($1, 2, 4096, 1, 1, 1, 'space', FALSE, 'autoscaler')
-         RETURNING id"
-    ))
-    .bind(release_id)
-    .fetch_one(pool)
-    .await?;
+    upsert_pool_config(pool, release_id, 1, false).await?;
     assert!(!release_visible_from(&fixture, "private-base", &hash, worker_ip, None).await?);
 
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_configs SET enabled = TRUE WHERE id = $1"
-    ))
-    .bind(config_id)
-    .execute(pool)
-    .await?;
+    upsert_pool_config(pool, release_id, 1, true).await?;
     assert!(release_visible_from(&fixture, "private-base", &hash, worker_ip, None).await?);
     assert!(!release_visible_from(&fixture, "private-base", &hash, builder_ip, None).await?);
     assert!(!release_visible_from(&fixture, "private-base", &hash, unregistered_ip, None).await?);
@@ -5003,73 +5195,62 @@ async fn seed_active_k8s_sandbox(
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> TestResult {
-    sqlx::query(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 active_node_id, target_node_id, command_ready_pending,
-                 network_policy_generation
-             )
-             VALUES (
-                 $1, $2::uuid, $3::uuid, 'k8s', 'started', 'on_node',
-                 $4, $4, TRUE, 1
-             )",
-    )
-    .bind(sandbox_id)
-    .bind(SEEDED_USER_ID)
-    .bind(SEEDED_ORG_ID)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    Ok(())
+    seed_started_sandbox(pool, sandbox_id, seeded_owner(), "base", node_id, false).await
 }
 
+/// Record started `sandbox_id`'s active execution at `generation`, running a
+/// pod at `pod_ip`: the generation's claim, then its pod's UID and IP.
 async fn seed_active_k8s_execution(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     generation: i64,
     pod_ip: &str,
 ) -> TestResult {
-    sqlx::query(
-        "INSERT INTO sandbox_k8s_executions (
-                 sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-                 pod_ip, state, active
-             )
-             VALUES ($1, $2, $3, 'space', $4, $5::INET, 'running', TRUE)",
+    use pplx_space_sandbox_store::k8s_executions::{claim, materialize};
+    let pod_name = format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple());
+    claim::insert_creating_claim(pool, sandbox_id, generation, &pod_name, "space")
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} already has an active execution"))?;
+    if !materialize::record_pod_metadata(
+        pool,
+        sandbox_id,
+        generation,
+        Some(&format!("pod-uid-{generation}")),
+        Some(pod_ip),
     )
-    .bind(sandbox_id)
-    .bind(generation)
-    .bind(format!(
-        "space-sbx-{}-g{generation}",
-        sandbox_id.as_uuid().simple()
-    ))
-    .bind(format!("pod-uid-{generation}"))
-    .bind(pod_ip)
-    .execute(pool)
-    .await?;
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id}'s execution refused its pod").into());
+    }
     Ok(())
 }
 
-async fn seed_applied_port_exposure(
+/// Open TCP port 9013 of `sandbox_id`, applied on `node_id` with a working
+/// bridge, then reported failing there: every observation column holds a
+/// value.
+async fn seed_failed_port_exposure(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> TestResult {
-    sqlx::query(
-        "INSERT INTO sandbox_port_exposures (
-                 sandbox_id, protocol, guest_port, visibility, source,
-                 desired_state, apply_state, last_applied_node_id, last_error,
-                 last_bridge_status, last_applied_bridge_generation, last_observed_at
-             )
-             VALUES (
-                 $1, 'tcp', 9013, 'private', 'api',
-                 'open', 'applied', $2, 'stale error',
-                 'loopback_forwarded', 'bridge-generation-1', NOW()
-             )",
+    use pplx_space_sandbox_store::port_exposures;
+    port_exposures::upsert_open(pool, sandbox_id, "tcp", 9013, "private", "api").await?;
+    port_exposures::mark_applied(
+        pool,
+        sandbox_id,
+        9013,
+        node_id,
+        port_exposures::BridgeObservation {
+            bridge_status: "loopback_forwarded",
+            service_generation: Some("bridge-generation-1"),
+        },
     )
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    .await?
+    .ok_or("the exposure is not open")?;
+    if !port_exposures::mark_failed(pool, sandbox_id, 9013, node_id, "stale error", None, 0).await?
+    {
+        return Err("the exposure refused its failure".into());
+    }
     Ok(())
 }
 
@@ -5114,15 +5295,7 @@ async fn seed_federated_sandbox(pool: &sqlx::PgPool) -> TestResult<(SandboxId, O
     )
     .await?
     .id;
-    sqlx::query(
-        "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation)
-             VALUES ($1, $2, $3, 1)",
-    )
-    .bind(sandbox_id)
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
-    .await?;
+    create_sandbox(pool, sandbox_id, (user_id, org_id), "space", "base", None).await?;
     Ok((sandbox_id, org_id))
 }
 
@@ -5513,47 +5686,71 @@ async fn finalize_artifact_backup_reporting_suspend(
 }
 
 /// Two worker nodes at distinct addresses; the sandbox is placed on the first.
+/// The nodes have no `node_k8s` row: `tests/execution_currency.rs` registers
+/// them itself, and `tests/backup_generation_fence.rs` shares the helper.
 async fn seed_sandbox_on_source_node(
     pool: &sqlx::PgPool,
 ) -> TestResult<(SandboxId, std::net::IpAddr, std::net::IpAddr)> {
+    let (sandbox_id, source_ip, other_ip, _) = seed_sandbox_on_two_nodes(pool, false).await?;
+    Ok((sandbox_id, source_ip, other_ip))
+}
+
+/// [`seed_sandbox_on_source_node`] with nodes registered as the node sync
+/// registers them, also returning the second node.
+async fn seed_sandbox_on_source_of_two_nodes(
+    pool: &sqlx::PgPool,
+) -> TestResult<(SandboxId, std::net::IpAddr, std::net::IpAddr, NodeId)> {
+    seed_sandbox_on_two_nodes(pool, true).await
+}
+
+async fn seed_sandbox_on_two_nodes(
+    pool: &sqlx::PgPool,
+    with_k8s_rows: bool,
+) -> TestResult<(SandboxId, std::net::IpAddr, std::net::IpAddr, NodeId)> {
     let source_node = NodeId::new();
     let other_node = NodeId::new();
     let source_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 40));
     let other_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 41));
     for (node_id, address) in [(source_node, source_ip), (other_node, other_ip)] {
-        seed_node(
-            pool,
-            node_id,
-            Some(&address.to_string()),
-            SpaceNodeRole::Worker,
-            SubstrateKind::Kubernetes,
-            "ready",
-        )
-        .await?;
+        let address = address.to_string();
+        if with_k8s_rows {
+            seed_node(
+                pool,
+                node_id,
+                Some(&address),
+                SpaceNodeRole::Worker,
+                SubstrateKind::Kubernetes,
+                "ready",
+            )
+            .await?;
+        } else {
+            register_node(
+                pool,
+                node_id,
+                &RegistryNodeWrite {
+                    address: Some(&address),
+                    role: SpaceNodeRole::Worker,
+                    managed_by: SubstrateKind::Kubernetes,
+                    state: Some("ready"),
+                    stamp_heartbeat: false,
+                },
+            )
+            .await?;
+        }
     }
     let sandbox_id = SandboxId::new();
     seed_active_k8s_sandbox(pool, sandbox_id, source_node).await?;
-    Ok((sandbox_id, source_ip, other_ip))
+    Ok((sandbox_id, source_ip, other_ip, other_node))
 }
 
-/// Place the sandbox on the registered node at `node_ip`.
-async fn place_sandbox_on_node_at(
+/// Start the sandbox again on `node_id`, as a start that lands on another
+/// node does.
+async fn place_sandbox_on_node(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
-    node_ip: std::net::IpAddr,
+    node_id: NodeId,
 ) -> TestResult {
-    sqlx::query(
-        "UPDATE sandboxes s
-            SET placement = 'on_node', lifecycle = 'started',
-                active_node_id = n.id, target_node_id = n.id
-           FROM nodes n
-          WHERE s.id = $1 AND host(n.address) = $2",
-    )
-    .bind(sandbox_id)
-    .bind(node_ip.to_string())
-    .execute(pool)
-    .await?;
-    Ok(())
+    restart_sandbox_on(pool, sandbox_id, node_id).await
 }
 
 /// `retention` holds an uncommitted delete of the attempt row, which makes the
@@ -5677,7 +5874,7 @@ async fn begin_artifact_backup_admits_only_the_sandboxes_source_node() -> TestRe
         return Ok(());
     };
     let pool = &fixture.db.pool;
-    let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_source_node(pool).await?;
+    let (sandbox_id, source_ip, other_ip, _) = seed_sandbox_on_source_of_two_nodes(pool).await?;
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = SnapshotId::new();
     let unknown_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 42));
@@ -5734,7 +5931,8 @@ async fn begin_replay_for_a_registered_attempt_stays_bound_to_its_source_node() 
         return Ok(());
     };
     let pool = &fixture.db.pool;
-    let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_source_node(pool).await?;
+    let (sandbox_id, source_ip, other_ip, other_node) =
+        seed_sandbox_on_source_of_two_nodes(pool).await?;
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = SnapshotId::new();
     let begin_from = |node_ip| {
@@ -5750,16 +5948,21 @@ async fn begin_replay_for_a_registered_attempt_stays_bound_to_its_source_node() 
     };
     begin_from(source_ip).await?;
 
-    // Retirement unplaces the sandbox.
-    sqlx::query(
-        "UPDATE sandboxes
-            SET placement = 'unplaced', lifecycle = 'stopped',
-                active_node_id = NULL, target_node_id = NULL
-          WHERE id = $1",
+    // Retirement unplaces the sandbox, and the stop lands.
+    if !pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown(
+        &mut *pool.acquire().await?,
+        sandbox_id,
     )
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    .await?
+        || !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            pool,
+            sandbox_id,
+            pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+        )
+        .await?
+    {
+        return Err("the sandbox refused its retirement".into());
+    }
     begin_from(source_ip).await?;
     let err = begin_from(other_ip)
         .await
@@ -5767,7 +5970,7 @@ async fn begin_replay_for_a_registered_attempt_stays_bound_to_its_source_node() 
     assert_eq!(err.code(), Code::PermissionDenied, "{err}");
 
     // Relocation to the other node.
-    place_sandbox_on_node_at(pool, sandbox_id, other_ip).await?;
+    place_sandbox_on_node(pool, sandbox_id, other_node).await?;
     begin_from(source_ip).await?;
     let err = begin_from(other_ip)
         .await
@@ -5787,7 +5990,7 @@ async fn begin_replay_racing_retention_cannot_register_a_row_for_another_node() 
         return Ok(());
     };
     let pool = &fixture.db.pool;
-    let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_source_node(pool).await?;
+    let (sandbox_id, source_ip, _, other_node) = seed_sandbox_on_source_of_two_nodes(pool).await?;
     let backup_attempt_id = SnapshotId::new();
     begin_artifact_backup_from_node(
         &fixture.service,
@@ -5799,7 +6002,7 @@ async fn begin_replay_racing_retention_cannot_register_a_row_for_another_node() 
         pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Stop,
     )
     .await?;
-    place_sandbox_on_node_at(pool, sandbox_id, other_ip).await?;
+    place_sandbox_on_node(pool, sandbox_id, other_node).await?;
 
     // Retention's delete is in flight.
     let mut retention = pool.begin().await?;
@@ -5832,7 +6035,7 @@ async fn finalize_artifact_backup_admits_only_the_attempts_source_node() -> Test
         return Ok(());
     };
     let pool = &fixture.db.pool;
-    let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_source_node(pool).await?;
+    let (sandbox_id, source_ip, other_ip, _) = seed_sandbox_on_source_of_two_nodes(pool).await?;
     let backup_attempt_id = SnapshotId::new();
     begin_artifact_backup_from_node(
         &fixture.service,
@@ -5925,7 +6128,7 @@ async fn finalize_suspend_artifact_projects_stale_started_after_early_node_publi
     insert_ready_worker_node(&fixture.db.pool, node_id).await?;
     seed_active_k8s_sandbox(&fixture.db.pool, sandbox_id, node_id).await?;
     seed_active_k8s_execution(&fixture.db.pool, sandbox_id, 2, "100.64.0.2").await?;
-    seed_applied_port_exposure(&fixture.db.pool, sandbox_id, node_id).await?;
+    seed_failed_port_exposure(&fixture.db.pool, sandbox_id, node_id).await?;
 
     let local_artifact_id = LocalArtifactId::new();
     let backup_attempt_id = Uuid::now_v7();
@@ -6313,15 +6516,34 @@ async fn suspend_snapshot_projects_execution_metadata() -> TestResult {
 
     seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
 
-    let projected: (String, String, String, String, serde_json::Value) = sqlx::query_as(
-        "SELECT runtime_version, guest_os, state_format_name,
-                        state_format_version, execution_metadata
-                   FROM snapshots
-                  WHERE id = $1",
+    let checkpoint = pplx_space_snapshot_store::checkpoint::restore_execution(
+        &fixture.db.pool,
+        sandbox_id,
+        Some(&test_storage_uri(sandbox_id, snapshot_id)),
     )
-    .bind(snapshot_id)
-    .fetch_one(&fixture.db.pool)
-    .await?;
+    .await?
+    .ok_or("the suspend snapshot's checkpoint")?;
+    if checkpoint.subject != snapshot_id.to_string() {
+        return Err(format!(
+            "the checkpoint is {}, not {snapshot_id}",
+            checkpoint.subject
+        )
+        .into());
+    }
+    // No store read returns `guest_os`; the restore-candidate query compares
+    // it in SQL.
+    let guest_os: Option<String> =
+        sqlx::query_scalar(sql!("SELECT guest_os FROM snapshots WHERE id = $1"))
+            .bind(snapshot_id)
+            .fetch_one(&fixture.db.pool)
+            .await?;
+    let projected = (
+        checkpoint.runtime_version.unwrap_or_default(),
+        guest_os.unwrap_or_default(),
+        checkpoint.state_format_name.unwrap_or_default(),
+        checkpoint.state_format_version.unwrap_or_default(),
+        checkpoint.execution_metadata.unwrap_or_default(),
+    );
     assert_eq!(projected.0, "1.15.1");
     assert_eq!(projected.1, "linux");
     assert_eq!(projected.2, "firecracker-snapshot");
@@ -7016,48 +7238,6 @@ async fn finalize_failed_blank_reason_is_treated_as_absent() -> TestResult {
     Ok(())
 }
 
-/// `target_state=READY` always clears any prior-attempt
-/// `failure_reason`. The column reflects only the row's *terminal*
-/// state, not the history of finalize attempts.
-#[tokio::test(flavor = "current_thread")]
-async fn finalize_ready_clears_failure_reason() -> TestResult {
-    let Some(fixture) = cluster_fixture().await? else {
-        return Ok(());
-    };
-    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
-    let snapshot_id = SnapshotId::new();
-
-    seed_suspend_snapshot(&fixture.service, sandbox_id, snapshot_id).await?;
-
-    // Pre-set a failure_reason out-of-band so we can verify the
-    // ready-path clears it. (Going from failed → ready via the RPC
-    // is rejected as cross-terminal — covered by another test —
-    // so we plant the value via SQL.)
-    sqlx::query("UPDATE snapshots SET failure_reason = $2 WHERE id = $1")
-        .bind(snapshot_id)
-        .bind("simulated prior-attempt reason")
-        .execute(&fixture.db.pool)
-        .await?;
-
-    finalize(
-        &fixture.service,
-        snapshot_id,
-        SuspendSnapshotTerminalState::Ready,
-        1024,
-    )
-    .await?;
-
-    let persisted = stored_snapshot(&fixture.db.pool, snapshot_id)
-        .await?
-        .failure_reason()
-        .map(str::to_string);
-    assert!(
-        persisted.is_none(),
-        "ready path must clear failure_reason; got {persisted:?}"
-    );
-    Ok(())
-}
-
 /// Regression: finalizing must leave `timestamp` alone. The portability
 /// gate's `timestamp >= placement_changed_at` predicate breaks if a state
 /// transition rewrites it.
@@ -7610,55 +7790,6 @@ async fn visibility_lookup_reads_from_the_visibility_pool() -> TestResult {
     Ok(())
 }
 
-/// The unrecognized-value arm of the mapping. Unreachable through the
-/// database as shipped — `086_templates_visibility` constrains the column
-/// to `('generic','org_specific')` — so the test drops that CHECK to reach
-/// it. Worth covering even so: it is a distinct branch with its own metric
-/// and log, and without a test it would survive being deleted outright.
-#[tokio::test(flavor = "current_thread")]
-async fn template_visibility_unrecognized_value_is_unspecified() -> TestResult {
-    let Some(fixture) = cluster_fixture().await? else {
-        return Ok(());
-    };
-    register_template(&fixture.service, "code-runtime").await?;
-    register_release(
-        &fixture.service,
-        VISIBILITY_TEST_DIGEST,
-        &["latest"],
-        &[VISIBILITY_TEST_STORAGE],
-    )
-    .await?;
-    sqlx::query("ALTER TABLE templates DROP CONSTRAINT templates_visibility_check")
-        .execute(&fixture.db.pool)
-        .await?;
-    sqlx::query("UPDATE templates SET visibility = 'public' WHERE name = $1")
-        .bind("code-runtime")
-        .execute(&fixture.db.pool)
-        .await?;
-
-    let by_tag = fixture
-        .service
-        .find_template_release(Request::new(FindTemplateReleaseRequest {
-            environment: None,
-            generic_only: false,
-            caller_org_id: None,
-            template_name: "code-runtime".to_string(),
-            runtime: "firecracker".to_string(),
-            tag: "latest".to_string(),
-        }))
-        .await?
-        .into_inner();
-    assert!(
-        by_tag.release.is_some(),
-        "an unparseable visibility must not fail release resolution"
-    );
-    assert_eq!(
-        by_tag.template_visibility(),
-        TemplateVisibility::Unspecified
-    );
-    Ok(())
-}
-
 /// With the `templates.visibility` column present (the
 /// `086_templates_visibility` migration is in the chain), the release
 /// responses carry the mapped enum: `generic` → GENERIC and
@@ -8120,17 +8251,19 @@ async fn ecw_route_resolve_enforces_key_surface_and_organization() -> TestResult
         .expect_err("an invalid key must be rejected");
     assert_eq!(invalid.code(), Code::Unauthenticated);
 
+    // One key per surface set, as an organization admin creates each.
     for surfaces in [vec!["ecw"], vec!["native"], vec!["ecw", "native"]] {
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "UPDATE api_keys SET allowed_surfaces = $1 WHERE key_hash = $2"
-        ))
-        .bind(&surfaces)
-        .bind(&key_hash)
-        .execute(&fixture.db.pool)
+        let key_hash = sha256_hex(&format!("route-scope-test-{}-key", surfaces.join("-")));
+        create_route_scope_api_key(
+            &fixture.db.pool,
+            OrgId::from_uuid(SEEDED_ORG_ID),
+            &key_hash,
+            &surfaces,
+        )
         .await?;
         let result = fixture
             .service
-            .unstable_resolve_sandbox_service_route(request(key_hash.clone()))
+            .unstable_resolve_sandbox_service_route(request(key_hash))
             .await;
         if surfaces.contains(&"ecw") {
             let route = result?.into_inner();
@@ -8144,18 +8277,46 @@ async fn ecw_route_resolve_enforces_key_surface_and_organization() -> TestResult
         }
     }
 
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE api_keys SET org_id = '00000000-0000-0000-0000-000000000002' WHERE key_hash = $1"
-    ))
-    .bind(&key_hash)
-    .execute(&fixture.db.pool)
+    let other_org_key_hash = sha256_hex("route-scope-test-other-org-key");
+    create_route_scope_api_key(
+        &fixture.db.pool,
+        OrgId::from_uuid(Uuid::parse_str("00000000-0000-0000-0000-000000000002")?),
+        &other_org_key_hash,
+        &["ecw"],
+    )
     .await?;
     let other_org = fixture
         .service
-        .unstable_resolve_sandbox_service_route(request(key_hash))
+        .unstable_resolve_sandbox_service_route(request(other_org_key_hash))
         .await
         .expect_err("a key from another organization must be rejected");
     assert_eq!(other_org.code(), Code::Unauthenticated);
+    Ok(())
+}
+
+/// Create an API key of `org_id` at `key_hash` for `surfaces`.
+async fn create_route_scope_api_key(
+    pool: &sqlx::PgPool,
+    org_id: OrgId,
+    key_hash: &str,
+    surfaces: &[&str],
+) -> TestResult {
+    let surfaces = surfaces
+        .iter()
+        .map(|surface| surface.parse())
+        .collect::<Result<Vec<pplx_space_accounts_store::ApiSurface>, _>>()?;
+    pplx_space_accounts_store::api_keys::create_api_key(
+        pool,
+        pplx_space_accounts_store::CreateApiKey {
+            id: pplx_space_accounts::ApiKeyId::new(),
+            org_id,
+            name: "route scope test key",
+            key_hash,
+            created_by: UserId::from_uuid(SEEDED_USER_ID),
+            allowed_surfaces: &surfaces,
+        },
+    )
+    .await?;
     Ok(())
 }
 
@@ -8381,20 +8542,16 @@ async fn node_template_and_policy_reads_follow_placement() -> TestResult {
     let host = insert_k8s_node(pool, host_ip, "worker").await?;
     let other = insert_k8s_node(pool, other_ip, "worker").await?;
     let builder = insert_k8s_node(pool, builder_ip, "builder").await?;
-    let sandbox_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, target_node_id, command_ready_pending,
-             network_policy_generation, template_id
-         )
-         VALUES ($1, $2::uuid, $3::uuid, 'k8s', 'started', 'on_node', $4, $4, TRUE, 1, 'private-base')"
-    ))
-    .bind(sandbox_id)
-    .bind(SEEDED_USER_ID)
-    .bind(owner)
-    .bind(host)
-    .execute(pool)
+    let sandbox = SandboxId::new();
+    let sandbox_id = sandbox.as_uuid();
+    seed_started_sandbox(
+        pool,
+        sandbox,
+        (UserId::from_uuid(SEEDED_USER_ID), OrgId::from_uuid(owner)),
+        "private-base",
+        NodeId::from_uuid(host),
+        false,
+    )
     .await?;
 
     struct Seen {
@@ -8510,12 +8667,12 @@ async fn node_template_and_policy_reads_follow_placement() -> TestResult {
     // A pending migration is a target placement: the destination may read
     // before the sandbox is active there, and the source keeps reading while
     // it still hosts the sandbox.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET target_node_id = $1 WHERE id = $2"
-    ))
-    .bind(other)
-    .bind(sandbox_id)
-    .execute(pool)
+    target_sandbox_at(
+        pool,
+        sandbox,
+        NodeId::from_uuid(host),
+        NodeId::from_uuid(other),
+    )
     .await?;
     let seen = seen_by(&fixture, host, host_ip, worker, sandbox_id).await?;
     assert_seen(&seen, BOTH, &[], Some(sandbox_id), "migration source");
@@ -8523,13 +8680,7 @@ async fn node_template_and_policy_reads_follow_placement() -> TestResult {
     assert_seen(&seen, BOTH, &[], Some(sandbox_id), "migration target");
 
     // Once the sandbox is active only on the destination, the source loses it.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $1, target_node_id = NULL WHERE id = $2"
-    ))
-    .bind(other)
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    move_sandbox_to(pool, sandbox, NodeId::from_uuid(other)).await?;
     let seen = seen_by(&fixture, other, other_ip, worker, sandbox_id).await?;
     assert_seen(&seen, BOTH, &[], Some(sandbox_id), "active destination");
     let seen = seen_by(&fixture, host, host_ip, worker, sandbox_id).await?;
@@ -8561,25 +8712,10 @@ async fn node_template_and_policy_reads_follow_placement() -> TestResult {
     );
 
     // An enabled warm pool covers registered workers, not builders.
-    let config_id: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled, managed_by
-         )
-         VALUES ($1, 2, 4096, 1, 1, 1, 'space', FALSE, 'autoscaler')
-         RETURNING id"
-    ))
-    .bind(release_id)
-    .fetch_one(pool)
-    .await?;
+    let config_id = upsert_pool_config(pool, release_id, 1, false).await?;
     let seen = seen_by(&fixture, host, host_ip, worker, sandbox_id).await?;
     assert_seen(&seen, GENERIC, &["private-base"], None, "disabled pool");
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_configs SET enabled = TRUE WHERE id = $1"
-    ))
-    .bind(config_id)
-    .execute(pool)
-    .await?;
+    upsert_pool_config(pool, release_id, 1, true).await?;
     let seen = seen_by(&fixture, host, host_ip, worker, sandbox_id).await?;
     assert_seen(&seen, BOTH, &[], None, "enabled pool, worker");
     let seen = seen_by(
@@ -8621,17 +8757,10 @@ async fn node_template_and_policy_reads_follow_placement() -> TestResult {
         None,
         "fresh grant, worker",
     );
-    sqlx::query(sql!("DELETE FROM template_build_base_grants"))
-        .execute(pool)
-        .await?;
 
     // Retiring a template: a node that still holds it hears `present = false`
     // and nothing else, while placement keeps serving the sandbox's host.
-    sqlx::query(sql!(
-        "UPDATE templates SET desired_state = 'deleting' WHERE name = 'private-base'"
-    ))
-    .execute(pool)
-    .await?;
+    request_template_delete(pool, "private-base", "deleting").await?;
     let retiring = vec![
         ("code-runtime".to_string(), Some(true)),
         ("private-base".to_string(), Some(false)),

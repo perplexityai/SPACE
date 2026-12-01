@@ -345,13 +345,8 @@ async fn repeated_samples_refresh_receipts_without_rewriting_the_projection() ->
     commit_inventory(&db.pool, node_id, inventory.clone()).await?;
     let before = projection_rows(&db.pool, node_id).await?;
     assert_eq!(before.len(), 4);
-    sqlx::query(sql!(
-        "UPDATE node_status_snapshots SET execution_inventory_received_at = to_timestamp(0)
-         WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    // Each publication stamps its receipt at its own statement's clock, so a
+    // refreshed receipt differs from this one.
     let receipt_before = observed(&db.pool, node_id).await?.1;
 
     // Reordered duplicate entries have the same set/union semantics as the
@@ -548,8 +543,9 @@ async fn policy_receipts_clear_unknown_evidence_and_commit_atomically() -> TestR
         tx.rollback().await?;
         assert_eq!(read().await?, before);
         assert_eq!(receipt().await?, received_at);
-        // The inventory receipt is independent storage. Updating it alone
-        // must not refresh policy evidence (this does not simulate an old writer).
+        // The inventory receipt is independent storage. A release from
+        // before the policy columns refreshes it alone, and that must not
+        // refresh policy evidence.
         sqlx::query(sql!(
             "UPDATE node_status_snapshots SET execution_inventory_received_at = clock_timestamp()
              WHERE node_id = $1"
