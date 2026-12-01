@@ -29,6 +29,15 @@ import {
   type DrainPreview,
   type PreviewRow,
 } from '@/lib/drain-preview';
+import {
+  OCCUPANCY_READ_TIMEOUT_MS,
+  fillOccupancy,
+  occupancyFills,
+  occupancyPath,
+  pageOccupancyTargets,
+  settleOccupancy,
+  type RowOccupancy,
+} from '@/lib/node-occupancy';
 import { withTimeout } from '@/lib/serial-reads';
 import { useAuth } from '@/lib/auth';
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
@@ -64,7 +73,7 @@ import {
   Tooltip,
 } from 'antd';
 import {
-  DeleteOutlined, EyeOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, PoweroffOutlined, ReloadOutlined, SyncOutlined, ThunderboltOutlined,
+  DeleteOutlined, EyeOutlined, LoadingOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, PoweroffOutlined, ReloadOutlined, SyncOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
 import { runtimeInstallationLines } from '@/lib/node-state';
 import type { ColumnsType } from 'antd/es/table';
@@ -84,13 +93,7 @@ interface NodeSandboxPage {
 
 const NODE_STATUS_REFRESH_KEY_PREFIX = 'dashboard:nodes:status';
 const OCCUPANCY_REFRESH_MS = 30_000;
-
-// The counts `include_occupancy=true` adds; network slots come with every
-// node response.
-interface NodeOccupancy {
-  sandboxes_active: number | null;
-  sandboxes_local_snapshots: number | null;
-}
+const NODES_PAGE_SIZE = 25;
 const RECONCILER_STALE_GRACE_SECS = 30;
 const REFRESH_CLICK_COOLDOWN_MS = 3000;
 
@@ -410,14 +413,22 @@ export default function NodesPage() {
   };
 
   const [nodes, setNodes] = useState<NodeView[]>([]);
-  const [occupancy, setOccupancy] = useState<Map<string, NodeOccupancy>>(() => new Map());
-  const [occupancyAtMs, setOccupancyAtMs] = useState<number | null>(null);
-  const [occupancyFailed, setOccupancyFailed] = useState(false);
-  // Responses for an older request or another role filter are dropped.
-  const occupancyRequest = useRef(0);
-  const occupancyGeneration = useRef(0);
-  const occupancyOf = (node: NodeView): NodeOccupancy =>
-    occupancy.get(node.id) ?? { sandboxes_active: null, sandboxes_local_snapshots: null };
+  // Each counted row's last count, by node ID, and the rows whose count is in
+  // flight. An explicit fill aborts the one before it, whose rows then settle
+  // into nothing; the periodic tick skips while a fill is running.
+  const [occupancy, setOccupancy] = useState<Map<string, RowOccupancy>>(() => new Map());
+  const [occupancyPending, setOccupancyPending] = useState<Set<string>>(() => new Set());
+  const [occupancyFill] = useState(occupancyFills);
+  // The rows a fill counts: the table's current page in display order, set
+  // when those rows or their order change.
+  const occupancyTargets = useRef<string[]>([]);
+  const [tablePage, setTablePage] = useState({ current: 1, pageSize: NODES_PAGE_SIZE });
+  const occupancyText = (node: NodeView, count: 'sandboxes_active' | 'sandboxes_local_snapshots') => {
+    const row = occupancy.get(node.id);
+    if (row?.counted) return String(row.counted[count] ?? 'not computed');
+    if (row?.unavailable) return 'unavailable';
+    return occupancyPending.has(node.id) ? 'counting' : 'not computed';
+  };
   const [loadingNodes, setLoadingNodes] = useState(true);
   const loadingNodesRef = useRef(true);
   const [drainingNodeId, setDrainingNodeId] = useState<string | null>(null);
@@ -440,7 +451,16 @@ export default function NodesPage() {
   // nodes it previewed, filled in as each answers.
   const [previewAll, setPreviewAll] = useState<{ total: number; rows: (PreviewRow | undefined)[]; running: boolean } | null>(null);
   const previewAllAbort = useRef<AbortController | null>(null);
-  useEffect(() => () => previewAllAbort.current?.abort(), []);
+  // Opens the fills before the targets effect below starts the first one, and
+  // closes them on unmount, so a Refresh or node action that finishes later
+  // starts no fill. StrictMode's setup, cleanup, setup ends open.
+  useEffect(() => {
+    occupancyFill.open();
+    return () => {
+      previewAllAbort.current?.abort();
+      occupancyFill.close();
+    };
+  }, []);
   const [form] = Form.useForm();
   const selectedRole = Form.useWatch('role', form) as NodeRole | undefined;
   const endpointPlaceholder =
@@ -466,11 +486,13 @@ export default function NodesPage() {
   };
 
   // Node reads are metadata-only. Occupancy (per-node sandbox and snapshot
-  // counts) runs a counting query, so it is a separate best-effort read after
-  // the page loads, on Refresh, after a node action and every
-  // OCCUPANCY_REFRESH_MS, merged into the rows by node ID.
-  const fetchAdminNodes = async (includeOccupancy: boolean) => {
-    const params = new URLSearchParams({ include_occupancy: includeOccupancy ? 'true' : 'false' });
+  // counts) runs a counting query, so it is a separate best-effort read of
+  // each row on the table's current page (`fillOccupancy`): when the page
+  // changes, on Refresh, after a node action, when a list refresh changes which
+  // rows are on the page, and every OCCUPANCY_REFRESH_MS unless the last fill
+  // is still running.
+  const fetchAdminNodes = async () => {
+    const params = new URLSearchParams({ include_occupancy: 'false' });
     if (roleFilter !== 'all') params.set('role', roleFilter);
     return adminApi.get<AdminNodeResponse[]>(`/v1/nodes?${params.toString()}`);
   };
@@ -506,22 +528,29 @@ export default function NodesPage() {
     runtime_installations: admin.runtime_installations,
   });
 
-  const loadOccupancy = async () => {
-    const request = ++occupancyRequest.current;
-    const generation = occupancyGeneration.current;
-    try {
-      const adminNodes = await fetchAdminNodes(true);
-      if (request !== occupancyRequest.current || generation !== occupancyGeneration.current) return;
-      setOccupancy(new Map(adminNodes.map((admin) => [admin.id, {
-        sandboxes_active: admin.sandboxes_active,
-        sandboxes_local_snapshots: admin.sandboxes_local_snapshots,
-      }])));
-      setOccupancyAtMs(Date.now());
-      setOccupancyFailed(false);
-    } catch {
-      if (request === occupancyRequest.current && generation === occupancyGeneration.current) setOccupancyFailed(true);
-    }
+  const fillOccupancyTargets = (abort: AbortSignal) => {
+    const ids = occupancyTargets.current;
+    setOccupancyPending(new Set(ids));
+    return fillOccupancy(
+      ids,
+      (id) => withTimeout(OCCUPANCY_READ_TIMEOUT_MS, (signal) => (
+        adminApi.get<AdminNodeResponse>(occupancyPath(id), { signal: AbortSignal.any([signal, abort]) })
+      )),
+      (id, result) => {
+        setOccupancy((current) => new Map(current).set(id, settleOccupancy(current.get(id), result, Date.now())));
+        setOccupancyPending((current) => {
+          const next = new Set(current);
+          next.delete(id);
+          return next;
+        });
+      },
+      runBounded,
+      abort,
+    );
   };
+  // The explicit triggers: a page change, Refresh, a node action, or a list
+  // refresh that changes which rows are on the page.
+  const loadOccupancy = () => occupancyFill.restart(fillOccupancyTargets);
 
   const loadNodes = async ({
     showLoading = true,
@@ -529,7 +558,7 @@ export default function NodesPage() {
   }: { showLoading?: boolean; suppressError?: boolean } = {}) => {
     if (showLoading) setLoadingNodes(true);
     try {
-      const adminNodes = await fetchAdminNodes(false);
+      const adminNodes = await fetchAdminNodes();
       const next = adminNodes.map((admin) => buildNodeView(admin));
       setNodes((previous) => mergeNodesMonotonic(previous, next));
       setNodeAgeReferenceMs(Date.now());
@@ -560,17 +589,14 @@ export default function NodesPage() {
     refreshingNodeStatusRef.current = refreshingNodeStatus;
   }, [refreshingNodeStatus]);
 
+  // Counts are per node, so they outlive a role filter change; the rows the
+  // new list puts on the page are counted once it loads.
   useEffect(() => {
-    occupancyGeneration.current += 1;
-    setOccupancy(new Map());
-    setOccupancyAtMs(null);
-    setOccupancyFailed(false);
     void loadNodes().then(() => markViewRefreshed(nodeRefreshKey)).catch(() => {});
-    void loadOccupancy();
     const interval = setInterval(maybeRefreshNodes, VIEW_REFRESH_INTERVAL_MS);
     const occupancyInterval = setInterval(() => {
       if (document.hidden) return;
-      void loadOccupancy();
+      occupancyFill.poll(fillOccupancyTargets);
     }, OCCUPANCY_REFRESH_MS);
     return () => {
       clearInterval(interval);
@@ -729,6 +755,22 @@ export default function NodesPage() {
   const visibleNodes = heartbeatFilter === 'all'
     ? nodes
     : nodes.filter((node) => node.role !== 'cluster' && isNodeHeartbeatStale(node, nodeAgeReferenceMs) === (heartbeatFilter === 'stale'));
+  // The table's page, clamped as the table clamps it when the rows shrink.
+  const tableCurrent = Math.min(tablePage.current, Math.max(1, Math.ceil(visibleNodes.length / tablePage.pageSize)));
+  const pageTargets = pageOccupancyTargets(visibleNodes, tableCurrent, tablePage.pageSize);
+  // The fill counts the rows in display order, so a reorder of the same rows
+  // only changes the order later fills read them in. Declared before the
+  // restart below, so when the rows change the ref is fresh before it reads it.
+  useEffect(() => {
+    occupancyTargets.current = pageTargets;
+  }, [pageTargets.join(',')]);
+  // Changing the page, or a list refresh that changes which rows are on it,
+  // aborts the fill in flight and counts the visible rows again; the key
+  // ignores their order.
+  const pageTargetsKey = [...pageTargets].sort().join(',');
+  useEffect(() => {
+    loadOccupancy();
+  }, [pageTargetsKey]);
 
   // Previews every listed worker node, at most PREVIEW_ALL_CONCURRENCY at
   // once. Each is read-only on its node, so nothing asks for confirmation.
@@ -877,8 +919,8 @@ export default function NodesPage() {
           record.drain_started_at
             ? `started: ${new Date(record.drain_started_at).toLocaleString()}`
             : null,
-          `active sandboxes: ${occupancyOf(record).sandboxes_active ?? 'not computed'}`,
-          `local snapshots: ${occupancyOf(record).sandboxes_local_snapshots ?? 'not computed'}`,
+          `active sandboxes: ${occupancyText(record, 'sandboxes_active')}`,
+          `local snapshots: ${occupancyText(record, 'sandboxes_local_snapshots')}`,
         ]
           .filter(Boolean)
           .join('\n');
@@ -894,7 +936,8 @@ export default function NodesPage() {
       width: 150,
       render: (_, record) => {
         if (record.role === 'cluster') return <Text type="secondary">—</Text>;
-        const counts = occupancyOf(record);
+        const row = occupancy.get(record.id);
+        const counts = row?.counted ?? null;
         // Slots come with every node read, so their warning does not wait on
         // the separate sandbox count.
         const slots = record.network_slots;
@@ -907,11 +950,19 @@ export default function NodesPage() {
             ]
           : [];
         const slotWarning = unhealthySlots > 0 ? <Tag color="orange">{unhealthySlots} slots unhealthy</Tag> : null;
-        if (counts.sandboxes_active === null || counts.sandboxes_active === undefined) {
-          const label = <Text type="secondary">{occupancyFailed ? 'could not count' : 'not computed'}</Text>;
-          if (!slotWarning) return label;
+        if (!counts) {
+          // Unavailable: the count failed, or the API could not count the node.
+          const label = row?.unavailable
+            ? <Tag color="warning">occupancy unavailable</Tag>
+            : occupancyPending.has(record.id)
+              ? <Text type="secondary"><LoadingOutlined /> counting</Text>
+              : <Text type="secondary">not computed</Text>;
+          const lines = row?.unavailable
+            ? ['the sandbox count for this node failed or timed out; it is retried with the next refresh', ...slotLines]
+            : slotLines;
+          if (lines.length === 0) return label;
           return (
-            <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{slotLines.join('\n')}</span>}>
+            <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{lines.join('\n')}</span>}>
               <Space size={4} wrap>
                 {label}
                 {slotWarning}
@@ -919,7 +970,7 @@ export default function NodesPage() {
             </Tooltip>
           );
         }
-        const stale = occupancyFailed || occupancyAtMs === null || nodeAgeReferenceMs - occupancyAtMs > 2 * OCCUPANCY_REFRESH_MS;
+        const stale = !!row?.unavailable || nodeAgeReferenceMs - counts.atMs > 2 * OCCUPANCY_REFRESH_MS;
         return (
           <Tooltip
             title={
@@ -928,8 +979,8 @@ export default function NodesPage() {
                   `active sandboxes: ${counts.sandboxes_active}`,
                   `local snapshots: ${counts.sandboxes_local_snapshots ?? 'not computed'}`,
                   ...slotLines,
-                  occupancyAtMs ? `counted ${formatUnixAge(Math.floor(occupancyAtMs / 1000), nodeAgeReferenceMs)}` : null,
-                  stale ? (occupancyFailed ? 'the last count failed; sandbox counts are stale' : 'sandbox counts are stale') : null,
+                  `counted ${formatUnixAge(Math.floor(counts.atMs / 1000), nodeAgeReferenceMs)}`,
+                  stale ? (row?.unavailable ? 'the last count was unavailable; sandbox counts are stale' : 'sandbox counts are stale') : null,
                 ].filter(Boolean).join('\n')}
               </span>
             }
@@ -1204,7 +1255,11 @@ export default function NodesPage() {
         rowKey="id"
         loading={loadingNodes}
         size="small"
-        pagination={tablePagination('nodes')}
+        pagination={{ ...tablePagination('nodes', NODES_PAGE_SIZE), current: tableCurrent, pageSize: tablePage.pageSize }}
+        onChange={(pagination) => setTablePage({
+          current: pagination.current ?? 1,
+          pageSize: pagination.pageSize ?? tablePage.pageSize,
+        })}
         style={{ marginBottom: 24 }}
       />
       <TypedConfirmModal

@@ -230,6 +230,12 @@ export default function NodeDetailPage() {
     return read(countsReads, mode, () => get<AdminNodeResponse>(`/v1/nodes/${id}?include_occupancy=true`)
       .then((loaded) => {
         if (request !== countsRequest.current) return;
+        // The API could not count the node: like a failed read, the last
+        // counts stay and are marked stale.
+        if (loaded.occupancy_unavailable) {
+          setCountsFailed(true);
+          return;
+        }
         setCounts({ sandboxes_active: loaded.sandboxes_active, sandboxes_local_snapshots: loaded.sandboxes_local_snapshots });
         setCountsFailed(false);
       })
