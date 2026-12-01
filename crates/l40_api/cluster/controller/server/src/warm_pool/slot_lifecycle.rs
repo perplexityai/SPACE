@@ -60,8 +60,17 @@ impl Reconciler {
             })
             .buffer_unordered(MAX_WARM_SLOT_OBSERVE_CONCURRENCY);
 
+        let mut first_err: Option<WarmPoolError> = None;
         while let Some(result) = results.next().await {
-            summary += result?;
+            match result {
+                Ok(slot_summary) => summary += slot_summary,
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         Ok(summary)

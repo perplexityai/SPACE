@@ -87,17 +87,20 @@ struct TestWorkerApi {
 
 impl TestWorkerApi {
     async fn spawn(faults: Vec<Fault>) -> Self {
-        Self::spawn_with_delay(faults, Duration::ZERO).await
+        Self::spawn_with_barrier(faults, None).await
     }
 
-    async fn spawn_with_delay(faults: Vec<Fault>, response_delay: Duration) -> Self {
+    async fn spawn_with_barrier(
+        faults: Vec<Fault>,
+        overlap_barrier: Option<Arc<tokio::sync::Barrier>>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(FaultState {
             calls: 0,
             in_flight: 0,
             peak_in_flight: 0,
-            response_delay,
+            overlap_barrier,
             faults: VecDeque::from(faults),
         }));
         let service = FaultyGrpcService {
@@ -283,7 +286,7 @@ struct FaultState {
     calls: usize,
     in_flight: usize,
     peak_in_flight: usize,
-    response_delay: Duration,
+    overlap_barrier: Option<Arc<tokio::sync::Barrier>>,
     faults: VecDeque<Fault>,
 }
 
@@ -316,7 +319,7 @@ impl Service<Request<GrpcBody>> for FaultyGrpcService {
     fn call(&mut self, request: Request<GrpcBody>) -> Self::Future {
         let path = request.uri().path().to_string();
         let state_arc = Arc::clone(&self.state);
-        let (response, response_delay) = {
+        let (response, overlap_barrier) = {
             let mut state = state_arc.lock().unwrap();
             assert_eq!(path, SPACED_WAIT_READY);
             state.calls += 1;
@@ -326,11 +329,11 @@ impl Service<Request<GrpcBody>> for FaultyGrpcService {
                 Some(fault) => grpc_status_response(fault.code, fault.message),
                 None => grpc_ok_response(),
             };
-            (response, state.response_delay)
+            (response, state.overlap_barrier.clone())
         };
         Box::pin(async move {
-            if !response_delay.is_zero() {
-                tokio::time::sleep(response_delay).await;
+            if let Some(barrier) = overlap_barrier {
+                let _ = tokio::time::timeout(Duration::from_secs(1), barrier.wait()).await;
             }
             state_arc.lock().unwrap().in_flight -= 1;
             Ok(response)
@@ -1097,7 +1100,11 @@ async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -
     )
     .await?;
 
-    let worker = TestWorkerApi::spawn_with_delay(vec![], Duration::from_millis(80)).await;
+    let worker = TestWorkerApi::spawn_with_barrier(
+        vec![],
+        Some(Arc::new(tokio::sync::Barrier::new(PERMIT_BOUND))),
+    )
+    .await;
     let (pod_store, mut pod_writer) = reflector::store();
     pod_writer.apply_watcher_event(&Event::Init);
     for idx in 0..SLOT_COUNT {
