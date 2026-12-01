@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::Context;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio_stream::StreamExt as _;
@@ -73,7 +73,12 @@ async fn requests_waiting_on_a_full_buffer_all_complete() {
 
     let (addr, _connections) = serve_health().await;
     let (channel, endpoints) = tonic::transport::Channel::balance_channel(1);
-    let client = HealthClient::new(RotatingChannel::from_channel("test", channel));
+    let first_polls = Arc::new(FirstPolls::default());
+    let client = HealthClient::new(FirstPollCounter {
+        inner: RotatingChannel::from_channel("test", channel),
+        first_polls: first_polls.clone(),
+        polled: false,
+    });
 
     let requests: Vec<_> = (0..REQUESTS)
         .map(|_| {
@@ -81,7 +86,26 @@ async fn requests_waiting_on_a_full_buffer_all_complete() {
             tokio::spawn(async move { check(&mut client).await })
         })
         .collect();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // With no endpoint nothing frees a slot, so once every request has been
+    // polled the split between ready and waiting is final.
+    let polled_all = tokio::time::timeout(Duration::from_secs(10), async {
+        while first_polls.total() < REQUESTS {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert!(
+        polled_all.is_ok(),
+        "only {} of {REQUESTS} requests polled for readiness",
+        first_polls.total()
+    );
+    let waiting = first_polls.pending.load(Ordering::SeqCst);
+    assert!(
+        waiting > BUFFER,
+        "expected more waiters than buffer slots, saw {waiting}"
+    );
+
     let endpoint = Endpoint::from_shared(format!("http://{addr}")).expect("endpoint");
     endpoints
         .send(tonic::transport::channel::Change::Insert(addr, endpoint))
@@ -101,6 +125,62 @@ async fn requests_waiting_on_a_full_buffer_all_complete() {
         completed.is_ok(),
         "requests waiting on the full buffer never completed"
     );
+}
+
+/// How each request's first readiness poll came out.
+#[derive(Default)]
+struct FirstPolls {
+    ready: AtomicUsize,
+    pending: AtomicUsize,
+}
+
+impl FirstPolls {
+    fn total(&self) -> usize {
+        self.ready.load(Ordering::SeqCst) + self.pending.load(Ordering::SeqCst)
+    }
+}
+
+/// Passes requests through to a [`RotatingChannel`], recording the outcome of
+/// the first `poll_ready` on each clone.
+struct FirstPollCounter {
+    inner: RotatingChannel,
+    first_polls: Arc<FirstPolls>,
+    polled: bool,
+}
+
+impl Clone for FirstPollCounter {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            first_polls: self.first_polls.clone(),
+            polled: false,
+        }
+    }
+}
+
+type Request = http::Request<tonic::body::Body>;
+
+impl tower::Service<Request> for FirstPollCounter {
+    type Response = <RotatingChannel as tower::Service<Request>>::Response;
+    type Error = <RotatingChannel as tower::Service<Request>>::Error;
+    type Future = <RotatingChannel as tower::Service<Request>>::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let ready = tower::Service::poll_ready(&mut self.inner, cx);
+        if !std::mem::replace(&mut self.polled, true) {
+            let outcome = if ready.is_pending() {
+                &self.first_polls.pending
+            } else {
+                &self.first_polls.ready
+            };
+            outcome.fetch_add(1, Ordering::SeqCst);
+        }
+        ready
+    }
+
+    fn call(&mut self, request: Request) -> Self::Future {
+        tower::Service::call(&mut self.inner, request)
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -152,7 +232,13 @@ async fn connect(addr: SocketAddr, max_age: Option<Duration>) -> RotatingChannel
         .expect("connect")
 }
 
-async fn check(client: &mut HealthClient<RotatingChannel>) -> Result<(), tonic::Status> {
+async fn check<T>(client: &mut HealthClient<T>) -> Result<(), tonic::Status>
+where
+    T: tonic::client::GrpcService<tonic::body::Body>,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: http_body::Body<Data = bytes::Bytes> + Send + 'static,
+    <T::ResponseBody as http_body::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
     let request = HealthCheckRequest {
         service: String::new(),
     };
