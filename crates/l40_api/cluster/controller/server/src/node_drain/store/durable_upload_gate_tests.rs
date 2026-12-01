@@ -2172,7 +2172,8 @@ async fn schedule_restore_retry_requires_evacuation_marker() -> TestResult {
 /// paths: a user takeover's lifecycle transition (the trigger nulls the
 /// marker itself, then observes it NULL within the same row write) and
 /// an explicit `evacuation_restore_target = NULL` write that keeps the row
-/// in the window.
+/// in the window, with a lifecycle move (a user restore's claim) or without
+/// one (the drain's remote-snapshot adoption).
 /// A later re-evacuation then starts from a clean slate.
 #[tokio::test(flavor = "current_thread")]
 async fn backoff_state_resets_when_marker_clears() -> TestResult {
@@ -2206,6 +2207,24 @@ async fn backoff_state_resets_when_marker_clears() -> TestResult {
         backoff_columns(pool, finalized).await?,
         (0, true),
         "clearing the marker explicitly must reset the backoff state"
+    );
+
+    // Same lifecycle: the drain's remote-snapshot adoption clears the marker
+    // and keeps the row `suspended`, so the reset can't be riding a
+    // lifecycle change.
+    let adopted = SandboxId::new();
+    evacuated(pool, adopted, node, SandboxLifecycle::Started).await?;
+    fail_restores(pool, adopted, 5, 600).await?;
+    insert_snapshot(pool, adopted, "ready", node).await?;
+    age_lifecycle(pool, adopted, 3600).await?;
+    if adopt_remote_snapshot(pool, adopted, node, 60).await? != 1 {
+        return Err("the remote-snapshot adoption must take the marked row".into());
+    }
+    assert_eq!(lifecycle_of(pool, adopted).await?, "suspended");
+    assert_eq!(
+        backoff_columns(pool, adopted).await?,
+        (0, true),
+        "clearing the marker without a lifecycle change must reset the backoff state"
     );
 
     // While the marker is still set, the backoff state must survive
