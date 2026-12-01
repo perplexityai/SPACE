@@ -212,12 +212,12 @@ async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
 }
 
 /// The stack end to end: the opener's round, fetched through Fetch, answered
-/// with a mismatch and an incomplete census, is stored as reported with the
-/// round's original issue time, and Fetch no longer offers it. Catches a
-/// decoder that refuses unfavorable evidence, a write that stores another
-/// time, leaves part of the pending tuple, or drops a census gap, the extra
-/// namespace count or the slot order, and an acceptance that touches the
-/// rollout item.
+/// with every slot outcome and census gap kind, is stored as reported with
+/// the round's original issue time, and Fetch no longer offers it. Catches a
+/// decoder that refuses unfavorable evidence or decodes a wire value as
+/// another's, a write that stores another time, leaves part of the pending
+/// tuple, or drops a census gap, the extra namespace count or the slot order,
+/// and an acceptance that touches the rollout item.
 #[tokio::test(flavor = "current_thread")]
 async fn report_answers_the_round_its_opener_opened() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
@@ -244,12 +244,25 @@ async fn report_answers_the_round_its_opener_opened() -> TestResult {
     let fetched = fetch(client, Some(&token)).await?.expect("A fetches");
     let (assignment, pending) = (fetched.assignment.unwrap(), fetched.pending_round.unwrap());
     let generation = pending.assignment_generation.unwrap();
-    let request = incomplete(answer(
+    let mut request = incomplete(answer(
         a,
         pending.round,
         (generation, assignment.revision_id.parse()?),
         1,
     ));
+    request.census_gaps.extend([
+        gap(Gap::InventoryFailed, None),
+        gap(Gap::ListingFailed, None),
+        gap(Gap::Unread, Some(6)),
+        gap(Gap::Unread, Some(8)),
+    ]);
+    request.slots.extend([
+        slot(1, 7, Slot::Applying, Reason::Unspecified),
+        slot(5, 3, Slot::Unknown, Reason::Ineligible),
+        slot(6, 4, Slot::Unknown, Reason::NamespaceUnreadable),
+        slot(7, 6, Slot::Unknown, Reason::TableUnreadable),
+        slot(8, 8, Slot::Unknown, Reason::Unconfirmed),
+    ]);
     let item = || {
         sqlx::query_scalar::<_, String>(sql!(
             "SELECT row_to_json(i)::text FROM firewall_rules_rollout_items i
@@ -300,11 +313,23 @@ async fn report_answers_the_round_its_opener_opened() -> TestResult {
             "revision_id": assignment.revision_id,
             "manager_epoch": 1,
             "census": "incomplete",
-            "census_gaps": [{"gap": "unowned"}, {"gap": "missing", "slot_id": 4}],
+            "census_gaps": [
+                {"gap": "inventory_failed"},
+                {"gap": "unowned"},
+                {"gap": "listing_failed"},
+                {"gap": "missing", "slot_id": 4},
+                {"gap": "unread", "slot_id": 6},
+                {"gap": "unread", "slot_id": 8},
+            ],
             "extra_namespaces": 2,
             "slots": [
+                {"slot_id": 1, "slot_generation": 7, "outcome": "applying"},
                 {"slot_id": 3, "slot_generation": 5, "outcome": "verified"},
                 {"slot_id": 4, "slot_generation": 1, "outcome": "unknown", "reason": "namespace_missing"},
+                {"slot_id": 5, "slot_generation": 3, "outcome": "unknown", "reason": "ineligible"},
+                {"slot_id": 6, "slot_generation": 4, "outcome": "unknown", "reason": "namespace_unreadable"},
+                {"slot_id": 7, "slot_generation": 6, "outcome": "unknown", "reason": "table_unreadable"},
+                {"slot_id": 8, "slot_generation": 8, "outcome": "unknown", "reason": "unconfirmed"},
                 {"slot_id": 9, "slot_generation": 2, "outcome": "failed", "reason": "rules_mismatch"},
             ],
         })
