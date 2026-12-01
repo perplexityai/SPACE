@@ -1,7 +1,7 @@
 use axum::http::HeaderValue;
 
 use super::*;
-use crate::federated_identity::FederatedIdentityPolicy;
+use crate::FederatedIdentityPolicy;
 
 const UPSTREAM_ORG_ID: &str = "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a01";
 

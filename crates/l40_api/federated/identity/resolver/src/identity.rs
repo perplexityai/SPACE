@@ -1,19 +1,19 @@
 //! Resolve validated upstream owners without coupling authentication to sandbox creation.
 
 use super::{FederatedOwner, store};
-use crate::models::{Organization, User};
 use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts_store::{Organization, User};
 use pplx_space_postgres_pool::{Db, DbError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FederatedOwnerRecord {
-    pub(crate) org_id: OrgId,
-    pub(crate) user_id: UserId,
-    pub(crate) email: String,
+pub struct FederatedOwnerRecord {
+    pub org_id: OrgId,
+    pub user_id: UserId,
+    pub email: String,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum MaterializeOwnerError {
+pub enum MaterializeOwnerError {
     #[error("failed to start federated sandbox owner transaction: {0}")]
     Begin(#[source] DbError),
     #[error("failed to resolve federated organization owner: {0}")]
@@ -25,7 +25,7 @@ pub(crate) enum MaterializeOwnerError {
 }
 
 impl MaterializeOwnerError {
-    pub(crate) fn database_error(&self) -> &DbError {
+    pub fn database_error(&self) -> &DbError {
         match self {
             Self::Begin(error)
             | Self::Organization(error)
@@ -34,7 +34,7 @@ impl MaterializeOwnerError {
         }
     }
 
-    pub(crate) fn context(&self) -> &'static str {
+    pub fn context(&self) -> &'static str {
         match self {
             Self::Begin(_) => "failed to start federated sandbox owner transaction",
             Self::Organization(_) => "failed to resolve federated organization owner",
@@ -43,13 +43,13 @@ impl MaterializeOwnerError {
         }
     }
 
-    pub(crate) fn is_lock_contention(&self) -> bool {
+    pub fn is_lock_contention(&self) -> bool {
         self.database_error().is_lock_contention()
     }
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ResolvePrincipalError {
+pub enum ResolvePrincipalError {
     #[error("failed to look up federated principal: {0}")]
     Lookup(#[source] DbError),
     #[error(transparent)]
@@ -60,7 +60,7 @@ pub(crate) enum ResolvePrincipalError {
 
 /// Resolve the effective principal. Existing mappings take a read-only path:
 /// repeated authentication must not rewrite or lock the tenant's identity rows.
-pub(crate) async fn resolve_principal(
+pub async fn resolve_principal(
     db: &Db,
     owner: &FederatedOwner,
 ) -> Result<(User, Organization), ResolvePrincipalError> {
@@ -78,7 +78,7 @@ pub(crate) async fn resolve_principal(
 
 /// Atomically materialize the organization and subject. This transaction commits
 /// independently of any later sandbox creation; it never persists grant material.
-pub(crate) async fn materialize_owner(
+pub async fn materialize_owner(
     db: &Db,
     owner: &FederatedOwner,
 ) -> Result<FederatedOwnerRecord, MaterializeOwnerError> {

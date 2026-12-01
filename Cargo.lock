@@ -4964,6 +4964,7 @@ dependencies = [
  "pplx-space-feature-flags",
  "pplx-space-federated-grant-store",
  "pplx-space-federated-identity",
+ "pplx-space-federated-identity-resolver",
  "pplx-space-firewall-rules-model",
  "pplx-space-firewall-rules-protocol",
  "pplx-space-firewall-rules-store",
@@ -6274,6 +6275,28 @@ dependencies = [
  "pplx-space-accounts",
  "serde_json",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-federated-identity-resolver"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "futures-util",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-federated-grant-store",
+ "pplx-space-federated-identity",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

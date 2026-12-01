@@ -4,13 +4,13 @@ use pplx_space_postgres_pool::{Db, Executor};
 
 use super::{FederatedOwner, FederatedServiceGrant};
 
-pub(crate) use pplx_space_federated_grant_store::FederatedGrantStoreError;
+pub use pplx_space_federated_grant_store::FederatedGrantStoreError;
 use pplx_space_federated_grant_store::{FederatedGrantOwnerRef, FederatedServiceGrantRef};
 pub use pplx_space_federated_identity::{
     DEFAULT_FEDERATED_GRANT_AUDIENCE, FEDERATED_OWNER_GRANT_PURPOSE,
 };
 
-pub(crate) async fn upsert_sandbox_federated_service_grant(
+pub async fn upsert_sandbox_federated_service_grant(
     db: &Db,
     sandbox_id: SandboxId,
     owner: &FederatedOwner,
@@ -31,7 +31,7 @@ pub(crate) async fn upsert_sandbox_federated_service_grant(
 
 /// The caller must pass its open transaction: a `Tx`, or a driver transaction's
 /// connection as `&mut *tx`.
-pub(crate) async fn upsert_sandbox_federated_service_grant_tx<C>(
+pub async fn upsert_sandbox_federated_service_grant_tx<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
     owner: &FederatedOwner,

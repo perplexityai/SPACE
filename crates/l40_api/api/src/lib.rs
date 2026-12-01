@@ -20,7 +20,7 @@ mod driver_db;
 pub mod e2b;
 pub mod egress_profiles;
 pub mod external_console;
-pub mod federated_identity;
+pub use pplx_space_federated_identity_resolver as federated_identity;
 pub mod fork_operation_executor;
 mod fork_operation_store;
 pub mod fork_operations;

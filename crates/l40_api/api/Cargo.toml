@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = []
-federated-identity = []
+federated-identity = ["pplx-space-federated-identity-resolver/federated-identity"]
 # Test-only surfaces, for other crates' tests through a dev-dependency: the
 # environment overrides of `pplx_space_test_hooks::test_hook`, and, with
 # `kubernetes`, `KubernetesSubstrate::with_seeded_caches`. Enabled from a normal
@@ -110,6 +110,7 @@ pplx-space-feature-flags = { workspace = true }
 pplx-space-accounts-store = { workspace = true }
 pplx-space-federated-grant-store = { workspace = true }
 pplx-space-federated-identity = { workspace = true }
+pplx-space-federated-identity-resolver = { workspace = true }
 pplx-space-firewall-rules-model = { workspace = true }
 pplx-space-firewall-rules-protocol = { workspace = true }
 pplx-space-firewall-rules-store = { workspace = true }

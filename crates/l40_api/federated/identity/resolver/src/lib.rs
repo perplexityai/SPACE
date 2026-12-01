@@ -4,7 +4,7 @@ mod identity;
 pub mod ingress;
 mod store;
 
-pub(crate) use identity::{
+pub use identity::{
     FederatedOwnerRecord, MaterializeOwnerError, ResolvePrincipalError, materialize_owner,
     resolve_principal,
 };

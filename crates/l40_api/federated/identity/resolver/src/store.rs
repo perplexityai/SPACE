@@ -4,9 +4,10 @@ use super::{
     FederatedOwner,
     identity::{FederatedOwnerRecord, MaterializeOwnerError},
 };
-use crate::models::{Organization, User};
 use pplx_space_accounts::{OrgId, UserId};
-use pplx_space_accounts_store::{FederatedOrganization, FederatedUser, organizations, users};
+use pplx_space_accounts_store::{
+    FederatedOrganization, FederatedUser, Organization, User, organizations, users,
+};
 use pplx_space_postgres_pool::{Db, DbError, Tx};
 
 /// Load the durable effective principal after federated owner materialization.
