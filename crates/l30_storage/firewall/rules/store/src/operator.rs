@@ -80,8 +80,10 @@ pub enum PhaseRefusal {
 }
 
 /// Pause a canary or rolling rollout, with the shared queue's
-/// [`pause`](pplx_space_rollout_queue::pause): nothing new is leased, and
-/// items in flight finish under their leases.
+/// [`pause`](pplx_space_rollout_queue::pause). Issuance and checks refuse
+/// under the rollout lock unless it is canary or rolling, so nothing is
+/// leased, issued or checked while paused: a lease in flight can only be
+/// renewed, requeued, failed or redriven.
 pub async fn pause_rollout(
     db: &Db,
     rollout_id: RolloutId,
@@ -129,19 +131,22 @@ async fn resume(
         _ => return Err(header.refuse(PhaseRefusal::NotResumable)),
     }
     header.check_generation(change.expected_generation)?;
-    // Issuance takes the rollout row first, so the count holds until commit.
-    let issued = sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT count(*)
-         FROM firewall_rules_rollout_items
-         WHERE rollout_id = $1
-           AND issued_at IS NOT NULL"
+    // Issuance takes the rollout row first, so the answer holds until commit.
+    // A second issued row is enough to tell.
+    let issued_more_than_one = sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM firewall_rules_rollout_items
+             WHERE rollout_id = $1
+               AND issued_at IS NOT NULL
+             OFFSET 1)"
     ))
     .bind(rollout_id)
     .fetch_one((&mut *operating.tx).into_sqlx())
     .await
     .map_err(DbError::from)?;
     // A canary issues one item; more were issued only after promotion.
-    let phase = if issued > 1 {
+    let phase = if issued_more_than_one {
         HeaderPhase::Rolling
     } else {
         HeaderPhase::Canary
