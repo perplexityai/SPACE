@@ -239,7 +239,7 @@ pub(crate) fn published_build_dir(
     PathBuf::from(template_build_dir(
         template.as_str(),
         &content_hash.to_string(),
-        pplx_space_node_runtime_core::catalog::template_cache_partition(environment),
+        pplx_space_execution_catalog::catalog::template_cache_partition(environment),
     ))
 }
 

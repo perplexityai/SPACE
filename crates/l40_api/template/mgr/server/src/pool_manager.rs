@@ -106,7 +106,7 @@ pub(crate) fn pool_base_build(
         .into_iter()
         .filter(|build| {
             (build.cache_partition == TemplateCachePartition::Legacy
-                || pplx_space_node_runtime_core::catalog::template_cache_partition(
+                || pplx_space_execution_catalog::catalog::template_cache_partition(
                     build.environment(),
                 ) == build.cache_partition)
                 && resolved.get(&build.content_hash) == Some(&build.cache_partition.key())

@@ -46,6 +46,7 @@ pplx-space-template-runtime = { workspace = true }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
 pplx-space-cpu-arch = { workspace = true, features = ["serde"] }
 pplx-space-credmgr-client = { workspace = true }
+pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-common = { workspace = true }
 pplx-space-disk-headroom = { workspace = true }
 pplx-space-host-layout = { workspace = true }
@@ -57,7 +58,6 @@ pplx-space-net-common = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
 pplx-space-node-disk-admission = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
-pplx-space-node-runtime-core = { workspace = true }
 pplx-space-object-store = { workspace = true }
 pplx-space-oci-registry = { workspace = true }
 pplx-space-page-cache = { workspace = true }

@@ -188,7 +188,7 @@ fn adopted_partition(
         .as_deref()?
         .parse()
         .ok()?;
-    Some(pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment)))
+    Some(pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment)))
         .filter(|partition| *partition != pplx_space_template_model::TemplateCachePartition::Legacy)
 }
 
@@ -255,7 +255,7 @@ fn ensured_template(
     ensure_ready_state(&response.state, &resolved)?;
     if let Some(required) = environment {
         let partition = |environment| {
-            pplx_space_node_runtime_core::catalog::template_cache_partition(environment)
+            pplx_space_execution_catalog::catalog::template_cache_partition(environment)
         };
         let bound = response
             .template

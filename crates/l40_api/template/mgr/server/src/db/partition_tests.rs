@@ -15,7 +15,7 @@ const NAME: &str = "seed";
 const HASH: &str = "sha256:5555555555555555555555555555555555555555555555555555555555555555";
 
 fn initial() -> EnvironmentReference {
-    pplx_space_node_runtime_core::catalog::initial_environment_reference()
+    pplx_space_execution_catalog::catalog::initial_environment_reference()
 }
 
 fn other() -> EnvironmentReference {
@@ -318,7 +318,7 @@ fn upsert_pool_candidate(
     manifest_json: &str,
 ) -> TemplateCachePartition {
     let manifest: TemplateManifest = serde_json::from_str(manifest_json).unwrap();
-    let cache_partition = pplx_space_node_runtime_core::catalog::template_cache_partition(
+    let cache_partition = pplx_space_execution_catalog::catalog::template_cache_partition(
         manifest.environment().unwrap(),
     );
     upsert_build(

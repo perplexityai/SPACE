@@ -62,7 +62,7 @@ fn a_selected_lookup_takes_only_a_release_bound_to_its_environment() {
     // The initial environment's builds share the legacy partition with
     // unbound ones, so its selector also takes an unbound release, as the
     // cluster's does.
-    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let initial = pplx_space_execution_catalog::catalog::initial_environment_reference();
     for served in [None, Some(initial.to_string())] {
         parse_release_response(lookup(Some(initial)), None, false, response(served))
             .expect("an unbound or initial-environment release serves the initial environment");
@@ -133,7 +133,7 @@ fn a_selected_latest_list_keeps_only_entries_bound_to_its_environment() {
         Some(requested),
         Some("not-a-reference")
     ));
-    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let initial = pplx_space_execution_catalog::catalog::initial_environment_reference();
     assert!(latest_entry_serves(Some(initial), None));
     assert!(!latest_entry_serves(Some(initial), Some(&other)));
     assert!(!latest_entry_serves(Some(initial), Some("not-a-reference")));
@@ -329,7 +329,7 @@ fn a_twin_pull_starts_beside_its_original_s_and_a_digest_claim_waits_for_both() 
 /// naming none reads the shared key, as before twins, whatever was served.
 #[test]
 fn the_served_release_picks_its_metadata_key() {
-    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let initial = pplx_space_execution_catalog::catalog::initial_environment_reference();
     let spec = |environment| PullSpec {
         name: NAME,
         req_hash: "",
@@ -409,12 +409,12 @@ fn a_twin_s_manifest_takes_its_own_metadata_s_binding_once_it_can_cold_boot() {
     // Read as published, the original's binding wins.
     assert_eq!(
         release_partition(&manifest_bytes, &twin_bytes).unwrap(),
-        pplx_space_node_runtime_core::catalog::template_cache_partition(original.environment())
+        pplx_space_execution_catalog::catalog::template_cache_partition(original.environment())
     );
     let bound = bind_manifest_to_metadata(&manifest_bytes, &shared, &twin_bytes).unwrap();
     assert_eq!(
         release_partition(&bound, &twin_bytes).unwrap(),
-        pplx_space_node_runtime_core::catalog::template_cache_partition(twin.environment())
+        pplx_space_execution_catalog::catalog::template_cache_partition(twin.environment())
     );
     let bound: TemplateManifest = serde_json::from_slice(&bound).unwrap();
     assert_eq!(bound.files, manifest.files, "the shared artifacts stay");
@@ -478,7 +478,7 @@ fn a_twin_s_manifest_takes_its_own_metadata_s_binding_once_it_can_cold_boot() {
     let bound = bind_manifest_to_metadata(&unbound_manifest, &unbound_shared, &twin_bytes).unwrap();
     assert_eq!(
         release_partition(&bound, &twin_bytes).unwrap(),
-        pplx_space_node_runtime_core::catalog::template_cache_partition(twin.environment())
+        pplx_space_execution_catalog::catalog::template_cache_partition(twin.environment())
     );
     // Its source is the initial environment's own execution, not the twin's:
     // an environment that can't cold-boot the initial environment's builds is
@@ -546,7 +546,7 @@ fn a_twin_s_manifest_takes_its_own_metadata_s_binding_once_it_can_cold_boot() {
             .unwrap_or_else(|failure| panic!("{case}: {failure:?}"));
         assert_eq!(
             release_partition(&bound, &twin_bytes).unwrap(),
-            pplx_space_node_runtime_core::catalog::template_cache_partition(twin.environment()),
+            pplx_space_execution_catalog::catalog::template_cache_partition(twin.environment()),
             "{case}"
         );
         assert_eq!(
@@ -597,7 +597,7 @@ fn a_twin_s_manifest_takes_its_own_metadata_s_binding_once_it_can_cold_boot() {
         let bound = bind_manifest_to_metadata(manifest, b"", &twin_bytes).unwrap();
         assert_eq!(
             release_partition(&bound, &twin_bytes).unwrap(),
-            pplx_space_node_runtime_core::catalog::template_cache_partition(twin.environment())
+            pplx_space_execution_catalog::catalog::template_cache_partition(twin.environment())
         );
     }
 
@@ -877,7 +877,7 @@ fn an_unacknowledged_selector_answer_is_never_used() {
         environment_applied: false,
         ..response(served)
     };
-    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let initial = pplx_space_execution_catalog::catalog::initial_environment_reference();
     for (requested, served) in [
         (requested, None),
         (requested, Some(requested.to_string())),
@@ -985,7 +985,7 @@ fn only_a_twin_reads_its_environment_s_metadata_key() {
     let (manifest, metadata) = files(Some(original));
     assert!(!is_twin_of_shared_files(&manifest, &metadata, original));
     assert!(is_twin_of_shared_files(&manifest, &metadata, twin));
-    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let initial = pplx_space_execution_catalog::catalog::initial_environment_reference();
     let (manifest, metadata) = files(None);
     assert!(!is_twin_of_shared_files(&manifest, &metadata, initial));
     assert!(is_twin_of_shared_files(&manifest, &metadata, twin));

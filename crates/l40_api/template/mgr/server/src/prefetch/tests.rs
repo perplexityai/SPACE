@@ -528,7 +528,7 @@ async fn an_ignored_selector_expires_only_its_own_tag_s_pin() {
         pplx_space_content_digest::Digest::sha256([1; 32]),
     );
     let partition =
-        pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment));
+        pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment));
     let node = crate::node_environments::NodeEnvironments {
         runnable: BTreeSet::from([environment]),
     };

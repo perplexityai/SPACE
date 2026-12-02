@@ -823,7 +823,7 @@ pub(crate) fn manifest_cache_partition(
     metadata: &pplx_space_template_manifest::TemplateMetadata,
 ) -> Result<TemplateCachePartition, Status> {
     let environment = effective_environment(manifest, metadata).map_err(Status::data_loss)?;
-    Ok(pplx_space_node_runtime_core::catalog::template_cache_partition(environment))
+    Ok(pplx_space_execution_catalog::catalog::template_cache_partition(environment))
 }
 
 /// The environment a build is bound to once registered: its manifest's
@@ -851,7 +851,7 @@ pub(crate) fn metadata_cache_partition(
     let environment = metadata
         .environment()
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    Ok(pplx_space_node_runtime_core::catalog::template_cache_partition(environment))
+    Ok(pplx_space_execution_catalog::catalog::template_cache_partition(environment))
 }
 
 /// The manifest JSON and runtime column a build's row records, as

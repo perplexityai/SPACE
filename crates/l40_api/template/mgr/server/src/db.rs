@@ -120,7 +120,7 @@ impl BuildRow {
     /// legacy. Sandbox-manager reads the binding from the build's own
     /// `metadata.json` and refuses a build of another partition.
     pub fn bound_partition(&self) -> TemplateCachePartition {
-        pplx_space_node_runtime_core::catalog::template_cache_partition(self.environment())
+        pplx_space_execution_catalog::catalog::template_cache_partition(self.environment())
     }
 }
 
@@ -256,7 +256,7 @@ pub fn upsert_build(conn: &Connection, b: &BuildUpsert<'_>) -> Result<()> {
     // Registration, imports and pulls take the partition from the binding, so
     // only recovery files a build that way; a later refresh of that build,
     // such as compressing its rootfs for an export, keeps its legacy row.
-    let bound_partition = pplx_space_node_runtime_core::catalog::template_cache_partition(
+    let bound_partition = pplx_space_execution_catalog::catalog::template_cache_partition(
         execution.and_then(|execution| execution.environment()),
     );
     if bound_partition != b.cache_partition && b.cache_partition != TemplateCachePartition::Legacy {
@@ -635,7 +635,7 @@ pub fn get_latest_build_in_partition(
     builds::find_latest_build_in_partition(conn, name, cache_partition, |row| {
         let row = BuildRow::from(row);
         (cache_partition == TemplateCachePartition::Legacy
-            || pplx_space_node_runtime_core::catalog::template_cache_partition(row.environment())
+            || pplx_space_execution_catalog::catalog::template_cache_partition(row.environment())
                 == cache_partition)
             .then_some(row)
     })

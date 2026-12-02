@@ -14,7 +14,7 @@ fn hash() -> String {
 }
 
 fn initial() -> EnvironmentReference {
-    pplx_space_node_runtime_core::catalog::initial_environment_reference()
+    pplx_space_execution_catalog::catalog::initial_environment_reference()
 }
 
 fn twin_environment() -> EnvironmentReference {
@@ -27,7 +27,7 @@ fn twin() -> TemplateCachePartition {
 
 fn insert_bound_build(conn: &crate::db::Connection, environment: EnvironmentReference) {
     let cache_partition =
-        pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment));
+        pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment));
     upsert_bound_build_in(conn, environment, cache_partition);
     crate::db::upsert_snapshot(
         conn,

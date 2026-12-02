@@ -2889,7 +2889,7 @@ async fn register_template_uses_producer_algorithm(
                 .unwrap(),
         );
         metadata.arch = Some("x86_64".into());
-        partition = pplx_space_node_runtime_core::catalog::template_cache_partition(
+        partition = pplx_space_execution_catalog::catalog::template_cache_partition(
             metadata.environment().unwrap(),
         );
         std::fs::write(
@@ -2986,7 +2986,7 @@ async fn firmware_template_refuses_pool_and_snapshot_intent_before_persisting() 
         &crate::db::BuildUpsert {
             name: "firmware-test",
             content_hash: &hash,
-            cache_partition: pplx_space_node_runtime_core::catalog::template_cache_partition(
+            cache_partition: pplx_space_execution_catalog::catalog::template_cache_partition(
                 manifest.environment().unwrap(),
             ),
             build_date: "2026-01-01T00:00:00Z",
@@ -3056,7 +3056,7 @@ async fn legacy_guest_policy_does_not_require_a_retired_execution_environment() 
             content_hash: &hash,
             // Bound to an environment the catalog no longer has, so filed in
             // that environment's partition.
-            cache_partition: pplx_space_node_runtime_core::catalog::template_cache_partition(
+            cache_partition: pplx_space_execution_catalog::catalog::template_cache_partition(
                 manifest.environment().unwrap(),
             ),
             build_date: "2026-01-01T00:00:00Z",

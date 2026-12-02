@@ -24,7 +24,7 @@ pub(super) fn requested_cache_partition(
     environment: Option<&str>,
 ) -> Result<Option<crate::db::TemplateCachePartition>, Status> {
     Ok(requested_environment(environment)?.map(|environment| {
-        pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment))
+        pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment))
     }))
 }
 
@@ -162,7 +162,7 @@ impl TemplateManagerService {
         let req_tag = tmpl_ref.tag.clone().unwrap_or_default();
         let requested = requested_environment(tmpl_ref.environment.as_deref())?;
         let requested_partition = requested.map(|environment| {
-            pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment))
+            pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment))
         });
         // Which partition the lookup answers from, and a required one pulls
         // for.
