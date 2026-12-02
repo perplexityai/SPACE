@@ -66,3 +66,25 @@ async fn only_the_adopted_document_is_read_and_faults_are_errors() -> TestResult
     );
     Ok(())
 }
+
+/// Catches the rules-only read depending on `created_at` again, which would
+/// let a timestamp only the admin view shows fail instruction fetches and
+/// rollout starts.
+#[tokio::test(flavor = "current_thread")]
+async fn the_rules_only_read_ignores_an_unrepresentable_creation_time() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = adopt(pool, 1, "[]").await?;
+    // Valid for PostgreSQL and `time`, past jiff's last instant.
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_revisions SET created_at = '9999-12-31 12:00:00+00' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    let (adopted, revision) = read_adopted(pool).await?.ok_or("nothing adopted")?;
+    assert_eq!((adopted, revision.rules()), (id, &[][..]));
+    Ok(())
+}

@@ -47,28 +47,30 @@ pub async fn read_adopted(
     Ok(Some((id, read_revision(pool.into_sqlx(), id).await?)))
 }
 
-/// Read revision `id` back through the protocol's strict decoder.
+/// Read revision `id` back through the protocol's strict decoder. It reads
+/// no `created_at`, so instruction fetches and rollout starts don't depend on
+/// metadata only the admin view shows.
 pub(crate) async fn read_revision(
     executor: impl sqlx::PgExecutor<'_>,
     id: RevisionId,
 ) -> Result<FirewallRuleRevision, StoredStateError> {
-    let (revision, _) = stored_revision(executor, id)
-        .await?
-        .ok_or(DbError::from(sqlx::Error::RowNotFound))?;
-    Ok(revision)
+    let document = sqlx::query_scalar::<_, String>(sql!(
+        "SELECT jsonb_build_object(
+                    'schema_version', ruleset_format_version, 'rules', ruleset)::text
+         FROM firewall_rules_revisions
+         WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(executor)
+    .await
+    .map_err(DbError::from)?;
+    decode_revision(&document).map_err(|source| StoredStateError::StoredRevision { id, source })
 }
 
 /// Revision `id`, decoded strictly, and when it was stored; `None` when
 /// there's no such revision. Revisions are immutable, so it takes no lock.
 pub async fn read_revision_by_id(
     executor: impl Executor<'_>,
-    id: RevisionId,
-) -> Result<Option<(FirewallRuleRevision, Timestamp)>, StoredStateError> {
-    stored_revision(executor.into_sqlx(), id).await
-}
-
-async fn stored_revision(
-    executor: impl sqlx::PgExecutor<'_>,
     id: RevisionId,
 ) -> Result<Option<(FirewallRuleRevision, Timestamp)>, StoredStateError> {
     let Some((document, created_at)) = sqlx::query_as::<_, (String, OffsetDateTime)>(sql!(
@@ -79,7 +81,7 @@ async fn stored_revision(
          WHERE id = $1"
     ))
     .bind(id)
-    .fetch_optional(executor)
+    .fetch_optional(executor.into_sqlx())
     .await
     .map_err(DbError::from)?
     else {
