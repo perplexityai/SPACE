@@ -99,7 +99,7 @@ async fn seed_idle_suspended_sandbox(
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq)]
 struct Placement {
     lifecycle: String,
     placement: String,
@@ -108,13 +108,13 @@ struct Placement {
 }
 
 async fn placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Placement> {
-    Ok(sqlx::query_as::<_, Placement>(sql!(
-        "SELECT lifecycle, placement, active_node_id, restore_lease_token
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(pool)
-    .await?)
+    let record = stored_sandbox(pool, sandbox_id).await?;
+    Ok(Placement {
+        lifecycle: record.lifecycle,
+        placement: record.placement,
+        active_node_id: record.active_node_id,
+        restore_lease_token: record.restore_lease_token,
+    })
 }
 
 #[rstest::rstest]

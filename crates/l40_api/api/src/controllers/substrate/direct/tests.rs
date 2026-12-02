@@ -842,9 +842,7 @@ async fn restore_lease_claim_and_release_move_only_restore_lifecycles() -> TestR
                 Writer::Release => {
                     let lease = substrate.claim_direct_restore_lease(sandbox_id).await?;
                     set_lifecycle_keeping_lease(pool, sandbox_id, stored).await?;
-                    let token = restore_lease_columns(pool, sandbox_id)
-                        .await?
-                        .restore_lease_token;
+                    let token = stored_sandbox(pool, sandbox_id).await?.restore_lease_token;
                     assert_eq!(
                         token,
                         Some(lease.token),
@@ -1293,31 +1291,6 @@ async fn expire_restore_lease(pool: &PgPool, sandbox_id: SandboxId, token: Uuid)
         return Err(format!("{sandbox_id} no longer holds restore lease {token}").into());
     }
     Ok(())
-}
-
-/// The `sandboxes` columns a Direct restore lease moves, read together;
-/// `pplx_space_sandbox_store::get` returns `lifecycle` but not yet the other
-/// three.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-struct RestoreLeaseColumns {
-    lifecycle: String,
-    lifecycle_changed_at: time::OffsetDateTime,
-    restore_lease_token: Option<Uuid>,
-    restore_lease_expires_at: Option<time::OffsetDateTime>,
-}
-
-async fn restore_lease_columns(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-) -> TestResult<RestoreLeaseColumns> {
-    Ok(sqlx::query_as::<_, RestoreLeaseColumns>(sql!(
-        "SELECT lifecycle, lifecycle_changed_at, restore_lease_token, restore_lease_expires_at
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 /// Place the row on `node_id` as the owner of restore lease `token` does once
@@ -2263,7 +2236,7 @@ async fn restoring_with_newer_attempt(
         .substrate
         .claim_direct_restore_lease(sandbox_id)
         .await?;
-    let original_restore_boundary = restore_lease_columns(&fixture.pool, sandbox_id)
+    let original_restore_boundary = stored_sandbox(&fixture.pool, sandbox_id)
         .await?
         .lifecycle_changed_at;
     if let NewerFailure::AfterClaim = newer {
@@ -2280,7 +2253,7 @@ async fn restoring_with_newer_attempt(
         .substrate
         .claim_direct_restore_lease(sandbox_id)
         .await?;
-    let retry_restore_boundary = restore_lease_columns(&fixture.pool, sandbox_id)
+    let retry_restore_boundary = stored_sandbox(&fixture.pool, sandbox_id)
         .await?
         .lifecycle_changed_at;
     assert_eq!(retry_restore_boundary, original_restore_boundary);
@@ -2396,7 +2369,7 @@ async fn restoring_direct_selector_ignores_non_authoritative_newer_attempts() ->
         .substrate
         .release_direct_restore_lease(sandbox_id, retry_lease)
         .await?;
-    let released = restore_lease_columns(&fixture.pool, sandbox_id).await?;
+    let released = stored_sandbox(&fixture.pool, sandbox_id).await?;
     assert_eq!(released.lifecycle, "restoring");
     assert_eq!(released.lifecycle_changed_at, original_restore_boundary);
     assert_eq!(released.restore_lease_token, Some(retry_lease.token));
@@ -2996,7 +2969,7 @@ async fn restore_without_source_or_ready_storage_uri_does_not_claim_a_lease() ->
         ),
     )
     .await?;
-    let boundary_before = restore_lease_columns(&fixture.pool, sandbox_id)
+    let boundary_before = stored_sandbox(&fixture.pool, sandbox_id)
         .await?
         .lifecycle_changed_at;
 
@@ -3022,7 +2995,7 @@ async fn restore_without_source_or_ready_storage_uri_does_not_claim_a_lease() ->
             .to_string()
             .contains("no compatible direct restore candidates")
     );
-    let after = restore_lease_columns(&fixture.pool, sandbox_id).await?;
+    let after = stored_sandbox(&fixture.pool, sandbox_id).await?;
     assert_eq!(after.lifecycle, "suspended");
     assert_eq!(after.restore_lease_token, None);
     assert_eq!(after.lifecycle_changed_at, boundary_before);
@@ -3062,7 +3035,7 @@ async fn failed_restore_retry_preserves_the_restore_boundary() -> TestResult {
         .substrate
         .claim_direct_restore_lease(sandbox_id)
         .await?;
-    let boundary_before = restore_lease_columns(&fixture.pool, sandbox_id)
+    let boundary_before = stored_sandbox(&fixture.pool, sandbox_id)
         .await?
         .lifecycle_changed_at;
     expire_restore_lease(&fixture.pool, sandbox_id, first_lease.token).await?;
@@ -3084,7 +3057,7 @@ async fn failed_restore_retry_preserves_the_restore_boundary() -> TestResult {
     };
 
     assert!(matches!(error, SubstrateError::Unavailable { .. }));
-    let after = restore_lease_columns(&fixture.pool, sandbox_id).await?;
+    let after = stored_sandbox(&fixture.pool, sandbox_id).await?;
     assert_eq!(after.lifecycle, "restoring");
     assert_eq!(after.restore_lease_token, Some(first_lease.token));
     assert_eq!(after.lifecycle_changed_at, boundary_before);
@@ -4414,7 +4387,7 @@ async fn cross_node_restore_handles_candidate_failures(
                 .to_string()
                 .contains("no direct restore candidates succeeded")
         );
-        let ownership = restore_lease_columns(&fixture.pool, sandbox_id).await?;
+        let ownership = stored_sandbox(&fixture.pool, sandbox_id).await?;
         assert_eq!(
             (ownership.lifecycle, ownership.restore_lease_token),
             ("suspended".to_owned(), None)
