@@ -404,7 +404,10 @@ impl TemplateBuildTarget {
     }
 
     fn received_uuid(&self) -> uuid::Uuid {
-        pplx_space_btrfs::deterministic_template_received_uuid(&self.name, &self.dir_name())
+        pplx_space_template_model::deterministic_template_received_uuid(
+            &self.name,
+            &self.dir_name(),
+        )
     }
 }
 

@@ -1,30 +1,28 @@
-//! btrfs subvolume helpers used by SPACE template + sandbox lifecycle.
+//! btrfs subvolume helpers.
 //!
-//! SPACE's `/space/cache` is a btrfs filesystem on every node. Sandbox
-//! `instance/` directories are btrfs subvolumes today; this module adds the
-//! plumbing needed to make template directories subvolumes too, and to stamp
-//! each template subvolume with a content-addressed `received_uuid` so that
-//! `btrfs send -p` streams produced on one node can be received on any
-//! other node that has installed the same `(template_name, content_hash)`
-//! build locally.
+//! This crate creates, snapshots, inspects and deletes btrfs subvolumes, sets
+//! their read-only flag, writes incremental send streams and checks their
+//! framing, reads filesystem usage, checks for and starts a data balance, and
+//! stamps a subvolume with a caller-chosen `received_uuid` so that
+//! `btrfs send -p` streams produced on one host can be received on any other
+//! host that holds a subvolume stamped with the same value.
 //!
 //! # The deterministic-UUID story
 //!
 //! `btrfs send -p` writes the parent's UUID into the stream header as a
 //! 16-byte field. The receiver looks up a subvolume on its local filesystem
 //! by that UUID (checking `uuid` and `received_uuid`) and applies the diff
-//! against it. So two template subvolumes — independently built on two
-//! different nodes from the exact same artifacts — need to share a UUID
-//! to be interchangeable as send-stream parents.
+//! against it. So two subvolumes — independently built on two different
+//! hosts from the exact same content — need to share a UUID to be
+//! interchangeable as send-stream parents.
 //!
-//! Rather than distribute btrfs send streams for the templates themselves
-//! (which would force a build-pipeline change and add a second cross-node
-//! distribution mechanism), we derive the UUID from the template's
-//! `(name, content_hash)` fingerprint via UUIDv5. Any node that installs
-//! the same `(name, content_hash)` locally arrives at the exact same 16
-//! bytes without coordination. We then stamp that value as the subvolume's
-//! `received_uuid` via the `BTRFS_IOC_SET_RECEIVED_SUBVOL` ioctl — the same
-//! kernel path `btrfs receive` uses internally.
+//! Rather than distribute btrfs send streams for the parents themselves, a
+//! caller can derive the UUID from a content fingerprint, for example via
+//! UUIDv5. Any host that holds the same content arrives at the exact same 16
+//! bytes without coordination. [`set_received_uuid`] on a path, or
+//! [`fd::stamp`] on an open descriptor, then stamps that value as the
+//! subvolume's `received_uuid` via the `BTRFS_IOC_SET_RECEIVED_SUBVOL` ioctl —
+//! the same kernel path `btrfs receive` uses internally.
 //!
 //! # Failure mode
 //!
@@ -41,7 +39,7 @@
 //! stream bytes and needs no btrfs filesystem.
 //!
 //! Callers fall back to plain directories on error so a non-btrfs host
-//! degrades to the legacy `create + reflink` lifecycle.
+//! degrades to plain directories and reflink copies.
 
 pub mod fd;
 pub mod send_stream;
@@ -83,7 +81,7 @@ pub enum BtrfsError {
     },
 
     /// The `btrfs` CLI did not finish inside the operation's bounded probe
-    /// window. This keeps admission refreshers recoverable when the filesystem
+    /// window. This keeps periodic callers recoverable when the filesystem
     /// is sick enough to wedge a userspace probe.
     #[error("btrfs {op} {path} timed out after {timeout:?}")]
     CliTimedOut {
@@ -140,14 +138,13 @@ pub enum BtrfsError {
 ///
 /// Probing with `btrfs subvolume show` instead would report `false`
 /// for every real subvolume when the caller lacks `CAP_SYS_ADMIN`
-/// (its B-tree search ioctl is privileged), and several callers —
-/// production template-manager among them — run unprivileged. A
-/// privilege-dependent answer here silently routes read-only
-/// subvolumes onto plain `remove_dir_all` paths, which fail with
-/// EROFS.
+/// (its B-tree search ioctl is privileged), and some callers run
+/// unprivileged. A privilege-dependent answer here silently routes
+/// read-only subvolumes onto plain `remove_dir_all` paths, which fail
+/// with EROFS.
 ///
-/// Note that a btrfs filesystem's top-level root (e.g. a mount point
-/// like `/space/cache`) is itself a subvolume root and answers `true`.
+/// Note that a btrfs filesystem's top-level root (e.g. its mount point)
+/// is itself a subvolume root and answers `true`.
 /// Callers on cleanup paths must not pass a mount point expecting a
 /// plain-directory answer.
 #[cfg(target_os = "linux")]
@@ -194,15 +191,14 @@ pub fn create_subvolume(path: &Path) -> Result<(), BtrfsError> {
 
 /// Snapshot `src` (a subvolume) into `dst`. The destination must not exist;
 /// the parent must. `readonly: true` produces an immutable read-only
-/// snapshot (used at suspend time for an atomic capture); `readonly: false`
-/// produces a writable snapshot (used for sandbox `instance` creation from
-/// a template).
+/// snapshot (for example an atomic capture to send); `readonly: false`
+/// produces a writable snapshot (for example a writable copy of a
+/// read-only parent).
 ///
 /// The resulting subvolume has `Parent UUID = <src.uuid>` and the
 /// `received_uuid` stamped on `src` (if any) is **not** inherited — that's
-/// btrfs semantics, and it's what we want: the per-attempt sandbox
-/// instance gets a fresh identity, while the parent reference traces back
-/// to the template.
+/// btrfs semantics, and it's what we want: the snapshot gets a fresh
+/// identity, while the parent reference traces back to `src`.
 pub fn snapshot_subvolume(src: &Path, dst: &Path, readonly: bool) -> Result<(), BtrfsError> {
     let mut cmd = Command::new("btrfs");
     cmd.args(["subvolume", "snapshot"]);
@@ -221,41 +217,13 @@ pub fn snapshot_subvolume(src: &Path, dst: &Path, readonly: bool) -> Result<(), 
     Ok(())
 }
 
-/// Frozen namespace for `deterministic_template_received_uuid`. Generated
-/// once with `uuidgen --random`; pinned here forever because the UUIDv5
-/// values it seeds become wire-format in every btrfs send stream that
-/// references a template-as-parent. Regenerating this constant would
-/// invalidate every existing stream. **Do not change.**
-pub const SPACE_TEMPLATE_RECEIVED_UUID_NS: Uuid =
-    Uuid::from_u128(0x1f3a_9c44_5e6b_47d8_b9c1_2a0f_8e51_7d36);
-
-/// Compute the deterministic `received_uuid` to stamp on a template
-/// subvolume installed as `{name}/{build_dir}`.
-///
-/// Two nodes that independently install the same build arrive at the
-/// exact same 16-byte UUID via UUIDv5 (SHA-1 of `namespace || name`),
-/// enabling `btrfs send -p` streams produced on one node to be received on
-/// the other without distributing template send streams.
-///
-/// `build_dir` is the build's directory name: its content-addressed digest
-/// (typically `"sha256:..."`), followed by `@{environment}` for builds in
-/// an environment's cache partition. It's included in the v5 name so
-/// distinct builds of the same template name, including one rootfs bound
-/// to two environments, produce distinct UUIDs and cannot be confused for
-/// each other. Legacy builds' directory name is the bare digest, so their
-/// UUIDs are unchanged.
-pub fn deterministic_template_received_uuid(name: &str, build_dir: &str) -> Uuid {
-    let name = format!("{name}@{build_dir}");
-    Uuid::new_v5(&SPACE_TEMPLATE_RECEIVED_UUID_NS, name.as_bytes())
-}
-
 /// Stamp `uuid` as the subvolume's `received_uuid` via
 /// `BTRFS_IOC_SET_RECEIVED_SUBVOL`. The kernel call also sets / clears the
 /// associated stransid + flags fields; we leave them at zero, matching
 /// what `btrfs receive` writes for a fresh stream with no incremental
 /// parent context.
 ///
-/// Requires root (or CAP_SYS_ADMIN on the cache mount).
+/// Requires root (or CAP_SYS_ADMIN on the filesystem).
 pub fn set_received_uuid(path: &Path, uuid: Uuid) -> Result<(), BtrfsError> {
     let fd = open_subvol_fd(path)?;
     set_received_uuid_on_fd(&fd, uuid).map_err(|source| BtrfsError::SetReceivedUuid {
@@ -279,11 +247,10 @@ pub fn set_received_uuid_on_fd(fd: &File, uuid: Uuid) -> Result<(), nix::Error> 
 /// Toggle the subvolume's read-only flag. `readonly = true` makes the
 /// subvolume immutable — required for it to serve as a `btrfs send -p`
 /// parent (the kernel rejects parent references to writable
-/// subvolumes). Templates land RO at install time so the suspend
-/// codec can run `btrfs send -p <template_subvol> <instance_ro_snap>`
-/// without any extra preparation step; sandbox creation still uses
-/// `btrfs subvolume snapshot <ro_template> <rw_instance>` to produce a
-/// writable instance.
+/// subvolumes). A parent made RO when it is written lets a caller run
+/// `btrfs send -p <parent_subvol> <ro_snap>` without any extra
+/// preparation step; `btrfs subvolume snapshot <ro_parent> <rw_copy>`
+/// still produces a writable copy of it.
 ///
 /// Returns `Ok(())` if the flag already matches the requested state —
 /// the kernel call is idempotent and we don't reach for the CLI to
@@ -294,9 +261,9 @@ pub fn set_readonly(path: &Path, readonly: bool) -> Result<(), BtrfsError> {
     cmd.args(["property", "set", "-ts"]);
     // Going RO -> RW on a subvolume that was produced by `btrfs receive`
     // (received_uuid != 0) is refused by the kernel unless `-f` is set,
-    // because flipping it loses the send/receive lineage guarantee. The
-    // restore path deliberately flips received instances to RW so FC can
-    // write to them — they're not meant to be re-sent. RW -> RO never
+    // because flipping it loses the send/receive lineage guarantee. A
+    // caller may deliberately flip a received subvolume to RW so it can
+    // be written to — it is then not meant to be re-sent. RW -> RO never
     // needs force, so only opt in for the RW direction.
     if !readonly {
         cmd.arg("-f");
@@ -316,11 +283,10 @@ pub fn set_readonly(path: &Path, readonly: bool) -> Result<(), BtrfsError> {
     Ok(())
 }
 
-/// Identity fields read from `btrfs subvolume show <path>`. Used by the
-/// suspend codec to verify, before opening a `btrfs send -p`, that the
-/// sandbox `instance` actually descends from the local template (so the
-/// emitted stream is decodable on any other node that installed the
-/// same `(template_name, content_hash)`).
+/// Identity fields read from `btrfs subvolume show <path>`. Lets a caller
+/// verify, before opening a `btrfs send -p`, that a subvolume actually
+/// descends from the local parent (so the emitted stream is decodable on
+/// any other host that holds a parent with the same `received_uuid`).
 ///
 /// All three fields are `None` when the kernel reports `-` for that
 /// slot (e.g. a freshly-`subvolume create`d subvolume has no `Parent
@@ -388,15 +354,14 @@ fn parse_show_uuid(path: &Path, field: &str, raw: &str) -> Result<Option<Uuid>, 
 }
 
 /// Delete a btrfs subvolume at `path`. No-op if `path` doesn't exist.
-/// Used by cleanup paths that need to wipe an install-in-progress or
-/// hash-mismatched build whose top-level directory might be a
+/// Used by cleanup paths that need to wipe an in-progress or
+/// hash-mismatched tree whose top-level directory might be a
 /// subvolume root — `std::fs::remove_dir_all` recurses into contents
 /// fine but cannot `rmdir` the subvolume root on default-mounted
 /// btrfs, which would leave an empty undeletable subvolume that future
-/// retries mistake for a half-finished install. Also used by the
-/// suspend codec to clean up the read-only `instance.ro` snapshot
-/// that `btrfs send -p` reads from, and by the restore codec to wipe
-/// stray `instance.ro` subvolumes left by a crashed receive.
+/// retries mistake for a half-finished write. Also used to clean up the
+/// read-only snapshot that `btrfs send -p` reads from, and to wipe stray
+/// subvolumes left by a crashed receive.
 ///
 /// Callers should clear the subvolume's read-only flag first if it's
 /// already RO — `btrfs subvolume delete` rejects RO targets.
@@ -425,9 +390,9 @@ pub fn delete_subvolume_if_present(path: &Path) -> Result<(), BtrfsError> {
 /// then runs `delete_subvolume_if_present`.
 ///
 /// Use this from cleanup paths that wipe subvolumes which might be
-/// in either RW or RO state — e.g. the suspend codec's `instance.ro`
-/// (RO from `btrfs subvolume snapshot -r`), the restore codec's
-/// received subvolumes (RO until the explicit force toggle), or
+/// in either RW or RO state — e.g. a send source (RO from
+/// `btrfs subvolume snapshot -r`), a received subvolume (RO until the
+/// explicit force toggle), or
 /// stale leftovers from crashed prior attempts. Plain
 /// `delete_subvolume_if_present` would silently fail on these because
 /// `btrfs subvolume delete` rejects RO targets.

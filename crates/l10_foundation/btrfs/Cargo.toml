@@ -14,7 +14,7 @@ workspace = true
 crc = { workspace = true }
 nix = { workspace = true, features = ["fs", "ioctl"] }
 thiserror = { workspace = true }
-uuid = { workspace = true, features = ["v5"] }
+uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
