@@ -13,7 +13,15 @@ per-service production cards are not duplicated as empty local charts.
 
 ## Open and install
 
-From this branch with the existing local backends:
+From this branch with the existing local backends.
+
+The histogram panels need the metrics chart's recording rules. If your metrics
+release predates them, upgrade it first with
+`bash infra/space/kind/metrics/local.sh up --reuse-values`, then confirm that
+`space:` series exist before running the Grafana commands below: run
+`bash infra/space/kind/metrics/local.sh ui` and query `{__name__=~"space:.+"}`
+at http://127.0.0.1:19090. Roll back in the reverse order: Grafana first, then
+metrics.
 
 ```bash
 helm dependency build infra/space/observability/charts/grafana
@@ -26,12 +34,9 @@ bash infra/space/kind/grafana/local.sh ui
 
 This independent chart installs visualization only; ingestion releases do not roll.
 Keep one UI tunnel running; restart it after the Grafana rollout terminates its
-connection. Prometheus stays intact. The histogram panels need the metrics
-chart's recording rules: upgrade the metrics release first and confirm that
-`space:` series exist before upgrading Grafana, and roll back in the reverse
-order. Recorded series start when the rules first run, so these panels show no
-data for earlier times; with the default 6-hour retention, that gap closes
-within 6 hours. The synthetic metrics dashboard is provisioned separately
+connection. Prometheus stays intact. Recorded series start when the rules
+first run, so the histogram panels show no data for earlier times; with the
+default 6-hour retention, that gap closes within 6 hours. The synthetic metrics dashboard is provisioned separately
 by `scripts/tests/observability/grafana/metrics-dashboard.sh`. The optional
 logs dashboard is mounted only when `datasources.loki.enabled=true`; the default
 metrics-only installation does not query or require Loki. Both dashboards are
