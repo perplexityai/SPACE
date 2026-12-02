@@ -1,14 +1,22 @@
-//! Seeding rollouts for tests, here and in the crates that drive them.
-//! Compiled for this crate's tests and behind the `test-support` feature;
-//! enable it only from `[dev-dependencies]`.
+//! Seeding rollouts for tests, here and in the crates that drive them, and
+//! reading back rows no store verb returns. Compiled for this crate's tests
+//! and behind the `test-support` feature; enable it only from
+//! `[dev-dependencies]`.
 
 use std::time::Duration;
 
+use jiff::Timestamp;
 use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
+use time::OffsetDateTime;
 
-use crate::RolloutId;
+use crate::fetch::{non_negative, timestamp};
+use crate::status::item_phase;
+use crate::{ItemPhase, RevisionId, RolloutId};
+
+#[cfg(test)]
+mod tests;
 
 /// A rollout header in `phase`, with the revision it references. The schema
 /// admits one unfinished header per database. It takes the pool, `&Db` (or
@@ -189,4 +197,140 @@ pub async fn promotable_canary(db: &Db) -> Result<(RolloutId, NodeId), DbError> 
     .execute(db.into_sqlx())
     .await?;
     Ok((rollout, node))
+}
+
+/// Every node assignment and every rollout item's work state, each in node
+/// order, and the number of observation rows, not their contents.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IssueSnapshot {
+    pub assignments: Vec<StoredAssignment>,
+    pub items: Vec<StoredItem>,
+    pub observations: u64,
+}
+
+/// A `firewall_rules_node_assignments` row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StoredAssignment {
+    pub node_id: NodeId,
+    pub assignment_generation: u64,
+    pub revision_id: RevisionId,
+}
+
+/// A `firewall_rules_rollout_items` row's work state, lease token included.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StoredItem {
+    pub node_id: NodeId,
+    pub phase: ItemPhase,
+    pub attempts: u64,
+    pub lease_token: Option<uuid::Uuid>,
+    pub lease_expires_at: Option<Timestamp>,
+    pub issued_assignment_generation: Option<u64>,
+    pub issued_at: Option<Timestamp>,
+    pub next_check_at: Option<Timestamp>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ItemRow {
+    node_id: NodeId,
+    phase: String,
+    attempts: i64,
+    lease_token: Option<uuid::Uuid>,
+    lease_expires_at: Option<OffsetDateTime>,
+    issued_assignment_generation: Option<i64>,
+    issued_at: Option<OffsetDateTime>,
+    next_check_at: Option<OffsetDateTime>,
+}
+
+impl ItemRow {
+    fn decode(self) -> Result<StoredItem, DbError> {
+        let time = |value: Option<OffsetDateTime>| value.map(timestamp).transpose();
+        Ok(StoredItem {
+            node_id: self.node_id,
+            phase: item_phase(&self.phase)?,
+            attempts: non_negative(self.attempts)?,
+            lease_token: self.lease_token,
+            lease_expires_at: time(self.lease_expires_at)?,
+            issued_assignment_generation: self
+                .issued_assignment_generation
+                .map(non_negative)
+                .transpose()?,
+            issued_at: time(self.issued_at)?,
+            next_check_at: time(self.next_check_at)?,
+        })
+    }
+}
+
+/// Read the [`IssueSnapshot`]: three statements, so a concurrent writer can
+/// land between them. It takes the pool, as [`rollout`] does.
+pub async fn issue_snapshot(pool: impl Executor<'_> + Copy) -> Result<IssueSnapshot, DbError> {
+    let assignments = sqlx::query_as::<_, (NodeId, i64, RevisionId)>(sql!(
+        "SELECT node_id, assignment_generation, revision_id
+         FROM firewall_rules_node_assignments ORDER BY node_id"
+    ))
+    .fetch_all(pool.into_sqlx())
+    .await?
+    .into_iter()
+    .map(|(node_id, generation, revision_id)| {
+        Ok(StoredAssignment {
+            node_id,
+            assignment_generation: non_negative(generation)?,
+            revision_id,
+        })
+    })
+    .collect::<Result<_, DbError>>()?;
+    let items = sqlx::query_as::<_, ItemRow>(sql!(
+        "SELECT node_id, phase, attempts, lease_token, lease_expires_at,
+                issued_assignment_generation, issued_at, next_check_at
+         FROM firewall_rules_rollout_items ORDER BY node_id, rollout_id"
+    ))
+    .fetch_all(pool.into_sqlx())
+    .await?
+    .into_iter()
+    .map(ItemRow::decode)
+    .collect::<Result<_, _>>()?;
+    let observations = sqlx::query_scalar::<_, i64>(sql!(
+        "SELECT count(*) FROM firewall_rules_node_observations"
+    ))
+    .fetch_one(pool.into_sqlx())
+    .await?;
+    Ok(IssueSnapshot {
+        assignments,
+        items,
+        observations: non_negative(observations)?,
+    })
+}
+
+/// The row version (`xmin`, the transaction that last wrote it) of a node's
+/// assignment and of its observation row. A write by another transaction
+/// gives a row a new version, so versions equal before and after show that no
+/// other transaction wrote either row in between. A lock taken to read a row
+/// doesn't change its version, and a later write by the transaction that last
+/// wrote it may keep it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NodeRowVersions {
+    pub assignment: u64,
+    pub observation: u64,
+}
+
+/// `node`'s [`NodeRowVersions`]; `None` unless it has both rows.
+pub async fn node_row_versions(
+    executor: impl Executor<'_>,
+    node: NodeId,
+) -> Result<Option<NodeRowVersions>, DbError> {
+    sqlx::query_as::<_, (i64, i64)>(sql!(
+        "SELECT a.xmin::text::bigint, o.xmin::text::bigint
+         FROM firewall_rules_node_assignments a
+         JOIN firewall_rules_node_observations o USING (node_id)
+         WHERE node_id = $1"
+    ))
+    .bind(node)
+    .fetch_optional(executor.into_sqlx())
+    .await?
+    .map(|(assignment, observation)| {
+        Ok(NodeRowVersions {
+            assignment: non_negative(assignment)?,
+            observation: non_negative(observation)?,
+        })
+    })
+    .transpose()
 }

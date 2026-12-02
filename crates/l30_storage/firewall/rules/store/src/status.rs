@@ -464,7 +464,7 @@ fn page<T, K>(mut rows: Vec<T>, limit: NonZeroU32, key: impl Fn(&T) -> K) -> (Ve
 
 /// The phase an item stores. The schema leaves the value set to
 /// [`ItemPhase`], so another value is an error rather than a guess.
-fn item_phase(stored: &str) -> Result<ItemPhase, DbError> {
+pub(crate) fn item_phase(stored: &str) -> Result<ItemPhase, DbError> {
     ItemPhase::ALL
         .into_iter()
         .find(|phase| phase.as_str() == stored)

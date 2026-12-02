@@ -21,7 +21,7 @@ postgres = [
 workspace = true
 
 [features]
-# Rollout seeding for other crates' tests; enable only from [dev-dependencies].
+# Rollout seeding and test-only reads for other crates' tests; enable only from [dev-dependencies].
 test-support = ["dep:tokio"]
 
 [dependencies]

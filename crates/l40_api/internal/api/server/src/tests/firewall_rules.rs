@@ -8,10 +8,12 @@ use crate::proto::{
 };
 use pplx_space_cluster_trigger_queue::enqueue_triggers_tx;
 use pplx_space_firewall_rules_model::Enrollment;
-use pplx_space_firewall_rules_store::test_support::{rollout, save_targets, set_phase};
+use pplx_space_firewall_rules_store::test_support::{
+    node_row_versions, rollout, save_targets, set_phase,
+};
 use pplx_space_firewall_rules_store::{
     Issuance, LeasedTarget, Opening, Requeue, RolloutId, Wakeup, issue_first_assignment,
-    lease_targets, open_round, requeue,
+    lease_targets, open_round, read_rollout, requeue,
 };
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use pplx_space_postgres_pool::{DbError, Executor};
@@ -321,19 +323,9 @@ async fn fetch_serves_only_node_ctl_on_its_own_enrolled_worker() -> TestResult {
 
     // Fetching again changes nothing: the round isn't consumed and no row is
     // touched.
-    let touched = || {
-        sqlx::query_scalar::<_, Vec<time::OffsetDateTime>>(sql!(
-            "SELECT ARRAY[a.updated_at, o.updated_at]
-             FROM firewall_rules_node_assignments a
-             JOIN firewall_rules_node_observations o USING (node_id)
-             WHERE node_id = $1"
-        ))
-        .bind(a)
-        .fetch_one(pool)
-    };
-    let before = touched().await?;
+    let before = node_row_versions(pool, a).await?.ok_or("A has no work")?;
     assert_eq!(fetch(client, Some(&node_ctl_a)).await?, Ok(a_work));
-    assert_eq!(touched().await?, before);
+    assert_eq!(node_row_versions(pool, a).await?, Some(before));
     // A denied fetch didn't revive the deleted registration.
     let state = pplx_space_node_registration_store::direct::admin_node::<
         serde_json::Value,
@@ -424,12 +416,10 @@ async fn fetch_returns_the_round_its_writer_opened() -> TestResult {
     save_targets(pool, next, &[a]).await?;
     let (_, current) = issue_one(&mut conn, next).await?;
     assert_ne!(current, asked);
-    let revision = sqlx::query_scalar::<_, Uuid>(sql!(
-        "SELECT to_revision_id FROM firewall_rules_rollouts WHERE id = $1"
-    ))
-    .bind(next)
-    .fetch_one(pool)
-    .await?;
+    let revision = read_rollout(pool, next)
+        .await?
+        .ok_or("no such rollout")?
+        .to_revision_id;
 
     let token = projected_token("node-ctl-a");
     let reviews = vec![(token.clone(), node_ctl_on("worker-a", "uid-a"))];
