@@ -45,7 +45,10 @@ use pplx_space_template_release_store::{
 };
 use uuid::Uuid;
 
-use super::{CampaignDriver, Plan, ScanPlan, SubjectPage, TemplateStorageOrigins};
+use super::{
+    CampaignDriver, CompletionFence, CompletionPrep, Plan, ScanPlan, SubjectPage, SubjectScan,
+    TemplateStorageOrigins,
+};
 
 mod metadata;
 
@@ -230,6 +233,22 @@ fn through_bases(error: MoveError, bases: &[(String, String)], depth: usize) -> 
         })
 }
 
+impl TemplateDriver {
+    fn compiled_catalog_hold(&self, campaign: &Campaign) -> Result<Option<&'static str>, String> {
+        if self.catalog.find(campaign.to)?.is_none() {
+            return Ok(Some("target_not_compiled"));
+        }
+        // A source the catalog doesn't compile can't certify the edge; the
+        // per-release cold-boot check still runs on every item.
+        if let Some(source) = self.catalog.find(campaign.from)?
+            && !source.upgrade_targets().contains(&campaign.to)
+        {
+            return Ok(Some("edge_not_certified"));
+        }
+        Ok(None)
+    }
+}
+
 #[async_trait]
 impl CampaignDriver for TemplateDriver {
     fn kind(&self) -> CampaignKind {
@@ -246,15 +265,8 @@ impl CampaignDriver for TemplateDriver {
         if default != Some(campaign.to) {
             return Ok(Plan::Hold("target_not_default"));
         }
-        if self.catalog.find(campaign.to)?.is_none() {
-            return Ok(Plan::Hold("target_not_compiled"));
-        }
-        // A source the catalog doesn't compile can't certify the edge; the
-        // per-release cold-boot check still runs on every item.
-        if let Some(source) = self.catalog.find(campaign.from)?
-            && !source.upgrade_targets().contains(&campaign.to)
-        {
-            return Ok(Plan::Hold("edge_not_certified"));
+        if let Some(reason) = self.compiled_catalog_hold(campaign)? {
+            return Ok(Plan::Hold(reason));
         }
         // A twin takes its template's creates once it commits, so every
         // worker such a create can land on must read a twin's own metadata
@@ -284,23 +296,81 @@ impl CampaignDriver for TemplateDriver {
         }))
     }
 
+    async fn prepare_for_completion(
+        &self,
+        campaign: &Campaign,
+    ) -> Result<Option<CompletionPrep>, String> {
+        if !self.boots_twins || self.compiled_catalog_hold(campaign)?.is_some() {
+            return Ok(None);
+        }
+        let prepared = self
+            .workers
+            .prepare(&self.pool)
+            .await
+            .map_err(|error| format!("reading which workers read twin metadata: {error}"))?;
+        Ok(Some(Box::new(prepared)))
+    }
+
+    async fn fenced_plan_for_completion(
+        &self,
+        tx: &mut pplx_space_postgres_pool::Tx<'_>,
+        campaign: &Campaign,
+        prepared: Option<CompletionPrep>,
+    ) -> Result<(Plan, Option<CompletionFence>), String> {
+        if !self.boots_twins {
+            return Ok((Plan::Hold("twins_not_booted"), None));
+        }
+        let default = pplx_space_runtime_environment_policy_store::share_lock_default(&mut *tx)
+            .await
+            .map_err(|error| format!("reading the default environment: {error}"))?;
+        if default != Some(campaign.to) {
+            return Ok((Plan::Hold("target_not_default"), None));
+        }
+        if let Some(reason) = self.compiled_catalog_hold(campaign)? {
+            return Ok((Plan::Hold(reason), None));
+        }
+        let workers = prepared
+            .and_then(|prepared| {
+                prepared
+                    .downcast::<pplx_space_api::controllers::substrate::PreparedTwinReaders>()
+                    .ok()
+            })
+            .ok_or_else(|| {
+                "missing prepared twin-reader state for template campaign completion".to_owned()
+            })?;
+        let readers = workers
+            .read_in_tx(&mut *tx)
+            .await
+            .map_err(|error| format!("reading which workers read twin metadata: {error}"))?;
+        if readers.holds() {
+            return Ok((Plan::Hold("nodes_dont_read_twins"), None));
+        }
+        Ok((
+            Plan::Scan(ScanPlan {
+                moves: true,
+                inputs: fingerprint(campaign.to),
+            }),
+            None,
+        ))
+    }
+
     async fn find_subjects(
         &self,
         campaign: &Campaign,
         _plan: ScanPlan,
         after: Option<Uuid>,
         limit: u32,
-    ) -> Result<SubjectPage, String> {
+    ) -> Result<SubjectScan, String> {
         let on_source =
             releases::source_releases_page(&self.pool, partition_of(campaign.from), after, limit)
                 .await
                 .map_err(|error| format!("listing the source's releases: {error}"))?;
-        Ok(SubjectPage {
+        Ok(SubjectScan::Page(SubjectPage {
             last: on_source.last().copied(),
             examined: on_source.len(),
             on_source,
             elsewhere: Vec::new(),
-        })
+        }))
     }
 
     async fn upgrade(&self, campaign: &Campaign, item: &LeasedItem) -> ItemOutcome {

@@ -4,7 +4,9 @@
 use std::future::Future;
 
 use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_runtime_upgrade_campaign_store::LeasedItem;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_snapshot_model::LocalArtifactId;
 
 /// How the node-side upgrade of a stopped sandbox ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -28,18 +30,48 @@ pub enum GuardedStop {
     Declined(String),
 }
 
+/// How an offline memory drop of a `suspended` sandbox ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SandboxMemoryDrop {
+    /// Projected `expected_artifact_id` to a `disk` checkpoint and re-pinned
+    /// the `suspended` row to it under the sandbox's seal.
+    Dropped,
+    /// Already projected to a `disk` checkpoint by an earlier attempt or a
+    /// concurrent caller; nothing else was written.
+    AlreadyDropped,
+    /// Temporarily blocked by an in-flight `suspend` sealing its checkpoint;
+    /// release the item without spending an attempt so a later tick retries it.
+    Sealed(String),
+    /// Temporarily declined because policy, memory retirement, or upgrade-edge
+    /// preconditions stopped moving the sandbox at commit time; release the
+    /// item without spending an attempt.
+    Held(String),
+    /// The sandbox's lifecycle or current local artifact pin moved away from
+    /// `expected_artifact_id` since the driver inspected it (for example, a
+    /// wake restored it onto the default environment, a user stopped or
+    /// deleted it, or a new suspend rotated the pin).
+    Moved(String),
+    /// The sandbox's checkpoint isn't eligible for an offline memory drop (for
+    /// example, node-liveness fencing while restore awaits explicit
+    /// pinned-artifact selection, a newer `full` snapshot row, an unsupported
+    /// storage URI, or unreadable checkpoint `metadata.json`); skip without
+    /// spending the campaign's failure budget.
+    Ineligible(String),
+}
+
 /// A dispatch that didn't finish.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DispatchError {
-    /// Worth another lease: the sandbox is busy, the node is unavailable, or
-    /// a deadline of the dispatcher's own passed. The sandbox is left as it
-    /// was. The worker's item deadline isn't one of these: past it, the item
-    /// fails.
+    /// Worth another lease: the sandbox is busy, the node or object store is
+    /// unavailable, or a deadline of the dispatcher's own passed. The sandbox
+    /// is left as it was. The worker's item deadline isn't one of these: past
+    /// it, the item fails.
     #[error("{0}")]
     Retryable(String),
     /// The call ran and failed; counts against the failure budget. A failed
-    /// upgrade leaves the sandbox stopped on its old environment; a failed
-    /// stop leaves it as the substrate's stop did.
+    /// upgrade leaves the sandbox stopped on its old environment, a failed
+    /// stop leaves it as the substrate's stop did, and a failed memory drop
+    /// leaves its pinned checkpoint untouched.
     #[error("{0}")]
     Failed(String),
 }
@@ -92,6 +124,59 @@ pub trait SandboxUpgradeDispatcher: Send + Sync + 'static {
         source: EnvironmentReference,
         target: EnvironmentReference,
     ) -> impl Future<Output = Result<GuardedStop, DispatchError>> + Send;
+}
+
+/// Offline control-plane memory drop for one `suspended` sandbox in a
+/// `sandbox_memory_drops` campaign. Acts in Postgres and object storage with
+/// no node placement or node RPC, and is idempotent across retries and lapsed
+/// leases through the `disk` pin under the `sandboxes` row-lock seal.
+///
+/// Dropping a call's future on lease loss, `:abort`, or item deadline doesn't
+/// roll back an already-written Postgres `COMMIT`, so the final re-pin
+/// transaction enforces canonical lock order (`runtime_upgrade_campaigns` via
+/// [`pplx_space_runtime_upgrade_campaign_store::lock_leasing_campaign`], policy
+/// `FOR SHARE` + unretired catalog reads, `sandboxes` `FOR UPDATE`, then
+/// [`pplx_space_runtime_upgrade_campaign_store::mark_leased_partial_move`]):
+/// declining with [`SandboxMemoryDrop::Held`] if the campaign left
+/// `canary`/`rolling`, policy/retirement stopped dropping `source` memory for
+/// `target`, or `item`'s lease/canary receipt rejected the commit; returning
+/// [`SandboxMemoryDrop::AlreadyDropped`] when already `disk`-pinned on `source`;
+/// and returning [`SandboxMemoryDrop::Moved`] if lifecycle or
+/// `current_local_artifact_id` left `expected_artifact_id` or `source`.
+pub trait SandboxMemoryDropDispatcher: Send + Sync + 'static {
+    /// Project `sandbox_id`'s `expected_artifact_id` `full` checkpoint to a
+    /// `disk` checkpoint for `source` -> `target` and re-pin the `suspended`
+    /// row to it under the campaign/lease fence and the sandbox's seal.
+    fn drop_memory(
+        &self,
+        item: &LeasedItem,
+        sandbox_id: SandboxId,
+        expected_artifact_id: LocalArtifactId,
+        source: EnvironmentReference,
+        target: EnvironmentReference,
+    ) -> impl Future<Output = Result<SandboxMemoryDrop, DispatchError>> + Send;
+}
+
+/// Whether `lifecycle` is an active transition rather than a settled state.
+pub(super) const fn is_mid_transition(lifecycle: SandboxLifecycle) -> bool {
+    match lifecycle {
+        SandboxLifecycle::Creating
+        | SandboxLifecycle::Starting
+        | SandboxLifecycle::Restoring
+        | SandboxLifecycle::Pausing
+        | SandboxLifecycle::Resuming
+        | SandboxLifecycle::Suspending
+        | SandboxLifecycle::Stopping
+        | SandboxLifecycle::Checkpointing => true,
+        SandboxLifecycle::Created
+        | SandboxLifecycle::Started
+        | SandboxLifecycle::Paused
+        | SandboxLifecycle::Suspended
+        | SandboxLifecycle::Stopped
+        | SandboxLifecycle::Deleting
+        | SandboxLifecycle::Quarantined
+        | SandboxLifecycle::Failed => false,
+    }
 }
 
 /// What to do with a sandbox in a lifecycle.
