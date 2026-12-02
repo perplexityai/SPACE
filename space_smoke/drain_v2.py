@@ -1220,7 +1220,7 @@ class DrainV2Assertions:
         self.expect_lifecycles(lifecycles)
         return sandboxes, lifecycles, digests
 
-    def run_on(self, sandbox: DurableLifecycleSandbox, command: str, *, timeout: float = COMMAND_SECONDS) -> Any:
+    def run_on(self, sandbox: CommandSandbox, command: str, *, timeout: float = COMMAND_SECONDS) -> Any:
         """Run `command` in a run-owned sandbox, retrying while its data plane comes up."""
 
         deadline = time.monotonic() + timeout

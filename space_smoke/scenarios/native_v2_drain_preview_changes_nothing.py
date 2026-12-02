@@ -29,6 +29,8 @@ STOP_SETTLE_SECONDS = 420
 # preview answers 409 `lifecycle_settling`, which the run waits out. This run
 # never drains; stopped sandbox
 # admission is covered by `native.v2_drain_refuses_stopped_sandboxes`.
+# Unchanged rows and snapshots don't show the stopped rootfs still boots, so
+# the run starts it last, after every snapshot comparison: a start may write.
 # Read typed readiness reasons, not pending display text. The run deletes
 # the planted row and directory.
 @smoke.scenario(
@@ -48,7 +50,9 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
     running and waiting on nothing the drain drives (`external`).
     Preview still leaves the running sandbox in place and does not start a
     drain: both residents stay in their lifecycles, on the control plane and
-    on the worker, and neither gains a snapshot."""
+    on the worker, and neither gains a snapshot. The stopped resident then
+    starts on the same worker and runs a command: the preview left its rootfs
+    bootable."""
 
     drain = test.drain_v2
 
@@ -199,3 +203,11 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
             full_before=full_before,
             disk_before=disk_before,
         )
+
+    with test.phase("the stopped sandbox still boots on the worker after the preview"):
+        stopped.start()
+        lifecycles = {**lifecycles, stopped.sandbox_id: "started"}
+        drain.expect_lifecycles(lifecycles)
+        drain.expect_node_lifecycles(lifecycles)
+        observed = drain.run_on(stopped, "true")
+        test.verify(observed.exit_code == 0, "the stopped sandbox didn't run after its start")
