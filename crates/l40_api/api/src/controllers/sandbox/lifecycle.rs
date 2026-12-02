@@ -25,6 +25,10 @@ use reconnect::{
     reconnect_admission_refusal_outcome, record_reconnect_attempt,
     record_reconnect_substrate_error, resolve_activation_options,
 };
+use stamps::{
+    maybe_mark_started_after_start, maybe_update_sandbox_lifecycle, post_action_stamp,
+    start_substrate,
+};
 use user_admission::{UserLifecycleRequest, admit_user_lifecycle};
 
 const FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS: usize = 4;
@@ -1624,9 +1628,16 @@ pub(super) async fn ensure_access_path_not_blocked_by_drain(
 
 impl SandboxController {
     async fn delete_observed_sandbox(&self, db: &Db, id: SandboxId) -> Result<(), ControllerError> {
-        let observed = fetch_sandbox_observed_states(db, &[id]).await?;
+        let observed = pplx_space_sandbox_teardown::direct::observed_reads::observed_states(
+            db,
+            &[id],
+            ReconcileFacet::NetworkPolicy.as_str(),
+        )
+        .await
+        .map_err(|err| db_contention_error("query sandbox observed state", &err))?;
         let observed = observed
-            .get(&id)
+            .iter()
+            .rfind(|row| row.sandbox_id == id)
             .ok_or_else(|| ControllerError::not_found("Sandbox not found"))?;
 
         let target = NodeApiTarget {
@@ -2948,7 +2959,11 @@ impl SandboxController {
     }
 }
 
+mod control_runtime;
+mod port_reconcile;
 pub(super) mod reconnect;
+pub(super) mod requested_size_metrics;
+mod stamps;
 pub(crate) mod user_admission;
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use crate::controllers::substrate::{
 use pplx_space_accounts::{ClientId, OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
 
+use super::lifecycle::requested_size_metrics::{self, stored_resource};
 use super::*;
 use crate::controllers::substrate::{
     AdmissionPoolClaim, AdmittedPoolClaim, AdmittedPoolClaimLookup, CreateBootMode,
@@ -220,20 +221,6 @@ impl Drop for ClaimDurationGuard {
 
 fn claim_duration_ms(accumulated_nanos: &AtomicU64) -> f64 {
     accumulated_nanos.load(Ordering::Relaxed) as f64 / 1_000_000.0
-}
-
-/// A resource request as the `integer` column stores it. A value past
-/// `i32::MAX` is rejected rather than wrapped to a negative.
-pub(super) fn stored_resource(
-    value: Option<u32>,
-    field: &'static str,
-) -> Result<Option<i32>, ControllerError> {
-    value
-        .map(|value| {
-            i32::try_from(value)
-                .map_err(|_| ControllerError::bad_request(format!("{field} is out of range")))
-        })
-        .transpose()
 }
 
 impl PoolCreateResult {
