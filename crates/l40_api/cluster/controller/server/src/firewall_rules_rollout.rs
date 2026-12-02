@@ -358,15 +358,18 @@ pub(crate) async fn run(config: Option<Config>, pool: PgPool, shutdown: Cancella
     let mut interval = tokio::time::interval(config.tick.max(MIN_TICK));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        // Shutdown first: the first tick is immediate.
         tokio::select! {
-            _ = interval.tick() => {}
+            biased;
             () = shutdown.cancelled() => return,
+            _ = interval.tick() => {}
         }
         // Raced against shutdown: a dropped transaction rolls back, and the
         // tick's remaining leases lapse.
         let outcome = tokio::select! {
-            outcome = tick(&pool, &config) => outcome,
+            biased;
             () = shutdown.cancelled() => return,
+            outcome = tick(&pool, &config) => outcome,
         };
         if let Err(error) = outcome {
             tracing::warn!(%error, "a firewall rules rollout tick failed; retrying next tick");
