@@ -1,7 +1,5 @@
 use pplx_space_cluster_trigger_queue::{claim_triggers, complete_claim, enqueue_triggers};
-use pplx_space_db_test_fixtures::{
-    insert_ready_worker_node, try_pg_test_db, try_pg_test_db_with_max_connections,
-};
+use pplx_space_db_test_fixtures::{try_pg_test_db, try_pg_test_db_with_max_connections};
 use pplx_space_firewall_rules_store::test_support::{
     lapse, make_checks_due, rollout, save_targets, set_phase, supersede, wait_for_lock_waiters,
 };
@@ -10,6 +8,7 @@ use pplx_space_firewall_rules_store::{
     accept_report,
 };
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;

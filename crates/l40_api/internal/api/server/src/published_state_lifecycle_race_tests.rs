@@ -12,10 +12,9 @@ use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_cluster_pool::ClaimedSlotBindSource;
-use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, insert_ready_worker_node, pg_test_db_with_max_connections,
-};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections};
 use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::action_stamp::{

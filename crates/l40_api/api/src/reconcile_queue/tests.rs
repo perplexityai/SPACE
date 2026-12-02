@@ -8,14 +8,15 @@ use sqlx::PgPool;
 mod postgres_tests {
 
     use pplx_space_db_test_fixtures::{
-        insert_pool_slot_receipt, insert_ready_worker_node, pg_test_db,
-        pg_test_db_with_max_connections, pool_slot_receipt_state,
+        insert_pool_slot_receipt, pg_test_db, pg_test_db_with_max_connections,
+        pool_slot_receipt_state,
     };
     use pplx_space_internal_api_server::{
         ClusterApiService,
         proto::{PublishNodeStateRequest, PublishedSandboxState, cluster_api_server::ClusterApi},
         publish_sandbox_states,
     };
+    use pplx_space_node_test_fixtures::insert_ready_worker_node;
     use pplx_space_snapshot_model::{SnapshotId, SnapshotState};
     use uuid::Uuid;
 
@@ -123,7 +124,7 @@ mod postgres_tests {
         let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
         let pool = &db.pool;
         let node_id = NodeId::new();
-        pplx_space_db_test_fixtures::insert_ready_worker_node(pool, node_id).await?;
+        pplx_space_node_test_fixtures::insert_ready_worker_node(pool, node_id).await?;
         let sandbox_id = SandboxId::new();
         let arriving_sandbox_id = SandboxId::new();
         for id in [sandbox_id, arriving_sandbox_id] {

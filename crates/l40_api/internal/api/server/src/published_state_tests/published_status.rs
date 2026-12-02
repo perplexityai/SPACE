@@ -11,7 +11,8 @@
 //! whatever the database collation would lower-case it to.
 
 use pplx_space_accounts::NodeId;
-use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db};
+use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineReasonCode};
 use pplx_space_sql_locator::sql;

@@ -2,10 +2,11 @@ use super::*;
 use std::collections::BTreeSet;
 
 use crate::proto::ExecutionInventoryUnavailable;
-use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
+use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_execution_common::proto::{RuntimeIdentity, RuntimeInstallation, RuntimeKind};
 use pplx_space_execution_spec::ExecutionPolicyObservation;
 use pplx_space_node_registration_store::direct::{AdminNodeRow, admin_node};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;

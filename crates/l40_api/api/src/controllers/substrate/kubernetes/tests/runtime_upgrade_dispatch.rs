@@ -541,8 +541,10 @@ async fn a_stopped_start_off_a_blocked_environment_wakes_by_the_upgrade(
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
     insert_test_sandbox_row(&pool, sandbox_id, lifecycle).await?;
-    let node_id = worker_node_id();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&pool, node_id).await?;
+    // `node-a`, registered as node sync registers it: its id is
+    // `worker_node_id()`, the id derived from the Node name the retired
+    // execution below records.
+    let node_id = crate::test_support::kubernetes::insert_kubernetes_worker_node(&pool).await?;
     pplx_space_sandbox_store::create::record_created_placement(&pool, sandbox_id, node_id).await?;
     // The stopped disk's node, which its start is placed on: the node the
     // sandbox's retired execution ran on.

@@ -8,9 +8,8 @@ use pplx_space_accounts_store::users::{
     upsert_federated_user,
 };
 use pplx_space_accounts_store::{NewSession, UserRole};
-use pplx_space_db_test_fixtures::{
-    TestDb, TestDbResult, insert_pool_slot_receipt, insert_ready_worker_node, pg_test_db,
-};
+use pplx_space_db_test_fixtures::{TestDb, TestDbResult, insert_pool_slot_receipt, pg_test_db};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_public_api::PublicSandboxId;
 use serde_json::{Value, json};
 use sqlx::PgPool;

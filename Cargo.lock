@@ -5000,6 +5000,7 @@ dependencies = [
  "pplx-space-node-registration-store",
  "pplx-space-node-status-store",
  "pplx-space-node-template-inventory-store",
+ "pplx-space-node-test-fixtures",
  "pplx-space-observability",
  "pplx-space-policy-authority",
  "pplx-space-postgres-pool",
@@ -5537,6 +5538,7 @@ dependencies = [
  "pplx-space-node-registration-store",
  "pplx-space-node-status-store",
  "pplx-space-node-template-inventory-store",
+ "pplx-space-node-test-fixtures",
  "pplx-space-observability",
  "pplx-space-policy-authority",
  "pplx-space-postgres-pool",
@@ -6706,6 +6708,7 @@ dependencies = [
  "pplx-space-node-registration-store",
  "pplx-space-node-status-store",
  "pplx-space-node-template-inventory-store",
+ "pplx-space-node-test-fixtures",
  "pplx-space-observability",
  "pplx-space-policy-authority",
  "pplx-space-postgres-pool",
@@ -8017,6 +8020,17 @@ dependencies = [
  "sqlx",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-node-test-fixtures"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "sqlx",
 ]
 
 [[package]]

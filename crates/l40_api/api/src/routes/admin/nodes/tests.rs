@@ -3190,7 +3190,7 @@ async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() 
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
     let node_id = NodeId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
     let publish =
         async |execution_inventory_status: Option<&str>,
                execution_policy: Option<&pplx_space_execution_spec::ExecutionPolicyObservation>|

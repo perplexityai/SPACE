@@ -438,7 +438,7 @@ async fn the_plan_holds_until_every_worker_reads_twins() -> TestResult {
     };
     fixture.set_default(fixture.e1).await?;
     let worker = pplx_space_accounts::NodeId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(fixture.pool(), worker).await?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(fixture.pool(), worker).await?;
     worker_snapshot(
         fixture.pool(),
         worker,
@@ -467,7 +467,7 @@ async fn the_plan_holds_until_every_worker_reads_twins() -> TestResult {
         if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
             fixture.pool(),
             node,
-            None,
+            Some(&pplx_space_node_test_fixtures::ready_worker_node_uid(node)),
         )
         .await?
         {

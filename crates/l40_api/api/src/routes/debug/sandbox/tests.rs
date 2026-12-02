@@ -141,7 +141,8 @@ async fn the_debug_read_reports_quarantine_and_snapshot_storage()
     use axum::extract::{Path, State};
     use pplx_space_accounts::NodeId;
     use pplx_space_artifact_model::ExactStorageUri;
-    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, insert_ready_worker_node};
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
+    use pplx_space_node_test_fixtures::insert_ready_worker_node;
     use pplx_space_sandbox_model::{
         SandboxLifecycle, SandboxQuarantineHistoryAction, SandboxQuarantineNextAction,
         SandboxQuarantineReasonCode, SandboxQuarantineSource,

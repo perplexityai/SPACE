@@ -973,8 +973,9 @@ mod stopped_restore_plan_tests {
     use crate::controllers::substrate::kubernetes::test_fixtures::{
         mock_kubernetes_client, substrate_with_store_and_client,
     };
-    use pplx_space_db_test_fixtures::{insert_ready_worker_node, publish_ready_disk_artifact};
+    use pplx_space_db_test_fixtures::publish_ready_disk_artifact;
     use pplx_space_node_model::NodeRole;
+    use pplx_space_node_test_fixtures::insert_ready_worker_node;
     use pplx_space_sandbox_model::SandboxId;
     use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
     use pplx_space_snapshot_model::LocalArtifactId;

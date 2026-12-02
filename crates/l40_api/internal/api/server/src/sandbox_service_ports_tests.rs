@@ -1,10 +1,11 @@
 use pplx_space_accounts::NodeId;
 
 use super::*;
-use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
+use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_node_model::NodeDrainMode;
 use pplx_space_node_registration_store::drain_v2::{drain_v2_columns, start_v2_drain};
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 
 use pplx_space_test_env::TestResult;
 
