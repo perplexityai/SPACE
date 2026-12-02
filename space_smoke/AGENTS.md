@@ -128,10 +128,3 @@ API key that its caller chooses, where the admin API only mints one;
 `scripts/tests/test-snapshot-s3-restore.py`, which drives one node's
 `space-sbxmgr` without the API, inserts a `sandboxes` row and deletes that
 sandbox's rows from Postgres and from sandbox-manager's database.
-
-Existing exceptions that are to be replaced. Do not copy them:
-
-- The run-scoped ECW API key, an `api_keys` row inserted and later deleted by
-  its hash (`seed_api_key`): the admin API creates and revokes keys
-  (`POST /admin/api/v1/orgs/{org_id}/api-keys`,
-  `DELETE /admin/api/v1/orgs/{org_id}/api-keys/{api_key_id}`).

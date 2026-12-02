@@ -176,6 +176,7 @@ from space_smoke.runtime import (
     NoWarmPoolPod,
     ScenarioTimedOut,
     SmokeConfigurationError,
+    cleanup_seconds_left,
     run_concurrently,
 )
 
@@ -976,11 +977,35 @@ LEASE_TTL_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE_TTL_SECS"
 # plan is in space_smoke/leader_election.py. The mutation Lease's release uses
 # it for every caller: a release request that outlasts it has stalled.
 CLEANUP_REQUEST_SECONDS = 8.0
-# The bound on the run-scoped ECW key's seed and delete, each one psql
-# statement over `kubectl exec`: the harness's bound for one admin request
-# or one exec read. The suite runner seeds and deletes its key with them, so
-# a stalled exec fails the suite's start or end instead of holding it.
-API_KEY_PSQL_SECONDS = 30.0
+# The bound on each admin request that mints, lists or revokes a run-scoped
+# ECW key. The suite runner mints and revokes its key with them, so a stalled
+# request fails the suite's start or end instead of holding it.
+API_KEY_REQUEST_SECONDS = 30.0
+# How long a revoke keeps looking for a key whose create got no reply or a
+# server error. The server may still commit it after the client gave up, and a
+# key nobody holds the secret of is still a live credential until it is
+# revoked.
+API_KEY_CREATE_SETTLE_SECONDS = 30.0
+# The org and user a run-scoped ECW key acts as unless a scenario names its
+# own: the seeded Local organization and its service user.
+SMOKE_API_KEY_ORG_ID = "00000000-0000-0000-0000-000000000001"
+SMOKE_API_KEY_USER_ID = "00000000-0000-0000-0000-000000000010"
+# What `KindHarness.isolation_shortfall` reports.
+REMOTE_API = "remote_api"
+UNPINNED_CLUSTER = "unpinned_cluster"
+_API_KEY_SECRET = re.compile(r"[0-9a-f]{64}")
+
+
+def run_api_key_name(purpose: str) -> str:
+    """A name for one run-scoped ECW key that no other run's key carries.
+
+    Chosen before the key exists, so its revoke can be armed before the
+    create is sent.
+    """
+
+    return f"space-smoke-{purpose}-{secrets.token_hex(8)}"
+
+
 _LIVENESS_BUDGET_VALUE = re.compile(r"[1-9][0-9]{0,3}")
 # A third contender: the controller's own pod template under the API's
 # ServiceAccount, which carries the substrate's pod and node RBAC but no
@@ -1716,6 +1741,8 @@ class KindHarness:
         # under, so no caller or retry queues a second (`admin_force_delete_sandbox`).
         self._late_reap_deletes: dict[str, dict[str, str]] = {}
         self._late_reap_lock = threading.Lock()
+        # (org, name) of each ECW key whose create has not been answered below 500.
+        self._unsettled_api_key_creates: set[tuple[str, str]] = set()
 
     def kubectl(
         self,
@@ -1991,10 +2018,6 @@ class KindHarness:
             )
             _require_ok(result, "kind stack bootstrap")
             return passed.exists()
-
-    @staticmethod
-    def api_key_hash(api_key: str) -> str:
-        return hashlib.sha256(api_key.encode()).hexdigest()
 
     @staticmethod
     def _returned_value(output: str) -> str:
@@ -2633,28 +2656,180 @@ class KindHarness:
         )
         return [line for line in rows.splitlines() if line]
 
-    def seed_api_key(
+    def mint_api_key(
         self,
-        api_key: str,
+        name: str,
         *,
-        org_id: str = "00000000-0000-0000-0000-000000000001",
-        user_id: str = "00000000-0000-0000-0000-000000000010",
-    ) -> None:
-        key_hash = self.api_key_hash(api_key)
-        sql = f"""\
-INSERT INTO api_keys (org_id, name, key_hash, created_by)
-VALUES ('{_sql_uuid(org_id)}', 'space-smoke', '{key_hash}', '{_sql_uuid(user_id)}')
-ON CONFLICT (key_hash) DO NOTHING;
-"""
-        self._psql(sql, action="seed run-scoped ECW API key", timeout=API_KEY_PSQL_SECONDS)
+        org_id: str = SMOKE_API_KEY_ORG_ID,
+        user_id: str = SMOKE_API_KEY_USER_ID,
+    ) -> str:
+        """Create an ECW key named `name` through the admin API; its secret.
 
-    def delete_api_key(self, api_key: str) -> None:
-        key_hash = self.api_key_hash(api_key)
-        self._psql(
-            f"DELETE FROM api_keys WHERE key_hash = '{key_hash}';\n",
-            action="delete run-scoped ECW API key",
-            timeout=API_KEY_PSQL_SECONDS,
-        )
+        The server mints the secret and answers it once, so it is read off the
+        create response or not at all. `name` must be unique to the run: it is
+        how `revoke_api_key` finds the key, including one whose create
+        committed though its reply was lost or was a server error. Until a
+        reply below 500 arrives the name is recorded as unsettled, which makes
+        that revoke wait for it.
+        """
+
+        org = _sql_uuid(org_id)
+        unsettled = (org, name)
+        self._unsettled_api_key_creates.add(unsettled)
+        try:
+            status, _, raw = self._admin_request(
+                "POST",
+                f"orgs/{org}/api-keys",
+                body={"name": name, "allowed_surfaces": ["ecw"], "user_id": _sql_uuid(user_id)},
+                timeout=API_KEY_REQUEST_SECONDS,
+            )
+        except SmokeConfigurationError:
+            # Never sent: `_admin_request` raises this type only from the
+            # isolation guard and the admin login, both before it builds the
+            # request; a failure once the request is out is a RuntimeError,
+            # which leaves the name unsettled.
+            self._unsettled_api_key_creates.discard(unsettled)
+            raise
+        # A 201 names the key. Every 4xx this route answers is produced before
+        # its INSERT or by an INSERT that failed, so it stored nothing. A 5xx
+        # does not settle it: the handler answers 500 for a database error after
+        # the INSERT was sent, and the admin audit layer answers 500 for a
+        # committed 201 whose audit write failed.
+        if status < 500:
+            self._unsettled_api_key_creates.discard(unsettled)
+        if status != 201:
+            raise SmokeConfigurationError(f"admin create of ECW API key {name}: HTTP {status}")
+        try:
+            created = json.loads(raw)
+        except ValueError:
+            raise SmokeConfigurationError(f"admin create of ECW API key {name}: body was not JSON") from None
+        key = created.get("api_key") if isinstance(created, dict) else None
+        secret = created.get("secret") if isinstance(created, dict) else None
+        if (
+            not isinstance(key, dict)
+            or key.get("name") != name
+            or key.get("org_id") != org
+            or key.get("allowed_surfaces") != ["ecw"]
+            or not isinstance(secret, str)
+            or not _API_KEY_SECRET.fullmatch(secret)
+        ):
+            # The secret is never quoted: the key may have been stored, and the
+            # caller's revoke finds it by name.
+            raise SmokeConfigurationError(
+                f"admin create of ECW API key {name} answered an unexpected shape"
+            )
+        return secret
+
+    def revoke_api_key(self, name: str, *, org_id: str = SMOKE_API_KEY_ORG_ID) -> None:
+        """Revoke every live key of the org named `name`; idempotent.
+
+        Revocation keeps the row, with `revoked_at` set and its hash replaced:
+        later database-backed lookups of the key reject the secret, while a
+        data-plane route already cached for it stays usable until that cache
+        entry expires (the data plane's `--route-cache-ttl-ms`).
+
+        A create still unsettled is searched for: list requests stop being
+        issued `API_KEY_CREATE_SETTLE_SECONDS` after the revoke starts, and
+        each list request and each pause between them is capped by the time
+        left. The isolation check, and without a token file the admin login,
+        that run before each request keep their own limits. Finding nothing
+        by then is a failure, since whether a live key was left cannot be
+        told, and so is a list that fails or answers anything but 200: the
+        revoke ends there.
+
+        Run as a compensation of the scenario's own scope, whose cleanup has
+        a deadline, every request also stays within that step's remaining
+        time. A caller that sees no cleanup deadline gets the 30 s bounds
+        alone: the suite runner, and a compensation of a `ResourceScope`
+        closed without a timeout, as the private template build's is.
+
+        Every failure names the key, never its secret or a token.
+        """
+
+        org = _sql_uuid(org_id)
+        unsettled = (org, name)
+        started = time.monotonic()
+        cleanup_left = cleanup_seconds_left()
+        budget_end = None if cleanup_left is None else started + cleanup_left
+        settle_end = started + API_KEY_CREATE_SETTLE_SECONDS
+        if budget_end is not None:
+            settle_end = min(settle_end, budget_end)
+
+        def unsettled_failure() -> SmokeConfigurationError:
+            return SmokeConfigurationError(
+                f"the create of ECW API key {name} got no reply or a server error, and no "
+                "key by that name was listed within the settle time; inspect the "
+                "organization's keys by that name"
+            )
+
+        def request_timeout(end: float | None, pending: bool) -> float:
+            if end is None:
+                return API_KEY_REQUEST_SECONDS
+            left = end - time.monotonic()
+            if left <= 0:
+                if pending:
+                    raise unsettled_failure()
+                raise SmokeConfigurationError(f"revoking ECW API key {name} ran out of cleanup time")
+            return min(API_KEY_REQUEST_SECONDS, left)
+
+        def admin(method: str, resource: str, timeout: float) -> tuple[int, bytes]:
+            # The errors `_admin_request` raises name the route, never the
+            # bearer, so they can be carried with the key's name. A scenario or
+            # cleanup timeout is a RuntimeError too, raised by the alarm in
+            # whatever runs, and leaves as it came: the runner and the scope
+            # report a timeout by its type.
+            try:
+                status, _, raw = self._admin_request(method, resource, timeout=timeout)
+            except ScenarioTimedOut:
+                raise
+            except (RuntimeError, SmokeConfigurationError) as error:
+                raise SmokeConfigurationError(
+                    f"revoking ECW API key {name}: {error}"
+                ) from None
+            return status, raw
+
+        while True:
+            pending = unsettled in self._unsettled_api_key_creates
+            end = settle_end if pending else budget_end
+            try:
+                status, raw = admin("GET", f"orgs/{org}/api-keys", request_timeout(end, pending))
+            except SmokeConfigurationError:
+                # A list cut off at the settle deadline ends the search there.
+                if pending and time.monotonic() >= settle_end:
+                    raise unsettled_failure() from None
+                raise
+            if status != 200:
+                raise SmokeConfigurationError(
+                    f"revoking ECW API key {name}: the admin list of the organization's keys "
+                    f"answered HTTP {status}"
+                )
+            try:
+                listing = json.loads(raw)
+            except ValueError:
+                listing = None
+            if not isinstance(listing, list):
+                raise SmokeConfigurationError(
+                    f"revoking ECW API key {name}: the admin list of the organization's keys "
+                    "was not a JSON array"
+                )
+            ids = [
+                _sql_uuid(str(item.get("id")))
+                for item in listing
+                if isinstance(item, dict) and item.get("name") == name
+            ]
+            if ids or not pending:
+                break
+            left = settle_end - time.monotonic()
+            if left <= 0:
+                raise unsettled_failure()
+            time.sleep(min(1.0, left))
+        for key_id in ids:
+            status, _ = admin(
+                "DELETE", f"orgs/{org}/api-keys/{key_id}", request_timeout(budget_end, False)
+            )
+            if status not in (204, 404):
+                raise SmokeConfigurationError(f"admin revoke of ECW API key {name}: HTTP {status}")
+        self._unsettled_api_key_creates.discard(unsettled)
 
     # ----- NodeFaultControl / RestoreStateRead / RestorePodRead -----------------
     #
@@ -3296,11 +3471,15 @@ ON CONFLICT (key_hash) DO NOTHING;
             allocated_bytes=allocated_blocks * 512,
         )
 
-    def _require_isolated_kind(self, action: str) -> None:
+    def isolation_shortfall(self) -> str | None:
+        """What this harness's configuration alone shows `_require_isolated_kind`
+        would refuse: `REMOTE_API`, `UNPINNED_CLUSTER`, or None. Reads nothing
+        from the cluster, so a run can refuse before it creates anything."""
+
         if urlsplit(self.config.api_url).hostname not in {"localhost", "127.0.0.1"}:
-            raise SmokeConfigurationError(f"{action} require the isolated local Kind API")
+            return REMOTE_API
         if self.config.context == "kind-space-local":
-            return
+            return None
         # Named development benches must be explicitly pinned to their current
         # cluster identity before node-local mutations or admin fixture setup.
         expected_uid = self.environment.get("SPACE_SMOKE_KIND_CLUSTER_UID")
@@ -3308,7 +3487,15 @@ ON CONFLICT (key_hash) DO NOTHING;
             r"kind-(?:space-local-[a-z0-9]+(?:-[a-z0-9]+)*|space-oss-[0-9a-f]{10})",
             self.config.context,
         ):
+            return UNPINNED_CLUSTER
+        return None
+
+    def _require_isolated_kind(self, action: str) -> None:
+        if self.isolation_shortfall() is not None:
             raise SmokeConfigurationError(f"{action} require the isolated local Kind API")
+        if self.config.context == "kind-space-local":
+            return
+        expected_uid = self.environment.get("SPACE_SMOKE_KIND_CLUSTER_UID")
         result = self.kubectl(
             "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}", timeout=15,
         )

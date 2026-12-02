@@ -9,7 +9,7 @@ import shutil
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from threading import Event, Lock
 from typing import Any, Protocol, TypeVar, cast
@@ -19,6 +19,9 @@ from space_smoke.adapters import (
     EcwSdk,
     KindConfig,
     KindHarness,
+    REMOTE_API,
+    UNPINNED_CLUSTER,
+    run_api_key_name,
     validate_loopback_environment,
 )
 from space_smoke.capabilities import (
@@ -114,9 +117,10 @@ NATIVE_API_SURFACE = "native"
 # Set by the suite runner on the scenarios it launches once its own bootstrap
 # has passed; a scenario run on its own does every bootstrap check itself.
 SUITE_BOOTSTRAPPED_ENV = "SPACE_SMOKE_SUITE_BOOTSTRAPPED"
-# The ECW credential the suite runner seeded on Kind for its scenarios and
-# deletes once they end, in place of one each scenario seeds and deletes. A
-# BYOK scenario seeds its own still: its key belongs to its own organization.
+# The secret of the ECW credential the suite runner minted on Kind for its
+# scenarios and revokes once they end, in place of one each scenario mints and
+# revokes. A BYOK scenario mints its own still: its key belongs to its own
+# organization.
 SUITE_ECW_API_KEY_ENV = "SPACE_SMOKE_SUITE_ECW_API_KEY"
 
 
@@ -218,33 +222,26 @@ class SmokeServices:
             kind = self.kind
             with context.phase("bootstrap kind stack"):
                 kind.bootstrap()
-            if self.owns_api_key:
-                context.scope.defer(
-                    "delete run-scoped ECW credential",
-                    lambda: kind.delete_api_key(self.api_key),
-                    critical=True,
-                )
-                with context.phase("seed run-scoped ECW credential"):
-                    kind.seed_api_key(self.api_key)
+            ecw = self._mint_run_key(context, kind) if self.owns_api_key else self.ecw
             fixture = KindAdmin(context)
             fixture._template_selector = self.template_override or sandbox.template
             fixture._template_build_control = cast(Any, kind)
-            fixture._template_builder = cast(Any, self.ecw)
+            fixture._template_builder = cast(Any, ecw)
             fixture._reconcile_queue_gc_control = cast(Any, kind)
             fixture._leader_election_control = cast(Any, kind)
             fixture._console_control = cast(Any, kind)
             fixture._execution_environment_control = cast(Any, kind)
             fixture._campaign_control = cast(Any, kind)
             fixture._environment_placement_gate_control = cast(Any, kind)
-            if isinstance(self.ecw, EcwSdk):
-                fixture._ecw_creator = self.ecw
-                fixture._warm_pool_policy_ecw = self.ecw
+            if isinstance(ecw, EcwSdk):
+                fixture._ecw_creator = ecw
+                fixture._warm_pool_policy_ecw = ecw
             fixture._warm_pool_policy_control = cast(Any, kind)
-            if isinstance(kind, KindHarness) and isinstance(self.ecw, EcwSdk):
+            if isinstance(kind, KindHarness) and isinstance(ecw, EcwSdk):
                 from space_smoke.private_template_build import PrivateTemplateBuildAssertions
 
                 fixture._private_template_build_setup = partial(
-                    PrivateTemplateBuildAssertions, context, kind, self.ecw.config
+                    PrivateTemplateBuildAssertions, context, kind, ecw.config
                 )
             return cast(Fixture, fixture)
         if fixture_type is DirectNodeRecoveryFixture:
@@ -299,6 +296,38 @@ class SmokeServices:
             ),
         )
 
+    def _mint_run_key(
+        self,
+        context: ScenarioContext,
+        kind: KindEnvironment,
+        byok_identity: ByokIdentity | None = None,
+    ) -> EcwSandboxes | None:
+        """Mint the scenario's ECW key; the ECW client that carries its secret.
+
+        The revoke is armed before the create is sent, by the key's run-unique
+        name, so a create whose reply is lost is still revoked. The server
+        picks the secret, so the client is built from the create's answer.
+        """
+
+        name = run_api_key_name("ecw")
+        org = {} if byok_identity is None else {"org_id": byok_identity.org_id}
+        context.record("ecw_api_key_name", name)
+        context.scope.defer(
+            "revoke run-scoped ECW credential",
+            lambda: kind.revoke_api_key(name, **org),
+            critical=True,
+        )
+        with context.phase("mint run-scoped ECW credential"):
+            if byok_identity is None:
+                secret = kind.mint_api_key(name)
+            else:
+                secret = kind.mint_api_key(
+                    name, org_id=byok_identity.org_id, user_id=byok_identity.user_id
+                )
+        if isinstance(self.ecw, EcwSdk):
+            return EcwSdk(replace(self.ecw.config, api_key=secret))
+        return self.ecw
+
     def _ecw(
         self,
         context: ScenarioContext,
@@ -322,34 +351,20 @@ class SmokeServices:
                 )
             with context.phase("enroll run-owned BYOK organization"):
                 byok_identity = prepare_byok_identity(context, kind)
+        ecw = self.ecw
         if self.owns_api_key:
             if kind is None:
                 raise SmokeConfigurationError(
                     "deployed ECW smoke credentials must be supplied by the caller"
                 )
-            # The insert may commit even if kubectl loses its response. Arm the
-            # idempotent delete before dispatch so an ambiguous seed cannot leak.
-            context.scope.defer(
-                "delete run-scoped ECW credential",
-                lambda: kind.delete_api_key(self.api_key),
-                critical=True,
-            )
-            with context.phase("seed run-scoped ECW credential"):
-                if byok_identity is None:
-                    kind.seed_api_key(self.api_key)
-                else:
-                    kind.seed_api_key(
-                        self.api_key,
-                        org_id=byok_identity.org_id,
-                        user_id=byok_identity.user_id,
-                    )
+            ecw = self._mint_run_key(context, kind, byok_identity)
         template = self.template_override or sandbox_config.template
         if sandbox_config.kind_dedicated_template:
-            if kind is None or fixture_type is not KindEcw or self.ecw is None:
+            if kind is None or fixture_type is not KindEcw or ecw is None:
                 raise SmokeConfigurationError("a dedicated template requires KindEcw")
             with context.phase("build the scenario-owned minimal template"):
                 built = build_dedicated_template(
-                    context.scope, cast(Any, kind), cast(Any, self.ecw)
+                    context.scope, cast(Any, kind), cast(Any, ecw)
                 )
                 template = built.alias
                 context.record(
@@ -417,11 +432,11 @@ class SmokeServices:
                     "warm_pool_candidate_sandbox_id", warm_pool_candidate.sandbox_id
                 )
                 context.record("warm_pool_candidate_state", warm_pool_candidate.state)
-        if self.ecw is None:
+        if ecw is None:
             raise SmokeConfigurationError("ECW client is unavailable")
         sandboxes = _ScenarioSandboxes(
             context=context,
-            ecw=self.ecw,
+            ecw=ecw,
             scenario_id=scenario_id,
             template=template,
             timeout=sandbox_config.timeout,
@@ -478,8 +493,8 @@ class SmokeServices:
             fixture._reconcile_queue_gc_control = cast(Any, kind)
             fixture._unanswered_template_control = cast(Any, kind)
             fixture._template_build_control = cast(Any, kind)
-            fixture._template_builder = cast(Any, self.ecw)
-            fixture._rate_limit_probe = cast(Any, self.ecw)
+            fixture._template_builder = cast(Any, ecw)
+            fixture._rate_limit_probe = cast(Any, ecw)
             fixture._node_drain_control = cast(Any, kind)
             fixture._template_cache_control = cast(Any, kind)
             fixture._cold_eviction_control = cast(Any, kind)
@@ -498,13 +513,13 @@ class SmokeServices:
             fixture._environment_placement_gate_control = cast(Any, kind)
             fixture._warm_pool_observer = cast(Any, kind)
             fixture._warm_pool_candidate = warm_pool_candidate
-            if isinstance(kind, KindHarness) and isinstance(self.ecw, EcwSdk):
+            if isinstance(kind, KindHarness) and isinstance(ecw, EcwSdk):
                 from space_smoke.private_template_build import (
                     PrivateTemplateBuildAssertions,
                 )
 
                 fixture._private_template_build_setup = partial(
-                    PrivateTemplateBuildAssertions, context, kind, self.ecw.config
+                    PrivateTemplateBuildAssertions, context, kind, ecw.config
                 )
         return fixture
 
@@ -847,9 +862,9 @@ class SmokeServices:
         )
 
         suite_key = None if scenario.sandbox.kind_byok else values.get(SUITE_ECW_API_KEY_ENV) or None
-        # Random, not pid+clock: the fallback is seeded into the shared Local
-        # org for the run, and another local user could otherwise predict it.
-        api_key = supplied_key or suite_key or secrets.token_hex(32)
+        # Empty when the run owns its key: the admin API mints the secret, and
+        # the fixture builds its ECW client from that answer.
+        api_key = supplied_key or suite_key or ""
         kind_config = KindConfig(
             cluster=values.get("KIND_CLUSTER", "space-local"),
             api_url=api_url,
@@ -860,6 +875,13 @@ class SmokeServices:
         )
         executor = SubprocessExecutor(base_env=values)
         kind = KindHarness(executor, kind_config, environment=values)
+        if supplied_key is None and suite_key is None:
+            # The run will mint its own key through the admin API, which only an
+            # isolated local Kind cluster's harness may call. Refuse here, before
+            # anything is created, rather than at the mint and again in cleanup.
+            refusal = _owned_key_refusal(scenario, kind, api_url, kind_config.context)
+            if refusal is not None:
+                raise SmokeConfigurationError(refusal)
         domain = values.get("E2B_DOMAIN", "local.e2b.test")
         ecw = EcwSdk(
             EcwConfig(
@@ -879,6 +901,42 @@ class SmokeServices:
             template_override=template_override,
             bench=kind,
         )
+
+
+def _owned_key_refusal(
+    scenario: ScenarioDefinition, kind: KindHarness, api_url: str, context: str
+) -> str | None:
+    """Why this run cannot mint its own ECW key, or None.
+
+    A BYOK scenario refuses a supplied key, so it is not told to supply one.
+    Whether any other scenario accepts one is not known here, so its message
+    says both ways out.
+    """
+
+    shortfall = kind.isolation_shortfall()
+    if shortfall == REMOTE_API:
+        need = (
+            "the admin API, which the harness calls only on an isolated local Kind "
+            f"cluster, and {api_url} is not a loopback API"
+        )
+        owned_need = "the isolated local Kind API"
+    elif shortfall == UNPINNED_CLUSTER:
+        need = (
+            f"the admin API, which on the Kind context {context} needs a cluster named "
+            "space-local-<suffix> or space-oss-<10 hex digits> and "
+            "SPACE_SMOKE_KIND_CLUSTER_UID set to its kube-system namespace UID "
+            "(infra/space/kind/README.md)"
+        )
+        owned_need = "that cluster name and SPACE_SMOKE_KIND_CLUSTER_UID"
+    else:
+        return None
+    if scenario.sandbox.kind_byok:
+        return f"{scenario.id} needs a run-owned ECW key, which the harness mints through {need}"
+    return (
+        f"without E2B_API_KEY the harness mints the run's ECW key through {need}. "
+        "E2B_API_KEY lets a scenario that accepts a supplied key run without that mint; "
+        f"a scenario that needs a run-owned key, such as the BYOK ones, needs {owned_need}"
+    )
 
 
 def _require_exit_retention(values: Mapping[str, str], backend: str) -> bool:

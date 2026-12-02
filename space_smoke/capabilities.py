@@ -1794,13 +1794,15 @@ class KindEnvironment(Protocol):
         idempotency_key: str | None = None,
     ) -> Any: ...
 
-    def seed_api_key(
-        self, api_key: str, *,
+    def mint_api_key(
+        self, name: str, *,
         org_id: str = "00000000-0000-0000-0000-000000000001",
         user_id: str = "00000000-0000-0000-0000-000000000010",
-    ) -> None: ...
+    ) -> str: ...
 
-    def delete_api_key(self, api_key: str) -> None: ...
+    def revoke_api_key(
+        self, name: str, *, org_id: str = "00000000-0000-0000-0000-000000000001",
+    ) -> None: ...
 
     def reclaim_local_sandbox_everywhere(self, sandbox_id: str) -> None: ...
 
