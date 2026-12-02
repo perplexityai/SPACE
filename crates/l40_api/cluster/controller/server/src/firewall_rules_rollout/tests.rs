@@ -188,9 +188,57 @@ async fn answer(
 
 /// Catches an ending that leaks a lease (a lapse charges it), charges a
 /// release, or releases a check that's still due, which re-leases it every
-/// tick.
+/// tick. The match stops compiling when a variant is added: give it a row.
 #[test]
 fn every_step_ends_its_lease_as_the_table_says() {
+    let _every = |step: Step| match step {
+        Step::Check(
+            Check::Asked(_)
+            | Check::Waiting(Wait::Answer(_) | Wait::Settling { .. } | Wait::WakeHeld)
+            | Check::Done { .. }
+            | Check::Retried {
+                unproven:
+                    Unproven::RulesMismatch { .. }
+                    | Unproven::NoProof { .. }
+                    | Unproven::CensusUnowned { .. },
+                ..
+            }
+            | Check::Failed {
+                unproven:
+                    Unproven::RulesMismatch { .. }
+                    | Unproven::NoProof { .. }
+                    | Unproven::CensusUnowned { .. },
+                ..
+            }
+            | Check::NotDue
+            | Check::Refused(
+                OpenRefusal::NotATarget
+                | OpenRefusal::NotChecking
+                | OpenRefusal::LeaseLost
+                | OpenRefusal::NotIssued
+                | OpenRefusal::Superseded
+                | OpenRefusal::EpochMismatch
+                | OpenRefusal::Lapsed
+                | OpenRefusal::LaterGeneration,
+            ),
+        )
+        | Step::Issue(
+            Issuance::Issued(_)
+            | Issuance::AlreadyIssued(_)
+            | Issuance::Refused(
+                Refusal::CheckLease
+                | Refusal::NotATarget
+                | Refusal::NotIssuing
+                | Refusal::LeaseLost
+                | Refusal::CanaryChosen
+                | Refusal::NodeUnavailable
+                | Refusal::Lapsed,
+            ),
+        )
+        | Step::Skipped
+        | Step::CheckError
+        | Step::IssueError => {}
+    };
     let round = PendingRound {
         round: 1,
         issued_at: jiff::Timestamp::UNIX_EPOCH,
@@ -201,31 +249,20 @@ fn every_step_ends_its_lease_as_the_table_says() {
         issued_at: jiff::Timestamp::UNIX_EPOCH,
         next_check_at: None,
     };
-    let unproven = Unproven::NoProof { round: 1 };
     let check = |check| Step::Check(check);
     let refused = |refusal| Step::Check(Check::Refused(refusal));
     let issue = |refusal| Step::Issue(Issuance::Refused(refusal));
     let table = [
         (check(Check::Asked(round)), Ending::Ended),
+        (check(Check::Waiting(Wait::Answer(round))), Ending::Ended),
+        (
+            check(Check::Waiting(Wait::Settling { round: 1 })),
+            Ending::Ended,
+        ),
         (check(Check::Waiting(Wait::WakeHeld)), Ending::Ended),
         (
             check(Check::Done {
                 round: 1,
-                attempts: 1,
-            }),
-            Ending::Ended,
-        ),
-        (
-            check(Check::Retried {
-                unproven,
-                asked: round,
-                attempts: 1,
-            }),
-            Ending::Ended,
-        ),
-        (
-            check(Check::Failed {
-                unproven,
                 attempts: 1,
             }),
             Ending::Ended,
@@ -264,7 +301,27 @@ fn every_step_ends_its_lease_as_the_table_says() {
         (Step::Skipped, Ending::Release),
         (Step::IssueError, Ending::Release),
     ];
-    for (step, expected) in table {
+    let judged = [
+        Unproven::RulesMismatch { round: 1 },
+        Unproven::NoProof { round: 1 },
+        Unproven::CensusUnowned { round: 1 },
+    ]
+    .into_iter()
+    .flat_map(|unproven| {
+        [
+            check(Check::Retried {
+                unproven,
+                asked: round,
+                attempts: 1,
+            }),
+            check(Check::Failed {
+                unproven,
+                attempts: 1,
+            }),
+        ]
+    })
+    .map(|step| (step, Ending::Ended));
+    for (step, expected) in table.into_iter().chain(judged) {
         assert_eq!(ending(step), expected, "{step:?}");
     }
 }
