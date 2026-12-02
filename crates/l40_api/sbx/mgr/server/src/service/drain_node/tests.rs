@@ -1734,14 +1734,23 @@ fn a_held_started_sandbox_still_has_its_pending_pin_uploaded() {
 /// The inventory's process, cache and run directory findings, and those
 /// scanners' failures, block, and so does a failure that names no scanner
 /// this build knows; the other scanners' findings and failures are ignored.
+/// The evidence names a directory's sandbox only when the directory's name
+/// is a sandbox id.
 #[test]
 fn the_orphan_inventory_blocks_only_on_what_can_hold_a_resident() {
+    use crate::proto::{DrainFinding, DrainFindingCode as F};
     let gateway_root = "/run/gateway";
+    let cached = pplx_space_sandbox_model::SandboxId::new().to_string();
+    let running = pplx_space_sandbox_model::SandboxId::new().to_string();
     let page = pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse {
         orphaned_namespaces: vec!["ns-1".into()],
         orphaned_cgroups: vec!["cg-1".into()],
-        orphaned_run_dirs: vec!["/run/sandboxes/x".into(), "/run/gateway/y".into()],
-        orphaned_cache_dirs: vec!["/cache/z".into()],
+        orphaned_run_dirs: vec![
+            format!("/run/sandboxes/{running}"),
+            "/run/sandboxes/not-a-uuid".into(),
+            "/run/gateway/y".into(),
+        ],
+        orphaned_cache_dirs: vec![format!("/cache/{cached}"), "/cache/lost+found".into()],
         orphaned_nft_rules: vec!["sveth-1".into()],
         orphaned_processes: vec!["42:sbx".into()],
         warnings: vec![
@@ -1757,15 +1766,48 @@ fn the_orphan_inventory_blocks_only_on_what_can_hold_a_resident() {
         ],
         ..Default::default()
     };
-    let mut findings = OrphanFindings::default();
+    let mut findings = OrphanFindings {
+        evidence: Some(Vec::new()),
+        ..OrphanFindings::default()
+    };
     classify_orphan_page(&page, gateway_root, &mut findings);
+    let cached_detail = format!("orphan cache directory /cache/{cached}");
+    let running_detail = format!("orphan run directory /run/sandboxes/{running}");
     assert_eq!(
         findings.dirs,
         [
-            ("z".to_owned(), "orphan cache directory /cache/z".to_owned()),
+            (cached.clone(), cached_detail.clone()),
             (
-                "x".to_owned(),
-                "orphan run directory /run/sandboxes/x".to_owned()
+                "lost+found".to_owned(),
+                "orphan cache directory /cache/lost+found".to_owned()
+            ),
+            (running.clone(), running_detail.clone()),
+            (
+                "not-a-uuid".to_owned(),
+                "orphan run directory /run/sandboxes/not-a-uuid".to_owned()
+            ),
+        ]
+    );
+    let finding = |code: F, sandbox_id: Option<&str>, detail: &str| DrainFinding {
+        code: code as i32,
+        sandbox_id: sandbox_id.map(str::to_owned),
+        detail: detail.to_owned(),
+    };
+    assert_eq!(
+        findings.evidence.unwrap(),
+        [
+            finding(F::OrphanProcess, None, "untracked runtime process 42:sbx"),
+            finding(F::OrphanCacheDir, Some(&cached), &cached_detail),
+            finding(
+                F::OrphanCacheDir,
+                None,
+                "orphan cache directory /cache/lost+found"
+            ),
+            finding(F::OrphanRunDir, Some(&running), &running_detail),
+            finding(
+                F::OrphanRunDir,
+                None,
+                "orphan run directory /run/sandboxes/not-a-uuid"
             ),
         ]
     );
@@ -4144,9 +4186,10 @@ async fn a_preview_on_a_sealed_node_is_refused() {
     assert_eq!(report.pending.len(), 1, "{report:?}");
 }
 
-/// One preview at a time: a preview that arrives while another is in
-/// progress fails at once with `Aborted`, and once it ends, the next one
-/// runs. A preview takes no drain call's slot: a drain call meanwhile runs.
+/// One cheap preview at a time: a cheap preview that arrives while another
+/// is in progress fails at once with `Aborted`, and once it ends, the next
+/// one runs. A preview takes no drain call's slot: a drain call meanwhile
+/// runs.
 #[tokio::test]
 async fn a_preview_while_another_is_in_progress_is_aborted() {
     let inventory = orphan_inventory(Default::default());
@@ -4174,6 +4217,79 @@ async fn a_preview_while_another_is_in_progress_is_aborted() {
     assert!(finished(&previewed(
         service.preview_drain_node(preview_request()).await.unwrap()
     )));
+}
+
+/// A full preview holds its own slot through its orphan walk: a cheap
+/// preview meanwhile runs, and a second full preview fails at once with
+/// `Aborted`, marked for a recheck, without reaching node-manager.
+#[tokio::test]
+async fn a_cheap_preview_runs_while_a_full_preview_walks() {
+    use pplx_space_node_mgr_client::proto::{
+        ListOrphanCandidatesRequest as Q, ListOrphanCandidatesResponse as P,
+    };
+    let walking = std::sync::Arc::new(tokio::sync::Notify::new());
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary_async("ListOrphanCandidates", {
+            let walking = std::sync::Arc::clone(&walking);
+            let gate = std::sync::Arc::clone(&gate);
+            move |_: Q| {
+                let walking = std::sync::Arc::clone(&walking);
+                let gate = std::sync::Arc::clone(&gate);
+                async move {
+                    walking.notify_one();
+                    let _open = gate.acquire().await.unwrap();
+                    Ok(P {
+                        complete: true,
+                        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                        ..P::default()
+                    })
+                }
+            }
+        })
+        .serve();
+    let service = service_with_node_manager(crate::db::test_conn(), &inventory);
+    let full = service.preview_drain_node_with_work(
+        full_preview_request(),
+        std::future::ready(work_of(&service)),
+        std::future::ready(Ok(None)),
+    );
+    let during = async {
+        walking.notified().await;
+        assert!(finished(&previewed(
+            service.preview_drain_node(preview_request()).await.unwrap()
+        )));
+        let refused = service
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work_of(&service)),
+                std::future::ready(Ok(None)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Aborted, "{refused:?}");
+        assert!(
+            refused.message().contains(DRAIN_CALL_IN_PROGRESS_MARKER),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused
+                .metadata()
+                .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+                .unwrap(),
+            "recheck_required"
+        );
+        // The first full preview is still on its first page.
+        assert_eq!(inventory.calls().len(), 1);
+        gate.add_permits(1);
+    };
+    let (full, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(full, during)
+    })
+    .await
+    .expect("the gated walk ends once its gate opens");
+    assert!(full.unwrap().into_inner().full_evidence.is_some());
+    assert_eq!(inventory.calls().len(), 1);
 }
 
 /// What a preview must leave as it found it on one row: its lifecycle, when
@@ -4761,24 +4877,45 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
     .unwrap();
     let owned = id.clone();
     let orphan_dir = format!("/space/cache/sandboxes/{orphan}");
+    // Another spelling of the owned row's id is another directory.
+    let respelled_dir = format!("/space/cache/sandboxes/{}", id.to_uppercase());
+    let respelled = respelled_dir.clone();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
-        .unary("ListOrphanCandidates", move |q: Q| {
-            match q.page_token.as_str() {
-                DIAGNOSTIC_ORPHAN_START => Ok(P {
-                    orphaned_cache_dirs: vec![
-                        format!("/space/cache/sandboxes/{owned}"),
-                        orphan_dir.clone(),
-                    ],
-                    next_page_token: "opaque-next".into(),
-                    ..P::default()
-                }),
-                "opaque-next" => Ok(P {
-                    complete: true,
-                    orphan_inventory_coverage: Some(valid_orphan_coverage()),
-                    orphaned_processes: vec!["123:unknown".into(), format!("124:{owned}")],
-                    ..P::default()
-                }),
-                _ => panic!("unexpected inventory request"),
+        .unary("ListOrphanCandidates", {
+            let tokens = std::sync::Arc::clone(&tokens);
+            move |q: Q| {
+                tokens.lock().unwrap().push(q.page_token.clone());
+                // The first ask of each page is refused with a retryable
+                // text, written as an old node-manager sends it: busy on the
+                // start page, capacity on the continuation.
+                let refusal = match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => Some("orphan inventory is busy; retry"),
+                    2 => Some("node diagnostic capacity exhausted; retry"),
+                    _ => None,
+                };
+                if let Some(refusal) = refusal {
+                    return Err(Status::resource_exhausted(refusal));
+                }
+                match q.page_token.as_str() {
+                    DIAGNOSTIC_ORPHAN_START => Ok(P {
+                        orphaned_cache_dirs: vec![
+                            format!("/space/cache/sandboxes/{owned}"),
+                            orphan_dir.clone(),
+                            respelled.clone(),
+                        ],
+                        next_page_token: "opaque-next".into(),
+                        ..P::default()
+                    }),
+                    "opaque-next" => Ok(P {
+                        complete: true,
+                        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                        orphaned_processes: vec!["123:unknown".into(), format!("124:{owned}")],
+                        ..P::default()
+                    }),
+                    _ => panic!("unexpected inventory request"),
+                }
             }
         })
         .serve();
@@ -4795,15 +4932,20 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
         .unwrap()
         .into_inner();
     let evidence = response.full_evidence.unwrap();
+    let report = response.report.unwrap();
     let rowless = evidence
         .findings
         .iter()
         .find(|f| f.code() == F::RowlessArtifact)
         .unwrap();
-    assert_eq!(
-        response.report.unwrap().blocked.last().unwrap().reason,
-        rowless.detail
+    assert_eq!(report.blocked.last().unwrap().reason, rowless.detail);
+    // The receipt and the report keep the same findings.
+    let respelled_detail = format!("orphan cache directory {respelled_dir}");
+    assert!(
+        report.blocked.iter().any(|b| b.reason == respelled_detail),
+        "{report:?}"
     );
+    assert_eq!(report.blocked.len(), evidence.findings.len(), "{report:?}");
     assert_eq!(
         evidence.orphan_inventory_coverage,
         Some(crate::proto::DrainOrphanInventoryCoverage {
@@ -4824,6 +4966,7 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
             .collect::<Vec<_>>(),
         [
             F::OrphanCacheDir,
+            F::OrphanCacheDir,
             F::OrphanProcess,
             F::OrphanProcess,
             F::RowlessArtifact
@@ -4834,19 +4977,29 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
         Some(orphan.as_str())
     );
     assert_eq!(evidence.findings[1].sandbox_id, None);
+    assert_eq!(evidence.findings[1].detail, respelled_detail);
+    assert_eq!(evidence.findings[2].sandbox_id, None);
     assert_eq!(
-        evidence.findings[2].sandbox_id.as_deref(),
+        evidence.findings[3].sandbox_id.as_deref(),
         Some(id.as_str())
     );
     assert_eq!(
-        evidence.findings[3].sandbox_id.as_deref(),
+        evidence.findings[4].sandbox_id.as_deref(),
         Some(gone.as_str())
     );
     assert_eq!(row_witness(&service, &id), before);
     assert_eq!(service.activation_seal.status(), seal);
     assert!(service.drain_actions.running().is_empty());
     assert!(service.active_state_transition_methods().is_empty());
-    assert_eq!(inventory.calls().len(), 2);
+    // A refused page is asked again with its own token.
+    assert_eq!(
+        *tokens.lock().unwrap(),
+        [DIAGNOSTIC_ORPHAN_START; 2]
+            .into_iter()
+            .chain(["opaque-next"; 2])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(inventory.calls().len(), 4);
     assert!(
         service
             .preview_drain_node(preview_request())
@@ -4856,7 +5009,7 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
             .full_evidence
             .is_none()
     );
-    assert_eq!(inventory.calls().len(), 2);
+    assert_eq!(inventory.calls().len(), 4);
 }
 
 #[tokio::test]
@@ -4969,24 +5122,66 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
 async fn full_preview_rpc_failure_and_timeout_never_become_empty_receipts() {
     use pplx_space_node_mgr_client::proto::{
         DIAGNOSTIC_ORPHAN_START, ListOrphanCandidatesRequest as Q,
-        ListOrphanCandidatesResponse as P,
+        ListOrphanCandidatesResponse as P, NODE_DIAGNOSTIC_CAPACITY_REFUSAL,
+        ORPHAN_INVENTORY_BUSY_REFUSAL,
     };
-    for code in [
-        tonic::Code::ResourceExhausted,
-        tonic::Code::InvalidArgument,
-        tonic::Code::Unavailable,
-        tonic::Code::DeadlineExceeded,
+    use tonic::Code;
+    // Old node-managers send these bytes; renaming a constant can't change them.
+    assert_eq!(
+        NODE_DIAGNOSTIC_CAPACITY_REFUSAL,
+        "node diagnostic capacity exhausted; retry"
+    );
+    assert_eq!(
+        ORPHAN_INVENTORY_BUSY_REFUSAL,
+        "orphan inventory is busy; retry"
+    );
+    // What node-manager always answers, and what the preview then answers.
+    for (code, message, answered) in [
+        (
+            Code::ResourceExhausted,
+            "inventory refused",
+            Code::ResourceExhausted,
+        ),
+        // A full scan table isn't retryable.
+        (
+            Code::ResourceExhausted,
+            "orphan diagnostic capacity exhausted",
+            Code::ResourceExhausted,
+        ),
+        (
+            Code::InvalidArgument,
+            "inventory refused",
+            Code::InvalidArgument,
+        ),
+        (Code::Unavailable, "inventory refused", Code::Unavailable),
+        (
+            Code::DeadlineExceeded,
+            "never answers",
+            Code::DeadlineExceeded,
+        ),
+        // Retryable refusals are asked again only until the deadline.
+        (
+            Code::ResourceExhausted,
+            "orphan inventory is busy; retry",
+            Code::DeadlineExceeded,
+        ),
+        (
+            Code::ResourceExhausted,
+            "node diagnostic capacity exhausted; retry",
+            Code::DeadlineExceeded,
+        ),
     ] {
         let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
             .unary_async("ListOrphanCandidates", move |q: Q| async move {
                 assert_eq!(q.page_token, DIAGNOSTIC_ORPHAN_START);
-                if code == tonic::Code::DeadlineExceeded {
+                if code == Code::DeadlineExceeded {
                     std::future::pending::<()>().await;
                 }
-                Err::<P, _>(Status::new(code, "inventory refused"))
+                Err::<P, _>(Status::new(code, message))
             })
             .serve();
         let service = service_with_node_manager(crate::db::test_conn(), &inventory);
+        let started = tokio::time::Instant::now();
         let error = service
             .preview_drain_node_with_work(
                 full_preview_request(),
@@ -4995,7 +5190,7 @@ async fn full_preview_rpc_failure_and_timeout_never_become_empty_receipts() {
             )
             .await
             .unwrap_err();
-        assert_eq!(error.code(), code);
+        assert_eq!(error.code(), answered, "{message}");
         assert_eq!(
             error
                 .metadata()
@@ -5003,11 +5198,21 @@ async fn full_preview_rpc_failure_and_timeout_never_become_empty_receipts() {
                 .unwrap(),
             "orphan_inventory_incomplete"
         );
-        assert_eq!(
-            inventory.calls().len(),
-            1,
-            "diagnostic scans do not busy-retry"
-        );
+        if answered == Code::DeadlineExceeded {
+            // A refusal that lasts until the deadline is named, not a hang.
+            let expected = if code == Code::DeadlineExceeded {
+                "orphan inventory deadline exceeded".to_owned()
+            } else {
+                format!("orphan inventory deadline exceeded; node-manager last answered: {message}")
+            };
+            assert_eq!(error.message(), expected);
+            assert!(started.elapsed() >= ORPHAN_INVENTORY_DEADLINE);
+            assert!(started.elapsed() < ORPHAN_INVENTORY_DEADLINE + Duration::from_secs(1));
+        } else {
+            assert_eq!(error.message(), message);
+        }
+        let retried = code != answered;
+        assert_eq!(inventory.calls().len() > 1, retried, "{message}");
     }
 }
 
@@ -5089,7 +5294,7 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
             .unwrap(),
         "node_read_failed"
     );
-    let _busy = service.drain_actions.enter_preview().unwrap();
+    let _busy = service.drain_actions.enter_full_preview().unwrap();
     let error = service
         .preview_drain_node_with_work(
             full_preview_request(),

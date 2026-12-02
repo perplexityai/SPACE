@@ -70,7 +70,11 @@ impl NodeManagerService {
             .blocking_probe_slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("node diagnostic capacity exhausted; retry"))?;
+            .map_err(|_| {
+                Status::resource_exhausted(
+                    pplx_space_node_mgr_client::proto::NODE_DIAGNOSTIC_CAPACITY_REFUSAL,
+                )
+            })?;
         self.off_runtime(operation, move || {
             let _permit = permit;
             section()

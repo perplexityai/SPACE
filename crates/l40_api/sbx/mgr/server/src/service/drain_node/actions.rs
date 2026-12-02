@@ -133,9 +133,15 @@ pub(in crate::service) struct DrainActions {
     /// runs at a time and each plans with the work earlier ones started,
     /// from the seal as it stands.
     call: CallSlot,
-    /// Taken for the whole of one `PreviewDrainNode` call, so one preview
-    /// runs at a time.
+    /// Taken for the whole of one cheap `PreviewDrainNode` call, so one
+    /// cheap preview runs at a time.
     preview: CallSlot,
+    /// Taken for the whole of one full `PreviewDrainNode` call
+    /// (`include_orphan_inventory`), so one full preview runs at a time. Its
+    /// own slot: a full preview's orphan walk can take
+    /// [`ORPHAN_INVENTORY_DEADLINE`](super::rpc::ORPHAN_INVENTORY_DEADLINE),
+    /// and a cheap preview meanwhile still runs.
+    full_preview: CallSlot,
     /// How long one call may run ([`DRAIN_CALL_TIMEOUT`]).
     pub(super) call_timeout: Duration,
     /// The generation a call has said to evacuate under: the drain suspends
@@ -166,6 +172,7 @@ impl DrainActions {
             window: window.max(1),
             call: CallSlot::default(),
             preview: CallSlot::default(),
+            full_preview: CallSlot::default(),
             call_timeout: DRAIN_CALL_TIMEOUT,
             evacuating: Mutex::default(),
             running: Mutex::default(),
@@ -201,15 +208,18 @@ impl DrainActions {
         })
     }
 
-    /// Take the preview slot for one `PreviewDrainNode` call until the guard
-    /// drops, or refuse the preview with `Aborted` and
-    /// [`DRAIN_CALL_IN_PROGRESS_MARKER`] while another holds it.
+    /// Take the preview slot for one cheap `PreviewDrainNode` call until the
+    /// guard drops, or refuse the preview with `Aborted` and
+    /// [`DRAIN_CALL_IN_PROGRESS_MARKER`] while another cheap one holds it.
     pub(super) fn enter_preview(&self) -> Result<CallGuard<'_>, Status> {
-        self.preview.enter().ok_or_else(|| {
-            Status::aborted(format!(
-                "{DRAIN_CALL_IN_PROGRESS_MARKER}; this preview changed nothing, retry it"
-            ))
-        })
+        enter_preview_slot(&self.preview)
+    }
+
+    /// Take the full preview slot for one full `PreviewDrainNode` call until
+    /// the guard drops, or refuse the preview as [`Self::enter_preview`] does
+    /// while another full one holds it.
+    pub(super) fn enter_full_preview(&self) -> Result<CallGuard<'_>, Status> {
+        enter_preview_slot(&self.full_preview)
     }
 
     /// Evacuate under `generation` from now on, the node sealed under it.
@@ -360,6 +370,14 @@ impl Drop for CallGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+fn enter_preview_slot(slot: &CallSlot) -> Result<CallGuard<'_>, Status> {
+    slot.enter().ok_or_else(|| {
+        Status::aborted(format!(
+            "{DRAIN_CALL_IN_PROGRESS_MARKER}; this preview changed nothing, retry it"
+        ))
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -1327,9 +1327,18 @@ pub(super) fn classify_orphan_page(
             let sandbox_id = dir_sandbox(dir);
             let detail = format!("orphan {label} directory {dir}");
             if let Some(evidence) = &mut findings.evidence {
+                // A directory names a sandbox only when its name is one,
+                // spelled canonically: the receipt suppresses an owned row's
+                // directory by this id and the report by the raw name, so
+                // another spelling of an owned id, a different directory,
+                // names none and both keep it. The detail keeps the raw path.
                 evidence.push(DrainFinding {
                     code: code as i32,
-                    sandbox_id: Some(sandbox_id.clone()),
+                    sandbox_id: sandbox_id
+                        .parse::<pplx_space_sandbox_model::SandboxId>()
+                        .ok()
+                        .filter(|id| id.to_string() == sandbox_id)
+                        .map(|_| sandbox_id.clone()),
                     detail: detail.clone(),
                 });
             }

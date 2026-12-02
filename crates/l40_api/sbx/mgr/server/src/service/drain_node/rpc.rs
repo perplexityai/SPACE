@@ -194,9 +194,9 @@ impl SandboxManagerService {
         Ok(tombstone)
     }
 
-    /// One preview at a time: another that arrives meanwhile fails at once
-    /// with `Aborted`. Bounded by the drain's call timeout, as a drain call
-    /// is.
+    /// One cheap and one full preview at a time: another of the same kind
+    /// that arrives meanwhile fails at once with `Aborted`. Bounded by the
+    /// drain's call timeout, as a drain call is.
     pub(in crate::service) async fn preview_drain_node(
         &self,
         request: Request<PreviewDrainNodeRequest>,
@@ -232,13 +232,13 @@ impl SandboxManagerService {
                 status
             }
         })?;
-        let _preview = self.drain_actions.enter_preview().map_err(|status| {
-            if include_orphan_inventory {
-                EvidenceError::RecheckRequired.mark(status)
-            } else {
-                status
-            }
-        })?;
+        let _preview = if include_orphan_inventory {
+            self.drain_actions
+                .enter_full_preview()
+                .map_err(|status| EvidenceError::RecheckRequired.mark(status))?
+        } else {
+            self.drain_actions.enter_preview()?
+        };
         let timeout = self.drain_actions.call_timeout;
         // Tagged, so what the drain's scans log during a preview says it came
         // from one.
@@ -666,6 +666,9 @@ impl SandboxManagerService {
             })
     }
 
+    /// A diagnostic walk fails at its first refusal, except that it asks
+    /// again, within the same deadline, after node-manager's two retryable
+    /// refusals; one that times out still refused names the refusal.
     async fn read_orphan_inventory_mode(
         &self,
         mode: InventoryMode,
@@ -675,6 +678,10 @@ impl SandboxManagerService {
             ..OrphanFindings::default()
         };
         let gateway_run_root = pplx_space_host_layout::paths::NET_GATEWAY_RUN_DIR;
+        // The retryable refusal node-manager answered the page being asked,
+        // if any, so a diagnostic that times out says it was refused, not
+        // left waiting.
+        let mut last_refusal = None;
         let read = async {
             let mut client = self.node_manager.connect().await.map_err(|error| {
                 Status::unavailable(format!(
@@ -697,15 +704,25 @@ impl SandboxManagerService {
                     )
                     .await
                 {
-                    Ok(page) => page.into_inner(),
+                    Ok(page) => {
+                        last_refusal = None;
+                        page.into_inner()
+                    }
                     // Node-manager serves one inventory page at a time and
                     // answers a page asked while another caller's (an
                     // overlapping `:terminate` probe, or node-ctl) is served
-                    // busy: ask again within the deadline.
+                    // busy: ask again within the deadline, with the same
+                    // token. A diagnostic asks again only after the two
+                    // refusals node-manager makes before it touches any
+                    // cursor, so the token still names the same page; any
+                    // other exhaustion, such as a full scan table, fails at
+                    // once.
                     Err(status)
-                        if mode == InventoryMode::Live
-                            && status.code() == tonic::Code::ResourceExhausted =>
+                        if status.code() == tonic::Code::ResourceExhausted
+                            && (mode == InventoryMode::Live
+                                || is_retryable_diagnostic_refusal(status.message())) =>
                     {
+                        last_refusal = Some(status.message().to_owned());
                         tokio::time::sleep(ORPHAN_INVENTORY_BUSY_RETRY).await;
                         continue;
                     }
@@ -761,9 +778,12 @@ impl SandboxManagerService {
                 ));
                 Ok(findings)
             }
-            Err(_) => Err(Status::deadline_exceeded(
-                "orphan inventory deadline exceeded",
-            )),
+            Err(_) => Err(Status::deadline_exceeded(match last_refusal {
+                Some(refusal) => format!(
+                    "orphan inventory deadline exceeded; node-manager last answered: {refusal}"
+                ),
+                None => "orphan inventory deadline exceeded".to_owned(),
+            })),
         }
     }
 
@@ -1061,6 +1081,16 @@ pub(super) fn report(
             .map(|reason| DrainBlocked { reason })
             .collect(),
     }
+}
+
+/// Whether a `ResourceExhausted` message is one of node-manager's two
+/// refusals that run no page. The wire carries no other signal, so the
+/// whole message must match: old node-managers send these texts too.
+fn is_retryable_diagnostic_refusal(message: &str) -> bool {
+    use pplx_space_node_mgr_client::proto::{
+        NODE_DIAGNOSTIC_CAPACITY_REFUSAL, ORPHAN_INVENTORY_BUSY_REFUSAL,
+    };
+    message == NODE_DIAGNOSTIC_CAPACITY_REFUSAL || message == ORPHAN_INVENTORY_BUSY_REFUSAL
 }
 
 // Decode explicitly: default/forward-unknown states cannot certify a full preview.

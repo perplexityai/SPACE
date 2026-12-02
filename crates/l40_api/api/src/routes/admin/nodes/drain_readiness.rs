@@ -229,6 +229,10 @@ impl InventoryState {
     }
 }
 
+/// Whether the node's diagnostic walk reached each container, as
+/// `DrainOrphanInventoryCoverage` in `manager.proto` says: not what they
+/// hold. The evidence has no findings for these containers, so
+/// `enumerated` doesn't mean clean.
 #[derive(Serialize)]
 struct OrphanInventoryCoverage {
     gateway_run_dirs: InventoryState,
