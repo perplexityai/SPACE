@@ -299,7 +299,7 @@ impl ClaimStore for Claiming<'_> {
                 canary,
                 Pacing {
                     canary,
-                    per_cluster: self.active_limit,
+                    per_header: self.active_limit,
                     failure_budget: NO_FAILURE_BUDGET,
                 },
             )
