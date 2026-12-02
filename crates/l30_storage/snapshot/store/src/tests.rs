@@ -773,6 +773,63 @@ async fn storage_placements_report_object_store_and_node_copies() -> TestResult 
     Ok(())
 }
 
+/// A ready backup of the exact artifact is no location to restore from once
+/// its only storage location is orphaned: the placement-scoped lookup finds
+/// none, as the placement-independent readiness answer does, while the same
+/// backup with a live location is found.
+#[tokio::test(flavor = "current_thread")]
+async fn a_ready_backup_whose_only_location_is_orphaned_has_no_placed_location() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node = NodeId::new();
+    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node).await?;
+    for (orphaned, found) in [(true, false), (false, true)] {
+        let sandbox_id = SandboxId::new();
+        let artifact = LocalArtifactId::new();
+        insert_placed_sandbox(
+            &db.pool,
+            sandbox_id,
+            "suspended",
+            Some(node),
+            None,
+            Some(artifact),
+        )
+        .await?;
+        let snapshot = insert_snapshot(
+            &db.pool,
+            sandbox_id,
+            "ready",
+            artifact,
+            Some(node),
+            Some(orphaned),
+            1,
+        )
+        .await?;
+
+        let location = super::ready_backup_location_placed_on(
+            &db.pool,
+            sandbox_id,
+            artifact,
+            ArtifactKind::Full,
+            &[node],
+        )
+        .await?;
+        assert_eq!(
+            location.map(|location| location.snapshot_id),
+            found.then_some(snapshot),
+            "orphaned: {orphaned}"
+        );
+        assert_eq!(
+            super::artifact_backup_ready(&db.pool, sandbox_id, artifact, ArtifactKind::Full)
+                .await?,
+            found,
+            "orphaned: {orphaned}"
+        );
+    }
+    Ok(())
+}
+
 async fn insert_placed_sandbox(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,

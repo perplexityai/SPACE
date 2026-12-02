@@ -762,9 +762,11 @@ pub async fn latest_ready_suspend_location_placed_on(
 }
 
 /// The newest `ready` backup of the exact local artifact
-/// (`sandbox_id`, `local_artifact_id`, `artifact_kind`), when that sandbox is
-/// placed on one of `node_ids`. Same placement and absence semantics as
-/// [`latest_ready_suspend_location_placed_on`].
+/// (`sandbox_id`, `local_artifact_id`, `artifact_kind`) whose storage
+/// location is live (not orphaned), when that sandbox is placed on one of
+/// `node_ids`. Same placement and absence semantics as
+/// [`latest_ready_suspend_location_placed_on`]. An orphaned location's bytes
+/// are gone, so it is no backup, as [`artifact_backup_ready`] reads it.
 pub async fn ready_backup_location_placed_on(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -784,6 +786,7 @@ pub async fn ready_backup_location_placed_on(
            AND s.local_artifact_id = $2
            AND s.artifact_kind = $3
            AND s.state = 'ready'
+           AND ssl.orphaned_at IS NULL
          ORDER BY s.timestamp DESC
          LIMIT 1"
     ))
