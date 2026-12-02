@@ -170,6 +170,28 @@ def test_firewall_rules_delivery_is_refused(release: str, value: object) -> None
     _assert_refused(release, values, "space-node-ctl-local.firewallRules.enabled")
 
 
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        pytest.param(path, value, id=".".join(path))
+        for path, value in [
+            (("space-internal-api-local", "firewallRules", "enrollmentEnabled"), True),
+            (
+                ("space-internal-api-local", "clusterApiAuth", "firewallRulesFetchServiceAccounts"),
+                ["space-node-ctl"],
+            ),
+            (
+                ("space-internal-api-local", "clusterApiAuth", "firewallRulesReportServiceAccounts"),
+                ["space-node-ctl"],
+            ),
+        ]
+    ],
+)
+def test_firewall_rules_delivery_key_is_refused(path: tuple[str, ...], value: object) -> None:
+    # Delivery is Kind-only for now; Kind installs these subcharts directly.
+    _assert_refused("space", _with(path, value), ".".join(path))
+
+
 def test_mode_off_needs_no_telemetry_identity() -> None:
     values = copy.deepcopy(EXAMPLE)
     del values["global"]["observability"]["environment"]

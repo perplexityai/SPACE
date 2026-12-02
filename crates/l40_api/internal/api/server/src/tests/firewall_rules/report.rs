@@ -273,7 +273,7 @@ async fn enrolled(max_connections: u32) -> TestResult<Option<Reporter<()>>> {
     let pool = db.pool.clone();
     let node = register(&pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
     upsert_snapshot(&pool, node, SnapshotSeed::default()).await?;
-    service.firewall_enrollment = Enrollment::Fixture(vec![node]);
+    service.firewall_enrollment = Enrollment::EveryWorker;
     let token = projected_token("node-ctl-a");
     let reviews = vec![(token.clone(), node_ctl_on("worker-a", "uid-a"))];
     Ok(Some(Reporter {
@@ -313,7 +313,7 @@ async fn report_answers_the_round_its_opener_opened() -> TestResult {
     let pool = &pool;
     let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
     upsert_snapshot(pool, a, SnapshotSeed::default()).await?;
-    service.firewall_enrollment = Enrollment::Fixture(vec![a]);
+    service.firewall_enrollment = Enrollment::EveryWorker;
     let mut conn = pool.acquire().await?;
     let rollout = rollout(pool, "rolling").await?;
     save_targets(pool, rollout, &[a]).await?;
@@ -766,7 +766,7 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
 
     let enrolled = || {
         let mut service = fixture.service.clone();
-        service.firewall_enrollment = Enrollment::Fixture(vec![a, b]);
+        service.firewall_enrollment = Enrollment::EveryWorker;
         service
     };
     let node_ctl_a = projected_token("node-ctl-a");
@@ -800,7 +800,7 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
     }
     assert_eq!(rows().await?, before);
 
-    // Production's default enrolls no worker. Naming another worker is denied
+    // The switch off enrolls no worker. Naming another worker is denied
     // before enrollment is consulted.
     let mut unenrolled = enrolled();
     unenrolled.firewall_enrollment = Enrollment::Unapproved;

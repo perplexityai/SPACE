@@ -163,6 +163,17 @@ rejects the Kind value itself.
 {{- if hasKey ($cc.testHookEnv | default dict) "SPACE_FIREWALL_RULES_CONTROLLER_ENABLED" -}}
 {{- $fail = append $fail "space-cluster-controller-local.testHookEnv must not set SPACE_FIREWALL_RULES_CONTROLLER_ENABLED: the firewall rules rollout controller is not enabled outside Kind yet" -}}
 {{- end -}}
+{{- /* Firewall rules delivery stays Kind-only until it is ready outside Kind;
+       each of these keys turns part of it on. */ -}}
+{{- $internalApi := index $v "space-internal-api-local" | default dict -}}
+{{- if ne (toString (($internalApi.firewallRules | default dict).enrollmentEnabled | default "false")) "false" -}}
+{{- $fail = append $fail "space-internal-api-local.firewallRules.enrollmentEnabled must be empty or \"false\": firewall rules delivery is not enabled outside Kind yet" -}}
+{{- end -}}
+{{- range $k := list "firewallRulesFetchServiceAccounts" "firewallRulesReportServiceAccounts" -}}
+{{- if index ($internalApi.clusterApiAuth | default dict) $k -}}
+{{- $fail = append $fail (printf "space-internal-api-local.clusterApiAuth.%s must be empty: firewall rules delivery is not enabled outside Kind yet" $k) -}}
+{{- end -}}
+{{- end -}}
 {{- /* The rate limiters' Redis is optional; this installer provides none. */ -}}
 {{- $apiRedis := toString (($api.redis | default dict).url | default "") -}}
 {{- $ccRedis := toString (($cc.redis | default dict).url | default "") -}}

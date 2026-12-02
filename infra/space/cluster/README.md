@@ -133,7 +133,12 @@ refuses either switch here until drain v2 is ready to enable. The bring-up
 passes `space-sandbox-manager-local`'s `values-kind.yaml` too, which turns on
 cold-sandbox eviction at a two-minute idle and shortens the cluster-deleted
 eviction quiescence to 10 s. This chart reads none of these files, so those
-settings keep their binary defaults here: eviction off, and 600 s. Kind's data
+settings keep their binary defaults here: eviction off, and 600 s. Firewall
+rules delivery is Kind-only for now: `templates/validate.yaml` refuses
+`space-internal-api-local.firewallRules.enrollmentEnabled` unless it is empty
+or `"false"`, and a non-empty
+`clusterApiAuth.firewallRulesFetchServiceAccounts` or
+`clusterApiAuth.firewallRulesReportServiceAccounts`. Kind's data
 plane serves Native files, so `space-api-local`'s file and `space-sandbox-network-policy`'s
 `values-kind.yaml` admit it to the activation listener and to sandbox pods'
 TCP 9800. This chart sets `space-data-plane-local.nativeFiles.enabled`,

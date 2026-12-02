@@ -2,15 +2,16 @@
 //! worker's firewall assignment and pending round, and records that worker's
 //! answer. The caller's reviewed Kubernetes node name must match exactly one
 //! live worker registration, whose UID must match too; the address is never
-//! used, and the worker must be enrolled. Each RPC needs its own authority.
-//! Neither the node-ctl principal nor an enrollment predicate is approved yet,
-//! so production refuses every caller. Direct workers can't call them:
-//! static-token callers are denied and the lookup requires `managed_by = k8s`,
-//! so an enrollment predicate must exclude them until a Direct binding exists.
+//! used, and the worker must be enrolled. Each RPC needs its own authority,
+//! granted by its own setting, and `SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED`
+//! enrolls every worker; with none set every caller is refused. Direct
+//! workers can't call them: static-token callers are denied and the lookup
+//! requires `managed_by = k8s`.
 
 use std::time::SystemTime;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_firewall_rules_model::Enrollment;
 use pplx_space_firewall_rules_protocol::encode_revision;
 use pplx_space_node_registration_store::nodes_for_identity;
 use pplx_space_postgres_pool::Executor;
@@ -61,28 +62,15 @@ impl Call {
     }
 }
 
-/// The workers that may fetch and report. Production enrolls none until an
-/// enrollment predicate is approved; tests name their fixture workers.
-#[derive(Clone, Debug)]
-pub(crate) enum Enrollment {
-    Unapproved,
-    #[cfg(any(all(test, feature = "kubernetes"), feature = "test-support"))]
-    Fixture(Vec<NodeId>),
-}
-
-impl Enrollment {
-    fn admit(&self, node: NodeId, call: Call) -> Result<(), Status> {
-        match self {
-            Self::Unapproved => Err(call.not_enabled(
-                "no_enrollment_predicate",
-                node,
-                "no enrollment predicate is approved",
-            )),
-            #[cfg(any(all(test, feature = "kubernetes"), feature = "test-support"))]
-            Self::Fixture(enrolled) if enrolled.contains(&node) => Ok(()),
-            #[cfg(any(all(test, feature = "kubernetes"), feature = "test-support"))]
-            Self::Fixture(_) => Err(call.not_enabled("unenrolled", node, "it isn't enrolled")),
-        }
+/// Off, every worker is refused as before the switch existed.
+fn admit(enrollment: Enrollment, node: NodeId, call: Call) -> Result<(), Status> {
+    match enrollment {
+        Enrollment::Unapproved => Err(call.not_enabled(
+            "no_enrollment_predicate",
+            node,
+            "no enrollment predicate is approved",
+        )),
+        Enrollment::EveryWorker => Ok(()),
     }
 }
 
@@ -148,7 +136,7 @@ impl ClusterApiService {
                 Status::internal(format!("begin firewall rules fetch: {error}"))
             })?;
         let node = resolve_worker(&mut tx, identity, call).await?;
-        self.firewall_enrollment.admit(node, call)?;
+        admit(self.firewall_enrollment, node, call)?;
         let instructions = pplx_space_firewall_rules_store::fetch_instructions(&mut tx, node)
             .await
             .map_err(|error| Status::internal(format!("fetch firewall instructions: {error}")))?;

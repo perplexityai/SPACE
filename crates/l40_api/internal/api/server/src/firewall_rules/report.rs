@@ -14,7 +14,7 @@ use pplx_space_node_mgr_client::proto::{
 use pplx_space_rpc_auth::{FirewallRulesReportAuthority, NodeApiAuthenticatedCaller};
 use tonic::{Request, Response, Status};
 
-use super::{Call, resolve_worker, reviewed_node};
+use super::{Call, admit, resolve_worker, reviewed_node};
 use crate::ClusterApiService;
 use crate::proto::{
     FirewallRulesReportOutcome, ReportFirewallRulesRequest, ReportFirewallRulesResponse,
@@ -162,7 +162,7 @@ impl ClusterApiService {
         if named != node {
             return Err(call.denied("other_node"));
         }
-        self.firewall_enrollment.admit(node, call)?;
+        admit(self.firewall_enrollment, node, call)?;
         let acceptance = accept_report(&self.db, node, &report)
             .await
             .map_err(|error| Status::internal(format!("accept firewall rules report: {error}")))?;

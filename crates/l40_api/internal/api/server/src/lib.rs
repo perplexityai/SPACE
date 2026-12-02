@@ -353,8 +353,8 @@ pub struct ClusterApiService {
     /// reads it on, for the same reason.
     abandoned_restore_retirement: pplx_space_sandbox_model::AbandonedRestoreRetirement,
     /// Which workers `FetchFirewallRules` and `ReportFirewallRules` serve:
-    /// none outside tests.
-    firewall_enrollment: firewall_rules::Enrollment,
+    /// none unless `from_env_with_security_state` reads the switch on.
+    firewall_enrollment: pplx_space_firewall_rules_model::Enrollment,
 }
 
 #[derive(Debug, Clone)]
@@ -640,7 +640,7 @@ impl ClusterApiService {
                 runtime_provisioning_cohort::RuntimeProvisioningCohort::Disabled,
             abandoned_restore_retirement:
                 pplx_space_sandbox_model::AbandonedRestoreRetirement::Disabled,
-            firewall_enrollment: firewall_rules::Enrollment::Unapproved,
+            firewall_enrollment: pplx_space_firewall_rules_model::Enrollment::Unapproved,
         }
     }
 
@@ -711,6 +711,7 @@ impl ClusterApiService {
                 .map_err(|error| Status::failed_precondition(error.to_string()))?;
         service.abandoned_restore_retirement =
             pplx_space_sandbox_model::AbandonedRestoreRetirement::from_env();
+        service.firewall_enrollment = pplx_space_firewall_rules_model::Enrollment::from_env();
         Ok(service)
     }
 

@@ -216,30 +216,6 @@ impl NodeApiAuthConfig {
         Self::from_environment_impl(env, role, static_token, static_control_token)
     }
 
-    /// Grant `service_account` the firewall-rules fetch authority that
-    /// production grants no one; panics without Kubernetes auth.
-    #[cfg(all(feature = "k8s", any(test, feature = "test-support")))]
-    #[must_use]
-    pub fn grant_firewall_rules_fetch_for_test(mut self, service_account: &str) -> Self {
-        self.k8s
-            .as_mut()
-            .expect("firewall-rules fetch grant needs Kubernetes auth")
-            .grant_firewall_rules_fetch(service_account);
-        self
-    }
-
-    /// Grant `service_account` the firewall-rules report authority that
-    /// production grants no one; panics without Kubernetes auth.
-    #[cfg(all(feature = "k8s", any(test, feature = "test-support")))]
-    #[must_use]
-    pub fn grant_firewall_rules_report_for_test(mut self, service_account: &str) -> Self {
-        self.k8s
-            .as_mut()
-            .expect("firewall-rules report grant needs Kubernetes auth")
-            .grant_firewall_rules_report(service_account);
-        self
-    }
-
     fn from_environment_impl(
         env: &dyn pplx_space_env_vars::Environment,
         role: NodeRole,
@@ -254,6 +230,9 @@ impl NodeApiAuthConfig {
         #[cfg(feature = "k8s")]
         if let Some(k8s) = &k8s {
             k8s.validate_for_role(role)?;
+            if role == NodeRole::Cluster {
+                k8s.log_firewall_rules_grants(env);
+            }
         }
 
         #[cfg(not(feature = "k8s"))]
@@ -387,9 +366,9 @@ pub enum TemplateReleaseReadAuthority {
 }
 
 /// Whether the caller may fetch its node's firewall instructions as node-ctl
-/// (`FetchFirewallRules`). No node-ctl principal is approved yet, so no
-/// production caller, static or reviewed, is granted it; tests grant it to a
-/// named service account.
+/// (`FetchFirewallRules`): only a reviewed service account that
+/// `SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS` lists, none
+/// by default, and never a static-token caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FirewallRulesFetchAuthority {
     Denied,
@@ -397,9 +376,9 @@ pub enum FirewallRulesFetchAuthority {
 }
 
 /// Whether the caller may record its node's firewall observation as node-ctl
-/// (`ReportFirewallRules`). Separate from fetching: reading instructions never
-/// permits writing evidence. No production caller is granted it; tests grant
-/// it to a named service account.
+/// (`ReportFirewallRules`): only a reviewed service account that
+/// `SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS` lists. A
+/// setting of its own, so reading instructions never permits writing evidence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FirewallRulesReportAuthority {
     Denied,
