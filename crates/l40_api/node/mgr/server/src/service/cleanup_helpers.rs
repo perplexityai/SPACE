@@ -1275,8 +1275,9 @@ fn cleanup_device_backings_with(
     }
 }
 
-/// Resolve the device node, then use the volume owner's mountinfo parser.
-/// Keep strict stat errors and deepest-first ordering for destructive cleanup.
+/// Resolve the device node, then use the mountinfo parser the volume owner
+/// uses. Keep strict stat errors and deepest-first ordering for destructive
+/// cleanup.
 fn mountpoints_of_device(device: &str) -> std::io::Result<Vec<String>> {
     let rdev = std::fs::metadata(device)?.rdev();
     #[cfg(target_os = "linux")]
