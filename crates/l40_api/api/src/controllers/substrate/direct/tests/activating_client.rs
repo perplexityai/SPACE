@@ -204,7 +204,7 @@ async fn a_wake_that_restores_records_its_client() -> TestResult {
     let node_id = NodeId::new();
     let (server, state) = start_sim_worker(node_id).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
-    let policy = crate::e2b::auto_lifecycle_policy(300, true, true);
+    let policy = suspend_on_access_idle(300, true);
     let sandbox_id = SandboxId::new();
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
     place_suspended_sandbox(&fixture.pool, sandbox_id, node_id, &policy).await?;

@@ -1010,18 +1010,6 @@ async fn stored_sandbox(
         .ok_or_else(|| format!("sandbox {sandbox_id} has no row").into())
 }
 
-/// The sandbox's row as `debug_reads::record` (the admin debug view's read)
-/// returns it, with `vcpu` and `memory_mib`, which [`stored_sandbox`] lacks; an
-/// error when it has none.
-async fn sandbox_record(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-) -> TestResult<pplx_space_sandbox_store::debug_reads::SandboxDebugRecord> {
-    pplx_space_sandbox_store::debug_reads::record(pool, sandbox_id)
-        .await?
-        .ok_or_else(|| format!("sandbox {sandbox_id} has no row").into())
-}
-
 /// The sandbox's stored Direct route identity, or `None` when it has none.
 async fn route_identity(
     pool: &PgPool,
@@ -1106,6 +1094,35 @@ async fn set_auto_lifecycle_policy(
         return Err(format!("sandbox {sandbox_id} has no row").into());
     }
     Ok(())
+}
+
+/// The policy an ECW create with `auto_pause` stores: suspend after
+/// `timeout_secs` without access, and wake on access when `wake_on_access`
+/// (ECW's `auto_resume`). Built here rather than by ECW's mapping, so these
+/// tests do not depend on the ECW module.
+fn suspend_on_access_idle(timeout_secs: u64, wake_on_access: bool) -> AutoLifecyclePolicy {
+    use pplx_space_auto_lifecycle::{
+        AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
+        AutoLifecycleStage, AutoLifecycleWakePolicy, AutoLifecycleWakeSource,
+    };
+    AutoLifecyclePolicy {
+        wake: AutoLifecycleWakePolicy {
+            on: if wake_on_access {
+                vec![AutoLifecycleWakeSource::Access]
+            } else {
+                Vec::new()
+            },
+        },
+        condition_sets: std::collections::BTreeMap::from([(
+            AutoLifecycleConditionSetId::AccessIdle,
+            AutoLifecycleConditionSet::access_idle(),
+        )]),
+        stages: vec![AutoLifecycleStage {
+            condition_set: AutoLifecycleConditionSetId::AccessIdle,
+            at: timeout_secs,
+            action: AutoLifecycleIdleAction::Suspend,
+        }],
+    }
 }
 
 /// Insert `sandbox_id` as a create does: an unplaced `creating` row of the
@@ -3306,251 +3323,17 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
     Ok(())
 }
 
-/// A Direct controller over one sim worker that has `seed` cached, so a create
-/// the controller lets through reaches the worker.
-struct DirectCreateFixture {
-    postgres: PostgresFixture,
-    controller: crate::controllers::sandbox::SandboxController,
-    actor: crate::models::User,
-    _server: SimWorkerHarness,
-    worker: SimState,
-}
-
-async fn direct_create_fixture() -> TestResult<Option<DirectCreateFixture>> {
-    direct_create_fixture_with(crate::controllers::substrate::ActivationClientAttribution::Disabled)
-        .await
-}
-
-async fn direct_create_fixture_with(
-    attribution: crate::controllers::substrate::ActivationClientAttribution,
-) -> TestResult<Option<DirectCreateFixture>> {
-    let Some(postgres) = postgres_fixture().await? else {
-        return Ok(None);
-    };
-    let node_id = NodeId::new();
-    let (server, worker) = start_sim_worker(node_id).await?;
-    insert_ready_worker(&postgres.pool, node_id, server.endpoint(), "9.0.0").await?;
-    insert_template_inventory(&postgres.pool, node_id, "seed", "hash-seed", "9.0.0").await?;
-    let release_id = register_release(&postgres.pool, "seed", "hash-seed", None).await?;
-    if !pplx_space_template_store::release_tags::insert_if_absent(
-        &postgres.pool,
-        release_id,
-        "seed",
-        &pplx_space_template_model::TemplateTag::parse("latest")?,
-    )
-    .await?
-    {
-        return Err("seed already has a latest tag".into());
-    }
-    // The baseline's seeded user, which `insert_sandbox` also owns rows as.
-    let actor = pplx_space_accounts_store::users::get_user(
-        &postgres.pool,
-        UserId::from_uuid(Uuid::from_u128(0x10)),
-    )
-    .await?
-    .ok_or("the baseline seeds its root user")?;
-    let controller =
-        crate::controllers::sandbox::SandboxController::new(super::super::Substrate::from_direct(
-            DirectSubstrate::new(postgres.pool.clone())
-                .with_activation_client_attribution(attribution),
-        ));
-    Ok(Some(DirectCreateFixture {
-        postgres,
-        controller,
-        actor,
-        _server: server,
-        worker,
-    }))
-}
-
-/// A create that takes Direct's one-shot path: it waits for readiness and
-/// boots cold.
-fn one_shot_create_request() -> TestResult<crate::models::CreateSandboxRequest> {
-    Ok(crate::models::CreateSandboxRequest {
-        name: None,
-        template: Some("seed:latest".parse()?),
-        runtime: Some("fc".to_string()),
-        boot_mode: Some("cold".to_string()),
-        env: Default::default(),
-        metadata: Default::default(),
-        vcpu: None,
-        memory_mib: None,
-        disk_mib: None,
-        file_changes: None,
-        auto_lifecycle: None,
-        wait_until_ready: true,
-        command_ready_wait: None,
-        network_policy: None,
-        node_pool: None,
-    })
-}
-
-impl DirectCreateFixture {
-    async fn create(
-        &self,
-        request: &crate::models::CreateSandboxRequest,
-    ) -> Result<crate::models::SandboxResponse, ControllerError> {
-        self.create_as(
-            request,
-            crate::controllers::substrate::ActivationClient::Native,
-        )
-        .await
-    }
-
-    async fn create_as(
-        &self,
-        request: &crate::models::CreateSandboxRequest,
-        activating_client: crate::controllers::substrate::ActivationClient,
-    ) -> Result<crate::models::SandboxResponse, ControllerError> {
-        self.controller
-            .create(
-                &Db::from(self.postgres.pool.clone()),
-                &self.actor,
-                request,
-                crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
-                crate::controllers::sandbox::FederatedSandboxCreateContext::new(None, None),
-                activating_client,
-            )
-            .await
-    }
-}
-
-/// A create records its activating client on the row it inserts: an ECW
-/// caller's id, or `native` for a native call. The insert is shared by both
-/// substrates. With attribution off, nothing is recorded.
-#[rstest::rstest]
-#[case::on(crate::controllers::substrate::ActivationClientAttribution::Enabled)]
-#[case::off(crate::controllers::substrate::ActivationClientAttribution::Disabled)]
+/// Activation boots with the row's allocation: `activation_vcpu` is what the
+/// start and restore requests send as `vcpu`, and the simulator ignores that
+/// field, so this reads it directly. A vcpu-only live update writes nothing the
+/// adapter reads (the quota applies to the running execution only, and
+/// `memory_mib` is the one field `SandboxController::update` persists), so the
+/// seed is just the started row. That a live update through the controller
+/// leaves the row at its allocation is covered by
+/// `live_cpu_update_preserves_allocation_across_cold_restart` in
+/// `create_postgres_tests::direct_worker_tests`.
 #[tokio::test(flavor = "current_thread")]
-async fn a_create_records_its_activating_client(
-    #[case] attribution: crate::controllers::substrate::ActivationClientAttribution,
-) -> TestResult {
-    use crate::controllers::substrate::ActivationClient;
-    use pplx_space_accounts::ClientId;
-
-    if !crate::test_support::enter_sim_worker_process() {
-        return Ok(());
-    }
-    let Some(fixture) = direct_create_fixture_with(attribution).await? else {
-        return Ok(());
-    };
-    for (activating_client, expected) in [
-        (
-            ActivationClient::Client(ClientId::parse("creator")?),
-            "creator",
-        ),
-        (ActivationClient::Native, "native"),
-    ] {
-        let response = fixture
-            .create_as(&one_shot_create_request()?, activating_client)
-            .await?;
-
-        let record = pplx_space_sandbox_store::attribute_runtime::activating_client(
-            &fixture.postgres.pool,
-            response.id,
-        )
-        .await?
-        .expect("created sandbox row");
-        assert_eq!(
-            record.as_ref().map(ClientId::as_str),
-            (attribution == crate::controllers::substrate::ActivationClientAttribution::Enabled)
-                .then_some(expected),
-            "{attribution:?}"
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn one_shot_direct_create_boots_a_default_shape_on_the_worker() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
-        return Ok(());
-    }
-    let Some(fixture) = direct_create_fixture().await? else {
-        return Ok(());
-    };
-
-    let response = fixture.create(&one_shot_create_request()?).await?;
-
-    assert_eq!(response.lifecycle.as_deref(), Some("started"));
-    fixture.worker.get(&response.id.to_string()).await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn ready_direct_create_boots_custom_shapes_on_the_worker() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
-        return Ok(());
-    }
-    let Some(fixture) = direct_create_fixture().await? else {
-        return Ok(());
-    };
-    for boot_mode in [None, Some("cold")] {
-        for (vcpu, memory_mib) in [(Some(4), None), (None, Some(2048)), (Some(4), Some(2048))] {
-            let mut request = one_shot_create_request()?;
-            request.boot_mode = boot_mode.map(str::to_owned);
-            request.vcpu = vcpu;
-            request.memory_mib = memory_mib;
-
-            let response = fixture.create(&request).await?;
-
-            assert_eq!(response.lifecycle.as_deref(), Some("started"));
-            assert_eq!(
-                fixture.worker.get(&response.id.to_string()).await?.status,
-                "running"
-            );
-            let record = sandbox_record(&fixture.postgres.pool, response.id).await?;
-            let stored = (record.vcpu, record.memory_mib);
-            assert_eq!(
-                stored,
-                (vcpu.map(|v| v as i32), memory_mib.map(|v| v as i32))
-            );
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn two_call_direct_create_boots_a_custom_shape_on_the_worker() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
-        return Ok(());
-    }
-    let Some(fixture) = direct_create_fixture().await? else {
-        return Ok(());
-    };
-    // The shape the native create operation sends (`controller_create_request`):
-    // no boot mode and a custom shape, so the create and start are two calls.
-    let mut request = one_shot_create_request()?;
-    request.boot_mode = None;
-    request.vcpu = Some(4);
-    request.memory_mib = Some(2048);
-
-    let response = fixture.create(&request).await?;
-
-    fixture.worker.get(&response.id.to_string()).await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn one_shot_direct_create_accepts_a_custom_disk() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
-        return Ok(());
-    }
-    let Some(fixture) = direct_create_fixture().await? else {
-        return Ok(());
-    };
-    // One-shot create forwards disk size (`rootfs_size_mb`).
-    let mut request = one_shot_create_request()?;
-    request.disk_mib = Some(4096);
-
-    let response = fixture.create(&request).await?;
-
-    fixture.worker.get(&response.id.to_string()).await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResult {
+async fn activation_cpu_is_the_stored_allocation_after_a_live_cpu_update() -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -3572,58 +3355,38 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
     )
     .await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
-    let controller = crate::controllers::sandbox::SandboxController::new(
-        super::super::Substrate::from_direct(DirectSubstrate::new(fixture.pool.clone())),
+
+    assert_eq!(
+        fixture.substrate.activation_vcpu(sandbox_id).await?,
+        Some(8)
     );
-    for quota in [2, 8] {
-        let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
-            .await?
-            .expect("sandbox row");
-        controller
-            .update(
-                &Db::from(fixture.pool.clone()),
-                &sandbox,
-                sandbox_id,
-                crate::models::UpdateSandboxRequest {
-                    metadata: None,
-                    vcpu: Some(quota),
-                    memory_mib: None,
-                    pids_max: None,
-                    auto_lifecycle: None,
-                    network_policy: None,
-                },
-                None,
-            )
-            .await?;
-        // The simulator supplies RPC completion; this test owns persistence,
-        // not real cgroup enforcement, which the supervisor tests cover.
-        assert_eq!(
-            fixture.substrate.activation_vcpu(sandbox_id).await?,
-            Some(8)
-        );
-        if quota == 2 {
-            fixture
-                .substrate
-                .retire_execution(RetireExecutionRequest {
-                    sandbox_id,
-                    fence: super::super::RetireFence::Unobserved,
-                    stop_route: super::super::RetireStopRoute::Execution,
-                })
-                .await?;
-            fixture
-                .substrate
-                .start_execution(
-                    crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
-                    sandbox_id,
-                    ActivationOptions {
-                        blocking: true,
-                        ready_timeout: Duration::from_secs(5),
-                    },
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
-                )
-                .await?;
-        }
-    }
+
+    fixture
+        .substrate
+        .retire_execution(RetireExecutionRequest {
+            sandbox_id,
+            fence: super::super::RetireFence::Unobserved,
+            stop_route: super::super::RetireStopRoute::Execution,
+        })
+        .await?;
+    fixture
+        .substrate
+        .start_execution(
+            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
+            sandbox_id,
+            ActivationOptions {
+                blocking: true,
+                ready_timeout: Duration::from_secs(5),
+            },
+            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+        )
+        .await?;
+
+    assert_eq!(
+        fixture.substrate.activation_vcpu(sandbox_id).await?,
+        Some(8)
+    );
+    drop(server);
     Ok(())
 }
 
@@ -3649,7 +3412,7 @@ async fn direct_start_persists_complete_route_identity_receipt() -> TestResult {
     insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
 
-    let current_policy = crate::e2b::auto_lifecycle_policy(60, true, true);
+    let current_policy = suspend_on_access_idle(60, true);
     set_auto_lifecycle_policy(&fixture.pool, sandbox_id, &current_policy).await?;
 
     fixture
@@ -4731,8 +4494,8 @@ async fn implicit_access_wake_honors_the_workers_effective_policy() -> TestResul
     let node_id = NodeId::new();
     let (server, state) = start_sim_worker(node_id).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
-    let wake_on_access = crate::e2b::auto_lifecycle_policy(300, true, true);
-    let no_wake = crate::e2b::auto_lifecycle_policy(300, true, false);
+    let wake_on_access = suspend_on_access_idle(300, true);
+    let no_wake = suspend_on_access_idle(300, false);
 
     // The cluster policy allows an Access wake for every case below. The
     // worker's effective policy, which may carry a local override, decides
@@ -4801,7 +4564,7 @@ async fn implicit_access_wake_refuses_when_the_cluster_policy_denies_it() -> Tes
     set_auto_lifecycle_policy(
         &fixture.pool,
         sandbox_id,
-        &crate::e2b::auto_lifecycle_policy(300, true, false),
+        &suspend_on_access_idle(300, false),
     )
     .await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
@@ -4841,7 +4604,7 @@ async fn pooled_claim_checks_capability_before_adopting_and_retains_its_generati
         Email::parse("pool@example.com".to_owned())?,
     );
     let env = std::collections::BTreeMap::new();
-    let policy = crate::e2b::auto_lifecycle_policy(60, true, true);
+    let policy = suspend_on_access_idle(60, true);
     let network = NetworkPolicyV1::deny_all();
     let request = PooledExecutionClaimRequest {
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
@@ -4921,7 +4684,7 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
     let (server, state) = start_sim_worker(node_id).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-    let policy = crate::e2b::auto_lifecycle_policy(60, true, true);
+    let policy = suspend_on_access_idle(60, true);
     place_suspended_sandbox(&fixture.pool, sandbox_id, node_id, &policy).await?;
     seed_route_identity(
         &fixture.pool,
@@ -5014,7 +4777,7 @@ async fn wake_keeps_generation_observed_during_resident_transition(
     let (server, state) = start_sim_worker(node_id).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-    let policy = crate::e2b::auto_lifecycle_policy(60, true, true);
+    let policy = suspend_on_access_idle(60, true);
     place_suspended_sandbox(&fixture.pool, sandbox_id, node_id, &policy).await?;
     let mut resident = creating_record(sandbox_id).with_route_identity_provenance(
         7,

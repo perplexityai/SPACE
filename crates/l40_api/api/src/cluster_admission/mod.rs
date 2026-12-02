@@ -36,6 +36,8 @@ use pplx_space_substrate::retry_after::RETRY_AFTER_FLOOR;
 pub(crate) use pplx_space_substrate::retry_after::{capacity_retry_after, jittered_retry_after};
 
 #[cfg(test)]
+mod direct_inventory_tests;
+#[cfg(test)]
 mod tests;
 
 use pplx_space_sandbox_admission_store::{ActivationBucket, TokenOutcome};

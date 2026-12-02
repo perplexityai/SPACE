@@ -780,7 +780,7 @@ pub fn durable_snapshot_rpc_error(error: tonic::Status) -> DurableSnapshotError 
 /// A contention SQLSTATE means the statement lost a race and can succeed on
 /// retry, so it becomes a [`SubstrateError::LockContention`] (a marked 503)
 /// rather than a [`SubstrateError::Failed`] (a 500). Which statements can
-/// contend is wider than it looks — see `pplx_space_api::controllers::db_contention_error`,
+/// contend is wider than it looks — see [`controller_error::db_contention_error`],
 /// whose reasoning about `INSERT ... ON CONFLICT`, plain `UPDATE`/`DELETE`,
 /// and classifying every statement on a path rather than only the guard
 /// applies here unchanged.
@@ -821,9 +821,10 @@ pub fn substrate_db_error(
 /// store's `PoolError` (which wraps a `DbError`), so reaching for it on a
 /// `kube` or `tonic` result does not compile. The type checker, not review, is
 /// what keeps the classification on database errors. A result that still
-/// carries the driver's `sqlx::Error` takes `pplx_space_api::driver_db::DriverDbContext`
-/// instead, whose methods have the same names and convert the error to a
-/// `DbError` before classifying it here.
+/// carries the driver's `sqlx::Error` takes pplx-space-api's crate-private
+/// `DriverDbContext::db_context` instead, which converts the error to a
+/// `DbError` before classifying it here; one whose message interpolates
+/// converts with `DbError::from` first and uses [`DbContext::db_context_with`].
 pub trait DbContext<T> {
     /// Classify, prefixing `what` onto the message. Phrase `what` as the
     /// existing messages are — `"failed to load the sandbox row"` — since the

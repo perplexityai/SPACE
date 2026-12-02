@@ -1,17 +1,19 @@
-use pplx_space_bearer_token::{
-    SPACE_INTERNAL_CONTROL_TOKEN_ENV, SPACE_INTERNAL_TOKEN_ENV,
-    SPACE_NODE_API_INTERNAL_TOKEN_PATH_ENV, SPACE_NODE_API_TOKEN_PATH_ENV,
-};
 use sqlx::PgPool;
 
 use crate::cluster_admission::ClusterSandboxAdmissionConfig;
 use crate::controllers::substrate::{Substrate, direct::DirectSubstrate};
 
+// The sim worker's process credentials, which Direct's tests also use.
+pub(crate) use pplx_space_node_api_sim::{
+    enter_sim_worker_process, enter_sim_worker_process_with_owned_token_files,
+};
+#[cfg(feature = "kubernetes")]
+pub(crate) use pplx_space_node_api_sim::{
+    enter_sim_worker_process_with, enter_sim_worker_process_with_owned_token_files_and,
+};
+
 #[cfg(feature = "kubernetes")]
 pub(crate) mod kubernetes;
-
-const SIM_WORKER_TOKEN: &str = "sim-worker-test-token";
-const SIM_WORKER_CONTROL_TOKEN: &str = "sim-worker-test-control-token";
 
 /// Make `environment` the cluster default through the policy store, which
 /// records it as `allowed`, as an operator's `PUT .../default` does.
@@ -31,69 +33,6 @@ pub(crate) async fn set_default_environment(
     set_default(&mut *tx, environment.parse()?, &change).await?;
     tx.commit().await?;
     Ok(())
-}
-
-/// Enter before awaiting fixtures: authenticated clients need process credentials.
-pub(crate) fn enter_sim_worker_process() -> bool {
-    enter_sim_worker_process_with_token_paths(None, None, &[])
-}
-
-/// [`enter_sim_worker_process`], with `extra` set in the child as well.
-#[cfg(feature = "kubernetes")]
-pub(crate) fn enter_sim_worker_process_with(extra: &[(&str, Option<&std::ffi::OsStr>)]) -> bool {
-    enter_sim_worker_process_with_token_paths(None, None, extra)
-}
-
-/// [`enter_sim_worker_process`], but the node-api token paths name files this
-/// test owns instead of being unset. Unset, the token reader falls back to the
-/// host's fixed `/var/run/space-auth/*.token` paths and reads them when they
-/// exist; these files carry the same tokens the fallback variables do.
-///
-/// The parent creates the files and keeps them until its child exits; the
-/// child's own copy of the directory is unused.
-pub(crate) fn enter_sim_worker_process_with_owned_token_files() -> bool {
-    enter_sim_worker_process_with_owned_token_files_and(&[])
-}
-
-pub(crate) fn enter_sim_worker_process_with_owned_token_files_and(
-    extra: &[(&str, Option<&std::ffi::OsStr>)],
-) -> bool {
-    let tokens = tempfile::tempdir().expect("create test token directory");
-    let node_api = tokens.path().join("node-api.token");
-    let node_api_internal = tokens.path().join("node-api-internal.token");
-    std::fs::write(&node_api, SIM_WORKER_TOKEN).expect("write node-api token");
-    std::fs::write(&node_api_internal, SIM_WORKER_CONTROL_TOKEN)
-        .expect("write node-api internal token");
-    enter_sim_worker_process_with_token_paths(
-        Some(node_api.as_os_str()),
-        Some(node_api_internal.as_os_str()),
-        extra,
-    )
-}
-
-fn enter_sim_worker_process_with_token_paths(
-    node_api: Option<&std::ffi::OsStr>,
-    node_api_internal: Option<&std::ffi::OsStr>,
-    extra: &[(&str, Option<&std::ffi::OsStr>)],
-) -> bool {
-    let mut vars = vec![
-        (
-            "SPACE_INTERNAL_RPC_INSECURE_DEV",
-            Some(std::ffi::OsStr::new("true")),
-        ),
-        (
-            SPACE_INTERNAL_TOKEN_ENV,
-            Some(std::ffi::OsStr::new(SIM_WORKER_TOKEN)),
-        ),
-        (
-            SPACE_INTERNAL_CONTROL_TOKEN_ENV,
-            Some(std::ffi::OsStr::new(SIM_WORKER_CONTROL_TOKEN)),
-        ),
-        (SPACE_NODE_API_TOKEN_PATH_ENV, node_api),
-        (SPACE_NODE_API_INTERNAL_TOKEN_PATH_ENV, node_api_internal),
-    ];
-    vars.extend_from_slice(extra);
-    pplx_space_test_env::enter_test_process(&vars)
 }
 
 /// A Direct substrate over the test database; it needs no apiserver.

@@ -20,6 +20,7 @@ use pplx_space_template_model::{
     TemplateDesiredState, TemplateId, TemplateTag, TemplateVisibility,
 };
 
+mod direct_worker_tests;
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
 

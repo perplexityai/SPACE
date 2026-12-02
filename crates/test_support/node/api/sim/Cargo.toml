@@ -33,6 +33,7 @@ uuid = { workspace = true, features = ["v7"] }
 # internal
 pplx-space-api-route = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true }
+pplx-space-bearer-token = { workspace = true }
 pplx-space-node-model = { workspace = true }
 pplx-space-grpc-server = { workspace = true }
 pplx-space-guest-process = { workspace = true }
@@ -44,3 +45,4 @@ pplx-space-policy-authority = { workspace = true, features = ["serde"] }
 pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-snapshot-model = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
+pplx-space-test-env = { workspace = true }
