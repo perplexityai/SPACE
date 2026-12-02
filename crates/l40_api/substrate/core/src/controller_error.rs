@@ -237,7 +237,7 @@ impl ControllerError {
     /// irreversible work landed.
     ///
     /// This is the path-level form of the exception documented on
-    /// `db_contention_error`, and it exists because the statement-level form
+    /// [`db_contention_error`], and it exists because the statement-level form
     /// does not hold. Once an external side effect has fired — a warm slot
     /// adopted on a worker, a pod created and readied — *every* later statement
     /// on that path shares the hazard, including the transaction's own
@@ -511,6 +511,127 @@ impl DbErrorLike for pplx_space_postgres_pool::DbError {
     }
 }
 
+/// The contention-aware sibling of `pplx_space_api::controllers::internal_error`,
+/// for statements that acquire a lock.
+///
+/// The application logins can carry a role-level `lock_timeout` (see
+/// `db/README.md`), so a statement that waits for a lock — a
+/// `SELECT ... FOR UPDATE` guard, an advisory lock, or a plain read that
+/// collided with DDL on its table — aborts with `55P03` where it previously
+/// blocked until the peer transaction committed. That is a lost race, not a
+/// failure: the identical statement succeeds on retry. Reporting it as a 500
+/// tells the caller the opposite, and at the ECW boundary a 500 and a 503 are
+/// not interchangeable.
+///
+/// Use this wherever a statement can block on another transaction. That is
+/// wider than `FOR UPDATE`: an `INSERT ... ON CONFLICT` waits on a concurrent
+/// unfinished insert of the same key, and an ordinary `UPDATE`/`DELETE` takes a
+/// row lock — all three raise `55P03` the same way, and only the first
+/// announces itself in the SQL.
+///
+/// Strictly, then, *every* statement can block: a plain `SELECT` blocks when
+/// DDL holds `ACCESS EXCLUSIVE` on its table. The call sites that produce a
+/// [`ControllerError`] are converted accordingly, so its plain constructors
+/// (in this module) are left for the errors that are not database errors at
+/// all — a `tonic::Status` from a node RPC, a malformed stored id, a failed
+/// parse, an out-of-range integer.
+///
+/// The one remaining class of `sqlx` error that still takes a plain
+/// constructor is the post-side-effect exception described below, where
+/// reporting retryable would tell the caller to provision a second sandbox or
+/// replay a completed mutation. Those are deliberate, and each says so at its
+/// call site.
+///
+/// That is a claim about *this* error type, not about the crate: several
+/// `/admin` and `/debug` handlers carry their own error shapes and still answer
+/// a contention SQLSTATE with a 500. Reaching for a plain constructor on an
+/// unguarded `sqlx::Error` is a call site that will report a lost lock race as
+/// permanent.
+///
+/// Two things make that easy to do by accident, both observed while converting:
+/// a message with no `{error}` interpolation doesn't look like an error mapper
+/// at a glance, and classifying a transaction's `begin`/`UPDATE`/`commit` while
+/// missing one statement in the middle leaves the classification unreachable —
+/// the missed one 500s first. Grep by *what the statement does*, not by the
+/// mapper's shape.
+///
+/// Apply it to **every** blocking statement on the path, not just the guard,
+/// and not just the ones inside a transaction — a read that runs before
+/// `begin()` and decides whether the transaction happens at all is as able to
+/// block as anything inside it. Classifying a guard while leaving an earlier blocking statement
+/// on `internal_error` means the earlier one 500s and the guard is never
+/// reached; leaving a *later* one means the guard's classification is undone by
+/// the next statement that contends. Taking a row lock does not protect the
+/// rest of the transaction either — a write to a different table is contended
+/// by anyone who writes that table without holding this lock.
+///
+/// **The one exception, and it is not optional: a statement that runs after
+/// irreversible work must NOT be classified.** "Retryable" is an instruction to
+/// the caller, and where the caller's retry re-does a side effect that already
+/// landed, that instruction is worse than a 500. The concrete cases, all in
+/// `pplx-space-api` and all of which say so in their own message:
+/// `sandbox::queries`' "Sandbox started but DB … failed" statements run once
+/// the sandbox is live, and `create`
+/// mints a fresh `SandboxId` per request with no idempotency key, so a retry
+/// provisions a second sandbox the caller never learns about;
+/// `template::start_build`'s job-mapping write runs after build-manager
+/// accepted the job, and a retry starts a second build; the `/admin` audit
+/// insert runs after the mutation succeeded, so a retry replays it. Each keeps
+/// a plain constructor on purpose, and reverting one to this helper
+/// reintroduces a duplicate-provisioning bug, not a mis-labelled status.
+///
+/// Do not audit that set by grepping `internal_error`: the three use three
+/// different constructors, because each is on a different surface —
+/// `internal_error` in `sandbox::queries` / `sandbox::responses`,
+/// `ControllerError::internal` in `template::start_build`, and
+/// `PublicApiError::internal` at the `/admin` audit layer. Nor is every
+/// `internal_error` call site an exception: `template`'s
+/// `build_jobs_store_error` uses it for the malformed-stored-id arm, which is
+/// a parse failure that cannot contend at all.
+///
+/// The test for whether a site qualifies is not "can this statement contend"
+/// but "if the caller does what this response tells them, what happens twice".
+///
+/// That includes the terminal `commit()`. No schema here declares a
+/// `DEFERRABLE` constraint, so at READ COMMITTED a COMMIT cannot currently
+/// raise any of these codes — but that exemption would be silent and would rest
+/// on a schema property no reader of this function can see, so the commit is
+/// classified like every other statement.
+///
+/// The logging lives here so the level tracks the disposition: a bounded lock
+/// wait is an expected outcome of enabling the bound, not something to page on.
+/// The client-facing message deliberately carries no database detail — the log
+/// has it.
+///
+/// The `warn` keeps the `pplx_space_api::controllers` target it had when this
+/// lived there, so a filter on that target still matches it.
+pub fn db_contention_error(message: &str, error: &impl DbErrorLike) -> ControllerError {
+    // SQLSTATEs only — deliberately *not* `Io`/`PoolTimedOut`, even though the
+    // sibling predicates in `direct.rs` and `lifecycle.rs` accept them. Those
+    // two gate bounded in-process retry loops, where a transport failure is
+    // worth one more attempt on a fresh connection. This is an HTTP
+    // disposition, and it carries a `Retry-After` (see
+    // `ControllerError::lock_contention`): classifying a drained pool as
+    // retryable would tell every stalled caller to come back on the same
+    // unjittered one-second tick, re-arriving as a synchronised wave against a
+    // pool that is still exhausted. That is the failure this bound exists to
+    // prevent, made self-amplifying. A pool timeout stays a 500.
+    if error.is_lock_contention() {
+        tracing::warn!(
+            target: "pplx_space_api::controllers",
+            %error,
+            message,
+            "database statement lost a lock race; retryable"
+        );
+        return ControllerError::lock_contention();
+    }
+    // Not `internal_error`, whose `&'static str` this widens: two call sites
+    // name the row they were reading, both `failed to load builder node
+    // {node_id}` (`substrate::kubernetes::adapter` and `substrate::direct`).
+    // The rendering is identical.
+    ControllerError::internal(format!("{message}: {error}"))
+}
+
 /// How long a call refused while its sandbox's node drain still makes the
 /// sandbox durable is told to wait before it asks again: once the drain has,
 /// the same call lands on another node.
@@ -638,3 +759,6 @@ impl pplx_space_native_files::FileCallFailure for ControllerError {
             .map(|refusal| (refusal.sandbox_id, refusal.lifecycle))
     }
 }
+
+#[cfg(test)]
+mod tests;

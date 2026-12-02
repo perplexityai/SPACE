@@ -778,7 +778,7 @@ pub fn durable_snapshot_rpc_error(error: tonic::Status) -> DurableSnapshotError 
 /// A contention SQLSTATE means the statement lost a race and can succeed on
 /// retry, so it becomes a [`SubstrateError::LockContention`] (a marked 503)
 /// rather than a [`SubstrateError::Failed`] (a 500). Which statements can
-/// contend is wider than it looks — see `pplx_space_api::controllers::db_contention_error`,
+/// contend is wider than it looks — see [`controller_error::db_contention_error`],
 /// whose reasoning about `INSERT ... ON CONFLICT`, plain `UPDATE`/`DELETE`,
 /// and classifying every statement on a path rather than only the guard
 /// applies here unchanged.
