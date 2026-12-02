@@ -8,7 +8,6 @@ use pplx_space_credential_injection::proto::ResolvedNetworkCredential;
 use pplx_space_credmgr_client::{
     NETWORK_CREDENTIAL_RESOLUTION_TIMEOUT, proto::ResolveNetworkCredentialsRequest,
 };
-use pplx_space_durations::parse_grpc_timeout;
 use pplx_space_net_common::EffectiveNetworkPolicyRef;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_spaced_guest_protocol::{validate_duration, validate_optional_reason};
@@ -29,6 +28,7 @@ use pplx_space_spaced_protocol::proto::host_control::{
 use tonic::{Request, Response, Status};
 
 use super::SandboxManagerService;
+use super::activation_support::grpc_timeout_budget;
 use super::network_policy::{EffectiveNetworkPolicy, effective_network_policy_ref};
 
 // Add local authorization and transport headroom to the owning downstream
@@ -64,12 +64,8 @@ fn credential_agent_unreachable(status: &Status) -> bool {
 
 fn credential_resolution_deadline<T>(request: &Request<T>) -> (tokio::time::Instant, bool) {
     let started = tokio::time::Instant::now();
-    let caller_timeout = request
-        .metadata()
-        .get("grpc-timeout")
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_grpc_timeout)
-        .filter(|timeout| *timeout <= CREDENTIAL_INJECTION_TIMEOUT);
+    let caller_timeout =
+        grpc_timeout_budget(request).filter(|timeout| *timeout <= CREDENTIAL_INJECTION_TIMEOUT);
     (
         started + caller_timeout.unwrap_or(CREDENTIAL_INJECTION_TIMEOUT),
         caller_timeout.is_some(),
