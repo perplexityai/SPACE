@@ -112,8 +112,7 @@ pub(crate) struct Handled {
 pub(crate) enum Step {
     Check(Check),
     Issue(Issuance),
-    /// A first assignment left unissued: leased in canary outside H17a's
-    /// path, or held back by a failure.
+    /// A first assignment held back by a failure, unissued.
     Skipped,
     /// The check's store call failed.
     CheckError,
@@ -192,21 +191,21 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
         let step = match issued {
             Ok(issuance) => Step::Issue(issuance),
             Err(error) => {
-                tracing::warn!(%rollout, node = %target.node_id, %error, "firewall rules canary issuance failed");
+                tracing::warn!(rollout = %target.rollout_id, node = %target.node_id, %error, "firewall rules canary issuance failed");
                 // As in the loop below: the connection may be broken.
                 conn = pool.acquire().await.map_err(DbError::from)?;
                 Step::IssueError
             }
         };
         end(&mut conn, &target, step, config).await?;
-        log(rollout, target.node_id, step);
+        log(target.rollout_id, target.node_id, step);
         return Ok(vec![Handled {
             node: target.node_id,
             step,
         }]);
     }
-    // After the canary's own redrive, which takes back its unissued claims
-    // uncharged.
+    // After the canary's own redrive, which takes back its lapsed unissued
+    // claims without failing them.
     let redriven = redrive_expired(&mut *conn, rollout, config.policy.max_attempts).await?;
     let mut held =
         !canary && (redriven.failed > 0 || rollout_has_failed(&mut *conn, rollout).await?);
@@ -214,7 +213,8 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
     // A claim leases due checks first, so one that fails holds the first
     // assignments after it.
     let leased = match (canary, held) {
-        (true, _) => lease_targets(&mut conn, rollout, 1, config.lease, LEASE_SCAN).await?,
+        // The canary's first assignment is `lease_first_canary`'s alone.
+        (true, _) => lease_checks(&mut conn, rollout, 1, config.lease, LEASE_SCAN).await?,
         (false, true) => {
             lease_checks(&mut conn, rollout, config.active_limit, config.lease, scan).await?
         }
@@ -234,7 +234,7 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
             )
             .await
             .map(Step::Check),
-            Work::FirstAssignment if canary || held => Ok(Step::Skipped),
+            Work::FirstAssignment if held => Ok(Step::Skipped),
             Work::FirstAssignment => issue_and_release(
                 &mut conn,
                 &target,
