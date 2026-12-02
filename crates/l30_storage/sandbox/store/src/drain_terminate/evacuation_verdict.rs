@@ -27,9 +27,17 @@
 //! with the report after it is made: a ready copy of another artifact never
 //! stands
 //! in for the reported one, since the node may hold
-//! a newer capture than the catalog's. Any other row is released only when
-//! it is gone or terminal, or when an active execution of it is bound to
-//! another node by name; a placement elsewhere alone doesn't prove the
+//! a newer capture than the catalog's, with one exception: when both
+//! selectors agree on one other full capture, the row is released only if
+//! the catalog also proves the reported artifact itself durable, at a live
+//! location that parses as a storage URI, and the row is homed on a
+//! concrete other node, under another Kubernetes name, with nothing active
+//! anywhere ([`ReleaseReason::ReportedCopyDurable`]). No timestamp decides
+//! that release: the reported capture may be newer than the one a wake
+//! loads. Both stay in the catalog, and retention may later remove the
+//! reported one, never the one a wake loads. Any other row is released only
+//! when it is gone or terminal, or when an active execution of it is bound
+//! to another node by name; a placement elsewhere alone doesn't prove the
 //! sandbox has left the node.
 
 use std::sync::LazyLock;
@@ -76,6 +84,12 @@ pub enum ReleaseReason {
     /// The row is `suspended` and a user wake would restore exactly the
     /// reported artifact from the catalog.
     Durable,
+    /// The row is `suspended`, a user wake would restore another full
+    /// capture, the same one by both selectors, and the catalog holds the
+    /// reported artifact durable too: the row is homed on a concrete other
+    /// node, under another Kubernetes name, neither pointer names this node,
+    /// and it has no active execution anywhere.
+    ReportedCopyDurable,
 }
 
 /// What one suspend restore selector would load for the row, as the real
@@ -130,6 +144,16 @@ struct EvacuationFacts {
     /// the row: `restoring`, its `lifecycle_changed_at` now, its placement
     /// clock left as it is.
     retry_pick: Option<WakePick>,
+    /// The live storage locations of the row's ready full snapshots of the
+    /// reported artifact, unvalidated, whenever they were taken.
+    reported_uris: Vec<String>,
+    /// The Kubernetes name mapped to the row's home, its target node or else
+    /// its active node; none when it has no home or the home no mapping.
+    home_k8s_name: Option<String>,
+    /// The draining node's Kubernetes name, if it has one.
+    node_k8s_name: Option<String>,
+    /// The row has an active execution, on any node or on none.
+    has_active_execution: bool,
 }
 
 impl EvacuationFacts {
@@ -152,6 +176,9 @@ pub const STOPPED_HELD: &str = "a stopped sandbox: drain v2 doesn't move stopped
 /// Released, and nothing else:
 /// - the row is gone, `failed`, or the `deleted` tombstone;
 /// - `suspended`, and a user wake would restore exactly `reported`;
+/// - `suspended`, a user wake would restore another full capture, and
+///   [`listed_copy_hold`] finds nothing that keeps `reported` from being
+///   durable while the row lives on a concrete other node;
 /// - `started`, `paused` or `suspending`, not active on the node, with an
 ///   active execution bound to a named other node;
 /// - in any other lifecycle this build knows, homed on another node, not
@@ -181,7 +208,7 @@ fn decide(node_id: NodeId, reported: Uuid, facts: Option<&EvacuationFacts>) -> E
     let runs_elsewhere = !active_here && facts.runs_on_named_other_node;
     match lifecycle {
         SandboxLifecycle::Failed => Released(ReleaseReason::Terminal),
-        SandboxLifecycle::Suspended => suspended(reported, facts),
+        SandboxLifecycle::Suspended => suspended(node_id, reported, facts),
         SandboxLifecycle::Started | SandboxLifecycle::Paused | SandboxLifecycle::Suspending => {
             if active_here {
                 Holds(format!(
@@ -228,10 +255,11 @@ fn decide(node_id: NodeId, reported: Uuid, facts: Option<&EvacuationFacts>) -> E
     }
 }
 
-/// [`decide`]'s `suspended` branch: released only when a user wake would
-/// restore exactly `reported`; otherwise the first thing that keeps it from
-/// doing so.
-fn suspended(reported: Uuid, facts: &EvacuationFacts) -> EvacuationVerdict {
+/// [`decide`]'s `suspended` branch: released when a user wake would restore
+/// exactly `reported`, or another full capture with `reported` durable too
+/// ([`listed_copy_hold`]); otherwise the first thing that keeps it from doing
+/// so.
+fn suspended(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> EvacuationVerdict {
     use EvacuationVerdict::{Holds, Released};
     if facts.wake_restores(reported) {
         return Released(ReleaseReason::Durable);
@@ -243,13 +271,8 @@ fn suspended(reported: Uuid, facts: &EvacuationFacts) -> EvacuationVerdict {
     let other = picks.iter().filter_map(|pick| pick.as_ref()).find(|pick| {
         pick.artifact_id != Some(reported) || pick.artifact_kind.as_deref() != Some("full")
     });
-    Holds(if tied {
-        format!(
-            "a wake could load more than one capture taken at the same time, so it may not \
-             restore the reported artifact {reported}"
-        )
-    } else if let Some(other) = other {
-        match other.artifact_id {
+    if !tied && let Some(other) = other {
+        let held = match other.artifact_id {
             Some(artifact) => format!(
                 "a wake would restore artifact {artifact}, not the reported artifact {reported}"
             ),
@@ -257,7 +280,17 @@ fn suspended(reported: Uuid, facts: &EvacuationFacts) -> EvacuationVerdict {
                 "a wake would restore a snapshot with no artifact identity, not the reported \
                  artifact {reported}"
             ),
-        }
+        };
+        return match listed_copy_hold(node_id, reported, facts) {
+            None => Released(ReleaseReason::ReportedCopyDurable),
+            Some(why) => Holds(format!("{held}, and {why}")),
+        };
+    }
+    Holds(if tied {
+        format!(
+            "a wake could load more than one capture taken at the same time, so it may not \
+             restore the reported artifact {reported}"
+        )
     } else if picks.iter().any(|pick| pick.is_some()) && picks.iter().any(|pick| pick.is_none()) {
         format!("the wake's selectors disagree on what to restore (reported artifact {reported})")
     } else if picks.iter().any(|pick| pick.is_some()) {
@@ -283,6 +316,88 @@ fn suspended(reported: Uuid, facts: &EvacuationFacts) -> EvacuationVerdict {
     })
 }
 
+/// Why a `suspended` row a wake wouldn't restore `reported` for, though it
+/// would restore some other capture with no tie, still holds the node: the
+/// first reason, or none when the release is proven. The reported artifact
+/// first, so a missing or refused copy of it is never made up for by the
+/// other capture: a ready full snapshot of exactly this sandbox and
+/// artifact, with a live location that parses as a storage URI, others
+/// malformed or not. Then
+/// neither pointer may name the node, and the row's home, its target node or
+/// else its active node, must be mapped to a Kubernetes name, known and not
+/// the node's. Then nothing of the row may be active anywhere. Last, both
+/// selectors must pick the same other full capture, unambiguously, with an
+/// artifact identity, at the same location, which parses. No timestamp is
+/// compared.
+fn listed_copy_hold(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> Option<String> {
+    if facts.reported_uris.is_empty() {
+        return Some(format!(
+            "the catalog holds no ready full copy of the reported artifact {reported} at a live \
+             storage location"
+        ));
+    }
+    if !facts
+        .reported_uris
+        .iter()
+        .any(|uri| StorageUri::parse(uri).is_ok())
+    {
+        return Some(format!(
+            "no live storage location of the reported artifact {reported} is a storage URI a \
+             wake accepts"
+        ));
+    }
+    if facts.active_node_id == Some(node_id) {
+        return Some("the row is still active on this node".to_owned());
+    }
+    if facts.target_node_id == Some(node_id) {
+        return Some("the row is still placed for this node".to_owned());
+    }
+    let Some(home) = facts.target_node_id.or(facts.active_node_id) else {
+        return Some("the row has no home on another node".to_owned());
+    };
+    let Some(home_name) = facts.home_k8s_name.as_deref() else {
+        return Some(format!("its home node {home} has no Kubernetes name"));
+    };
+    let Some(node_name) = facts.node_k8s_name.as_deref() else {
+        return Some("this node has no Kubernetes name to tell its home from".to_owned());
+    };
+    if home_name == node_name {
+        return Some(format!(
+            "its home node {home} has this node's Kubernetes name {node_name}"
+        ));
+    }
+    if facts.has_active_execution {
+        return Some("the row has an active execution".to_owned());
+    }
+    let (Some(fresh), Some(retry)) = (&facts.fresh_pick, &facts.retry_pick) else {
+        return Some("the wake's selectors disagree on what to restore".to_owned());
+    };
+    let Some(artifact) = fresh.artifact_id else {
+        return Some("a wake would restore a snapshot with no artifact identity".to_owned());
+    };
+    if retry.artifact_id != Some(artifact) || artifact == reported {
+        return Some("the wake's selectors would restore different captures".to_owned());
+    }
+    if fresh.artifact_kind.as_deref() != Some("full")
+        || retry.artifact_kind.as_deref() != Some("full")
+    {
+        return Some(format!(
+            "the capture {artifact} a wake would restore isn't a full one"
+        ));
+    }
+    if fresh.storage_uri != retry.storage_uri {
+        return Some(format!(
+            "the wake's selectors would load {artifact} from different locations"
+        ));
+    }
+    if StorageUri::parse(&fresh.storage_uri).is_err() {
+        return Some(format!(
+            "the location a wake would restore {artifact} from isn't a storage URI a wake accepts"
+        ));
+    }
+    None
+}
+
 /// One row as [`read_facts`] decodes it: `None` columns when the row is
 /// gone.
 #[derive(sqlx::FromRow)]
@@ -301,6 +416,10 @@ struct FactsRow {
     retry_artifact_kind: Option<String>,
     retry_uri: Option<String>,
     retry_tied: Option<bool>,
+    reported_uris: Vec<String>,
+    home_k8s_name: Option<String>,
+    node_k8s_name: Option<String>,
+    has_active_execution: bool,
 }
 
 /// One selector's pick from its four columns: none when it picks nothing.
@@ -404,7 +523,28 @@ async fn read_facts(
                     retry.local_artifact_id AS retry_artifact_id,
                     retry.artifact_kind AS retry_artifact_kind,
                     retry.uri AS retry_uri,
-                    retry.tied AS retry_tied
+                    retry.tied AS retry_tied,
+                    ARRAY(
+                      SELECT listed_storage.storage_connection_string
+                        FROM snapshots listed
+                        JOIN snapshot_storage_locations listed_storage
+                          ON listed_storage.snapshot_id = listed.id
+                       WHERE listed.sandbox_id = s.id
+                         AND listed.local_artifact_id = r.artifact_id
+                         AND listed.type = 'full'
+                         AND listed.artifact_kind = 'full'
+                         AND listed.state = 'ready'
+                         AND listed_storage.orphaned_at IS NULL
+                       ORDER BY listed_storage.storage_connection_string
+                    ) AS reported_uris,
+                    (SELECT k8s_node_name FROM node_k8s
+                      WHERE node_id = COALESCE(s.target_node_id, s.active_node_id)
+                    ) AS home_k8s_name,
+                    (SELECT k8s_node_name FROM node_k8s WHERE node_id = $3) AS node_k8s_name,
+                    COALESCE(EXISTS (
+                      SELECT 1 FROM sandbox_k8s_executions e
+                       WHERE e.sandbox_id = s.id AND e.active
+                    ), FALSE) AS has_active_execution
                FROM UNNEST($1::UUID[], $2::UUID[]) WITH ORDINALITY
                     AS r(sandbox_id, artifact_id, n)
                LEFT JOIN sandboxes s ON s.id = r.sandbox_id
@@ -455,6 +595,10 @@ async fn read_facts(
                     row.retry_uri,
                     row.retry_tied,
                 ),
+                reported_uris: row.reported_uris,
+                home_k8s_name: row.home_k8s_name,
+                node_k8s_name: row.node_k8s_name,
+                has_active_execution: row.has_active_execution,
             })
         })
         .collect())

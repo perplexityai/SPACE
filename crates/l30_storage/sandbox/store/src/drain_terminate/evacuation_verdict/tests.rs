@@ -155,6 +155,14 @@ fn facts(node: NodeId, other: NodeId, cell: &Cell) -> EvacuationFacts {
         reported_after_placement: cell.after_placement,
         fresh_pick: cell.wake_selects.then(reported_pick),
         retry_pick: cell.wake_selects.then(reported_pick),
+        reported_uris: if cell.reported_durable {
+            vec![SELECTED_URI.to_owned()]
+        } else {
+            Vec::new()
+        },
+        home_k8s_name: None,
+        node_k8s_name: Some(NODE_NAME.to_owned()),
+        has_active_execution: false,
     }
 }
 
@@ -352,9 +360,11 @@ fn the_release_reasons() {
 /// nowhere the control plane knows of; a stopped row; a row in another
 /// known lifecycle with no execution on another node; and each reason of
 /// the `suspended` branch, in the order it checks them: a tie at the
-/// newest timestamp, a pick of another artifact, a pick with no artifact
-/// identity, selectors that disagree, a location a wake refuses, no ready
-/// full snapshot, a capture before the placement, and no pick at all.
+/// newest timestamp, selectors that disagree, a location a wake refuses,
+/// no ready full snapshot, a capture before the placement, and no pick at
+/// all. A pick of another capture holds only for why the reported
+/// artifact's listed copy can't release the row: each of those reasons is
+/// one change to a row whose listed copy releases it.
 #[test]
 fn each_hold_reason() {
     const OTHER_ARTIFACT: Uuid = Uuid::from_u128(0xb2);
@@ -445,21 +455,7 @@ fn each_hold_reason() {
             ),
             format!(
                 "a wake would restore artifact {OTHER_ARTIFACT}, not the reported artifact \
-                 {REPORTED}"
-            ),
-        ),
-        (
-            "suspended, a wake picks a snapshot with no artifact identity",
-            picked(
-                Some(reported_pick()),
-                Some(WakePick {
-                    artifact_id: None,
-                    ..reported_pick()
-                }),
-            ),
-            format!(
-                "a wake would restore a snapshot with no artifact identity, not the reported \
-                 artifact {REPORTED}"
+                 {REPORTED}, and the row is still placed for this node"
             ),
         ),
         (
@@ -506,6 +502,193 @@ fn each_hold_reason() {
             format!(
                 "a wake would load no snapshot from the catalog for the row (reported artifact \
                  {REPORTED})"
+            ),
+        ),
+    ] {
+        assert_eq!(
+            decide(node, REPORTED, Some(&facts)),
+            EvacuationVerdict::Holds(reason),
+            "{case}"
+        );
+    }
+    const OTHER_NAME: &str = "worker-elsewhere.synthetic.internal";
+    let other_pick = |artifact_id| WakePick {
+        artifact_id,
+        storage_uri: "s3://test-bucket/verdict/other?region=us-east-1".to_owned(),
+        ..reported_pick()
+    };
+    // Homed on another node by another Kubernetes name, nothing of it
+    // active, the reported artifact listed at a location a wake accepts,
+    // and both selectors loading the same other full capture from one
+    // location: the listed copy releases it.
+    let copy = EvacuationFacts {
+        fresh_pick: Some(other_pick(Some(OTHER_ARTIFACT))),
+        retry_pick: Some(other_pick(Some(OTHER_ARTIFACT))),
+        home_k8s_name: Some(OTHER_NAME.to_owned()),
+        ..held("suspended", Home::Elsewhere, true, true)
+    };
+    assert_eq!(
+        decide(node, REPORTED, Some(&copy)),
+        EvacuationVerdict::Released(ReleaseReason::ReportedCopyDurable)
+    );
+    let another = format!(
+        "a wake would restore artifact {OTHER_ARTIFACT}, not the reported artifact {REPORTED}"
+    );
+    for (case, facts, reason) in [
+        (
+            "the reported artifact has no listed copy",
+            EvacuationFacts {
+                reported_uris: Vec::new(),
+                ..copy.clone()
+            },
+            format!(
+                "{another}, and the catalog holds no ready full copy of the reported artifact \
+                 {REPORTED} at a live storage location"
+            ),
+        ),
+        (
+            "no listed location is a storage URI",
+            EvacuationFacts {
+                reported_uris: vec!["s3://test-bucket/verdict/no-region".to_owned()],
+                ..copy.clone()
+            },
+            format!(
+                "{another}, and no live storage location of the reported artifact {REPORTED} \
+                 is a storage URI a wake accepts"
+            ),
+        ),
+        (
+            "active on the node",
+            EvacuationFacts {
+                active_node_id: Some(node),
+                ..copy.clone()
+            },
+            format!("{another}, and the row is still active on this node"),
+        ),
+        (
+            "placed for the node",
+            EvacuationFacts {
+                target_node_id: Some(node),
+                ..copy.clone()
+            },
+            format!("{another}, and the row is still placed for this node"),
+        ),
+        (
+            "no home",
+            EvacuationFacts {
+                active_node_id: None,
+                target_node_id: None,
+                ..copy.clone()
+            },
+            format!("{another}, and the row has no home on another node"),
+        ),
+        (
+            "a home with no Kubernetes name",
+            EvacuationFacts {
+                home_k8s_name: None,
+                ..copy.clone()
+            },
+            format!("{another}, and its home node {other} has no Kubernetes name"),
+        ),
+        (
+            "the node with no Kubernetes name",
+            EvacuationFacts {
+                node_k8s_name: None,
+                ..copy.clone()
+            },
+            format!("{another}, and this node has no Kubernetes name to tell its home from"),
+        ),
+        (
+            "a home with the node's Kubernetes name",
+            EvacuationFacts {
+                home_k8s_name: Some(NODE_NAME.to_owned()),
+                ..copy.clone()
+            },
+            format!(
+                "{another}, and its home node {other} has this node's Kubernetes name \
+                 {NODE_NAME}"
+            ),
+        ),
+        (
+            "an active execution",
+            EvacuationFacts {
+                has_active_execution: true,
+                ..copy.clone()
+            },
+            format!("{another}, and the row has an active execution"),
+        ),
+        (
+            "the retry selector loads nothing",
+            EvacuationFacts {
+                retry_pick: None,
+                ..copy.clone()
+            },
+            format!("{another}, and the wake's selectors disagree on what to restore"),
+        ),
+        (
+            "a pick with no artifact identity",
+            EvacuationFacts {
+                fresh_pick: Some(other_pick(None)),
+                ..copy.clone()
+            },
+            format!(
+                "a wake would restore a snapshot with no artifact identity, not the reported \
+                 artifact {REPORTED}, and a wake would restore a snapshot with no artifact \
+                 identity"
+            ),
+        ),
+        (
+            "the selectors pick different captures",
+            EvacuationFacts {
+                retry_pick: Some(other_pick(Some(Uuid::from_u128(0xc3)))),
+                ..copy.clone()
+            },
+            format!("{another}, and the wake's selectors would restore different captures"),
+        ),
+        (
+            "the picked capture isn't full",
+            EvacuationFacts {
+                fresh_pick: Some(WakePick {
+                    artifact_kind: Some("disk".to_owned()),
+                    ..other_pick(Some(OTHER_ARTIFACT))
+                }),
+                ..copy.clone()
+            },
+            format!(
+                "{another}, and the capture {OTHER_ARTIFACT} a wake would restore isn't a full \
+                 one"
+            ),
+        ),
+        (
+            "the selectors load it from different locations",
+            EvacuationFacts {
+                retry_pick: Some(WakePick {
+                    storage_uri: "s3://test-bucket/verdict/elsewhere?region=us-east-1".to_owned(),
+                    ..other_pick(Some(OTHER_ARTIFACT))
+                }),
+                ..copy.clone()
+            },
+            format!(
+                "{another}, and the wake's selectors would load {OTHER_ARTIFACT} from different \
+                 locations"
+            ),
+        ),
+        (
+            "the picked location isn't a storage URI",
+            EvacuationFacts {
+                fresh_pick: Some(WakePick {
+                    storage_uri: "s3://test-bucket/verdict/no-region".to_owned(),
+                    ..other_pick(Some(OTHER_ARTIFACT))
+                }),
+                retry_pick: Some(WakePick {
+                    storage_uri: "s3://test-bucket/verdict/no-region".to_owned(),
+                    ..other_pick(Some(OTHER_ARTIFACT))
+                }),
+                ..copy.clone()
+            },
+            format!(
+                "{another}, and the location a wake would restore {OTHER_ARTIFACT} from isn't a \
+                 storage URI a wake accepts"
             ),
         ),
     ] {
@@ -716,10 +899,13 @@ async fn wake_loads(pool: &PgPool, id: SandboxId) -> TestResult<(Option<String>,
 /// A suspended row's reported artifact X is released exactly when both
 /// user-wake selectors, on the same rows, load X; each case reads the
 /// verdict and both selectors. The row is placed an hour ago and its pin
-/// varies (here, elsewhere, none): no case depends on it. Released: X
-/// marked, newest, after the placement; X newest and unmarked; X with a
-/// newer failed retry of itself. Held, naming X: a newer marked Y (a
-/// durable Y doesn't stand in for X); a marked Y older than X (the
+/// varies (here, elsewhere, none). Released: X marked, newest, after the
+/// placement; X newest and unmarked; X with a newer failed retry of itself.
+/// Released only while pinned elsewhere, X ready beside the Y both
+/// selectors load ([`ReleaseReason::ReportedCopyDurable`]): a newer marked
+/// Y, and the evacuation-restore marker with a newer Y; pinned here or
+/// nowhere they hold. Held, naming X, wherever pinned: a marked Y older
+/// than X (the
 /// selectors disagree); X before the placement (neither loads it); a newer
 /// upload in flight (the retry selector loads nothing); X unknown to the
 /// catalog while a marked Y is ready, which the base verdict released; X
@@ -898,16 +1084,51 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                 tied.sort();
                 assert_eq!(newest, tied, "{case}: the fixture must tie X and Y");
             }
+            let copy_kept = home == Some(other)
+                && matches!(
+                    case,
+                    "a newer marked Y" | "the evacuation-restore marker, a newer Y ready"
+                );
             let base = case;
             let case = format!("{case}, home {home:?}");
             let answer = verdict(pool, node, id, x).await?;
-            assert_eq!(
-                answer == EvacuationVerdict::Released(ReleaseReason::Durable),
-                released,
-                "{case}: {answer:?}"
-            );
+            match (released, copy_kept) {
+                (true, _) => assert_eq!(
+                    answer,
+                    EvacuationVerdict::Released(ReleaseReason::Durable),
+                    "{case}"
+                ),
+                (false, true) => assert_eq!(
+                    answer,
+                    EvacuationVerdict::Released(ReleaseReason::ReportedCopyDurable),
+                    "{case}"
+                ),
+                (false, false) => assert!(
+                    matches!(answer, EvacuationVerdict::Holds(_)),
+                    "{case}: {answer:?}"
+                ),
+            }
             if let EvacuationVerdict::Holds(reason) = &answer {
                 assert!(reason.contains(&x.to_string()), "{case}: {reason}");
+            }
+            if base == "a marked Y older than X" {
+                // The placement-fresh selector loads Y and the retry window
+                // X: the mismatch names Y, then the listed copy's first gap.
+                let gap = if home == Some(node) {
+                    "the row is still placed for this node"
+                } else if home.is_some() {
+                    "the wake's selectors would restore different captures"
+                } else {
+                    "the row has no home on another node"
+                };
+                assert_eq!(
+                    answer,
+                    EvacuationVerdict::Holds(format!(
+                        "a wake would restore artifact {y}, not the reported artifact {x}, and \
+                         {gap}"
+                    )),
+                    "{case}"
+                );
             }
             let loaded = wake_loads(pool, id).await?;
             if case.contains("at the same time") {
@@ -1048,6 +1269,695 @@ async fn one_read_answers_the_whole_report_in_order() -> TestResult {
     );
     assert_eq!(verdicts[3], verdicts[0]);
     assert!(evacuation_verdicts(pool, node, &[]).await?.is_empty());
+    Ok(())
+}
+
+/// A node row with no Kubernetes mapping.
+async fn insert_unmapped_node(pool: &PgPool) -> TestResult<NodeId> {
+    let node_id = NodeId::new();
+    sqlx::query(sql!(
+        "INSERT INTO nodes (id, address, role, managed_by)
+         VALUES ($1, '10.0.0.8'::INET, 'worker', $2)"
+    ))
+    .bind(node_id)
+    .bind(SubstrateKind::Kubernetes)
+    .execute(pool)
+    .await?;
+    Ok(node_id)
+}
+
+/// A snapshot of the row of `snapshot_type`, for `artifact` of
+/// `artifact_kind`, in `state`, taken `age_secs` ago, with one location at
+/// `uri`, orphaned or live.
+#[allow(clippy::too_many_arguments)]
+async fn snapshot_of(
+    pool: &PgPool,
+    id: SandboxId,
+    artifact: Option<Uuid>,
+    snapshot_type: &str,
+    artifact_kind: Option<&str>,
+    state: &str,
+    age_secs: i64,
+    uri: &str,
+) -> TestResult<Uuid> {
+    let snapshot = Uuid::now_v7();
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
+                                artifact_kind, artifact_origin, org_id)
+         VALUES ($1, $2, $3, $4, NOW() - make_interval(secs => $5::BIGINT), $6, $7,
+                 CASE WHEN $6::UUID IS NULL THEN NULL ELSE 'suspend' END, $8::UUID)"
+    ))
+    .bind(snapshot)
+    .bind(id)
+    .bind(snapshot_type)
+    .bind(state)
+    .bind(age_secs)
+    .bind(artifact)
+    .bind(artifact_kind)
+    .bind(SEED_ORG_ID)
+    .execute(pool)
+    .await?;
+    add_location(pool, snapshot, uri, false).await?;
+    Ok(snapshot)
+}
+
+/// The storage location of `snapshot`, at `uri`, orphaned or live: one per
+/// snapshot (`idx_snapshot_storage_locations_snapshot_id_unique`).
+async fn add_location(pool: &PgPool, snapshot: Uuid, uri: &str, orphaned: bool) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations
+            (id, snapshot_id, storage_connection_string, org_id, orphaned_at)
+         VALUES ($1, $2, $3, $4::UUID, CASE WHEN $5 THEN NOW() END)"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(snapshot)
+    .bind(uri)
+    .bind(SEED_ORG_ID)
+    .bind(orphaned)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// An execution of the row at `generation`, on `node_name` or on none, in
+/// `state`, active or not, last updated `age_secs` ago.
+async fn execution(
+    pool: &PgPool,
+    id: SandboxId,
+    generation: i64,
+    node_name: Option<&str>,
+    state: &str,
+    active: bool,
+    age_secs: i64,
+) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active,
+             updated_at)
+         VALUES ($1, $2, $3, 'sandboxes', $4, $5, $6, NOW() - make_interval(secs => $7::BIGINT))"
+    ))
+    .bind(id)
+    .bind(generation)
+    .bind(format!("space-sbx-{}-g{generation}", id.as_uuid().simple()))
+    .bind(node_name)
+    .bind(state)
+    .bind(active)
+    .bind(age_secs)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Remove every snapshot of the row's `artifact`, its locations first.
+async fn drop_artifact(pool: &PgPool, id: SandboxId, artifact: Uuid) -> TestResult {
+    sqlx::query(sql!(
+        "DELETE FROM snapshot_storage_locations l
+          USING snapshots sn
+          WHERE l.snapshot_id = sn.id AND sn.sandbox_id = $1 AND sn.local_artifact_id = $2"
+    ))
+    .bind(id)
+    .bind(artifact)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "DELETE FROM snapshots WHERE sandbox_id = $1 AND local_artifact_id = $2"
+    ))
+    .bind(id)
+    .bind(artifact)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Every column of the rows of `ids` and of their executions, snapshots and
+/// locations, as text: equal before and after iff nothing wrote them.
+async fn images(pool: &PgPool, ids: &[SandboxId]) -> TestResult<String> {
+    let ids: Vec<Uuid> = ids.iter().map(|id| id.as_uuid()).collect();
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT COALESCE(string_agg(image, '|' ORDER BY image), '') FROM (
+             SELECT to_jsonb(s)::TEXT AS image FROM sandboxes s WHERE s.id = ANY($1)
+             UNION ALL
+             SELECT to_jsonb(e)::TEXT FROM sandbox_k8s_executions e WHERE e.sandbox_id = ANY($1)
+             UNION ALL
+             SELECT to_jsonb(sn)::TEXT FROM snapshots sn WHERE sn.sandbox_id = ANY($1)
+             UNION ALL
+             SELECT to_jsonb(l)::TEXT FROM snapshot_storage_locations l
+               JOIN snapshots sn ON sn.id = l.snapshot_id WHERE sn.sandbox_id = ANY($1)
+         ) images"
+    ))
+    .bind(ids)
+    .fetch_one(pool)
+    .await?)
+}
+
+const BEFORE_PLACEMENT: i64 = 7_200;
+const AFTER_PLACEMENT: i64 = 600;
+const NEWER: i64 = 300;
+
+fn uri(name: &str) -> String {
+    format!("s3://test-bucket/listed-copy/{name}?region=us-east-1")
+}
+
+/// A `suspended` row placed an hour ago, pinned to `home` and active
+/// nowhere, as a suspend leaves it; the reported X ready before the
+/// placement at a location of its own, and Y ready since, marked, which
+/// both selectors load.
+async fn copy_kept_row(pool: &PgPool, home: Option<NodeId>) -> TestResult<(SandboxId, Uuid, Uuid)> {
+    let id = insert_sandbox(pool, "suspended", home).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = NULL, placement = 'unplaced' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    let x = Uuid::now_v7();
+    let y = Uuid::now_v7();
+    snapshot_at(pool, id, x, "ready", BEFORE_PLACEMENT, &uri("x"), false).await?;
+    snapshot_at(pool, id, y, "ready", AFTER_PLACEMENT, &uri("y"), false).await?;
+    mark(pool, id, y).await?;
+    Ok((id, x, y))
+}
+
+/// The listed older-copy release over real rows and both real selectors.
+/// The baseline: a suspended row pinned to another node B, active nowhere,
+/// no active execution, the reported X ready before the placement (so no
+/// timestamp or placement rule decides it: X needn't be the newer, or even
+/// fresh), and a marked Y both selectors load, is released for that reason;
+/// so is the same with Y unmarked and newest, with X newer than the
+/// placement but older than Y, and with X at one malformed location and,
+/// retried as another snapshot of the same artifact, a valid
+/// one. Nothing is written, to it or to an unlisted row of the same
+/// shape. Held, each for the reason the verdict gives first: X absent; X on
+/// another sandbox only; X not ready, failed, of a non-full kind or type;
+/// X only behind an orphaned or a malformed location; Y tied with another
+/// capture; Y without artifact identity; Y of a non-full kind; the
+/// selectors on different captures; Y at a location a wake refuses; no Y at
+/// all; either pointer on the draining node (a failed wake's revert leaves
+/// its target there); no home; a home with no Kubernetes mapping, even with
+/// an execution history naming another node; a home under the draining
+/// node's name; a draining node with no name; an active execution, stale,
+/// unbound or on a third node.
+///
+/// Not built, as the real selectors can't reach it: both selectors on one
+/// capture at different locations without a tie (one location per snapshot,
+/// `idx_snapshot_storage_locations_snapshot_id_unique`, and both take their
+/// newest candidate, so a second snapshot of the capture at another location
+/// is either newer for both or tied), and an agreed Y not newer than a
+/// ready X (the retry window admits every ready full snapshot at or after
+/// the placement clock and takes the newest, so X loses to Y only by being
+/// older or before the clock). The verdict compares no timestamp either way.
+#[tokio::test(flavor = "current_thread")]
+async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = insert_node(pool, NODE_NAME).await?;
+    let other_name = "worker-elsewhere.synthetic.internal";
+    let other = insert_node(pool, other_name).await?;
+    let same_name = insert_node(pool, NODE_NAME).await?;
+    let unmapped = insert_unmapped_node(pool).await?;
+    let unnamed_draining = insert_unmapped_node(pool).await?;
+    let released = || EvacuationVerdict::Released(ReleaseReason::ReportedCopyDurable);
+    for case in [
+        "proven",
+        "proven, Y unmarked and newest",
+        "proven, X newer than the placement, older than Y",
+        "proven, X at a malformed and, retried, a valid location",
+        "X absent",
+        "X on another sandbox only",
+        "X not ready",
+        "X failed",
+        "X of a non-full kind",
+        "X of type disk",
+        "X behind an orphaned location only",
+        "X behind a malformed location only",
+        "Y tied",
+        "Y without artifact identity",
+        "Y of a non-full kind",
+        "the selectors on different captures",
+        "Y at a location a wake refuses",
+        "no Y",
+        "target on the draining node",
+        "active on the draining node",
+        "no home",
+        "home unmapped, history elsewhere",
+        "home under the draining node's name",
+        "draining node unnamed",
+        "a stale active execution",
+        "an unbound active execution",
+        "an active execution on a third node",
+    ] {
+        let (id, x, y) = copy_kept_row(pool, Some(other)).await?;
+        let mut draining = node;
+        let mut loads = Some((Some(uri("y")), Some(uri("y"))));
+        let expect: Result<(), &str> = match case {
+            "proven" => Ok(()),
+            "proven, Y unmarked and newest" => {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET current_local_artifact_id = NULL,
+                            current_local_artifact_kind = NULL,
+                            current_local_artifact_origin = NULL
+                      WHERE id = $1"
+                ))
+                .bind(id)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }
+            "proven, X newer than the placement, older than Y" => {
+                sqlx::query(sql!(
+                    "UPDATE snapshots SET timestamp = NOW() - INTERVAL '1200 seconds'
+                      WHERE sandbox_id = $1 AND local_artifact_id = $2"
+                ))
+                .bind(id)
+                .bind(x)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }
+            "proven, X at a malformed and, retried, a valid location" => {
+                sqlx::query(sql!(
+                    "UPDATE snapshot_storage_locations l
+                        SET storage_connection_string = 's3://test-bucket/listed-copy/no-region'
+                       FROM snapshots sn
+                      WHERE l.snapshot_id = sn.id AND sn.sandbox_id = $1
+                        AND sn.local_artifact_id = $2"
+                ))
+                .bind(id)
+                .bind(x)
+                .execute(pool)
+                .await?;
+                // One location per snapshot: a retried backup of the same
+                // artifact is another snapshot row, here at a valid location.
+                snapshot_at(
+                    pool,
+                    id,
+                    x,
+                    "ready",
+                    BEFORE_PLACEMENT,
+                    &uri("x-valid"),
+                    false,
+                )
+                .await?;
+                Ok(())
+            }
+            "X absent" | "X on another sandbox only" => {
+                drop_artifact(pool, id, x).await?;
+                if case == "X on another sandbox only" {
+                    let elsewhere = insert_sandbox(pool, "suspended", Some(other)).await?;
+                    snapshot_at(
+                        pool,
+                        elsewhere,
+                        x,
+                        "ready",
+                        AFTER_PLACEMENT,
+                        &uri("x"),
+                        false,
+                    )
+                    .await?;
+                }
+                Err("no ready full copy of the reported artifact")
+            }
+            "X not ready" | "X failed" => {
+                sqlx::query(sql!(
+                    "UPDATE snapshots SET state = $3 WHERE sandbox_id = $1 AND local_artifact_id = $2"
+                ))
+                .bind(id)
+                .bind(x)
+                .bind(if case == "X failed" { "failed" } else { "creating" })
+                .execute(pool)
+                .await?;
+                Err("no ready full copy of the reported artifact")
+            }
+            "X of a non-full kind" | "X of type disk" => {
+                drop_artifact(pool, id, x).await?;
+                // Each case fails one predicate alone: a full snapshot
+                // whose artifact kind is disk, or a disk snapshot whose
+                // artifact kind is full.
+                let (snapshot_type, artifact_kind) = if case == "X of type disk" {
+                    ("disk", "full")
+                } else {
+                    ("full", "disk")
+                };
+                snapshot_of(
+                    pool,
+                    id,
+                    Some(x),
+                    snapshot_type,
+                    Some(artifact_kind),
+                    "ready",
+                    BEFORE_PLACEMENT,
+                    &uri("x"),
+                )
+                .await?;
+                Err("no ready full copy of the reported artifact")
+            }
+            "X behind an orphaned location only" => {
+                sqlx::query(sql!(
+                    "UPDATE snapshot_storage_locations l SET orphaned_at = NOW()
+                       FROM snapshots sn
+                      WHERE l.snapshot_id = sn.id AND sn.sandbox_id = $1
+                        AND sn.local_artifact_id = $2"
+                ))
+                .bind(id)
+                .bind(x)
+                .execute(pool)
+                .await?;
+                Err("no ready full copy of the reported artifact")
+            }
+            "X behind a malformed location only" => {
+                sqlx::query(sql!(
+                    "UPDATE snapshot_storage_locations l
+                        SET storage_connection_string = 's3://test-bucket/listed-copy/no-region'
+                       FROM snapshots sn
+                      WHERE l.snapshot_id = sn.id AND sn.sandbox_id = $1
+                        AND sn.local_artifact_id = $2"
+                ))
+                .bind(id)
+                .bind(x)
+                .execute(pool)
+                .await?;
+                Err("is a storage URI a wake accepts")
+            }
+            "Y tied" => {
+                // Unmarked, Y and Z ready at one timestamp: neither selector
+                // can say which a wake loads.
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET current_local_artifact_id = NULL,
+                            current_local_artifact_kind = NULL,
+                            current_local_artifact_origin = NULL
+                      WHERE id = $1"
+                ))
+                .bind(id)
+                .execute(pool)
+                .await?;
+                let ys: Uuid = sqlx::query_scalar(sql!(
+                    "SELECT id FROM snapshots WHERE sandbox_id = $1 AND local_artifact_id = $2"
+                ))
+                .bind(id)
+                .bind(y)
+                .fetch_one(pool)
+                .await?;
+                let zs = snapshot_at(
+                    pool,
+                    id,
+                    Uuid::now_v7(),
+                    "ready",
+                    AFTER_PLACEMENT,
+                    &uri("z"),
+                    false,
+                )
+                .await?;
+                same_time(pool, zs, ys).await?;
+                loads = None;
+                Err("same time")
+            }
+            "Y without artifact identity" | "Y of a non-full kind" => {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET current_local_artifact_id = NULL,
+                            current_local_artifact_kind = NULL,
+                            current_local_artifact_origin = NULL
+                      WHERE id = $1"
+                ))
+                .bind(id)
+                .execute(pool)
+                .await?;
+                let (artifact, kind) = if case == "Y of a non-full kind" {
+                    (Some(Uuid::now_v7()), Some("disk"))
+                } else {
+                    (None, None)
+                };
+                snapshot_of(pool, id, artifact, "full", kind, "ready", NEWER, &uri("w")).await?;
+                loads = Some((Some(uri("w")), Some(uri("w"))));
+                Err(if case == "Y of a non-full kind" {
+                    "isn't a full one"
+                } else {
+                    "no artifact identity"
+                })
+            }
+            "the selectors on different captures" => {
+                // The placement-fresh selector takes the marked Y; the
+                // retry window takes the newer unmarked W.
+                snapshot_at(pool, id, Uuid::now_v7(), "ready", NEWER, &uri("w"), false).await?;
+                loads = Some((Some(uri("y")), Some(uri("w"))));
+                Err("different captures")
+            }
+            "Y at a location a wake refuses" => {
+                sqlx::query(sql!(
+                    "UPDATE snapshot_storage_locations l
+                        SET storage_connection_string = 's3://test-bucket/listed-copy/y-no-region'
+                       FROM snapshots sn
+                      WHERE l.snapshot_id = sn.id AND sn.sandbox_id = $1
+                        AND sn.local_artifact_id = $2"
+                ))
+                .bind(id)
+                .bind(y)
+                .execute(pool)
+                .await?;
+                loads = Some((
+                    Some("s3://test-bucket/listed-copy/y-no-region".to_owned()),
+                    Some("s3://test-bucket/listed-copy/y-no-region".to_owned()),
+                ));
+                Err("isn't a storage URI a wake accepts")
+            }
+            "no Y" => {
+                drop_artifact(pool, id, y).await?;
+                loads = Some((None, None));
+                Err("before the row's last placement")
+            }
+            "target on the draining node" => {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+                ))
+                .bind(id)
+                .bind(node)
+                .execute(pool)
+                .await?;
+                Err("still placed for this node")
+            }
+            "active on the draining node" => {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+                ))
+                .bind(id)
+                .bind(node)
+                .execute(pool)
+                .await?;
+                Err("still active on this node")
+            }
+            "no home" => {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
+                ))
+                .bind(id)
+                .execute(pool)
+                .await?;
+                Err("no home on another node")
+            }
+            "home unmapped, history elsewhere" => {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+                ))
+                .bind(id)
+                .bind(unmapped)
+                .execute(pool)
+                .await?;
+                execution(pool, id, 1, Some(other_name), "suspended", false, 3_600).await?;
+                Err("has no Kubernetes name")
+            }
+            "home under the draining node's name" => {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+                ))
+                .bind(id)
+                .bind(same_name)
+                .execute(pool)
+                .await?;
+                Err("has this node's Kubernetes name")
+            }
+            "draining node unnamed" => {
+                draining = unnamed_draining;
+                Err("this node has no Kubernetes name")
+            }
+            "a stale active execution" => {
+                execution(pool, id, 1, Some(other_name), "suspended", true, 86_400).await?;
+                Err("an active execution")
+            }
+            "an unbound active execution" => {
+                execution(pool, id, 1, None, "creating", true, 0).await?;
+                Err("an active execution")
+            }
+            _ => {
+                execution(
+                    pool,
+                    id,
+                    1,
+                    Some("worker-third.synthetic.internal"),
+                    "running",
+                    true,
+                    0,
+                )
+                .await?;
+                Err("an active execution")
+            }
+        };
+        let (unlisted, _, _) = copy_kept_row(pool, Some(other)).await?;
+        let before = images(pool, &[id, unlisted]).await?;
+        let answer = verdict(pool, draining, id, x).await?;
+        match expect {
+            Ok(()) => assert_eq!(answer, released(), "{case}"),
+            Err(why) => {
+                let EvacuationVerdict::Holds(reason) = &answer else {
+                    panic!("{case}: {answer:?}");
+                };
+                assert!(reason.contains(why), "{case}: {reason}");
+                assert!(reason.contains(&x.to_string()), "{case}: {reason}");
+            }
+        }
+        assert_eq!(
+            images(pool, &[id, unlisted]).await?,
+            before,
+            "{case}: nothing written"
+        );
+        if let Some(loads) = loads {
+            assert_eq!(wake_loads(pool, id).await?, loads, "{case}");
+        }
+        let _ = y;
+    }
+    Ok(())
+}
+
+/// A user wake's restore claim of the row, as the API takes it, in the
+/// caller's transaction: whether it claimed.
+async fn claim(conn: &mut sqlx::PgConnection, id: SandboxId) -> TestResult<bool> {
+    Ok(
+        crate::restore_lease::claim_user_restore(&mut *conn, id, 300, Uuid::now_v7(), 120, None)
+            .await?
+            .is_some(),
+    )
+}
+
+/// The row's pointers, placement, placement clock and marker.
+type Placed = (
+    Option<NodeId>,
+    Option<NodeId>,
+    String,
+    Option<String>,
+    Option<Uuid>,
+);
+
+async fn placement(pool: &PgPool, id: SandboxId) -> TestResult<Placed> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT active_node_id, target_node_id, placement, placement_changed_at::TEXT,
+                current_local_artifact_id
+           FROM sandboxes WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Every execution row of the sandbox, as text.
+async fn executions(pool: &PgPool, id: SandboxId) -> TestResult<String> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT COALESCE(string_agg(to_jsonb(e)::TEXT, '|' ORDER BY e.generation), '')
+           FROM sandbox_k8s_executions e WHERE e.sandbox_id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// A user wake racing the listed older-copy verdict, on its own connection
+/// and transaction, ordered by its commit, not by time. A wake whose claim
+/// committed before the verdict leaves the row `restoring`: it holds. A
+/// claim still open while the verdict reads (its row lock held) neither
+/// blocks the verdict nor is seen by it: the verdict, reading the committed
+/// `suspended` row, releases, and the claim then commits on a row the
+/// verdict didn't write, its pointers, placement, clock, marker and
+/// execution history as they were; the next verdict holds.
+#[tokio::test(flavor = "current_thread")]
+async fn a_user_wake_racing_the_listed_copy_verdict() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = insert_node(pool, NODE_NAME).await?;
+    let other_name = "worker-elsewhere.synthetic.internal";
+    let other = insert_node(pool, other_name).await?;
+
+    let (committed, x, _) = copy_kept_row(pool, Some(other)).await?;
+    execution(
+        pool,
+        committed,
+        1,
+        Some(other_name),
+        "suspended",
+        false,
+        3_600,
+    )
+    .await?;
+    let mut wake = pool.begin().await?;
+    assert!(claim(&mut wake, committed).await?, "the claim");
+    wake.commit().await?;
+    let EvacuationVerdict::Holds(reason) = verdict(pool, node, committed, x).await? else {
+        panic!("a committed wake holds the node");
+    };
+    assert!(reason.contains("restoring"), "{reason}");
+
+    let (racing, x, _) = copy_kept_row(pool, Some(other)).await?;
+    execution(pool, racing, 1, Some(other_name), "suspended", false, 3_600).await?;
+    let placed_before = placement(pool, racing).await?;
+    let executions_before = executions(pool, racing).await?;
+    let mut wake = pool.begin().await?;
+    assert!(claim(&mut wake, racing).await?, "the claim");
+    // The claim holds the row's lock, uncommitted: the verdict, on another
+    // connection, neither waits for it nor sees it.
+    let mut reader = pool.acquire().await?;
+    sqlx::query(sql!("SET lock_timeout = '1s'"))
+        .execute(&mut *reader)
+        .await?;
+    let answer = evacuation_verdicts(
+        &mut *reader,
+        node,
+        &[ReportedEvacuation {
+            sandbox_id: racing,
+            artifact_id: x,
+        }],
+    )
+    .await?;
+    sqlx::query(sql!("RESET lock_timeout"))
+        .execute(&mut *reader)
+        .await?;
+    drop(reader);
+    assert_eq!(
+        answer,
+        [EvacuationVerdict::Released(
+            ReleaseReason::ReportedCopyDurable
+        )]
+    );
+    wake.commit().await?;
+    assert_eq!(
+        placement(pool, racing).await?,
+        placed_before,
+        "the verdict moved nothing"
+    );
+    assert_eq!(
+        executions(pool, racing).await?,
+        executions_before,
+        "nor retired anything"
+    );
+    let lifecycle: String =
+        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+            .bind(racing)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(lifecycle, "restoring", "the claim's own write");
+    assert!(matches!(
+        verdict(pool, node, racing, x).await?,
+        EvacuationVerdict::Holds(_)
+    ));
     Ok(())
 }
 
