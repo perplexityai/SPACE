@@ -1309,6 +1309,46 @@ async fn operation_outcome(
     Ok((operation.state, operation.terminal_error_json))
 }
 
+#[tokio::test]
+async fn idle_delete_queues_the_guard_only_for_an_owned_sandbox() -> TestDbResult<()> {
+    use crate::public_operations::{ClaimLimits, ClaimPublicOperations};
+    use pplx_space_public_api::OperationKind;
+    use std::time::Duration;
+
+    let fixture = fixture().await?;
+    let created = create(&fixture, ORG, "101").await?;
+    let sandbox_id = seed_target(&fixture, &created).await?;
+    let path = format!("/v1/sandboxes/{sandbox_id}:delete_if_idle");
+    let condition = json!({"idle_since": "2025-01-01T00:00:00Z"});
+    let post = |org| {
+        send(
+            &fixture.app,
+            Method::POST,
+            &path,
+            owner_headers(org, "101"),
+            condition.clone(),
+        )
+    };
+    let (status, response) = post(OTHER_ORG).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    let (status, response) = post(ORG).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+
+    let store = PublicOperationStore::new(fixture.db.pool.clone());
+    let mut claim = store
+        .claim_operations_unkeyed(ClaimPublicOperations {
+            limits: ClaimLimits::any(1),
+            claim_stale_after: Duration::from_secs(60),
+            claimable_kinds: &[OperationKind::DeleteSandbox],
+        })
+        .await?;
+    let operation = claim.operations.pop().expect("the delete was queued");
+    assert_eq!(json!(operation.id), response["operation_id"]);
+    assert_eq!(operation.payload["sandbox_id"], json!(sandbox_id));
+    assert_eq!(operation.payload["delete_if_idle"], condition);
+    Ok(())
+}
+
 /// A delete that arrives before its sandbox's create has recorded the
 /// sandbox row is admitted, not answered as an unknown sandbox. It cancels
 /// the create, which never runs, and then succeeds with nothing to delete.
@@ -1706,7 +1746,7 @@ async fn a_same_key_retry_racing_an_early_delete_replays_it() -> TestDbResult<()
         .await?;
     let action = SandboxLifecycleAction::Delete;
     let key = IdempotencyKey::parse("same-key")?;
-    let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, None)
+    let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, None, None)
         .map_err(|_| "fingerprint the delete")?;
     let idempotency = CreatePublicOperationIdempotency {
         method: lifecycle_method(action),

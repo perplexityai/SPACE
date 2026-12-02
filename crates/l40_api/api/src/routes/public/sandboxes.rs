@@ -939,6 +939,24 @@ pub async fn apply_custom_sandbox_action(
             .await
             .map(IntoResponse::into_response);
     }
+    if let Some(sandbox_id) = sandbox_id_and_action.strip_suffix(":delete_if_idle") {
+        let condition = serde_json::from_slice(&body).map_err(|_| {
+            PublicApiError::bad_request("delete_if_idle requires a valid idle_since timestamp")
+        })?;
+        return enqueue_lifecycle_operation(
+            &state.pool,
+            None,
+            org.id,
+            actor.id,
+            headers,
+            sandbox_id,
+            SandboxLifecycleAction::Delete,
+            None,
+            Some(condition),
+        )
+        .await
+        .map(IntoResponse::into_response);
+    }
     let (sandbox_id, action) = parse_action_segment(&sandbox_id_and_action, |operation| {
         crate::routes::hidden_operations::visible(&state, org.id, operation)
     })?;
@@ -952,6 +970,7 @@ pub async fn apply_custom_sandbox_action(
         sandbox_id,
         action,
         rollback,
+        None,
     )
     .await
     .map(IntoResponse::into_response)
@@ -972,6 +991,7 @@ pub async fn delete_sandbox(
         headers,
         &sandbox_id,
         SandboxLifecycleAction::Delete,
+        None,
         None,
     )
     .await
@@ -1015,7 +1035,7 @@ pub(super) async fn delete_replay_in_owner_scope(
     }
     let key = idempotency_key(headers)?;
     let action = SandboxLifecycleAction::Delete;
-    let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, None)?;
+    let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, None, None)?;
     let store = PublicOperationStore::new(db.clone());
     let observation = store
         .observe_operation_idempotency(
@@ -1055,14 +1075,28 @@ async fn enqueue_lifecycle_operation(
     sandbox_id: &str,
     action: SandboxLifecycleAction,
     rollback: Option<RollbackSandboxRequest>,
+    delete_if_idle: Option<crate::public_sandbox_operations::DeleteIfIdle>,
 ) -> Result<(StatusCode, Json<SandboxOperationResponse>), PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
     let sandbox_id = parse_public_sandbox_id(sandbox_id)?;
-    let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, rollback.as_ref())?;
+    let fingerprint = lifecycle_request_fingerprint(
+        sandbox_id,
+        action,
+        rollback.as_ref(),
+        delete_if_idle.map(|condition| condition.idle_since),
+    )?;
     let store = PublicOperationStore::new(db.clone());
+    let (method, path_template) = if delete_if_idle.is_some() {
+        (
+            HttpOperationMethod::Post,
+            OperationPathTemplate::new(native_routes::DELETE_SANDBOX_IF_IDLE.path()),
+        )
+    } else {
+        (lifecycle_method(action), lifecycle_path_template(action))
+    };
     let idempotency = CreatePublicOperationIdempotency {
-        method: lifecycle_method(action),
-        path_template: lifecycle_path_template(action),
+        method,
+        path_template,
         key: &idempotency_key,
         request_fingerprint: &fingerprint,
     };
@@ -1094,7 +1128,7 @@ async fn enqueue_lifecycle_operation(
     }
     // A create can answer before its sandbox has a row. A delete in between
     // cancels or waits for that create, so it must not miss it.
-    let found = if action == SandboxLifecycleAction::Delete {
+    let found = if action == SandboxLifecycleAction::Delete && delete_if_idle.is_none() {
         admission
             .delete_target_belongs_to_org(sandbox_id, org_id)
             .await?
@@ -1113,7 +1147,7 @@ async fn enqueue_lifecycle_operation(
         action,
         rollback,
         wake_activity: None,
-        delete_if_idle: None,
+        delete_if_idle,
     }
     .into_json();
     let input = CreatePublicOperation {
@@ -1340,13 +1374,23 @@ pub(super) fn lifecycle_request_fingerprint(
     sandbox_id: PublicSandboxId,
     action: SandboxLifecycleAction,
     rollback: Option<&RollbackSandboxRequest>,
+    idle_since: Option<OffsetDateTime>,
 ) -> Result<RequestFingerprint, PublicApiError> {
-    let bytes = serde_json::to_vec(&serde_json::json!({
-        "sandbox_id": sandbox_id.to_string(),
-        "action": action.as_str(),
-        "rollback": rollback,
-    }))
-    .map_err(|error| {
+    let request = match idle_since {
+        None => serde_json::json!({
+            "sandbox_id": sandbox_id.to_string(),
+            "action": action.as_str(),
+            "rollback": rollback,
+        }),
+        // Equivalent RFC 3339 offsets name the same instant.
+        Some(idle_since) => serde_json::json!({
+            "sandbox_id": sandbox_id.to_string(),
+            "action": action.as_str(),
+            "rollback": rollback,
+            "idle_since": idle_since.unix_timestamp_nanos().to_string(),
+        }),
+    };
+    let bytes = serde_json::to_vec(&request).map_err(|error| {
         tracing::error!(error = %error, "failed to serialize public lifecycle request fingerprint");
         PublicApiError::internal()
     })?;

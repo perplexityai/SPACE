@@ -1217,7 +1217,7 @@ async fn delete_replay_survives_target_removal_without_crossing_tenant_or_reques
     let sandbox_id = PublicSandboxId::from(SandboxId::new());
     let key = IdempotencyKey::parse("completed-delete")?;
     let action = SandboxLifecycleAction::Delete;
-    let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, None).unwrap();
+    let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, None, None).unwrap();
     let target = sandbox_id.to_string();
     let store = PublicOperationStore::new(db.pool.clone());
     let CreateClaimedPublicOperationResult::Claimed {
@@ -1305,6 +1305,7 @@ async fn delete_replay_survives_target_removal_without_crossing_tenant_or_reques
             &target,
             action,
             None,
+            None,
         )
         .await;
         match result {
@@ -1365,6 +1366,7 @@ async fn a_delete_admitted_while_its_create_records_the_row_is_not_lost() -> Tes
                 &created.sandbox_id.to_string(),
                 SandboxLifecycleAction::Delete,
                 None,
+                None,
             )
             .await
         },
@@ -1392,6 +1394,7 @@ async fn a_delete_never_sees_another_orgs_create_in_flight() -> TestDbResult<()>
         delete_headers(),
         &created.sandbox_id.to_string(),
         SandboxLifecycleAction::Delete,
+        None,
         None,
     )
     .await;

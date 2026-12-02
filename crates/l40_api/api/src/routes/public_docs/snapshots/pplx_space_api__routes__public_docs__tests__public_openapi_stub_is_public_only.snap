@@ -125,6 +125,9 @@ expression: paths_by_method
   "/sandboxes/{sandbox_id}:checkpoint": [
     "post"
   ],
+  "/sandboxes/{sandbox_id}:delete_if_idle": [
+    "post"
+  ],
   "/sandboxes/{sandbox_id}:disable_snapshots": [
     "post"
   ],

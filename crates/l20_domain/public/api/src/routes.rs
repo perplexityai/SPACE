@@ -235,6 +235,7 @@ native_operations! {
     GET_SANDBOX_STATS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/stats", Get, "getSandboxStats", Incubating);
     CREATE_TERMINAL_SESSION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/terminal-sessions", Post, "createTerminalSession", Incubating);
     CHECKPOINT_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:checkpoint", SANDBOX_ACTION_RUNTIME_PATH, Post, "checkpointSandbox", IncubatingHidden);
+    DELETE_SANDBOX_IF_IDLE = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:delete_if_idle", SANDBOX_ACTION_RUNTIME_PATH, Post, "deleteSandboxIfIdle", Incubating);
     DISABLE_SANDBOX_SNAPSHOTS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:disable_snapshots", SANDBOX_ACTION_RUNTIME_PATH, Post, "disableSandboxSnapshots", Incubating);
     ENABLE_SANDBOX_SNAPSHOTS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:enable_snapshots", SANDBOX_ACTION_RUNTIME_PATH, Post, "enableSandboxSnapshots", IncubatingHidden);
     KILL_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:kill", SANDBOX_ACTION_RUNTIME_PATH, Post, "killSandbox", Incubating);

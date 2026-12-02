@@ -163,6 +163,17 @@ fn public_openapi_stub_is_public_only() {
             ["schema"]["$ref"],
         "#/components/schemas/PublicSandbox"
     );
+    let body = &spec["paths"]["/sandboxes/{sandbox_id}:delete_if_idle"]["post"]["requestBody"];
+    assert_eq!(
+        body["content"]["application/json"]["schema"],
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["idle_since"],
+            "properties": { "idle_since": { "type": "string", "format": "date-time" } }
+        })
+    );
+    assert_eq!(body["required"], true);
     let frames = spec["components"]["schemas"]["DataPlaneServerFrame"]["oneOf"]
         .as_array()
         .expect("server frame variants");

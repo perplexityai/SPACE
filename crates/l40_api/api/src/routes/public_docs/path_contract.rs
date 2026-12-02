@@ -4,7 +4,7 @@ use super::OPENAPI_HTTP_METHODS;
 use pplx_space_public_api::{
     OperationId, PublicSandboxId, PublicSnapshotId, SandboxLifecycleAction, SessionKind,
     routes::{
-        CHECKPOINT_SANDBOX, CREATE_COMMAND, CREATE_SANDBOX, DELETE_SANDBOX,
+        CHECKPOINT_SANDBOX, CREATE_COMMAND, CREATE_SANDBOX, DELETE_SANDBOX, DELETE_SANDBOX_IF_IDLE,
         DISABLE_SANDBOX_SNAPSHOTS, ENABLE_SANDBOX_SNAPSHOTS, GET_OPERATION, GET_PROCESS,
         GET_SANDBOX, KILL_PROCESS, KILL_SANDBOX, LIST_PROCESSES, LIST_SANDBOXES, NativeOperation,
         PAUSE_SANDBOX, RESTORE_SANDBOX, RESUME_SANDBOX, ROLLBACK_SANDBOX, SIGNAL_PROCESS,
@@ -279,6 +279,41 @@ pub(super) fn insert_sandbox_operation_paths(
                 "401": { "description": "Authentication required" },
                 "404": { "description": "Sandbox not found" },
                 "409": { "description": "Idempotency conflict" },
+                "500": { "description": "Sandbox deletion operation could not be persisted" },
+                "503": { "description": "Sandbox operation is temporarily unavailable" }
+            }
+        }),
+    );
+    insert_public_route(
+        paths,
+        DELETE_SANDBOX_IF_IDLE,
+        json!({
+            "summary": "Delete a sandbox only if it is still idle",
+            "description": "Use the idle_since stamp from the sandbox list for a Kubernetes-managed sandbox. The operation reports failed_precondition if the sandbox is no longer in that suspension or has an active execution or another active operation. A 404 means the sandbox is already gone.",
+            "parameters": [idempotency_key_parameter.clone()],
+            "requestBody": {
+                "required": true,
+                "content": { "application/json": { "schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["idle_since"],
+                    "properties": { "idle_since": { "type": "string", "format": "date-time" } }
+                } } }
+            },
+            "responses": {
+                "202": {
+                    "description": "Sandbox deletion operation accepted",
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/SandboxOperationResponse" }
+                        }
+                    }
+                },
+                "400": { "description": "Invalid sandbox id, idempotency key, or action body" },
+                "401": { "description": "Authentication required" },
+                "404": { "description": "Sandbox not found" },
+                "409": { "description": "Idempotency conflict" },
+                "413": { "description": "Request body is too large" },
                 "500": { "description": "Sandbox deletion operation could not be persisted" },
                 "503": { "description": "Sandbox operation is temporarily unavailable" }
             }

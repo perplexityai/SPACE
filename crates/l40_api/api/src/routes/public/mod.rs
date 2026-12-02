@@ -96,6 +96,10 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
         mount(native::UPDATE_SANDBOX, sandboxes::update_sandbox),
         mount(native::DELETE_SANDBOX, sandboxes::delete_sandbox),
         mount(
+            native::DELETE_SANDBOX_IF_IDLE,
+            sandboxes::apply_custom_sandbox_action,
+        ),
+        mount(
             native::START_SANDBOX,
             sandboxes::apply_custom_sandbox_action,
         ),
