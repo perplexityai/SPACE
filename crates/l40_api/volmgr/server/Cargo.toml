@@ -22,7 +22,6 @@ datadog-otel = ["otel", "datadog"]
 
 [dependencies]
 async-trait = { workspace = true }
-dashmap = { workspace = true }
 futures-util = { workspace = true }
 nix = { workspace = true, features = ["time"] }
 pplx-space-artifact-model = { workspace = true }
@@ -46,6 +45,7 @@ pplx-space-accounts = { workspace = true, features = ["serde"] }
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-host-linux = { workspace = true }
+pplx-space-keyed-lock = { workspace = true }
 pplx-space-node-disk-admission = { workspace = true }
 pplx-space-common-grpc = { workspace = true }
 pplx-space-cpu-admission = { workspace = true }
