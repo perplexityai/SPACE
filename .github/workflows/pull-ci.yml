@@ -1,6 +1,7 @@
 name: Pull CI
 
 on:
+  status:
   pull_request:
     # The defaults, plus ready_for_review: a draft defers the Kind smoke (see
     # kind_paths), and marking it ready runs it on the same head.
