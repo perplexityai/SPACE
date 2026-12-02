@@ -429,8 +429,22 @@ async fn authorize_single_exchange(
             // The archive grant is mandatory for direct Cold writes, not just
             // an alternative to node attribution. Prefix write credentials
             // would also authorize PutObject on these exact object keys.
-            let direct_cold_write =
-                snapshot.archive_operation.is_some() && parsed.actions.includes_write();
+            // A key directly under a stored snapshot base is an ordinary
+            // snapshot object even when that base itself ends in
+            // `cold/<uuid>`; a Cold destination nests below its base instead.
+            let ordinary_snapshot_key = context.snapshot_storage.iter().any(|storage| {
+                let base = storage.key_prefix.trim_matches('/');
+                parsed.resource.bucket == storage.bucket
+                    && !base.is_empty()
+                    && parsed
+                        .resource
+                        .key
+                        .strip_prefix(base)
+                        .is_some_and(|suffix| suffix.starts_with("/suspend_snapshots/"))
+            });
+            let direct_cold_write = snapshot.archive_operation.is_some()
+                && parsed.actions.includes_write()
+                && !ordinary_snapshot_key;
             if direct_cold_write
                 && !context
                     .archive_snapshot_write
