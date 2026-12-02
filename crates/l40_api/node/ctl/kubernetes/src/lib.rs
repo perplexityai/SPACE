@@ -1,5 +1,16 @@
+//! node-ctl's Kubernetes Node publisher. On a Kubernetes worker it watches
+//! the worker's own Node object and writes what the node offers onto it:
+//! template presence labels and their content-hash annotations, environment
+//! labels, the host CPU label, the SSD headroom tier and placement-block
+//! labels, and network-slot capacity on the Node's status. It also serves the
+//! template pull requests left on the Node as annotations, and removes each
+//! one once its pull is satisfied.
+
+use futures_util::future::BoxFuture;
 use kube::Client;
+use pplx_space_execution_common::proto::NodeExecutionInventory;
 use pplx_space_node_mgr_client::NodeResourceStatusReader;
+use pplx_space_node_mgr_client::local_manager_request;
 use pplx_space_sandbox_pod::SPACE_K8S_NODE_NAME_ENV;
 use tokio_util::sync::CancellationToken;
 
@@ -12,6 +23,16 @@ mod template_manager;
 mod template_presence;
 mod template_pull_requests;
 
+/// The metrics the Node publisher records.
+mod metrics {
+    pub(crate) mod node_disk;
+}
+
+/// Reads node-manager's execution inventory for the environment labels:
+/// `None` when it's unavailable, which leaves the labels unchanged. Called once
+/// per environment-label reconcile, after the Node metadata cache is ready.
+pub type ReadExecutionInventory = fn() -> BoxFuture<'static, Option<NodeExecutionInventory>>;
+
 const TEMPLATE_MANAGER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const TEMPLATE_PULL_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -22,6 +43,7 @@ pub struct Controller {
     tmpl: template_manager::Client,
     template_writes: template_pull_requests::TemplatePullRequestReconciler,
     resource_status_reader: NodeResourceStatusReader,
+    read_inventory: ReadExecutionInventory,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +62,7 @@ impl Controller {
     pub async fn from_env(
         shutdown: CancellationToken,
         resource_status_reader: NodeResourceStatusReader,
+        read_inventory: ReadExecutionInventory,
     ) -> Result<Option<Self>, ControllerFromEnvError> {
         let Some(node_name) = std::env::var(SPACE_K8S_NODE_NAME_ENV)
             .ok()
@@ -67,6 +90,7 @@ impl Controller {
                 shutdown.child_token(),
             ),
             resource_status_reader,
+            read_inventory,
         }))
     }
 
@@ -117,6 +141,7 @@ impl Controller {
             &self.kube,
             &self.node_cache,
             &self.node_name,
+            self.read_inventory,
         )
         .await
     }

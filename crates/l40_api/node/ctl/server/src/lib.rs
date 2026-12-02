@@ -35,7 +35,7 @@ use pplx_space_node_ctl_store::database::{self, Connection, SharedConnection, Tr
 use pplx_space_node_ctl_store::reconciliation_status;
 use pplx_space_node_mgr_client::{
     CacheDiskSchedulingEffect, NetworkPoolStatusReader, NodeManagerGrpcClient,
-    NodeResourceStatusReader,
+    NodeResourceStatusReader, local_manager_request,
 };
 use pplx_space_service_lifecycle::DEFAULT_DRAIN_TIMEOUT;
 use pplx_space_service_mutex::{AcquireOutcome, ServiceMutex};
@@ -53,7 +53,7 @@ mod dirty_state;
 mod facets;
 mod firewall_rules;
 #[cfg(feature = "kubernetes")]
-mod kubernetes_controller;
+use pplx_space_node_ctl_kubernetes as kubernetes_controller;
 pub mod metrics;
 mod orphan_inventory;
 mod outbound_retry;
@@ -163,7 +163,6 @@ const SPACE_INTERNAL_API_ENDPOINT_ENV: &str = "SPACE_INTERNAL_API_ENDPOINT";
 const SPACE_NODE_ID_ENV: &str = "SPACE_NODE_ID";
 const SPACE_NODE_ROLE_ENV: &str = "SPACE_NODE_ROLE";
 const NODE_ID_PATH: &str = "/space/etc/node-id";
-const SKIP_CLUSTER_SYNC_METADATA: &str = "x-space-skip-cluster-sync";
 static CLUSTER_NODE_API_ENDPOINT: OnceLock<Option<String>> = OnceLock::new();
 const ALLOW_NODE_CTL_OBSERVER: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
@@ -556,6 +555,25 @@ impl NodeObjectReconciles for kubernetes_controller::Controller {
     }
 }
 
+/// The node-status facet's bounded read
+/// (`facets::execution_inventory::collect`): `None` when it's unavailable.
+#[cfg(feature = "kubernetes")]
+fn read_execution_inventory() -> futures_util::future::BoxFuture<
+    'static,
+    Option<pplx_space_execution_common::proto::NodeExecutionInventory>,
+> {
+    Box::pin(async {
+        match facets::execution_inventory::collect(None).await {
+            Some(facets::execution_inventory::CollectedExecutionInventory::Complete(inventory)) => {
+                Some(inventory)
+            }
+            Some(facets::execution_inventory::CollectedExecutionInventory::Unavailable) | None => {
+                None
+            }
+        }
+    })
+}
+
 #[derive(Debug, Default)]
 struct ReconcileStats {
     templates_seen: u64,
@@ -653,6 +671,7 @@ pub async fn run(
     let kubernetes_controller = match kubernetes_controller::Controller::from_env(
         shutdown_token.child_token(),
         resource_status_reader.clone(),
+        read_execution_inventory,
     )
     .await
     {
@@ -2488,17 +2507,6 @@ async fn build_cluster_api_client(
         ClusterApiClient::new(pplx_space_common_grpc::trace_grpc_client_transport(channel))
     };
     Ok(client)
-}
-
-fn local_manager_request<T>(message: T, sync_cluster: bool) -> Request<T> {
-    let mut request = Request::new(message);
-    if !sync_cluster {
-        request.metadata_mut().insert(
-            SKIP_CLUSTER_SYNC_METADATA,
-            "true".parse().expect("static metadata value must parse"),
-        );
-    }
-    request
 }
 
 #[cfg(test)]

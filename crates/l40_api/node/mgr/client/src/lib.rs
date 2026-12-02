@@ -409,6 +409,22 @@ pub fn lazy_at(socket_path: &std::path::Path) -> NodeManagerGrpcClient {
     proto::node_manager_client::NodeManagerClient::new(wrap_grpc_client_channel(channel))
 }
 
+const SKIP_CLUSTER_SYNC_METADATA: &str = "x-space-skip-cluster-sync";
+
+/// `message` as a request to a node-local manager. With `sync_cluster` false
+/// it carries the skip-cluster-sync metadata, so a manager that honours it
+/// doesn't mark the change for node-ctl to publish.
+pub fn local_manager_request<T>(message: T, sync_cluster: bool) -> Request<T> {
+    let mut request = Request::new(message);
+    if !sync_cluster {
+        request.metadata_mut().insert(
+            SKIP_CLUSTER_SYNC_METADATA,
+            "true".parse().expect("static metadata value must parse"),
+        );
+    }
+    request
+}
+
 #[cfg(test)]
 mod tests;
 

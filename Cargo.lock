@@ -7139,6 +7139,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-node-ctl-kubernetes"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "k8s-openapi",
+ "kube",
+ "pplx-space-common-grpc",
+ "pplx-space-content-digest",
+ "pplx-space-execution-common",
+ "pplx-space-execution-spec",
+ "pplx-space-kube-client",
+ "pplx-space-metrics-emit",
+ "pplx-space-node-mgr-client",
+ "pplx-space-node-runtime-core",
+ "pplx-space-sandbox-pod",
+ "pplx-space-template-mgr-client",
+ "pplx-space-template-model",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-node-ctl-server"
 version = "0.8.2"
 dependencies = [
@@ -7149,8 +7175,6 @@ dependencies = [
  "http 1.5.0",
  "http-body 1.1.0",
  "insta",
- "k8s-openapi",
- "kube",
  "libc",
  "pplx-space-accounts",
  "pplx-space-bearer-token",
@@ -7163,11 +7187,11 @@ dependencies = [
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
  "pplx-space-host-layout",
- "pplx-space-kube-client",
  "pplx-space-local-health",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-node-api-client",
+ "pplx-space-node-ctl-kubernetes",
  "pplx-space-node-ctl-store",
  "pplx-space-node-mgr-client",
  "pplx-space-node-runtime-core",
@@ -7177,7 +7201,6 @@ dependencies = [
  "pplx-space-reconcile-metrics",
  "pplx-space-rpc-contracts",
  "pplx-space-sandbox-model",
- "pplx-space-sandbox-pod",
  "pplx-space-sbx-mgr-client",
  "pplx-space-semver",
  "pplx-space-service-lifecycle",
@@ -7191,7 +7214,6 @@ dependencies = [
  "rand 0.10.2",
  "rusqlite",
  "serde",
- "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",

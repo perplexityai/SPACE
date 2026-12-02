@@ -80,6 +80,7 @@ members = [
     "crates/l40_api/node/api/client",
     "crates/l40_api/node/api/server",
     "crates/l40_api/node/ctl/server",
+    "crates/l40_api/node/ctl/kubernetes",
     "crates/l40_api/node/ctl/client",
     "crates/l20_domain/k8s/node/id",
     "crates/test_support/node/api/sim",
@@ -498,6 +499,7 @@ pplx-space-node-api-client = { path = "crates/l40_api/node/api/client" }
 pplx-space-node-ctl-client = { path = "crates/l40_api/node/ctl/client" }
 pplx-space-node-api-server = { path = "crates/l40_api/node/api/server" }
 pplx-space-node-ctl-server = { path = "crates/l40_api/node/ctl/server" }
+pplx-space-node-ctl-kubernetes = { path = "crates/l40_api/node/ctl/kubernetes" }
 pplx-space-node-ctl-store = { path = "crates/l30_storage/node/ctl/store" }
 pplx-space-k8s-node-id = { path = "crates/l20_domain/k8s/node/id" }
 pplx-space-node-api-sim = { path = "crates/test_support/node/api/sim" }
