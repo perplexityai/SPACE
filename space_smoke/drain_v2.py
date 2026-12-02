@@ -2413,6 +2413,62 @@ class DrainV2Assertions:
             if isinstance(entry, dict)
         }
 
+    def expect_listed_evacuated(
+        self, sandbox_id: str, artifact_id: str, *, timeout: float = DRAINED_SECONDS
+    ) -> dict[str, Any]:
+        """A report the controller stored under the drain's generation lists
+        the sandbox evacuated as a full snapshot of exactly `artifact_id`:
+        the node's own copy. Read from the stored report, the only one that
+        names the artifact. One naming another artifact fails; a drain that
+        reaches `drained` with no report listing the sandbox leaves the run
+        inconclusive, since the node no longer held a copy to list. The
+        stored report."""
+
+        bare = self.bare_id(sandbox_id)
+        deadline = time.monotonic() + timeout
+        while True:
+            drained = self.drain_phase() == "drained"
+            status = self._control.drain_v2_status(self.node_id)
+            record = None if status is None else status.status
+            report = None if record is None else record.get("report")
+            if (
+                isinstance(report, dict)
+                and record is not None
+                and record.get(STATUS_GENERATION_FIELD) == self.generation
+            ):
+                listed = [
+                    entry
+                    for entry in report.get("evacuated", [])
+                    if isinstance(entry, dict) and str(entry.get("sandbox_id")) == bare
+                ]
+                if listed:
+                    self._fixture.record(f"listed_evacuated_{bare}", listed)
+                    self._fixture.verify(
+                        all(
+                            str(entry.get("artifact_id")).lower() == artifact_id.lower()
+                            and artifact_kind(entry.get(EVACUATED_KIND_FIELD)) == EVACUATED_FULL
+                            for entry in listed
+                        ),
+                        "the node listed the sandbox evacuated with another artifact than its own copy",
+                        sandbox_id=bare,
+                        listed=listed,
+                        expected=artifact_id,
+                    )
+                    return report
+            if drained:
+                self._fixture.record(f"unlisted_at_drained_{bare}", report)
+                raise InconclusiveSmoke(
+                    f"the drain reached drained with no stored report listing {bare}: the node no "
+                    "longer held its copy, so the case this run sets up did not arise"
+                )
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                "no stored report under the drain's generation listed the sandbox",
+                sandbox_id=bare,
+                report=report,
+            )
+            self._fixture.wait(REPORT_POLL_SECONDS)
+
     def evacuated_residents(self, report: dict[str, Any], residents: Iterable[str]) -> set[str]:
         """The residents (sandbox ids, either form) the report lists
         evacuated, by bare id. Only these: the worker may still hold a
