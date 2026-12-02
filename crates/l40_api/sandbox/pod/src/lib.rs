@@ -198,27 +198,6 @@ pub const NODE_SERVICES_READY_VALUE: &str = "true";
 /// `NotIn` affinity term.
 pub const NODE_SERVICES_NOT_READY_VALUE: &str = "false";
 
-/// Node label binding a worker node to its SPACE node group. The value is the
-/// validated `node_groups.name` slug (`NodeGroupName`).
-///
-/// This label is the scheduling source of truth for node-group membership;
-/// the control plane mirrors it into `nodes.node_group_id` for reporting. It
-/// deliberately lives under the `node-restriction.kubernetes.io/` prefix: the
-/// NodeRestriction admission plugin forbids a kubelet from setting labels in
-/// that prefix on its own Node object, so a compromised worker cannot
-/// relabel itself into another org's dedicated group. Only the control plane
-/// (EKS managed-node-group labels or an admin-credentialed patch) may set it.
-///
-/// Of those two control-plane paths, **this repo uses only the patch.** An MNG
-/// label is one value for every node in its group, and membership is per-node
-/// state the control plane has to be able to revise. Deployment configuration
-/// must not assign this key. The default group's writer is
-/// the cluster-controller's `node_group_labeler`; a later group's is an
-/// admin-credentialed Node patch — an operator `kubectl label`, since no
-/// endpoint on the admin surface writes Node labels — because that reconciler
-/// stops writing labels once a second group exists.
-pub const NODE_GROUP_LABEL: &str = "node-restriction.kubernetes.io/space-node-group";
-
 const TEMPLATE_BUILD_LABEL_NAME_PREFIX: &str = "template-build";
 const TEMPLATE_BUILD_LABEL_KEY_PREFIX: &str = "space.pplx.net/template-build-";
 pub const TEMPLATE_WRITE_ANNOTATION_KEY: &str = "space.pplx.net/template-write";
