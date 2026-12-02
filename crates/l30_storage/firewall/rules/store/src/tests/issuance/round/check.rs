@@ -438,9 +438,10 @@ async fn an_unanswered_round_is_asked_again_until_the_attempt_deadline() -> Test
 }
 
 /// Catches a held check that wakes the trigger, opens an unwakeable round,
-/// charges, rescans or keeps the observation row it created. Also a held wait
-/// on a lapsed lease, a held last lease failed early or kept past the deadline,
-/// and a live round's repeat that touches the trigger.
+/// charges before the deadline, rescans or keeps the observation row it
+/// created. Also a held wait on a lapsed lease, a held re-ask past the
+/// deadline left uncharged or asked, a held last lease failed early or kept
+/// past the deadline, and a live round's repeat that touches the trigger.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -484,11 +485,11 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     for hold in held {
         sqlx::query(hold).bind(node).execute(&db.pool).await?;
         let before = trigger().await?;
-        // Held past the deadline, a first question still waits.
+        // Before the deadline, a first question waits.
         for epoch in [EPOCH, EPOCH + 1] {
             let target = due(&db.pool, rollout).await?;
             assert_eq!(
-                check_with(&db.pool, &target, epoch, CROSSES_DEADLINE).await?,
+                check_with(&db.pool, &target, epoch, Queue::Wake).await?,
                 Check::Waiting(Wait::WakeHeld),
                 "{hold}"
             );
@@ -529,22 +530,38 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
         assert_eq!(trigger().await?, woken);
     }
 
-    // Held past the deadline below `max_attempts`, a re-ask waits uncharged.
-    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline / 2).await?;
+    // Held across the deadline below `max_attempts`, a re-ask is charged
+    // without asking.
+    let ahead = Duration::from_secs(60);
+    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline - ahead).await?;
     age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
     sqlx::query(held[0]).bind(node).execute(&db.pool).await?;
-    let before = trigger().await?;
+    let before = effects(&db.pool, rollout, node).await?;
     let target = due(&db.pool, rollout).await?;
+    let unproven = Unproven::NoProof { round: asked.round };
     assert_eq!(
-        check_queued(&db.pool, &target, CROSSES_DEADLINE).await?,
-        Check::Waiting(Wait::WakeHeld)
+        check_queued(&db.pool, &target, Queue::HeldAdvancesClock(ahead * 2)).await?,
+        Check::Charged {
+            unproven,
+            attempts: 1
+        }
     );
-    assert_eq!(trigger().await?, before);
-    assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
+    let after = effects(&db.pool, rollout, node).await?;
+    assert_eq!(
+        (after.trigger, after.observation),
+        (before.trigger, before.observation)
+    );
+    assert_eq!(
+        schedule(&db.pool, rollout, node).await?,
+        ("pending".to_owned(), 1, true)
+    );
+    assert_eq!(
+        item(&db.pool, rollout, node).await?.1,
+        Some(unproven.to_string())
+    );
 
     // The last lease waits on the hold until the deadline, then fails on the
     // unchanged stamp.
-    let ahead = Duration::from_secs(60);
     age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline - ahead).await?;
     sqlx::query(sql!(
         "UPDATE firewall_rules_rollout_items SET attempts = $2 WHERE node_id = $1"

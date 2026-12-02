@@ -14,10 +14,10 @@
 //! ([`lease_checks`]), and once a check fails, the tick releases the first
 //! assignments it leased with it unissued. This holds failures, not proof:
 //! until one is judged, unproven assignments spread as fast as leases turn
-//! over. A check whose node's trigger is held waits uncharged, unless its
-//! attempts are spent, until the queue clears the hold; other producers'
-//! wakeups that land while the trigger is claimed can postpone that
-//! indefinitely.
+//! over. A check whose node's trigger is held waits uncharged until its
+//! attempt deadline; after that each lease is charged without asking, so the
+//! check fails at `max_attempts` and the gate counts it even if the hold never
+//! clears.
 //!
 //! Every lease a tick takes ends before the tick returns ([`ending`]),
 //! unless the store can't be reached to end it or the tick is dropped on
@@ -147,6 +147,7 @@ const fn ending(step: Step) -> Ending {
             | Check::Waiting(_)
             | Check::Done { .. }
             | Check::Retried { .. }
+            | Check::Charged { .. }
             | Check::Failed { .. },
         )
         | Step::Issue(Issuance::Issued(_)) => Ending::Ended,
@@ -337,14 +338,31 @@ const fn round(step: Step) -> Option<u64> {
         | Check::Waiting(Wait::Answer(asked))
         | Check::Retried { asked, .. } => Some(asked.round),
         Check::Waiting(Wait::Settling { round }) | Check::Done { round, .. } => Some(round),
-        Check::Failed {
+        Check::Charged {
+            unproven:
+                Unproven::RulesMismatch { round }
+                | Unproven::NoProof { round }
+                | Unproven::CensusUnowned { round },
+            ..
+        }
+        | Check::Failed {
             unproven:
                 Unproven::RulesMismatch { round }
                 | Unproven::NoProof { round }
                 | Unproven::CensusUnowned { round },
             ..
         } => Some(round),
-        Check::Waiting(Wait::WakeHeld) | Check::NotDue | Check::Refused(_) => None,
+        Check::Charged {
+            unproven: Unproven::WakeHeld,
+            ..
+        }
+        | Check::Failed {
+            unproven: Unproven::WakeHeld,
+            ..
+        }
+        | Check::Waiting(Wait::WakeHeld)
+        | Check::NotDue
+        | Check::Refused(_) => None,
     }
 }
 

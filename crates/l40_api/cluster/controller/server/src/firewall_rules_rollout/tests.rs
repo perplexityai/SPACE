@@ -200,14 +200,24 @@ fn every_step_ends_its_lease_as_the_table_says() {
                 unproven:
                     Unproven::RulesMismatch { .. }
                     | Unproven::NoProof { .. }
-                    | Unproven::CensusUnowned { .. },
+                    | Unproven::CensusUnowned { .. }
+                    | Unproven::WakeHeld,
+                ..
+            }
+            | Check::Charged {
+                unproven:
+                    Unproven::RulesMismatch { .. }
+                    | Unproven::NoProof { .. }
+                    | Unproven::CensusUnowned { .. }
+                    | Unproven::WakeHeld,
                 ..
             }
             | Check::Failed {
                 unproven:
                     Unproven::RulesMismatch { .. }
                     | Unproven::NoProof { .. }
-                    | Unproven::CensusUnowned { .. },
+                    | Unproven::CensusUnowned { .. }
+                    | Unproven::WakeHeld,
                 ..
             }
             | Check::NotDue
@@ -305,6 +315,7 @@ fn every_step_ends_its_lease_as_the_table_says() {
         Unproven::RulesMismatch { round: 1 },
         Unproven::NoProof { round: 1 },
         Unproven::CensusUnowned { round: 1 },
+        Unproven::WakeHeld,
     ]
     .into_iter()
     .flat_map(|unproven| {
@@ -312,6 +323,10 @@ fn every_step_ends_its_lease_as_the_table_says() {
             check(Check::Retried {
                 unproven,
                 asked: round,
+                attempts: 1,
+            }),
+            check(Check::Charged {
+                unproven,
                 attempts: 1,
             }),
             check(Check::Failed {
