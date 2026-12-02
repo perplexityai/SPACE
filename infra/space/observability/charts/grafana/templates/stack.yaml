@@ -29,7 +29,7 @@ datasources:
 {{- define "grafana.extraDashboardProviders" -}}
 {{- range $entry := .Values.dashboards.extraConfigMaps }}
 {{- if and (kindIs "map" $entry) $entry.folder (ne $entry.folder "SPACE") }}
-  - name: {{ printf "extra-%s" $entry.name | quote }}
+  - name: {{ printf "extra-%s-%s" $entry.name ($entry.folder | sha256sum | trunc 8) | quote }}
     folder: {{ $entry.folder | quote }}
     type: file
     allowUiUpdates: false
