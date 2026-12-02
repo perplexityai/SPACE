@@ -131,7 +131,8 @@ enum Refusal {
 // earlier result, on a readback that mismatched, was inconclusive or never
 // ran, for an occupant or namespace other than the launch's own, or while the
 // pass still runs; a refusal that ends the binding, or an unavailable store a
-// later delivery doesn't reopen.
+// later delivery doesn't reopen, or whose newer record no pass reaches when
+// that delivery is refused.
 #[tokio::test]
 async fn a_start_that_does_not_verify_never_launches() {
     use Refusal::*;
@@ -199,8 +200,18 @@ async fn a_start_that_does_not_verify_never_launches() {
         let binding = bound.service.firewall_sync.clone().unwrap();
         assert!(!binding.ended.is_cancelled(), "{case:?}");
         if let Unavailable = case {
-            let replayed = FirewallAssignmentAcceptance::Replayed;
-            assert_eq!(sync_all(&bound.service, 12).await, replayed);
+            // 13 reached the record unconfirmed, and the delivery that
+            // reopens it is refused.
+            let thirteen = document(13);
+            FirewallAssignments::open(&bound.path)
+                .unwrap()
+                .accept(NODE, incoming(13, &thirteen))
+                .unwrap();
+            let refused = sync(&bound.service, delivery(12)).await.unwrap_err();
+            assert_eq!(refused.code(), Code::Aborted, "{refused}");
+            let matched = Some(Outcome::Matched);
+            let swept = passed(&bound.service, 13).await.unwrap();
+            assert_eq!(swept, [(0, matched), (1, matched)]);
         }
         if let PassRunning = case {
             // The held pass owns the slot, so an apply would be refused too.

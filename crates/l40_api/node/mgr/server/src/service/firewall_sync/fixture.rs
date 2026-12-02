@@ -232,6 +232,12 @@ impl FirewallSync {
                     sync.assignments.reopen().map_err(|error| {
                         Status::internal(format!("reopen the firewall assignment store: {error}"))
                     })?;
+                    // Starts apply the record now, so existing slots must not
+                    // wait for a delivery that may yet be refused.
+                    if let Ok(Some(recovered)) = sync.assignments.current() {
+                        sync.wanted
+                            .send_if_modified(|wanted| arm(wanted, recovered.generation));
+                    }
                 }
                 let incoming = IncomingAssignment {
                     node_id,
@@ -283,7 +289,7 @@ impl FirewallSync {
         if self.ended.is_cancelled() {
             return Err(refused("the binding ended".into()));
         }
-        // Only an acceptance arms a pass, so once this one settles the worker
+        // Only a delivery arms a pass, so once this one settles the worker
         // stays off the slot until `_order` drops.
         let mut wanted = self.wanted.subscribe();
         let idle = wanted.wait_for(|wanted| {
