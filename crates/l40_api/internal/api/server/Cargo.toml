@@ -87,6 +87,7 @@ pplx-space-sandbox-metrics = { workspace = true }
 pplx-space-reconcile-metrics = { workspace = true }
 pplx-space-net-common = { workspace = true, features = ["serde"] }
 pplx-space-node-api-client = { workspace = true }
+pplx-space-node-id-file = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
 pplx-space-node-status-store = { workspace = true }
 pplx-space-observability = { workspace = true }

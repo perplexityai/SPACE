@@ -6614,6 +6614,7 @@ dependencies = [
  "pplx-space-node-api-client",
  "pplx-space-node-api-sim",
  "pplx-space-node-execution-inventory-store",
+ "pplx-space-node-id-file",
  "pplx-space-node-mgr-client",
  "pplx-space-node-model",
  "pplx-space-node-registration-store",
@@ -7125,6 +7126,7 @@ dependencies = [
  "pplx-space-net-gateway-client",
  "pplx-space-network-roles",
  "pplx-space-node-api-client",
+ "pplx-space-node-id-file",
  "pplx-space-node-mgr-client",
  "pplx-space-node-model",
  "pplx-space-rpc-auth",
@@ -7407,6 +7409,16 @@ dependencies = [
  "sqlx",
  "time",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-node-id-file"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "tempfile",
+ "thiserror 2.0.20",
  "uuid",
 ]
 
