@@ -424,9 +424,12 @@ test modules use the plain `#[cfg(test)] mod <name>;` + `<host>/<name>.rs` form.
 ## Service-dependency tests
 
 Tests reach Postgres and Redis through `pplx-space-db-test-fixtures`
-(`pg_test_db`, `try_pg_test_db` and their raw variants). A test that starts its
-own container, as the api Redis and migrator bootstrap-role tests do, passes a
-start failure to `report_unavailable_dependency` and returns only when that
+(`pg_test_db`, `try_pg_test_db` and their raw variants, and `try_redis_url`).
+The Redis-backed tests prefer `SPACE_TEST_REDIS_URL`, which the nextest `redis`
+setup script publishes; otherwise they start a per-test container through
+`pplx_space_db_test_fixtures::try_redis_url`. A test that starts its own
+container, as `try_redis_url` and the migrator bootstrap-role tests do, passes
+a start failure to `report_unavailable_dependency` and returns only when that
 returns `Ok`. An unavailable dependency then fails the test by default, with a
 message naming the dependency and how to provide it. Only a run that sets
 `SPACE_TEST_DEPS_OPTIONAL` to anything but empty or `0` skips instead, and
