@@ -25,7 +25,9 @@ function SandboxRef({ id }: { id: string }) {
   return <Link href={`/dashboard/sandboxes/${publicId}`}><code>{publicId}</code></Link>;
 }
 
-export function ReadinessBadge({ result }: { result?: Readiness }) {
+// With `failure`, as the nodes list passes for a failed check, the badge
+// also says why the check failed and what `:drain` would refuse.
+export function ReadinessBadge({ result, failure }: { result?: Readiness; failure?: PreviewFailure | null }) {
   if (!result) return <Text type="secondary">Not checked</Text>;
   const [label, color] = {
     clean: ['CLEAN', 'green'],
@@ -37,6 +39,10 @@ export function ReadinessBadge({ result }: { result?: Readiness }) {
     <Space orientation="vertical" size={0}>
       <Tag color={color} data-testid="drain-preview-verdict-tag">{label}</Tag>
       {summary ? <Text type="secondary">{summary}</Text> : null}
+      {failure ? <Text type="secondary" data-testid="drain-preview-failure">{failure.message}</Text> : null}
+      {failure && refusalsText(failure.refusals) ? (
+        <Text type="secondary" data-testid="drain-preview-failure-refusals">{refusalsText(failure.refusals)}</Text>
+      ) : null}
       {result.checkedAt ? (
         <Text type="secondary">
           Checked <time dateTime={result.checkedAt} title={result.checkedAt}>

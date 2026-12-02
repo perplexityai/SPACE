@@ -809,7 +809,7 @@ export default function NodesPage() {
   };
 
   const readinessRows = previewAll?.rows.filter((row): row is PreviewRow => row !== undefined) ?? [];
-  const readinessByNode = new Map(readinessRows.map(({ nodeId, readiness }) => [nodeId, readiness]));
+  const readinessByNode = new Map(readinessRows.map((row) => [row.nodeId, row]));
   const nodeColumns: ColumnsType<NodeView> = [
     {
       title: 'Name',
@@ -877,9 +877,11 @@ export default function NodesPage() {
       title: 'V2 drain readiness',
       key: 'drain-readiness',
       width: 160,
-      render: (_, node) => node.role === 'worker' ? (
-        <div data-readiness-node={node.id}><ReadinessBadge result={readinessByNode.get(node.id)} /></div>
-      ) : null,
+      render: (_, node) => {
+        if (node.role !== 'worker') return null;
+        const row = readinessByNode.get(node.id);
+        return <div data-readiness-node={node.id}><ReadinessBadge result={row?.readiness} failure={row?.failure} /></div>;
+      },
     },
     {
       title: 'Drain',

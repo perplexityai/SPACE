@@ -159,6 +159,22 @@ test('failed checks preserve typed details but never take a green verdict', () =
   assert.equal(previewRow({ id: NODE }, { ok: false, error: new Error('connection reset') }).readiness.verdict, 'unknown');
 });
 
+test('a failed bulk row keeps its readiness UNKNOWN and the failure the API gave', () => {
+  const reason = { code: 'node_unreachable', source: 'node' };
+  const error = apiError(
+    502,
+    { reason: 'node_unreachable', refusals: REFUSALS, verdict: 'unknown', checked_at: CHECKED, reasons: [reason] },
+    'node unreachable: connection refused',
+  );
+  assert.deepEqual(previewRow({ id: NODE }, { ok: false, error }), {
+    nodeId: NODE,
+    readiness: { verdict: 'unknown', checkedAt: CHECKED, reasons: [reason] },
+    failure: { kind: 'unreachable', message: 'node unreachable: connection refused', refusals: REFUSALS },
+  });
+  const value = preview({ verdict: 'clean', checked_at: CHECKED, reasons: [] });
+  assert.equal(previewRow({ id: NODE }, { ok: true, value }).failure, null);
+});
+
 test('at most the bound run at once, items settle as they finish, and results keep their order', async () => {
   // Each item waits on its own gate, which the test opens in a chosen order:
   // no timers, so the order items finish in is the test's, not the clock's.

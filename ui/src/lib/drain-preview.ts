@@ -299,12 +299,20 @@ export async function runBounded<T, R>(
 export interface PreviewRow {
   nodeId: string;
   readiness: Readiness;
+  // Why the check failed, and what `:drain` would refuse; null when it
+  // answered 200.
+  failure: PreviewFailure | null;
 }
 
-// One row of the nodes list's results table.
+// One row of the nodes list's results table. A failed check keeps the
+// API's message and refusals beside its UNKNOWN readiness.
 export function previewRow(node: { id: string }, result: Settled<DrainPreview>): PreviewRow {
+  if (result.ok) {
+    return { nodeId: node.id, readiness: previewReadiness(result.value), failure: null };
+  }
   return {
     nodeId: node.id,
-    readiness: result.ok ? previewReadiness(result.value) : failedReadiness(result.error),
+    readiness: failedReadiness(result.error),
+    failure: previewFailure(result.error),
   };
 }
