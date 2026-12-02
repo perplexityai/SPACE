@@ -1,7 +1,9 @@
 //! Helpers the admin routes share with the native `/v1` routes they mirror: the
 //! `:rollback` body, the `Idempotency-Key` header, command and terminal session
-//! creation, and one page of a sandbox's snapshots. They return
-//! [`PublicApiError`] so both surfaces give the same response.
+//! creation, and one page of a sandbox's snapshots. The session,
+//! `Idempotency-Key` and snapshot helpers return [`PublicApiError`];
+//! [`parse_rollback_body`] returns [`RollbackBodyError`], which each surface
+//! maps to its own 400 response.
 
 use axum::http::HeaderMap;
 use pplx_space_accounts::{OrgId, UserId};
